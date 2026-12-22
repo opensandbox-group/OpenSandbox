@@ -488,6 +488,7 @@ class Sandbox internal constructor(
             networkPolicy: NetworkPolicy?,
             extensions: Map<String, String>,
             idlePolicy: IdlePolicy?,
+            env: Map<String, String>,
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)?,
             healthCheckPollingInterval: Duration,
@@ -514,6 +515,7 @@ class Sandbox internal constructor(
                                 networkPolicy = networkPolicy,
                                 extensions = extensions,
                                 idlePolicy = idlePolicy,
+                                env = env,
                             )
                         createdSandboxId = response.id
                         InitializationResult.NewSandbox(response.id)
@@ -592,6 +594,7 @@ class Sandbox internal constructor(
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)? = null,
             resumeTimeout: Duration,
+            timeout: Duration?,
             healthCheckPollingInterval: Duration,
             skipHealthCheck: Boolean,
         ): Sandbox {
@@ -603,7 +606,11 @@ class Sandbox internal constructor(
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             ) { sandboxService ->
-                sandboxService.resumeSandbox(sandboxId)
+                if (timeout == null) {
+                    sandboxService.resumeSandbox(sandboxId)
+                } else {
+                    sandboxService.resumeSandbox(sandboxId, timeout)
+                }
                 InitializationResult.ExistingSandbox(sandboxId)
             }
         }
@@ -909,6 +916,11 @@ class Sandbox internal constructor(
          * See [Sandbox.checkReady] for custom health-check timeout limits.
          */
         fun connectTimeout(timeout: Duration): Connector {
+            if (timeout.isNegative || timeout.isZero) {
+                throw InvalidArgumentException(
+                    message = "Connect timeout must be positive, got: $timeout",
+                )
+            }
             this.connectTimeout = timeout
             return this
         }
@@ -917,6 +929,11 @@ class Sandbox internal constructor(
          * Sets the polling interval used while waiting for readiness after connecting.
          */
         fun healthCheckPollingInterval(pollingInterval: Duration): Connector {
+            if (pollingInterval.isNegative || pollingInterval.isZero) {
+                throw InvalidArgumentException(
+                    message = "Ready polling interval must be positive, got: $pollingInterval",
+                )
+            }
             this.healthCheckPollingInterval = pollingInterval
             return this
         }
@@ -924,6 +941,7 @@ class Sandbox internal constructor(
         /**
          * Skip health checks; required endpoints are still resolved.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Connector {
             this.skipHealthCheck = skip
             return this
@@ -1126,6 +1144,7 @@ class Sandbox internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun rootfsSnapshot(
             snapshotId: String,
             limits: Map<String, String> = emptyMap(),
@@ -1546,6 +1565,7 @@ class Sandbox internal constructor(
         /**
          * Skip readiness/health check during [build]. The returned sandbox may not be ready yet.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Builder {
             this.skipHealthCheck = skip
             return this
@@ -1678,6 +1698,7 @@ class Sandbox internal constructor(
          * Max time to wait for the sandbox to become ready after resuming
          */
         private var resumeTimeout: Duration = Duration.ofSeconds(30)
+        private var timeout: Duration? = null
 
         /**
          * Polling interval for readiness/health check while waiting for resume
@@ -1719,11 +1740,22 @@ class Sandbox internal constructor(
             return this
         }
 
+        /** Set the new Fast Sandbox lifetime, separate from [resumeTimeout]. */
+        fun timeout(timeout: Duration): Resumer {
+            this.timeout = timeout
+            return this
+        }
+
         /**
          * Total budget for endpoint publication and health checks after resuming.
          * See [Sandbox.checkReady] for custom health-check timeout limits.
          */
         fun resumeTimeout(timeout: Duration): Resumer {
+            if (timeout.isNegative || timeout.isZero) {
+                throw InvalidArgumentException(
+                    message = "Resume timeout must be positive, got: $timeout",
+                )
+            }
             this.resumeTimeout = timeout
             return this
         }
@@ -1732,6 +1764,11 @@ class Sandbox internal constructor(
          * Sets the polling interval used while waiting for readiness after resuming.
          */
         fun healthCheckPollingInterval(pollingInterval: Duration): Resumer {
+            if (pollingInterval.isNegative || pollingInterval.isZero) {
+                throw InvalidArgumentException(
+                    message = "Ready polling interval must be positive, got: $pollingInterval",
+                )
+            }
             this.healthCheckPollingInterval = pollingInterval
             return this
         }
@@ -1739,6 +1776,7 @@ class Sandbox internal constructor(
         /**
          * Skip health checks; required endpoints are still resolved.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): Resumer {
             this.skipHealthCheck = skip
             return this
@@ -1762,6 +1800,7 @@ class Sandbox internal constructor(
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 resumeTimeout = resumeTimeout,
+                timeout = timeout,
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 skipHealthCheck = skipHealthCheck,
             )
@@ -1771,10 +1810,14 @@ class Sandbox internal constructor(
     /**
      * Fluent launcher for creating sandbox instances from fsb golden-image templates.
      *
-     * Template mode fixes the workload shape on the server: only metadata,
-     * network policy and extensions may accompany the template id. Workload-shaping
-     * options (image, entrypoint, env, resources, volumes, platform, lifecycle,
-     * credential proxy) are not available, and the sandbox [timeout] is required.
+     * Template mode fixes the workload shape on the server. Metadata, network policy,
+     * extensions, idle policy and env may accompany the template id. Without env or
+     * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates remain
+     * compatible with legacy pools. Passing env requires that opt-in extension on a
+     * runtime-init-capable pool. Env applies only to new standard commands and bash/PTY
+     * sessions; it does not restart the entrypoint or change running processes.
+     * Workload-shaping options (image, entrypoint, resources, volumes, platform,
+     * lifecycle hooks, credential proxy) are not available, and [timeout] is required.
      *
      * ## Basic Usage
      *
@@ -1790,6 +1833,8 @@ class Sandbox internal constructor(
          * Template ID to create the sandbox from
          */
         private var templateId: String? = null
+
+        private val env = mutableMapOf<String, String>()
 
         /**
          * Metadata
@@ -1852,6 +1897,32 @@ class Sandbox internal constructor(
                 )
             }
             this.templateId = templateId
+            return this
+        }
+
+        /** Env affects only new commands/sessions without restarting the entrypoint. */
+        fun env(
+            key: String,
+            value: String,
+        ): TemplateLauncher {
+            if (key.isBlank()) {
+                throw InvalidArgumentException(
+                    message = "Environment variable key cannot be blank",
+                )
+            }
+            env[key] = value
+            return this
+        }
+
+        /** Adds environment variables with the same runtime-init semantics as [env]. */
+        fun env(env: Map<String, String>): TemplateLauncher {
+            this.env.putAll(env)
+            return this
+        }
+
+        /** Configures environment variables with the same runtime-init semantics as [env]. */
+        fun env(configure: MutableMap<String, String>.() -> Unit): TemplateLauncher {
+            env.configure()
             return this
         }
 
@@ -2015,6 +2086,7 @@ class Sandbox internal constructor(
         /**
          * Skip readiness/health check during [create]. The returned sandbox may not be ready yet.
          */
+        @JvmOverloads
         fun skipHealthCheck(skip: Boolean = true): TemplateLauncher {
             this.skipHealthCheck = skip
             return this
@@ -2051,6 +2123,7 @@ class Sandbox internal constructor(
                 networkPolicy = networkPolicy,
                 extensions = extensions,
                 idlePolicy = idlePolicy,
+                env = env,
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 healthCheckPollingInterval = healthCheckPollingInterval,

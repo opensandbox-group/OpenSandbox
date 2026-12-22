@@ -466,6 +466,14 @@ spec:
 
         assert exc_info.value.status == 500
 
+    def test_delete_workload_returns_deleted_object(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        workload = {"metadata": {"name": "sandbox-test-id"}}
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.delete_workload("test-id", "test-ns") is workload
+        assert mock_k8s_client.delete_custom_object.call_args.kwargs["name"] == "sandbox-test-id"
+
     def test_update_expiration_patches_spec(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {"metadata": {"name": "sandbox-test-id"}}
@@ -1113,6 +1121,18 @@ spec:
         mock_k8s_client.get_custom_object.return_value = getattr(self, workload_builder)()
 
         with pytest.raises(ValueError, match=expected_match):
+            provider.pause_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+
+    def test_pause_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        """A Sandbox being deleted keeps its Ready condition until it is gone."""
+        provider = AgentSandboxProvider(mock_k8s_client)
+        sandbox = self._running_sandbox()
+        sandbox["metadata"]["deletionTimestamp"] = "2026-12-10T10:33:47Z"
+        mock_k8s_client.get_custom_object.return_value = sandbox
+
+        with pytest.raises(ValueError, match="being deleted"):
             provider.pause_sandbox("test-id", "test-ns")
 
         mock_k8s_client.patch_custom_object.assert_not_called()

@@ -15,6 +15,7 @@
 package opensandbox
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -191,3 +192,65 @@ func TestReportSandboxCreateMetricRedirectProtection(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateSandbox_MetricIncludesPostCreateLatencyAndIsRaceFreeOnHeaders(t *testing.T) {
+	t.Setenv(disableMetricsEnv, "0")
+	metricEvents := make(chan sandboxCreateMetricsEvent, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			time.Sleep(80 * time.Millisecond)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":"sbx-dur","status":{"state":"Running"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-dur":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"sbx-dur","status":{"state":"Running"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-dur/endpoints/44772":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"endpoint":"127.0.0.1:44772"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/metrics/events":
+			body, _ := io.ReadAll(r.Body)
+			var evt sandboxCreateMetricsEvent
+			if err := json.Unmarshal(body, &evt); err == nil {
+				metricEvents <- evt
+			}
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	headers := map[string]string{"X-Trace": "init"}
+	cfg := ConnectionConfig{
+		Domain:   server.URL,
+		Protocol: "http",
+		APIKey:   "test-key",
+		Headers:  headers,
+	}
+
+	sb, err := CreateSandbox(rCtx(), cfg, SandboxCreateOptions{
+		Image:           "ubuntu:22.04",
+		SkipHealthCheck: true,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "sbx-dur", sb.ID())
+
+	// Mutate caller map immediately after CreateSandbox returns to verify no race with async metric goroutine.
+	for i := 0; i < 50; i++ {
+		headers[fmt.Sprintf("X-Mut-%d", i)] = "val"
+	}
+
+	select {
+	case evt := <-metricEvents:
+		if evt.CreateDurationMs < 70 {
+			t.Fatalf("expected createDurationMs >= 70ms (including POST /sandboxes latency), got %dms", evt.CreateDurationMs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("did not receive sandbox.create metric event")
+	}
+}
+
+func rCtx() context.Context { return context.Background() }

@@ -67,30 +67,108 @@ type PublishWaiter interface {
 	WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error
 }
 
+// PublishingPodObserver is an optional extension of PublishWaiter that samples Pod liveness
+// right before each CR poll so callers can verify the source Fastlet Pod stays alive for the
+// entire Publishing window without false positives if the Pod is deleted after Published.
+type PublishingPodObserver interface {
+	WaitSandboxPublishedWithObserver(
+		ctx context.Context,
+		sandboxID string,
+		pollInterval time.Duration,
+		probePodAlive func(context.Context) (alive bool, checked bool),
+	) (podPreserved bool, checkedAny bool, err error)
+}
+
 // RolloutTriggerOptions configures cluster rollout disruption operations invoked by rollout-disruption.
 type RolloutTriggerOptions struct {
-	PoolName       string
-	DaemonSetName  string
-	Timeout        time.Duration
-	ColocationHold time.Duration
-	PollInterval   time.Duration
+	PoolName          string
+	DaemonSetName     string
+	DeploymentName    string
+	NodeName          string
+	Timeout           time.Duration
+	ColocationHold    time.Duration
+	BlockedObserve    time.Duration
+	PollInterval      time.Duration
+	RelaxAntiAffinity bool
+	AllowPreDrain     bool
+	OnBeforePatch     func()
+	OnColocationReady func(ctx context.Context, poolName string) error
 }
 
 // RolloutTriggerResult summarizes a completed or timed-out cluster rollout disruption.
 type RolloutTriggerResult struct {
-	Scenario         string   `json:"scenario"`
-	Target           string   `json:"target"`
-	TargetNode       string   `json:"target_node,omitempty"`
-	DurationSeconds  float64  `json:"duration_seconds"`
-	AffectedPods     []string `json:"affected_pods,omitempty"`
-	RolloutCompleted bool     `json:"rollout_completed"`
-	Detail           string   `json:"detail,omitempty"`
+	Scenario                    string    `json:"scenario"`
+	Target                      string    `json:"target"`
+	TargetNode                  string    `json:"target_node,omitempty"`
+	DurationSeconds             float64   `json:"duration_seconds"`
+	AffectedPods                []string  `json:"affected_pods,omitempty"`
+	RolloutCompleted            bool      `json:"rollout_completed"`
+	Detail                      string    `json:"detail,omitempty"`
+	UpgradePhases               []string  `json:"upgrade_phases,omitempty"`
+	FinalUpgradePhase           string    `json:"final_upgrade_phase,omitempty"`
+	SurgeReadySeconds           float64   `json:"surge_ready_seconds,omitempty"`
+	DrainCompleteSeconds        float64   `json:"drain_complete_seconds,omitempty"`
+	PoolFastletPodsUnchanged    *bool     `json:"pool_fastlet_pods_unchanged,omitempty"`
+	PoolRevisionUnchanged       *bool     `json:"pool_revision_unchanged,omitempty"`
+	UnexpectedFastletPodChanges int       `json:"unexpected_fastlet_pod_changes,omitempty"`
+	OldPodsDraining             int       `json:"old_pods_draining,omitempty"`
+	BlockedLivelockDetected     bool      `json:"blocked_livelock_detected,omitempty"`
+	ControllerPatchAt           time.Time `json:"controller_patch_at,omitempty"`
+	ControllerTermAt            time.Time `json:"controller_term_at,omitempty"`
+	ControllerReadyAt           time.Time `json:"controller_ready_at,omitempty"`
+	OldFastletPods              []string  `json:"old_fastlet_pods,omitempty"`
+	NewFastletPods              []string  `json:"new_fastlet_pods,omitempty"`
+	DrainingOldPods             []string  `json:"draining_old_pods,omitempty"`
 }
 
-// RolloutTrigger executes controlled cluster disruption scenarios (SandboxPool rollout,
-// same-node multi-Fastlet co-location, or firecracker-runtime DaemonSet rolling restart).
+// SandboxPlacement identifies which Fastlet Pod and node currently host a Sandbox.
+type SandboxPlacement struct {
+	FastletPodName string
+	FastletPodUID  string
+	NodeName       string
+}
+
+// PoolRolloutSession coordinates a staged ResourceAware SandboxPool rollout so the
+// benchmark can hold survivors on draining old Pods, run Pause/Resume migration, and
+// verify old Pod cleanup before completion.
+type PoolRolloutSession interface {
+	Target() string
+	OldFastletPods() []string
+	WaitDraining(ctx context.Context, timeout time.Duration) (*RolloutTriggerResult, error)
+	OldPodsAlive(ctx context.Context) (int, error)
+	PodAlive(ctx context.Context, podName string) (bool, error)
+	WaitPodsDeleted(ctx context.Context, podNames []string, timeout time.Duration) error
+	WaitCompleted(ctx context.Context, timeout time.Duration) (*RolloutTriggerResult, error)
+	Finish(rollback bool) error
+}
+
+// NodeDrainSession coordinates a real Kubernetes node maintenance cordon + drain cycle
+// (cordon node -> caller migrates/pauses survivors -> graceful Fastlet Pod eviction with
+// SIGTERM -> verify zero scheduling on drained node -> uncordon & wait for Fastlet restore).
+type NodeDrainSession interface {
+	TargetNode() string
+	FastletPods() []string
+	PodAlive(ctx context.Context, podName string) (bool, error)
+	EvictFastletPods(ctx context.Context, timeout time.Duration) error
+	Finish(ctx context.Context) error
+}
+
+// RolloutTrigger executes controlled cluster disruption scenarios (controller-only rollout,
+// SandboxPool rollout / blocked observation, same-node multi-Fastlet co-location, or
+// firecracker-runtime DaemonSet rolling restart).
 type RolloutTrigger interface {
 	TriggerRollout(ctx context.Context, scenario string, opts RolloutTriggerOptions) (*RolloutTriggerResult, error)
+}
+
+// StagedPoolRolloutTrigger is an optional extension implemented by cluster RolloutTriggers
+// that support staged SandboxPool rollout observation, node drain, and sandbox Fastlet placement lookups.
+type StagedPoolRolloutTrigger interface {
+	PreparePoolRolloutTarget(ctx context.Context, opts RolloutTriggerOptions) (poolName string, isTemp bool, cleanup func() error, err error)
+	PrepareColocationNode(ctx context.Context, poolName, nodeName string) (restore func() error, err error)
+	PoolFastletPods(ctx context.Context, poolName string) ([]string, error)
+	BeginPoolRollout(ctx context.Context, opts RolloutTriggerOptions) (PoolRolloutSession, error)
+	BeginNodeDrain(ctx context.Context, poolName, nodeName string) (NodeDrainSession, error)
+	SandboxPlacement(ctx context.Context, sandboxID string) (*SandboxPlacement, error)
 }
 
 // MetricsSnapshotter captures before/after white-box OverlayBD and Prometheus metric deltas.
@@ -111,7 +189,9 @@ type StepTelemetrySnapshot struct {
 	SReclaimableMiB        float64            `json:"sreclaimable_mib,omitempty"`
 	SUnreclaimMiB          float64            `json:"sunreclaim_mib,omitempty"`
 	FCPIDCount             int                `json:"fc_pid_count,omitempty"`
+	FCPssTotalMiB          float64            `json:"fc_pss_total_mib,omitempty"`
 	FCPssAvgMiB            float64            `json:"fc_pss_avg_mib,omitempty"`
+	FCRssTotalMiB          float64            `json:"fc_rss_total_mib,omitempty"`
 	FCRssAvgMiB            float64            `json:"fc_rss_avg_mib,omitempty"`
 	FastletRSSMiB          float64            `json:"fastlet_rss_mib,omitempty"`
 	EgressRSSMiB           float64            `json:"egress_rss_mib,omitempty"`
@@ -205,26 +285,196 @@ type EgressScaleTelemetry interface {
 	ReadDenyFirstLogs(ctx context.Context, namespace, podName string, since time.Time) ([]EgressDenyFirstTiming, error)
 }
 
+// SoftReclaimPoolConfig configures a temporary single-Fastlet ResourceAware pool.
+type SoftReclaimPoolConfig struct {
+	Mode                  string
+	EnableSoftReclaim     bool
+	TargetBudgetMiB       int
+	MinSlots              int
+	TemplateVCPUs         int
+	TemplateMemoryMiB     int
+	OvercommitMemoryRatio float64
+	FastletImage          string
+	TargetNode            string
+}
+
+// SoftReclaimPoolInfo describes the active temporary SandboxPool and Fastlet Pod.
+type SoftReclaimPoolInfo struct {
+	PoolName, Namespace, FastletPodName, NodeName, KernelVersion, FastletImage string
+	BudgetMiB, SandboxMemoryMiB, MaxSlots                                      int
+	// CollectPromDeltas computes Prometheus metric deltas on this temporary Fastlet Pod
+	// relative to its post-ready baseline; must be called before cleanup deletes the pool.
+	CollectPromDeltas func(ctx context.Context) (map[string]float64, error)
+}
+
+// SoftReclaimMetrics holds point-in-time Fastlet cgroup and L1 reclaim metrics.
+type SoftReclaimMetrics struct {
+	AggregateMemoryMiB, AggregateLimitMiB              float64
+	BalloonInflatedMiB                                 float64
+	ReclaimedBytesBalloon, ReclaimedBytesCgroup        float64
+	GuestOOMEvents, HostOOMEvents, WaitDeflateTimeouts int64
+	MetricsPresent, EffectiveMemory, AdmissionBlocked  bool
+}
+
+// SoftReclaimOps manages single-node isolation, temporary bounded-budget SandboxPools, and Fastlet metrics.
+type SoftReclaimOps interface {
+	PrepareNode(ctx context.Context) (nodeName string, restore func(context.Context) error, err error)
+	CreateTempPool(ctx context.Context, cfg SoftReclaimPoolConfig) (*SoftReclaimPoolInfo, func(context.Context) error, error)
+	ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*SoftReclaimMetrics, error)
+}
+
+// NodeLiveSample exposes cached 2-second single-node host readings from LoadSampler
+// without triggering synchronous per-PID smaps_rollup exec scans.
+type NodeLiveSample struct {
+	NodeName             string  `json:"node_name,omitempty"`
+	CPUUtilPct           float64 `json:"cpu_util_pct,omitempty"`
+	CPUIOWaitPct         float64 `json:"cpu_iowait_pct,omitempty"`
+	Load1m               float64 `json:"load_1m,omitempty"`
+	MemTotalMiB          float64 `json:"mem_total_mib,omitempty"`
+	MemAvailableMiB      float64 `json:"mem_available_mib,omitempty"`
+	SlabMiB              float64 `json:"slab_mib,omitempty"`
+	SUnreclaimMiB        float64 `json:"sunreclaim_mib,omitempty"`
+	CPUPressureSomeAvg10 float64 `json:"cpu_psi_some_avg10,omitempty"`
+	CPUPressureSomeAvg60 float64 `json:"cpu_psi_some_avg60,omitempty"`
+	MemPressureFullAvg10 float64 `json:"mem_psi_full_avg10,omitempty"`
+	MemPressureFullAvg60 float64 `json:"mem_psi_full_avg60,omitempty"`
+	IOPressureFullAvg10  float64 `json:"io_psi_full_avg10,omitempty"`
+	HostOOMKills         int64   `json:"host_oom_kills,omitempty"`
+	PodCgroupOOMKills    int64   `json:"pod_cgroup_oom_kills,omitempty"`
+	StateRootFreeGiB     float64 `json:"stateroot_free_gib,omitempty"`
+	ActiveUblkDevices    int     `json:"active_ublk_devices,omitempty"`
+	FirecrackerPIDCount  int     `json:"firecracker_pid_count,omitempty"`
+}
+
+// DaemonContainerHealth captures live container readiness, restart count, and OOMKilled history.
+type DaemonContainerHealth struct {
+	PodName               string `json:"pod_name"`
+	ContainerName         string `json:"container_name"`
+	Ready                 bool   `json:"ready"`
+	State                 string `json:"state"`
+	RestartCount          int32  `json:"restart_count"`
+	LastTerminationReason string `json:"last_termination_reason,omitempty"`
+	OOMKilled             bool   `json:"oom_killed,omitempty"`
+}
+
+// OOMBlastRadiusSnapshot captures cgroup v2 OOM isolation vs. daemon/host survival on a Fastlet node.
+type OOMBlastRadiusSnapshot struct {
+	Timestamp                time.Time               `json:"timestamp"`
+	NodeName                 string                  `json:"node_name"`
+	NodeReady                bool                    `json:"node_ready"`
+	NodeMemoryPressure       bool                    `json:"node_memory_pressure"`
+	FastletPodName           string                  `json:"fastlet_pod_name"`
+	FastletPodPhase          string                  `json:"fastlet_pod_phase"`
+	FastletPodReady          bool                    `json:"fastlet_pod_ready"`
+	RuntimePodName           string                  `json:"runtime_pod_name,omitempty"`
+	RuntimePodReady          bool                    `json:"runtime_pod_ready"`
+	Containers               []DaemonContainerHealth `json:"containers,omitempty"`
+	TotalRestarts            int32                   `json:"total_restarts"`
+	AnyContainerOOMKilled    bool                    `json:"any_container_oom_killed"`
+	SandboxCgroupMemMiB      float64                 `json:"sandbox_cgroup_mem_mib,omitempty"`
+	SandboxCgroupLimitMiB    float64                 `json:"sandbox_cgroup_limit_mib,omitempty"`
+	SandboxCgroupMaxEvents   int64                   `json:"sandbox_cgroup_max_events,omitempty"`
+	SandboxCgroupOOMEvents   int64                   `json:"sandbox_cgroup_oom_events"`
+	SandboxCgroupOOMKills    int64                   `json:"sandbox_cgroup_oom_kills"`
+	SiblingContainerOOMKills int64                   `json:"sibling_container_oom_kills"`
+	PodOuterLocalOOMKills    int64                   `json:"pod_outer_local_oom_kills"`
+	HostVmstatOOMKills       int64                   `json:"host_vmstat_oom_kills"`
+	HostMemTotalMiB          float64                 `json:"host_mem_total_mib,omitempty"`
+	HostMemAvailableMiB      float64                 `json:"host_mem_available_mib,omitempty"`
+	CgroupProbeSucceeded     bool                    `json:"cgroup_probe_succeeded"`
+	Warnings                 []string                `json:"warnings,omitempty"`
+}
+
+// AllHealthy reports whether the host node, Fastlet Pod (fastlet/egress/fastlet-proxy), and
+// firecracker-runtime Pod (firecracker-agent/overlaybd-ublkd/janitor) are all present and Ready.
+// Pre-existing container restart/OOM history in LastTerminationState is evaluated as a delta
+// against a baseline snapshot via ContainerDelta.
+func (s *OOMBlastRadiusSnapshot) AllHealthy() bool {
+	if s == nil {
+		return false
+	}
+	if !s.NodeReady || s.NodeMemoryPressure || !s.FastletPodReady {
+		return false
+	}
+	if s.RuntimePodName == "" || !s.RuntimePodReady {
+		return false
+	}
+	for _, c := range s.Containers {
+		if !c.Ready || c.State != "running" {
+			return false
+		}
+	}
+	return true
+}
+
+// ContainerDelta compares container restart counts and OOMKilled states against base so
+// pre-existing LastTerminationState OOM history on long-lived DaemonSet pods does not
+// false-fail clean runs while any new restart, new OOM kill, or runtime Pod replacement is caught.
+func (s *OOMBlastRadiusSnapshot) ContainerDelta(base *OOMBlastRadiusSnapshot) (restarts int32, newOOMKilled bool, runtimePodReplaced bool) {
+	if s == nil {
+		return 0, false, false
+	}
+	if base != nil && base.RuntimePodName != "" && s.RuntimePodName != "" && s.RuntimePodName != base.RuntimePodName {
+		runtimePodReplaced = true
+	}
+	type ctrKey struct{ pod, ctr string }
+	baseByKey := make(map[ctrKey]DaemonContainerHealth)
+	if base != nil {
+		for _, c := range base.Containers {
+			baseByKey[ctrKey{c.PodName, c.ContainerName}] = c
+		}
+	}
+	for _, c := range s.Containers {
+		if base == nil {
+			restarts += c.RestartCount
+			if c.OOMKilled {
+				newOOMKilled = true
+			}
+			continue
+		}
+		bc, existed := baseByKey[ctrKey{c.PodName, c.ContainerName}]
+		if !existed {
+			restarts += c.RestartCount
+			if c.OOMKilled {
+				newOOMKilled = true
+			}
+			continue
+		}
+		var delta int32
+		if c.RestartCount > bc.RestartCount {
+			delta = c.RestartCount - bc.RestartCount
+			restarts += delta
+		}
+		if c.OOMKilled && (c.State == "terminated" || delta > 0 || !bc.OOMKilled) {
+			newOOMKilled = true
+		}
+	}
+	return restarts, newOOMKilled, runtimePodReplaced
+}
+
 // BenchHooks carries optional cluster-level hooks injected by the worker/integrator.
 // All fields are optional; suites degrade gracefully or report when a hook is absent.
 type BenchHooks struct {
-	CacheEvictor           CacheEvictor
-	NodeIsolator           NodeIsolator
-	NodeResolver           NodeResolver
-	PublishWaiter          PublishWaiter
-	RolloutTrigger         RolloutTrigger
-	MetricsSnapshotter     MetricsSnapshotter
-	SoakLoadSampler        SoakLoadSampler
-	StepTelemetrySampler   StepTelemetrySampler
-	EgressScaleTelemetry   EgressScaleTelemetry
-	ActiveSandboxReporter  func(count int)
-	SoakNodeMemoryMiB      int
-	SoakNodeMemorySource   string
-	RequireNodeMemory      bool
-	WakeResumeCounter      func(ctx context.Context) (int64, error)
-	WaitForPoolReplenished func(ctx context.Context) error
-	TemplateID             string
-	EgressEchoHost         string
+	CacheEvictor            CacheEvictor
+	NodeIsolator            NodeIsolator
+	NodeResolver            NodeResolver
+	PublishWaiter           PublishWaiter
+	RolloutTrigger          RolloutTrigger
+	MetricsSnapshotter      MetricsSnapshotter
+	SoakLoadSampler         SoakLoadSampler
+	StepTelemetrySampler    StepTelemetrySampler
+	EgressScaleTelemetry    EgressScaleTelemetry
+	SoftReclaimOps          SoftReclaimOps
+	OOMBlastRadiusInspector func(ctx context.Context, fastletNS, fastletPodName, nodeName string) (*OOMBlastRadiusSnapshot, error)
+	NodeLiveSampler         func(nodeName string) (NodeLiveSample, bool)
+	ActiveSandboxReporter   func(count int)
+	SoakNodeMemoryMiB       int
+	SoakNodeMemorySource    string
+	RequireNodeMemory       bool
+	WakeResumeCounter       func(ctx context.Context) (int64, error)
+	WaitForPoolReplenished  func(ctx context.Context) error
+	TemplateID              string
+	EgressEchoHost          string
 }
 
 type benchHooksContextKey struct{}
@@ -285,6 +535,15 @@ func resolveHooks(ctx context.Context, cfg suiteConfig) BenchHooks {
 	}
 	if cfg.hooks.EgressScaleTelemetry != nil {
 		merged.EgressScaleTelemetry = cfg.hooks.EgressScaleTelemetry
+	}
+	if cfg.hooks.SoftReclaimOps != nil {
+		merged.SoftReclaimOps = cfg.hooks.SoftReclaimOps
+	}
+	if cfg.hooks.OOMBlastRadiusInspector != nil {
+		merged.OOMBlastRadiusInspector = cfg.hooks.OOMBlastRadiusInspector
+	}
+	if cfg.hooks.NodeLiveSampler != nil {
+		merged.NodeLiveSampler = cfg.hooks.NodeLiveSampler
 	}
 	if cfg.hooks.ActiveSandboxReporter != nil {
 		merged.ActiveSandboxReporter = cfg.hooks.ActiveSandboxReporter
@@ -376,6 +635,8 @@ type CreateOptions struct {
 	ResourceLimits        opensandbox.ResourceLimits
 	Metadata              map[string]string
 	Extensions            map[string]string
+	NetworkPolicy         *opensandbox.NetworkPolicy
+	CredentialProxy       *opensandbox.CredentialProxyConfig
 	ReadinessPollInterval time.Duration
 	ReadyTimeout          time.Duration
 	FirstExecCommand      string
@@ -578,9 +839,11 @@ func (c *BenchClient) CreateSandbox(ctx context.Context, opts CreateOptions) (*C
 	}
 
 	req := opensandbox.CreateSandboxRequest{
-		Timeout:    &timeoutSec,
-		Metadata:   opts.Metadata,
-		Extensions: opts.Extensions,
+		Timeout:         &timeoutSec,
+		Metadata:        opts.Metadata,
+		Extensions:      opts.Extensions,
+		NetworkPolicy:   opts.NetworkPolicy,
+		CredentialProxy: opts.CredentialProxy,
 	}
 	if opts.SnapshotID != "" {
 		req.SnapshotID = opts.SnapshotID

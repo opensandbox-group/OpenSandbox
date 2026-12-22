@@ -52,7 +52,9 @@ export default withMermaid(defineConfig({
   cleanUrls: true,
   lastUpdated: true,
   base: process.env.DOCS_BASE || "/",
-  ignoreDeadLinks: [/^https?:\/\/localhost/],
+  // Archived benchmark chart bundles (/benchmarks/release-*) are rendered
+  // into dist/ after `vitepress build` by `opensandbox-bench plot`.
+  ignoreDeadLinks: [/^https?:\/\/localhost/, /^\/benchmarks\/release-/],
   // Release notes (docs/releases/*) are GitHub Release bodies referenced
   // verbatim by the umbrella release workflow — not docs-site pages.
   srcExclude: ["README.md", "releases/**"],
@@ -87,6 +89,7 @@ export default withMermaid(defineConfig({
           { text: "API Specs", link: "/api/" },
           { text: "CLI", link: "/cli/" },
           { text: "Deployment", link: "/deployment/" },
+          { text: "Benchmarks", link: "/benchmarks/" },
           { text: "Migration Guides", link: "/reference/helm-chart-restructure-migration" },
         ],
       },
@@ -227,6 +230,7 @@ export default withMermaid(defineConfig({
             { text: "OCI Templates", link: "/guides/oci-templates" },
             { text: "Lifecycle Hooks", link: "/guides/lifecycle-hooks" },
             { text: "Client Pool", link: "/guides/client-pool" },
+            { text: "Sandbox Extensions", link: "/guides/sandbox-extensions" },
           ],
         },
         {
@@ -234,6 +238,7 @@ export default withMermaid(defineConfig({
           collapsed: false,
           items: [
             { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
+            { text: "Filesystem Watch", link: "/guides/filesystem-watch" },
             {
               text: "In-Sandbox Privilege Reduction",
               link: "/guides/privilege-reduction",
@@ -281,6 +286,10 @@ export default withMermaid(defineConfig({
               link: "/guides/resource-aware-scheduling",
             },
             {
+              text: "Soft Memory Reclamation",
+              link: "/guides/soft-memory-reclamation",
+            },
+            {
               text: "Pod Provision Failure Recovery",
               link: "/guides/pod-recovery",
             },
@@ -320,6 +329,15 @@ export default withMermaid(defineConfig({
       ],
 
       "/cli/": sdkSidebar,
+
+      "/benchmarks/": [
+        {
+          text: "Benchmarks",
+          items: [
+            { text: "Overview & Baselines", link: "/benchmarks/" },
+          ],
+        },
+      ],
 
       "/examples/": [
         {

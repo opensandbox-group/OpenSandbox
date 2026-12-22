@@ -42,6 +42,10 @@ def _build_k8s_api_error(action: str, exc: Exception) -> HTTPException:
 
 
 def _is_not_found_error(exc: Exception) -> bool:
+    from kubernetes.client import ApiException
+
+    if isinstance(exc, ApiException):
+        return getattr(exc, "status", None) == 404
     return "not found" in str(exc).lower()
 
 

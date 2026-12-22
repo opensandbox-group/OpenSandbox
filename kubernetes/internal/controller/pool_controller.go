@@ -108,6 +108,8 @@ type PoolReconciler struct {
 	Recorder   record.EventRecorder
 	Allocator  Allocator
 	RestConfig *rest.Config
+
+	scaleOwners sync.Map // namespace/name -> Pool UID owning the scale expectations
 }
 
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=pools,verbs=get;list;watch;create;update;patch;delete
@@ -139,7 +141,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 
 			// Pool resource is confirmed absent from the API server.
 			controllerKey := req.NamespacedName.String()
-			poolScaleExpectations.DeleteExpectations(controllerKey)
+			r.forgetPoolScale(controllerKey)
 			r.Allocator.ClearPoolAllocation(ctx, req.Namespace, req.Name)
 			cleanupComplete, cleanupErr := r.cleanupTerminatingSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, "")
 			if cleanupErr != nil {
@@ -165,7 +167,7 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		}
 
 		controllerKey := controllerutils.GetControllerKey(pool)
-		poolScaleExpectations.DeleteExpectations(controllerKey)
+		r.forgetPoolScale(controllerKey)
 		r.Allocator.ClearPoolAllocation(ctx, req.Namespace, req.Name)
 		cleanupComplete, cleanupErr := r.cleanupTerminatingSandboxesForUnavailablePool(ctx, req.Namespace, req.Name, pool.UID)
 		if cleanupErr != nil {
@@ -178,6 +180,13 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		return ctrl.Result{}, nil
 	}
 
+	controllerKey := controllerutils.GetControllerKey(pool)
+	// The workqueue serializes reconciles for a key, but can coalesce deletion
+	// and recreation so the old UID's pending creates are never observed.
+	if owner, seen := r.scaleOwners.Swap(controllerKey, pool.UID); seen && owner != pool.UID {
+		poolScaleExpectations.DeleteExpectations(controllerKey)
+	}
+
 	podList := &corev1.PodList{}
 	if err := r.List(ctx, podList, &client.ListOptions{
 		Namespace:     pool.Namespace,
@@ -186,7 +195,6 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		log.Error(err, "Failed to list pods")
 		return reconcile.Result{}, err
 	}
-	controllerKey := controllerutils.GetControllerKey(pool)
 	podNames := make(map[string]struct{}, len(podList.Items))
 	pods := make([]*corev1.Pod, 0, len(podList.Items))
 	for i := range podList.Items {
@@ -217,6 +225,11 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 	}
 	log.Info("Pool reconcile", "pool", pool.Name, "pods", len(pods), "batchSandboxes", len(batchSandboxes))
 	return r.reconcilePool(ctx, pool, batchSandboxes, pods, int32(len(podList.Items)))
+}
+
+func (r *PoolReconciler) forgetPoolScale(controllerKey string) {
+	r.scaleOwners.Delete(controllerKey)
+	poolScaleExpectations.DeleteExpectations(controllerKey)
 }
 
 func observeDeletedPods(controllerKey string, existingPodNames map[string]struct{}) {
@@ -620,6 +633,16 @@ func (r *PoolReconciler) calculateRevision(pool *sandboxv1alpha1.Pool) (string, 
 	return hex.EncodeToString(revision[:8]), nil
 }
 
+func shouldReconcilePoolUpdate(e event.UpdateEvent) bool {
+	if e.ObjectOld == nil || e.ObjectNew == nil {
+		return false
+	}
+	// An informer can deliver a same-name replacement as a single update.
+	// Both Pools may still be at generation one.
+	return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
+		e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration()
+}
+
 // shouldReconcilePoolForBatchSandboxUpdate filters updates that affect pool allocation.
 func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
 	oldObj, okOld := e.ObjectOld.(*sandboxv1alpha1.BatchSandbox)
@@ -727,7 +750,7 @@ func (r *PoolReconciler) SetupWithManager(mgr ctrl.Manager, maxConcurrentReconci
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sandboxv1alpha1.Pool{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&sandboxv1alpha1.Pool{}, builder.WithPredicates(predicate.Funcs{UpdateFunc: shouldReconcilePoolUpdate})).
 		Owns(&corev1.Pod{}).
 		Watches(
 			&sandboxv1alpha1.BatchSandbox{},

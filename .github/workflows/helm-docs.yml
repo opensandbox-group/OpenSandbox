@@ -68,6 +68,86 @@ jobs:
             grep -Fq -- "$argument" <<<"$legacy_rendered"
           done
 
+      - name: Verify fast-sandbox runtime.volumeStore matrices and legacy values
+        run: |
+          set -euo pipefail
+          default_rendered="$(helm template fast-sandbox manifests/charts/fast-sandbox)"
+          for forbidden in \
+            "volumeStore:" \
+            "FAST_SANDBOX_VOLUME_DELIVERY_MODE" \
+            "--volume-mount-path=" \
+            "name: volume-store"; do
+            if grep -Fq -- "$forbidden" <<<"$default_rendered"; then
+              echo "::error::Unexpected volumeStore output '$forbidden' with runtime.volumeStore.enabled=false"
+              exit 1
+            fi
+          done
+
+          # `helm upgrade --reuse-values` from a release without the volumeStore subtree.
+          helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore=null >/dev/null
+
+          # hostPath mode (driver=auto and driver=juicefs).
+          hostpath_auto="$(helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore.enabled=true \
+            --set runtime.volumeStore.driver=auto)"
+          for expected in \
+            "volumeStore:" \
+            "mountPath: /var/lib/fast-sandbox/volumes" \
+            "driver: auto" \
+            "minMemory: 2GiB" \
+            "name: FAST_SANDBOX_VOLUME_DELIVERY_MODE" \
+            'value: "hostpath"' \
+            "--volume-mount-path=/var/lib/fast-sandbox/volumes" \
+            "--volume-driver=auto" \
+            "--volume-delivery-mode=hostpath" \
+            "mountPropagation: HostToContainer"; do
+            grep -Fq -- "$expected" <<<"$hostpath_auto"
+          done
+          if [ "$(grep -cF -- "mountPropagation: HostToContainer" <<<"$hostpath_auto")" -ne 2 ]; then
+            echo "::error::Expected HostToContainer on both firecracker-agent and janitor"
+            exit 1
+          fi
+
+          hostpath_juicefs="$(helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore.enabled=true \
+            --set runtime.volumeStore.driver=juicefs)"
+          grep -Fq -- "driver: juicefs" <<<"$hostpath_juicefs"
+          grep -Fq -- "minMemory: 6GiB" <<<"$hostpath_juicefs"
+
+          # Kernel-CSI PVC mode (existingClaim + driver=nfs4).
+          csi_pvc="$(helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore.enabled=true \
+            --set runtime.volumeStore.existingClaim=fsb-nas-rwx \
+            --set runtime.volumeStore.driver=nfs4)"
+          for expected in \
+            "driver: nfs4" \
+            "minMemory: 2GiB" \
+            'value: "csi-pvc"' \
+            "--volume-mount-path=/var/lib/fast-sandbox/volumes" \
+            "--volume-driver=nfs4" \
+            "--volume-delivery-mode=csi-pvc" \
+            'claimName: "fsb-nas-rwx"'; do
+            grep -Fq -- "$expected" <<<"$csi_pvc"
+          done
+          if grep -Fq -- "mountPropagation: HostToContainer" <<<"$csi_pvc"; then
+            echo "::error::csi-pvc mode must not set HostToContainer propagation"
+            exit 1
+          fi
+
+          # Invalid configurations fail template rendering cleanly.
+          for invalid_args in \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.mountPath=" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=s3fs" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=nfs4 --set runtime.volumeStore.allowRootDevice=true" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=juicefs --set runtime.volumeStore.existingClaim=fsb-jfs-rwx"; do
+            # shellcheck disable=SC2086
+            if helm template fast-sandbox manifests/charts/fast-sandbox $invalid_args >/dev/null 2>&1; then
+              echo "::error::Expected invalid volumeStore args to fail: $invalid_args"
+              exit 1
+            fi
+          done
+
       - name: Verify ingress-gateway renew-intent arguments and legacy values
         run: |
           set -euo pipefail
@@ -135,6 +215,72 @@ jobs:
             echo "::error::Unexpected system:unauthenticated subject rendered with fast-sandbox.enabled=true"
             exit 1
           fi
+
+      - name: Verify server RBAC scoping and ingress configToml collision checks
+        run: |
+          set -euo pipefail
+          default_server="$(helm template opensandbox-server manifests/charts/server)"
+          grep -Fq -- 'apiGroups: ["agents.x-k8s.io"]' <<<"$default_server"
+          grep -Fq -- 'resources: ["serviceaccounts/token"]' <<<"$default_server"
+          grep -A1 -F -- 'resources: ["pods"]' <<<"$default_server" | grep -Fq -- '"patch"'
+
+          custom_sa_server="$(helm template opensandbox-server manifests/charts/server --set fullnameOverride=custom-osb-server)"
+          grep -Fq -- 'resourceNames: ["custom-osb-server"]' <<<"$custom_sa_server"
+          grep -A1 -F -- 'name: OPENSANDBOX_FASTPATH_CALLER_SA' <<<"$custom_sa_server" | grep -Fq -- 'value: "custom-osb-server"'
+
+          # `helm upgrade --reuse-values` from a release without the rbac subtree.
+          helm template opensandbox-server manifests/charts/server --set rbac=null >/dev/null
+
+          namespaced_server="$(helm template opensandbox-server manifests/charts/server --set rbac.clusterScoped=false)"
+          if grep -Eq '^kind: ClusterRole(Binding)?$' <<<"$namespaced_server"; then
+            echo "::error::ClusterRole/ClusterRoleBinding must not render when rbac.clusterScoped=false"
+            exit 1
+          fi
+          grep -Eq '^  namespace: opensandbox$' <<<"$namespaced_server"
+
+          single_quote_toml=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n  [ kubernetes ] # indented header\n  namespace = \'tenant-single-quote\' # trailing comment\n\n[other]\nnamespace = "ignored-other-section"\n'
+          single_quote_rendered="$(helm template opensandbox-server manifests/charts/server \
+            --set rbac.clusterScoped=false \
+            --set-string "configToml=${single_quote_toml}")"
+          grep -Eq '^  namespace: tenant-single-quote$' <<<"$single_quote_rendered"
+          if grep -Eq '^  namespace: ignored-other-section$' <<<"$single_quote_rendered"; then
+            echo "::error::Namespace from non-[kubernetes] table leaked into RBAC Role"
+            exit 1
+          fi
+
+          dotted_ns_toml=$'kubernetes.namespace = \'tenant-dotted\'\n[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n'
+          dotted_ns_rendered="$(helm template opensandbox-server manifests/charts/server \
+            --set rbac.clusterScoped=false \
+            --set-string "configToml=${dotted_ns_toml}")"
+          grep -Eq '^  namespace: tenant-dotted$' <<<"$dotted_ns_rendered"
+
+          omitted_ns_toml=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n'
+          omitted_ns_rendered="$(helm template opensandbox-server manifests/charts/server \
+            --set rbac.clusterScoped=false \
+            --set-string "configToml=${omitted_ns_toml}")"
+          grep -Eq '^  namespace: default$' <<<"$omitted_ns_rendered"
+
+          empty_ns_toml=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n[kubernetes]\nnamespace = ""\n'
+          empty_ns_rendered="$(helm template opensandbox-server manifests/charts/server \
+            --set rbac.clusterScoped=false \
+            --set-string "configToml=${empty_ns_toml}")"
+          grep -Eq '^  namespace: default$' <<<"$empty_ns_rendered"
+
+          toml_with_ingress=$'[runtime]\ntype = "kubernetes"\nexecd_image = "execd:dev"\n\n[ingress]\nmode = "direct"\n'
+          custom_ingress="$(helm template opensandbox-server manifests/charts/server \
+            --set-string "configToml=${toml_with_ingress}")"
+          if [ "$(grep -c '^[[:space:]]*\[ingress\]$' <<<"$custom_ingress")" -ne 1 ]; then
+            echo "::error::Duplicate [ingress] table rendered when configToml already defines [ingress]"
+            exit 1
+          fi
+
+          if collision_err="$(helm template opensandbox-server manifests/charts/server \
+            --set server.gateway.enabled=true \
+            --set-string "configToml=${toml_with_ingress}" 2>&1)"; then
+            echo "::error::Expected helm template to fail when server.gateway.enabled=true and configToml defines [ingress]"
+            exit 1
+          fi
+          grep -Fq -- 'configToml already defines an [ingress] section' <<<"$collision_err"
 
       - name: Generate chart documentation
         working-directory: manifests

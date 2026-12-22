@@ -41,33 +41,19 @@
 set -euxo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SERVER_PID=""
+source "${REPO_ROOT}/scripts/common/docker-e2e-server.sh"
 
 cleanup() {
-  if [ -n "${SERVER_PID}" ]; then
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-  fi
+  e2e_stop_server || true
 }
 trap cleanup EXIT
 
 run_server() {
-  cd server
-  export OPENSANDBOX_INSECURE_SERVER=YES
-  uv sync
-  uv run python -m opensandbox_server.main > server.log 2>&1 &
-  SERVER_PID=$!
-  cd "${REPO_ROOT}"
-  sleep 10
+  e2e_start_server
 }
 
 stop_server() {
-  if [ -n "${SERVER_PID}" ]; then
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
-    SERVER_PID=""
-    sleep 2
-  fi
+  e2e_stop_server
 }
 
 run_pytest() {

@@ -76,6 +76,71 @@ func TestGetMetricsReturnsPublishedSampleDuringNextCPUWindow(t *testing.T) {
 	})
 }
 
+func TestGetMetricsWaitsForInitialSnapshot(t *testing.T) {
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "wait-test"})
+	t.Cleanup(func() { binding.Apply(previous) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := resources.StartSampler(ctx)
+		defer func() {
+			cancel()
+			<-done
+		}()
+		_, ok := resources.Latest()
+		require.False(t, ok, "cold allocation must not have a snapshot yet")
+
+		ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+		start := time.Now()
+		ctrl.GetMetrics()
+		elapsed := time.Since(start)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Greater(t, elapsed, time.Duration(0))
+		assert.Less(t, elapsed, metricSnapshotWaitTimeout)
+
+		var metrics model.Metrics
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &metrics))
+		assert.Greater(t, metrics.CpuCount, 0.0)
+		assert.Greater(t, metrics.MemTotalMiB, 0.0)
+	})
+}
+
+func TestGetMetricsDoesNotWaitAfterAccessChange(t *testing.T) {
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "original"})
+	t.Cleanup(func() { binding.Apply(previous) })
+
+	ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return resources.Snapshot{}, false }
+	waitCalled := false
+	ctrl.waitSnapshot = func(context.Context) error {
+		waitCalled = true
+		return nil
+	}
+
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "new"})
+	ctrl.GetMetrics()
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.False(t, waitCalled, "must not wait once request admission is invalidated")
+}
+
+func TestGetMetricsWaitFailureReturns500(t *testing.T) {
+	ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return resources.Snapshot{}, false }
+	waitCalled := false
+	ctrl.waitSnapshot = func(ctx context.Context) error {
+		waitCalled = true
+		_, hasDeadline := ctx.Deadline()
+		assert.True(t, hasDeadline, "wait must be bounded by a deadline")
+		return context.DeadlineExceeded
+	}
+	ctrl.GetMetrics()
+	require.True(t, waitCalled)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	var response model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, model.ErrorCodeRuntimeError, response.Code)
+	assert.Equal(t, "error reading runtime metrics. resource snapshot unavailable", response.Message)
+}
+
 func TestGetMetricsUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -91,6 +156,7 @@ func TestGetMetricsUnavailable(t *testing.T) {
 			ctrl, w := setupMetricController(http.MethodGet, "/metrics")
 			tc.sample.Revision = binding.CurrentSnapshot()
 			ctrl.readSnapshot = func() (resources.Snapshot, bool) { return tc.sample, tc.ok }
+			ctrl.waitSnapshot = nil
 			ctrl.GetMetrics()
 			require.Equal(t, http.StatusInternalServerError, w.Code)
 			var response model.ErrorResponse
@@ -134,11 +200,13 @@ func TestWatchMetricsHeaders(t *testing.T) {
 
 func TestMetricSerialization(t *testing.T) {
 	metrics := &model.Metrics{
-		CpuCount:    4,
-		CpuUsedPct:  25.5,
-		MemTotalMiB: 8192,
-		MemUsedMiB:  4096,
-		Timestamp:   time.Now().UnixMilli(),
+		CpuCount:             4,
+		CpuUsedPct:           25.5,
+		MemTotalMiB:          8192,
+		MemUsedMiB:           4096,
+		Timestamp:            time.Now().UnixMilli(),
+		CPUSomePressureAvg10: new(0.0),
+		IOFullPressureAvg10:  new(7.25),
 	}
 
 	// Serialize under the JSON keys defined by the model tags so that
@@ -152,6 +220,9 @@ func TestMetricSerialization(t *testing.T) {
 	assert.Equal(t, float64(8192), decoded["mem_total_mib"])
 	assert.Equal(t, float64(4096), decoded["mem_used_mib"])
 	assert.NotEmpty(t, decoded["timestamp"])
+	assert.Equal(t, 0.0, decoded["cpu_some_pressure_avg10"])
+	assert.NotContains(t, decoded, "mem_full_pressure_avg10")
+	assert.Equal(t, 7.25, decoded["io_full_pressure_avg10"])
 }
 
 func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
@@ -217,13 +288,14 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 		CPUThrottling: resources.CPUThrottling{
 			CPUNrThrottled: new(int64(0)), WorkloadCPUNrThrottled: new(int64(5)), WorkloadCPUThrottledUsec: new(int64(500)),
 		},
+		Pressure: resources.Pressure{CPUSomeAvg10: new(0.0), IOFullAvg10: new(7.25)},
 		Revision: binding.CurrentSnapshot(),
 	}
 	published.Store(&sample)
 	recovered := waitMetricEvent(t, checked)
 	frame := waitMetricEvent(t, frames)
 	assert.InDelta(t, 1, recovered.Sub(failed).Seconds(), 0.4)
-	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345,"cpu_nr_throttled":0,"workload_cpu_nr_throttled":5,"workload_cpu_throttled_usec":500}`, frame.body)
+	require.JSONEq(t, `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":4,"mem_used_mib":0,"timestamp":12345,"cpu_nr_throttled":0,"workload_cpu_nr_throttled":5,"workload_cpu_throttled_usec":500,"cpu_some_pressure_avg10":0,"io_full_pressure_avg10":7.25}`, frame.body)
 	ctrl, recorder := setupMetricController(http.MethodGet, "/metrics")
 	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return sample, true }
 	ctrl.GetMetrics()
@@ -240,6 +312,7 @@ func TestWatchMetricsCadenceRecoveryAndDisconnect(t *testing.T) {
 
 	renewedSample := sample
 	renewedSample.Timestamp = time.UnixMilli(67890)
+	renewedSample.Pressure = resources.Pressure{}
 	renewedSample.Revision = binding.CurrentSnapshot()
 	published.Store(&renewedSample)
 	waitMetricEvent(t, checked)

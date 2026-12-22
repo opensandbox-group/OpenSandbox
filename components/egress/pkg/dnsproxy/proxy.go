@@ -29,20 +29,21 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/events"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/events"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 const (
-	defaultListenAddr      = "127.0.0.1:15353"
-	sandboxHostLocalDomain = "sandbox.host.local"
-	envHostIP              = "HOST_IP"
+	defaultListenAddr      = constants.DefaultDNSProxyListenAddr
+	sandboxHostLocalDomain = constants.SandboxHostLocalDomain
+	envHostIP              = constants.EnvHostIP
 	sandboxHostLocalTTL    = 300
 )
 
@@ -65,14 +66,14 @@ type Proxy struct {
 	shutdownOnce            sync.Once
 
 	// When set, called synchronously for allowed A/AAAA answers; an installation error fails the DNS reply.
-	onResolved func(domain string, ips []nftables.ResolvedIP) error
+	onResolved atomic.Pointer[func(domain string, ips []nftables.ResolvedIP) error]
 
 	// infraDomains maps normalized infra FQDNs to their resolved-IP callback.
 	// These names resolve without sandbox policy evaluation and bypass
 	// onResolved, so their IPs never land in the sandbox allow sets.
 	infraDomains map[string]func(domain string, ips []nftables.ResolvedIP)
 	// Optional: async fan-out for denied lookups (e.g. webhook).
-	blockedBroadcaster *events.Broadcaster
+	blockedBroadcaster atomic.Pointer[events.Broadcaster]
 
 	// queryPolicySelector, when set, resolves the per-query policy (and
 	// per-query resolved-IP callback) from the client's source address. This
@@ -134,7 +135,7 @@ func (p *Proxy) refreshEffectivePolicy() {
 }
 
 func upstreamExchangeTimeoutFromEnv() time.Duration {
-	s := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstreamTimeout))
+	s := config.EnvGet(constants.EnvDNSUpstreamTimeout)
 	if s == "" {
 		return time.Duration(constants.DefaultDNSUpstreamTimeoutSec) * time.Second
 	}
@@ -171,6 +172,7 @@ func (p *Proxy) Start(ctx context.Context) error {
 	for i := 0; i < len(p.servers); i++ {
 		select {
 		case err := <-errCh:
+			_ = p.Shutdown()
 			return fmt.Errorf("dns proxy failed: %w", err)
 		case <-readyCh:
 		}
@@ -249,8 +251,16 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	if len(r.Question) == 0 {
-		p.writeReply(w, r, new(dns.Msg), telemetry.DNSReplyStageMalformed)
+	if r.Opcode != dns.OpcodeQuery {
+		resp := new(dns.Msg)
+		resp.SetRcode(r, dns.RcodeNotImplemented)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageMalformed)
+		return
+	}
+	if len(r.Question) != 1 {
+		resp := new(dns.Msg)
+		resp.SetRcodeFormatError(r)
+		p.writeReply(w, r, resp, telemetry.DNSReplyStageMalformed)
 		return
 	}
 	q := r.Question[0]
@@ -263,7 +273,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	// infra name stays resolvable even under a deny-all policy; reachability
 	// remains gated by the uid-scoped nft rule, not by DNS secrecy.
 	if cb := p.infraCallback(host); cb != nil {
-		p.forwardAndReply(w, r, domain, host, false, nil, func(domain string, ips []nftables.ResolvedIP) error {
+		p.forwardAndReply(w, r, domain, host, false, func(domain string, ips []nftables.ResolvedIP) error {
 			cb(domain, ips)
 			return nil
 		})
@@ -271,8 +281,8 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	policyToEval := p.currentPolicy()
-	notifyResolved := p.onResolved
-	var origins *HTTPOrigins
+	notifyResolved := p.loadOnResolved()
+	var querySandboxID string
 	if sel := p.queryPolicySelector; sel != nil {
 		qp, denyReason := sel(requestRemoteAddr(w))
 		if qp == nil {
@@ -292,15 +302,15 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 			return
 		}
 		policyToEval = qp.Policy
-		origins = qp.HTTPOrigins
+		querySandboxID = qp.SandboxID
 		notifyResolved = qp.OnResolved
 		if notifyResolved == nil {
-			notifyResolved = p.onResolved
+			notifyResolved = p.loadOnResolved()
 		}
 	}
 	if policyToEval != nil && policyToEval.Evaluate(domain) == policy.ActionDeny {
 		telemetry.RecordDNSDenied()
-		p.publishBlocked(domain)
+		p.publishBlocked(domain, querySandboxID)
 		deniedDNSLogger(cmp.Or(host, domain), telemetry.DNSReplyStageDeny).Warnf("[dns] denied by policy (remote=%s question=%q)",
 			requestRemoteAddr(w), host)
 		resp := new(dns.Msg)
@@ -309,14 +319,14 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	p.forwardAndReply(w, r, domain, host, policyToEval != nil, origins, notifyResolved)
+	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved)
 }
 
 // forwardAndReply resolves r (locally for sandbox.host.local, otherwise upstream)
 // and answers w; a successful answer feeds notify (infra callback or the policy's
 // resolved-IP callback) before the reply is written. Failed policy installation
 // returns SERVFAIL without addresses.
-func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, origins *HTTPOrigins, notify func(string, []nftables.ResolvedIP) error) {
+func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error) {
 	// The root's policy key is empty, but its name in a log record is ".".
 	logHost := cmp.Or(host, domain)
 	var resp *dns.Msg
@@ -339,10 +349,6 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 		}
 		telemetry.RecordDNSForward(elapsed)
 	}
-	var received time.Time
-	if origins != nil && host != sandboxHostLocalDomain {
-		received = origins.now()
-	}
 	if err := p.maybeNotifyResolvedWith(domain, resp, notify); err != nil {
 		// The resolver succeeded: do not classify grant installation as an
 		// upstream failure or retry another resolver.
@@ -358,23 +364,11 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 	if upstreamNetwork(w) == "udp" && r.IsEdns0() == nil {
 		fitClassicUDPReply(resp)
 	}
-	p.writeForwardedReply(w, r, resp, origins, received)
-}
-
-func (p *Proxy) writeForwardedReply(w dns.ResponseWriter, r, resp *dns.Msg, origins *HTTPOrigins, received time.Time) {
-	if received.IsZero() {
-		p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
-		return
-	}
-	origins.replyMu.Lock()
-	defer origins.replyMu.Unlock()
-	if p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer) {
-		origins.observe(r, resp, received)
-	}
+	p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
 }
 
 func resolveSandboxHostLocalIP() (netip.Addr, bool) {
-	raw := strings.TrimSpace(os.Getenv(envHostIP))
+	raw := config.EnvGet(envHostIP)
 	if raw == "" {
 		return netip.Addr{}, false
 	}
@@ -464,6 +458,16 @@ func (p *Proxy) writeReply(w dns.ResponseWriter, r *dns.Msg, resp *dns.Msg, stag
 
 // requestRemoteAddr extracts the client IP from a DNS response writer.
 func requestRemoteAddr(w dns.ResponseWriter) netip.Addr {
+	switch addr := w.RemoteAddr().(type) {
+	case *net.UDPAddr:
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			return ip.Unmap()
+		}
+	case *net.TCPAddr:
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			return ip.Unmap()
+		}
+	}
 	host, _, err := net.SplitHostPort(w.RemoteAddr().String())
 	if err != nil {
 		host = w.RemoteAddr().String()
@@ -486,10 +490,10 @@ func (p *Proxy) currentPolicy() *policy.NetworkPolicy {
 // callback selected by SetQueryPolicySelector. Installation must succeed before
 // the reply is sent. OnResolved may be nil; the proxy then uses its global callback.
 type QueryPolicy struct {
-	// HTTPOrigins belongs to the exact subject registration and decision chosen at query start.
-	HTTPOrigins *HTTPOrigins
-	Policy      *policy.NetworkPolicy
-	OnResolved  func(domain string, ips []nftables.ResolvedIP) error
+	Policy     *policy.NetworkPolicy
+	OnResolved func(domain string, ips []nftables.ResolvedIP) error
+	// SandboxID attributes policy-denied webhook events to the querying sandbox in multi-tenant profiles.
+	SandboxID string
 }
 
 // SetQueryPolicySelector installs the per-query policy dispatch (fast-sandbox
@@ -531,7 +535,7 @@ func (p *Proxy) maybeNotifyResolvedWith(domain string, resp *dns.Msg, fn func(st
 
 // maybeNotifyResolved calls the proxy-wide resolved callback.
 func (p *Proxy) maybeNotifyResolved(domain string, resp *dns.Msg) error {
-	return p.maybeNotifyResolvedWith(domain, resp, p.onResolved)
+	return p.maybeNotifyResolvedWith(domain, resp, p.loadOnResolved())
 }
 
 // forward returns the response, or the bounded failure reason (a telemetry.DNSFailure*
@@ -791,32 +795,45 @@ func (p *Proxy) SetRefusedFinal(final bool) {
 // SetOnResolved registers the dns+nft path (nil in dns-only). Invoked on the same
 // goroutine as serveDNS, before WriteMsg; an error returns SERVFAIL instead of addresses.
 func (p *Proxy) SetOnResolved(fn func(domain string, ips []nftables.ResolvedIP) error) {
-	p.onResolved = fn
+	if fn == nil {
+		p.onResolved.Store(nil)
+		return
+	}
+	p.onResolved.Store(&fn)
+}
+
+func (p *Proxy) loadOnResolved() func(domain string, ips []nftables.ResolvedIP) error {
+	if ptr := p.onResolved.Load(); ptr != nil {
+		return *ptr
+	}
+	return nil
 }
 
 // SetBlockedBroadcaster wires the optional publisher for policy-denied lookups.
 func (p *Proxy) SetBlockedBroadcaster(b *events.Broadcaster) {
-	p.blockedBroadcaster = b
+	p.blockedBroadcaster.Store(b)
 }
 
-func (p *Proxy) publishBlocked(domain string) {
-	if p.blockedBroadcaster == nil {
+func (p *Proxy) publishBlocked(domain, sandboxID string) {
+	b := p.blockedBroadcaster.Load()
+	if b == nil {
 		return
 	}
-	normalized := strings.ToLower(strings.TrimSuffix(domain, "."))
+	normalized := policy.NormalizeDomainQuery(domain)
 	if normalized == "" {
 		return
 	}
 
-	p.blockedBroadcaster.Publish(events.BlockedEvent{
+	b.Publish(events.BlockedEvent{
 		Hostname:  normalized,
 		Timestamp: time.Now().UTC(),
+		SandboxID: sandboxID,
 	})
 }
 
 // extractResolvedIPs collects A/AAAA from resp.Answer with TTLs for dynamic nft elements.
 func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
-	if resp == nil || len(resp.Answer) == 0 {
+	if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) == 0 {
 		return nil
 	}
 
@@ -827,8 +844,14 @@ func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
 		// Keep unsupported records on the original cheap type-switch path.
 		switch v := rr.(type) {
 		case *dns.A:
+			if v.Hdr.Class != 0 && v.Hdr.Class != dns.ClassINET {
+				continue
+			}
 			raw, ttl = v.A, v.Hdr.Ttl
 		case *dns.AAAA:
+			if v.Hdr.Class != 0 && v.Hdr.Class != dns.ClassINET {
+				continue
+			}
 			raw, ttl = v.AAAA, v.Hdr.Ttl
 		default:
 			continue
@@ -837,7 +860,6 @@ func extractResolvedIPs(resp *dns.Msg) []nftables.ResolvedIP {
 		if !ok {
 			continue
 		}
-		// Match net.IP.String's representation of mapped IPv4.
 		out = append(out, nftables.ResolvedIP{Addr: addr.Unmap(), TTL: time.Duration(ttl) * time.Second})
 	}
 	return out
@@ -852,7 +874,7 @@ func DiscoverUpstreams() ([]string, error) {
 
 // DiscoverUpstreamsFrom is env OPENSANDBOX_EGRESS_DNS_UPSTREAM if set, else resolvPath (with caps/fallbacks).
 func DiscoverUpstreamsFrom(resolvPath string) ([]string, error) {
-	raw := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstream))
+	raw := config.EnvGet(constants.EnvDNSUpstream)
 	if raw != "" {
 		return parseEnvDNSUpstreams(raw)
 	}
@@ -1094,7 +1116,7 @@ func HostsFileIPs(host, hostsPath string) []netip.Addr {
 }
 
 func normalizeDNSHost(domain string) string {
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
+	return policy.NormalizeDomainQuery(domain)
 }
 
 func resolvedIPStrings(resp *dns.Msg) []string {

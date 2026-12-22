@@ -17,22 +17,31 @@ package controller
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/algorithm"
 	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func stabilityTestPod(name string, ready bool, created time.Time) *corev1.Pod {
@@ -439,6 +448,93 @@ func (a *stabilityAllocator) Schedule(context.Context, *allocSpec) (*algorithm.A
 	return &algorithm.AllocAction{}, nil
 }
 
+func TestRecreatedPoolDoesNotWaitForOldPodCreate(t *testing.T) {
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := env.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
+
+	// Keep created Pods out of the cache to model informer lag without racing
+	// the watch. Drive Reconcile explicitly so it never sees the deletion.
+	mgr, err := ctrl.NewManager(config, ctrl.Options{
+		Scheme:  testscheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			&corev1.Pod{}: {Label: labels.SelectorFromSet(labels.Set{"test.opensandbox.io/visible": "true"})},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, fieldindex.RegisterFieldIndexes(mgr.GetCache()))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
+	require.True(t, mgr.GetCache().WaitForCacheSync(ctx))
+
+	r := &PoolReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    testscheme,
+		Recorder:  record.NewFakeRecorder(10),
+		Allocator: NewDefaultAllocator(mgr.GetClient(), mgr.GetAPIReader()),
+	}
+	key := client.ObjectKey{Namespace: "default", Name: "recreated-pool"}
+	req := ctrl.Request{NamespacedName: key}
+	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(req.String()) })
+	createPool := func() *sandboxv1alpha1.Pool {
+		t.Helper()
+		pool := &sandboxv1alpha1.Pool{
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name},
+			Spec: sandboxv1alpha1.PoolSpec{
+				CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMax: 2, BufferMin: 1, BufferMax: 1},
+				Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
+				}},
+			},
+		}
+		require.NoError(t, r.Create(ctx, pool))
+		require.Eventually(t, func() bool {
+			var cached sandboxv1alpha1.Pool
+			return r.Get(ctx, key, &cached) == nil && cached.UID == pool.UID
+		}, 5*time.Second, 20*time.Millisecond)
+		return pool
+	}
+	ownedPods := func(pool *sandboxv1alpha1.Pool) []string {
+		t.Helper()
+		var pods corev1.PodList
+		require.NoError(t, r.APIReader.List(ctx, &pods, client.InNamespace(key.Namespace)))
+		var names []string
+		for i := range pods.Items {
+			if metav1.IsControlledBy(&pods.Items[i], pool) {
+				names = append(names, pods.Items[i].Name)
+			}
+		}
+		return names
+	}
+
+	pool := createPool()
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, ownedPods(pool), 1)
+
+	require.NoError(t, r.Delete(ctx, pool))
+	replacement := createPool()
+	require.NotEqual(t, pool.UID, replacement.UID)
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	created := ownedPods(replacement)
+	require.Len(t, created, 1, "the replacement should start its own buffer immediately")
+
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, defaultRetryTime, result.RequeueAfter)
+	require.Equal(t, created, ownedPods(replacement), "the same UID must wait for its own pending create")
+}
+
 func TestReconcilePoolUpdatesStatusWhileScaleIsPending(t *testing.T) {
 	poolScaleExpectations = expectations.NewScaleExpectations()
 	t.Cleanup(func() { poolScaleExpectations = expectations.NewScaleExpectations() })
@@ -464,4 +560,108 @@ func TestReconcilePoolUpdatesStatusWhileScaleIsPending(t *testing.T) {
 	if updated.Status.ObservedGeneration != pool.Generation {
 		t.Fatalf("ObservedGeneration = %d, want %d", updated.Status.ObservedGeneration, pool.Generation)
 	}
+}
+
+func TestPoolReconcileRefillsOnlyAfterTerminatingPodIsRemoved(t *testing.T) {
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := env.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
+
+	mgr, err := ctrl.NewManager(config, ctrl.Options{
+		Scheme:  testscheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, fieldindex.RegisterFieldIndexes(mgr.GetCache()))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
+	require.True(t, mgr.GetCache().WaitForCacheSync(ctx))
+
+	r := &PoolReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    testscheme,
+		Recorder:  record.NewFakeRecorder(20),
+		Allocator: NewDefaultAllocator(mgr.GetClient(), mgr.GetAPIReader()),
+	}
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "terminating-pod-pool"},
+		Spec: sandboxv1alpha1.PoolSpec{
+			CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMax: 1, BufferMin: 1, BufferMax: 1},
+			Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "main", Image: "busybox"}},
+			}},
+		},
+	}
+	require.NoError(t, r.Create(ctx, pool))
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+	t.Cleanup(func() { poolScaleExpectations.DeleteExpectations(req.String()) })
+	require.Eventually(t, func() bool {
+		return r.Get(ctx, req.NamespacedName, &sandboxv1alpha1.Pool{}) == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	reconcile := func() {
+		t.Helper()
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	ownedPods := func(reader client.Reader) []corev1.Pod {
+		t.Helper()
+		var list corev1.PodList
+		require.NoError(t, reader.List(ctx, &list, client.InNamespace(pool.Namespace)))
+		return slices.DeleteFunc(list.Items, func(pod corev1.Pod) bool {
+			return !metav1.IsControlledBy(&pod, pool)
+		})
+	}
+	available := func() int32 {
+		t.Helper()
+		var current sandboxv1alpha1.Pool
+		require.NoError(t, r.APIReader.Get(ctx, req.NamespacedName, &current))
+		return current.Status.Available
+	}
+
+	reconcile()
+	owned := ownedPods(r.APIReader)
+	require.Len(t, owned, 1)
+	pod := owned[0].DeepCopy()
+	pod.Finalizers = []string{"test.opensandbox.io/hold-deletion"}
+	require.NoError(t, r.Update(ctx, pod))
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	require.NoError(t, r.Status().Update(ctx, pod))
+	require.Eventually(t, func() bool {
+		var cached corev1.Pod
+		return r.Get(ctx, client.ObjectKeyFromObject(pod), &cached) == nil && cached.ResourceVersion == pod.ResourceVersion
+	}, 5*time.Second, 20*time.Millisecond)
+	reconcile()
+	require.EqualValues(t, 1, available())
+
+	require.NoError(t, r.Delete(ctx, pod, client.GracePeriodSeconds(0)))
+	require.Eventually(t, func() bool {
+		var cached corev1.Pod
+		return r.Get(ctx, client.ObjectKeyFromObject(pod), &cached) == nil && !cached.DeletionTimestamp.IsZero()
+	}, 5*time.Second, 20*time.Millisecond)
+	reconcile()
+	require.Zero(t, available(), "a terminating Pod is not available")
+	owned = ownedPods(r.APIReader)
+	require.Len(t, owned, 1, "the terminating Pod still occupies the only physical slot")
+	require.Equal(t, pod.UID, owned[0].UID)
+
+	terminating := owned[0].DeepCopy()
+	terminating.Finalizers = nil
+	require.NoError(t, r.Update(ctx, terminating))
+	require.Eventually(t, func() bool {
+		var cached corev1.Pod
+		return apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pod), &cached))
+	}, 5*time.Second, 20*time.Millisecond)
+	reconcile()
+	owned = ownedPods(r.APIReader)
+	require.Len(t, owned, 1, "removal frees the slot for a replacement")
+	require.NotEqual(t, pod.UID, owned[0].UID)
 }

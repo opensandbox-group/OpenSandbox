@@ -102,6 +102,7 @@ class H2UpstreamRetirementHarnessTests(unittest.TestCase):
                 with self.subTest(mode=mode, upstream=upstream):
                     h = _make_harness(mode, upstream=upstream)
                     h.headers(1, end=True)
+                    self.assertTrue(getattr(h.flows[1].request, "_opensandbox_h2_end_stream", False))
                     h.close_event(h.upstream_conn)
                     if mode == "bound":
                         h.tick()

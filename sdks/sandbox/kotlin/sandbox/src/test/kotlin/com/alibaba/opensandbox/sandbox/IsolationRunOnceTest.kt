@@ -30,6 +30,9 @@ import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.verify
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.time.OffsetDateTime
@@ -69,7 +72,7 @@ class IsolationRunOnceTest {
 
         verify(exactly = 1) { session.run(any<IsolatedRunRequest>()) }
         verify(exactly = 1) { session.delete() }
-        assert(result != null)
+        assertNotNull(result)
     }
 
     @Test
@@ -92,7 +95,7 @@ class IsolationRunOnceTest {
         val service = mockService(session)
 
         val result = service.runOnce("echo ok", "/workspace")
-        assert(result != null)
+        assertNotNull(result)
     }
 
     @Test
@@ -106,12 +109,12 @@ class IsolationRunOnceTest {
                 CreateIsolatedSessionRequest(workspace = IsolatedWorkspaceSpec(path = "/workspace")),
             ) { s ->
                 blockCalled = true
-                assert(s.sessionId == "sess-1")
+                assertEquals("sess-1", s.sessionId)
                 "done"
             }
 
-        assert(blockCalled)
-        assert(result == "done")
+        assertTrue(blockCalled)
+        assertEquals("done", result)
         verify(exactly = 1) { session.delete() }
     }
 

@@ -45,6 +45,43 @@ def test_get_base_url_with_domain_and_protocol() -> None:
 def test_get_base_url_domain_can_include_scheme() -> None:
     cfg = ConnectionConfig(domain="https://example.com:9999", protocol="http")
     assert cfg.get_base_url() == "https://example.com:9999/v1"
+    assert cfg.protocol == "http"
+
+
+@pytest.mark.parametrize("config_cls", [ConnectionConfig, ConnectionConfigSync])
+def test_protocol_defaults_from_domain_scheme_unless_explicitly_overridden(
+    config_cls: type[ConnectionConfig] | type[ConnectionConfigSync],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inferred = config_cls(domain="HTTPS://example.com:9443")
+    assert inferred.protocol == "https"
+    assert inferred.get_base_url() == "https://example.com:9443/v1"
+
+    overridden = config_cls(domain="https://example.com:9443", protocol="http")
+    assert overridden.protocol == "http"
+    assert overridden.get_base_url() == "https://example.com:9443/v1"
+
+    monkeypatch.setenv("OPEN_SANDBOX_DOMAIN", "https://env.example.com")
+    from_env = config_cls()
+    assert from_env.protocol == "https"
+    assert from_env.get_base_url() == "https://env.example.com/v1"
+
+
+def test_resolver_auth_missing_optional_dependency_raises_helpful_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import sys
+
+    for mod in list(sys.modules):
+        if mod == "opensandbox.resolver_auth" or mod.startswith(
+            "opensandbox.resolver_auth."
+        ):
+            monkeypatch.delitem(sys.modules, mod, raising=False)
+    monkeypatch.setitem(sys.modules, "jwt", None)
+
+    with pytest.raises(ImportError, match=r"opensandbox\[resolver-auth\]"):
+        importlib.import_module("opensandbox.resolver_auth")
 
 
 @pytest.mark.parametrize("config_cls", [ConnectionConfig, ConnectionConfigSync])

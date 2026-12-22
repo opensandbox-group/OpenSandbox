@@ -2,10 +2,11 @@
 
 Go client library for the [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) API.
 
-Covers all three OpenAPI specs:
+Covers all four OpenAPI specs:
 - **Lifecycle** — Create, manage, and destroy sandbox instances
 - **Execd** — Execute commands, manage files, monitor metrics inside sandboxes
 - **Egress** — Inspect and mutate sandbox network policy at runtime
+- **Diagnostics** — Retrieve sandbox diagnostic context, events, and logs
 
 ## Installation
 
@@ -373,6 +374,15 @@ deep, err := sbx.ListDirectoryWithDepth(ctx, "/workspace", 3) // 0 returns empty
 hits, err := sbx.SearchFiles(ctx, "/workspace", "*.json")
 info, err := sbx.GetFileInfo(ctx, "/workspace/app.py")
 
+// Watch for changes. Events start with init, once the watch is live. After
+// an overflow some events were lost, so rescan. The watch is not resumed
+// once it ends; ErrWatchInterrupted means the stream was cut off.
+err = sbx.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: true},
+    func(event opensandbox.FilesystemEvent) error {
+        fmt.Println(event.Type, event.Path, event.NewPath)
+        return nil
+    })
+
 // Directories, moves, permissions
 // mode is octal digits packed into a decimal int: pass 755, or
 // opensandbox.OctalMode(0o755) when starting from a Go FileMode.
@@ -567,6 +577,7 @@ Created with `NewExecdClient(baseURL, accessToken string, opts ...Option)`.
 | `SearchFiles(ctx, dir, pattern)` | Search files by glob pattern |
 | `ListDirectory(ctx, path)` | List immediate directory contents (server-side default depth) |
 | `ListDirectoryWithDepth(ctx, path, depth)` | List directory contents up to the given depth (`0` returns empty) |
+| `WatchFiles(ctx, path, opts, handler)` | Stream changes under a directory until `ctx` ends |
 | `ReplaceInFiles(ctx, req)` | Text replacement in files |
 | `ReplaceInFilesDetailed(ctx, req)` | Text replacement returning per-file replacement counts |
 | `UploadFile(ctx, file, opts)` | Upload a file to the sandbox |
@@ -669,7 +680,7 @@ client := opensandbox.NewExecdClient(url, token,
 )
 ```
 
-SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, DSA P >= 2048/Q >= 224, hash >= 224). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
+SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, Ed25519, hash >= 224; DSA keys are rejected). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
 
 ## Error Handling
 

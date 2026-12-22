@@ -61,7 +61,7 @@ async def login_tenant(body: TenantLoginBody, response: Response) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "INVALID_API_KEY", "message": "Invalid tenant API key"},
         )
-    token = encode_session(settings, tenant_session(tenant.name, tenant.namespace))
+    token = encode_session(settings, tenant_session(settings, tenant.name, tenant.namespace, body.api_key))
     _set_session_cookie(response, token)
     return {"role": "tenant", "tenant": tenant.name, "namespace": tenant.namespace}
 
@@ -77,7 +77,7 @@ async def login_admin(body: AdminLoginBody, response: Response) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "INVALID_ADMIN_TOKEN", "message": "Invalid admin token"},
         )
-    token = encode_session(settings, admin_session())
+    token = encode_session(settings, admin_session(settings, body.admin_token))
     _set_session_cookie(response, token)
     return {"role": "admin"}
 

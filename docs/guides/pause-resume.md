@@ -24,6 +24,10 @@ Pause and resume share the same SDK, CLI, and Lifecycle API across backends, but
 | **Environment variables** | Preserved | Preserved (from Pod template) | Preserved |
 | **[Credential Vault](/guides/credential-vault) secrets** | Preserved (exported/imported across pause/resume) | Cleared (sidecar recreated) — re-inject after resume | Preserved while sidecar stays up |
 
+## Resume lifetime
+
+On Fast Sandbox, use `osb sandbox resume <sandbox-id> --timeout 1h --resume-timeout 60s` to set a new one-hour lifetime and wait up to one minute for readiness. The lifetime includes the time spent restoring the sandbox. Use a FastPath controller that supports resume deadlines. Omit `--timeout` to keep the runtime's default behavior. Docker and Kubernetes BatchSandbox reject an explicit lifetime.
+
 ## Pause and Resume a Sandbox
 
 Keep two rules in mind when calling pause and resume:
@@ -221,3 +225,4 @@ kubectl logs -n <namespace> job/<snapshot-name>-commit
 | Snapshot stuck in `Committing` or commit Job times out | Node cannot reach the OCI registry, TLS certificate is untrusted by the committer, or registry credentials are invalid (`unauthorized`) | Check `kubectl logs job/<snapshot-name>-commit`; verify node-to-registry connectivity and Secret credentials. |
 | Commit Job fails to pull `image-committer` (`ImagePullBackOff`) | `imageCommitterImage` is in a private registry without pull credentials | Set `controller.snapshot.imageCommitterPullSecret` in the sandbox namespace. |
 | Sandbox reaches `Resuming` but Pod fails with `ErrImagePull` | Missing or invalid `--resume-pull-secret`, or node kubelet/containerd does not trust the snapshot registry TLS certificate | Configure `controller.snapshot.resumePullSecret` in `<namespace>` and ensure node runtime TLS trust is configured for the registry. |
+| A Kubernetes BatchSandbox enters `Failed` during resume | The replacement Pod could not start, for example because the snapshot image was unavailable. | After correcting the cause, call `resume` again if the BatchSandbox has `ResumeFailed=True`. The server returns HTTP 409 if the controller recorded a terminal Pod failure or the sandbox failed outside resume. |

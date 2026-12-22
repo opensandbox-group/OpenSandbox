@@ -14,6 +14,8 @@
 
 """Request validation failures use the spec's 400 ErrorResponse on every route."""
 
+from unittest.mock import patch
+
 import pytest
 from fastapi import FastAPI, Header
 from fastapi.exceptions import RequestValidationError
@@ -38,6 +40,45 @@ def _assert_invalid_parameter(response, message: str) -> None:
     assert response.status_code == 400
     assert response.headers["content-type"] == "application/json"
     assert response.json() == {"code": INVALID_PARAMETER, "message": message}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{}, {"json": {}}, {"json": {"timeout": None}}],
+    ids=["no-body", "empty-object", "null-timeout"],
+)
+def test_resume_uses_existing_behavior_without_explicit_timeout(client, auth_headers, kwargs):
+    with patch("opensandbox_server.api.lifecycle.sandbox_service.resume_sandbox") as resume:
+        response = client.post("/v1/sandboxes/sbx-001/resume", headers=auth_headers, **kwargs)
+
+    assert response.status_code == 202
+    resume.assert_called_once_with("sbx-001")
+
+
+@pytest.mark.parametrize(
+    ("body", "error_code"),
+    [
+        ('{"timeout":3600}', "SANDBOX::API_NOT_SUPPORTED"),
+        ('{"timeout":0}', INVALID_PARAMETER),
+        ('{"timeout":-5}', INVALID_PARAMETER),
+        ('{"timeout":1.5}', INVALID_PARAMETER),
+        ('{"timeout":"3600"}', INVALID_PARAMETER),
+        ('{"timeout":true}', INVALID_PARAMETER),
+        ('{"timeout":9223372036854775808}', INVALID_PARAMETER),
+        ('{"timeout":', INVALID_PARAMETER),
+    ],
+)
+def test_resume_rejects_unsupported_or_invalid_timeout(client, auth_headers, body, error_code):
+    with patch("opensandbox_server.api.lifecycle.sandbox_service.resume_sandbox") as resume:
+        response = client.post(
+            "/v1/sandboxes/sbx-001/resume",
+            content=body,
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["code"] == error_code
+    resume.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -116,10 +157,10 @@ def _assert_invalid_parameter(response, message: str) -> None:
             "body.createDurationMs: Field required",
         ),
         (
-            "put",
+            "patch",
             "/v1/sandboxes/sbx-001/networkpolicy",
-            {"json": {"defaultAction": "deny", "egres": []}},
-            "body.egres: Extra inputs are not permitted",
+            {"json": [{"action": "deny", "target": "example.com", "extra": 1}]},
+            "body[0].extra: Extra inputs are not permitted",
         ),
         (
             "get",
@@ -241,7 +282,7 @@ def test_openapi_documents_validation_errors_as_400() -> None:
                 assert "400" in responses, label
             if "400" in responses:
                 assert responses["400"].get("content") == error_response, label
-    networkpolicy_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/networkpolicy"]["put"]["responses"]["400"]
+    networkpolicy_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/networkpolicy"]["patch"]["responses"]["400"]
     assert networkpolicy_400 == {"description": "The request was invalid or malformed", "content": error_response}
     # Routes that declare their own 400 keep its description and gain the schema.
     logs_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/diagnostics/logs"]["get"]["responses"]["400"]

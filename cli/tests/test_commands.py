@@ -19,11 +19,12 @@ import json
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
-from click.testing import CliRunner
+from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.exceptions import SandboxError, SandboxInternalException
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
@@ -53,15 +54,11 @@ from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
 
+from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import stream_pty
 from opensandbox_cli.config import load_config_file
 from opensandbox_cli.main import cli
 from opensandbox_cli.output import OutputFormatter
-
-
-@pytest.fixture()
-def runner() -> CliRunner:
-    return CliRunner()
 
 
 def _build_mock_client_context(
@@ -110,7 +107,7 @@ def _invoke(
     sandbox: MagicMock | None = None,
     output_format: str = "json",
     input: str | None = None,
-) -> object:
+) -> Result:
     """Invoke CLI with mocked ClientContext."""
     mock_ctx = _build_mock_client_context(
         manager=manager, sandbox=sandbox, output_format=output_format
@@ -153,6 +150,12 @@ class TestConfigShow:
         assert result.exit_code == 0
         data = json.loads(result.output)
         assert data["request_timeout"] == 45
+
+    def test_global_no_color_flag_overrides_resolved_config(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["--no-color", "config", "show", "-o", "json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["color"] is False
 
 
 class TestConfigSet:
@@ -275,6 +278,7 @@ class TestSandboxCreate:
 
         assert result.exit_code == 0
         mock_create.assert_called_once()
+        mock_sb.close.assert_called_once()
         assert mock_create.call_args.args[0] == "python:3.12"
         assert mock_create.call_args.kwargs["timeout"].total_seconds() == 900
 
@@ -528,8 +532,37 @@ class TestSandboxCreate:
         assert mock_create.call_args.kwargs["network_policy"].egress[0].target == "api.example.com"
         assert mock_create.call_args.kwargs["credential_proxy"].enabled is True
 
+    def test_create_passes_secure_access_to_sdk(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-secure"
+
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox",
+                    "create",
+                    "-o",
+                    "json",
+                    "--image",
+                    "python:3.12",
+                    "--secure-access",
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        mock_sb.close.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
+    @pytest.mark.parametrize("env", [None, {"K": "V"}, {"K": ""}, {"K": "a=b", "OTHER": " spaced "}])
     def test_create_from_template_calls_sdk(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
     ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-tpl"
@@ -555,6 +588,7 @@ class TestSandboxCreate:
                     "tpl_abc",
                     "--timeout",
                     "30m",
+                    *[arg for key, value in (env or {}).items() for arg in ("--env", f"{key}={value}")],
                     "--metadata",
                     "team=infra",
                     "--extension",
@@ -567,19 +601,57 @@ class TestSandboxCreate:
 
         assert result.exit_code == 0
         mock_create.assert_called_once()
+        mock_sb.close.assert_called_once()
         assert mock_create.call_args.args[0] == "tpl_abc"
         kwargs = mock_create.call_args.kwargs
         assert kwargs["timeout"].total_seconds() == 1800
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
+        if env is None:
+            assert "env" not in kwargs
+        else:
+            assert kwargs["env"] == env
         data = json.loads(result.output)
         assert data["template"] == "tpl_abc"
+
+    @pytest.mark.parametrize("option,value", [
+        ("--image", "python:3.12"),
+        ("--image-auth-username", "alice"),
+        ("--image-auth-password", "secret"),
+        ("--resource", "cpu=1"),
+        ("--entrypoint", "sh"),
+        ("--credential-proxy", None),
+        ("--secure-access", None),
+        ("--snapshot-id", "snap-1"),
+    ])
+    def test_create_from_template_rejects_workload_flags_with_env(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str | None
+    ) -> None:
+        flags = [option] if value is None else [option, value]
+        with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
+            result = _invoke(runner, [
+                "sandbox", "create", "--template", "tpl_abc", "--timeout", "30m",
+                "--env", "K=V", *flags,
+            ])
+
+        assert result.exit_code != 0
+        assert option in result.output
+        assert "cannot be combined with --template" in result.output or "mutually exclusive" in result.output
+        mock_create.assert_not_called()
 
     def test_create_from_template_requires_timeout(self, runner: CliRunner) -> None:
         result = _invoke(runner, ["sandbox", "create", "--template", "tpl_abc"])
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
+
+    def test_create_from_template_rejects_secure_access(self, runner: CliRunner) -> None:
+        result = _invoke(
+            runner,
+            ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+        )
+        assert result.exit_code != 0
+        assert "--secure-access cannot be combined with --template" in result.output
 
     @pytest.mark.parametrize(
         ("flags", "expected_resource_kwargs"),
@@ -728,8 +800,9 @@ class TestSandboxCreate:
         data = json.loads(result.output)
         assert data["timeout"] == "manual-cleanup"
 
+    @pytest.mark.parametrize("env", [None, {}, {"K": "V"}, {"K": "", "OTHER": "a=b"}])
     def test_create_from_file_with_template_calls_sdk(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
     ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-tpl"
@@ -737,6 +810,7 @@ class TestSandboxCreate:
         request_path.write_text(json.dumps({
             "templateId": "tpl_abc",
             "timeout": 1800,
+            "env": env,
             "metadata": {"team": "infra"},
             "extensions": {"storage.id": "abc123"},
             "networkPolicy": {
@@ -764,8 +838,120 @@ class TestSandboxCreate:
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
+        if env is None:
+            assert "env" not in kwargs
+        else:
+            assert kwargs["env"] == env
 
-    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--inherit-snapshot-resources"]])
+    @pytest.mark.parametrize("field,value", [
+        ("resourceLimits", {"cpu": "1"}),
+        ("resourceRequests", {"cpu": "1"}),
+        ("entrypoint", ["sh"]),
+        ("platform", {"os": "linux", "arch": "amd64"}),
+        ("credentialProxy", True),
+        ("secureAccess", True),
+        ("lifecycle", {"preStart": {"command": ["echo", "hi"]}}),
+        ("image", "python:3.12"),
+        ("snapshotId", "snap-1"),
+    ])
+    def test_create_from_template_file_rejects_workload_fields_with_env(
+        self, runner: CliRunner, tmp_path: Path, field: str, value: object
+    ) -> None:
+        request_path = tmp_path / "sandbox-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc", "timeout": 1800, "env": {"K": "V"}, field: value,
+        }))
+        with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(request_path)])
+
+        assert result.exit_code != 0
+        assert f"'{field}'" in result.output or (field == "lifecycle" and "'lifecycle.preStart'" in result.output)
+        assert "cannot combine 'templateId'" in result.output or "must set only one" in result.output
+        mock_create.assert_not_called()
+
+    def test_create_from_template_env_errors_clearly_on_older_sdk(
+        self, runner: CliRunner
+    ) -> None:
+        def _legacy_create_from_template(
+            template_id, *, timeout, connection_config=None, skip_health_check=False
+        ):
+            raise AssertionError("should not be called")
+
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch(
+                 "opensandbox.sync.sandbox.SandboxSync.create_from_template",
+                 new=_legacy_create_from_template,
+             ):
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--env", "K=V"],
+            )
+
+        assert result.exit_code != 0
+        assert "does not support template 'env'" in result.output
+        assert "Upgrade 'opensandbox'" in result.output
+
+    def test_create_from_template_forwards_volumes_flag_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-vol"
+        volumes_payload = [
+            {
+                "name": "ws",
+                "pvc": {"claimName": "ws-claim", "storage": "2Gi"},
+                "mountPath": "/workspace",
+            }
+        ]
+        volumes_path = tmp_path / "volumes.json"
+        volumes_path.write_text(json.dumps(volumes_payload))
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox", "create", "-o", "json",
+                    "--template", "tpl_abc",
+                    "--timeout", "30m",
+                    "--volumes-file", str(volumes_path),
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].pvc.claim_name == "ws-claim"
+
+        request_path = tmp_path / "template-volumes-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 1800,
+            "volumes": volumes_payload,
+        }))
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].name == "ws"
+
+    @pytest.mark.parametrize(
+        "flags",
+        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+    )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
     ) -> None:
@@ -830,9 +1016,80 @@ class TestSandboxCreate:
         assert mock_create.call_args.args[0] == "tpl_abc"
 
 
+    def test_create_from_file_supports_template_idle_policy_and_rejects_hooks(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-idle"
+        request_path = tmp_path / "sandbox-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 600,
+            "lifecycle": {
+                "idlePolicy": {
+                    "idleTimeoutSeconds": 120,
+                    "onIdle": "pause",
+                    "wakeOnAccess": True,
+                }
+            },
+        }))
+
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        assert mock_create.call_args.kwargs["idle_policy"].idle_timeout_seconds == 120
+        mock_sb.close.assert_called_once()
+
+        bad_path = tmp_path / "bad-template-hook.json"
+        bad_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 600,
+            "lifecycle": {"preStart": {"command": ["echo", "hi"]}},
+        }))
+        bad_result = _invoke(runner, ["sandbox", "create", "-f", str(bad_path)])
+        assert bad_result.exit_code != 0
+        assert "lifecycle.preStart" in bad_result.output
+
+    def test_create_supports_pool_ref_without_image(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-pool"
+        request_path = tmp_path / "pool-request.json"
+        request_path.write_text(json.dumps({"extensions": {"poolRef": "warm-pool"}}))
+
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        mock_ctx.resolved_config["default_image"] = "should-not-be-used:latest"
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create", return_value=mock_sb) as mock_create:
+            file_res = runner.invoke(
+                cli, ["sandbox", "create", "-o", "json", "-f", str(request_path)], catch_exceptions=False
+            )
+            flag_res = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "--extension", "poolRef=warm-pool"],
+                catch_exceptions=False,
+            )
+
+        assert file_res.exit_code == 0
+        assert flag_res.exit_code == 0
+        assert json.loads(file_res.output)["pool_ref"] == "warm-pool"
+        assert json.loads(flag_res.output)["pool_ref"] == "warm-pool"
+        assert [c.args[0] for c in mock_create.call_args_list] == [None, None]
+
+
 def _make_template_info(phase: str = "Pending") -> TemplateInfo:
     return TemplateInfo(
-        template_id="tpl_abc",
+        templateId="tpl_abc",
         image="python:3.12",
         publish="s3://bucket/publish",
         format="overlaybd",
@@ -953,7 +1210,7 @@ class TestTemplateCommands:
         info = _make_template_info("Succeeded")
         info.status = TemplateStatus(
             phase="Succeeded",
-            manifest_ref="s3://bucket/publish/manifest.json",
+            manifestRef="s3://bucket/publish/manifest.json",
         )
         mock_mgr.get_template.return_value = info
 
@@ -963,11 +1220,14 @@ class TestTemplateCommands:
         assert "s3://bucket/publish/manifest.json" in result.output
 
 
-def _make_snapshot_info(state: str = "Succeeded") -> SnapshotInfo:
+def _make_snapshot_info(
+    state: str = "Succeeded", mode: Literal["full", "rootfsOnly"] = "full"
+) -> SnapshotInfo:
     return SnapshotInfo(
         id="snap-1",
         sandbox_id="sb-123",
         name="golden",
+        mode=mode,
         status=SnapshotStatus(state=state),
         created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
     )
@@ -985,9 +1245,38 @@ class TestSnapshotCommands:
         )
 
         assert result.exit_code == 0
-        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name="golden")
+        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name="golden", mode=None)
         data = json.loads(result.output)
         assert data["id"] == "snap-1"
+        assert data["mode"] == "full"
+
+    @pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+    def test_create_passes_mode(
+        self, runner: CliRunner, mode: Literal["full", "rootfsOnly"]
+    ) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.create_snapshot.return_value = _make_snapshot_info(mode=mode)
+
+        result = _invoke(
+            runner,
+            ["snapshot", "create", "sb-123", "--mode", mode, "-o", "json"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code == 0, result.output
+        mock_mgr.create_snapshot.assert_called_once_with("sb-123", name=None, mode=mode)
+        assert json.loads(result.output)["mode"] == mode
+
+    def test_create_rejects_unknown_mode(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+
+        result = _invoke(
+            runner, ["snapshot", "create", "sb-123", "--mode", "memory"], manager=mock_mgr
+        )
+
+        assert result.exit_code != 0
+        assert "--mode" in result.output
+        mock_mgr.create_snapshot.assert_not_called()
 
     def test_get_list_delete_use_manager(self, runner: CliRunner) -> None:
         mock_mgr = MagicMock()
@@ -1011,6 +1300,37 @@ class TestSnapshotCommands:
         mock_mgr.delete_snapshot.assert_called_once_with("snap-1")
         filt = mock_mgr.list_snapshots.call_args.args[0]
         assert filt.sandbox_id == "sb-123"
+
+    def test_list_normalizes_state_filters_case_insensitively(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        mock_mgr.list_snapshots.return_value = PagedSnapshotInfos(
+            snapshot_infos=[],
+            pagination=PaginationInfo(
+                page=1, page_size=20, total_items=0, total_pages=0, has_next_page=False
+            ),
+        )
+
+        result = _invoke(
+            runner,
+            ["snapshot", "list", "-o", "json", "--state", "ready", "--state", "FAILED"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code == 0
+        filt = mock_mgr.list_snapshots.call_args.args[0]
+        assert filt.states == ["Ready", "Failed"]
+
+    def test_list_rejects_unknown_state_filter(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        result = _invoke(
+            runner,
+            ["snapshot", "list", "--state", "redy"],
+            manager=mock_mgr,
+        )
+
+        assert result.exit_code != 0
+        assert "Invalid snapshot state 'redy'" in result.output
+        mock_mgr.list_snapshots.assert_not_called()
 
 
 class TestSandboxKill:
@@ -1067,7 +1387,7 @@ class TestSandboxResume:
             mock_resolve.return_value = mock_ctx.resolved_config
             result = runner.invoke(
                 cli,
-                ["sandbox", "resume", "sb-123", "--skip-health-check", "--resume-timeout", "45s"],
+                ["sandbox", "resume", "sb-123", "--skip-health-check", "--resume-timeout", "45s", "--timeout", "1h"],
                 catch_exceptions=False,
             )
 
@@ -1077,6 +1397,7 @@ class TestSandboxResume:
             connection_config=mock_ctx.connection_config,
             skip_health_check=True,
             resume_timeout=timedelta(seconds=45),
+            timeout=timedelta(hours=1),
         )
         mock_sb.close.assert_called_once()
 
@@ -1094,6 +1415,8 @@ class TestSandboxMetrics:
             cpu_nr_throttled=0,
             workload_cpu_nr_throttled=5,
             workload_cpu_throttled_usec=100,
+            cpu_some_pressure_avg10=0,
+            io_full_pressure_avg10=7.25,
         )
 
         result = _invoke(runner, ["sandbox", "metrics", "sb-1", "-o", fmt], sandbox=mock_sb)
@@ -1104,6 +1427,32 @@ class TestSandboxMetrics:
         assert data["workload_cpu_nr_throttled"] == 5
         assert data["workload_cpu_throttled_usec"] == 100
         assert "cpu_throttled_usec" not in data
+        assert data["cpu_some_pressure_avg10"] == 0
+        assert "mem_full_pressure_avg10" not in data
+        assert data["io_full_pressure_avg10"] == 7.25
+
+    @pytest.mark.parametrize("fmt", ["raw", "table", None])
+    def test_metrics_snapshot_display(self, runner: CliRunner, fmt: str | None) -> None:
+        mock_sb = MagicMock()
+        mock_sb.get_metrics.return_value = SandboxMetrics(
+            cpu_count=2, cpu_used_percentage=12.5, memory_total_in_mib=1024,
+            memory_used_in_mib=256, timestamp=1710000000000,
+            cpu_nr_throttled=5, io_full_pressure_avg10=7.25,
+        )
+        args = ["sandbox", "metrics", "sb-1"]
+        if fmt:
+            args.extend(["-o", fmt])
+        result = _invoke(runner, args, sandbox=mock_sb)
+
+        assert result.exit_code == 0
+        assert result.stderr == ""
+        mock_sb.get_metrics.assert_called_once_with()
+        mock_sb.close.assert_called_once_with()
+        if fmt == "raw":
+            assert result.stdout == "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB\n"
+        else:
+            assert "Sandbox Metrics" in result.stdout
+            assert "cpu_nr_throttled" in result.stdout
 
     @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
     def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
@@ -1112,7 +1461,8 @@ class TestSandboxMetrics:
                 self.lines = [
                     'data: {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256, "timestamp": 1710000000000}',
                     "",
-                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100}',
+                    'data: {"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000001000, "cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 5, "workload_cpu_throttled_usec": 100, "cpu_some_pressure_avg10": 0, "io_full_pressure_avg10": 7.25}',
+                    '{"cpu_count": 2, "cpu_used_pct": 18.0, "mem_total_mib": 1024, "mem_used_mib": 300, "timestamp": 1710000002000, "cpu_some_pressure_avg10": 8.5, "mem_full_pressure_avg10": 4.25, "io_full_pressure_avg10": 3.125}',
                 ]
 
             def __enter__(self) -> _FakeResponse:
@@ -1140,29 +1490,40 @@ class TestSandboxMetrics:
             assert result.output.splitlines() == [
                 "[2024-03-09T16:00:00+00:00] cpu=12.50% cores=2 mem=256.00/1024.00MiB",
                 "[2024-03-09T16:00:01+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
+                "[2024-03-09T16:00:02+00:00] cpu=18.00% cores=2 mem=300.00/1024.00MiB",
             ]
             return
         if fmt == "yaml":
             samples = list(yaml.safe_load_all(result.output))
-            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000]
+            assert [sample["timestamp"] for sample in samples] == [1710000000000, 1710000001000, 1710000002000]
             assert samples[1]["cpu_nr_throttled"] == 0
             assert samples[1]["workload_cpu_throttled_usec"] == 100
+            assert samples[1]["cpu_some_pressure_avg10"] == 0
+            assert "mem_full_pressure_avg10" not in samples[1]
+            assert samples[2]["mem_full_pressure_avg10"] == 4.25
             return
 
         lines = [json.loads(line) for line in result.output.strip().splitlines()]
-        assert len(lines) == 2
+        assert len(lines) == 3
         assert lines[0]["cpu_used_percentage"] == 12.5
         assert lines[0].keys().isdisjoint({
             "cpu_nr_throttled",
             "cpu_throttled_usec",
             "workload_cpu_nr_throttled",
             "workload_cpu_throttled_usec",
+            "cpu_some_pressure_avg10",
+            "mem_full_pressure_avg10",
+            "io_full_pressure_avg10",
         })
         assert lines[1]["memory_used_in_mib"] == 300
         assert lines[1]["cpu_nr_throttled"] == 0
         assert lines[1]["cpu_throttled_usec"] == 0
         assert lines[1]["workload_cpu_nr_throttled"] == 5
         assert lines[1]["workload_cpu_throttled_usec"] == 100
+        assert lines[1]["cpu_some_pressure_avg10"] == 0
+        assert "mem_full_pressure_avg10" not in lines[1]
+        assert lines[1]["io_full_pressure_avg10"] == 7.25
+        assert lines[2]["mem_full_pressure_avg10"] == 4.25
 
 
 class TestSandboxEndpoint:
@@ -1238,6 +1599,25 @@ class TestFileCat:
         mock_sb.files.read_file.assert_called_once_with("/etc/hostname", encoding="utf-8")
 
 
+@pytest.mark.parametrize("command", ["write", "mkdir", "chmod"])
+@pytest.mark.parametrize("mode", ["0899", "-1", "10000", "6_44", "abc", ""])
+def test_invalid_file_mode_fails_before_reading_or_connecting(command: str, mode: str) -> None:
+    with (
+        patch("opensandbox_cli.main.resolve_config", return_value={}),
+        patch("opensandbox_cli.main.ClientContext.connect_sandbox") as connect,
+    ):
+        result = CliRunner(echo_stdin=True).invoke(
+            cli, ["file", command, "sb-1", "/tmp/test", "--mode", mode], input="unread payload"
+        )
+
+    assert result.exit_code == 2
+    assert "Invalid value for '--mode'" in result.output
+    assert "octal" in result.output
+    assert "unread payload" not in result.output
+    connect.assert_not_called()
+    assert not connect.return_value.files.mock_calls
+
+
 class TestFileWrite:
     def test_write_with_content_flag(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1248,18 +1628,21 @@ class TestFileWrite:
         )
         assert result.exit_code == 0
         assert "Written" in result.output
-        mock_sb.files.write_file.assert_called_once()
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", "content here", encoding="utf-8"
+        )
 
-    def test_write_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("644", 644), ("0644", 644), ("0", 0)])
+    def test_write_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", "644"],
+            ["file", "write", "sb-1", "/tmp/test.txt", "-c", "content here", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         mock_sb.files.write_file.assert_called_once_with(
-            "/tmp/test.txt", "content here", encoding="utf-8", mode=644
+            "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
 
@@ -1319,6 +1702,18 @@ class TestFileTransfer:
         assert set(tmp_path.iterdir()) == {local_path}
         mock_sb.close.assert_called_once()
 
+    def test_download_rejects_existing_directory_before_connecting(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(
+                cli, ["file", "download", "sb-1", "/workspace/a.txt", str(tmp_path)]
+            )
+        assert result.exit_code != 0
+        mock_ctx.connect_sandbox.assert_not_called()
+
 
 class TestFileRm:
     def test_rm_deletes_files(self, runner: CliRunner) -> None:
@@ -1361,17 +1756,20 @@ class TestFileMkdir:
             {"path": "/tmp/dir1", "status": "created"},
             {"path": "/tmp/dir2", "status": "created"},
         ]
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert all("mode" not in entry.model_fields_set for entry in entries)
 
-    def test_mkdir_parses_octal_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(("mode", "expected"), [("755", 755), ("01777", 1777), ("0", 0)])
+    def test_mkdir_parses_octal_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "mkdir", "sb-1", "/tmp/dir1", "--mode", "755"],
+            ["file", "mkdir", "sb-1", "/tmp/dir1", "/tmp/dir2", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
-        entry = mock_sb.files.create_directories.call_args.args[0][0]
-        assert entry.mode == 755
+        entries = mock_sb.files.create_directories.call_args.args[0]
+        assert [entry.mode for entry in entries] == [expected, expected]
 
 
 class TestFileRmdir:
@@ -1414,16 +1812,19 @@ class TestFileInfo:
 
 
 class TestFileChmod:
-    def test_chmod_parses_permission_mode(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("mode", "expected"), [("755", 755), ("0004755", 4755), ("7777", 7777), ("0", 0)]
+    )
+    def test_chmod_parses_permission_mode(self, runner: CliRunner, mode: str, expected: int) -> None:
         mock_sb = MagicMock()
         result = _invoke(
             runner,
-            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", "755"],
+            ["file", "chmod", "sb-1", "/tmp/test.txt", "--mode", mode],
             sandbox=mock_sb,
         )
         assert result.exit_code == 0
         entry = mock_sb.files.set_permissions.call_args.args[0][0]
-        assert entry.mode == 755
+        assert entry.mode == expected
 
 
 class TestCommandSeparators:
@@ -1529,6 +1930,63 @@ class TestEgressCommands:
         assert rules[1].target == "bad.example.com"
 
 
+    def test_patch_rules_file_preserves_port_scopes(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        rules = [
+            {"action": "allow", "target": "203.0.113.10/32", "ports": [443]},
+            {"action": "deny", "ports": [22, 23]},
+        ]
+        path = tmp_path / "rules.json"
+        path.write_text(json.dumps(rules), encoding="utf-8")
+        sandbox = MagicMock(id="sb-1")
+        result = _invoke(
+            runner, ["egress", "patch", "sb-1", "--rules-file", str(path), "-o", "json"],
+            sandbox=sandbox,
+        )
+        assert result.exit_code == 0
+        sandbox.patch_egress_rules.assert_called_once()
+        parsed = sandbox.patch_egress_rules.call_args.args[0]
+        assert [rule.model_dump(exclude_none=True) for rule in parsed] == rules
+        assert json.loads(result.output)["patched_rules"][1]["ports"] == [22, 23]
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("content", "extra_args", "message"),
+        [
+            ("[", [], "Invalid JSON"),
+            ("{}", [], "non-empty JSON array"),
+            ("[]", [], "non-empty JSON array"),
+            ('[{"action":"allow"}]', [], "requires target, ports, or both"),
+            ('[{"action":"allow","ports":[0]}]', [], "out of range"),
+            ('[{"action":"allow","target":"example.com","ports":[443]}]', [], "not supported for domain targets"),
+            ('[{"action":"allow","ports":[443]}]', ["--rule", "allow=pypi.org"], "but not both"),
+        ],
+    )
+    def test_patch_rejects_invalid_rules_before_connecting(
+        self, runner: CliRunner, tmp_path: Path, content: str,
+        extra_args: list[str], message: str,
+    ) -> None:
+        path = tmp_path / "rules.json"
+        path.write_text(content, encoding="utf-8")
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1", "--rules-file", str(path), *extra_args])
+        assert result.exit_code != 0
+        assert message in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
+
+    def test_patch_requires_rules(self, runner: CliRunner) -> None:
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(cli, ["egress", "patch", "sb-1"])
+        assert result.exit_code == 2
+        assert "Provide either --rule or --rules-file" in result.output
+        mock_ctx.connect_sandbox.assert_not_called()
+
+
 # Credential Vault commands
 
 
@@ -1576,21 +2034,56 @@ bindings: []
     def test_create_reports_the_yaml_parser_error(
         self, runner: CliRunner, tmp_path: Path
     ) -> None:
-        mock_sb = MagicMock()
         payload_path = tmp_path / "vault.yaml"
         payload_path.write_text("credentials: [\n")
-
-        result = _invoke(
-            runner,
-            ["credential-vault", "create", "sb-1", "--file", str(payload_path)],
-            sandbox=mock_sb,
-        )
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            result = runner.invoke(
+                cli, ["credential-vault", "create", "sb-1", "--file", str(payload_path)]
+            )
 
         assert result.exit_code != 0
         assert "line" in result.output
         assert str(payload_path) in result.output
-        mock_sb.connect_sandbox.assert_not_called()
-        mock_sb.credential_vault.create.assert_not_called()
+        mock_ctx.connect_sandbox.assert_not_called()
+
+    def test_create_and_patch_validate_locally_without_leaking_secrets(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        bad_create = tmp_path / "bad-vault.yaml"
+        bad_create.write_text(
+            "credentials:\n"
+            "  - name: ''\n"
+            "    source:\n"
+            "      value: TOP-SECRET-CREATE-TOKEN\n"
+            "bindings: []\n",
+            encoding="utf-8",
+        )
+        bad_patch = tmp_path / "bad-patch.yaml"
+        bad_patch.write_text(
+            "credentials:\n"
+            "  add:\n"
+            "    - name: ''\n"
+            "      source:\n"
+            "        value: TOP-SECRET-PATCH-TOKEN\n",
+            encoding="utf-8",
+        )
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config", return_value=mock_ctx.resolved_config), \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx):
+            create_res = runner.invoke(
+                cli, ["credential-vault", "create", "sb-1", "--file", str(bad_create)]
+            )
+            patch_res = runner.invoke(
+                cli, ["credential-vault", "patch", "sb-1", "--file", str(bad_patch)]
+            )
+
+        assert create_res.exit_code == 1
+        assert patch_res.exit_code == 1
+        assert "TOP-SECRET-CREATE-TOKEN" not in create_res.output
+        assert "TOP-SECRET-PATCH-TOKEN" not in patch_res.output
+        mock_ctx.connect_sandbox.assert_not_called()
 
     def test_get_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -2030,6 +2523,29 @@ class TestCommandLogs:
             "exec-1", cursor=None
         )
 
+    def test_raw_does_not_add_extra_blank_line_when_content_ends_with_newline(
+        self, runner: CliRunner
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=True)
+        mock_sb.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="line-one\n", cursor=9),
+            CommandLogs(content="", cursor=9),
+        ]
+
+        first = _invoke(
+            runner, ["command", "logs", "sb-1", "exec-1", "-o", "raw"], sandbox=mock_sb
+        )
+        second = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "--cursor", "9", "-o", "raw"],
+            sandbox=mock_sb,
+        )
+        assert first.exit_code == 0
+        assert first.output == "line-one\n"
+        assert second.exit_code == 0
+        assert second.output == ""
+
     def test_running_command_table_shows_single_page_cursor(
         self, runner: CliRunner
     ) -> None:
@@ -2142,6 +2658,30 @@ class TestCommandSession:
         mock_sb.commands.delete_session.assert_called_once_with("sess-123")
         assert "Deleted session: sess-123" in result.output
 
+    def test_session_run_handles_incomplete_stream(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+
+        def fake_run_in_session(_sid, _cmd, *, working_directory, timeout, handlers):
+            execution = Execution(id="sess-inc", execution_count=None, result=[], error=None)
+            dispatcher = ExecutionEventDispatcherSync(execution, handlers)
+            dispatcher.dispatch(EventNode(type="stdout", text="partial", timestamp=1))
+            raise SandboxInternalException(
+                "Session command stream ended without a terminal event",
+                error=SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+            )
+
+        mock_sb.commands.run_in_session.side_effect = fake_run_in_session
+        result = _invoke(
+            runner,
+            ["command", "session", "run", "sb-1", "sess-123", "--", "pwd"],
+            sandbox=mock_sb,
+            output_format="raw",
+        )
+        assert result.exit_code == 1
+        assert result.stdout == "partial\n"
+        assert "The output stream ended before the command finished" in result.stderr
+        mock_sb.close.assert_called_once()
+
 
 # Stable diagnostics
 
@@ -2235,9 +2775,9 @@ class TestDiagnosticsCommands:
 class _FakePTYWebSocket:
     """Minimal stand-in for a websockets client connection."""
 
-    def __init__(self, incoming: list) -> None:
+    def __init__(self, incoming: list[bytes | str]) -> None:
         self._incoming = list(incoming)
-        self.sent: list = []
+        self.sent: list[bytes | str] = []
 
     async def __aenter__(self) -> _FakePTYWebSocket:
         return self
@@ -2248,12 +2788,12 @@ class _FakePTYWebSocket:
     def __aiter__(self) -> _FakePTYWebSocket:
         return self
 
-    async def __anext__(self) -> object:
+    async def __anext__(self) -> bytes | str:
         if not self._incoming:
             raise StopAsyncIteration
         return self._incoming.pop(0)
 
-    async def send(self, data: object) -> None:
+    async def send(self, data: bytes | str) -> None:
         self.sent.append(data)
 
 
@@ -2429,7 +2969,7 @@ class TestTerminal:
 
 class TestStreamPTY:
     def test_error_frames_are_collected_and_exit_code_returned(self) -> None:
-        async def scenario() -> tuple[int | None, list[str]]:
+        async def scenario() -> tuple[tuple[int | None, list[str]], bytes]:
             ws = _FakePTYWebSocket(
                 [
                     b"\x01out",
@@ -2462,3 +3002,47 @@ class TestStreamPTY:
             return bytes(chunks)
 
         assert asyncio.run(scenario()) == b"scrollback"
+
+    def test_non_dict_json_frames_are_ignored(self) -> None:
+        async def scenario() -> tuple[int | None, list[str]]:
+            ws = _FakePTYWebSocket(
+                [
+                    '"just-a-string"',
+                    "[1, 2, 3]",
+                    '{"type":"exit","exit_code":"not-an-int"}',
+                ]
+            )
+
+            async def stdin_read() -> bytes:
+                return b""
+
+            return await stream_pty(ws, stdin_read=stdin_read, stdout_write=lambda _: None)
+
+        assert asyncio.run(scenario()) == (1, [])
+
+
+class TestClientContextTransport:
+    def test_shared_transport_stays_open_until_context_close(self, tmp_path: Path) -> None:
+        ctx = ClientContext(
+            resolved_config={
+                "api_key": "k",
+                "domain": "localhost:8080",
+                "protocol": "http",
+                "request_timeout": 30,
+                "use_server_proxy": False,
+                "color": False,
+            },
+            config_path=tmp_path / "config.toml",
+            cli_overrides={},
+        )
+        conn = ctx.connection_config
+        assert conn.transport is not None
+        assert conn.owns_transport is False
+
+        with patch.object(conn.transport, "close", wraps=conn.transport.close) as close_spy:
+            # Individual SDK consumer close() calls must not tear down the shared pool.
+            conn.close_transport_if_owned()
+            close_spy.assert_not_called()
+
+            ctx.close()
+            close_spy.assert_called_once()

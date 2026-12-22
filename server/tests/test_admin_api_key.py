@@ -188,6 +188,8 @@ def test_tenants_config_admin_api_keys_default_empty():
 def test_tenants_config_admin_api_keys_valid():
     cfg = TenantsConfig(admin_api_keys=["adm-key-1", "adm-key-2"])
     assert cfg.admin_api_keys == ["adm-key-1", "adm-key-2"]
+    assert "adm-key-1" not in repr(cfg)
+    assert "adm-key-2" not in repr(cfg)
 
 
 @pytest.mark.parametrize("bad_keys", [[""], ["   "], ["valid-key", "  "]])
