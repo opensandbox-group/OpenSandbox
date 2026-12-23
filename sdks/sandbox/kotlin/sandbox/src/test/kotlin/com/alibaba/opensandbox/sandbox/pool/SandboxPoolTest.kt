@@ -802,6 +802,7 @@ class SandboxPoolTest {
         try {
             assertTrue(sandboxCreated.await(5, TimeUnit.SECONDS))
             val retiredRunInFlight = currentRunInFlight(pool)
+            awaitCondition { retiredRunInFlight.get() == 1 }
             assertEquals(1, retiredRunInFlight.get())
             assertEquals(0, store.snapshotCounters("queued-completion-pool").idleCount)
 

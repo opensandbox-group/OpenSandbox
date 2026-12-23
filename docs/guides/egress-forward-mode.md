@@ -24,7 +24,7 @@ central gateway ──► inspects SNI / Host, applies policy or credentials ─
 
 When a server runs in `forward` mode, **every** sandbox automatically receives the forwarder sidecar:
 
-- **Omit `networkPolicy` and `credentialProxy`**: Create sandboxes without `networkPolicy` or `credentialProxy` (passing either field, calling `PUT`/`PATCH /networkpolicy`, or passing `OPENSANDBOX_EGRESS_*` env vars is rejected with `400 Bad Request`).
+- **Omit `networkPolicy` and `credentialProxy`**: Create sandboxes without `networkPolicy` or `credentialProxy` (passing either field, calling `PATCH`/`DELETE /networkpolicy`, or passing `OPENSANDBOX_EGRESS_*` env vars is rejected with `400 Bad Request`).
 - **Supported backends**: Docker (`network_mode = "bridge"`) and non-pooled Kubernetes Pod sandboxes (`BatchSandbox` and `agent-sandbox`). Kubernetes `extensions.poolRef`, Fast Sandbox (`templateId`), Windows sandboxes, and `gVisor` are rejected with `400`.
 - **Protocol boundaries**: Only IPv4 TCP is tunneled. Non-DNS UDP (including QUIC), ICMP, IPv6 TCP, and link-local `169.254.0.0/16` traffic are dropped fail-closed. If the central gateway terminates TLS, bake the gateway's root CA into your sandbox image.
 

@@ -934,6 +934,15 @@ class KubernetesRuntimeConfig(BaseModel):
             "kubernetes.template_mitm_ca_secret is set."
         ),
     )
+    template_pci_enabled: bool = Field(
+        default=False,
+        description=(
+            "When true, stamp metadata.annotations['sandbox.fast.io/pci-enabled'] = 'true' "
+            "on server-created SandboxTemplate CRs (OverlayBD/OCI and Native) to opt into "
+            "VirtIO-PCI builds for OSEP-0037 volumes. Default false preserves existing "
+            "MMIO behavior."
+        ),
+    )
     egress_signing_key_secrets: list[str] = Field(
         default_factory=list,
         description=(
