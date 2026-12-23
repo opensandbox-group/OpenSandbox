@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
+import websockets
 import yaml
 from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
@@ -55,7 +57,12 @@ from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
 )
 
 from opensandbox_cli.client import ClientContext
-from opensandbox_cli.commands.terminal import stream_pty
+from opensandbox_cli.commands.terminal import (
+    _connect_and_stream,
+    _raw_mode,
+    _TerminalHeartbeatTimeout,
+    stream_pty,
+)
 from opensandbox_cli.config import load_config_file
 from opensandbox_cli.main import cli
 from opensandbox_cli.output import OutputFormatter
@@ -532,8 +539,37 @@ class TestSandboxCreate:
         assert mock_create.call_args.kwargs["network_policy"].egress[0].target == "api.example.com"
         assert mock_create.call_args.kwargs["credential_proxy"].enabled is True
 
+    def test_create_passes_secure_access_to_sdk(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-secure"
+
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox",
+                    "create",
+                    "-o",
+                    "json",
+                    "--image",
+                    "python:3.12",
+                    "--secure-access",
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        mock_sb.close.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
+    @pytest.mark.parametrize("env", [None, {"K": "V"}, {"K": ""}, {"K": "a=b", "OTHER": " spaced "}])
     def test_create_from_template_calls_sdk(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
     ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-tpl"
@@ -559,6 +595,7 @@ class TestSandboxCreate:
                     "tpl_abc",
                     "--timeout",
                     "30m",
+                    *[arg for key, value in (env or {}).items() for arg in ("--env", f"{key}={value}")],
                     "--metadata",
                     "team=infra",
                     "--extension",
@@ -578,13 +615,50 @@ class TestSandboxCreate:
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
+        if env is None:
+            assert "env" not in kwargs
+        else:
+            assert kwargs["env"] == env
         data = json.loads(result.output)
         assert data["template"] == "tpl_abc"
+
+    @pytest.mark.parametrize("option,value", [
+        ("--image", "python:3.12"),
+        ("--image-auth-username", "alice"),
+        ("--image-auth-password", "secret"),
+        ("--resource", "cpu=1"),
+        ("--entrypoint", "sh"),
+        ("--credential-proxy", None),
+        ("--secure-access", None),
+        ("--snapshot-id", "snap-1"),
+    ])
+    def test_create_from_template_rejects_workload_flags_with_env(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str | None
+    ) -> None:
+        flags = [option] if value is None else [option, value]
+        with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
+            result = _invoke(runner, [
+                "sandbox", "create", "--template", "tpl_abc", "--timeout", "30m",
+                "--env", "K=V", *flags,
+            ])
+
+        assert result.exit_code != 0
+        assert option in result.output
+        assert "cannot be combined with --template" in result.output or "mutually exclusive" in result.output
+        mock_create.assert_not_called()
 
     def test_create_from_template_requires_timeout(self, runner: CliRunner) -> None:
         result = _invoke(runner, ["sandbox", "create", "--template", "tpl_abc"])
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
+
+    def test_create_from_template_rejects_secure_access(self, runner: CliRunner) -> None:
+        result = _invoke(
+            runner,
+            ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+        )
+        assert result.exit_code != 0
+        assert "--secure-access cannot be combined with --template" in result.output
 
     @pytest.mark.parametrize(
         ("flags", "expected_resource_kwargs"),
@@ -733,8 +807,9 @@ class TestSandboxCreate:
         data = json.loads(result.output)
         assert data["timeout"] == "manual-cleanup"
 
+    @pytest.mark.parametrize("env", [None, {}, {"K": "V"}, {"K": "", "OTHER": "a=b"}])
     def test_create_from_file_with_template_calls_sdk(
-        self, runner: CliRunner, tmp_path: Path
+        self, runner: CliRunner, tmp_path: Path, env: dict[str, str] | None
     ) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-tpl"
@@ -742,6 +817,7 @@ class TestSandboxCreate:
         request_path.write_text(json.dumps({
             "templateId": "tpl_abc",
             "timeout": 1800,
+            "env": env,
             "metadata": {"team": "infra"},
             "extensions": {"storage.id": "abc123"},
             "networkPolicy": {
@@ -769,8 +845,120 @@ class TestSandboxCreate:
         assert kwargs["metadata"] == {"team": "infra"}
         assert kwargs["extensions"] == {"storage.id": "abc123"}
         assert kwargs["network_policy"].egress[0].target == "api.example.com"
+        if env is None:
+            assert "env" not in kwargs
+        else:
+            assert kwargs["env"] == env
 
-    @pytest.mark.parametrize("flags", [["--image", "python:3.11"], ["--inherit-snapshot-resources"]])
+    @pytest.mark.parametrize("field,value", [
+        ("resourceLimits", {"cpu": "1"}),
+        ("resourceRequests", {"cpu": "1"}),
+        ("entrypoint", ["sh"]),
+        ("platform", {"os": "linux", "arch": "amd64"}),
+        ("credentialProxy", True),
+        ("secureAccess", True),
+        ("lifecycle", {"preStart": {"command": ["echo", "hi"]}}),
+        ("image", "python:3.12"),
+        ("snapshotId", "snap-1"),
+    ])
+    def test_create_from_template_file_rejects_workload_fields_with_env(
+        self, runner: CliRunner, tmp_path: Path, field: str, value: object
+    ) -> None:
+        request_path = tmp_path / "sandbox-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc", "timeout": 1800, "env": {"K": "V"}, field: value,
+        }))
+        with patch("opensandbox.sync.sandbox.SandboxSync.create_from_template") as mock_create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(request_path)])
+
+        assert result.exit_code != 0
+        assert f"'{field}'" in result.output or (field == "lifecycle" and "'lifecycle.preStart'" in result.output)
+        assert "cannot combine 'templateId'" in result.output or "must set only one" in result.output
+        mock_create.assert_not_called()
+
+    def test_create_from_template_env_errors_clearly_on_older_sdk(
+        self, runner: CliRunner
+    ) -> None:
+        def _legacy_create_from_template(
+            template_id, *, timeout, connection_config=None, skip_health_check=False
+        ):
+            raise AssertionError("should not be called")
+
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch(
+                 "opensandbox.sync.sandbox.SandboxSync.create_from_template",
+                 new=_legacy_create_from_template,
+             ):
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--env", "K=V"],
+            )
+
+        assert result.exit_code != 0
+        assert "does not support template 'env'" in result.output
+        assert "Upgrade 'opensandbox'" in result.output
+
+    def test_create_from_template_forwards_volumes_flag_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-vol"
+        volumes_payload = [
+            {
+                "name": "ws",
+                "pvc": {"claimName": "ws-claim", "storage": "2Gi"},
+                "mountPath": "/workspace",
+            }
+        ]
+        volumes_path = tmp_path / "volumes.json"
+        volumes_path.write_text(json.dumps(volumes_payload))
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                [
+                    "sandbox", "create", "-o", "json",
+                    "--template", "tpl_abc",
+                    "--timeout", "30m",
+                    "--volumes-file", str(volumes_path),
+                ],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].pvc.claim_name == "ws-claim"
+
+        request_path = tmp_path / "template-volumes-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 1800,
+            "volumes": volumes_payload,
+        }))
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["volumes"][0].name == "ws"
+
+    @pytest.mark.parametrize(
+        "flags",
+        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+    )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
     ) -> None:
@@ -2616,6 +2804,57 @@ class _FakePTYWebSocket:
         self.sent.append(data)
 
 
+class _HeartbeatPTYWebSocket(_FakePTYWebSocket):
+    """Keep the socket open and optionally answer application-level probes."""
+
+    def __init__(self, reply: bytes | str | None) -> None:
+        super().__init__(['{"type":"connected","mode":"pty","role":"holder"}'])
+        self.reply = reply
+        self.probes = 0
+        self.responses: asyncio.Queue[bytes | str] = asyncio.Queue()
+
+    async def __anext__(self) -> bytes | str:
+        if self._incoming:
+            return await super().__anext__()
+        try:
+            # Bound the fixture itself so the pre-fix client also returns.
+            return await asyncio.wait_for(self.responses.get(), timeout=1)
+        except asyncio.TimeoutError:
+            raise StopAsyncIteration from None
+
+    async def send(self, data: bytes | str) -> None:
+        await super().send(data)
+        if not isinstance(data, str) or json.loads(data).get("type") != "ping":
+            return
+        self.probes += 1
+        if self.reply is not None and self.probes <= 10:
+            self.responses.put_nowait(
+                self.reply if self.probes < 10 else '{"type":"exit","exit_code":7}'
+            )
+
+
+class _BlockedSendPTYWebSocket(_HeartbeatPTYWebSocket):
+    """The remote PTY keeps sending output while a client write is pending."""
+
+    def __init__(self) -> None:
+        super().__init__(reply=None)
+
+    async def send(self, data: bytes | str) -> None:
+        await super().send(data)
+        if not isinstance(data, str) or json.loads(data).get("type") != "ping":
+            return
+        loop = asyncio.get_running_loop()
+        output = loop.call_later(0.15, self.responses.put_nowait, b"\x01still running")
+        exit_frame = loop.call_later(
+            0.30, self.responses.put_nowait, '{"type":"exit","exit_code":7}'
+        )
+        try:
+            await asyncio.Future()
+        finally:
+            output.cancel()
+            exit_frame.cancel()
+
+
 def _replay_frame(payload: bytes, offset: int = 0) -> bytes:
     return b"\x03" + offset.to_bytes(8, "big") + payload
 
@@ -2629,6 +2868,7 @@ def _invoke_terminal(
     connect_error: Exception | None = None,
     endpoint: str = "execd.example:44772",
     protocol: str = "http",
+    websocket: _FakePTYWebSocket | None = None,
 ):
     """Run `osb terminal` with the execd PTY boundary fully mocked.
 
@@ -2644,7 +2884,7 @@ def _invoke_terminal(
     connection.protocol = protocol
     connection.get_api_key.return_value = ""
 
-    ws = _FakePTYWebSocket(incoming)
+    ws = websocket if websocket is not None else _FakePTYWebSocket(incoming)
     stdout = bytearray()
     connect_calls: list = []
     chunks = list(stdin_chunks or [])
@@ -2654,7 +2894,9 @@ def _invoke_terminal(
             return chunks.pop(0)
         return b""
 
-    def fake_connect(url: str, additional_headers: dict | None = None):
+    def fake_connect(
+        url: str, additional_headers: dict | None = None, **_kwargs: object
+    ) -> _FakePTYWebSocket:
         connect_calls.append((url, additional_headers))
         if connect_error is not None:
             raise connect_error
@@ -2714,6 +2956,164 @@ class TestTerminal:
             ("ws://execd.example:44772/pty/sess-1/ws", {"User-Agent": "osb-test"})
         ]
         assert delete.call_args.args[2] == "sess-1"
+
+    def test_unresponsive_sandbox_times_out_but_keeps_session(
+        self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.01
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.05
+        )
+
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], websocket=ws
+        )
+
+        assert result.exit_code == 1
+        assert "Terminal connection timed out waiting for the sandbox." in result.output
+        assert "The PTY session was kept on the sandbox: sess-1" in result.output
+        assert ws.probes >= 1
+        delete.assert_not_called()
+
+    @pytest.mark.parametrize("reply", ['{"type":"pong"}', b"\x01hello"])
+    def test_healthy_idle_terminal_preserves_output_and_exit_status(
+        self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch, reply: bytes | str
+    ) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=reply)
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.03
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.2
+        )
+
+        result, _, _, delete, _, stdout = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], websocket=ws
+        )
+
+        assert result.exit_code == 7
+        assert stdout == (b"hello" * 9 if isinstance(reply, bytes) else b"")
+        assert ws.probes >= 10
+        delete.assert_called_once()
+
+    def test_remote_output_keeps_terminal_alive_during_a_pending_write(
+        self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _BlockedSendPTYWebSocket()
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.01
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.2
+        )
+
+        result, _, _, _, _, stdout = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], websocket=ws
+        )
+
+        assert result.exit_code == 7
+        assert stdout == b"still running"
+
+    def test_delayed_connected_frame_extends_terminal_liveness(
+        self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class StartingPTY(_FakePTYWebSocket):
+            async def __anext__(self) -> bytes | str:
+                await asyncio.sleep(0.12)
+                return await super().__anext__()
+
+        # Every frame arrives within the idle window of its predecessor; the
+        # first pong arrives outside the original window from the WS handshake.
+        ws = StartingPTY(
+            [
+                '{"type":"connected","mode":"pty","role":"holder","session_id":"sess-1"}',
+                '{"type":"pong"}',
+                '{"type":"exit","exit_code":7}',
+            ]
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.03
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.14
+        )
+
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], websocket=ws
+        )
+
+        assert result.exit_code == 7
+        delete.assert_called_once()
+
+    def test_disconnected_terminal_keeps_session(self, runner: CliRunner) -> None:
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[]
+        )
+
+        assert result.exit_code == 1
+        assert "The PTY session was kept on the sandbox: sess-1" in result.output
+        assert "Terminal connection lost." in result.output
+        delete.assert_not_called()
+
+    def test_failed_connection_removes_unstarted_session(self, runner: CliRunner) -> None:
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], connect_error=OSError("closed")
+        )
+
+        assert result.exit_code == 1
+        assert "Terminal connection failed: closed" in result.output
+        delete.assert_called_once()
+
+    def test_heartbeat_timeout_restores_real_tty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pty = pytest.importorskip("pty")
+        termios = pytest.importorskip("termios")
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.01
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.1
+        )
+
+        async def scenario() -> None:
+            probe_seen = asyncio.Event()
+
+            async def handle(ws: websockets.ServerConnection) -> None:
+                async for message in ws:
+                    if isinstance(message, str) and json.loads(message).get("type") == "ping":
+                        probe_seen.set()
+
+            async def stdin_read() -> bytes:
+                return b""
+
+            async with websockets.serve(handle, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                master, slave = pty.openpty()
+                try:
+                    previous = termios.tcgetattr(slave)
+                    with pytest.raises(_TerminalHeartbeatTimeout), _raw_mode(slave):
+                        assert termios.tcgetattr(slave) != previous
+                        await asyncio.wait_for(
+                            _connect_and_stream(
+                                f"ws://127.0.0.1:{port}",
+                                {},
+                                stdin_read=stdin_read,
+                                stdout_write=lambda _: None,
+                                get_size=lambda: (80, 24),
+                            ),
+                            timeout=3,
+                        )
+                    assert probe_seen.is_set()
+                    assert termios.tcgetattr(slave) == previous
+                finally:
+                    os.close(master)
+                    os.close(slave)
+
+        asyncio.run(scenario())
 
     def test_workdir_is_forwarded_to_session_creation(
         self, runner: CliRunner

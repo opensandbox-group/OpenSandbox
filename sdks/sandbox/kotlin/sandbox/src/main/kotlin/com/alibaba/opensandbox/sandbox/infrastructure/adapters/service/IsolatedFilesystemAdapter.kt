@@ -240,7 +240,7 @@ internal class IsolatedFilesystemAdapter(
                     .post(builder.build())
                     .build()
 
-            httpClientProvider.transferClient.newCall(request).execute().use { response ->
+            httpClientProvider.uploadClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw response.toSandboxApiException { statusCode, body ->
                         "Failed to write files. Status code: $statusCode, Body: $body"

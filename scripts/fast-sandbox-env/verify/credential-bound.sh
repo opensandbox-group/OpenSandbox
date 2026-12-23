@@ -610,11 +610,11 @@ credential_bound_verify() {
 	code_a="$(cb_digest "$cred_a")"; code_a2="$(cb_digest "$cred_a2")"; code_b="$(cb_digest "$cred_b")"
 
 	cb_origin_up
-	local policy="$CB_WORK_DIR/policy.json" deny_policy="$CB_WORK_DIR/deny-policy.json"
+	local policy="$CB_WORK_DIR/policy.json" deny_patch allow_patch
 	jq -n --arg ip "$CB_ORIGIN_IP" --arg domain "$MITM_ECHO_DOMAIN" \
 		'{defaultAction: "deny", egress: [{action: "allow", target: $ip}, {action: "allow", target: $domain}]}' > "$policy"
-	jq -n --arg ip "$CB_ORIGIN_IP" --arg domain "$MITM_ECHO_DOMAIN" \
-		'{defaultAction: "deny", egress: [{action: "deny", target: $ip}, {action: "allow", target: $domain}]}' > "$deny_policy"
+	deny_patch="$(jq -nc --arg ip "$CB_ORIGIN_IP" '[{action: "deny", target: $ip}]')"
+	allow_patch="$(jq -nc --arg ip "$CB_ORIGIN_IP" '[{action: "allow", target: $ip}]')"
 
 	local sbx_a sbx_b pod pod_uid
 	cb_create_sandbox a "$policy"; sbx_a="$CB_LAST_ID"
@@ -628,8 +628,8 @@ credential_bound_verify() {
 	cb_until "AC2: A (no vault yet) likewise passes through" 60 "$sbx_a" ac2-a absent
 
 	# AC8 — deny on the passthrough flow (B), origin proven alive per probe.
-	server_api PUT "/sandboxes/$sbx_b/networkpolicy" "$(cat "$deny_policy")" >/dev/null \
-		|| fail "AC8: networkpolicy deny PUT failed"
+	server_api PATCH "/sandboxes/$sbx_b/networkpolicy" "$deny_patch" >/dev/null \
+		|| fail "AC8: networkpolicy deny PATCH failed"
 	local attempt denied=0
 	for attempt in $(seq 1 30); do
 		cb_guest_once "$sbx_b" "ac8-deny-$attempt"
@@ -649,8 +649,8 @@ credential_bound_verify() {
 	done
 	[[ "$denied" == 1 ]] || fail "AC8: passthrough flow still reached the origin under the deny policy ($(cb_result_summary))"
 	pass "AC8: deny blocks the passthrough flow while the origin stays reachable"
-	server_api PUT "/sandboxes/$sbx_b/networkpolicy" "$(cat "$policy")" >/dev/null \
-		|| fail "AC8: networkpolicy restore PUT failed"
+	server_api PATCH "/sandboxes/$sbx_b/networkpolicy" "$allow_patch" >/dev/null \
+		|| fail "AC8: networkpolicy restore PATCH failed"
 	cb_until "AC8: restored policy reopens the passthrough flow" 60 "$sbx_b" ac8-restored absent
 
 	# AC3 — A bound, B unbound, same host, both alive.

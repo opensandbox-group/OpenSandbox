@@ -96,9 +96,10 @@ func setupNft(ctx context.Context, nftMgr nftApplier, initialPolicy *policy.Netw
 
 func parseNftOptions(upstream *mitmproxy.UpstreamProxySpec) (nftables.Options, error) {
 	opts := nftables.Options{
-		BlockDoT:              true,
-		ControlTraffic:        len(config.ScanControlMarksFromEnv()) > 0,
-		QuiesceOnApplyFailure: config.EnvBool(constants.EnvExperimentalRevisionRuntime),
+		BlockDoT:                       true,
+		ControlTraffic:                 len(config.ScanControlMarksFromEnv()) > 0,
+		QuiesceOnApplyFailure:          config.EnvBool(constants.EnvExperimentalRevisionRuntime),
+		SnapshotPreInboundOnFirstApply: true,
 	}
 	if config.EnvBool(constants.EnvBlockDoH443) {
 		opts.BlockDoH443 = true
