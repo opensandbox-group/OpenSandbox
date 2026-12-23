@@ -17,11 +17,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+import anyio
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from opensandbox import Sandbox, SandboxManager
@@ -53,6 +55,8 @@ from opensandbox.models.sandboxes import (
     SandboxRenewResponse,
 )
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -324,13 +328,22 @@ def register_tools(
             if ctx:
                 await ctx.report_progress(progress=1.0, total=1.0, message="Done")
         except BaseException:
-            removed = await state.remove(sandbox.id)
-            target = removed or sandbox
-            try:
-                await target.kill()
-            finally:
-                with contextlib.suppress(Exception):
-                    await target.close()
+            # MCP 2.x cancels tool calls via an anyio cancel scope; shield
+            # rollback so remove/kill/close complete instead of leaking the sandbox.
+            with anyio.CancelScope(shield=True):
+                removed = await state.remove(sandbox.id)
+                target = removed or sandbox
+                try:
+                    await target.kill()
+                except Exception:
+                    logger.warning(
+                        "Failed to kill sandbox %s during create rollback",
+                        target.id,
+                        exc_info=True,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        await target.close()
             raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 

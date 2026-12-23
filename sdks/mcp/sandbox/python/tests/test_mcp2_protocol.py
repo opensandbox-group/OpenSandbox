@@ -303,3 +303,67 @@ async def test_mcp2_handshake_version_negotiation_and_legacy_tools(
 
     assert initialized.protocol_version == expected_version
     assert len(listed.tools) == _EXPECTED_TOOL_COUNT
+
+
+async def test_mcp2_sandbox_create_cancellation_kills_and_cleans_up_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered_get_info = anyio.Event()
+    rollback_done = anyio.Event()
+    created: list[_SlowCreateSandbox] = []
+
+    class _SlowCreateSandbox(_FakeSandbox):
+        def __init__(self, sandbox_id: str) -> None:
+            super().__init__(sandbox_id)
+            self.killed = False
+            self.closed = False
+
+        async def get_info(self):
+            entered_get_info.set()
+            await anyio.sleep_forever()
+
+        async def kill(self) -> None:
+            await anyio.sleep(0)
+            self.killed = True
+
+        async def close(self) -> None:
+            try:
+                await anyio.sleep(0)
+                self.closed = True
+            finally:
+                rollback_done.set()
+
+    class _CreateSandboxModule:
+        @staticmethod
+        async def create(*args, **kwargs):
+            sbx = _SlowCreateSandbox("sbx-cancelled")
+            created.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _CreateSandboxModule)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        async with anyio.create_task_group() as call_group:
+            call_group.start_soon(
+                mcp_session.call_tool,
+                "sandbox_create",
+                {"image": "python:3.11"},
+            )
+            with anyio.fail_after(5):
+                await entered_get_info.wait()
+            call_group.cancel_scope.cancel()
+
+        with anyio.fail_after(5):
+            await rollback_done.wait()
+
+        lookup = await mcp_session.call_tool(
+            "sandbox_get_metrics",
+            {"sandbox_id": "sbx-cancelled"},
+        )
+
+    assert len(created) == 1
+    assert created[0].killed is True
+    assert created[0].closed is True
+    assert lookup.is_error is True
+    assert "Sandbox not found in local registry" in _text_content(lookup)

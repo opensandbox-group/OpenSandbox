@@ -443,3 +443,43 @@ async def test_create_server_lifespan_closes_owned_transport_on_exit() -> None:
     async with mcp._lowlevel_server.lifespan(mcp._lowlevel_server):
         assert spy.closed is False
     assert spy.closed is True
+
+
+@pytest.mark.asyncio
+async def test_sandbox_create_rollback_kill_error_preserves_original_error(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxApiException
+
+    fake, state = server
+    created: list[_FailingRollbackSandbox] = []
+
+    class _FailingRollbackSandbox(_FakeSandbox):
+        def __init__(self, sandbox_id: str) -> None:
+            super().__init__(sandbox_id)
+            self.kill_calls = 0
+
+        async def get_info(self):
+            raise SandboxApiException("get_info unavailable", status_code=503)
+
+        async def kill(self) -> None:
+            self.kill_calls += 1
+            raise SandboxApiException("cleanup kill failed", status_code=500)
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def create(*args, **kwargs):
+            sbx = _FailingRollbackSandbox("sbx-rollback-err")
+            created.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    with pytest.raises(ToolError, match="get_info unavailable"):
+        await fake.tools["sandbox_create"]("python:3.11")
+
+    assert len(created) == 1
+    assert created[0].kill_calls == 1
+    assert created[0].closed is True
+    assert "sbx-rollback-err" not in state.sandboxes
