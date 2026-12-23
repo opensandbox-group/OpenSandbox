@@ -3,7 +3,7 @@ title: Client-Initiated Reverse TCP Port Forwarding
 authors:
   - "@noxlys"
 creation-date: 2026-12-21
-last-updated: 2026-12-21
+last-updated: 2026-12-23
 status: draft
 ---
 
@@ -212,7 +212,7 @@ A new `pkg/reverseforward` package in `components/execd` owns the session manage
 | `--reverse-forward-handshake-timeout` | `EXECD_REVERSE_FORWARD_HANDSHAKE_TIMEOUT` | `10s` | Time allowed for the first `register` frame. |
 | `--reverse-forward-max-handshake-bytes` | `EXECD_REVERSE_FORWARD_MAX_HANDSHAKE_BYTES` | `65536` | Maximum size of the `register` frame. |
 
-Setting `--reverse-forward-max-forwards=0` disables the endpoint (the upgrade returns a clear error). A session that would exceed `--reverse-forward-max-sessions` is rejected before upgrade with HTTP `429` and `error=session_limit` (the pending-handshake slot is acquired at upgrade time and released on session close), and the `reverse_forward_sessions_total{outcome="limit"}` metric is incremented. A connection accepted beyond the connection limit is accepted and immediately closed with a reset, and the `reverse_forward_connection_total{outcome="limit"}` metric is incremented.
+Setting `--reverse-forward-max-forwards=0` disables the endpoint (the upgrade returns a clear error). A session that would exceed `--reverse-forward-max-sessions` is rejected before upgrade with HTTP `429` and `error=session_limit` (the pending-handshake slot is acquired at upgrade time and released on session close), and the `execd_reverse_forward_sessions_total{outcome="limit"}` metric is incremented. A connection accepted beyond the connection limit is accepted and immediately closed with a reset, and the `execd_reverse_forward_connections_total{outcome="limit"}` metric is incremented.
 
 ### SDK surface
 
@@ -265,7 +265,7 @@ No lifecycle server route is required. The endpoint returned by `GetEndpoint(447
 `execd` emits structured logs and metrics:
 
 - `reverse_forward.session_opened` with `sandbox_id`, forward count, and ports.
-- `reverse_forward.connection_closed` with `sandbox_port`, `destination`, `bytes_from_sandbox`, `bytes_to_sandbox`, `duration_ms`, and `outcome` (`closed`, `open_failed`, `open_timeout`, `reset`, `limit`).
+- `reverse_forward.connection_closed` with `sandbox_id`, `sandbox_port`, `destination`, `bytes_from_sandbox`, `bytes_to_sandbox`, `duration_ms`, and `outcome` (`closed`, `open_failed`, `open_timeout`, `reset`, `limit`). `sandbox_id` is included explicitly because execd does not attach `OPENSANDBOX_ID` to log records automatically, so aggregated per-connection events must carry it to be attributable to a sandbox.
 - Metrics: `execd_reverse_forward_active_sessions`, `execd_reverse_forward_sessions_total{outcome}`, `execd_reverse_forward_active_forwards`, `execd_reverse_forward_active_connections`, `execd_reverse_forward_connections_total{outcome}`, and `execd_reverse_forward_bytes_total{direction}`.
 
 Payload bytes are never logged. Destination addresses are host-local addresses chosen by the client; if an operator considers them sensitive, the log field can be reduced to the sandbox port while keeping the audit record in the client-side handle.
