@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
+from opensandbox_server.config import AppConfig, RuntimeConfig
 from opensandbox_server.services.constants import (
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
@@ -132,6 +133,7 @@ def test_unmount_reports_both_failures(failure) -> None:
 
 
 def test_failed_unmount_does_not_abort_expired_sandbox_cleanup_on_restart() -> None:
+    config = AppConfig(runtime=RuntimeConfig(type="docker", execd_image="execd:test"))
     first, second = "/mnt/ossfs/bucket/first", "/mnt/ossfs/bucket/second"
     labels = {
         SANDBOX_ID_LABEL: "expired",
@@ -160,7 +162,7 @@ def test_failed_unmount_does_not_abort_expired_sandbox_cleanup_on_restart() -> N
         main = containers.get.return_value
         main.attrs = {"Config": {"Labels": labels}, "State": {"Running": False}}
 
-        service = DockerSandboxService()
+        service = DockerSandboxService(config=config)
 
         # Only the failed mount should remain tracked for a later release.
         assert service._ossfs_mount_ref_counts == {first: 1}
