@@ -24,6 +24,10 @@ import { CREATED_SERIES_COLORS, createdSeriesColor, type CreatedBucket, type Cre
 echarts.use([BarChart, LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
 
 const TOTAL_COLOR = '#10239e';
+/** Legend label for the total line (display only). */
+const CREATED_TOTAL_LEGEND = '合计';
+/** Internal series name so a label value of「合计」does not share the legend key. */
+const CREATED_TOTAL_SERIES_NAME = '__created_total__';
 
 function axisLabel(point: string, bucket: CreatedBucket): string {
   return bucket === 'day' ? point.slice(5) : point;
@@ -63,7 +67,7 @@ function buildOption(
     ? [
         {
           id: 'created-total',
-          name: '合计',
+          name: CREATED_TOTAL_SERIES_NAME,
           type: 'line' as const,
           data: totals,
           symbol: 'circle',
@@ -77,7 +81,11 @@ function buildOption(
   return {
     color: CREATED_SERIES_COLORS,
     tooltip: { trigger: 'axis', axisPointer: { type: variant === 'line' ? 'line' : 'shadow' } },
-    legend: { type: 'scroll', top: 0 },
+    legend: {
+      type: 'scroll',
+      top: 0,
+      formatter: (name: string) => (name === CREATED_TOTAL_SERIES_NAME ? CREATED_TOTAL_LEGEND : name),
+    },
     grid: { left: 48, right: 16, top: 48, bottom: 28 },
     xAxis: {
       type: 'category',

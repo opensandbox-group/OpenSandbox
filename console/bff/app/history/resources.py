@@ -15,10 +15,30 @@
 from __future__ import annotations
 
 import re
+from decimal import ROUND_CEILING, Decimal, localcontext
 from typing import Any
 
 _DEFAULT_CPU = "1"
 _DEFAULT_MEMORY = "512Mi"
+
+# Mirrors server opensandbox_server.services.helpers.MEMORY_PATTERN / multipliers.
+_MEMORY_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)([kmgti]i?|[kmgti]?b)?\s*$", re.IGNORECASE)
+_MEMORY_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1_000,
+    "kb": 1_000,
+    "ki": 1024,
+    "m": 1_000_000,
+    "mb": 1_000_000,
+    "mi": 1024**2,
+    "g": 1_000_000_000,
+    "gb": 1_000_000_000,
+    "gi": 1024**3,
+    "t": 1_000_000_000_000,
+    "tb": 1_000_000_000_000,
+    "ti": 1024**4,
+}
 
 _MEMORY_RE = re.compile(
     r"^(\d+(?:\.\d+)?)\s*(Ki|Mi|Gi|Ti|K|M|G|T)?$",
@@ -68,10 +88,31 @@ def parse_cpu_cores(value: str | None) -> float:
         return 1.0
 
 
+def _memory_limit_bytes(value: str) -> int | None:
+    raw = value.strip()
+    match = _MEMORY_PATTERN.match(raw)
+    if not match:
+        return None
+    amount_text = match.group(1)
+    unit = (match.group(2) or "").lower()
+    multiplier = _MEMORY_MULTIPLIERS.get(unit)
+    if multiplier is None:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = len(amount_text) + 20
+        result = Decimal(amount_text) * multiplier
+    if result > (1 << 63) - 1:
+        return None
+    return int(result.to_integral_value(rounding=ROUND_CEILING))
+
+
 def parse_memory_gi(value: str | None) -> float:
     if not value:
         return 0.5
     raw = value.strip()
+    nbytes = _memory_limit_bytes(raw)
+    if nbytes is not None:
+        return nbytes / (1024**3)
     m = _MEMORY_RE.match(raw)
     if not m:
         try:

@@ -468,7 +468,13 @@ export function SandboxResourceRecommendationPage() {
       <Typography.Title level={4}>资源推荐</Typography.Title>
       <Typography.Paragraph type="secondary">
         在<Link to="/history/sandboxes">申请历史</Link>点击「计算沙箱推荐配置」后，计算在后台进行，完成后可在本页查看具体推荐数据。
-        Prometheus 与 PromQL 在<Link to="/platform/settings">系统设置 → 资源推荐</Link>中配置。
+        {isAdmin ? (
+          <>
+            Prometheus 与 PromQL 在<Link to="/platform/settings">系统设置 → 资源推荐</Link>中配置。
+          </>
+        ) : (
+          <>Prometheus 与 PromQL 由集群管理员在「系统设置 → 资源推荐」中配置。</>
+        )}
       </Typography.Paragraph>
 
       {error && <Alert type="error" message={error} showIcon style={{ marginBottom: 16 }} />}
