@@ -20,6 +20,7 @@ They can carry an HTML, plain-text or empty body, or a status code that
 """
 
 import runpy
+from http import HTTPStatus
 from pathlib import Path
 
 import httpx
@@ -27,6 +28,8 @@ import pytest
 
 from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
+from opensandbox.api.execd import Client
+from opensandbox.api.execd.api.health import ping
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
@@ -153,9 +156,18 @@ def test_generation_leaves_unparsable_error_bodies_unparsed(tmp_path: Path) -> N
     assert operation.read_text(encoding="utf-8") == first_pass
 
 
-def test_generation_keeps_status_codes_as_integers(tmp_path: Path) -> None:
+def test_generated_response_keeps_http_status_for_known_codes() -> None:
+    client = Client(
+        base_url="http://localhost",
+        httpx_args={"transport": _transport(200, b"")},
+    )
+    response = ping.sync_detailed(client=client)
+    assert response.status_code is HTTPStatus.OK
+
+
+def test_generation_keeps_nonstandard_status_codes(tmp_path: Path) -> None:
     script = Path(__file__).resolve().parents[1] / "scripts/generate_api.py"
-    post_process = runpy.run_path(str(script))["keep_status_codes_as_integers"]
+    post_process = runpy.run_path(str(script))["keep_nonstandard_status_codes"]
     operation = tmp_path / "get_sandbox.py"
     operation.write_text(
         "from http import HTTPStatus\n"
@@ -171,6 +183,10 @@ def test_generation_keeps_status_codes_as_integers(tmp_path: Path) -> None:
     types.write_text(
         "from http import HTTPStatus\n"
         "\n"
+        "from attrs import define\n"
+        "\n"
+        "\n"
+        "@define\n"
         "class Response:\n"
         "    status_code: HTTPStatus\n",
         encoding="utf-8",
@@ -186,6 +202,10 @@ def test_generation_keeps_status_codes_as_integers(tmp_path: Path) -> None:
         "        status_code=response.status_code,\n"
         "    )\n"
     )
-    assert types.read_text(encoding="utf-8") == (
-        "\nclass Response:\n    status_code: int\n"
-    )
+    first_pass = types.read_text(encoding="utf-8")
+    response_type = runpy.run_path(str(types))["Response"]
+    assert response_type(status_code=404).status_code is HTTPStatus.NOT_FOUND
+    assert response_type(status_code=524).status_code == 524
+
+    post_process(tmp_path)
+    assert types.read_text(encoding="utf-8") == first_pass
