@@ -503,6 +503,47 @@ async def test_sandbox_connect_killed_during_get_info_does_not_register(
 
 
 @pytest.mark.asyncio
+async def test_sandbox_connect_killed_during_failing_get_info_reports_kill(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    connected: list[_FakeSandbox] = []
+
+    class _FailingSlowInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            entered.set()
+            await release.wait()
+            raise SandboxException("transient 503")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            sbx = _FailingSlowInfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(
+        fake.tools["sandbox_connect"]("sbx-failing-info")
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-failing-info")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-failing-info" not in state.sandboxes
+    assert connected[0].closed is True
+
+
+@pytest.mark.asyncio
 async def test_create_server_lifespan_closes_owned_transport_on_exit() -> None:
     from opensandbox_mcp.server import create_server
 

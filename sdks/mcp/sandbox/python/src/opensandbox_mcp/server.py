@@ -99,6 +99,12 @@ def _discard_connecting(
         state.connecting.pop(sandbox_id)
 
 
+def _killed_while_connecting_error(sandbox_id: str) -> ToolError:
+    return ToolError(
+        f"Sandbox {sandbox_id} was killed while connection was in progress"
+    )
+
+
 class StatusResponse(BaseModel):
     status: str = Field(description="Operation status string.")
 
@@ -372,40 +378,42 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        # Reject a connect that was killed while it was in flight before
-        # touching the registry or issuing any request through the handle.
+        # Kill check 1 (before validation): a connect killed while
+        # Sandbox.connect() was in flight must not issue get_info() through the
+        # handle or touch the registry.
         async with state.lock:
-            killed_while_connecting = (
-                state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            )
-        if killed_while_connecting:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
             with contextlib.suppress(Exception):
                 await sandbox.close()
-            raise ToolError(
-                f"Sandbox {sandbox_id} was killed while connection was in progress"
-            )
+            raise _killed_while_connecting_error(sandbox_id)
         # Validate the new handle before it replaces, and closes, a previously
         # registered one: a failed get_info() must leave the existing entry
         # usable instead of emptying the registry.
         try:
             info = await sandbox.get_info()
-        except BaseException:
+        except BaseException as exc:
             with contextlib.suppress(Exception):
                 await sandbox.close()
+            # Kill check 2: a kill can make get_info() itself fail; it still
+            # deserves the killed error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _killed_while_connecting_error(sandbox_id) from exc
             raise
+        # Kill check 3: a kill between validation and registration. A kill
+        # after registration is covered by sandbox_kill popping the entry.
         old: Sandbox | None = None
         async with state.lock:
-            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
-                killed_while_connecting = True
-            else:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
                 old = state.sandboxes.get(sandbox.id)
                 state.sandboxes[sandbox.id] = sandbox
-        if killed_while_connecting:
+        if killed:
             with contextlib.suppress(Exception):
                 await sandbox.close()
-            raise ToolError(
-                f"Sandbox {sandbox_id} was killed while connection was in progress"
-            )
+            raise _killed_while_connecting_error(sandbox_id)
         if old is not None and old is not sandbox:
             with contextlib.suppress(Exception):
                 await old.close()
