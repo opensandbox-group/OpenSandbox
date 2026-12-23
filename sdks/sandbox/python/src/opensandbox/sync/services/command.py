@@ -67,8 +67,9 @@ class CommandsSync(Protocol):
 
         Raises:
             SandboxException: If the operation fails.
-            SandboxInternalException: If a foreground stream ends normally without a
-                completion or execution error event. Handlers may have received partial output.
+            SandboxInternalException: If the command stream ends normally without a
+                completion or execution error event. If available, use the exception's
+                ``execution_id`` to check the command status before retrying.
         """
         ...
 

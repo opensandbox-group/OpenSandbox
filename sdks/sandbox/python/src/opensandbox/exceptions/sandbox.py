@@ -201,6 +201,8 @@ class SandboxInternalException(SandboxException):
         cause: Exception | None = None,
         error: SandboxError | None = None,
         is_retryable: bool = False,
+        *,
+        execution_id: str | None = None,
     ) -> None:
         super().__init__(
             message,
@@ -208,6 +210,7 @@ class SandboxInternalException(SandboxException):
             error or SandboxError(SandboxError.INTERNAL_UNKNOWN_ERROR),
             is_retryable=is_retryable,
         )
+        self.execution_id = execution_id
 
 
 class SandboxTimeoutException(SandboxInternalException):

@@ -23,11 +23,13 @@ from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import websockets
 import yaml
 from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
+from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxError, SandboxInternalException
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.execd import (
@@ -52,6 +54,7 @@ from opensandbox.models.templates import (
     TemplateInfo,
     TemplateStatus,
 )
+from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
@@ -2249,6 +2252,33 @@ class TestCommandRun:
         assert mock_sb.commands.run.call_args.kwargs["opts"].background is True
         mock_sb.commands.get_command_status.assert_not_called()
         mock_sb.close.assert_called_once()
+
+    def test_background_run_reports_unconfirmed_startup(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=b'data: {"type":"init","text":"exec-bg","timestamp":1}\n\n',
+            )
+        )
+        sandbox.commands = CommandsAdapterSync(
+            ConnectionConfigSync(protocol="http", transport=transport),
+            SandboxEndpoint(endpoint="localhost:44772"),
+        )
+        sandbox.close.side_effect = sandbox.commands.close
+        result = _invoke(
+            runner,
+            ["command", "run", "sb-1", "--background", "--", "sleep", "30"],
+            sandbox=sandbox,
+        )
+
+        assert result.exit_code == 1
+        assert not result.stdout
+        assert "background command startup was confirmed" in result.stderr
+        assert "result is unknown" in result.stderr
+        assert "exec-bg" in result.stderr
+        sandbox.close.assert_called_once()
 
     def test_background_run_argv_flag_passes_native_argv(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()

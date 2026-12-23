@@ -107,6 +107,32 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `background returns the startup error`() {
+        val event = """data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"},"timestamp":1}"""
+        mockWebServer.enqueue(MockResponse().setBody(event + "\n\n"))
+
+        val execution = commandsAdapter.run(RunCommandRequest.builder().command("sleep 30").background(true).build())
+
+        assertEquals("RuntimeError", execution.error?.name)
+        assertEquals("failed to start", execution.error?.value)
+        assertEquals(null, execution.exitCode)
+    }
+
+    @Test
+    fun `background rejects EOF after init and reports the command ID`() {
+        mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"init","text":"exec-bg","timestamp":1}""" + "\n\n"))
+
+        val error =
+            assertThrows<SandboxException> {
+                commandsAdapter.run(RunCommandRequest.builder().command("sleep 30").background(true).build())
+            }
+
+        assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
+        assertEquals("exec-bg", error.executionId)
+        assertTrue(error.message.orEmpty().contains("exec-bg"))
+    }
+
+    @Test
     fun `foreground rejects EOF without a terminal event`() {
         mockWebServer.enqueue(MockResponse().setBody("""data: {"type":"stdout","text":"partial","timestamp":1}""" + "\n\n"))
 
@@ -683,6 +709,9 @@ data: {"type":"execution_complete","execution_time":100,"timestamp":167253120100
                 }
 
             assertEquals("COMMAND_STREAM_INCOMPLETE", error.error.code)
+            assertEquals(null, error.executionId)
+            assertTrue(error.message.orEmpty().contains("session_id=sess-matrix"))
+            assertTrue(!error.message.orEmpty().contains("execution_id="))
             assertEquals(expectedStdout, seenStdout)
             assertEquals(index + 1, mockWebServer.requestCount)
         }
