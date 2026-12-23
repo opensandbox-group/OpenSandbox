@@ -25,7 +25,12 @@ from click import Command, Group, Option
 from click.testing import CliRunner
 from opensandbox.models.sandboxes import NetworkRule
 
-from opensandbox_cli.commands.skills import _TARGETS, TargetConfig, skills_group
+from opensandbox_cli.commands.skills import (
+    _TARGETS,
+    TargetConfig,
+    _render_for_target,
+    skills_group,
+)
 from opensandbox_cli.main import cli
 from opensandbox_cli.output import OutputFormatter
 from opensandbox_cli.skill_registry import list_builtin_skills
@@ -509,6 +514,89 @@ class TestSkillsCommands:
         assert (tmp_path / ".claude" / "skills" / "network-egress" / "SKILL.md").exists()
         assert (tmp_path / ".claude" / "skills" / "sandbox-troubleshooting" / "SKILL.md").exists()
 
+    def test_install_copy_target_keeps_user_file_with_same_name(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        dest = tmp_path / ".claude" / "skills" / "command-execution" / "SKILL.md"
+        dest.parent.mkdir(parents=True)
+        user_skill = "---\nname: command-execution\ndescription: team skill\n---\n\n# Team runner\n"
+        dest.write_text(user_skill, encoding="utf-8")
+
+        result = runner.invoke(
+            skills_group,
+            ["install", "command-execution", "--target", "claude", "--scope", "project"],
+        )
+
+        assert result.exit_code == 1
+        assert "was not installed by osb" in result.output
+        assert dest.read_text(encoding="utf-8") == user_skill
+
+        dest.write_bytes(b"\xff\xfeteam skill\n")
+        result = runner.invoke(
+            skills_group,
+            ["install", "command-execution", "--target", "claude", "--scope", "project"],
+        )
+
+        assert result.exit_code == 1
+        assert "was not installed by osb" in result.output
+        assert dest.read_bytes() == b"\xff\xfeteam skill\n"
+
+    def test_install_copy_target_updates_skill_from_older_release(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        dest = tmp_path / ".cursor" / "rules" / "file-operations.mdc"
+        dest.parent.mkdir(parents=True)
+        dest.write_text("# OpenSandbox File Operations\n\nOlder text.\n", encoding="utf-8")
+
+        result = runner.invoke(
+            skills_group,
+            ["install", "file-operations", "--target", "cursor", "--scope", "project"],
+        )
+
+        assert result.exit_code == 0
+        assert "updated" in result.output
+        assert "Older text." not in dest.read_text(encoding="utf-8")
+
+    def test_uninstall_copy_target_keeps_user_file_with_same_name(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        dest = tmp_path / ".cursor" / "rules" / "file-operations.mdc"
+        dest.parent.mkdir(parents=True)
+        dest.write_text("Team file rules\n", encoding="utf-8")
+
+        list_result = runner.invoke(
+            skills_group,
+            ["list"],
+            obj=SimpleNamespace(output=OutputFormatter("json", color=False)),
+        )
+        uninstall_result = runner.invoke(
+            skills_group,
+            ["uninstall", "--all-builtins", "--target", "cursor", "--scope", "project"],
+            obj=SimpleNamespace(output=OutputFormatter("json", color=False)),
+        )
+
+        assert list_result.exit_code == 0
+        cursor_rows = [
+            row
+            for target in json.loads(list_result.output)["targets"]
+            if target["target"] == "cursor" and target["scope"] == "project"
+            for row in target["skills"]
+        ]
+        assert {"skill": "file-operations", "status": "not installed", "path": str(dest)} in cursor_rows
+        assert uninstall_result.exit_code == 0
+        operations = json.loads(uninstall_result.output)["operations"]
+        assert {op["skill"]: op["status"] for op in operations}["file-operations"] == "not_installed"
+        assert dest.read_text(encoding="utf-8") == "Team file rules\n"
+
 
 _SKILLS_DIR = Path(__file__).resolve().parents[1] / "src" / "opensandbox_cli" / "skills"
 
@@ -536,6 +624,13 @@ def _option_names(command: Command) -> set[str]:
 
 
 class TestSkillContentQuality:
+    def test_rendered_skills_keep_title_heading_for_install_ownership(self) -> None:
+        for skill in list_builtin_skills():
+            for target_name, cfg in _TARGETS.items():
+                for scope in cfg["scopes"]:
+                    rendered = _render_for_target(target_name, scope, skill)
+                    assert f"# {skill.title}" in rendered.splitlines(), (skill.slug, target_name, scope)
+
     def test_sandbox_troubleshooting_keeps_triage_and_diagnostics_contract(self) -> None:
         content = _read_builtin_skill("opensandbox-sandbox-troubleshooting.md")
 

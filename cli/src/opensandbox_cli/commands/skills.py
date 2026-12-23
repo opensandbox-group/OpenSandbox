@@ -330,16 +330,21 @@ def _remove_marked_block(existing: str, skill: SkillSpec) -> str:
     return before or after
 
 
+def _is_skill_file(content: str, skill: SkillSpec) -> bool:
+    # Slugs are generic names that a user's own skill or rule can share. Every
+    # rendered skill keeps its title heading, so a file without it is not ours.
+    return f"# {skill.title}" in content.splitlines()
+
+
 def _is_installed(name: str, scope: str, skill: SkillSpec) -> bool:
     dest = _target_destination(name, scope, skill)
     if not dest.exists():
         return False
 
+    content = dest.read_text(encoding="utf-8", errors="replace")
     cfg = _get_scope_cfg(name, scope)
     if cfg["strategy"] == "copy":
-        return True
-
-    content = dest.read_text(encoding="utf-8")
+        return _is_skill_file(content, skill)
     return _has_marked_block(content, skill)
 
 
@@ -356,9 +361,14 @@ def _install_copy(name: str, scope: str, skill: SkillSpec, content: str) -> tupl
     if not dest.exists():
         status = "installed"
     else:
-        existing = dest.read_text(encoding="utf-8")
+        existing = dest.read_text(encoding="utf-8", errors="replace")
         if existing == content:
             return "already_present", dest
+        if not _is_skill_file(existing, skill):
+            raise click.ClickException(
+                f"{dest} already exists and was not installed by osb. "
+                "Move or rename it, then run the install again."
+            )
         status = "updated"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(content, encoding="utf-8")
@@ -395,6 +405,8 @@ def _uninstall_target(name: str, scope: str, skill: SkillSpec) -> tuple[bool, Pa
 
     cfg = _get_scope_cfg(name, scope)
     if cfg["strategy"] == "copy":
+        if not _is_skill_file(dest.read_text(encoding="utf-8", errors="replace"), skill):
+            return False, dest
         dest.unlink()
         if dest.parent.exists() and not any(dest.parent.iterdir()):
             dest.parent.rmdir()
