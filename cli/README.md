@@ -342,6 +342,8 @@ osb file replace <sandbox-id> /workspace/app.py --old old --new new -o json
 osb file chmod <sandbox-id> /workspace/script.sh --mode 755 -o json
 ```
 
+`file replace` exits with status 0 even when nothing matches. Check `replaced_count` in JSON or YAML output: `0` means no match, and `null` means the sandbox runs an older execd that does not report counts.
+
 Downloads replace regular files only on success; a failed or interrupted download preserves any existing regular file. Existing devices and named pipes receive data directly. Stdout aliases (such as `/dev/stdout`) stream only the file bytes, without a success message. See the [CLI guide](../docs/cli/index.md#files).
 
 ### Manage runtime egress policy
