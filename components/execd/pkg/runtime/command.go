@@ -293,6 +293,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	}
 	c.storeCommandKernel(session, kernel)
 
+	pid := cmd.Process.Pid
 	var timedOut bool
 	watcherDone := make(chan struct{})
 	safego.Go(func() {
@@ -300,42 +301,19 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		for {
 			select {
 			case <-done:
-				// cmd.Wait() has returned (or start failed). The pid is
-				// about to be — or already has been — reaped, so we
-				// must not signal it. Execute()'s defer cancel() fires
-				// after every foreground command, including successful
-				// ones, so without this gate the SIGKILL below would
-				// run on a recycled pid/pgid and could kill an
-				// unrelated process group.
 				return
 			case <-ctx.Done():
-				// Re-check `done` to avoid a race with cmd.Wait()
-				// returning concurrently. If cmd.Wait() has just
-				// finished, the leader pid may be reaped and recycled
-				// at any moment; signaling -pid would then target a
-				// foreign process group.
+				// Fast path when Wait has already closed done; mp.Cancel below
+				// serializes signaling with the pre-reap barrier / reaper lock.
 				select {
 				case <-done:
 					return
 				default:
 				}
-				// Genuine cancellation (timeout, client disconnect,
-				// Interrupt). Kill the whole process group so children
-				// don't outlive the cancelled context.
-				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
-				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				// Record delivered cancellation, not a deadline observed after Wait.
-				// An independent exit can still coincide with a successful signal.
-				timedOut = deadline && killErr == nil
+				timedOut = cancelCommandProcessGroup(ctx, mp, pid, killCommandProcessGroup)
 				return
 			case sig := <-signals:
-				if sig == nil {
-					continue
-				}
-				// DO NOT forward syscall.SIGURG to children processes.
-				if sig != syscall.SIGCHLD && sig != syscall.SIGURG {
-					_ = syscall.Kill(-cmd.Process.Pid, sig.(syscall.Signal))
-				}
+				forwardCommandSignal(mp, pid, sig, killCommandProcessGroup)
 			}
 		}
 	})
@@ -469,7 +447,8 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	// can find the session immediately after Execute returns. Previously
 	// this happened inside the goroutine, creating a race where the HTTP
 	// handler could return before the kernel was stored.
-	kernel.pid = cmd.Process.Pid
+	pid := cmd.Process.Pid
+	kernel.pid = pid
 	c.storeCommandKernel(session, kernel)
 
 	done := make(chan struct{})
@@ -511,22 +490,64 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 			// children keep running, and an empty group's pgid may be reused.
 			return
 		case <-ctx.Done():
-			// Re-check done: mp.Wait() may have returned concurrently.
+			// Fast path when Wait has already closed done; mp.Cancel below
+			// serializes signaling with the pre-reap barrier / reaper lock.
 			select {
 			case <-done:
 				return
 			default:
 			}
-			if cmd.Process != nil {
-				deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
-				killErr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // best-effort
-				timedOut = deadline && killErr == nil
-			}
+			timedOut = cancelCommandProcessGroup(ctx, mp, pid, killCommandProcessGroup)
 		}
 	})
 
 	request.Hooks.OnExecuteComplete(time.Since(startAt))
 	return nil
+}
+
+func killCommandProcessGroup(pid int, sig syscall.Signal) error {
+	return syscall.Kill(-pid, sig)
+}
+
+// cancelCommandProcessGroup sends SIGKILL to the command's process group while
+// mp still owns the numeric PID/PGID, reporting whether a deadline cancellation
+// delivered the signal. On Linux without init mode, mp.Cancel relies on
+// managedProcess.Wait's waitid(WNOWAIT) exit barrier, which fails closed and
+// disables signaling if waitid is unavailable or denied (matching
+// RunManagedCommand).
+func cancelCommandProcessGroup(
+	ctx context.Context,
+	mp *managedProcess,
+	pid int,
+	signalFn func(int, syscall.Signal) error,
+) bool {
+	deadline := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	var timedOut bool
+	mp.Cancel(func() {
+		// Record delivered cancellation, not a deadline observed after Wait.
+		// An independent exit can still coincide with a successful signal.
+		killErr := signalFn(pid, syscall.SIGKILL)
+		timedOut = deadline && killErr == nil
+	})
+	return timedOut
+}
+
+// forwardCommandSignal forwards non-ignored signals to the command's process
+// group while mp still owns the numeric PID/PGID.
+func forwardCommandSignal(
+	mp *managedProcess,
+	pid int,
+	sig os.Signal,
+	signalFn func(int, syscall.Signal) error,
+) {
+	// DO NOT forward syscall.SIGURG to children processes.
+	s, ok := sig.(syscall.Signal)
+	if !ok || s == syscall.SIGCHLD || s == syscall.SIGURG {
+		return
+	}
+	mp.Cancel(func() {
+		_ = signalFn(pid, s)
+	})
 }
 
 func newShellCommand(ctx context.Context, code string) *exec.Cmd {
