@@ -33,5 +33,6 @@ dependencies {
         api(libs.caffeine)
         api(libs.slf4j.api)
         api(libs.opentelemetry.api)
+        api(libs.jedis)
     }
 }

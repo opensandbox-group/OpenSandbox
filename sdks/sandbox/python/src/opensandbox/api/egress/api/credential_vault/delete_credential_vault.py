@@ -46,6 +46,22 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
         response_404 = response.text
         return response_404
 
+    if response.status_code == 409:
+        response_409 = response.text
+        return response_409
+
+    if response.status_code == 412:
+        response_412 = response.text
+        return response_412
+
+    if response.status_code == 426:
+        response_426 = response.text
+        return response_426
+
+    if response.status_code == 503:
+        response_503 = response.text
+        return response_503
+
     if client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)
     else:

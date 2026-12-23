@@ -140,7 +140,7 @@ func TestValidateHTTPConnectionPool(t *testing.T) {
 		idleTimeout     time.Duration
 		wantInvalidFlag string
 	}{
-		{name: "defaults", maxIdleConns: 100, maxIdlePerHost: 2, idleTimeout: 90 * time.Second},
+		{name: "defaults", maxIdleConns: 1024, maxIdlePerHost: 128, idleTimeout: 90 * time.Second},
 		{name: "custom", maxIdleConns: 1000, maxIdlePerHost: 8, idleTimeout: 2 * time.Minute},
 		{name: "zero"},
 		{name: "negative total", maxIdleConns: -1, wantInvalidFlag: "--http-max-idle-conns"},
@@ -157,6 +157,29 @@ func TestValidateHTTPConnectionPool(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), test.wantInvalidFlag) {
 				t.Fatalf("validateHTTPConnectionPool() = %v, want error naming %s", err, test.wantInvalidFlag)
+			}
+		})
+	}
+}
+
+func TestValidateShutdownTimeout(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		timeout time.Duration
+		valid   bool
+	}{
+		{name: "default", timeout: 45 * time.Second, valid: true},
+		{name: "short positive", timeout: time.Millisecond, valid: true},
+		{name: "zero", timeout: 0},
+		{name: "negative", timeout: -time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateShutdownTimeout(test.timeout)
+			if (err == nil) != test.valid {
+				t.Fatalf("validateShutdownTimeout(%v) = %v, valid = %v", test.timeout, err, test.valid)
+			}
+			if !test.valid && !strings.Contains(err.Error(), "--shutdown-timeout") {
+				t.Fatalf("validateShutdownTimeout(%v) = %v, want error naming --shutdown-timeout", test.timeout, err)
 			}
 		})
 	}
@@ -336,7 +359,7 @@ func TestRunIngressServerGracefulShutdownAndHeaderTimeout(t *testing.T) {
 	defer stop()
 	runErr := make(chan error, 1)
 	go func() {
-		runErr <- runIngressServer(sigCtx, server, 5*time.Second)
+		runErr <- runIngressServer(sigCtx, server, 5*time.Second, nil)
 	}()
 
 	var resp *http.Response
@@ -402,7 +425,7 @@ func TestRunIngressServerReturnsShutdownDeadlineExceeded(t *testing.T) {
 	defer stop()
 	runErr := make(chan error, 1)
 	go func() {
-		runErr <- runIngressServer(sigCtx, server, 30*time.Millisecond)
+		runErr <- runIngressServer(sigCtx, server, 30*time.Millisecond, nil)
 	}()
 
 	go func() {
@@ -431,6 +454,95 @@ func TestRunIngressServerReturnsShutdownDeadlineExceeded(t *testing.T) {
 		t.Fatalf("runIngressServer() = %v, want context.DeadlineExceeded", err)
 	}
 	_ = server.Close()
+}
+
+func TestRunIngressServerRunsShutdownHookConcurrentlyWithHTTPDrain(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	_ = listener.Close()
+
+	requestEntered := make(chan struct{})
+	allowHTTPFinish := make(chan struct{})
+	hookEntered := make(chan struct{})
+	allowHookFinish := make(chan struct{})
+
+	server := newIngressServer(addr, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(requestEntered)
+		<-allowHTTPFinish
+		w.WriteHeader(http.StatusNoContent)
+	}), false)
+
+	sigCtx, stop := context.WithCancel(context.Background())
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- runIngressServer(sigCtx, server, 5*time.Second, func(ctx context.Context) error {
+			close(hookEntered)
+			select {
+			case <-allowHookFinish:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+
+	reqDone := make(chan error, 1)
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			resp, doErr := http.Get("http://" + addr + "/slow")
+			if doErr == nil {
+				_ = resp.Body.Close()
+				reqDone <- nil
+				return
+			}
+			if time.Now().After(deadline) {
+				reqDone <- doErr
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case <-requestEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight HTTP request")
+	}
+
+	stop()
+
+	// The shutdown hook must start while the HTTP request is still draining.
+	select {
+	case <-hookEntered:
+	case <-time.After(2 * time.Second):
+		close(allowHTTPFinish)
+		close(allowHookFinish)
+		t.Fatal("shutdown hook did not start concurrently with HTTP drain")
+	}
+
+	close(allowHTTPFinish)
+	if err := <-reqDone; err != nil {
+		close(allowHookFinish)
+		t.Fatalf("in-flight HTTP request failed: %v", err)
+	}
+
+	// runIngressServer must wait until the shutdown hook also finishes.
+	select {
+	case err := <-runErr:
+		close(allowHookFinish)
+		t.Fatalf("runIngressServer() returned (%v) before shutdown hook finished", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(allowHookFinish)
+	if err := <-runErr; err != nil {
+		t.Fatalf("runIngressServer() = %v, want nil", err)
+	}
 }
 
 func TestBridgeSignalDuringStartup(t *testing.T) {

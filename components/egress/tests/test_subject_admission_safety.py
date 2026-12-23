@@ -123,7 +123,8 @@ class SubjectRequestSafetyTest(unittest.TestCase):
             with self.subTest(terminal=terminal):
                 addon, runtime, registry, flow = self.admitted_flow()
                 with patch.dict(sys.modules, {"subject_admission": types.SimpleNamespace(runtime=lambda: runtime)}), \
-                        patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")):
+                        patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")), \
+                        patch.object(addon, "_load_active_vault_async", side_effect=AssertionError("pull forbidden")):
                     addon.requestheaders(flow)
                     self.assertFalse(flow.killed)
                     self.assertEqual(flow.request.headers.get("Private-Token"), "test-secret")
@@ -142,7 +143,8 @@ class SubjectRequestSafetyTest(unittest.TestCase):
         runtime.owner.prepare(subject.A, replacement.revision, replacement.payload)
         runtime.owner.commit(subject.A, replacement.revision)
         with patch.dict(sys.modules, {"subject_admission": types.SimpleNamespace(runtime=lambda: runtime)}), \
-                patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")):
+                patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")), \
+                patch.object(addon, "_load_active_vault_async", side_effect=AssertionError("pull forbidden")):
             addon.requestheaders(flow)
         self.assertTrue(flow.killed)
         self.assertIsNone(flow.response)
@@ -172,7 +174,8 @@ class SubjectRequestSafetyTest(unittest.TestCase):
                 else:
                     flow.request.method = "POST"
                 with patch.dict(sys.modules, {"subject_admission": types.SimpleNamespace(runtime=lambda: runtime)}), \
-                        patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")):
+                        patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")), \
+                        patch.object(addon, "_load_active_vault_async", side_effect=AssertionError("pull forbidden")):
                     addon.requestheaders(flow)
                     self.assertNotIn("Private-Token", flow.request.headers)
                     if case in ("path", "method"):
@@ -188,7 +191,8 @@ class SubjectRequestSafetyTest(unittest.TestCase):
         flow.request.port = 80
         flow.client_conn.tls = False
         with patch.dict(sys.modules, {"subject_admission": types.SimpleNamespace(runtime=lambda: runtime)}), \
-                patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")):
+                patch.object(addon, "_load_active_vault_for_ip", side_effect=AssertionError("pull forbidden")), \
+                patch.object(addon, "_load_active_vault_async", side_effect=AssertionError("pull forbidden")):
             addon.requestheaders(flow)
         self.assertFalse(flow.killed)
         self.assertNotIn("Private-Token", flow.request.headers)

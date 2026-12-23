@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -386,15 +387,10 @@ func TestBackgroundRun_HTTPFlow(t *testing.T) {
 	if !strings.Contains(logRecorder.Body.String(), "http-background") {
 		t.Errorf("log body = %q, want to contain http-background", logRecorder.Body.String())
 	}
+	require.Equal(t, "text/plain; charset=utf-8", logRecorder.Header().Get("Content-Type"))
 	cursorRaw := logRecorder.Header().Get("EXECD-ISOLATED-TAIL-CURSOR")
-	if cursorRaw == "" || cursorRaw == "0" {
-		t.Errorf("tail cursor header = %q, want > 0", cursorRaw)
-	}
+	require.Equal(t, strconv.Itoa(logRecorder.Body.Len()), cursorRaw)
 
-	cursor, err := strconv.ParseInt(cursorRaw, 10, 64)
-	if err != nil {
-		t.Fatalf("parse cursor %q: %v", cursorRaw, err)
-	}
 	incCtx, incRecorder := newTestContext(
 		http.MethodGet,
 		"/v1/isolated/session/"+sessionID+"/runs/"+startResp.RunID+"/logs?cursor="+cursorRaw,
@@ -408,7 +404,8 @@ func TestBackgroundRun_HTTPFlow(t *testing.T) {
 	if incRecorder.Code != http.StatusOK || incRecorder.Body.Len() != 0 {
 		t.Errorf("incremental logs = (code %d, body %q), want (200, empty)", incRecorder.Code, incRecorder.Body.String())
 	}
-	_ = cursor
+	require.Equal(t, "text/plain; charset=utf-8", incRecorder.Header().Get("Content-Type"))
+	require.Equal(t, cursorRaw, incRecorder.Header().Get("EXECD-ISOLATED-TAIL-CURSOR"))
 }
 
 func TestBackgroundRun_Endpoints404(t *testing.T) {
@@ -1101,6 +1098,108 @@ func TestIsolatedUploadFileReturnsBadRequestForDirectory(t *testing.T) {
 	require.True(t, info.IsDir(), "directory replaced")
 }
 
+// The path to list must be a directory, as on GET /directories/list: a file
+// or a symlink is refused instead of being listed, and a path below a file
+// does not exist.
+func TestIsolatedListDirectoryChecksPath(t *testing.T) {
+	cases := []struct {
+		name    string
+		path    func(workspace string) string
+		code    int
+		message string
+	}{
+		{"file", func(ws string) string { return filepath.Join(ws, "file.txt") },
+			http.StatusBadRequest, "path is not a directory"},
+		{"symlink to directory", func(ws string) string { return filepath.Join(ws, "link") },
+			http.StatusBadRequest, "path is a symbolic link, refusing to traverse"},
+		{"below a file", func(ws string) string { return filepath.Join(ws, "file.txt", "child") },
+			http.StatusNotFound, ""},
+	}
+	for _, mode := range []string{"rw", "overlay"} {
+		for _, tc := range cases {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				workspace := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(workspace, "file.txt"), []byte("x"), 0o644))
+				require.NoError(t, os.Mkdir(filepath.Join(workspace, "dir"), 0o755))
+				require.NoError(t, os.Symlink(filepath.Join(workspace, "dir"), filepath.Join(workspace, "link")))
+				sessionID := newListDirectoryTestSession(t, workspace, mode)
+
+				rec := listIsolatedDirectory(sessionID, tc.path(workspace))
+
+				require.Equal(t, tc.code, rec.Code, rec.Body.String())
+				var resp model.ErrorResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				if tc.code == http.StatusNotFound {
+					require.Equal(t, model.ErrorCodeFileNotFound, resp.Code)
+				} else {
+					require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+					require.Contains(t, resp.Message, tc.message)
+				}
+			})
+		}
+	}
+}
+
+// A symlink above the workspace is not the session's doing, so listing the
+// workspace still works.
+func TestIsolatedListDirectoryUnderSymlinkedAncestor(t *testing.T) {
+	for _, mode := range []string{"rw", "overlay"} {
+		t.Run(mode, func(t *testing.T) {
+			target, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			require.NoError(t, os.Mkdir(filepath.Join(target, "workspace"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(target, "workspace", "file.txt"), []byte("x"), 0o644))
+			link := filepath.Join(t.TempDir(), "link")
+			require.NoError(t, os.Symlink(target, link))
+			workspace := filepath.Join(link, "workspace")
+			sessionID := newListDirectoryTestSession(t, workspace, mode)
+
+			rec := listIsolatedDirectory(sessionID, workspace)
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var entries []model.FileInfo
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &entries))
+			require.Len(t, entries, 1)
+			require.Equal(t, filepath.Join(workspace, "file.txt"), entries[0].Path)
+		})
+	}
+}
+
+func newListDirectoryTestSession(t *testing.T, workspace, mode string) string {
+	t.Helper()
+	previousRunner := isolatedRunner
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:     t.TempDir(),
+			UpperMaxBytes: 8 << 30,
+		},
+	)
+	require.NoError(t, err)
+	isolatedRunner = runner
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+	})
+
+	sessionID, err := runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		WorkspacePath: workspace,
+		WorkspaceMode: mode,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	return sessionID
+}
+
+func listIsolatedDirectory(sessionID, path string) *httptest.ResponseRecorder {
+	query := url.Values{"path": {path}}
+	ctx, rec := newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/directories/list?"+query.Encode(), nil)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	NewIsolatedSessionController(ctx).ListDirectory()
+	return rec
+}
+
 // Options the caller got wrong are a bad request, not a server fault, even
 // when their message matches none of the strings classifyIsolatedCreateError
 // knows.
@@ -1135,8 +1234,7 @@ func TestCreateIsolatedSession_InvalidOptionsAreBadRequest(t *testing.T) {
 		{
 			name: "duplicate_bind_destination",
 			opts: runtime.IsolatedSessionOptions{
-				WorkspacePath: workspace,
-				WorkspaceMode: "rw",
+				Overlays: []runtime.IsolatedOverlayOptions{{Path: workspace, Mode: "rw"}},
 				Binds: []isolation.BindMount{
 					{Source: srcA, Dest: "/mnt/x"},
 					{Source: srcB, Dest: "/mnt/x"},
@@ -1189,76 +1287,166 @@ func TestCreateIsolatedSession_WorkspaceCreateFailureIsServerError(t *testing.T)
 	require.Equal(t, http.StatusInternalServerError, status, err.Error())
 }
 
-// newModeTestSession starts an isolated session over a fresh rw workspace.
-func newModeTestSession(t *testing.T) (sessionID, workspace string) {
-	t.Helper()
+func TestIsolatedCreate_RejectsExtraWritableOverlayCollisionWith400(t *testing.T) {
 	previousRunner := isolatedRunner
+	previousProbe := isolatedProbeResult
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	wsRO := filepath.Join(base, "ws-ro")
+	wsNested := filepath.Join(wsRO, "secrets")
+	wsExtra := filepath.Join(base, "extra")
+	for _, dir := range []string{wsRO, wsNested, wsExtra} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+
 	runner, err := runtime.NewIsolatedRunner(
 		runtime.NewController("", ""),
 		lifecycleTestIsolator{},
-		isolation.Config{UpperRoot: t.TempDir(), UpperMaxBytes: 8 << 30},
+		isolation.Config{
+			UpperRoot:       t.TempDir(),
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{base},
+		},
 	)
 	require.NoError(t, err)
 	isolatedRunner = runner
+	isolatedProbeResult = &isolation.ProbeResult{Available: true}
 	t.Cleanup(func() {
 		runner.StopGC()
 		isolatedRunner = previousRunner
+		isolatedProbeResult = previousProbe
 	})
 
-	workspace, err = filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
-	sessionID, err = runner.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-		WorkspacePath: workspace,
-		WorkspaceMode: "rw",
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
-	return sessionID, workspace
-}
-
-func TestIsolatedMakeDirsRejectsNonOctalModeBeforeCreating(t *testing.T) {
-	sessionID, workspace := newModeTestSession(t)
-	dir := filepath.Join(workspace, "new")
-	valid := filepath.Join(workspace, "valid")
-	payload := []byte(`{"` + filepath.ToSlash(valid) + `": {"mode": 755}, "` + filepath.ToSlash(dir) + `": {"mode": 789}}`)
-	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/directories", payload)
-	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
-
-	NewIsolatedSessionController(ctx).MakeDirs()
-
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	for _, p := range []string{dir, valid} {
-		ctx, rec = newTestContext(http.MethodGet, "/v1/isolated/session/"+sessionID+"/files/info?path="+p, nil)
-		ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
-		NewIsolatedSessionController(ctx).GetFilesInfo()
-		require.Equal(t, http.StatusNotFound, rec.Code, "a refused request left %s behind: %s", p, rec.Body.String())
+	postCreate := func(payload string) (int, string) {
+		ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session", []byte(payload))
+		NewIsolatedSessionController(ctx).Create()
+		return rec.Code, rec.Body.String()
 	}
+
+	t.Run("equal_ro_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsRO) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(wsRO) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+	})
+
+	t.Run("equal_overlay_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsRO) + `,"mode":"overlay"}],"extra_writable":[` + strconv.Quote(wsRO) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+	})
+
+	t.Run("ancestor_shadows_nested_ro_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsNested) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(wsRO) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+	})
+
+	t.Run("disjoint_extra_writable_allowed_201", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsRO) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(wsExtra) + `]}`)
+		require.Equal(t, http.StatusCreated, code, body)
+		var resp model.IsolatedCreateSessionResponse
+		require.NoError(t, json.Unmarshal([]byte(body), &resp))
+		if resp.SessionID != "" {
+			_ = runner.DeleteIsolatedSession(resp.SessionID)
+		}
+	})
 }
 
-func TestIsolatedUploadFileRejectsNonOctalMode(t *testing.T) {
-	sessionID, workspace := newModeTestSession(t)
-	target := filepath.Join(workspace, "uploaded.txt")
-
-	body := &bytes.Buffer{}
-	writer := multipart.NewWriter(body)
-	metadata, err := writer.CreateFormFile("metadata", "metadata")
+func TestIsolatedCreate_RejectsExtraWritableUpperRootConflictWith400(t *testing.T) {
+	previousRunner := isolatedRunner
+	previousProbe := isolatedProbeResult
+	base, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	_, err = metadata.Write([]byte(`{"path":"` + filepath.ToSlash(target) + `","mode":789}`))
+	wsRoot, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	filePart, err := writer.CreateFormFile("file", "uploaded.txt")
+	wsDir := filepath.Join(wsRoot, "ws")
+	upperRoot := filepath.Join(base, "isolation")
+	upperSub := filepath.Join(upperRoot, "sub")
+	sibling := filepath.Join(base, "isolation-other")
+	for _, dir := range []string{wsDir, upperSub, sibling} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+
+	runner, err := runtime.NewIsolatedRunner(
+		runtime.NewController("", ""),
+		lifecycleTestIsolator{},
+		isolation.Config{
+			UpperRoot:       upperRoot,
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{base},
+		},
+	)
 	require.NoError(t, err)
-	_, err = filePart.Write([]byte("payload"))
-	require.NoError(t, err)
-	require.NoError(t, writer.Close())
+	isolatedRunner = runner
+	isolatedProbeResult = &isolation.ProbeResult{Available: true}
+	t.Cleanup(func() {
+		runner.StopGC()
+		isolatedRunner = previousRunner
+		isolatedProbeResult = previousProbe
+	})
 
-	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/upload", body.Bytes())
-	ctx.Request.Header.Set("Content-Type", writer.FormDataContentType())
-	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+	postCreate := func(payload string) (int, string) {
+		ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session", []byte(payload))
+		NewIsolatedSessionController(ctx).Create()
+		return rec.Code, rec.Body.String()
+	}
 
-	NewIsolatedSessionController(ctx).UploadFile()
+	t.Run("persistent_overlay_ancestor_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(base) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
 
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	var resp model.ErrorResponse
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.Equal(t, model.ErrorCodeInvalidFileMetadata, resp.Code)
+	t.Run("persistent_overlay_equal_upper_root_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(upperRoot) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("persistent_overlay_child_upper_root_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(upperSub) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("strict_hosted_tmp_ancestor_rejected_400", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"strict","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(base) + `]}`)
+		require.Equal(t, http.StatusBadRequest, code, body)
+		require.Contains(t, body, "upper-root tmpfs")
+	})
+
+	t.Run("sibling_prefix_allowed_201", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"overlay","persist":true}],"extra_writable":[` + strconv.Quote(sibling) + `]}`)
+		require.Equal(t, http.StatusCreated, code, body)
+		var resp model.IsolatedCreateSessionResponse
+		require.NoError(t, json.Unmarshal([]byte(body), &resp))
+		if resp.SessionID != "" {
+			_ = runner.DeleteIsolatedSession(resp.SessionID)
+		}
+	})
+
+	t.Run("no_upper_allocation_session_allowed_201", func(t *testing.T) {
+		code, body := postCreate(`{"profile":"balanced","overlays":[{"path":` +
+			strconv.Quote(wsDir) + `,"mode":"ro"}],"extra_writable":[` + strconv.Quote(base) + `]}`)
+		require.Equal(t, http.StatusCreated, code, body)
+		var resp model.IsolatedCreateSessionResponse
+		require.NoError(t, json.Unmarshal([]byte(body), &resp))
+		if resp.SessionID != "" {
+			_ = runner.DeleteIsolatedSession(resp.SessionID)
+		}
+	})
+
+	t.Run("classify_bwrap_upper_root_error_400", func(t *testing.T) {
+		status, code := classifyIsolatedCreateError(
+			fmt.Errorf(`start bwrap: isolation: extra_writable "/data" conflicts with upper-root tmpfs at /data/isolation`),
+		)
+		require.Equal(t, http.StatusBadRequest, status)
+		require.Equal(t, model.ErrorCodeRuntimeError, code)
+	})
 }

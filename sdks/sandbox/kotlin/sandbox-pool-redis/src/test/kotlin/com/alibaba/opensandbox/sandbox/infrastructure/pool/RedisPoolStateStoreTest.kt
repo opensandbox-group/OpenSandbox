@@ -18,6 +18,9 @@ package com.alibaba.opensandbox.sandbox.infrastructure.pool
 
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolDestroyedException
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolDestroyState
+import io.mockk.every
+import io.mockk.mockk
+import io.mockk.verify
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -28,6 +31,7 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import redis.clients.jedis.JedisPooled
+import redis.clients.jedis.UnifiedJedis
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
@@ -268,4 +272,63 @@ class RedisPoolStateStoreTest {
     }
 
     private fun requireStore(): RedisPoolStateStore = store ?: error("Redis store was not initialized")
+}
+
+class RedisPoolStateStoreUnitTest {
+    @Test
+    fun `putIdle uses a single Lua eval RTT and passes idleTtlKey`() {
+        val redis = mockk<UnifiedJedis>()
+        val store = RedisPoolStateStore(redis)
+        every { redis.eval(any<String>(), any<List<String>>(), any<List<String>>()) } returns 1L
+
+        store.putIdle("unit-pool", "sbx-1")
+
+        verify(exactly = 1) {
+            redis.eval(
+                match<String> { it.contains("KEYS[4]") && it.contains("LREM") },
+                match<List<String>> { it.size == 4 && it[3].endsWith(":idleTtlMillis") },
+                listOf("sbx-1", Duration.ofHours(24).toMillis().toString()),
+            )
+        }
+    }
+
+    @Test
+    fun `fenced write clamps expired tombstone state race to DESTROYED`() {
+        val redis = mockk<UnifiedJedis>()
+        val store = RedisPoolStateStore(redis)
+        every { redis.eval(any<String>(), any<List<String>>(), any<List<String>>()) } returns -1L
+        every { redis.get(any<String>()) } returns null
+
+        val ex =
+            assertThrows(PoolDestroyedException::class.java) {
+                store.setMaxIdle("unit-pool", 2)
+            }
+
+        assertTrue(ex.message!!.contains("DESTROYED"))
+    }
+
+    @Test
+    fun `removeIdle and markDestroyed execute atomic Lua scripts`() {
+        val redis = mockk<UnifiedJedis>()
+        val store = RedisPoolStateStore(redis)
+        every { redis.eval(any<String>(), any<List<String>>(), any<List<String>>()) } returns 1L
+
+        store.removeIdle("unit-pool", "sbx-1")
+        store.markDestroyed("unit-pool", "owner-1", Duration.ofSeconds(5))
+
+        verify(exactly = 1) {
+            redis.eval(
+                match<String> { it.contains("HDEL") && it.contains("LREM") },
+                match<List<String>> { it.size == 2 },
+                listOf("sbx-1"),
+            )
+        }
+        verify(exactly = 1) {
+            redis.eval(
+                match<String> { it.contains("'PX'") },
+                match<List<String>> { it.size == 2 },
+                listOf("DESTROYED", "owner-1", "5000"),
+            )
+        }
+    }
 }

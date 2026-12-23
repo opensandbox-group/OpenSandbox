@@ -21,6 +21,7 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 
+from opensandbox_server.api import credential_vault as credential_vault_api
 from opensandbox_server.api import network_policy as network_policy_api
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
@@ -205,20 +206,56 @@ def test_forward_mode_allows_plain_request():
     )
 
 
-@pytest.mark.parametrize("method", ["put", "patch"])
-def test_network_policy_mutation_rejected_in_forward_mode(monkeypatch, method):
+@pytest.mark.parametrize("method", ["get", "patch", "delete"])
+def test_network_policy_operations_rejected_in_forward_mode(monkeypatch, method):
     proxied = MagicMock()
     monkeypatch.setattr(network_policy_api, "_proxy_http_request", proxied)
     monkeypatch.setattr(network_policy_api, "get_config", lambda: _docker_app_config())
     app = FastAPI()
     app.include_router(network_policy_api.router)
-    body = {"defaultAction": "allow", "egress": []} if method == "put" else []
+    kwargs = {}
+    if method == "patch":
+        kwargs["json"] = []
+    elif method == "delete":
+        kwargs["json"] = ["example.com"]
 
-    resp = getattr(TestClient(app), method)("/sandboxes/sbx-1/networkpolicy", json=body)
+    resp = client_request(TestClient(app), method, "/sandboxes/sbx-1/networkpolicy", **kwargs)
 
     assert resp.status_code == status.HTTP_400_BAD_REQUEST
     assert resp.json()["detail"]["code"] == SandboxErrorCodes.INVALID_PARAMETER
     proxied.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("post", "/sandboxes/sbx-1/credential-vault", {"credentials": [], "bindings": []}),
+        ("get", "/sandboxes/sbx-1/credential-vault", None),
+        ("patch", "/sandboxes/sbx-1/credential-vault", {}),
+        ("delete", "/sandboxes/sbx-1/credential-vault", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/credentials", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/credentials/tok", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/bindings", None),
+        ("get", "/sandboxes/sbx-1/credential-vault/bindings/api", None),
+    ],
+)
+def test_credential_vault_operations_rejected_in_forward_mode(monkeypatch, method, path, body):
+    proxied = MagicMock()
+    monkeypatch.setattr(credential_vault_api, "_proxy_http_request", proxied)
+    monkeypatch.setattr(credential_vault_api, "get_config", lambda: _docker_app_config())
+    app = FastAPI()
+    app.include_router(credential_vault_api.router)
+    kwargs = {"json": body} if body is not None else {}
+
+    resp = client_request(TestClient(app), method, path, **kwargs)
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST
+    assert resp.json()["detail"]["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    proxied.assert_not_called()
+
+
+def client_request(client: TestClient, method: str, path: str, **kwargs):
+    return client.request(method.upper(), path, **kwargs)
 
 
 # --- Docker attachment --------------------------------------------------------

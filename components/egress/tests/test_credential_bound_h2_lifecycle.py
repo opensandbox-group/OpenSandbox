@@ -515,7 +515,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
     def assert_released(self, f):
         self.assertIsNone(f.process.token_for(f.ctx.client))
         self.assertIsNone(f.process.h2_for(f.ctx.client))
-        self.assertIsNone(f.process._connection_for_serial(f.item.token.serial))
+        self.assertIsNone(f.process._connection_for_token(f.item.token))
         self.assertEqual(f.process.registry.count, 0)
         self.assertEqual(f.process.registry.request_count, 0)
         self.assertNotIn(f.item.task, f.process._h2_transports)
@@ -962,7 +962,7 @@ class H2RuntimeLifecycleTest(unittest.TestCase):
             ) as close,
         ):
             self.assertEqual(f.process.drain_sweep_once(), 1)
-        close.assert_called_once_with(other)
+        close.assert_called_once_with(other, expected_token=other_token)
         f.process.client_disconnected(other)
 
     def test_client_tls_normal_close_route(self):

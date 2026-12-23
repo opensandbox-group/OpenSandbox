@@ -281,6 +281,9 @@ class PersistedSnapshotService(SnapshotService):
 
         if runtime_status.resource_limits:
             record.restore_config.limits = dict(runtime_status.resource_limits)
+        if runtime_status.runtime_envs is not None:
+            record.restore_config.runtime_envs = dict(runtime_status.runtime_envs)
+        record.restore_config.execd_auth_enabled = runtime_status.execd_auth_enabled
         if runtime_status.pool_ref:
             record.restore_config.pool_ref = runtime_status.pool_ref
         record.restore_config.create_source = runtime_status.create_source
@@ -294,11 +297,12 @@ class PersistedSnapshotService(SnapshotService):
                     else "Runtime reported Ready with an invalid snapshot payload."
                 )
                 try:
-                    self._snapshot_runtime.delete_snapshot(
+                    self._invoke_runtime_delete_snapshot(
                         record.id,
                         image=runtime_status.image,
                         namespace=record.namespace,
                         source_sandbox_id=record.source_sandbox_id,
+                        restore_config=record.restore_config,
                     )
                 except Exception as cleanup_exc:  # noqa: BLE001 - best effort
                     logger.warning(
@@ -657,7 +661,7 @@ class PersistedSnapshotService(SnapshotService):
     def _default_pagination():
         from opensandbox_server.api.schema import PaginationRequest
 
-        return PaginationRequest(page=1, pageSize=20)
+        return PaginationRequest(page=1, page_size=20)
 
     @staticmethod
     def _get_tenant_namespace() -> str | None:
@@ -775,7 +779,7 @@ class PersistedSnapshotService(SnapshotService):
                     if len(pending) >= MAX_PENDING_WORKER_RESULTS:
                         oldest = next(iter(pending))
                         del pending[oldest]
-                        logger.warning("Snapshot %s deferred to startup recovery", oldest)
+                        logger.warning(f"Snapshot {oldest} deferred to startup recovery")
                     pending[record.id] = runtime_status
             raise
 
@@ -792,7 +796,7 @@ class PersistedSnapshotService(SnapshotService):
                     # Replaying _complete_snapshot could repeat artifact cleanup.
                     self._snapshot_repository.update_if_state(updated, SnapshotState.CREATING)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("Could not persist snapshot %s: %s", record.id, exc)
+                    logger.warning(f"Could not persist snapshot {record.id}: {exc}")
                     return record
                 record = self._snapshot_repository.get(record.id) or record
         with self._inflight_lock:
@@ -834,6 +838,7 @@ class PersistedSnapshotService(SnapshotService):
                 runtime_status.image,
                 record.namespace,
                 record.source_sandbox_id,
+                restore_config=record.restore_config,
             )
             return
 
@@ -1063,7 +1068,7 @@ class PersistedSnapshotService(SnapshotService):
                 # The runtime-confirmed artifact class wins on READY; the
                 # request mode stays as the fallback for runtimes that
                 # cannot report one.
-                mode=effective_mode,
+                mode=normalize_snapshot_mode(effective_mode),
                 restore_config=SnapshotRestoreConfig(
                     image=runtime_status.image,
                     backend=runtime_status.backend or record.restore_config.backend,
@@ -1073,6 +1078,8 @@ class PersistedSnapshotService(SnapshotService):
                         if is_bound_full
                         else record.restore_config.limits or runtime_status.resource_limits
                     ),
+                    runtime_envs=record.restore_config.runtime_envs,
+                    execd_auth_enabled=record.restore_config.execd_auth_enabled,
                     create_source=(
                         record.restore_config.create_source
                         if runtime_status.reason == SNAPSHOT_PUBLISHING_REASON
@@ -1242,18 +1249,19 @@ class PersistedSnapshotService(SnapshotService):
 
     @staticmethod
     def _to_snapshot_response(record: SnapshotRecord) -> Snapshot:
+        mode = SNAPSHOT_MODE_ROOTFS_ONLY if record.mode == SNAPSHOT_MODE_ROOTFS_ONLY else SNAPSHOT_MODE_FULL
         return Snapshot(
             id=record.id,
-            sandboxId=record.source_sandbox_id,
+            sandbox_id=record.source_sandbox_id,
             name=record.name,
-            mode=record.mode or SNAPSHOT_MODE_FULL,
+            mode=mode,
             status=SnapshotStatus(
                 state=record.status.state.value,
                 reason=record.status.reason,
                 message=record.status.message,
-                lastTransitionAt=record.status.last_transition_at,
+                last_transition_at=record.status.last_transition_at,
             ),
-            createdAt=record.created_at,
+            created_at=record.created_at,
         )
 
 
@@ -1308,9 +1316,11 @@ class PostgreSQLKubernetesSnapshotService(PersistedSnapshotService):
 
 def create_snapshot_service(sandbox_service) -> SnapshotService:
     active_config = get_config()
+    default_svc = getattr(sandbox_service, "default_service", sandbox_service)
     snapshot_runtime: SnapshotRuntime = create_snapshot_runtime(
         active_config,
-        docker_client=getattr(sandbox_service, "docker_client", None),
+        docker_client=getattr(default_svc, "docker_client", None),
+        k8s_client=getattr(default_svc, "k8s_client", None),
     )
 
     if (

@@ -48,6 +48,8 @@ class SnapshotRuntimeStatus:
     # ("full" | "rootfsOnly"); None when the runtime cannot report one and
     # the persisted request mode stays authoritative.
     mode: Optional[str] = None
+    runtime_envs: dict[str, str] | None = None
+    execd_auth_enabled: bool = False
     create_source: SnapshotCreateSource | None = None
     manifest_ref: Optional[str] = None
     artifact_digest: Optional[str] = None
@@ -106,17 +108,20 @@ class SnapshotRuntime(Protocol):
         """
         Whether this runtime supports creating snapshots.
         """
+        ...
 
     def supports_synchronous_create(self) -> bool:
         """
         Whether ``create_snapshot`` is a fast, idempotent submit that can run
         inline before the snapshot row is persisted.
         """
+        ...
 
     def create_snapshot_unsupported_message(self) -> str:
         """
         Human-readable message used when snapshot creation is unsupported.
         """
+        ...
 
     def preflight_create_snapshot(
         self,
@@ -126,6 +131,7 @@ class SnapshotRuntime(Protocol):
         mode: str | None = None,
     ) -> None:
         """Validate source-specific compatibility before persisting a snapshot."""
+        ...
 
     def create_snapshot(
         self,
@@ -137,11 +143,13 @@ class SnapshotRuntime(Protocol):
         create_source: SnapshotCreateSource | None = None,
     ) -> Optional[SnapshotRuntimeStatus]:
         """Return a runtime observation; asynchronous backends may still be creating."""
+        ...
 
     def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
         """
         Return the most recent runtime view for a snapshot if known.
         """
+        ...
 
     def delete_snapshot(
         self,
@@ -158,6 +166,7 @@ class SnapshotRuntime(Protocol):
         ``source_sandbox_id`` identifies the owning backend for composite
         dispatch; runtimes that serve one backend only ignore it.
         """
+        ...
 
     def inspect_snapshot(
         self,
@@ -170,6 +179,7 @@ class SnapshotRuntime(Protocol):
         """
         Inspect runtime-managed artifacts for startup recovery.
         """
+        ...
 
 
 def is_snapshot_source_state_supported(
