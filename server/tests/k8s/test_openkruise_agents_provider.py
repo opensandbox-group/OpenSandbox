@@ -105,7 +105,7 @@ async def test_create_sandbox_from_image(
     assert sandbox.id == response.id
     assert sandbox.expires_at == response.expires_at
     manifest = service.k8s_client.create_custom_object.call_args.args[-1]
-    assert manifest["spec"]["runtimes"] == [{"name": "agent-runtime"}]
+    assert "runtimes" not in manifest["spec"]
     pod = manifest["spec"]["template"]["spec"]
     assert [c["image"] for c in pod["initContainers"]] == [service.execd_image]
     assert pod["volumes"] == [{"name": "opensandbox-bin", "emptyDir": {}}]

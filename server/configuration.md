@@ -178,10 +178,8 @@ All other `[kubernetes]` keys apply to both providers.
 Install the OpenKruise Agents controller and Sandbox CRD, then set
 `kubernetes.workload_provider = "openkruise-agents"`. For Helm installations,
 enable `server.openKruiseAgentsRBAC` on the Server chart. The provider creates
-one Linux Sandbox per image request. Kruise injects `agent-runtime`, and
-OpenSandbox installs `execd` alongside the application. The default Kruise
-`agent-runtime` postStart hook requires Bash in the application image. Use
-an `execd` image that serves `GET /ready` on port 44772.
+one Linux Sandbox per image request. OpenSandbox installs `execd` alongside
+the application. Use an `execd` image that serves `GET /ready` on port 44772.
 
 Use direct access or set `gateway.providerType=openkruise-agents` on the
 Ingress Gateway chart and configure [gateway access](#ingress) on the Server.

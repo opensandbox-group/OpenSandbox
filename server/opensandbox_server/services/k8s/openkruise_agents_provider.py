@@ -128,7 +128,6 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         if egress_settings is not None:
             raise ValueError("openkruise-agents does not support an egress sidecar.")
         assert image_spec is not None and entrypoint is not None
-        # Kruise injects agent-runtime. OpenSandbox starts execd with the application.
         init = _build_execd_init_container(execd_image, self.execd_init_resources)
         main_env = {**env, "OPENSANDBOX_ID": sandbox_id}
         if self._execd_token_manager:
@@ -168,7 +167,6 @@ class OpenKruiseAgentsProvider(WorkloadProvider):
         if image_spec.auth:
             pod_spec["imagePullSecrets"] = [{"name": build_image_pull_secret_name(sandbox_id)}]
         spec: dict[str, Any] = {
-            "runtimes": [{"name": "agent-runtime"}],
             "template": {"metadata": {"labels": labels}, "spec": pod_spec},
         }
         if expires_at:
