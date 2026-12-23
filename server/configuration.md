@@ -70,11 +70,17 @@ Example files: [`example.config.toml`](opensandbox_server/examples/example.confi
 | `max_sandbox_timeout_seconds` | integer \| omitted | `null` | Cap on the `timeout` field of **create** requests (≥ 60). Does not apply to renew-expiration or total lifetime. Omit to disable. |
 | `timeout_keep_alive` | integer | `30` | Idle keep-alive timeout (s) passed to uvicorn. |
 | `timeout_graceful_shutdown` | integer | `5` | Seconds uvicorn waits for in-flight requests before forcing shutdown. |
-| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests before 503 backpressure (`/health` and `/version` are exempt). `0` disables. |
+| `limit_concurrency` | integer | `1024` | Max concurrent in-flight HTTP requests. At capacity, the server returns HTTP 503 with `SERVER::CONCURRENCY_LIMIT_EXCEEDED` and `Retry-After: 1` before dispatch. `/health` and `/version` are exempt. `0` disables the cap. |
 | `backlog` | integer | `2048` | Socket listen backlog passed to uvicorn. |
 | `thread_pool_size` | integer | `200` | Anyio threadpool size for sync route handlers. |
 | `loop` | `"auto"` \| `"uvloop"` \| `"asyncio"` | `"auto"` | Event loop; `auto` prefers uvloop. |
 | `http` | `"auto"` \| `"httptools"` \| `"h11"` | `"auto"` | HTTP parser; `auto` prefers httptools. |
+
+For fleet updates, bound the total number of outstanding requests across both policy and vault operations. For example, updating both for 984 sandboxes can produce 1,968 requests. With the default cap, a shared client limit of 512 leaves room for other traffic.
+
+An HTTP 503 with `SERVER::CONCURRENCY_LIMIT_EXCEEDED` means the middleware rejected the request before the handler ran. You can safely retry that rejected request even for a non-idempotent write. A generic 503 leaves the outcome of a write unknown.
+
+The server sends the same `Retry-After` delay to every client it rejects. To avoid retrying in lockstep, clients must wait at least the advertised delay and add random jitter. Retry only the rejected items within a fixed deadline.
 
 ---
 
@@ -186,6 +192,7 @@ The kubernetes runtime also serves fsb (`fsb-`) sandboxes side by side; these fi
 | `template_oci_publish_secret` | string \| omitted | `null` | Name of a `kubernetes.io/dockerconfigjson` Secret in each template's namespace, used as `output.publishSecretRef` for `format: overlaybd` SandboxTemplate builds (fast-sandbox OCI publication). Required when creating overlaybd templates; native templates keep using `template_s3_publish_secret`. See [OCI templates](../docs/guides/oci-templates.md) for setup. |
 | `template_mitm_ca_secret` | string \| omitted | `null` | Secret holding the pinned cluster MITM CA certificate (OSEP-0022). When set, server-created SandboxTemplates bake `spec.egressMitmCertificate` from it (certificate entry only, never the private key); unset keeps templates CA-free. The Secret must exist in each template's namespace (ops-runbook distribution); a missed copy fails the build observably. |
 | `template_mitm_ca_secret_key` | string | `"ca.crt"` | Secret entry holding the CA certificate when `template_mitm_ca_secret` is set. |
+| `template_pci_enabled` | boolean | `false` | When `true`, stamp `metadata.annotations["sandbox.fast.io/pci-enabled"] = "true"` on server-created `SandboxTemplate` CRs (OverlayBD/OCI and Native) to opt into VirtIO-PCI builds for OSEP-0037 volumes. Default `false` preserves existing MMIO behavior. |
 | `egress_signing_key_secrets` | list of string | `[]` | Names of dedicated public-only Kubernetes Secrets in the server namespace holding Fast Sandbox pool ES512 public keys (`signing.pub` and `kid` entries only — keep private `signing.key` in a separate pool-mounted Secret, current version first) published at `GET /credential-vault/jwks/{kid}` (OSEP-0025). Entries must be non-empty, unique, and disjoint from `template_mitm_ca_secret`. Sidecar per-sandbox ES512 keys are provisioned automatically without listing them here. |
 
 ---
@@ -266,7 +273,7 @@ url = "http://proxy.example.com:3128"
 - Supported runtimes: Docker (`docker.network_mode = "bridge"`, `docker.drop_capabilities` dropping `NET_ADMIN` and `NET_RAW`) and Kubernetes non-pooled (`BatchSandbox` template mode and `AgentSandbox`). Requires `egress.image`, `upstream_proxy.url` and `upstream_proxy.authorization`; gVisor, Kubernetes pool mode (`extensions.poolRef`), Windows profile, pod templates enabling `shareProcessNamespace`/`hostPID`/`hostNetwork`/`privileged`/`NET_ADMIN`/`NET_RAW`, and Fast Sandbox are rejected.
 - Pre-workload enforcement: Docker waits for `/healthz` before starting the sandbox container; Kubernetes installs a bootstrap default-deny nftables fence in an `egress-init` initContainer before workload containers start, which the egress sidecar atomically replaces once initialized.
 - The sidecar reports ready only while the gateway is reachable, so creation fails if the gateway is not reachable within `readiness_timeout_seconds` (Docker) or `sandbox_create_timeout_seconds` (Kubernetes).
-- Creates with `networkPolicy`, `credentialProxy`, or env `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT` / `_SSL_INSECURE` return `400`, as do all `/sandboxes/{id}/networkpolicy` (`GET`/`PUT`/`PATCH`/`DELETE`) and `/sandboxes/{id}/credential-vault*` operations.
+- Creates with `networkPolicy`, `credentialProxy`, or env `OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT` / `_SSL_INSECURE` return `400`, as do all `/sandboxes/{id}/networkpolicy` (`GET`/`PATCH`/`DELETE`) and `/sandboxes/{id}/credential-vault*` operations.
 - Guide: [`docs/guides/egress-forward-mode.md`](../docs/guides/egress-forward-mode.md).
 
 **Runtime notes:** Docker — `networkPolicy` requires `docker.network_mode = "bridge"`; raise `readiness_timeout_seconds` if the sidecar starts slowly. Kubernetes — set `requests`/`limits` when namespace `LimitRange` defaults are too large. Sidecar behavior: [`components/egress/README.md`](../components/egress/README.md).

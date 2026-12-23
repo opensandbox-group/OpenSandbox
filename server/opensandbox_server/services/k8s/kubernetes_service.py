@@ -51,6 +51,7 @@ from opensandbox_server.services.constants import (
     EXECD_ACCESS_TOKEN_ENV,
     EXECD_INIT_AUTH_ENV,
     SANDBOX_ID_LABEL,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_TENANT_LABEL,
     SandboxErrorCodes,
@@ -65,12 +66,14 @@ from opensandbox_server.services.helpers import (
     format_ingress_endpoint,
     is_egress_forward_mode,
 )
+from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
     _build_quota_exceeded_error,
     _build_sandbox_not_found_error,
     _is_not_found_error,
+    _is_retryable_api_error,
     _quota_rejection_message,
 )
 from opensandbox_server.services.k8s.k8s_diagnostics import (
@@ -83,6 +86,11 @@ from opensandbox_server.services.k8s.endpoint_resolver import (
     _attach_secure_access_headers,
 )
 from opensandbox_server.services.k8s.list_helpers import build_sandbox_label_selector
+from opensandbox_server.services.k8s.pvc_inventory import (
+    ManagedPvc,
+    encode_managed_pvcs,
+    managed_pvcs_from_workload,
+)
 from opensandbox_server.services.k8s.status_helpers import (
     _is_pool_capacity_exhausted_status,
     _is_quota_exhausted_status,
@@ -143,6 +151,9 @@ _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
+# Waits between attempts of one API call during managed-PVC cleanup.
+_PVC_CLEANUP_RETRY_DELAYS_SECONDS = (0.5, 1.0)
+
 
 def _is_namespace_not_found(exc: Exception) -> bool:
     """True when a K8s ApiException indicates the target namespace does not exist."""
@@ -152,6 +163,35 @@ def _is_namespace_not_found(exc: Exception) -> bool:
         return exc.status == 404 and "namespace" in str(exc).lower()
     except Exception:
         return False
+
+
+_PvcResult = TypeVar("_PvcResult")
+
+
+def _call_pvc_cleanup_api(
+    action: str, call: Callable[..., _PvcResult], *args: Any, **kwargs: Any
+) -> _PvcResult:
+    """Call the Kubernetes API, retrying transient errors.
+
+    After a failed create the caller has no sandbox ID to repeat the cleanup
+    with, so one failed request would leave the claim behind. The waits are
+    short because the caller blocks on them: they cover a brief error,
+    not an API server outage.
+    """
+    for delay in _PVC_CLEANUP_RETRY_DELAYS_SECONDS:
+        try:
+            return call(*args, **kwargs)
+        except ApiException as exc:
+            if not _is_retryable_api_error(exc):
+                raise
+            logger.info(f"Failed to {action} (HTTP {exc.status}), retrying in {delay}s")
+        time.sleep(delay)
+    return call(*args, **kwargs)
+
+
+def _pvc_uid(pvc: Any) -> Optional[str]:
+    uid = getattr(getattr(pvc, "metadata", None), "uid", None)
+    return uid if isinstance(uid, str) and uid else None
 
 
 def _deleted_before_ready_error(sandbox_id: str, detail: Optional[str] = None) -> HTTPException:
@@ -604,6 +644,25 @@ class KubernetesSandboxService(
                         logger.debug(f"Workload not found yet for sandbox {sandbox_id}")
                         await wait_for_change()
                         continue
+                    if isinstance(self.workload_provider, AgentSandboxProvider) and last_workload:
+                        # A delayed LIST can follow a newer direct GET. The older
+                        # object's Ready condition may match its own generation.
+                        # LIST preserves the UID. A name can be reused, so only
+                        # compare generations when both UIDs identify the same object.
+                        previous = last_workload.get("metadata") or {}
+                        current = workload.get("metadata") or {}
+                        previous_generation = previous.get("generation")
+                        generation = current.get("generation")
+                        if (
+                            current.get("uid")
+                            and current["uid"] == previous.get("uid")
+                            and not current.get("deletionTimestamp")
+                            and previous_generation is not None
+                            and generation is not None
+                            and generation < previous_generation
+                        ):
+                            await wait_for_change()
+                            continue
                     last_workload = workload
                     workload_seen = True
 
@@ -648,10 +707,16 @@ class KubernetesSandboxService(
                             },
                         )
                     if current_state == "Failed":
+                        error_code = SandboxErrorCodes.K8S_POD_FAILED
+                        if (
+                            isinstance(self.workload_provider, AgentSandboxProvider)
+                            and current_reason == AgentSandboxProvider.INVALID_CONFIGURATION_REASON
+                        ):
+                            error_code = SandboxErrorCodes.K8S_INVALID_CONFIGURATION
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
-                                "code": SandboxErrorCodes.K8S_POD_FAILED,
+                                "code": error_code,
                                 "message": (
                                     f"Sandbox {sandbox_id} failed: "
                                     f"{current_message or current_reason or 'no failure details'}"
@@ -887,7 +952,7 @@ class KubernetesSandboxService(
             resource_limits=shape.resource_limits,
         )
 
-    def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> list[str]:
+    def _ensure_pvc_volumes(self, volumes: list, sandbox_id: str) -> list[ManagedPvc]:
         """
         Ensure that PVC volumes exist before creating the workload.
 
@@ -900,12 +965,13 @@ class KubernetesSandboxService(
         deletion in ``_cleanup_managed_pvcs``. Pre-existing PVCs and PVCs auto-
         created without the opt-in are never deleted by the server.
 
-        Returns the list of claim names that were freshly created with the
-        managed-by labels in this call. The caller uses this list to attach
-        ``ownerReferences`` to the workload CR once it is created, so
-        controller-driven CR deletion (TTL expiry, cascade delete) also
-        garbage-collects the PVC. PVCs that were already present, opt-out
-        PVCs, and PVCs we failed to create are excluded from the list.
+        Returns the claims, with their UIDs, that were freshly created with the
+        managed-by labels in this call. The caller records this inventory on
+        the workload CR so ``delete_sandbox`` can skip label discovery, and
+        attaches ``ownerReferences`` so controller-driven CR deletion (TTL
+        expiry, cascade delete) also garbage-collects the PVC. PVCs that were
+        already present, opt-out PVCs, and PVCs we failed to create are
+        excluded from the list.
 
         Fails closed when the service account cannot read PVCs (403 on
         ``get``): the ownership pre-pass cannot run, and silently mounting a
@@ -986,7 +1052,7 @@ class KubernetesSandboxService(
             if existing is not None:
                 self._reject_pvc_owned_by_other_sandbox(existing, claim_name, sandbox_id)
 
-        managed_pvcs: list[str] = []
+        managed_pvcs: list[ManagedPvc] = []
         seen_claims: set[str] = set()
         for vol in volumes:
             if vol.pvc is None or not vol.pvc.create_if_not_exists:
@@ -1028,13 +1094,13 @@ class KubernetesSandboxService(
             )
 
             try:
-                self.k8s_client.create_pvc(self._resolve_namespace(), pvc_body)
+                created = self.k8s_client.create_pvc(self._resolve_namespace(), pvc_body)
                 logger.info(
                     f"Auto-created PVC '{claim_name}' (size={storage}, class={storage_class or '<default>'}) "
                     f"in namespace '{self._resolve_namespace()}'"
                 )
                 if is_managed:
-                    managed_pvcs.append(claim_name)
+                    managed_pvcs.append(ManagedPvc(name=claim_name, uid=_pvc_uid(created)))
             except ApiException as e:
                 if e.status == 409:
                     # Race: another request created the PVC between our
@@ -1083,6 +1149,9 @@ class KubernetesSandboxService(
                         )
                     self._reject_pvc_owned_by_other_sandbox(racer, claim_name, sandbox_id)
                     # Don't add to managed_pvcs — whoever created it owns it.
+                    # Sandbox ids are generated per request, so the racer is
+                    # either unlabeled or labeled for another sandbox (rejected
+                    # above); a same-id racer is not reachable.
                     logger.info(f"PVC '{claim_name}' was created concurrently, proceeding")
                 elif e.status == 403:
                     logger.warning(
@@ -1122,8 +1191,9 @@ class KubernetesSandboxService(
         Letting a new sandbox mount a PVC owned by another would expose the
         new sandbox to the owner's cleanup (label sweep on delete, or
         ownerReference GC on TTL/cascade) yanking the storage out mid-run.
-        Same-sandbox retries (matching id) and unlabeled user-managed PVCs
-        are intentionally allowed.
+        Unlabeled user-managed PVCs are allowed. A matching id is also
+        allowed, but ids are generated per request, so that branch is
+        defensive rather than reachable.
         """
         meta = getattr(pvc, "metadata", None)
         existing_labels = getattr(meta, "labels", None) or {}
@@ -1145,7 +1215,7 @@ class KubernetesSandboxService(
 
     def _attach_pvc_owner_references(
         self,
-        claim_names: list[str],
+        claims: list[ManagedPvc],
         workload_info: dict,
     ) -> None:
         """
@@ -1158,7 +1228,7 @@ class KubernetesSandboxService(
         ``_cleanup_managed_pvcs`` path remains as a fallback for the
         ``delete_sandbox`` API.
         """
-        if not claim_names:
+        if not claims:
             return
         owner_uid = workload_info.get("uid")
         owner_name = workload_info.get("name")
@@ -1183,11 +1253,15 @@ class KubernetesSandboxService(
             # controller=False — we don't claim ownership semantics beyond GC.
             "controller": False,
         }
-        patch_body = {"metadata": {"ownerReferences": [owner_ref]}}
-
-        for name in claim_names:
+        for claim in claims:
+            name = claim.name
+            patch_metadata: dict[str, Any] = {"ownerReferences": [owner_ref]}
+            if claim.uid:
+                # uid is immutable, so a claim replaced since creation rejects
+                # the patch instead of inheriting this sandbox's GC owner.
+                patch_metadata["uid"] = claim.uid
             try:
-                self.k8s_client.patch_pvc(self._resolve_namespace(), name, patch_body)
+                self.k8s_client.patch_pvc(self._resolve_namespace(), name, {"metadata": patch_metadata})
                 logger.debug(
                     f"sandbox={owner_name} | attached ownerReference {owner_kind}/{owner_name} to PVC '{name}'"
                 )
@@ -1241,7 +1315,9 @@ class KubernetesSandboxService(
         # until pod teardown.
         workload_left_alive = False
         rollback_attempted = False
-        created_managed_pvcs: list[str] = []
+        created_managed_pvcs: list[ManagedPvc] = []
+        # None until provisioning returns: a partial failure leaves the inventory unknown.
+        known_managed_pvcs: Optional[list[ManagedPvc]] = None
 
         def rollback_workload() -> None:
             nonlocal workload_left_alive, rollback_attempted
@@ -1301,6 +1377,10 @@ class KubernetesSandboxService(
                 created_managed_pvcs = await _finish_kubernetes_write(
                     self._ensure_pvc_volumes, request.volumes, sandbox_id
                 )
+            encoded_pvcs = encode_managed_pvcs(created_managed_pvcs)
+            if encoded_pvcs is not None:
+                context.annotations[SANDBOX_MANAGED_PVCS_ANNOTATION] = encoded_pvcs
+                known_managed_pvcs = created_managed_pvcs
 
             # ValueError means preflight rejected without creating a CR; other failures need rollback before PVC cleanup.
             workload_left_alive = True
@@ -1462,7 +1542,9 @@ class KubernetesSandboxService(
                     # anything else. Offload — the sync list+delete loop would
                     # otherwise stall the event loop when the API server is
                     # slow or several PVCs need sweeping.
-                    await _finish_kubernetes_write(self._cleanup_managed_pvcs, sandbox_id)
+                    await _finish_kubernetes_write(
+                        self._cleanup_managed_pvcs, sandbox_id, known_managed_pvcs
+                    )
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         try:
@@ -1526,7 +1608,7 @@ class KubernetesSandboxService(
             # 404 as "workload gone" and sweeps still-live managed PVCs.
             _get_owned_workload_or_404(self.workload_provider, ns, sandbox_id)
         try:
-            _delete_workload_or_404(
+            workload = _delete_workload_or_404(
                 self.workload_provider,
                 ns,
                 sandbox_id,
@@ -1535,7 +1617,8 @@ class KubernetesSandboxService(
         except HTTPException as e:
             # Workload not found (404) still triggers managed-PVC cleanup so a
             # retry can sweep orphans; other errors leave the workload in place,
-            # so we must not delete its PVCs.
+            # so we must not delete its PVCs. The inventory annotation went
+            # away with the workload, so fall back to label discovery.
             if e.status_code == status.HTTP_404_NOT_FOUND:
                 if self._jwks_invalidator is not None:
                     self._jwks_invalidator(sandbox_id)
@@ -1547,9 +1630,13 @@ class KubernetesSandboxService(
 
         if self._jwks_invalidator is not None:
             self._jwks_invalidator(sandbox_id)
-        self._cleanup_managed_pvcs(sandbox_id)
+        self._cleanup_managed_pvcs(sandbox_id, managed_pvcs_from_workload(workload))
 
-    def _cleanup_managed_pvcs(self, sandbox_id: str) -> None:
+    def _cleanup_managed_pvcs(
+        self,
+        sandbox_id: str,
+        known_pvcs: Optional[list[ManagedPvc]] = None,
+    ) -> None:
         """
         Delete PVCs that were auto-created for this sandbox.
 
@@ -1558,16 +1645,30 @@ class KubernetesSandboxService(
         never touched. Errors are logged but never propagate — workload
         deletion has already succeeded and PVC cleanup is best-effort.
 
+        ``known_pvcs`` is the inventory recorded at creation. When it is set,
+        only those claims are read by name, and an empty inventory sends no
+        PVC requests. When it is None (legacy workload, workload already
+        gone, or partial provisioning), PVCs are discovered by label.
+
         Runs after workload deletion is accepted. Kubernetes keeps in-use
         claims in ``Terminating`` through the ``kubernetes.io/pvc-protection``
         finalizer until pod teardown completes.
         """
+        if known_pvcs is not None:
+            self._delete_known_managed_pvcs(sandbox_id, known_pvcs)
+            return
+
         selector = (
             f"{SANDBOX_MANAGED_VOLUMES_LABEL}=server,"
             f"{SANDBOX_ID_LABEL}={sandbox_id}"
         )
         try:
-            pvcs = self.k8s_client.list_pvcs(self._resolve_namespace(), label_selector=selector)
+            pvcs = _call_pvc_cleanup_api(
+                f"list managed PVCs for sandbox {sandbox_id}",
+                self.k8s_client.list_pvcs,
+                self._resolve_namespace(),
+                label_selector=selector,
+            )
         except ApiException as e:
             if e.status == 403:
                 logger.debug(
@@ -1589,24 +1690,82 @@ class KubernetesSandboxService(
             name = getattr(metadata, "name", None) if metadata is not None else None
             if not name:
                 continue
+            if not self._delete_managed_pvc(sandbox_id, name, _pvc_uid(pvc)):
+                return
+
+    def _delete_known_managed_pvcs(self, sandbox_id: str, known_pvcs: list[ManagedPvc]) -> None:
+        """Delete recorded claims by name after an identity check, without a LIST."""
+        namespace = self._resolve_namespace()
+        for known in known_pvcs:
             try:
-                self.k8s_client.delete_pvc(self._resolve_namespace(), name)
-                logger.info(
-                    f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{self._resolve_namespace()}'"
+                pvc = _call_pvc_cleanup_api(
+                    f"read managed PVC '{known.name}'", self.k8s_client.get_pvc, namespace, known.name
                 )
             except ApiException as e:
                 if e.status == 403:
                     logger.warning(
-                        f"sandbox={sandbox_id} | no RBAC permission to delete PVC '{name}', skipping"
+                        f"sandbox={sandbox_id} | no RBAC permission to read PVC '{known.name}', "
+                        f"skipping managed-PVC cleanup"
                     )
-                    return  # Same SA — no point trying the rest
-                logger.warning(
-                    f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
-                )
+                    return
+                logger.warning(f"sandbox={sandbox_id} | failed to read managed PVC '{known.name}': {e}")
+                continue
             except Exception as e:
-                logger.warning(
-                    f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
+                logger.warning(f"sandbox={sandbox_id} | failed to read managed PVC '{known.name}': {e}")
+                continue
+            if pvc is None:
+                continue
+            metadata = getattr(pvc, "metadata", None)
+            labels = getattr(metadata, "labels", None) or {}
+            # A claim with another UID or without our labels is not the one we
+            # created; deleting it could remove user data.
+            if (
+                _pvc_uid(pvc) != known.uid
+                or labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server"
+                or labels.get(SANDBOX_ID_LABEL) != sandbox_id
+            ):
+                logger.info(
+                    f"sandbox={sandbox_id} | PVC '{known.name}' no longer matches the recorded "
+                    f"managed claim, skipping"
                 )
+                continue
+            if getattr(metadata, "deletion_timestamp", None):
+                continue
+            if not self._delete_managed_pvc(sandbox_id, known.name, known.uid):
+                return
+
+    def _delete_managed_pvc(self, sandbox_id: str, name: str, uid: Optional[str]) -> bool:
+        """Delete one managed claim. Return False when the remaining claims must be skipped."""
+        namespace = self._resolve_namespace()
+        try:
+            deleted = _call_pvc_cleanup_api(
+                f"delete managed PVC '{name}'", self.k8s_client.delete_pvc, namespace, name, uid=uid
+            )
+            if deleted:
+                logger.info(
+                    f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
+                )
+            else:
+                logger.info(f"sandbox={sandbox_id} | managed PVC '{name}' already gone")
+        except ApiException as e:
+            if e.status == 403:
+                logger.warning(
+                    f"sandbox={sandbox_id} | no RBAC permission to delete PVC '{name}', skipping"
+                )
+                return False  # Same SA — no point trying the rest
+            if e.status == 409:
+                logger.info(
+                    f"sandbox={sandbox_id} | PVC '{name}' was replaced after it was read, skipping"
+                )
+                return True
+            logger.warning(
+                f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
+            )
+        except Exception as e:
+            logger.warning(
+                f"sandbox={sandbox_id} | failed to delete managed PVC '{name}': {e}"
+            )
+        return True
     
     def pause_sandbox(self, sandbox_id: str) -> None:
         try:

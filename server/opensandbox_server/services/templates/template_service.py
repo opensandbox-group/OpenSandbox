@@ -60,11 +60,13 @@ class ResolvedTemplateForCreate:
     machine: dict[str, str]
     source_image: str | None
     resource_limits: dict[str, Any] | None
+    pci_enabled: Optional[bool] = None
 
 
 GROUP = "sandbox.fast.io"
 VERSION = "v1alpha2"
 PLURAL = "sandboxtemplates"
+TEMPLATE_PCI_ENABLED_ANNOTATION = "sandbox.fast.io/pci-enabled"
 
 # Server-side build inputs: not client fields. The kernel must
 # exist in the sandboxtemplate-builder image under this name (builder
@@ -405,6 +407,10 @@ class FastSandboxTemplateService:
         }
         # OSEP-0026: pin the machine shape; resourceLimits stays verbatim.
         spec["machine"] = effective_machine(spec)
+        # OSEP-0037: pin whether this template was built with VirtIO-PCI so
+        # legacy MMIO templates fail fast with 400 FSB::API_NOT_SUPPORTED when
+        # volumes are requested, even after template_pci_enabled is toggled on.
+        spec["pciEnabled"] = bool(self._k8s_config.template_pci_enabled)
         record = FastSandboxTemplateRecord(
             template_id=template_id,
             namespace=namespace,
@@ -568,12 +574,16 @@ class FastSandboxTemplateService:
                     },
                 )
             image_ref = manifest_ref
+        pci_enabled: Optional[bool] = (
+            bool(record.spec["pciEnabled"]) if "pciEnabled" in record.spec else None
+        )
         return ResolvedTemplateForCreate(
             image_ref=image_ref,
             entrypoint=entrypoint,
             machine=machine,
             source_image=record.source_image,
             resource_limits=record.spec.get("resourceLimits"),
+            pci_enabled=pci_enabled,
         )
 
     def resolve_template_artifact(self, template_id: str) -> tuple[str, list[str], dict[str, str]]:
@@ -648,6 +658,13 @@ class FastSandboxTemplateService:
             readiness_spec["warmupSeconds"] = readiness["warmupSeconds"]
         spec["readiness"] = readiness_spec
         metadata: dict = {"name": record.crd_name, "namespace": record.namespace}
+        pci_enabled = (
+            bool(record.spec["pciEnabled"])
+            if "pciEnabled" in record.spec
+            else bool(self._k8s_config.template_pci_enabled)
+        )
+        if pci_enabled:
+            metadata["annotations"] = {TEMPLATE_PCI_ENABLED_ANNOTATION: "true"}
         if record.metadata:
             # fast-sandbox persists metadata as labels; values were validated
             # as Kubernetes label values at POST.

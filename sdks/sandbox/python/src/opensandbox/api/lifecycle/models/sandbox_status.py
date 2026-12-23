@@ -69,7 +69,14 @@ class SandboxStatus:
             failed pull can recover, so this is a progress report, not a failure; it clears
             once the image is pulled.
 
-            When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+            The `agent-sandbox` provider reports `Failed` with reason `InvalidConfiguration`
+            when Kubernetes rejects a child resource for the current generation.
+            This can happen before a Pod exists. If the controller omits
+            `observedGeneration` from the Ready condition, the provider cannot confirm
+            that the rejection applies to the current configuration and keeps the
+            sandbox `Pending` for this condition.
+
+            When a BatchSandbox is `Failed`, `reason` is the controller's active
             `PodFailed` condition reason, passed through unchanged. Examples include
             `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
             Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
