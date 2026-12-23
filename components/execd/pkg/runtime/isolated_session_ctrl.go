@@ -701,6 +701,15 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 		return fmt.Errorf("%w: session process has exited", ErrSessionNotActive)
 	}
 
+	// A run whose context ended while it waited for an earlier run must not
+	// start: its code would run after the caller saw it fail. Skipping it
+	// also keeps its cancellation SIGINT away from a fresh shell that has not
+	// read the INT trap yet; a cancellation after this check can still race
+	// the trap.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	s.mu.RLock()
 	stdin := s.stdin
 	stdout := s.stdout
