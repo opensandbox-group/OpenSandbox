@@ -38,6 +38,30 @@ def test_pause_route_calls_service_and_returns_202(
     assert calls == ["sbx-001"]
 
 
+def test_pause_route_forwards_optimize_true(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    calls: list[tuple[str, bool]] = []
+
+    class StubService:
+        @staticmethod
+        def pause_sandbox(sandbox_id: str, *, optimize: bool = False) -> None:
+            calls.append((sandbox_id, optimize))
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/pause",
+        headers=auth_headers,
+        json={"optimize": True},
+    )
+
+    assert response.status_code == 202
+    assert calls == [("sbx-001", True)]
+
+
 def test_resume_route_calls_service_and_returns_202(
     client: TestClient,
     auth_headers: dict,

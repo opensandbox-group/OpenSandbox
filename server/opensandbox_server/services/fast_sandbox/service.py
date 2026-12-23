@@ -1219,7 +1219,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 pre_delete_resource_version=pre_delete_resource_version,
             )
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         """Persist the pause intent; PAUSING -> PAUSED completes asynchronously."""
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
@@ -1230,6 +1230,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 sandbox_id,
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
+                optimize=optimize,
             )
             confirm = _confirm_cr_pause(response)
         except FastPathError as exc:

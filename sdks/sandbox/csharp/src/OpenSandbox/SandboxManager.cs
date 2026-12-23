@@ -185,6 +185,22 @@ public sealed class SandboxManager : IAsyncDisposable
     }
 
     /// <summary>
+    /// Pauses a sandbox with optional pre-pause memory reclamation.
+    /// </summary>
+    /// <param name="sandboxId">The sandbox ID.</param>
+    /// <param name="optimize">Request best-effort pre-pause memory reclamation (Fast Sandbox).</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
+    public Task PauseSandboxAsync(
+        string sandboxId,
+        bool optimize,
+        CancellationToken cancellationToken = default)
+    {
+        _logger.LogInformation("Pausing sandbox: {SandboxId}", sandboxId);
+        return _sandboxes.PauseWithOptionsAsync(sandboxId, optimize, cancellationToken);
+    }
+
+    /// <summary>
     /// Resumes a paused sandbox.
     /// </summary>
     /// <param name="sandboxId">The sandbox ID.</param>

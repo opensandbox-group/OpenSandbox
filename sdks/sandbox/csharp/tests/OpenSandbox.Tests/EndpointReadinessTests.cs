@@ -155,6 +155,64 @@ public class EndpointReadinessTests
         resume.Verify(s => s.ResumeSandboxWithTimeoutAsync("sb", 600, It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Fact]
+    public async Task PauseForwardsOptimizeToCapableAdapterAndFallsBackOnLegacyAdapter()
+    {
+        var capable = new Mock<ISandboxes>();
+        var pauseWithOptions = capable.As<IPauseSandboxWithOptions>();
+        capable.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+        capable.Setup(s => s.PauseSandboxAsync("sb", It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        pauseWithOptions.Setup(s => s.PauseSandboxWithOptionsAsync("sb", true, It.IsAny<CancellationToken>()))
+            .Returns(Task.CompletedTask);
+
+        await using var sandbox = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(capable.Object).Object,
+            ConnectionConfig = new ConnectionConfig(),
+            SkipHealthCheck = true
+        });
+        await sandbox.PauseAsync(optimize: false);
+        await sandbox.PauseAsync(optimize: true);
+
+        await using var manager = SandboxManager.Create(new SandboxManagerOptions
+        {
+            AdapterFactory = Factory(capable.Object).Object,
+            ConnectionConfig = new ConnectionConfig()
+        });
+        await manager.PauseSandboxAsync("sb", optimize: false);
+        await manager.PauseSandboxAsync("sb", optimize: true);
+
+        capable.Verify(s => s.PauseSandboxAsync("sb", It.IsAny<CancellationToken>()), Times.Exactly(2));
+        pauseWithOptions.Verify(s => s.PauseSandboxWithOptionsAsync("sb", true, It.IsAny<CancellationToken>()), Times.Exactly(2));
+
+        var legacy = new Mock<ISandboxes>();
+        legacy.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+        legacy.Setup(s => s.PauseSandboxAsync("sb", It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+
+        await using var legacySandbox = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(legacy.Object).Object,
+            ConnectionConfig = new ConnectionConfig(),
+            SkipHealthCheck = true
+        });
+        await legacySandbox.PauseAsync(optimize: false);
+        await Assert.ThrowsAsync<NotSupportedException>(() => legacySandbox.PauseAsync(optimize: true));
+
+        await using var legacyManager = SandboxManager.Create(new SandboxManagerOptions
+        {
+            AdapterFactory = Factory(legacy.Object).Object,
+            ConnectionConfig = new ConnectionConfig()
+        });
+        await legacyManager.PauseSandboxAsync("sb", optimize: false);
+        await Assert.ThrowsAsync<NotSupportedException>(() => legacyManager.PauseSandboxAsync("sb", optimize: true));
+
+        legacy.Verify(s => s.PauseSandboxAsync("sb", It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
     [Theory]
     [InlineData("SANDBOX_NOT_FOUND", 404)]
     [InlineData("KUBERNETES::POD_IP_NOT_AVAILABLE", 401)]

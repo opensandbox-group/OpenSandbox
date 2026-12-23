@@ -268,6 +268,7 @@ osb sandbox list -o json
 osb sandbox list --state running --state paused -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 osb sandbox pause <sandbox-id> -o json
+osb sandbox pause <sandbox-id> --optimize -o json
 osb sandbox resume <sandbox-id> -o json
 osb sandbox kill <sandbox-id> -o json
 ```
@@ -287,6 +288,7 @@ Rules:
 - `create --timeout none` means no automatic expiration; cleanup becomes an explicit `kill` responsibility
 - `create` without `--timeout` does not mean manual cleanup; it uses `defaults.timeout` first and otherwise leaves TTL selection to the SDK/server default
 - `pause` is asynchronous; `Pause request accepted` does not mean the sandbox is already paused
+- `--optimize` on `pause` is opt-in best-effort pre-pause memory reclamation for Fast Sandbox (reduces checkpoint size and speeds up resume on cache-heavy workloads at the cost of ~1–3s extra pause latency and post-resume cold reads); unsupported runtimes ignore it
 - Only pass `--timeout 1h` on resume for a Fast Sandbox lifetime. `--resume-timeout` controls the readiness wait.
 - `pause` and `resume` may depend on the underlying runtime; if the runtime does not support them, avoid promising they will work
 - only templates in the `Succeeded` phase can back `sandbox create --template`; poll `template get` while the build is `Pending`/`Building`

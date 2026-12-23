@@ -22,6 +22,7 @@ import type {
   ListSnapshotsResponse,
   ListSandboxesParams,
   ListSandboxesResponse,
+  PauseSandboxOptions,
   RenewSandboxExpirationRequest,
   RenewSandboxExpirationResponse,
   SnapshotInfo,
@@ -68,7 +69,7 @@ export interface Sandboxes {
    */
   deleteSandbox(sandboxId: SandboxId, signal?: AbortSignal): Promise<void>;
 
-  pauseSandbox(sandboxId: SandboxId): Promise<void>;
+  pauseSandbox(sandboxId: SandboxId, opts?: PauseSandboxOptions): Promise<void>;
   resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void>;
 
   renewSandboxExpiration(

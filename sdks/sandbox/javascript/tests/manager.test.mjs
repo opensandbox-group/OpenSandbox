@@ -35,8 +35,8 @@ function createSandboxesStub() {
     async deleteSandbox(sandboxId) {
       calls.push({ method: "deleteSandbox", args: [sandboxId] });
     },
-    async pauseSandbox(sandboxId) {
-      calls.push({ method: "pauseSandbox", args: [sandboxId] });
+    async pauseSandbox(sandboxId, ...rest) {
+      calls.push({ method: "pauseSandbox", args: [sandboxId, ...rest] });
     },
     async resumeSandbox(sandboxId) {
       calls.push({ method: "resumeSandbox", args: [sandboxId] });
@@ -181,4 +181,24 @@ test("SandboxManager.close leaves caller-initialized transports open", async () 
 
   assert.equal(closeCalls, 0);
   await connectionConfig.closeTransport();
+});
+
+test("SandboxManager.pauseSandbox forwards PauseSandboxOptions only when provided", async () => {
+  const { sandboxes, calls } = createSandboxesStub();
+  const manager = SandboxManager.create({
+    adapterFactory: {
+      createLifecycleStack() {
+        return { sandboxes };
+      },
+    },
+  });
+
+  await manager.pauseSandbox("sbx-42");
+  await manager.pauseSandbox("sbx-42", { optimize: true });
+  await manager.close();
+
+  assert.deepEqual(calls, [
+    { method: "pauseSandbox", args: ["sbx-42"] },
+    { method: "pauseSandbox", args: ["sbx-42", { optimize: true }] },
+  ]);
 });

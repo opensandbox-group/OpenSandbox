@@ -275,8 +275,11 @@ Pause is asynchronous. `Pause request accepted` confirms that the server accepte
 
 ```bash
 osb sandbox pause <sandbox-id>
+osb sandbox pause <sandbox-id> --optimize
 osb sandbox get <sandbox-id> -o json
 ```
+
+Pass `--optimize` on Fast Sandbox to request best-effort pre-pause memory reclamation (smaller checkpoints and faster resume on cache-heavy workloads; adds up to ~1–3s before pause and causes cold reads after resume). Unsupported runtimes ignore this flag.
 
 ### Expose a service
 

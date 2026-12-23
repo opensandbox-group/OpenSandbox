@@ -214,6 +214,25 @@ class SandboxManager internal constructor(
     }
 
     /**
+     * Pauses a single sandbox with optional pre-pause memory reclamation (Fast Sandbox).
+     *
+     * @param sandboxId Sandbox ID to pause
+     * @param optimize Request best-effort pre-pause memory reclamation (Fast Sandbox)
+     * @throws SandboxException if the operation fails
+     */
+    fun pauseSandbox(
+        sandboxId: String,
+        optimize: Boolean,
+    ) {
+        logger.info("Pausing sandbox: {}", sandboxId)
+        if (!optimize) {
+            sandboxService.pauseSandbox(sandboxId)
+        } else {
+            sandboxService.pauseSandbox(sandboxId, true)
+        }
+    }
+
+    /**
      * Resumes a previously paused sandbox.
      *
      * @param sandboxId Sandbox ID to resume
