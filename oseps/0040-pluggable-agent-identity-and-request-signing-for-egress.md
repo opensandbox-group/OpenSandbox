@@ -3,11 +3,11 @@ title: Pluggable Agent Identity and Request Signing for Egress
 authors:
   - "@kperry-godaddy"
 creation-date: 2026-12-21
-last-updated: 2026-12-22
+last-updated: 2026-12-23
 status: draft
 ---
 
-# OSEP-0056: Pluggable Agent Identity and Request Signing for Egress
+# OSEP-0040: Pluggable Agent Identity and Request Signing for Egress
 
 <!-- toc -->
 - [Summary](#summary)
