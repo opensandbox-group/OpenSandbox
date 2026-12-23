@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import functools
 from collections.abc import AsyncIterator
@@ -725,6 +726,14 @@ def register_tools(
             {"path": "...", "content": "..."}.
 
         """
+        # Validate the codec here: the SDK's str.decode() raises LookupError
+        # for an unknown codec, which is not among the exception types the
+        # tool wrapper maps to ToolError, so it would surface as a generic
+        # "Error executing tool" instead of naming the bad encoding.
+        try:
+            codecs.lookup(encoding)
+        except LookupError as exc:
+            raise ToolError(f"Unknown encoding: {encoding!r}") from exc
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
