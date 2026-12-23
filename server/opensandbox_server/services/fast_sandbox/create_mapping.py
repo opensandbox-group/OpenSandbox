@@ -308,6 +308,7 @@ def map_template_create_request(
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
+    template_pci_enabled: Optional[bool] = None,
 ) -> pb2.CreateSandboxRequest:
     """Map a template-mode CreateSandboxRequest to FastPath v2.
 
@@ -381,6 +382,7 @@ def map_template_create_request(
             pool_volumes_enabled=pool_volumes_enabled,
             volume_default_size=volume_default_size,
             is_full_snapshot_restore=False,
+            template_pci_enabled=template_pci_enabled,
         )
         create.volumes.extend(volumes)
 
@@ -579,8 +581,7 @@ class _GroupedVolume:
     create_if_not_exists: bool
     delete_on_sandbox_termination: bool
     cache_mode: int
-    size_bytes: int
-    explicit_size: bool
+    size_bytes: Optional[int]
     requires_read_only_drive: bool
     mounts: list[pb2.SandboxVolumeMount] = field(default_factory=list)
 
@@ -672,6 +673,7 @@ def _map_volumes(
     pool_volumes_enabled: bool,
     volume_default_size: str,
     is_full_snapshot_restore: bool,
+    template_pci_enabled: Optional[bool] = None,
 ) -> list[pb2.SandboxVolume]:
     if pool_runtime != "firecracker" or not pool_volumes_enabled:
         raise UnsupportedFieldError(
@@ -686,11 +688,18 @@ def _map_volumes(
             "volumes are not supported on Full snapshot restores",
             code=SandboxErrorCodes.FSB_UNSUPPORTED,
         )
+    if template_pci_enabled is False:
+        raise UnsupportedFieldError(
+            "volumes",
+            "Template was built without VirtIO-PCI support "
+            "(sandbox.fast.io/pci-enabled=true); rebuild the template with "
+            "kubernetes.template_pci_enabled=true to attach persistent volumes.",
+            code=SandboxErrorCodes.FSB_UNSUPPORTED,
+        )
 
     seen_volume_names: set[str] = set()
     seen_mount_paths: set[str] = set()
     grouped: dict[str, _GroupedVolume] = {}
-    default_size_bytes: Optional[int] = None
 
     for entry in request.volumes or ():
         if entry.host is not None or entry.ossfs is not None:
@@ -730,13 +739,7 @@ def _map_volumes(
         seen_mount_paths.add(mount_path)
         sub_path = _normalize_sub_path(entry.sub_path)
 
-        explicit_size = pvc.storage is not None
-        if pvc.storage is not None:
-            size_bytes = _parse_volume_size_bytes(pvc.storage)
-        else:
-            if default_size_bytes is None:
-                default_size_bytes = _parse_volume_size_bytes(volume_default_size)
-            size_bytes = default_size_bytes
+        size_bytes = _parse_volume_size_bytes(pvc.storage) if pvc.storage is not None else None
 
         cache_mode = _map_storage_class_cache_mode(pvc.storage_class)
 
@@ -770,7 +773,6 @@ def _map_volumes(
                 delete_on_sandbox_termination=bool(pvc.delete_on_sandbox_termination),
                 cache_mode=cache_mode,
                 size_bytes=size_bytes,
-                explicit_size=explicit_size,
                 requires_read_only_drive=has_rox,
                 mounts=[mount],
             )
@@ -790,15 +792,14 @@ def _map_volumes(
                     "volumes",
                     f"conflicting storageClass values for claim {claim_name!r}",
                 )
-            if explicit_size and existing.explicit_size and size_bytes != existing.size_bytes:
+            if existing.size_bytes is None:
+                existing.size_bytes = size_bytes
+            elif size_bytes is not None and size_bytes != existing.size_bytes:
                 raise UnsupportedFieldError(
                     "volumes",
                     f"conflicting storage sizes for claim {claim_name!r}",
                     code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
                 )
-            if explicit_size and not existing.explicit_size:
-                existing.size_bytes = size_bytes
-                existing.explicit_size = True
             existing.requires_read_only_drive = existing.requires_read_only_drive or has_rox
             existing.mounts.append(mount)
 
@@ -816,6 +817,8 @@ def _map_volumes(
                 "volumes",
                 f"pvc {group.claim_name!r} mixes ReadOnlyMany with a read-write mount",
             )
+        if group.size_bytes is None:
+            group.size_bytes = _parse_volume_size_bytes(volume_default_size)
         result.append(
             pb2.SandboxVolume(
                 name=group.name,
