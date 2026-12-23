@@ -53,6 +53,9 @@ internal sealed class HttpClientWrapper
     /// </summary>
     private static readonly TimeSpan RetryAfterCap = TimeSpan.FromSeconds(60);
 
+    /// <summary>The longest delay <see cref="CancellationTokenSource.CancelAfter(TimeSpan)"/> accepts on every target.</summary>
+    private static readonly TimeSpan MaxTimerDelay = TimeSpan.FromMilliseconds(int.MaxValue);
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -587,7 +590,10 @@ internal sealed class HttpClientWrapper
     /// always safe), until the sandbox is <c>Running</c> or the policy budget is exhausted;
     /// exhaustion throws <see cref="SandboxWakeTimeoutException"/> while the
     /// server-side resume continues in the background. Every other response —
-    /// including a bare 503 — is returned untouched. <paramref name="sender"/>
+    /// including a bare 503 — is returned untouched. A resent request that is
+    /// still unanswered at the overall deadline fails with a
+    /// <see cref="TaskCanceledException"/> instead, because the sandbox may
+    /// already have received it. <paramref name="sender"/>
     /// selects the transport per attempt: the shared client by default, or
     /// <see cref="SendTransferAsync"/> so downloads are not capped by the
     /// connection request timeout.
@@ -610,7 +616,9 @@ internal sealed class HttpClientWrapper
         while (true)
         {
             using var request = requestFactory();
-            var response = await sender(request, cancellationToken).ConfigureAwait(false);
+            var response = attempts > 0 && _wakeRetry.OverallDeadline is { } deadline
+                ? await SendWithinWakeDeadlineAsync(sender, request, deadline, stopwatch.Elapsed, cancellationToken).ConfigureAwait(false)
+                : await sender(request, cancellationToken).ConfigureAwait(false);
             if (!IsWakeTimeoutResponse(response))
             {
                 return response;
@@ -656,6 +664,40 @@ internal sealed class HttpClientWrapper
                 retryAfter.TotalMilliseconds);
             response.Dispose();
             await Task.Delay(retryAfter, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Resends a request after a wake timeout, bounded by what is left of the overall deadline.
+    /// The bound ends when <paramref name="sender"/> returns, so it never cuts off the body of a
+    /// response that is read as a stream.
+    /// </summary>
+    private static async Task<HttpResponseMessage> SendWithinWakeDeadlineAsync(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> sender,
+        HttpRequestMessage request,
+        TimeSpan overallDeadline,
+        TimeSpan elapsed,
+        CancellationToken cancellationToken)
+    {
+        var remaining = overallDeadline - elapsed;
+        if (remaining < TimeSpan.Zero)
+        {
+            remaining = TimeSpan.Zero;
+        }
+
+        using var wakeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        wakeDeadline.CancelAfter(remaining < MaxTimerDelay ? remaining : MaxTimerDelay);
+        try
+        {
+            return await sender(request, wakeDeadline.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && wakeDeadline.IsCancellationRequested)
+        {
+            // Same shape as the transfer header timeout: a TaskCanceledException with a
+            // TimeoutException inside.
+            var message = FormattableString.Invariant(
+                $"The request resent after a sandbox wake timeout got no response within the overall wake deadline of {overallDeadline}; the sandbox may have received it.");
+            throw new TaskCanceledException(message, new TimeoutException(message));
         }
     }
 
