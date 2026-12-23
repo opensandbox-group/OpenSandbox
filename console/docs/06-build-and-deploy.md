@@ -32,13 +32,13 @@ docker login "${REGISTRY}"
 
 ### Base image `--build-arg`
 
-Defaults: `python:3.12-slim`, `node:22-alpine`, `nginx:1.27-alpine`. Mirror to private registry if needed:
+Defaults: `python:3.12-slim`, `node:22-alpine`, `nginxinc/nginx-unprivileged:1.27-alpine`. Mirror to private registry if needed:
 
 ```bash
 export BASE=YOUR_REGISTRY.example.com/mirror
 export PYTHON_IMAGE="${BASE}/python:3.12-slim"
 export NODE_IMAGE="${BASE}/node:22-alpine"
-export NGINX_IMAGE="${BASE}/nginx:1.27-alpine"
+export NGINX_IMAGE="${BASE}/nginxinc/nginx-unprivileged:1.27-alpine"
 ```
 
 **BFF**
@@ -57,7 +57,7 @@ docker buildx build --platform "${PLATFORM}" \
 ```bash
 docker buildx build --platform "${PLATFORM}" \
   --build-arg NODE_IMAGE="${NODE_IMAGE:-node:22-alpine}" \
-  --build-arg NGINX_IMAGE="${NGINX_IMAGE:-nginx:1.27-alpine}" \
+  --build-arg NGINX_IMAGE="${NGINX_IMAGE:-nginxinc/nginx-unprivileged:1.27-alpine}" \
   --build-arg NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}" \
   --build-arg VITE_IMAGE_BUILD_REGISTRY_PREFIX="${VITE_IMAGE_BUILD_REGISTRY_PREFIX:-registry.example.com/org/}" \
   -t "${REGISTRY}/opensandbox-console-web:${TAG}" \
