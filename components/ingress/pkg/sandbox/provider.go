@@ -44,6 +44,9 @@ var (
 	// This includes: not enough ready replicas, missing endpoints, invalid configuration
 	ErrSandboxNotReady = errors.New("sandbox not ready")
 
+	// ErrResolutionUnavailable indicates transient control-plane RPC failure during route resolution.
+	ErrResolutionUnavailable = errors.New("sandbox route resolution temporarily unavailable")
+
 	// ErrTargetUnsupported indicates that a route handle exists but traffic to
 	// the requested target is not implemented by this provider.
 	ErrTargetUnsupported = errors.New("sandbox target not supported")

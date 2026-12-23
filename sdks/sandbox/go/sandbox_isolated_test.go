@@ -133,7 +133,7 @@ func TestIsolationRunOnce_CreatesRunsDeletes(t *testing.T) {
 			atomic.AddInt32(&runCalled, 1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			fmt.Fprintf(w, "data: {\"type\":\"complete\"}\n\n")
+			fmt.Fprintf(w, "data: {\"type\":\"execution_complete\",\"execution_time\":1,\"timestamp\":1000}\n\n")
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/isolated/session/sess-test":
 			atomic.AddInt32(&deleteCalled, 1)
 			w.WriteHeader(http.StatusNoContent)
@@ -151,8 +151,9 @@ func TestIsolationRunOnce_CreatesRunsDeletes(t *testing.T) {
 	}
 	run := IsolatedRunRequest{Code: "echo hello"}
 
-	_, err := sb.IsolationRunOnce(context.Background(), req, run, nil)
+	exec, err := sb.IsolationRunOnce(context.Background(), req, run, nil)
 	require.NoError(t, err)
+	require.NotNil(t, exec.Complete)
 
 	if atomic.LoadInt32(&createCalled) != 1 {
 		assert.Fail(t, "create should be called once")
@@ -162,6 +163,35 @@ func TestIsolationRunOnce_CreatesRunsDeletes(t *testing.T) {
 	}
 	if atomic.LoadInt32(&deleteCalled) != 1 {
 		assert.Fail(t, "delete should be called once")
+	}
+}
+
+func TestIsolationSessionRunRequiresTerminalEvent(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		events     string
+		wantStdout string
+		wantErr    error
+	}{
+		{"empty stream", "", "", ErrIncompleteCommand},
+		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
+		{"complete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n" + `data: {"type":"execution_complete"}` + "\n\n", "partial", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "/v1/isolated/session/sess-1/run", r.URL.Path)
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tt.events)
+			})
+			session := &IsolationSession{
+				info:    &IsolatedSessionInfo{SessionID: "sess-1"},
+				sandbox: &Sandbox{execd: client},
+			}
+			result, err := session.Run(context.Background(), IsolatedRunRequest{Code: "echo example"}, nil)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.NotNil(t, result)
+			require.Equal(t, tt.wantStdout, result.Text())
+		})
 	}
 }
 
@@ -423,7 +453,7 @@ func TestIsolationAttach_ToleratesMissingCreationParams(t *testing.T) {
 			atomic.AddInt32(&runCalled, 1)
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			fmt.Fprintf(w, "data: {\"type\":\"complete\"}\n\n")
+			fmt.Fprintf(w, "data: {\"type\":\"execution_complete\",\"execution_time\":1,\"timestamp\":1000}\n\n")
 		case r.Method == http.MethodDelete && r.URL.Path == "/v1/isolated/session/sess-min":
 			atomic.AddInt32(&deleteCalled, 1)
 			w.WriteHeader(http.StatusNoContent)
@@ -617,5 +647,13 @@ func TestNewIsolationSession_ForwardsConnectionConfig(t *testing.T) {
 	}
 	if session.files.client.headers["X-EXECD-ACCESS-TOKEN"] != "tok" {
 		assert.Fail(t, "files client lost the endpoint auth headers")
+	}
+	if session.files.client.httpClient != sandbox.execd.client.httpClient {
+		assert.Fail(t, "files client failed to reuse parent execd httpClient transport")
+	}
+
+	escaped := sandbox.newIsolationSession(&IsolatedSessionInfo{SessionID: "sess/with space"})
+	if escaped.files.client.baseURL != "http://127.0.0.1:8080/v1/isolated/session/sess%2Fwith%20space" {
+		assert.Fail(t, fmt.Sprintf("unexpected escaped files baseURL: %s", escaped.files.client.baseURL))
 	}
 }

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from datetime import datetime
+import json
+from datetime import datetime, timezone
+
+import pytest
 
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
@@ -41,7 +44,7 @@ def test_snapshot_record_defaults_are_runtime_agnostic() -> None:
 
 
 def test_snapshot_record_supports_ready_restore_config() -> None:
-    ready_at = datetime.utcnow()
+    ready_at = datetime.now(timezone.utc)
 
     record = SnapshotRecord(
         id="snap-002",
@@ -69,6 +72,8 @@ def test_snapshot_restore_config_serialization_ignores_unknown_fields() -> None:
         "image": "registry.example.com/snapshots/snap-003:latest",
         "backend": None,
         "limits": None,
+        "runtime_envs": None,
+        "execd_auth_enabled": False,
     }
     assert (
         SnapshotRestoreConfig.from_dict(
@@ -79,6 +84,17 @@ def test_snapshot_restore_config_serialization_ignores_unknown_fields() -> None:
         )
         == config
     )
+
+
+@pytest.mark.parametrize("envs", [None, {}, {"UNICODE": "你好 café", "EMPTY": ""}])
+@pytest.mark.parametrize("auth_enabled", [False, True])
+def test_snapshot_restore_config_json_roundtrip(envs, auth_enabled) -> None:
+    config = SnapshotRestoreConfig(
+        image="snapshot-template", backend="fsb",
+        runtime_envs=envs, execd_auth_enabled=auth_enabled,
+    )
+    encoded = json.dumps(config.to_dict(), ensure_ascii=False)
+    assert SnapshotRestoreConfig.from_dict(json.loads(encoded)) == config
 
 
 def test_snapshot_restore_config_roundtrips_recorded_limits() -> None:
@@ -107,6 +123,8 @@ def test_snapshot_restore_config_roundtrips_fsb_artifact_metadata() -> None:
         "image": "osb-snap-11111111222243338444555555555555",
         "backend": "fsb",
         "limits": {"cpu": "500m", "memory": "2Gi"},
+        "runtime_envs": None,
+        "execd_auth_enabled": False,
         "manifest_ref": "s3://snapshots/manifests/snap-001.json",
         "artifact_digest": "a" * 64,
         "fsb_snapshot_id": "fsb-snap-uuid-001",

@@ -41,7 +41,7 @@ Manages sandboxes, snapshots, Fast Sandbox golden-image templates, port endpoint
 
 | Method & Route | Description |
 | --- | --- |
-| `GET / PUT / PATCH / DELETE /sandboxes/{sandboxId}/networkpolicy` | Inspect, replace, merge, or remove outbound egress rules (persists CR intent on Fast Sandbox; proxies sidecar `/policy` on container backends, supporting `?dropEstablished=true`) |
+| `GET / PATCH / DELETE /sandboxes/{sandboxId}/networkpolicy` | Inspect, merge, or remove outbound egress rules (persists CR intent on Fast Sandbox; proxies sidecar `/policy` on container backends, supporting `?dropEstablished=true`) |
 | `POST / GET / PATCH / DELETE /sandboxes/{sandboxId}/credential-vault` | Manage sandbox [Credential Vault](/guides/credential-vault) state (plus sanitized `/credentials` and `/bindings` reads; secret values are write-only and never returned) |
 
 ### Snapshots & Fast Sandbox Templates
@@ -88,6 +88,8 @@ Served by [`execd`](/architecture/data-plane/execd) inside each sandbox. *(Note:
 | **Files & Directories** | `POST /files/upload`, `GET /files/download`, `GET /files/info`, `GET /files/search`, `POST /files/mv`, `POST /files/replace`, `POST /files/permissions`, `DELETE /files`, `GET /directories/list`, `POST / DELETE /directories` | Multipart upload, single-range (`206 Partial Content`) download, glob search, atomic replacement, chmod/chown, and directory management |
 | **Isolated Sessions** | `GET /v1/isolated/capabilities`, `POST / GET /v1/isolated/session(s)`, `POST /v1/isolated/session/{id}/run`, `/runs/{runId}[/logs]`, `/files/*`, `/directories/*` | Per-session `bubblewrap` namespace execution and confined file APIs ([Isolation Sessions](/guides/isolation-sessions)) |
 | **System Metrics** | `GET /metrics`, `GET /metrics/watch` | Point-in-time and 1-second SSE-streamed sandbox CPU and memory snapshots |
+
+For byte downloads, an `If-Range` validator that does not match causes the full file to be returned, while `If-Modified-Since` and `If-Unmodified-Since` can yield `304` and `412`, respectively. These conditions do not apply to line-based downloads. Multiple satisfiable byte ranges are ignored and served as a whole-file response.
 
 ### SSE Streaming Events
 

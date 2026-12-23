@@ -76,7 +76,7 @@ func providerErrHTTPStatus(err error) int {
 		return http.StatusNotFound
 	}
 
-	if errors.Is(err, sandbox.ErrSandboxNotReady) {
+	if errors.Is(err, sandbox.ErrSandboxNotReady) || errors.Is(err, sandbox.ErrResolutionUnavailable) {
 		return http.StatusServiceUnavailable
 	}
 	if errors.Is(err, sandbox.ErrTargetUnsupported) {

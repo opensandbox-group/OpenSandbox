@@ -36,17 +36,7 @@ export interface paths {
          *     lifecycle API authentication.
          */
         get: operations["getSandboxNetworkPolicy"];
-        /**
-         * Replace the complete sandbox network policy
-         * @description Replaces defaultAction and all rules, rather than merging them. Fsb
-         *     relays the replacement to the egress-held policy record through the
-         *     FastPath handler relay — the ack means the egress applied it (and, with
-         *     policy persistence, that it is durable). The create-time binding input
-         *     is the bootstrap only; runtime changes never rewrite it, and a paused
-         *     (sealed) sandbox rejects mutations until resume. Other backends proxy
-         *     the sandbox-side egress service.
-         */
-        put: operations["replaceSandboxNetworkPolicy"];
+        put?: never;
         post?: never;
         /**
          * Delete sandbox network policy rules by target
@@ -438,6 +428,11 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /**
+                 * @description Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION`
+                 *     means Kubernetes rejected a child resource for the current sandbox configuration.
+                 *     Correct the resource settings or workload template before retrying.
+                 */
                 500: components["responses"]["InternalServerError"];
                 /** @description Runtime backend or required affinity host is temporarily unavailable */
                 503: {
@@ -563,12 +558,16 @@ export interface paths {
         /**
          * Delete a snapshot
          * @description Delete a persistent sandbox snapshot by id. Snapshots that are still
-         *     being created cannot be deleted.
+         *     being created, still publishing remote artifacts in the background, or
+         *     still referenced by active sandboxes or child snapshots cannot be
+         *     deleted (`409 Conflict`).
          *
-         *     For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-         *     and Kubernetes coordination resources, but does not guarantee removal
-         *     of pushed OCI images from the configured registry. Use registry
-         *     retention or garbage collection policies for image lifecycle cleanup.
+         *     For Fast Sandbox OCI snapshots, deletion synchronously removes the
+         *     published OCI manifest pair once no active consumers remain. For
+         *     pod-based Kubernetes snapshots and native artifact stores, deletion
+         *     removes OpenSandbox metadata and Kubernetes coordination resources
+         *     while external registry or object-store retention policies govern
+         *     underlying layer cleanup.
          */
         delete: {
             parameters: {
@@ -1144,14 +1143,14 @@ export interface paths {
         /**
          * Create a fsb template
          * @description Declares a golden-image build executed by fast-sandbox.
-         *     Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+         *     Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
          *     501 otherwise (e.g. the Docker runtime).
          *
          *     The build is asynchronous: the response carries `status.phase: Pending`;
          *     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
          *     `status.message`). Only `Succeeded` templates can back template-based
          *     sandbox creation. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          *
          *     Templates are tenant-private: every template is scoped to the
          *     requester's fast-sandbox namespace.
@@ -1168,7 +1167,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -1497,7 +1496,14 @@ export interface components {
              *     failed pull can recover, so this is a progress report, not a failure; it clears
              *     once the image is pulled.
              *
-             *     When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+             *     The `agent-sandbox` provider reports `Failed` with reason `InvalidConfiguration`
+             *     when Kubernetes rejects a child resource for the current generation.
+             *     This can happen before a Pod exists. If the controller omits
+             *     `observedGeneration` from the Ready condition, the provider cannot confirm
+             *     that the rejection applies to the current configuration and keeps the
+             *     sandbox `Pending` for this condition.
+             *
+             *     When a BatchSandbox is `Failed`, `reason` is the controller's active
              *     `PodFailed` condition reason, passed through unchanged. Examples include
              *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
              *     Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
@@ -1763,16 +1769,46 @@ export interface components {
             /**
              * @description Snapshot identifier to restore from.
              *     Mutually exclusive with `image`.
+             *     For fast-sandbox snapshots, near-end `runtime-init` is opt-in via
+             *     `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
+             *     When enabled, both Full and RootfsOnly creates require a
+             *     `runtime-init` handler on the default SandboxPool and an execd
+             *     supporting `/internal/init`. The handler binds a new sandbox identity
+             *     with `entrypointPolicy=keep` and `preserveRuntimeState=true`; existing
+             *     processes and restored sessions retain their environment, while new
+             *     standard `/command` and bash/PTY `/session` invocations receive the new
+             *     `OPENSANDBOX_ID` and captured env with request overrides.
+             *     Passing `env` or restoring an authenticated snapshot without
+             *     `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
+             *     capability or captured runtime env metadata when enabled returns 400;
+             *     legacy snapshots must be captured again before opting in.
              */
             snapshotId?: string;
             /**
-             * @description Fsb (fast-sandbox microVM) template to create the sandbox from; on the
-             *     `kubernetes` runtime this routes the create to the fsb catalog.
+             * @description fast-sandbox microVM template to create the sandbox from; on the
+             *     `kubernetes` runtime this routes the create to the fast-sandbox catalog.
              *     Mutually exclusive with `image` and `snapshotId`; in template mode
              *     the workload shape is fixed by the template's golden image, so
-             *     `entrypoint`, `env`, `resourceLimits`, `resourceRequests`,
-             *     `volumes`, `platform`, `secureAccess` and
+             *     `entrypoint`, `resourceLimits`, `resourceRequests`,
+             *     `platform`, `secureAccess` and
              *     lifecycle hooks are rejected (400), and `timeout` is required.
+             *     `volumes` is accepted where the target backend supports it
+             *     (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
+             *     `ossfs` remain rejected with 400).
+             *     Near-end `runtime-init` is opt-in via
+             *     `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
+             *     when `env` is provided). When enabled, the create requires a
+             *     `runtime-init` action handler on the selected SandboxPool; otherwise
+             *     the server returns 400 INVALID_PARAMETER. The handler binds the new
+             *     sandbox identity and optional env to an `/internal/init`-capable execd
+             *     with `entrypointPolicy=keep`: new standard `/command` and bash/PTY
+             *     `/session` invocations receive the new `OPENSANDBOX_ID` and env, but
+             *     the running entrypoint is not restarted and keeps its existing env.
+             *     When server signing is configured and `bootstrap.execd.runtime-init` is enabled, it
+             *     also binds a new execd token. Initialization authentication must remain
+             *     disabled for this handler. Null values, `=` in keys, reserved execd env
+             *     names, invalid keys, and runtime-init binding payloads exceeding
+             *     64 KiB are rejected with 400.
              *     `credentialProxy` is accepted and ignored: the vault is not
              *     carried at create time — it is configured after creation through
              *     the server-routed Credential Vault API
@@ -1940,6 +1976,7 @@ export interface components {
              *     - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
              *
              *     **Well-known keys**:
+             *     - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
              *     - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
              *     - `access.renew.extend.seconds` (**deprecated**): Decimal integer
              *       string from **300** to **86400** (5 minutes to 24 hours
@@ -2243,6 +2280,7 @@ export interface components {
             bodyDigest?: "sha256";
         };
         Credential: {
+            /** @description Non-blank credential name; must not contain control characters or `/`. */
             name: string;
             source: components["schemas"]["CredentialSource"];
         };
@@ -2277,6 +2315,7 @@ export interface components {
             endpoint?: string;
         };
         CredentialBinding: {
+            /** @description Non-blank binding name; must not contain control characters or `/`. */
             name: string;
             match: components["schemas"]["CredentialMatch"];
             auth: components["schemas"]["CredentialAuth"];
@@ -2431,7 +2470,7 @@ export interface components {
             /**
              * @description Name of the volume on the target platform.
              *     In Kubernetes this is the PVC name; in Docker this is the named
-             *     volume name. Must be a valid DNS label.
+             *     volume name. Must be a valid DNS subdomain (dots allowed).
              */
             claimName: string;
             /**
@@ -2515,7 +2554,7 @@ export interface components {
          *     The server persists the build intent, projects it onto a
          *     SandboxTemplate CRD, and reports the asynchronous build through the
          *     template status. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          */
         CreateFsbTemplateRequest: {
             /** @description Source OCI image reference the golden image is built from. */
@@ -2586,7 +2625,7 @@ export interface components {
          *     by fast-sandbox.
          */
         FsbTemplate: {
-            /** @description Server-generated template ID (`tpl_<uuid>`). */
+            /** @description Server-generated template ID (`tpl-<uuid>`). */
             templateId: string;
             /** @description Source OCI image reference. */
             image: string;
@@ -2775,49 +2814,6 @@ export interface operations {
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description Policy state is temporarily unavailable. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    replaceSandboxNetworkPolicy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Unique sandbox identifier */
-                sandboxId: components["parameters"]["SandboxId"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["NetworkPolicy"];
-            };
-        };
-        responses: {
-            /** @description Committed policy intent; Fsb omits enforcementMode. */
-            200: {
-                headers: {
-                    "X-Request-ID": components["headers"]["XRequestId"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PolicyStatusResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            500: components["responses"]["InternalServerError"];
-            /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3452,7 +3448,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -3479,7 +3475,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;

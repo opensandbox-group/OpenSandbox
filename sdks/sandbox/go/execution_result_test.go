@@ -57,3 +57,45 @@ func TestProcessStreamEvent_ExecdResultShape(t *testing.T) {
 		})
 	}
 }
+
+// execd reports the cell number in its own event, ahead of the result event.
+func TestProcessStreamEvent_ExecutionCount(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []string
+		want   *int
+	}{
+		{
+			name: "count before result",
+			events: []string{
+				`{"type":"execution_count","execution_count":3,"timestamp":1}`,
+				`{"type":"result","results":{"text":"2"},"timestamp":2}`,
+				`{"type":"execution_complete","execution_time":5,"timestamp":3}`,
+			},
+			want: intPtr(3),
+		},
+		{
+			name: "event without a count keeps the last one",
+			events: []string{
+				`{"type":"execution_count","execution_count":3,"timestamp":1}`,
+				`{"type":"execution_count","timestamp":2}`,
+			},
+			want: intPtr(3),
+		},
+		{
+			name:   "not reported",
+			events: []string{`{"type":"execution_complete","execution_time":5,"timestamp":1}`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := &Execution{}
+			for _, data := range tt.events {
+				require.NoError(t, processStreamEvent(exec, StreamEvent{Data: data}, nil))
+			}
+
+			require.Equal(t, tt.want, exec.ExecutionCount)
+			require.Len(t, exec.Stdout, 0)
+		})
+	}
+}

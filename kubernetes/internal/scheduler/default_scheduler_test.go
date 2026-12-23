@@ -338,9 +338,10 @@ func Test_assignTaskNodes(t *testing.T) {
 			want: []*corev1.Pod{},
 			expectTaskNodes: []*taskNode{
 				{
-					ObjectMeta: v1.ObjectMeta{Name: "test-0"},
-					IP:         "1.2.3.4",
-					PodName:    "pod-hello-world",
+					ObjectMeta:    v1.ObjectMeta{Name: "test-0"},
+					IP:            "1.2.3.4",
+					newAssignment: true,
+					PodName:       "pod-hello-world",
 				},
 			},
 		},

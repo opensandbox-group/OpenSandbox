@@ -477,6 +477,51 @@ def test_snapshot_service_fails_unconfirmed_rootfs_only_artifacts(
     assert "upgrade" in (fetched.status.message or "")
 
 
+@pytest.mark.parametrize("operation", ["get", "list", "delete", "failed", "race"])
+def test_retry_worker_result_after_metadata_write_failure(tmp_path, monkeypatch, operation) -> None:
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime = StubSnapshotRuntime()
+    runtime.create_result = SnapshotRuntimeStatus(
+        state=SnapshotState.FAILED if operation == "failed" else SnapshotState.READY,
+        image=None if operation == "failed" else "registry:committed",
+        reason="commit_failed" if operation == "failed" else "commit_ready",
+    )
+    service = PersistedSnapshotService(
+        repo, StubSandboxService(), snapshot_runtime=runtime, snapshot_executor=ImmediateExecutor()
+    )
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "update_if_state", Mock(side_effect=OSError("write unavailable")))
+            created = service.create_snapshot("sbx-001", CreateSnapshotRequest(name="test"))
+            assert service.get_snapshot(created.id).status.state == "Creating"
+
+        if operation == "race":
+            stale = repo.get(created.id)
+            assert stale is not None
+            winner = _snapshot_record(created.id, SnapshotState.READY, image="registry:other")
+            repo.update(winner)
+            assert service.sync_snapshot_record(stale).restore_config.image == "registry:other"
+            assert runtime.delete_calls == []
+        elif operation == "delete":
+            service.delete_snapshot(created.id)
+            assert runtime.delete_calls == [(created.id, "registry:committed")]
+            assert repo.get(created.id) is None
+        else:
+            if operation == "list":
+                service.list_snapshots(ListSnapshotsRequest())
+            else:
+                service.get_snapshot(created.id)
+            stored = repo.get(created.id)
+            assert stored is not None
+            assert stored.status.state == runtime.create_result.state
+            assert stored.status.reason == runtime.create_result.reason
+            assert stored.restore_config.image == runtime.create_result.image
+        assert runtime.calls == [(created.id, "sbx-001")]
+        assert not service._pending_worker_results
+    finally:
+        service.close()
+
+
 def test_snapshot_service_marks_snapshot_ready_from_worker(tmp_path) -> None:
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     runtime = StubSnapshotRuntime()
@@ -2024,7 +2069,12 @@ def test_list_snapshots_reapplies_state_filter_after_convergence(tmp_path) -> No
     assert ready.items[0].status.state == "Failed"
 
 
-def test_snapshot_service_persists_recorded_limits_on_sync_create(tmp_path) -> None:
+@pytest.mark.parametrize("envs", [None, {}, {"UNICODE": "你好", "EMPTY": ""}])
+@pytest.mark.parametrize("auth_enabled", [False, True])
+def test_snapshot_service_persists_recorded_limits_on_sync_create(
+    tmp_path, envs, auth_enabled
+) -> None:
+    envs = dict(envs) if envs is not None else None
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     runtime = StubSnapshotRuntime()
     runtime.supports_synchronous_create = lambda: True
@@ -2033,6 +2083,8 @@ def test_snapshot_service_persists_recorded_limits_on_sync_create(tmp_path) -> N
         reason="snapshot_runtime_submitted",
         backend="fsb",
         resource_limits={"cpu": "2", "memory": "1Gi"},
+        runtime_envs=envs,
+        execd_auth_enabled=auth_enabled,
     )
     service = PersistedSnapshotService(
         repo,
@@ -2045,9 +2097,18 @@ def test_snapshot_service_persists_recorded_limits_on_sync_create(tmp_path) -> N
 
     stored = repo.get(created.id)
     assert stored.restore_config.limits == {"cpu": "2", "memory": "1Gi"}
+    assert stored.restore_config.runtime_envs == envs
+    assert stored.restore_config.execd_auth_enabled is auth_enabled
+    if envs is not None:
+        envs["AFTER_CAPTURE"] = "not persisted"
+        assert "AFTER_CAPTURE" not in repo.get(created.id).restore_config.runtime_envs
 
 
-def test_snapshot_service_ready_convergence_preserves_recorded_limits(tmp_path) -> None:
+@pytest.mark.parametrize("envs", [None, {}, {"UNICODE": "你好", "EMPTY": ""}])
+@pytest.mark.parametrize("auth_enabled", [False, True])
+def test_snapshot_service_ready_convergence_preserves_recorded_limits(
+    tmp_path, envs, auth_enabled
+) -> None:
     service = PersistedSnapshotService(
         SQLiteSnapshotRepository(tmp_path / "snapshots.db"),
         StubSandboxService(),
@@ -2058,7 +2119,8 @@ def test_snapshot_service_ready_convergence_preserves_recorded_limits(tmp_path) 
         id="snap-limits",
         source_sandbox_id="fsb-001",
         restore_config=snapshot_service_module.SnapshotRestoreConfig(
-            image=None, backend="fsb", limits={"cpu": "2", "memory": "1Gi"}
+            image=None, backend="fsb", limits={"cpu": "2", "memory": "1Gi"},
+            runtime_envs=envs, execd_auth_enabled=auth_enabled,
         ),
         status=SnapshotStatusRecord(state=SnapshotState.CREATING),
     )
@@ -2074,6 +2136,31 @@ def test_snapshot_service_ready_convergence_preserves_recorded_limits(tmp_path) 
 
     assert converged.restore_config.limits == {"cpu": "2", "memory": "1Gi"}
     assert converged.restore_config.image == "registry.example.com/fsb/snap:index"
+    assert converged.restore_config.runtime_envs == envs
+    assert converged.restore_config.execd_auth_enabled is auth_enabled
+
+
+@pytest.mark.parametrize("captured_envs", [None, {}, {"ORIGINAL": "captured"}])
+def test_ready_runtime_status_does_not_replace_captured_config(tmp_path, captured_envs) -> None:
+    service = PersistedSnapshotService(
+        SQLiteSnapshotRepository(tmp_path / "snapshots.db"),
+        StubSandboxService(),
+        snapshot_runtime=StubSnapshotRuntime(),
+        snapshot_executor=ImmediateExecutor(),
+    )
+    record = SnapshotRecord(
+        id="snap-config", source_sandbox_id="fsb-source",
+        restore_config=SnapshotRestoreConfig(runtime_envs=captured_envs),
+    )
+    converged = service._build_runtime_status_record(
+        record,
+        SnapshotRuntimeStatus(
+            state=SnapshotState.READY, image="snapshot-template",
+            runtime_envs={"OTHER": "runtime"}, execd_auth_enabled=True,
+        ),
+    )
+    assert converged.restore_config.runtime_envs == captured_envs
+    assert converged.restore_config.execd_auth_enabled is False
 
 
 def test_snapshot_service_ready_fill_recovers_dropped_limits(tmp_path) -> None:

@@ -997,6 +997,31 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
     }
 
     [Fact(Timeout = 60 * 1000)]
+    public async Task Filesystem_Watch_Reports_A_Write_And_Ends_When_The_Directory_Is_Removed()
+    {
+        var sandbox = _fixture.Sandbox;
+        var dir = $"/tmp/watch_e2e_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+        var file = $"{dir}/a.txt";
+        await sandbox.Files.CreateDirectoriesAsync(new[] { new CreateDirectoryEntry { Path = dir, Mode = 755 } });
+
+        var events = new List<FilesystemEvent>();
+        await foreach (var ev in sandbox.Files.WatchAsync(dir))
+        {
+            events.Add(ev);
+            if (ev.Type == FilesystemEventTypes.Init)
+            {
+                await sandbox.Files.WriteFilesAsync(new[] { new WriteEntry { Path = file, Data = "hello" } });
+                await sandbox.Files.DeleteDirectoriesAsync(new[] { dir });
+            }
+        }
+
+        Assert.Equal(FilesystemEventTypes.Init, events[0].Type);
+        Assert.Contains(events, e => e.Type == FilesystemEventTypes.Create && e.Path == file);
+        Assert.Equal(FilesystemEventTypes.Remove, events[^1].Type);
+        Assert.Equal(dir, events[^1].Path);
+    }
+
+    [Fact(Timeout = 60 * 1000)]
     public async Task Filesystem_LineBasedReading()
     {
         var sandbox = _fixture.Sandbox;

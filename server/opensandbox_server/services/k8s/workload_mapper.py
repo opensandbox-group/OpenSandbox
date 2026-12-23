@@ -91,7 +91,7 @@ def _build_sandbox_from_workload(workload: Any, workload_provider: Any) -> Sandb
         metadata=user_metadata if user_metadata else None,
         extensions=extract_extensions_from_mapping(annotations),
         image=image_spec,
-        snapshotId=snapshot_id,
+        snapshot_id=snapshot_id,
         entrypoint=entrypoint,
         platform=platform_spec,
         allocation=allocation,
@@ -168,7 +168,7 @@ def _extract_confirmed_pool_allocation(
     if _has_released_or_releasing_allocation_pods(annotations, pods):
         return None
 
-    return AllocationSummary(poolRef=pool_ref)
+    return AllocationSummary(pool_ref=pool_ref)
 
 
 def _has_released_or_releasing_allocation_pods(

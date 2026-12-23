@@ -20,7 +20,6 @@ import shlex
 import sys
 from collections.abc import Callable
 from datetime import timedelta
-from functools import partial
 
 import click
 from opensandbox.exceptions import SandboxInternalException
@@ -282,7 +281,12 @@ def _drain_background_logs(
 @command_group.command("logs")
 @click.argument("sandbox_id")
 @click.argument("execution_id")
-@click.option("--cursor", type=int, default=None, help="Cursor for incremental reads.")
+@click.option(
+    "--cursor",
+    type=click.IntRange(min=0, max=2**63 - 1),
+    default=None,
+    help="Byte offset for incremental reads.",
+)
 @output_option("table", "json", "yaml", "raw")
 @click.pass_obj
 @handle_errors
@@ -309,13 +313,21 @@ def command_logs(
         if obj.output.fmt == "raw":
             # Echo each page as it arrives so a long log is never buffered
             # twice (page list plus joined copy).
+            last_chunk = ""
+
+            def _emit_chunk(chunk: str) -> None:
+                nonlocal last_chunk
+                last_chunk = chunk
+                click.echo(chunk, nl=False)
+
             _drain_background_logs(
                 sandbox,
                 execution_id,
                 cursor,
-                emit=partial(click.echo, nl=False),
+                emit=_emit_chunk,
             )
-            click.echo()
+            if last_chunk and not last_chunk.endswith("\n"):
+                click.echo()
         else:
             content, next_cursor = _drain_background_logs(sandbox, execution_id, cursor)
             # The next cursor is the only way to continue an incremental read.
@@ -412,13 +424,18 @@ def session_run(
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
         handlers, flush_newline = _stream_handlers()
-        execution = sandbox.commands.run_in_session(
-            session_id,
-            cmd_str,
-            working_directory=workdir,
-            timeout=timeout,
-            handlers=handlers,
-        )
+        try:
+            execution = sandbox.commands.run_in_session(
+                session_id,
+                cmd_str,
+                working_directory=workdir,
+                timeout=timeout,
+                handlers=handlers,
+            )
+        except SandboxInternalException as exc:
+            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+                raise
+            execution = None
         flush_newline()
         _handle_execution_error(obj, execution)
     finally:

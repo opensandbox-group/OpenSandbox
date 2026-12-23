@@ -445,15 +445,19 @@ export interface Volume extends Record<string, unknown> {
 }
 
 export type SandboxState =
+  | "Pending"
   | "Creating"
   | "Running"
   | "Pausing"
   | "Paused"
   | "Resuming"
+  | "Stopping"
+  | "Terminated"
+  | "Failed"
   | "Deleting"
   | "Deleted"
   | "Error"
-  | string;
+  | (string & {});
 
 export interface SandboxStatus extends Record<string, unknown> {
   state: SandboxState;
@@ -641,15 +645,20 @@ export interface CreateSandboxFromTemplateRequest extends Record<string, unknown
   /**
    * Succeeded fsb template to create the sandbox from.
    *
-   * Template mode fixes the workload shape on the server: only metadata,
-   * network policy, extensions and the idle policy may accompany the template
-   * id, and the timeout is required.
+   * Template mode fixes the workload shape on the server: env overrides,
+   * metadata, network policy, extensions and the idle policy may accompany
+   * the template id, and the timeout is required. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool.
    */
   templateId: string;
   /**
    * Sandbox timeout in seconds (server semantics). Required in template mode.
    */
   timeout: number;
+  /** Env applies only to new commands/sessions without restarting the entrypoint. */
+  env?: Record<string, string>;
   metadata?: Record<string, string>;
   /**
    * Optional outbound network policy for the sandbox.

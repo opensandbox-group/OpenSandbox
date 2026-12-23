@@ -85,6 +85,18 @@ class SandboxesAdapterTest {
     }
 
     @Test
+    fun `resume keeps the default body empty and maps an explicit lifetime to seconds`() {
+        repeat(2) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        sandboxesAdapter.resumeSandbox("sandbox-1")
+        sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofHours(1))
+        assertEquals("", mockWebServer.takeRequest().body.readUtf8())
+        assertEquals("""{"timeout":3600}""", mockWebServer.takeRequest().body.readUtf8())
+        assertThrows(InvalidArgumentException::class.java) {
+            sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofMillis(1500))
+        }
+    }
+
+    @Test
     fun `generated resume client sends an optional timeout body`() {
         repeat(3) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
         val api = SandboxesApi(mockWebServer.url("/v1").toString())

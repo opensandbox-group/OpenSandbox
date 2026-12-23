@@ -42,9 +42,11 @@ _STATUS_STYLES: dict[str, tuple[str, str]] = {
     "running": ("bold green", "●"),
     "ready": ("bold green", "●"),
     "healthy": ("bold green", "●"),
+    "succeeded": ("bold green", "●"),
     "pending": ("bold yellow", "◐"),
     "creating": ("bold yellow", "◐"),
     "starting": ("bold yellow", "◐"),
+    "building": ("bold yellow", "◐"),
     "paused": ("bold blue", "⏸"),
     "stopped": ("dim", "○"),
     "terminated": ("dim", "○"),
@@ -57,11 +59,18 @@ _STATUS_STYLES: dict[str, tuple[str, str]] = {
 
 _STATUS_COLUMNS = {"status", "state", "healthy"}
 _DIM_COLUMNS = {"created_at", "expires_at", "modified_at", "updated_at"}
-_ID_COLUMNS = {"id", "sandbox_id", "execution_id", "context_id"}
+_ID_COLUMNS = {
+    "id",
+    "sandbox_id",
+    "template_id",
+    "snapshot_id",
+    "execution_id",
+    "session_id",
+}
 
 
-def _stdout_can_encode(text: str) -> bool:
-    encoding = getattr(sys.stdout, "encoding", None)
+def _stream_can_encode(stream: Any, text: str) -> bool:
+    encoding = getattr(stream, "encoding", None)
     if encoding is None:
         return True
     try:
@@ -69,6 +78,10 @@ def _stdout_can_encode(text: str) -> bool:
     except (LookupError, UnicodeEncodeError):
         return False
     return True
+
+
+def _stdout_can_encode(text: str) -> bool:
+    return _stream_can_encode(sys.stdout, text)
 
 
 def _style_value(col: str, value: str) -> Text:
@@ -108,10 +121,10 @@ class OutputFormatter:
         stderr: bool,
     ) -> None:
         if self.fmt == "json":
-            self._print_json({"status": status, "message": msg})
+            self._print_json({"status": status, "message": msg}, stderr=stderr)
             return
         if self.fmt == "yaml":
-            self._print_yaml({"status": status, "message": msg})
+            self._print_yaml({"status": status, "message": msg}, stderr=stderr)
             return
         if self.color:
             console = self._err_console if stderr else self.console
@@ -126,7 +139,12 @@ class OutputFormatter:
         self._message("info", msg, icon="ℹ️ ", style="blue", plain="INFO", stderr=False)
 
     def warning(self, msg: str) -> None:
-        self._message("warning", msg, icon="⚠️ ", style="yellow", plain="WARN", stderr=True)
+        # Warnings are out-of-band diagnostics (e.g. during metrics --watch);
+        # keep them off stdout so structured JSON/YAML streams remain valid.
+        if self.color and self.fmt == "table":
+            self._err_console.print(f"  [bold yellow]⚠️  {escape(msg)}[/]")
+        else:
+            click.echo(f"WARN: {msg}", err=True)
 
     def error(self, msg: str) -> None:
         self._message("error", msg, icon="❌", style="red", plain="ERROR", stderr=True)
@@ -134,7 +152,7 @@ class OutputFormatter:
     def error_panel(self, msg: str, title: str = "Error") -> None:
         if self.color:
             self._err_console.print()
-            self._err_console.print(f"  [bold red]{title}[/]")
+            self._err_console.print(f"  [bold red]{escape(title)}[/]")
             self._err_console.print(f"  [dim]{'─' * (len(title) + 2)}[/]")
             for line in msg.splitlines():
                 self._err_console.print(f"  {escape(line)}")
@@ -176,7 +194,7 @@ class OutputFormatter:
 
         if self.color:
             self.console.print()
-            self.console.print(f"  [bold green]✓ {title}[/]")
+            self.console.print(f"  [bold green]✓ {escape(title)}[/]")
             self.console.print(f"  [dim]{'─' * (len(title) + 2)}[/]")
             for k, v in data.items():
                 self.console.print(f"  [bold]{escape(str(k))}:[/] [cyan]{escape(str(v))}[/]")
@@ -237,29 +255,34 @@ class OutputFormatter:
         else:
             self._print_kv_table(data, title=title)
 
-    def _print_json(self, data: Any) -> None:
+    def _print_json(self, data: Any, *, stderr: bool = False) -> None:
+        stream = sys.stderr if stderr else sys.stdout
         if self.color:
             # Rich re-serializes the input. Let it escape characters before the
             # stream can turn them into invalid JSON escapes such as \x or \U.
             text = json.dumps(data, default=str, ensure_ascii=False)
-            self.console.print_json(text, ensure_ascii=not _stdout_can_encode(text))
+            console = self._err_console if stderr else self.console
+            console.print_json(text, ensure_ascii=not _stream_can_encode(stream, text))
         else:
-            click.echo(json.dumps(data, indent=2, default=str))
+            click.echo(json.dumps(data, indent=2, default=str), err=stderr)
 
-    def _print_yaml(self, data: Any, *, explicit_start: bool = False) -> None:
+    def _print_yaml(
+        self, data: Any, *, explicit_start: bool = False, stderr: bool = False
+    ) -> None:
         if yaml is None:
             click.secho(
                 "PyYAML is not installed. Use --output json instead.", fg="red", err=True
             )
             sys.exit(1)
+        stream = sys.stderr if stderr else sys.stdout
         text = yaml.dump(data, default_flow_style=False, allow_unicode=True).rstrip()
-        if not _stdout_can_encode(text):
+        if not _stream_can_encode(stream, text):
             # Escape non-ASCII to keep machine-readable output valid on
             # limited code pages.
             text = yaml.dump(
                 data, default_flow_style=False, allow_unicode=False
             ).rstrip()
-        click.echo(f"---\n{text}" if explicit_start else text)
+        click.echo(f"---\n{text}" if explicit_start else text, err=stderr)
 
     def _print_kv_table(self, data: dict[str, Any], *, title: str | None = None) -> None:
         table = Table(
@@ -276,7 +299,7 @@ class OutputFormatter:
         table.add_column("Value")
         for k, v in data.items():
             val_text = _style_value(k, str(v)) if v is not None else Text("-", style="dim")
-            table.add_row(str(k), val_text)
+            table.add_row(Text(str(k)), val_text)
         self.console.print(table)
 
     def _print_table(

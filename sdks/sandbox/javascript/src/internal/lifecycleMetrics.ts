@@ -54,9 +54,9 @@ export function reportSandboxCreateMetric(
     createDurationMs: number;
     success: boolean;
   }
-): void {
+): Promise<void> {
   if (metricsDisabled(connectionConfig)) {
-    return;
+    return Promise.resolve();
   }
 
   try {
@@ -94,10 +94,14 @@ export function reportSandboxCreateMetric(
 
     // Report through the redirect-safe transport so the API key is never
     // replayed if the lifecycle endpoint redirects cross-origin.
+    const timeoutMs =
+      connectionConfig.requestTimeoutSeconds > 0
+        ? Math.min(5_000, connectionConfig.requestTimeoutSeconds * 1000)
+        : 5_000;
     const fetchImpl = createRedirectSafeFetch(baseUrl, connectionConfig.fetch, {
-      overallTimeoutMs: connectionConfig.requestTimeoutSeconds * 1000,
+      overallTimeoutMs: timeoutMs,
     });
-    void fetchImpl(url, {
+    return fetchImpl(url, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
@@ -115,5 +119,6 @@ export function reportSandboxCreateMetric(
       });
   } catch {
     // Construction failures must not mask the original sandbox creation error.
+    return Promise.resolve();
   }
 }

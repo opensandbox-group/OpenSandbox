@@ -108,7 +108,17 @@ def main() -> None:
         tls.close()
 
     head_end = received.find(b"\r\n\r\n")
+    if head_end < 0:
+        print(f"malformed HTTP response ({len(received)} bytes)")
+        os._exit(2)
+    head = received[:head_end]
+    status_line = head.split(b"\r\n", 1)[0].decode(errors="replace")
     body = received[head_end + 4 :]
+    parts = status_line.split(" ", 2)
+    if len(parts) < 2 or parts[1] != "200":
+        snippet = body[:120].decode(errors="replace").strip()
+        print(f"HTTP error: {status_line} ({snippet})")
+        os._exit(2)
     terminated, chunks, total = dechunk(body)
     expected = 6 + args.payload_size + 2 + len(b"data: [DONE]\n\n")
     ok = terminated is True and total == expected

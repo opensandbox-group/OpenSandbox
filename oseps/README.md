@@ -12,7 +12,7 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 |       [OSEP-0004](0004-secure-container-runtime.md)        | Pluggable Secure Container Runtime Support |  implemented  |  2026-07-27  |
 |       [OSEP-0005](0005-client-side-sandbox-pool.md)        |          Client-Side Sandbox Pool          |  implemented  |  2026-07-27  |
 |           [OSEP-0006](0006-developer-console.md)           |  Developer Console for Sandbox Operations  |   withdrawn   |  2026-11-09  |
-|     [OSEP-0007](0007-fast-sandbox-runtime-support.md)      |        Fast Sandbox Runtime Support        |  implemented  |  2026-09-11  |
+|     [OSEP-0007](0007-fast-sandbox-runtime-support.md)      |      Fast Sandbox Runtime Integration      |  implemented  |  2026-09-11  |
 |     [OSEP-0008](0008-pause-resume-rootfs-snapshot.md)      |    Pause and Resume via Rootfs Snapshot    |  implemented  |  2026-03-13  |
 | [OSEP-0009](0009-auto-renew-sandbox-on-ingress-access.md)  |    Auto-Renew Sandbox on Ingress Access    |  implemented  |  2026-03-23  |
 | [OSEP-0010](0010-opentelemetry-instrumentation.md)             |      OpenTelemetry Metrics and Logs (execd, egress, and ingress)           |  implemented  |  2026-07-03  |
@@ -27,10 +27,10 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0019](0019-node-agent-sandbox-collection.md)             |      Node Agent for Node-Level Sandbox Collection                         | implementing  |  2026-08-27  |
 | [OSEP-0020](0020-sandbox-lifecycle-hooks.md)                   |      Sandbox Lifecycle Hooks                                             | implementing  |  2026-08-26  |
 | [OSEP-0021](0021-scalable-asynchronous-client-side-pool-warmup.md) |      Scalable Asynchronous Client-Side Pool Warmup                      |  implemented  |  2026-08-19  |
-| [OSEP-0022](0022-multi-sandbox-egress-control-plane.md)        |      Multi-Sandbox Egress Control Plane                                  | implementing  |  2026-10-19  |
-| [OSEP-0023](0023-credential-bound-tls-interception.md)          |      Credential-Bound TLS Interception                                    | implementing  |  2026-11-12  |
+| [OSEP-0022](0022-multi-sandbox-egress-control-plane.md)        |      Multi-Sandbox Egress Control Plane                                  | implementing  |  2026-12-18  |
+| [OSEP-0023](0023-credential-bound-tls-interception.md)          |      Credential-Bound TLS Interception                                    | implementing  |  2026-12-23  |
 | [OSEP-0024](0024-auto-pause-and-wake-on-access-for-fast-sandbox.md) |      Auto-Pause and Wake-on-Access for Fast Sandbox                  |  implemented  |  2026-10-13  |
-| [OSEP-0025](0025-credential-vault-provider-spi.md)             |      Credential Vault Exchange and Delegated Header Resolution           | implementing  |  2026-11-06  |
+| [OSEP-0025](0025-credential-vault-provider-spi.md)             |      Credential Vault Exchange and Delegated Header Resolution           | implementing  |  2026-12-16  |
 | [OSEP-0026](0026-resource-oversubscription-accounting-for-fast-sandbox.md) |      Resource Oversubscription Accounting for Fast Sandbox       |  implemented  |  2026-11-09  |
 | [OSEP-0027](0027-optional-e2b-compatibility.md)              |      Optional E2B Compatibility for Core Agent Workflows                 |     draft     |  2026-11-11  |
 | [OSEP-0028](0028-rootfs-only-create-overrides.md) | CPU and Memory Overrides for Rootfs-Only Sandbox Creation | implemented | 2026-12-10 |
@@ -39,7 +39,10 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0031](0031-in-sandbox-process-qos-and-saturation-diagnostics.md) |      In-Sandbox Process QoS and Saturation Diagnostics            | implementing  |  2026-11-26  |
 | [OSEP-0032](0032-fastpath-caller-authentication.md) | FastPath Caller Authentication | implemented | 2026-12-10 |
 | [OSEP-0033](0033-mcp-native-oauth-resource-server.md)          |      Native OAuth 2.1 Resource-Server Support for OpenSandbox MCP |     draft     |  2026-11-23  |
-| [OSEP-0034](0034-fast-sandbox-overlaybd-benchmark-and-tracing.md) | Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tracing for Fast Sandbox (OverlayBD) | implementing | 2026-11-26 |
+| [OSEP-0034](0034-fast-sandbox-overlaybd-benchmark-and-tracing.md) | Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tracing for Fast Sandbox (OverlayBD) | implementing | 2026-11-27 |
 | [OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md)    |      Near-End Runtime Initialization for Fast Sandbox             | implementing  |  2026-11-26  |
 | [OSEP-0036](0036-filesystem-watch-api.md) | Filesystem Watch API | provisional | 2026-12-08 |
-| [OSEP-0038](0038-credential-vault-snapshot-encryption.md) | Credential Vault At-Rest Encryption for Snapshot and Egress Persistence | draft | 2026-12-16 |
+| [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | implementing | 2026-12-22 |
+| [OSEP-0038](0038-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-10 |
+| [OSEP-0039](0039-pre-pause-memory-reclaim-for-fast-sandbox.md) | Opt-In Pre-Pause Memory Reclaim for Fast Sandbox | provisional | 2026-12-22 |
+| [OSEP-0040](0040-credential-vault-snapshot-encryption.md) | Credential Vault At-Rest Encryption for Snapshot and Egress Persistence | draft | 2026-12-23 |

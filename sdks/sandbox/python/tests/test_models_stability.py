@@ -58,6 +58,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageAuth,
     SandboxImageSpec,
     SandboxInfo,
+    SandboxState,
     SandboxStatus,
     Volume,
 )
@@ -212,6 +213,11 @@ def test_sandbox_image_auth_rejects_blank_username_and_password() -> None:
         SandboxImageAuth(username=" ", password="x")
     with pytest.raises(ValueError):
         SandboxImageAuth(username="u", password=" ")
+
+
+def test_sandbox_states_include_resuming() -> None:
+    assert SandboxState.RESUMING == "Resuming"
+    assert "Resuming" in SandboxState.values()
 
 
 def test_sandbox_filter_validations() -> None:
@@ -639,10 +645,58 @@ def test_isolated_capabilities_parse_mode_availability() -> None:
             "available": True,
             "setpriv_available": False,
             "userns_available": True,
+            "setpriv_net_available": False,
+            "userns_net_available": True,
         }
     )
 
     assert capabilities.setpriv_available is False
     assert capabilities.userns_available is True
+    assert capabilities.setpriv_net_available is False
+    assert capabilities.userns_net_available is True
     assert not hasattr(capabilities, "commit_supported")
     assert not hasattr(capabilities, "diff_supported")
+
+
+def test_isolated_capabilities_matches_generated_model_fields() -> None:
+    import attrs
+
+    from opensandbox.api.execd.models.capabilities_response import CapabilitiesResponse
+    from opensandbox.models import IsolatedCapabilities
+
+    generated = {
+        field.name for field in attrs.fields(CapabilitiesResponse)
+    } - {"additional_properties"}
+
+    assert set(IsolatedCapabilities.model_fields) == generated
+
+
+def test_secret_fields_and_vault_mutation_dicts_redact_repr() -> None:
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models import CredentialVaultPatchRequest
+
+    auth = SandboxImageAuth(username="u", password="registry-secret-value")
+    assert "registry-secret-value" not in repr(auth)
+
+    ossfs = OSSFS(
+        bucket="b",
+        endpoint="oss-cn-hangzhou.aliyuncs.com",
+        accessKeyId="ak",
+        accessKeySecret="oss-secret-value",
+    )
+    assert "oss-secret-value" not in repr(ossfs)
+
+    patch = CredentialVaultPatchRequest(
+        credentials={
+            "add": [
+                {
+                    "name": "api",
+                    "source": {"type": "inline", "value": "vault-inline-secret"},
+                }
+            ]
+        }
+    )
+    assert "vault-inline-secret" not in repr(patch)
+
+    cfg = ConnectionConfig(transport=None)
+    assert cfg.owns_transport is True

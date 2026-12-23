@@ -46,6 +46,10 @@ def _parse_response(
         response_401 = response.text
         return response_401
 
+    if response.status_code == 409:
+        response_409 = response.text
+        return response_409
+
     if response.status_code == 500:
         response_500 = response.text
         return response_500

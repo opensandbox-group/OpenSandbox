@@ -52,7 +52,8 @@ jobs:
             const matchers = {
               server: (path) =>
                 workflowChanged(path, "server-test.yml") ||
-                path.startsWith("server/"),
+                path.startsWith("server/") ||
+                path.startsWith("specs/"),
               kubernetes: (path) =>
                 workflowChanged(path, "kubernetes-test.yml") ||
                 (path.startsWith("kubernetes/") &&
@@ -88,7 +89,8 @@ jobs:
                   !path.endsWith(".md") &&
                   !path.endsWith("_test.go")) ||
                 path === "tests/python/tests/test_fsb_e2e.py" ||
-                path === "tests/python/tests/test_fsb_idle_pause_e2e.py",
+                path === "tests/python/tests/test_fsb_idle_pause_e2e.py" ||
+                path === "tests/python/tests/test_fsb_volumes_e2e.py",
               egress: (path) =>
                 workflowChanged(path, "egress-test.yml") ||
                 path.startsWith("components/egress/") ||

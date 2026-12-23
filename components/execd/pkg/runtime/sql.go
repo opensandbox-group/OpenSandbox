@@ -55,12 +55,10 @@ func (c *Controller) runSQL(ctx context.Context, request *ExecuteCodeRequest) er
 		return err
 	}
 
-	switch c.getQueryType(request.Code) {
-	case "SELECT":
+	if returnsRows(request.Code) {
 		return c.executeSelectSQLQuery(ctx, request)
-	default:
-		return c.executeUpdateSQLQuery(ctx, request)
 	}
+	return c.executeUpdateSQLQuery(ctx, request)
 }
 
 func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *ExecuteCodeRequest) error {
@@ -138,7 +136,7 @@ func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *Execute
 	return nil
 }
 
-// executeUpdateSQLQuery handles non-SELECT statements.
+// executeUpdateSQLQuery handles statements that do not return rows.
 func (c *Controller) executeUpdateSQLQuery(ctx context.Context, request *ExecuteCodeRequest) error {
 	startAt := time.Now()
 
@@ -170,13 +168,24 @@ func (c *Controller) executeUpdateSQLQuery(ctx context.Context, request *Execute
 	return nil
 }
 
-// getQueryType extracts the first token to decide which executor to use.
-func (c *Controller) getQueryType(query string) string {
+// rowReturningStatements are the MySQL statements that answer with a result
+// set rather than an affected-row count.
+var rowReturningStatements = map[string]bool{
+	"SELECT":   true,
+	"SHOW":     true,
+	"DESCRIBE": true,
+	"DESC":     true,
+	"EXPLAIN":  true,
+	"WITH":     true,
+	"TABLE":    true,
+	"VALUES":   true,
+}
+
+// returnsRows reports whether query's first keyword starts a statement that
+// returns rows, so its result set is read instead of discarded.
+func returnsRows(query string) bool {
 	fields := strings.Fields(query)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.ToUpper(fields[0])
+	return len(fields) > 0 && rowReturningStatements[strings.ToUpper(fields[0])]
 }
 
 // sandboxMySQLDSN is the local sandbox database. Tests point it at a closed

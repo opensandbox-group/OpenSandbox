@@ -25,15 +25,21 @@ from __future__ import annotations
 # pyright: reportAttributeAccessIssue=false
 # protobuf-generated modules expose dynamic attributes.
 
+import json
 import logging
 from dataclasses import replace
 from threading import Lock
+import time
 from typing import Callable, Iterable, Optional
 from uuid import UUID
+
+from fastapi import HTTPException, status
 
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathError,
+    FastPathFailedPrecondition,
+    FastPathInvalidArgument,
     FastPathNotFound,
     namespaced_reference,
 )
@@ -42,7 +48,11 @@ from opensandbox_server.services.k8s.snapshot_runtime import (
     PUBLIC_SNAPSHOT_NAME_PREFIX,
     build_public_snapshot_name,
 )
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_CREATE_SOURCE_UID_MISMATCH_REASON,
@@ -77,6 +87,11 @@ _PUBLISHING_PHASES = frozenset({"SNAPSHOT_PHASE_PUBLISHING", "PUBLISHING"})
 _TERMINAL_READY_PHASES = frozenset({"SNAPSHOT_PHASE_SUCCEEDED", "SUCCEEDED"})
 _TERMINAL_FAILED_PHASES = frozenset({"SNAPSHOT_PHASE_FAILED", "FAILED"})
 _BACKEND_FSB = "fsb"
+# Hardcoded 24h post-terminal CR safety TTL (with delete_manifest_on_ttl=False)
+# so etcd never accumulates orphaned SandboxSnapshot CRs if active retirement is missed.
+SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED = 24 * 60 * 60
+_MANIFEST_IN_USE_PREFIX = "snapshot manifest is in use"
+_RETAIN_ARTIFACT_CACHE_SECONDS = 30.0
 
 
 def snapshot_id_from_crd(obj: dict) -> Optional[str]:
@@ -118,6 +133,9 @@ class FastSandboxSnapshotRuntime:
         self._watched_namespaces: set[str] = set()
         self._watch_lock = Lock()
         self._on_change: Optional[Callable[[str, str], None]] = None
+        self._retain_artifact_lock = Lock()
+        self._peer_supports_retain_artifact: Optional[bool] = None
+        self._retain_artifact_reprobe_at: float = 0.0
 
     def supports_create_snapshot(self) -> bool:
         return True
@@ -135,14 +153,13 @@ class FastSandboxSnapshotRuntime:
         namespace: str | None = None,
         mode: str | None = None,
     ) -> None:
-        # Mode compatibility (full vs rootfsOnly, native vs OCI artifact
-        # paths) is gated authoritatively by fast-sandbox: FastPath persists
-        # no intent on rejection, and the Fastlet re-checks node capability
-        # fail-closed. Keep only the existence check here.
-        del mode
+        # Mode compatibility (native vs OCI artifact paths) is gated
+        # authoritatively by fast-sandbox; reject Full snapshots on sandboxes
+        # with attached volumes here so callers get an immediate 409.
+        normalized_mode = normalize_snapshot_mode(mode)
         ns = namespace if namespace is not None else self._namespace
         try:
-            self._fastpath.get_sandbox(ns, sandbox_id)
+            resp = self._fastpath.get_sandbox(ns, sandbox_id)
         except FastPathNotFound as exc:
             raise SnapshotRuntimePreflightError(
                 f"Cannot snapshot sandbox {sandbox_id}: the fsb sandbox was not found."
@@ -151,6 +168,13 @@ class FastSandboxSnapshotRuntime:
             raise SnapshotRuntimePreflightError(
                 f"Cannot verify snapshot runtime for sandbox {sandbox_id}."
             ) from exc
+        if normalized_mode != SNAPSHOT_MODE_ROOTFS_ONLY:
+            sandbox = getattr(resp, "sandbox", None)
+            if getattr(sandbox, "volumes", None):
+                raise SnapshotRuntimePreflightError(
+                    f"Cannot create Full snapshot for sandbox {sandbox_id}: "
+                    "sandboxes with attached volumes only support RootfsOnly snapshots."
+                )
 
     def create_snapshot(
         self,
@@ -168,6 +192,8 @@ class FastSandboxSnapshotRuntime:
         mode = normalize_snapshot_mode(mode)
         resource_limits = None
         pool_ref = None
+        runtime_envs: dict[str, str] | None = None
+        execd_auth_enabled = False
         if create_source is None:
             source_cr = self._source_sandbox_cr(ns, sandbox_id)
             source_spec = source_cr.get("spec")
@@ -182,8 +208,8 @@ class FastSandboxSnapshotRuntime:
                     reason="snapshot_runtime_create_failed",
                     message=(
                         f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
-                        "image could not be read to determine the artifact "
-                        "encoding (native vs OCI)."
+                        "image or runtime-init configuration could not be read "
+                        "to determine the artifact encoding (native vs OCI)."
                     ),
                 )
             metadata = source_cr.get("metadata")
@@ -217,6 +243,17 @@ class FastSandboxSnapshotRuntime:
                     )
                 if mode is None or (cpu and memory):
                     resource_limits = {"cpu": str(cpu), "memory": str(memory)}
+            runtime_config = self._parse_source_runtime_init(source_spec)
+            if runtime_config is None:
+                return SnapshotRuntimeStatus(
+                    state=SnapshotState.FAILED,
+                    reason="snapshot_runtime_create_failed",
+                    message=(
+                        f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
+                        "runtime-init configuration could not be read or is invalid."
+                    ),
+                )
+            runtime_envs, execd_auth_enabled = runtime_config
         else:
             # Replay the same request even if the source CR has disappeared or changed.
             source_image = create_source.image
@@ -225,6 +262,8 @@ class FastSandboxSnapshotRuntime:
         request = pb2.CreateSandboxSnapshotRequest(
             request_id=snapshot_name,
             sandbox=namespaced_reference(ns, sandbox_id, expected_uid=expected_uid),
+            ttl_seconds_after_finished=SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED,
+            delete_manifest_on_ttl=False,
         )
         if mode == SNAPSHOT_MODE_ROOTFS_ONLY:
             request.mode = pb2.SNAPSHOT_MODE_ROOTFS_ONLY
@@ -299,6 +338,8 @@ class FastSandboxSnapshotRuntime:
                         resource_limits=limits,
                         create_source=create_source,
                         pool_ref=pool_ref,
+                        runtime_envs=runtime_envs,
+                        execd_auth_enabled=execd_auth_enabled,
                     )
             if observed.state == SnapshotState.FAILED:
                 try:
@@ -327,6 +368,8 @@ class FastSandboxSnapshotRuntime:
             mode=mode,
             create_source=create_source,
             pool_ref=pool_ref,
+            runtime_envs=runtime_envs,
+            execd_auth_enabled=execd_auth_enabled,
         )
 
     def _try_source_sandbox_limits(
@@ -372,16 +415,155 @@ class FastSandboxSnapshotRuntime:
                 plural=SANDBOX_PLURAL,
                 name=sandbox_id,
             )
-        except Exception as exc:  # noqa: BLE001 - unreadable means unclassifiable
+        except Exception:  # noqa: BLE001 - never log source payloads from API errors
             logger.warning(
-                f"Failed to read Sandbox CR {namespace}/{sandbox_id} before "
-                f"snapshot: {exc}"
+                f"Failed to read Sandbox CR {namespace}/{sandbox_id} before snapshot"
             )
             return {}
         return cr if isinstance(cr, dict) else {}
 
+    @staticmethod
+    def _parse_source_runtime_init(spec: dict) -> tuple[dict[str, str], bool] | None:
+        """Capture immutable runtime-init configuration from a source Sandbox CR spec."""
+        bindings = spec.get("actionBindings", [])
+        if not isinstance(bindings, list):
+            return None
+        runtime_envs: dict[str, str] = {}
+        execd_auth_enabled = False
+        found_runtime_init = False
+        for binding in bindings:
+            if not isinstance(binding, dict) or not isinstance(binding.get("handler"), str):
+                return None
+            if binding["handler"] != "runtime-init":
+                continue
+            if found_runtime_init:
+                return None
+            found_runtime_init = True
+            raw_input = binding.get("input")
+            if not isinstance(raw_input, str):
+                return None
+            try:
+                payload = json.loads(raw_input)
+            except ValueError:
+                return None
+            if not isinstance(payload, dict):
+                return None
+            envs = payload.get("envs", {})
+            if not isinstance(envs, dict) or any(
+                not isinstance(key, str) or not isinstance(value, str)
+                for key, value in envs.items()
+            ):
+                return None
+            runtime_envs = dict(envs)
+            # Presence is authoritative even without local signing-key configuration.
+            execd_auth_enabled = "accessTokenHash" in payload or "accessTokenVerifier" in payload
+        return runtime_envs, execd_auth_enabled
+
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
         return self.inspect_snapshot(snapshot_id)
+
+    def retire_snapshot_cr(
+        self,
+        snapshot_id: str,
+        *,
+        namespace: str | None = None,
+        source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
+        mode: str | None = None,
+    ) -> None:
+        """Best-effort CR-only cleanup after terminal Succeeded metadata is persisted."""
+        del source_sandbox_id
+        if not self._can_retire_snapshot_cr(restore_config, mode=mode):
+            return
+        snapshot_name = build_public_snapshot_name(snapshot_id)
+        ns = namespace if namespace is not None else self._namespace
+        if not self._supports_retain_artifact(ns):
+            return
+        self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
+
+    def _supports_retain_artifact(self, namespace: str) -> bool:
+        """Verify the FastPath peer implements #461 before sending retain_artifact=True.
+
+        An older FastPath peer silently ignores proto3 field 2 (retain_artifact)
+        on DeleteSandboxSnapshotRequest and deletes the remote OCI manifests.
+        Probing DeleteSnapshotManifest with empty fields performs zero side
+        effects: >= #461 rejects with INVALID_ARGUMENT during input validation,
+        whereas < #461 rejects unknown RPCs with UNIMPLEMENTED.
+        """
+        now = time.monotonic()
+        with self._retain_artifact_lock:
+            if (
+                self._peer_supports_retain_artifact is not None
+                and now < self._retain_artifact_reprobe_at
+            ):
+                return self._peer_supports_retain_artifact
+        try:
+            self._fastpath.delete_snapshot_manifest(
+                namespace,
+                pool_ref="",
+                manifest_ref="",
+                snapshot_id="",
+            )
+        except FastPathInvalidArgument:
+            with self._retain_artifact_lock:
+                self._peer_supports_retain_artifact = True
+                self._retain_artifact_reprobe_at = (
+                    time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                )
+            return True
+        except FastPathError as exc:
+            if exc.code == "UNIMPLEMENTED":
+                with self._retain_artifact_lock:
+                    self._peer_supports_retain_artifact = False
+                    self._retain_artifact_reprobe_at = (
+                        time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                    )
+                logger.info(
+                    "FastPath peer does not support DeleteSnapshotManifest yet; "
+                    "skipping early SandboxSnapshot CR retirement."
+                )
+                return False
+            logger.warning(
+                f"Could not verify FastPath retain_artifact support in {namespace}: {exc}"
+            )
+            return False
+        return False
+
+    @staticmethod
+    def _can_retire_snapshot_cr(
+        restore_config: Optional[SnapshotRestoreConfig],
+        *,
+        mode: str | None = None,
+    ) -> bool:
+        if restore_config is None:
+            return False
+        if normalize_snapshot_mode(mode) == SNAPSHOT_MODE_ROOTFS_ONLY and not (
+            (restore_config.manifest_ref or "").strip()
+            and (restore_config.artifact_digest or "").strip()
+        ):
+            return False
+        manifest_ref = (restore_config.manifest_ref or restore_config.image or "").strip()
+        if manifest_ref.startswith(OCI_IMAGE_PREFIX):
+            return bool(
+                (restore_config.pool_ref or "").strip()
+                and (restore_config.fsb_snapshot_id or "").strip()
+            )
+        return bool((restore_config.image or "").strip())
+
+    def _delete_snapshot_cr_retaining_artifact(
+        self, namespace: str, snapshot_name: str
+    ) -> None:
+        try:
+            self._fastpath.delete_sandbox_snapshot(
+                namespace, snapshot_name, retain_artifact=True
+            )
+        except FastPathNotFound:
+            return
+        except FastPathError as exc:
+            logger.warning(
+                f"Best-effort CR retirement for fsb snapshot {namespace}/{snapshot_name} "
+                f"failed (24h CR TTL remains active): {exc}"
+            )
 
     def delete_snapshot(
         self,
@@ -390,9 +572,67 @@ class FastSandboxSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del source_sandbox_id
         snapshot_name = build_public_snapshot_name(snapshot_id)
         ns = namespace if namespace is not None else self._namespace
+        manifest_ref = (
+            (restore_config.manifest_ref if restore_config is not None else None)
+            or image
+            or ""
+        ).strip()
+        pool_ref = (
+            (restore_config.pool_ref if restore_config is not None else None) or ""
+        ).strip()
+        fsb_snapshot_id = (
+            (restore_config.fsb_snapshot_id if restore_config is not None else None) or ""
+        ).strip()
+        artifact_digest = (
+            (restore_config.artifact_digest if restore_config is not None else None) or ""
+        ).strip()
+
+        if manifest_ref.startswith(OCI_IMAGE_PREFIX) and pool_ref and fsb_snapshot_id:
+            try:
+                self._fastpath.delete_snapshot_manifest(
+                    ns,
+                    pool_ref=pool_ref,
+                    manifest_ref=manifest_ref,
+                    snapshot_id=fsb_snapshot_id,
+                    artifact_digest=artifact_digest,
+                )
+            except FastPathFailedPrecondition as exc:
+                if exc.message.startswith(_MANIFEST_IN_USE_PREFIX):
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail={
+                            "code": "SNAPSHOT::DELETE_CONFLICT",
+                            "message": "snapshot image cannot be deleted due to a conflict",
+                        },
+                    ) from exc
+                raise RuntimeError(
+                    f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                ) from exc
+            except FastPathError as exc:
+                if exc.code == "UNIMPLEMENTED":
+                    with self._retain_artifact_lock:
+                        self._peer_supports_retain_artifact = False
+                        self._retain_artifact_reprobe_at = (
+                            time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                        )
+                else:
+                    raise RuntimeError(
+                        f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                    ) from exc
+            else:
+                with self._retain_artifact_lock:
+                    self._peer_supports_retain_artifact = True
+                    self._retain_artifact_reprobe_at = (
+                        time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
+                    )
+                self._delete_snapshot_cr_retaining_artifact(ns, snapshot_name)
+                return
+
         try:
             self._fastpath.delete_sandbox_snapshot(ns, snapshot_name)
         except FastPathNotFound:
@@ -497,10 +737,13 @@ class FastSandboxSnapshotRuntime:
             )
 
     def close(self) -> None:
-        """Stop informer threads owned by the runtime's dedicated client."""
+        """Stop informer threads and close FastPath gRPC channels owned by the runtime."""
         stop_informers = getattr(self._k8s_client, "stop_informers", None)
         if stop_informers is not None:
             stop_informers()
+        close_fastpath = getattr(self._fastpath, "close", None)
+        if callable(close_fastpath):
+            close_fastpath()
 
     # -- status mapping ------------------------------------------------------
 
@@ -597,6 +840,8 @@ def fsb_snapshot_mode(info) -> Optional[str]:
     both fall back to the persisted request mode (None = full).
     """
     mode = getattr(info, "mode", None)
+    if mode is None:
+        return None
     try:
         name = mode.name  # proto enum instance
     except AttributeError:

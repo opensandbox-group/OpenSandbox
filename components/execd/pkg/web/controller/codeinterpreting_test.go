@@ -219,6 +219,22 @@ func TestRunCode_UnknownContextReturns404(t *testing.T) {
 	require.Equal(t, "context missing not found", resp.Message)
 }
 
+func TestRunCode_UnknownLanguageReturns400(t *testing.T) {
+	previous := codeRunner
+	codeRunner = runtime.NewController("", "")
+	t.Cleanup(func() { codeRunner = previous })
+
+	body := []byte(`{"context":{"language":"cobol"},"code":"1"}`)
+	ctx, w := newTestContext(http.MethodPost, "/code", body)
+	NewCodeInterpretingController(ctx).RunCode()
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "cobol")
+}
+
 func TestGetContext_MissingIDReturns400(t *testing.T) {
 	ctx, w := newTestContext(http.MethodGet, "/code/contexts/", nil)
 	ctrl := NewCodeInterpretingController(ctx)

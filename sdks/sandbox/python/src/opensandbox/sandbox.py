@@ -621,6 +621,7 @@ class Sandbox:
             health_check=health_check,
             health_check_polling_interval=health_check_polling_interval,
             skip_health_check=skip_health_check,
+            defer_egress_until_origin=image is None,
             create_call=lambda service: service.create_sandbox(
                 spec=image,
                 entrypoint=entrypoint,
@@ -647,10 +648,12 @@ class Sandbox:
         *,
         timeout: timedelta,
         ready_timeout: timedelta = timedelta(seconds=30),
+        env: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
         connection_config: ConnectionConfig | None = None,
         health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -660,17 +663,23 @@ class Sandbox:
         Create a new sandbox from a ``Succeeded`` fsb template.
 
         Template mode fixes the workload shape on the server: the entrypoint,
-        env, resources, volumes, platform and lifecycle hooks of the sandbox come
+        resources, volumes, platform and lifecycle hooks of the sandbox come
         from the template's golden image and cannot be overridden here. Only
-        metadata, network policy, extensions and the control-plane
+        env, metadata, network policy, extensions and the control-plane
         ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``) may accompany the
-        template id, and the timeout is required.
+        template id, and the timeout is required. Without ``env`` or
+        ``extensions["bootstrap.execd.runtime-init"] = "enable"``, template
+        creates remain compatible with legacy pools. Passing ``env`` requires
+        that opt-in extension on a runtime-init-capable pool.
 
         Args:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManager.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
             ready_timeout: Total budget for endpoint publication and health checks.
+            env: Runtime environment overrides for new standard commands and
+                bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
+                does not restart the entrypoint.
             metadata: Custom metadata for the sandbox
             network_policy: Optional outbound network policy (egress).
             extensions: Opaque extension parameters passed through to the server as-is.
@@ -714,6 +723,8 @@ class Sandbox:
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                env=env,
+                volumes=volumes,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )
@@ -779,6 +790,7 @@ class Sandbox:
         skip_health_check: bool,
         create_call: Callable[[Sandboxes], Awaitable[SandboxCreateResponse]],
         origin: str = SandboxOrigin.UNKNOWN,
+        defer_egress_until_origin: bool = False,
     ) -> "Sandbox":
         """Shared create flow: create remote sandbox, gather endpoints, attach, verify readiness."""
         factory = AdapterFactory(config)
@@ -794,7 +806,12 @@ class Sandbox:
             response = await create_call(sandbox_service)
             sandbox_id = response.id
 
-            budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
+            budget_interval = (
+                timedelta(milliseconds=200)
+                if skip_health_check and health_check_polling_interval < timedelta(0)
+                else health_check_polling_interval
+            )
+            budget = ReadinessBudget(ready_timeout, budget_interval)
             if origin == SandboxOrigin.TEMPLATE:
                 # Template-backed (fsb) sandboxes have no sandbox-side egress
                 # sidecar: policy operations go through the lifecycle control
@@ -806,6 +823,34 @@ class Sandbox:
                 )
                 egress_service = factory.create_network_policy_service(response.id)
                 created_services.append(egress_service)
+            elif defer_egress_until_origin or response.id.startswith("fsb-"):
+                # Snapshot restores and poolRef allocations may resolve to a
+                # template-backed microVM without a sidecar on port 18080; probe
+                # execd first so 18080 is skipped when origin is template
+                # (matching SandboxSync._launch).
+                execd_endpoint = await budget.endpoint(
+                    lambda: sandbox_service.get_sandbox_endpoint(
+                        response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
+                    )
+                )
+                origin = execd_endpoint.origin or origin
+                if origin == SandboxOrigin.TEMPLATE:
+                    logger.info(
+                        "server reported origin=template for %s; routing "
+                        "egress policy through the lifecycle control plane",
+                        response.id,
+                    )
+                    egress_service = factory.create_network_policy_service(
+                        response.id
+                    )
+                else:
+                    egress_endpoint = await budget.endpoint(
+                        lambda: sandbox_service.get_sandbox_endpoint(
+                            response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                        )
+                    )
+                    egress_service = factory.create_egress_service(egress_endpoint)
+                created_services.append(egress_service)
             else:
                 execd_endpoint, egress_endpoint = await _gather_fail_fast(
                     budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(
@@ -815,12 +860,6 @@ class Sandbox:
                         response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
                     )),
                 )
-                # The server is authoritative about the runtime backing: for
-                # fsb- prefixed sandboxes it reports `template` even when the
-                # create used a snapshotId (a restore boots the template's
-                # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
                 origin = execd_endpoint.origin or origin
                 if origin == SandboxOrigin.TEMPLATE:
                     logger.info(
@@ -929,7 +968,7 @@ class Sandbox:
             InvalidArgumentException: if required configuration is missing
             SandboxException: if sandbox connection fails
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
         sandbox_id = str(sandbox_id)
 
@@ -999,6 +1038,8 @@ class Sandbox:
         resume_timeout: timedelta = timedelta(seconds=30),
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
         skip_health_check: bool = False,
+        *,
+        timeout: timedelta | None = None,
     ) -> "Sandbox":
         """
         Resume a paused sandbox by ID and return a new, usable Sandbox instance.
@@ -1011,11 +1052,12 @@ class Sandbox:
             sandbox_id: ID of the paused sandbox to resume.
             connection_config: Connection configuration (shared transport, headers, timeouts).
             health_check: Optional custom async health check function (falls back to ping).
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
             resume_timeout: Total budget for endpoint publication and health checks after resuming.
             health_check_polling_interval: Polling interval used while waiting for readiness/health.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
         sandbox_id = str(sandbox_id)
         validate_polling_interval(health_check_polling_interval)
@@ -1030,7 +1072,10 @@ class Sandbox:
         try:
             sandbox_service = factory.create_sandbox_service()
             created_services.append(sandbox_service)
-            await sandbox_service.resume_sandbox(sandbox_id)
+            if timeout is None:
+                await sandbox_service.resume_sandbox(sandbox_id)
+            else:
+                await sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
             execd_endpoint = await budget.endpoint(lambda: sandbox_service.get_sandbox_endpoint(

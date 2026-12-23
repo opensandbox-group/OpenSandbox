@@ -114,6 +114,7 @@ Because warm `Pool` pods start before any create request arrives, per-request `v
 
 - **Exclusive ownership on `deleteOnSandboxTermination=True`**: Ephemeral server-created PVCs are labeled (`opensandbox.io/volume-managed-by=server`, `opensandbox.io/id=<sandbox-id>`) and bound via Kubernetes `ownerReferences` to the workload CR (plus swept on `DELETE /v1/sandboxes/{id}`). Attempting to mount another sandbox onto an active ephemeral `claimName` fails with `409 CONFLICT`.
 - **Consistent mount flags**: If a single create request mounts the same `claimName` at multiple `mountPath`s, all entries must specify identical `createIfNotExists` and `deleteOnSandboxTermination` values (`400 INVALID_PARAMETER` otherwise).
+- **Delete-time cleanup without discovery**: At creation the server records each managed PVC's name and UID in the `opensandbox.io/managed-pvcs` annotation on the workload CR. On `DELETE /v1/sandboxes/{id}` a sandbox with no managed PVCs sends no PVC requests; otherwise each recorded claim is read by name, checked for UID and labels, and deleted with a UID precondition so a same-named replacement is kept. If the annotation is absent (sandboxes created by an earlier server) or the workload is already gone (a retried `DELETE`), the server falls back to listing PVCs by label.
 
 ## References
 
