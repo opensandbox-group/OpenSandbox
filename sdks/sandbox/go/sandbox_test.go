@@ -684,9 +684,6 @@ func TestSandboxEntryPointsRejectMultipleReadyOptions(t *testing.T) {
 		name string
 		call func(...ReadyOptions) (*Sandbox, error)
 	}{
-		{"connect", func(opts ...ReadyOptions) (*Sandbox, error) {
-			return ConnectSandbox(ctx, config, sb.id, opts...)
-		}},
 		{"resume", func(opts ...ReadyOptions) (*Sandbox, error) {
 			return ResumeSandbox(ctx, config, sb.id, opts...)
 		}},

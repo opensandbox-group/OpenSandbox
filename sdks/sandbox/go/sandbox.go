@@ -482,6 +482,7 @@ func (s *Sandbox) waitForExecd(ctx context.Context, deadline time.Time, timeout,
 
 // ResumeSandbox resumes a paused sandbox and reconnects to it.
 func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID string, opts ...ReadyOptions) (*Sandbox, error) {
+	// Validate before the resume call, which changes sandbox state.
 	if err := validateReadyOptions(opts); err != nil {
 		return nil, err
 	}
@@ -495,6 +496,7 @@ func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID strin
 // ResumeSandboxWithTimeout resumes a Fast Sandbox with a new lifetime in seconds.
 // The lifetime is independent of the readiness budget in opts.
 func ResumeSandboxWithTimeout(ctx context.Context, config ConnectionConfig, sandboxID string, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	// Validate before the resume call, which changes sandbox state.
 	if err := validateReadyOptions(opts); err != nil {
 		return nil, err
 	}
