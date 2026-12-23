@@ -73,6 +73,30 @@ func TestRunInIsolatedSession_InterruptKeepsSessionAlive(t *testing.T) {
 	}
 }
 
+// TestRunInIsolatedSession_InterruptBeforeFirstRunKeepsSessionAlive verifies
+// that a new session survives a SIGINT its shell gets before the first run's
+// script, as when that run is cancelled right after it starts.
+func TestRunInIsolatedSession_InterruptBeforeFirstRunKeepsSessionAlive(t *testing.T) {
+	runner, id := newInterruptTestSession(t)
+
+	if err := runner.lookup(id).interruptWorkloadIfRunning(); err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+
+	var lines []string
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := runner.RunInIsolatedSession(ctx, id, "echo first", nil, func(line string) {
+		lines = append(lines, line)
+	})
+	if err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	if len(lines) != 1 || lines[0] != "first" {
+		t.Fatalf("first run output = %v, want [first]", lines)
+	}
+}
+
 // TestRunInIsolatedSession_InterruptedRunEndsIdlePeriod verifies that a run
 // counts as activity however it ends: a run cut short after the idle timeout
 // must not leave the session to the next idle collection.

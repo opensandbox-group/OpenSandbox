@@ -151,6 +151,10 @@ type isolatedSession struct {
 
 const isolatedSessionStartupTimeout = 10 * time.Second
 
+// interruptTrapScript makes the session shell survive the SIGINT that cancels
+// a run, which then ends only the running command.
+const interruptTrapScript = "trap : INT\n"
+
 const (
 	// Startup evidence bounds: bwrap's stderr is merged into the session
 	// stdout pipe and its exit code lands in the JSON status stream, but both
@@ -257,7 +261,7 @@ func (s *isolatedSession) start() error {
 	}
 	s.lifecycle = lifecycle
 
-	stdinR, stdinW, err := os.Pipe()
+	stdinR, stdinW, err := newShellStdinPipe()
 	if err != nil {
 		closeCommandExtraFiles(cmd)
 		return s.failStartup(err)
@@ -375,6 +379,22 @@ func (s *isolatedSession) start() error {
 	}
 
 	return nil
+}
+
+// newShellStdinPipe returns the session shell's stdin with the interrupt trap
+// already queued, so that cancelling the first run does not kill a shell that
+// has not read that run's script yet.
+func newShellStdinPipe() (*os.File, *os.File, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := w.WriteString(interruptTrapScript); err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		return nil, nil, fmt.Errorf("queue interrupt trap: %w", err)
+	}
+	return r, w, nil
 }
 
 func (s *isolatedSession) prepareStartupIdentity(
