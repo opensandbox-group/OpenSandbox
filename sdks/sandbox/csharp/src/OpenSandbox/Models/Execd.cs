@@ -145,7 +145,8 @@ public class RunCommandRequest
     /// Gets or sets whether to cancel a foreground command when the HTTP/SSE client disconnects.
     /// </summary>
     [JsonPropertyName("cancel_on_disconnect")]
-    public bool? CancelOnDisconnect { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool CancelOnDisconnect { get; set; }
 
     /// <summary>
     /// Gets or sets the maximum execution time in milliseconds.

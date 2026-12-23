@@ -183,5 +183,5 @@ await ci.codes.run("import time\nfor i in range(5):\n    print(i)\n    time.slee
 
 - **Lifecycle**: `CodeInterpreter` wraps an existing `Sandbox` instance and reuses its connection configuration. Each sandbox instance clones the transport via `ConnectionConfig.withTransportIfMissing()`, so call `sandbox.close()` when you are finished to release the Node.js keep-alive agent and avoid leak.
 - **Default context**: `codes.run(..., { language })` uses a language default context (state can persist across runs).
-- **Disconnect cancellation**: pass `cancelOnDisconnect: true` to `codes.run(...)` to cancel a foreground execution when the HTTP/SSE client disconnects. Only foreground `/code` and `/command` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+- **Disconnect cancellation**: pass `cancelOnDisconnect: true` to `codes.run(...)` or on `RunCodeRequest` for `codes.runStream(...)` to cancel a foreground execution when the HTTP/SSE client disconnects. Only foreground `/code` and `/command` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
 

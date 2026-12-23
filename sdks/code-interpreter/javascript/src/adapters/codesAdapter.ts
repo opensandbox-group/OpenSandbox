@@ -26,7 +26,7 @@ import {
 } from "@alibaba-group/opensandbox";
 
 import type { Codes } from "../services/codes.js";
-import type { CodeContext, SupportedLanguage } from "../models.js";
+import type { CodeContext, RunCodeRequest, SupportedLanguage } from "../models.js";
 
 type ApiCreateContextRequest =
   ExecdPaths["/code/context"]["post"]["requestBody"]["content"]["application/json"];
@@ -53,6 +53,14 @@ function joinUrl(baseUrl: string, pathname: string): string {
   const base = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
   const path = pathname.startsWith("/") ? pathname : `/${pathname}`;
   return `${base}${path}`;
+}
+
+function toApiRunCodeRequest(req: RunCodeRequest): ApiRunCodeRequest {
+  return {
+    code: req.code,
+    context: req.context,
+    ...(req.cancelOnDisconnect ? { cancel_on_disconnect: true } : {}),
+  };
 }
 
 export class CodesAdapter implements Codes {
@@ -152,9 +160,9 @@ export class CodesAdapter implements Codes {
     return true;
   }
 
-  async *runStream(req: ApiRunCodeRequest, signal?: AbortSignal): AsyncIterable<ServerStreamEvent> {
+  async *runStream(req: RunCodeRequest, signal?: AbortSignal): AsyncIterable<ServerStreamEvent> {
     const url = joinUrl(this.opts.baseUrl, "/code");
-    const body = JSON.stringify(req);
+    const body = JSON.stringify(toApiRunCodeRequest(req));
     const headers = new Headers(this.opts.headers);
     headers.set("accept", "text/event-stream");
     headers.set("content-type", "application/json");
@@ -198,12 +206,11 @@ export class CodesAdapter implements Codes {
         ? { language: opts.language }
         : { language: "python" });
 
-    // Make the OpenAPI contract explicit so backend schema changes surface quickly.
-    const req = {
+    const req: RunCodeRequest = {
       code,
       context: { id: context.id, language: context.language },
-      ...(opts.cancelOnDisconnect ? { cancel_on_disconnect: true } : {}),
-    } as ApiRunCodeRequest;
+      ...(opts.cancelOnDisconnect ? { cancelOnDisconnect: true } : {}),
+    };
 
     const execution: Execution = {
       logs: { stdout: [], stderr: [] },

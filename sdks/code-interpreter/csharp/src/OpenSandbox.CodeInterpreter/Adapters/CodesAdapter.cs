@@ -236,7 +236,7 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
         {
             Code = code,
             Context = context,
-            CancelOnDisconnect = options?.CancelOnDisconnect == true ? true : null
+            CancelOnDisconnect = options?.CancelOnDisconnect == true
         };
 
         var execution = new Execution();

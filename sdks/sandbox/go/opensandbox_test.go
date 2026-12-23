@@ -2251,6 +2251,30 @@ func TestExecuteCode_InContext(t *testing.T) {
 	require.Len(t, events, 2)
 }
 
+func TestExecuteCode_CancelOnDisconnect(t *testing.T) {
+	ssePayload := `{"type":"init","text":"code-cancel-123","timestamp":1000}` + "\n\n" +
+		`{"type":"execution_complete","timestamp":1001,"execution_time":0}` + "\n\n"
+
+	for _, optIn := range []bool{false, true} {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req RunCodeRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, optIn, req.CancelOnDisconnect)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		err := client.ExecuteCode(context.Background(), RunCodeRequest{
+			Context:            &CodeContext{Language: "python"},
+			Code:               "print(1)",
+			CancelOnDisconnect: optIn,
+		}, func(event StreamEvent) error { return nil })
+		require.NoError(t, err)
+	}
+}
+
 func TestInterruptCode(t *testing.T) {
 	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
