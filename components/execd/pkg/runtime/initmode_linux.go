@@ -34,7 +34,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"reflect"
 	"strconv"
 	"sync"
 	"syscall"
@@ -88,6 +87,62 @@ func (i *siginfoWait) waitStatus() syscall.WaitStatus {
 		return syscall.WaitStatus(uint32(i.status & 0x7f))
 	default:
 		return 0
+	}
+}
+
+// CheckProcessWaitSupport checks the Linux wait operations needed at startup.
+func CheckProcessWaitSupport(initMode bool) error {
+	return checkProcessWaitSupport(initMode, unix.Waitid, unix.Wait4)
+}
+
+func checkProcessWaitSupport(
+	initMode bool,
+	waitid func(int, int, *unix.Siginfo, int, *unix.Rusage) error,
+	wait4 func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error),
+) error {
+	// Our own PID cannot be a child. PID-specific probes return
+	// ECHILD without blocking or consuming another child's exit status.
+	idType, id := unix.P_PID, os.Getpid()
+	options := unix.WEXITED | unix.WNOWAIT
+	if initMode {
+		idType, id = unix.P_ALL, 0
+		options |= unix.WNOHANG
+	}
+	if err := probeWait("waitid(WNOWAIT)", func() error {
+		var info unix.Siginfo
+		return waitid(idType, id, &info, options, nil)
+	}); err != nil {
+		return err
+	}
+
+	if initMode {
+		// The reaper also needs a consuming wait with different arguments.
+		if err := probeWait("waitid(P_PID) for init reaping", func() error {
+			var info unix.Siginfo
+			return waitid(unix.P_PID, os.Getpid(), &info, unix.WEXITED|unix.WNOHANG, nil)
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Go also uses wait4 to reap a child when exec fails, even with pidfds.
+	return probeWait("wait4", func() error {
+		var status unix.WaitStatus
+		_, err := wait4(os.Getpid(), &status, 0, nil)
+		return err
+	})
+}
+
+func probeWait(name string, call func() error) error {
+	for {
+		err := call()
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err == nil || errors.Is(err, unix.ECHILD) {
+			return nil
+		}
+		return fmt.Errorf("execd requires %s on Linux: %w", name, err)
 	}
 }
 
@@ -236,92 +291,18 @@ func (r *reaper) drain() {
 // In non-init mode it falls back to plain Cmd.Start/Cmd.Wait, so callers
 // share one launch path regardless of mode.
 type managedProcess struct {
-	cmd           *exec.Cmd
-	stateMu       sync.Mutex
-	exited        bool
-	preReap       func()
-	noHardening   bool
-	noQoS         bool
-	entrypoint    bool
-	stripEnv      []string // nil = default blacklist; explicit list overrides
-	done          chan struct{}
-	once          sync.Once
-	ws            syscall.WaitStatus
-	exitErr       error
-	outputWriters []*trackedOutputWriter
-}
-
-type trackedOutputWriter struct {
-	w   io.Writer
-	mu  sync.Mutex
-	err error
-}
-
-func (tw *trackedOutputWriter) Write(p []byte) (int, error) {
-	n, err := tw.w.Write(p)
-	recordErr := err
-	if recordErr == nil && n < len(p) {
-		recordErr = io.ErrShortWrite
-	}
-	if recordErr != nil {
-		tw.mu.Lock()
-		if tw.err == nil {
-			tw.err = recordErr
-		}
-		tw.mu.Unlock()
-	}
-	return n, err
-}
-
-func (tw *trackedOutputWriter) firstErr() error {
-	tw.mu.Lock()
-	defer tw.mu.Unlock()
-	return tw.err
-}
-
-func sameOutputWriter(a, b io.Writer) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	va, vb := reflect.ValueOf(a), reflect.ValueOf(b)
-	return va.Type() == vb.Type() && va.Comparable() && vb.Comparable() && a == b
-}
-
-// trackOutputWriters records the first write error on non-*os.File stdout/stderr
-// writers so the wait4 fallback can still surface Cmd.Wait copy errors after
-// Process.Release causes Process.Wait to return EINVAL.
-func (mp *managedProcess) trackOutputWriters() {
-	wrap := func(w io.Writer) *trackedOutputWriter {
-		if w == nil {
-			return nil
-		}
-		if _, isFile := w.(*os.File); isFile {
-			return nil
-		}
-		tw := &trackedOutputWriter{w: w}
-		mp.outputWriters = append(mp.outputWriters, tw)
-		return tw
-	}
-	same := sameOutputWriter(mp.cmd.Stdout, mp.cmd.Stderr)
-	if tw := wrap(mp.cmd.Stdout); tw != nil {
-		mp.cmd.Stdout = tw
-		if same {
-			mp.cmd.Stderr = tw
-			return
-		}
-	}
-	if tw := wrap(mp.cmd.Stderr); tw != nil {
-		mp.cmd.Stderr = tw
-	}
-}
-
-func (mp *managedProcess) outputCopyErr() error {
-	for _, tw := range mp.outputWriters {
-		if err := tw.firstErr(); err != nil {
-			return err
-		}
-	}
-	return nil
+	cmd         *exec.Cmd
+	stateMu     sync.Mutex
+	exited      bool
+	preReap     func()
+	noHardening bool
+	noQoS       bool
+	entrypoint  bool
+	stripEnv    []string // nil = default blacklist; explicit list overrides
+	done        chan struct{}
+	once        sync.Once
+	ws          syscall.WaitStatus
+	exitErr     error
 }
 
 func newManagedProcess(cmd *exec.Cmd) *managedProcess {
@@ -340,123 +321,15 @@ func (mp *managedProcess) deliver(ws syscall.WaitStatus) {
 	})
 }
 
-func (mp *managedProcess) markExited() {
-	mp.stateMu.Lock()
-	mp.exited = true
-	mp.stateMu.Unlock()
-}
-
-func wait4NoHang(pid int) (int, syscall.WaitStatus, error) {
-	var ws syscall.WaitStatus
-	wpid, err := syscall.Wait4(pid, &ws, syscall.WNOHANG, nil)
-	return wpid, ws, err
-}
-
-func (mp *managedProcess) waitDirect(
-	waitidFn func(int) error,
-	pidfdWaitFn func(int) error,
-	wait4Fn func(int) (int, syscall.WaitStatus, error),
-	afterBarrier func(),
-) error {
-	if mp.cmd == nil || mp.cmd.Process == nil {
-		err := errors.New("managed command was not started")
-		mp.markExited()
-		if afterBarrier != nil {
-			afterBarrier()
-		}
-		return err
-	}
-
-	pid := mp.cmd.Process.Pid
-	barrierErr, unavailable := observeExitBarrier(pid, waitidFn, pidfdWaitFn)
-	if barrierErr == nil || !unavailable {
-		// Success marks exit before reap. Unprovable errors (e.g. ECHILD)
-		// fail closed before reaping.
-		mp.markExited()
-		if afterBarrier != nil {
-			afterBarrier()
-		}
-		return errors.Join(barrierErr, mp.cmd.Wait())
-	}
-
-	// Both waitid(WNOWAIT) and pidfd_open+poll failed while
-	// the child may still be running. Serialize the actual wait4(WNOHANG) reap
-	// with mp.Cancel under stateMu so timeouts stay enforced without opening a
-	// post-reap signaling window.
-	if afterBarrier != nil {
-		afterBarrier()
-	}
-	reaped, exitErr := mp.reapDirectSerialized(pid, wait4Fn)
-	if reaped {
-		return exitErr
-	}
-	return errors.Join(barrierErr, exitErr)
-}
-
-func (mp *managedProcess) reapDirectSerialized(
-	pid int,
-	wait4Fn func(int) (int, syscall.WaitStatus, error),
-) (bool, error) {
-	sigchld := make(chan os.Signal, 1)
-	signal.Notify(sigchld, syscall.SIGCHLD)
-	defer signal.Stop(sigchld)
-
-	sweep := time.NewTicker(reaperSweepInterval)
-	defer sweep.Stop()
-
-	var (
-		reaped   bool
-		ws       syscall.WaitStatus
-		wait4Err error
-	)
-	for {
-		mp.stateMu.Lock()
-		wpid, status, err := wait4Fn(pid)
-		if wpid == pid {
-			mp.exited = true
-			mp.stateMu.Unlock()
-			reaped = true
-			ws = status
-			break
-		}
-		if err != nil && !errors.Is(err, syscall.EINTR) {
-			// Ownership unproven or wait4 failed; fail closed and let Cmd.Wait
-			// handle waiting/reaping and output draining.
-			mp.exited = true
-			mp.stateMu.Unlock()
-			wait4Err = err
-			break
-		}
-		mp.stateMu.Unlock()
-
-		if errors.Is(err, syscall.EINTR) {
-			continue
-		}
-		select {
-		case <-sigchld:
-		case <-sweep.C:
-		}
-	}
-
-	if !reaped {
-		return false, errors.Join(wait4Err, mp.cmd.Wait())
-	}
-
-	mp.deliver(ws)
-	// Release the already-reaped process so Cmd.Wait only drains copied
-	// stdout/stderr goroutines and closes its pipe descriptors while exited is
-	// already published.
-	_ = mp.cmd.Process.Release()
-	_ = mp.cmd.Wait()
-	if mp.exitErr != nil {
-		return true, mp.exitErr
-	}
-	return true, mp.outputCopyErr()
-}
-
 func (mp *managedProcess) Wait() error {
 	if initReaper == nil {
-		return mp.waitDirect(waitidNoWait, pidfdWaitNoReap, wait4NoHang, nil)
+		return waitCommandWithExitBarrier(mp.cmd, func(_ error) {
+			// Success marks exit before reap. A failed barrier cannot prove
+			// ownership, so also disable signaling rather than risk PID reuse.
+			mp.stateMu.Lock()
+			mp.exited = true
+			mp.stateMu.Unlock()
+		})
 	}
 	<-mp.done
 	return mp.exitErr
@@ -484,15 +357,18 @@ func (mp *managedProcess) Cancel(cancel func()) {
 // ExitCode returns the process exit code, or -1 if it has not exited (or was
 // killed by a signal), matching os.ProcessState.ExitCode semantics.
 func (mp *managedProcess) ExitCode() int {
+	if initReaper == nil {
+		if mp.cmd.ProcessState == nil {
+			return -1
+		}
+		return mp.cmd.ProcessState.ExitCode()
+	}
 	select {
 	case <-mp.done:
 		return mp.ws.ExitStatus()
 	default:
+		return -1
 	}
-	if initReaper == nil && mp.cmd.ProcessState != nil {
-		return mp.cmd.ProcessState.ExitCode()
-	}
-	return -1
 }
 
 func (mp *managedProcess) exitStatus() syscall.WaitStatus {
@@ -581,8 +457,6 @@ func launchManagedWith(cmd *exec.Cmd, startFn func() error, opts ...launchOption
 	}
 	if initReaper != nil {
 		initReaper.mu.Lock()
-	} else {
-		mp.trackOutputWriters()
 	}
 	cgroupErrRead, cgroupErrWrite, err := cgroupQoS.startWithPlacement(cmd, startFn, noQoS)
 	if initReaper != nil {

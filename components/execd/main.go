@@ -99,6 +99,11 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	flag.InitFlags()
 	log.Init(flag.ServerLogLevel)
 
+	if err := runtime.CheckProcessWaitSupport(flag.InitMode); err != nil {
+		log.Error("startup: %v", err)
+		return 1
+	}
+
 	isoCfg, err := isolation.LoadConfig(flag.IsolationConfigPath)
 	if err != nil {
 		log.Error("isolation: config: %v", err)
