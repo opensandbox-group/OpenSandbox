@@ -447,19 +447,38 @@ class _ReadSandbox(_FakeSandbox):
 
 
 @pytest.mark.asyncio
-async def test_file_read_unknown_encoding_is_actionable_tool_error(server) -> None:
+@pytest.mark.parametrize(
+    "encoding", ["not-a-codec", "hex", "base64", "rot13", "bz2"]
+)
+async def test_file_read_unsupported_encoding_is_actionable_tool_error(
+    server, monkeypatch, encoding
+) -> None:
     from mcp.server.mcpserver.exceptions import ToolError
 
     fake, state = server
-    sbx = _ReadSandbox("sbx-read")
-    state.sandboxes["sbx-read"] = sbx
+    connects: list[str] = []
 
-    with pytest.raises(ToolError, match="Unknown encoding: 'not-a-codec'"):
+    class _UnexpectedConnect:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            connects.append(sandbox_id)
+            raise AssertionError(
+                "sandbox must not be contacted for an invalid encoding"
+            )
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _UnexpectedConnect)
+
+    with pytest.raises(ToolError) as excinfo:
         await fake.tools["file_read"](
-            "sbx-read", "/tmp/a.txt", encoding="not-a-codec"
+            "sbx-unregistered",
+            "/tmp/a.txt",
+            encoding=encoding,
+            connect_if_missing=True,
         )
 
-    assert sbx.files.calls == []
+    assert str(excinfo.value) == f"Unsupported text encoding: {encoding!r}"
+    assert connects == []
+    assert "sbx-unregistered" not in state.sandboxes
 
 
 @pytest.mark.asyncio

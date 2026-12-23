@@ -726,14 +726,19 @@ def register_tools(
             {"path": "...", "content": "..."}.
 
         """
-        # Validate the codec here: the SDK's str.decode() raises LookupError
-        # for an unknown codec, which is not among the exception types the
-        # tool wrapper maps to ToolError, so it would surface as a generic
-        # "Error executing tool" instead of naming the bad encoding.
+        # Match what the SDK does with this value: it decodes the response
+        # body with bytes.decode(encoding) (see
+        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
+        # which raises LookupError both for an unknown codec and for non-text
+        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
+        # The tool wrapper does not map LookupError to ToolError, so reject
+        # unsupported encodings here, before contacting the sandbox.
         try:
-            codecs.lookup(encoding)
+            codec = codecs.lookup(encoding)
         except LookupError as exc:
-            raise ToolError(f"Unknown encoding: {encoding!r}") from exc
+            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+        if not getattr(codec, "_is_text_encoding", True):
+            raise ToolError(f"Unsupported text encoding: {encoding!r}")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
