@@ -230,6 +230,14 @@ var matchTests = []MatchTest{
 	{"src/!(vendor)/*.go", "src/app/x.txt", false, false, nil, false, false, false, true, 0, 0},
 	{"src/!(vendor)/*.go", "src/vendor/x.go", false, false, nil, false, false, false, true, 0, 0},
 	{"src/!(vendor)/*.go", "src/app/sub/x.go", false, false, nil, false, false, false, true, 0, 0},
+	{"!(*{,a})*.txt", "main.txt", false, false, nil, false, false, false, true, 0, 0},
+	{"!(*{,a})", "", false, false, nil, false, false, false, true, 0, 0},
+	{"!(**{,a})x", "x", false, false, nil, false, false, false, true, 0, 0},
+	{"!(b*{,a})x", "x", true, false, nil, false, false, false, true, 0, 0},
+	{"!(b*{,a})x", "bx", false, false, nil, false, false, false, true, 0, 0},
+	{"a*{,b}", "a", true, false, nil, false, false, false, true, 0, 0},
+	{"!(a)!(a)z", "bbz", true, false, nil, false, false, false, true, 0, 0},
+	{"!(a)!(a)z", "bbb", false, false, nil, false, false, false, true, 0, 0},
 }
 
 func TestValidatePattern(t *testing.T) {
@@ -333,4 +341,19 @@ func compareErrors(a, b error) bool {
 		return b == nil
 	}
 	return b != nil
+}
+
+func TestNegatedGroupsBoundedWork(t *testing.T) {
+	// Consecutive negated groups followed by a suffix that cannot match used
+	// to enumerate every partition of the name (12 groups: seconds of CPU).
+	pattern := strings.Repeat("!(a)", 12) + "z"
+	name := strings.Repeat("b", 20)
+	state := newMatchState()
+	ok, err := state.doMatchWithSeparator(pattern, name, '/', true, -1, -1, -1, -1, 0, 0)
+	if ok || err != nil {
+		t.Fatalf("match(%#q, %#q) = %v, %v want false, nil", pattern, name, ok, err)
+	}
+	if state.calls > 20000 {
+		t.Fatalf("match(%#q, %#q) took %d matcher calls, want <= 20000", pattern, name, state.calls)
+	}
 }

@@ -37,11 +37,45 @@ func ValidPattern(pattern string) bool {
 }
 
 func matchWithSeparator(pattern, name string, separator rune, validate bool) (matched bool, err error) {
-	return doMatchWithSeparator(pattern, name, separator, validate, -1, -1, -1, -1, 0, 0)
+	return newMatchState().doMatchWithSeparator(pattern, name, separator, validate, -1, -1, -1, -1, 0, 0)
+}
+
+// matchState carries per-match bookkeeping. Negated groups try every run
+// length and re-enter the matcher with fresh backtracking state; memoizing
+// those calls keeps patterns such as `!(a)!(a)...!(a)z` polynomial instead of
+// enumerating every way to partition the name.
+type matchState struct {
+	memo  map[matchKey]bool
+	calls int
+}
+
+type matchKey struct {
+	pattern, name   string
+	patIdx, nameIdx int
+}
+
+func newMatchState() *matchState {
+	return &matchState{}
 }
 
 //nolint:gocognit,nestif,gocyclo,maintidx
-func doMatchWithSeparator(pattern, name string, separator rune, validate bool, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, patIdx, nameIdx int) (matched bool, err error) {
+func (s *matchState) doMatchWithSeparator(pattern, name string, separator rune, validate bool, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, patIdx, nameIdx int) (matched bool, err error) {
+	s.calls++
+	if s.memo != nil && doublestarPatternBacktrack < 0 && doublestarNameBacktrack < 0 && starPatternBacktrack < 0 && starNameBacktrack < 0 {
+		// With no pending backtrack the result depends only on these inputs.
+		// The memo is allocated by the first negated group, so patterns
+		// without one pay nothing for it.
+		key := matchKey{pattern: pattern, name: name, patIdx: patIdx, nameIdx: nameIdx}
+		if cached, ok := s.memo[key]; ok {
+			return cached, nil
+		}
+		defer func() {
+			if err == nil {
+				s.memo[key] = matched
+			}
+		}()
+	}
+
 	patLen := len(pattern)
 	nameLen := len(name)
 	startOfSegment := true
@@ -184,6 +218,9 @@ MATCH:
 				// The group matches a run of name within the current segment
 				// that the group's pattern does not match, and the rest of the
 				// pattern must still match what follows that run.
+				if s.memo == nil {
+					s.memo = make(map[matchKey]bool)
+				}
 				inner := pattern[patIdx+1 : closingIdx]
 				rest := pattern[:negateIdx] + pattern[closingIdx+1:]
 				segmentEnd := nameIdx
@@ -195,12 +232,12 @@ MATCH:
 					segmentEnd += nameRuneLen
 				}
 				for runEnd := nameIdx; ; {
-					innerMatched, err := matchWithSeparator(inner, name[nameIdx:runEnd], separator, validate)
+					innerMatched, err := s.doMatchWithSeparator(inner, name[nameIdx:runEnd], separator, validate, -1, -1, -1, -1, 0, 0)
 					if err != nil {
 						return false, err
 					}
 					if !innerMatched {
-						restMatched, err := doMatchWithSeparator(rest, name, separator, validate, -1, -1, -1, -1, negateIdx, runEnd)
+						restMatched, err := s.doMatchWithSeparator(rest, name, separator, validate, -1, -1, -1, -1, negateIdx, runEnd)
 						if err != nil || restMatched {
 							return restMatched, err
 						}
@@ -231,14 +268,14 @@ MATCH:
 					}
 					commaIdx += patIdx
 
-					result, err := doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:commaIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx)
+					result, err := s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:commaIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx)
 					if result || err != nil {
 						return result, err
 					}
 
 					patIdx = commaIdx + 1
 				}
-				return doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx)
+				return s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx)
 
 			case '\\':
 				if separator != '\\' {
@@ -315,6 +352,12 @@ func isZeroLengthPattern(pattern string, separator rune) (ret bool, err error) {
 	// `/**` is a special case - a pattern such as `path/to/a/**` *should* match
 	if pattern == "" || pattern == "*" || pattern == "**" || pattern == string(separator)+"**" {
 		return true, nil
+	}
+
+	if pattern[0] == '*' {
+		// A star matches the empty string, so only what follows it matters,
+		// e.g. `*{,a}` (needed to decide whether a negated group may be empty).
+		return isZeroLengthPattern(pattern[1:], separator)
 	}
 
 	if len(pattern) > 1 && pattern[0] == '!' && pattern[1] == '(' {
