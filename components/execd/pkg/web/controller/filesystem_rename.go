@@ -59,8 +59,8 @@ func movesIntoItself(src, dst string, srcInfo os.FileInfo) bool {
 func resolveExisting(path string) string {
 	rest := ""
 	for p := path; ; p = filepath.Dir(p) {
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			return filepath.Join(real, rest)
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
 		}
 		if parent := filepath.Dir(p); parent == p {
 			return path
