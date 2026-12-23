@@ -1461,6 +1461,26 @@ class TestSandboxMetrics:
             assert "Sandbox Metrics" in result.stdout
             assert "cpu_nr_throttled" in result.stdout
 
+    def test_metrics_watch_joins_data_lines_in_one_event(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        response = mock_sb.metrics._httpx_client.stream.return_value.__enter__.return_value
+        response.iter_lines.return_value = [
+            "event: metrics",
+            'data: {"cpu_count": 2, "cpu_used_pct": 12.5,',
+            ": keepalive",
+            'data: "mem_total_mib": 1024, "mem_used_mib": 256,',
+            'data: "timestamp": 1710000000000}',
+            "",
+        ]
+        result = _invoke(
+            runner,
+            ["sandbox", "metrics", "sb-1", "--watch", "-o", "json"],
+            sandbox=mock_sb,
+        )
+        assert result.exit_code == 0
+        assert result.stderr == ""
+        assert json.loads(result.stdout)["cpu_used_percentage"] == 12.5
+
     @pytest.mark.parametrize("fmt", ["json", "yaml", "raw", "table"])
     def test_metrics_watch_streams_samples(self, runner: CliRunner, fmt: str) -> None:
         class _FakeResponse:

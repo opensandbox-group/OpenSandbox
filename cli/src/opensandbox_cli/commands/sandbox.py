@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import json
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -1081,8 +1082,8 @@ def _watch_sandbox_metrics(obj: ClientContext, sandbox) -> None:  # type: ignore
     try:
         with client.stream("GET", "/metrics/watch", headers=headers) as response:
             response.raise_for_status()
-            for line in response.iter_lines():
-                metric, warning = _parse_metric_stream_line(line)
+            for payload in _metric_payloads(response.iter_lines()):
+                metric, warning = _parse_metric_payload(payload)
                 if warning:
                     obj.output.warning(warning)
                     continue
@@ -1093,13 +1094,24 @@ def _watch_sandbox_metrics(obj: ClientContext, sandbox) -> None:  # type: ignore
         return
 
 
-def _parse_metric_stream_line(line: str) -> tuple[SandboxMetrics | None, str | None]:
-    """Parse one line from the metrics SSE stream."""
-    stripped = line.strip()
-    if not stripped or stripped.startswith((":","event:", "id:", "retry:")):
-        return None, None
+def _metric_payloads(lines: Iterable[str]) -> Iterator[str]:
+    """Join SSE data fields while accepting the older one-JSON-object-per-line format."""
+    data: list[str] = []
+    for line in lines:
+        line = line.strip()
+        if line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+        elif not line or line.startswith("{"):
+            if data:
+                yield "\n".join(data)
+                data.clear()
+            if line:
+                yield line
+    if data:
+        yield "\n".join(data)
 
-    payload = stripped[5:].strip() if stripped.startswith("data:") else stripped
+
+def _parse_metric_payload(payload: str) -> tuple[SandboxMetrics | None, str | None]:
     if not payload:
         return None, None
 
