@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"strings"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/rand"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -2015,4 +2017,36 @@ var _ = Describe("collectRecycleResults", func() {
 			Expect(toDeletePods).To(Equal(tc.wantToDelete))
 		})
 	}
+})
+
+var _ = Describe("Pool name boundaries", func() {
+	DescribeTable("creates a Pod for each valid Pool name",
+		func(name string) {
+			ctx := context.Background()
+			pool := &sandboxv1alpha1.Pool{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: sandboxv1alpha1.PoolSpec{
+					Template: &v1.PodTemplateSpec{
+						Spec: v1.PodSpec{Containers: []v1.Container{{Name: "main", Image: "example.com"}}},
+					},
+					CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMin: 1, PoolMax: 1, BufferMin: 1, BufferMax: 1},
+				},
+			}
+			Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+			DeferCleanup(func() { Expect(kclient.IgnoreNotFound(k8sClient.Delete(ctx, pool))).To(Succeed()) })
+			labelValue := pool.Name
+			if len(pool.Name) > validation.LabelValueMaxLength {
+				labelValue = "uid_" + string(pool.UID)
+			}
+			Eventually(func(g Gomega) {
+				pods := &v1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, kclient.InNamespace(pool.Namespace), kclient.MatchingLabels{labelPoolName: labelValue})).To(Succeed())
+				g.Expect(pods.Items).To(HaveLen(1))
+				g.Expect(metav1.IsControlledBy(&pods.Items[0], pool)).To(BeTrue())
+			}, 8*time.Second, 200*time.Millisecond).Should(Succeed())
+		},
+		Entry("63 characters", strings.Repeat("a", 32)+"."+strings.Repeat("b", 30)),
+		Entry("64 characters", strings.Repeat("a", 32)+"."+strings.Repeat("b", 31)),
+		Entry("253 characters", strings.Repeat(strings.Repeat("a", 63)+".", 3)+strings.Repeat("b", 61)),
+	)
 })

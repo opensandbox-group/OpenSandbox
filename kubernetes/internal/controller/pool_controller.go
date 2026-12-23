@@ -24,6 +24,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -503,7 +504,7 @@ func (r *PoolReconciler) backfillLegacyPoolAllocation(ctx context.Context, pool 
 
 	poolPods := make(map[string]struct{}, len(pods))
 	for _, pod := range pods {
-		if pod != nil && pod.DeletionTimestamp.IsZero() && pod.Labels[labelPoolName] == pool.Name {
+		if pod != nil && pod.DeletionTimestamp.IsZero() && pod.Labels[labelPoolName] == poolNameLabelValue(pool.Name, pool.UID) {
 			poolPods[pod.Name] = struct{}{}
 		}
 	}
@@ -1777,6 +1778,30 @@ func (r *PoolReconciler) countNotReadyPods(pods []*corev1.Pod) int32 {
 	return count
 }
 
+const poolUIDLabelPrefix = "uid_"
+
+// An underscore distinguishes UID labels from literal DNS subdomain names.
+func poolNameLabelValue(name string, uid types.UID) string {
+	if len(name) <= validation.LabelValueMaxLength {
+		return name
+	}
+	return poolUIDLabelPrefix + string(uid)
+}
+
+func poolNameForPod(pod *corev1.Pod) string {
+	value := pod.Labels[labelPoolName]
+	if !strings.HasPrefix(value, poolUIDLabelPrefix) {
+		return value
+	}
+	owner := metav1.GetControllerOfNoCopy(pod)
+	poolKind := sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool")
+	if owner == nil || owner.Kind != poolKind.Kind || owner.APIVersion != poolKind.GroupVersion().String() ||
+		owner.Name == "" || owner.UID == "" || value != poolNameLabelValue(owner.Name, owner.UID) {
+		return ""
+	}
+	return owner.Name
+}
+
 func (r *PoolReconciler) createPoolPod(ctx context.Context, pool *sandboxv1alpha1.Pool, updateRevision string) error {
 	log := logf.FromContext(ctx)
 	pod, err := utils.GetPodFromTemplate(pool.Spec.Template, pool, metav1.NewControllerRef(pool, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool")))
@@ -1785,8 +1810,7 @@ func (r *PoolReconciler) createPoolPod(ctx context.Context, pool *sandboxv1alpha
 	}
 	pod.Namespace = pool.Namespace
 	pod.Name = ""
-	pod.GenerateName = pool.Name + "-"
-	pod.Labels[labelPoolName] = pool.Name
+	pod.Labels[labelPoolName] = poolNameLabelValue(pool.Name, pool.UID)
 	pod.Labels[labelPoolRevision] = updateRevision
 	if err := ctrl.SetControllerReference(pool, pod, r.Scheme); err != nil {
 		return err
