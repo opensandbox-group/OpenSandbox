@@ -1337,6 +1337,7 @@ class SandboxState:
         RUNNING (str): Sandbox is running and ready to accept requests.
         PAUSING (str): Sandbox is in the process of pausing.
         PAUSED (str): Sandbox has been paused while retaining its state.
+        RESUMING (str): Sandbox is being restored after a pause.
         STOPPING (str): Sandbox is being terminated.
         TERMINATED (str): Sandbox has been successfully terminated.
         FAILED (str): Sandbox encountered a critical error.
@@ -1346,16 +1347,18 @@ class SandboxState:
         - Pending -> Running: After creation completes.
         - Running -> Pausing: When pause is requested.
         - Pausing -> Paused: After pause operation completes.
-        - Paused -> Running: When resume is requested.
+        - Paused -> Resuming: When resume is requested.
+        - Resuming -> Running: When resume completes.
         - Running/Paused -> Stopping: When kill is requested or TTL expires.
         - Stopping -> Terminated: After kill/timeout operation completes.
-        - Pending/Running/Paused -> Failed: On critical error.
+        - Pending/Running/Paused/Resuming -> Failed: On critical error.
     """
 
     PENDING = "Pending"
     RUNNING = "Running"
     PAUSING = "Pausing"
     PAUSED = "Paused"
+    RESUMING = "Resuming"
     STOPPING = "Stopping"
     TERMINATED = "Terminated"
     FAILED = "Failed"
