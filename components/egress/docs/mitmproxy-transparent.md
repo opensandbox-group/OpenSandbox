@@ -128,7 +128,7 @@ export OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=true
 The bundled system addon at `/var/egress/mitmscripts/system.py` is shipped in the egress image and loaded automatically whenever transparent mode is enabled. It stays wire-transparent (no headers added or altered) and currently provides:
 
 - Forces streaming (`flow.response.stream = True`) for SSE (`text/event-stream`) and chunked responses, so each chunk is forwarded immediately instead of being buffered up to the `stream_large_bodies=1m` threshold (critical for LLM streaming UX).
-- Credential Proxy: binding match, path/query/header rewrites, and auth header injection run in the `requestheaders` hook, so they apply regardless of request body size — including bodies above the 1 MiB threshold that `stream_large_bodies` streams upstream before the `request` hook fires. Body placeholder substitutions run in the `request` hook and are skipped for such streamed bodies. Requests rejected before injection (ambiguous or binding-escaping paths) get a `403` when the body size is fully known and below the streaming threshold; for streamed or unknown-length bodies the connection is instead dropped without forwarding, because mitmproxy cannot serve a local response while streaming a request body.
+- Credential Proxy: binding match, path/query/header rewrites, and auth header injection run in the `requestheaders` hook, so they apply regardless of request body size — including bodies above the 1 MiB threshold that `stream_large_bodies` streams upstream before the `request` hook fires. Body placeholder substitutions run in the `request` hook and are skipped for such streamed bodies. Requests rejected before injection (ambiguous or binding-escaping paths, an HTTPS SNI that does not name the `Host`) get a `403` when the body size is fully known and below the streaming threshold; for streamed or unknown-length bodies the connection is instead dropped without forwarding, because mitmproxy cannot serve a local response while streaming a request body.
 - Path ambiguity guard (credential-scoped requests only): dot-segments and backslashes are rejected at any percent-decoding depth; encoded slashes (`%2f`, including nested forms) are allowed only when every decoding depth of the path matches the same credential binding. See the Credential Vault guide's [Auth Types and Placeholder Substitutions section](../../../docs/guides/credential-vault.md#auth-types-and-placeholder-substitutions).
 - Redacts credential values from response headers. Response bodies are not rewritten by default.
 
@@ -221,13 +221,13 @@ Under the `dns+nft` sidecar profile, the REDIRECT rewrites an intercepted flow's
 
 Startup flow (high level):
 
-1. Start mitmdump as user `mitmproxy`, listening on `127.0.0.1:<port>`.
+1. Start mitmdump as user `mitmproxy`, listening on `127.0.0.1:<port>` (plus `[::1]:<port>` when IPv6 loopback is available).
 2. Wait until the local listener is reachable.
-3. Apply IPv4 `iptables` redirect rules: except loopback and mitmproxy-owned traffic, redirect outbound `80/443` to mitm port.
+3. Apply transparent redirect rules (`iptables` IPv4 by default, or dual-stack `ip`/`ip6` when `OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft`): except loopback and mitmproxy-owned traffic, redirect outbound `80/443` (plus optional extra ports) to the mitm port.
 
 Limits:
 
-- Currently IPv4 `iptables` only; IPv6 is not automatically handled.
+- Default `iptables` redirect path is IPv4-only (`OPENSANDBOX_EGRESS_REDIRECT_BACKEND=nft` installs both IPv4 and IPv6 redirect tables).
 - Non-Linux environments (for example local macOS runtime) are not supported for transparent mode.
 - Full HTTPS decryption introduces CPU/memory and certificate trust overhead; benchmark before production rollout.
 
@@ -271,8 +271,8 @@ Kubernetes readiness probes that hit `/healthz` will stop routing traffic to the
 When the egress sidecar receives `SIGTERM` or `SIGINT`:
 
 1. The supervisor watcher goroutine exits (context cancelled).
-2. `iptables` transparent redirect rules are removed.
-3. `mitmdump` receives `SIGTERM`; if it does not exit within 5 seconds, `SIGKILL` is sent.
+2. `mitmdump` receives `SIGTERM`; if it does not exit within 5 seconds, `SIGKILL` is sent.
+3. Kernel redirect and `nftables` enforcement rules are intentionally **retained** (fail-closed) so sibling workload containers cannot bypass egress filtering during the Pod termination grace window.
 
 Any `OnExit` callbacks still blocked on the restart channel are unblocked via a dedicated shutdown channel, preventing goroutine leaks.
 

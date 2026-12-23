@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -163,5 +164,38 @@ func TestIdentityCloneConcurrentWithStreamingInitialization(t *testing.T) {
 			}
 		}()
 		wg.Wait()
+	}
+}
+
+func TestFilesWithIdentityWatchesThroughIdentityRoute(t *testing.T) {
+	paths := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"init\",\"path\":\"/workspace\",\"timestamp\":1}\n\n"+
+			"data: {\"type\":\"remove\",\"path\":\"/workspace\",\"timestamp\":2}\n\n")
+	}))
+	defer server.Close()
+	files, err := NewExecdClient(server.URL, "").FilesWithIdentity(1001, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watcher, ok := files.(WatchFilesystem)
+	if !ok {
+		t.Fatal("identity filesystem does not expose watching")
+	}
+	var events []FilesystemEventType
+	err = watcher.WatchFiles(context.Background(), "/workspace", WatchOptions{}, func(event FilesystemEvent) error {
+		events = append(events, event.Type)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []FilesystemEventType{FilesystemEventInit, FilesystemEventRemove}; !reflect.DeepEqual(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
+	}
+	if path := <-paths; path != "/v1/filesystem/1001/2000/files/watch" {
+		t.Errorf("watch path = %s", path)
 	}
 }

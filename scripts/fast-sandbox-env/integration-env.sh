@@ -54,7 +54,7 @@
 # the kind cluster config and the SandboxPool. The verify stages drive the
 # server through the published opensandbox CLI ("osb", built from the
 # checkout by default; OSB_BIN overrides); raw curl remains only for the calls the CLI
-# cannot express (networkpolicy replace PUT, metadata merge-patch, snapshot
+# cannot express (networkpolicy PATCH/DELETE, metadata merge-patch, snapshot
 # re-entry fence, rootfs-only snapshot mode) plus the gateway /ping probes.
 #
 # Usage:
@@ -297,6 +297,12 @@ IDLE_PAUSE="${IDLE_PAUSE:-0}"
 REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 REDIS_RELEASE="idle-pause-redis"
 REDIS_DSN="redis://$REDIS_RELEASE.$OSB_NS.svc.cluster.local:6379/0"
+
+# OSEP-0037 shared-filesystem virtio-blk volumeStore backend lifecycle,
+# per-node HostToContainer mounts, hot-switching (all), and negative admission.
+# shellcheck source=volume-store.sh
+source "$SCRIPT_DIR/volume-store.sh"
+
 # Per-workdir f1.* route-scope signing key: re-applies must keep old routes
 # verifiable.
 SIGNING_KEY_FILE="$WORK/opensandbox-signing-key"
@@ -313,6 +319,7 @@ GATEWAY_URL="http://127.0.0.1:$GATEWAY_HOST_PORT"
 # Applied by the firecracker-runtime readiness loop itself (never manually).
 KVM_NODE_LABEL="sandbox.fast.io/kvm"
 FC_NODE_LABEL="fast-sandbox.io/firecracker-node"
+VOLUME_STORE_READY_LABEL="fast-sandbox.io/volume-store-ready"
 
 INOTIFY_VALUE="${INOTIFY_VALUE:-8192}"
 SYSCTL_BACKUP="$WORK/sysctl-backup"
@@ -1217,6 +1224,34 @@ render_kind_config() { # > $GEN_DIR/kind-cluster.yaml
 	else
 		grep -v '^  # @UBLK_DEV_MOUNT@$' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
+	if [[ "$VOLUME_STORE" == 1 && -z "$VOLUME_STORE_EXISTING_CLAIM" ]]; then
+		if volume_store_uses_per_node_mounts; then
+			local vs_container_root
+			vs_container_root="$(effective_volume_store_kind_container_root)"
+			vol_host_base="${VOLUME_STORE_HOST_PATH%/}" vol_container="$vs_container_root" awk '
+				/^- role: control-plane$/ { role = "control-plane" }
+				/^- role: worker$/ { role = "worker" }
+				/^  # @VOLUME_STORE_MOUNT@$/ {
+					print "  - hostPath: " ENVIRON["vol_host_base"] "/" role
+					print "    containerPath: " ENVIRON["vol_container"]
+					print "    propagation: HostToContainer"
+					next }
+				{ print }
+			' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		else
+			local vs_mount_path
+			vs_mount_path="$(effective_volume_store_mount_path)"
+			vol_host="$VOLUME_STORE_HOST_PATH" vol_container="$vs_mount_path" awk '
+				/^  # @VOLUME_STORE_MOUNT@$/ {
+					print "  - hostPath: " ENVIRON["vol_host"]
+					print "    containerPath: " ENVIRON["vol_container"]
+					next }
+				{ print }
+			' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		fi
+	else
+		grep -v '^  # @VOLUME_STORE_MOUNT@$' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+	fi
 	if [[ "$KIND_SINGLE" == "1" ]]; then
 		# Strip the worker node: cache-only topology, no peer traffic.
 		awk '/^- role: worker/ {exit} {print}' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
@@ -1284,6 +1319,9 @@ kind_up() {
 			create_args+=(--image "$KIND_NODE_IMAGE")
 		else
 			log "creating cluster (pulling kindest/node may take minutes; set KIND_NODE_IMAGE to a mirror if it fails)"
+		fi
+		if [[ "$VOLUME_STORE" == 1 && -z "$VOLUME_STORE_EXISTING_CLAIM" ]]; then
+			sudo_ mkdir -p "$VOLUME_STORE_HOST_PATH"
 		fi
 		kind create cluster --name "$KIND_CLUSTER" \
 			${create_args+"${create_args[@]}"} --config "$kind_config" > "$LOGS_DIR/kind-create.log" 2>&1 || {
@@ -1373,6 +1411,8 @@ resolve_rustfs_endpoint() {
 		-e http_proxy= -e https_proxy= -e all_proxy= \
 		-v "$RC_CONFIG_DIR:/config" "$RC_IMAGE" ls "kind-rustfs/$RUSTFS_BUCKET" >/dev/null 2>&1 \
 		|| die "RustFS authenticated bucket access failed from the kind network at $RUSTFS_ENDPOINT"
+	mkdir -p "$WORK"
+	printf '%s\n' "$RUSTFS_ENDPOINT" > "$WORK/rustfs-endpoint"
 	pass "RustFS reachable from the kind network"
 }
 
@@ -1784,15 +1824,21 @@ CNF
 		--dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
 
-control_plane_up() {
-	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
-	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
-	apply_ns "$NS"
-	fastpath_tls_up
-	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
-		--set fastSandbox.callerAuth.enabled=true
-	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
+apply_fast_sandbox_chart() {
 	# Keep poolSizeGB=2 in sync with the disk=2Gi template builds below.
+	local -a volume_store_helm_args=()
+	if [[ "$VOLUME_STORE" == "1" ]]; then
+		local vs_mount_path vs_runtime_driver
+		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_runtime_driver="$(effective_volume_store_runtime_driver)"
+		volume_store_helm_args=(
+			--set runtime.volumeStore.enabled=true
+			--set runtime.volumeStore.mountPath="$vs_mount_path"
+			--set runtime.volumeStore.driver="$vs_runtime_driver"
+			--set runtime.volumeStore.existingClaim="$VOLUME_STORE_EXISTING_CLAIM"
+			--set "runtime.volumeStore.seedSizes={$VOLUME_STORE_SEED_SIZES}"
+		)
+	fi
 	helm_render fast-sandbox "$OSB_ROOT/manifests/charts/fast-sandbox" "$NS" \
 		"$GEN_DIR/fast-sandbox.yaml" \
 		--set fastpath.callerAuth.enabled=true \
@@ -1811,13 +1857,33 @@ control_plane_up() {
 		--set runtime.overlaybd.poolLow=4 \
 		--set runtime.overlaybd.poolHigh=8 \
 		--set runtime.overlaybd.poolSizeGB=2 \
+		--set controller.resources.requests.cpu=100m \
+		--set controller.resources.requests.memory=128Mi \
+		--set controller.resources.limits.cpu=1 \
+		--set controller.resources.limits.memory=1Gi \
+		--set controller.fastletProxy.resources.requests.cpu=50m \
+		--set controller.fastletProxy.resources.requests.memory=64Mi \
+		--set controller.fastletProxy.resources.limits.cpu=500m \
+		--set controller.fastletProxy.resources.limits.memory=256Mi \
 		--set runtime.resources.agent.requests.cpu=250m \
 		--set runtime.resources.agent.requests.memory=256Mi \
 		--set runtime.resources.janitor.requests.cpu=50m \
 		--set runtime.resources.janitor.requests.memory=64Mi \
 		--set runtime.resources.ublkd.requests.cpu=100m \
-		--set runtime.resources.ublkd.requests.memory=128Mi
+		--set runtime.resources.ublkd.requests.memory=128Mi \
+		"${volume_store_helm_args[@]}"
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
+}
+
+control_plane_up() {
+	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
+	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
+	apply_ns "$NS"
+	fastpath_tls_up
+	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
+		--set fastSandbox.callerAuth.enabled=true
+	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
+	apply_fast_sandbox_chart
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
 		"$IMG_JANITOR" "$IMG_RUNTIME" "$IMG_EGRESS"; do
@@ -1844,6 +1910,14 @@ runtime_node_labeled() { # node -> 0 when the agent applied both labels + condit
 		(.metadata.labels[$kvm] == "true") and
 		([(.status.conditions // [])[]?
 		  | select(.type == "FirecrackerReady" and .status == "True")] | length > 0)
+	' >/dev/null
+}
+
+runtime_node_volume_store_ready() { # node -> 0 when volume-store-ready=true
+	local node="$1"
+	kubectl get node "$node" -o json 2>/dev/null | jq -e \
+		--arg vs "$VOLUME_STORE_READY_LABEL" '
+		(.metadata.labels[$vs] == "true")
 	' >/dev/null
 }
 
@@ -1895,7 +1969,25 @@ runtime_up() {
 		# the NEXT pass, so the wait must span one full recheck cycle.
 		wait_for "node $node labeled + FirecrackerReady" 480 \
 			runtime_node_labeled "$node"
+		if [[ "$VOLUME_STORE" == "1" ]]; then
+			wait_for "node $node labeled $VOLUME_STORE_READY_LABEL=true" 480 \
+				runtime_node_volume_store_ready "$node"
+		fi
 	done
+	if [[ "$VOLUME_STORE" == "1" ]]; then
+		local vs_mount_path vs_active_driver vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
+		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_active_driver="$(effective_volume_store_runtime_driver)"
+		volume_store_uses_per_node_mounts && vs_per_node="1"
+		volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
+		volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
+		printf 'driver=%s\nactiveDriver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\nperNode=%s\nselfHostedNfs4=%s\nselfHostedJuicefs=%s\n' \
+			"$VOLUME_STORE_DRIVER" "$vs_active_driver" "$(effective_volume_store_delivery_mode)" \
+			"$vs_mount_path" "$VOLUME_STORE_HOST_PATH" \
+			"$VOLUME_STORE_EXISTING_CLAIM" "$vs_per_node" "$vs_self_hosted_nfs4" "$vs_self_hosted_juicefs" > "$WORK/volume-store"
+	else
+		rm -f "$WORK/volume-store"
+	fi
 	pass "firecracker-runtime healthy + DART roster=$expected_members + nodes FirecrackerReady"
 }
 
@@ -2826,6 +2918,34 @@ VOLUMES
 	else
 		grep -v '^# @OCI_FASTLET_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
+	# OSEP-0037 volumeStore fragment: opt-in shared-filesystem mount, env vars,
+	# and volume-store-ready nodeSelector on fastlet Pods. When VOLUME_STORE=0,
+	# drop all markers so default pool renders stay byte-identical.
+	if [[ "$VOLUME_STORE" == "1" ]]; then
+		local vs_delivery vs_mount_path vs_runtime_driver vs_env vs_mounts vs_volumes vs_selector
+		vs_delivery="$(effective_volume_store_delivery_mode)"
+		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_runtime_driver="$(effective_volume_store_runtime_driver)"
+		vs_env="$(printf '        - name: FAST_SANDBOX_VOLUME_MOUNT_PATH\n          value: "%s"\n        - name: FAST_SANDBOX_VOLUME_DRIVER\n          value: "%s"\n        - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE\n          value: "%s"' \
+			"$vs_mount_path" "$vs_runtime_driver" "$vs_delivery")"
+		if [[ "$vs_delivery" == "csi-pvc" ]]; then
+			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"' "$vs_mount_path")"
+			vs_volumes="$(printf '      - name: volume-store\n        persistentVolumeClaim:\n          claimName: "%s"' "$VOLUME_STORE_EXISTING_CLAIM")"
+		else
+			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"\n          mountPropagation: HostToContainer' "$vs_mount_path")"
+			vs_volumes="$(printf '      - name: volume-store\n        hostPath:\n          path: "%s"\n          type: DirectoryOrCreate' "$vs_mount_path")"
+		fi
+		vs_selector='        fast-sandbox.io/volume-store-ready: "true"'
+		vs_env="$vs_env" vs_mounts="$vs_mounts" vs_volumes="$vs_volumes" vs_selector="$vs_selector" awk '
+			/^# @VOLUME_STORE_FASTLET_ENV@$/ { printf "%s\n", ENVIRON["vs_env"]; next }
+			/^# @VOLUME_STORE_FASTLET_MOUNTS@$/ { printf "%s\n", ENVIRON["vs_mounts"]; next }
+			/^# @VOLUME_STORE_FASTLET_VOLUMES@$/ { printf "%s\n", ENVIRON["vs_volumes"]; next }
+			/^# @VOLUME_STORE_NODE_SELECTOR@$/ { printf "%s\n", ENVIRON["vs_selector"]; next }
+			{ print }
+		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+	else
+		grep -v '^# @VOLUME_STORE_' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+	fi
 	# Leftover-token guard: match only value positions (key: ...@T@...),
 	# never the header comments that document the tokens themselves.
 	if grep -Eq '^[[:space:]]*[A-Za-z][A-Za-z0-9]*:.*@[A-Z_]+@' "$out"; then
@@ -2972,11 +3092,16 @@ render_server_config() { # > $GEN_DIR/osb-server-config.toml
 		-v fastpath="$FASTPATH_ENDPOINT" -v fsb_ns="$RESOURCE_NS" -v pool="$POOL_NAME" \
 		-v execd="$EXECD" -v execd_init="$EXECD_RUN_AS_INIT" \
 		-v oci_secret="$OCI_REGISTRY_SECRET" -v oci_stack="$OCI_STACK" \
+		-v pci_enabled="$(effective_template_pci_enabled)" \
 		-v mitm_ca="$MITM_CA_SECRET" '
 		{ if ($0 == "# @OCI_PUBLISH_SECRET@") {
 		    # emitted in-place so the key stays inside [kubernetes].
 		    if (oci_stack == "1")
 		      printf "template_oci_publish_secret = \"%s\"\n", oci_secret
+		    next }
+		  if ($0 == "# @TEMPLATE_PCI_ENABLED@") {
+		    if (pci_enabled == "true")
+		      print "template_pci_enabled = true"
 		    next }
 		  gsub(/@SERVER_API_KEY@/, api_key)
 		  gsub(/@SIGNING_KEY@/, signing_key)
@@ -3003,6 +3128,9 @@ execd_image = "@EXECD_IMAGE@"
 # OSEP-0018: bake EXECD_INIT=1 into templates; pinned by the init-mode verify.
 execd_run_as_init = @EXECD_RUN_AS_INIT@
 
+[execd]
+auth_signing_key_file = "/var/run/secrets/opensandbox/execd-signing/keys.json"
+
 [kubernetes]
 # One block for CR reads + fsb settings; sandboxes live in the pool's
 # namespace (poolRef resolves) and get the execd image injected by the server.
@@ -3014,6 +3142,7 @@ fastpath_resource_pool = "@POOL_NAME@"
 fastpath_wait_ready_seconds = 30.0
 template_s3_publish_secret = "sandbox-oss-credentials"
 # @OCI_PUBLISH_SECRET@
+# @TEMPLATE_PCI_ENABLED@
 # OSEP-0022 MITM trust anchor: server-created SandboxTemplates bake
 # spec.egressMitmCertificate from the pinned CA Secret (certificate entry
 # only, never the private key), so the builder installs it into the guest
@@ -3021,6 +3150,17 @@ template_s3_publish_secret = "sandbox-oss-credentials"
 template_mitm_ca_secret = "@MITM_CA_SECRET@"
 template_mitm_ca_secret_key = "ca.crt"
 TOML
+	if [[ "$VOLUME_STORE" == "1" ]]; then
+		# Keep the SQLite template/snapshot catalog on a node-backed hostPath so
+		# volumes-e2e can toggle template_pci_enabled to build a legacy MMIO
+		# template without losing existing PCI templates across the rollout.
+		cat >> "$GEN_DIR/osb-server-config.toml" <<TOML
+
+[store]
+type = "sqlite"
+path = "/var/lib/opensandbox-server/opensandbox.db"
+TOML
+	fi
 	if [[ "$IDLE_PAUSE" == "1" ]]; then
 		# Dotted keys nest the redis sub-table.
 		cat >> "$GEN_DIR/osb-server-config.toml" <<TOML
@@ -3038,11 +3178,19 @@ TOML
 	fi
 }
 
-opensandbox_up() {
-	kind load docker-image "$IMG_SERVER" --name "$KIND_CLUSTER" >/dev/null
-	kind load docker-image "$IMG_INGRESS" --name "$KIND_CLUSTER" >/dev/null
+apply_opensandbox_server() {
 	render_server_config
-	apply_ns "$OSB_NS"
+	local -a server_store_args=()
+	if [[ "$VOLUME_STORE" == "1" ]]; then
+		server_store_args=(
+			--set "server.nodeSelector.kubernetes\\.io/hostname=${KIND_CLUSTER}-control-plane"
+			--set "server.volumes[0].name=server-store"
+			--set "server.volumes[0].hostPath.path=/var/lib/opensandbox-server-store"
+			--set "server.volumes[0].hostPath.type=DirectoryOrCreate"
+			--set "server.volumeMounts[0].name=server-store"
+			--set "server.volumeMounts[0].mountPath=/var/lib/opensandbox-server"
+		)
+	fi
 	# charts/server has the fsb RBAC built in; the config carries the wiring.
 	helm_render opensandbox-server "$OSB_ROOT/manifests/charts/server" "$OSB_NS" \
 		"$GEN_DIR/osb-server.yaml" \
@@ -3055,14 +3203,29 @@ opensandbox_up() {
 		--set server.resources.limits.cpu=1 \
 		--set server.resources.limits.memory=2Gi \
 		--set server.fastpath.caConfigMap="$FASTPATH_CA_CONFIGMAP" \
+		--set server.execdAuth.existingSecret=opensandbox-execd-signing \
 		--set-file configToml="$GEN_DIR/osb-server-config.toml" \
 		--set server.gateway.enabled=true \
 		--set server.gateway.host="$GATEWAY_ADDRESS" \
 		--set server.gateway.gatewayRouteMode=header \
 		--set server.gateway.secureAccess.activeKey=a \
 		--set "server.gateway.secureAccess.keys[0].key_id=a" \
-		--set "server.gateway.secureAccess.keys[0].key=$(osb_signing_key)"
-		kubectl apply -f "$GEN_DIR/osb-server.yaml" >/dev/null
+		--set "server.gateway.secureAccess.keys[0].key=$(osb_signing_key)" \
+		"${server_store_args[@]}"
+	kubectl apply -f "$GEN_DIR/osb-server.yaml" >/dev/null
+}
+
+opensandbox_up() {
+	kind load docker-image "$IMG_SERVER" --name "$KIND_CLUSTER" >/dev/null
+	kind load docker-image "$IMG_INGRESS" --name "$KIND_CLUSTER" >/dev/null
+	apply_ns "$OSB_NS"
+	local execd_keys="$WORK/execd-signing-keys.json"
+	if [[ ! -s "$execd_keys" ]]; then
+		(umask 077; openssl rand -base64 32 | jq -Rsc '{active:"v1",keys:{v1:rtrimstr("\n")}}' > "$execd_keys")
+	fi
+	kubectl -n "$OSB_NS" create secret generic opensandbox-execd-signing \
+		--from-file="keys.json=$execd_keys" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+	apply_opensandbox_server
 	# fast-sandbox provider via FastPath, same signing key as the server.
 	local gateway_idle_args=()
 	if [[ "$IDLE_PAUSE" == "1" ]]; then
@@ -3128,7 +3291,9 @@ node_agent_up() {
 		--set image.tag="$(image_tag "$IMG_NODEAGENT")" \
 		--set 'config.sources[0]=vm-console' \
 		--set config.clusterID="$NODEAGENT_CLUSTER_ID" \
-		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker
+		--set hostPaths.vmConsole=/var/lib/fast-sandbox/firecracker \
+		--set resources.requests.cpu=50m \
+		--set resources.requests.memory=128Mi
 	kubectl apply -f "$GEN_DIR/osb-node-agent.yaml" >/dev/null
 	wait_for "node-agent daemonset ready" 120 \
 		kubectl -n "$OSB_NS" rollout status daemonset/node-agent --timeout=10s
@@ -3136,7 +3301,7 @@ node_agent_up() {
 }
 
 # Raw curl, kept for the calls the CLI cannot express (networkpolicy
-# replace PUT, metadata merge-patch, snapshot re-entry fence).
+# PATCH/DELETE, metadata merge-patch, snapshot re-entry fence).
 server_api() { # method path [json-body]
 	local method="$1" path="$2" body="${3:-}"
 	if [[ -n "$body" ]]; then
@@ -3273,12 +3438,15 @@ verify_one_sandbox() { # <label> <ping-budget-ms> [template-id]
 	log "verify ($label): CR at ping: server=$state raw=${raw:-unreachable}"
 	pass "execd /ping 200 through the signed gateway route (44772)"
 	wait_for "egress policy enforcing (networkPolicy -> egress action binding -> nft)" 120 verify_policy_enforced
-	# Policy UPDATE path (raw PUT: the CLI only has merge-style patches).
-	local put_body
-	put_body="$(jq -n '{defaultAction: "deny", egress: [{action: "allow", target: "github.com"}]}')"
-	server_api PUT "/sandboxes/$VERIFY_ID/networkpolicy" "$put_body" >/dev/null \
-		|| fail "PUT networkpolicy failed for $VERIFY_ID: $(printf '%s' "$put_body" | head -c 200)"
-	wait_for "policy update converged (PUT -> ReplaceActionBindings -> egress)" 120 verify_policy_updated
+	# Policy UPDATE path: merge github.com via PATCH and drop bootstrap targets via DELETE.
+	local patch_body delete_body
+	patch_body='[{"action":"allow","target":"github.com"}]'
+	delete_body='["example.com","*.opensandbox.ai"]'
+	server_api PATCH "/sandboxes/$VERIFY_ID/networkpolicy" "$patch_body" >/dev/null \
+		|| fail "PATCH networkpolicy failed for $VERIFY_ID"
+	server_api DELETE "/sandboxes/$VERIFY_ID/networkpolicy" "$delete_body" >/dev/null \
+		|| fail "DELETE networkpolicy failed for $VERIFY_ID"
+	wait_for "policy update converged (PATCH/DELETE -> egress)" 120 verify_policy_updated
 	# Re-sample the CR state: an early Failed observation may converge late.
 	local state_final
 	state_final="$(osb_api sandbox get "$VERIFY_ID" -o json 2>/dev/null | jq -r '.status.state // empty')"
@@ -3358,7 +3526,7 @@ dump_latency_evidence() (
 			echo "--- fastlet: create phase + Firecracker + action-invoke timing ---"
 			if ! timings="$(kubectl -n "$RESOURCE_NS" logs -l app=sandbox-fastlet -c fastlet \
 				--request-timeout=15s --timestamps --prefix --tail="$log_tail" 2>/dev/null \
-				| grep -E 'fastlet create timing|fastlet action invoke|firecracker oci (cli|prepare) timing|firecracker sandbox created|fsb-vm create timing:' \
+				| grep -E 'fastlet create timing|fastlet action invoke|fastlet action exec (completed|failed|retryable failure|finished)|firecracker oci (cli|prepare) timing|firecracker sandbox created|fsb-vm create timing:' \
 				| grep -F -- "$sandbox_uid")"; then
 				echo "WARNING: fastlet timing logs unavailable or no matching entries"
 			fi
@@ -3570,6 +3738,74 @@ execd_ping_ok() {
 	[[ "$code" == "200" ]]
 }
 
+runtime_token() {
+	osb_api sandbox endpoint "$VERIFY_ID" --port 44772 -o json \
+		| jq -er '.headers["X-EXECD-ACCESS-TOKEN"] | select(type == "string" and length > 0)'
+}
+
+execd_api() { # <path> <token> [curl flags...]
+	local path="$1" token="$2" route
+	shift 2
+	route="$(osb_api sandbox endpoint "$VERIFY_ID" --port 44772 -o json \
+		| jq -er '.headers["OpenSandbox-Ingress-To"] // empty')" || return 1
+	curl -sS -m 45 -H "OpenSandbox-Ingress-To: $route" \
+		-H "X-EXECD-ACCESS-TOKEN: $token" "$@" "$GATEWAY_URL$path"
+}
+
+runtime_auth_verify() { # <expected-token> [rejected-token]
+	local current code
+	current="$(runtime_token)" || fail "endpoint has no execd auth header"
+	[[ "$current" == "$1" ]] || fail "execd token unexpectedly changed"
+	code="$(execd_api /metrics "$1" -o /dev/null -w '%{http_code}')" || fail "authenticated execd request failed"
+	[[ "$code" == 200 ]] || fail "current execd token returned HTTP $code, expected 200"
+	code="$(execd_api /metrics "${2:-invalid-token}" -o /dev/null -w '%{http_code}')" || fail "negative execd request failed"
+	[[ "$code" == 401 ]] || fail "rejected execd token returned HTTP $code, expected 401"
+	code="$(execd_api /metrics "" -o /dev/null -w '%{http_code}')" || fail "unauthenticated execd request failed"
+	[[ "$code" == 401 ]] || fail "missing execd token returned HTTP $code, expected 401"
+	pass "endpoint execd token accepted; stale/invalid and missing tokens rejected"
+}
+
+runtime_env_verify() { # <changed-value> <added-value>
+	local out
+	out="$(osb_api command run "$VERIFY_ID" -- sh -c 'printf "RUNTIME_ENV=%s|%s|%s|%s\n" "$OPENSANDBOX_ID" "$FSB_RUNTIME_KEEP" "$FSB_RUNTIME_CHANGE" "$FSB_RUNTIME_ADD"')" \
+		|| fail "runtime env command failed"
+	printf '%s\n' "$out" | grep -Fxq "RUNTIME_ENV=$VERIFY_ID|inherited|$1|$2" \
+		|| fail "runtime identity or inherited/overridden env mismatch"
+	pass "runtime identity and inherited/overridden env verified"
+}
+
+runtime_state_seed() {
+	osb_api command run "$VERIFY_ID" -- sh -c 'set -eu
+		printf "%s" "$OPENSANDBOX_ID" > /var/tmp/fsb-runtime-state
+		cat /proc/sys/kernel/random/boot_id > /var/tmp/fsb-runtime-boot
+		printf "%s" "$OPENSANDBOX_ID" > /dev/shm/fsb-runtime-state' >/dev/null \
+		|| fail "runtime state setup failed"
+	osb_api command session create "$VERIFY_ID" -o json | jq -er '.session_id | select(type == "string" and length > 0)'
+}
+
+runtime_state_verify() { # <source-id> <full|rootfsOnly> [session-id]
+	local out
+	out="$(osb_api command run "$VERIFY_ID" -- sh -c 'set -eu
+		test "$(cat /var/tmp/fsb-runtime-state)" = "$1"
+		if [ "$2" = full ]; then
+			cmp /proc/sys/kernel/random/boot_id /var/tmp/fsb-runtime-boot
+			test "$(cat /dev/shm/fsb-runtime-state)" = "$1"
+		else
+			test -s /var/tmp/fsb-runtime-boot
+			if cmp -s /proc/sys/kernel/random/boot_id /var/tmp/fsb-runtime-boot; then exit 1; fi
+			test ! -e /dev/shm/fsb-runtime-state
+		fi
+		printf "RUNTIME_STATE_OK\n"' sh "$1" "$2")" || fail "restored runtime state command failed"
+	printf '%s\n' "$out" | grep -Fxq RUNTIME_STATE_OK || fail "restored disk/memory state mismatch"
+	if [[ "$2" == full ]]; then
+		out="$(osb_api command session run "$VERIFY_ID" "$3" -- sh -c \
+			'test "$OPENSANDBOX_ID" = "$1" && printf "RUNTIME_SESSION_OK\n"' sh "$1")" \
+			|| fail "restored session or its original environment was lost"
+		printf '%s\n' "$out" | grep -Fxq RUNTIME_SESSION_OK || fail "restored session environment mismatch"
+	fi
+	pass "runtime state matches $2 semantics"
+}
+
 sandbox_state_is() { # <state>
 	[[ "$(osb_api sandbox get "$VERIFY_ID" -o json 2>/dev/null | jq -r '.status.state // empty')" == "$1" ]]
 }
@@ -3589,6 +3825,7 @@ pause_resume_verify() {
 	log "verify (pause): creating a sandbox via the opensandbox CLI (templateId=$template_id)"
 	t0="$(now_ms)"
 	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
 		--metadata origin=fast-sandbox-env-pause --skip-health-check -o json 2>/dev/null)" \
 		|| fail "osb sandbox create failed against $SERVER_URL"
 	VERIFY_ID="$(printf '%s' "$created" | jq -r '.id')"
@@ -3598,6 +3835,10 @@ pause_resume_verify() {
 	log "verify (pause): $VERIFY_ID create->Running $(( (t1 - t0) / 1000000 ))ms"
 
 	wait_for "pre-pause execd /ping 200 through the gateway" 100 execd_ping_ok
+	local original_token original_session
+	original_token="$(runtime_token)" || fail "pre-pause endpoint has no execd token"
+	runtime_auth_verify "$original_token"
+	original_session="$(runtime_state_seed)" || fail "pre-pause runtime state setup failed"
 
 	log "verify (pause): osb sandbox pause $VERIFY_ID"
 	osb_api sandbox pause "$VERIFY_ID" >/dev/null 2>&1 \
@@ -3620,6 +3861,8 @@ pause_resume_verify() {
 	t3="$(now_ms)"
 	log "verify (pause): $VERIFY_ID resume->Running (checkpoint restored) $(( (t3 - t2) / 1000000 ))ms"
 	wait_for "post-resume execd /ping 200 through a fresh route" 100 execd_ping_ok
+	runtime_auth_verify "$original_token"
+	runtime_state_verify "$VERIFY_ID" full "$original_session"
 	pass "pause/resume round-trip timings: pause->Paused $(( (t2 - t1) / 1000000 ))ms, resume->Running $(( (t3 - t2) / 1000000 ))ms (opensandbox CLI -> FastPath -> artifact store)"
 
 	osb_api sandbox kill "$VERIFY_ID" >/dev/null 2>&1 \
@@ -3676,6 +3919,7 @@ init_mode_verify() { # [template-id]
 
 	log "verify (init-mode): creating a sandbox via the opensandbox CLI (templateId=$template_id)"
 	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
 		--metadata origin=fast-sandbox-env-init-mode -o json 2>/dev/null)" \
 		|| fail "osb sandbox create failed against $SERVER_URL"
 	VERIFY_ID="$(printf '%s' "$created" | jq -r '.id')"
@@ -3741,7 +3985,7 @@ init_mode_verify() { # [template-id]
 
 	# Check the command result before parsing the capabilities payload.
 	local hardening_line capabilities_out
-	capabilities_out="$(guest_out curl -fsS http://127.0.0.1:44772/v1/isolated/capabilities 2>/dev/null)" \
+	capabilities_out="$(execd_api /v1/isolated/capabilities "$(runtime_token)" --fail 2>"$LOGS_DIR/init-mode-cmd.err")" \
 		|| fail "init-mode: capabilities probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	hardening_line="$(printf '%s' "$capabilities_out" | while IFS= read -r line || [[ -n "$line" ]]; do
 		printf '%s' "$line" | jq -ce '.hardening // empty' 2>/dev/null && break
@@ -4353,8 +4597,10 @@ idle_pause_verify() {
 	idle_wake_wait "pre-redis-down wake"
 	t0="$(now_ms)"
 	kubectl -n "$OSB_NS" scale deploy/idle-pause-redis --replicas=0 >/dev/null
+	# X + 3 sweeps (5s each): a healthy auto-pause lands at ~X + 1 sweep +
+	# checkpoint, so a Redis-down pause would show up well inside this window.
 	while sandbox_running; do
-		(( $(now_ms) - t0 >= 90000000000 )) && break
+		(( $(now_ms) - t0 >= (x + 15) * 1000000000 )) && break
 		sleep 5
 	done
 	sandbox_running || fail "sandbox paused while Redis was scaled down"
@@ -4420,10 +4666,12 @@ snapshot_verify() {
 	local created out source_id snapshot_id snapshot_id2 restore_id reentry_out reentry_code create_state
 	local t0 t1 t2 t3 t4
 	t0="$(now_ms)"
-	log "verify (snapshot): creating the source sandbox via the opensandbox CLI (templateId=$template_id)"
-	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
-		--metadata origin=fast-sandbox-env-snapshot --skip-health-check -o json 2>/dev/null)" \
-		|| fail "osb sandbox create failed against $SERVER_URL"
+	local source_token source_session restore_token
+	log "verify (snapshot): creating the source sandbox with runtime env (templateId=$template_id)"
+	# The released CLI still rejects --template combined with --env.
+	created="$(server_api POST /sandboxes "$(jq -nc --arg template "$template_id" \
+		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-snapshot"},extensions:{"bootstrap.execd.runtime-init":"enable"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
+		|| fail "snapshot source create failed against $SERVER_URL"
 	source_id="$(printf '%s' "$created" | jq -r '.id')"
 	[[ -n "$source_id" && "$source_id" != "null" ]] || fail "create response carried no id"
 	VERIFY_ID="$source_id"
@@ -4431,6 +4679,10 @@ snapshot_verify() {
 	wait_for "pre-snapshot execd /ping 200 through the gateway" 100 execd_ping_ok
 	t1="$(now_ms)"
 	log "verify (snapshot): source sandbox $source_id create->Running $(( (t1 - t0) / 1000000 ))ms"
+	source_token="$(runtime_token)" || fail "source endpoint has no execd token"
+	runtime_auth_verify "$source_token"
+	runtime_env_verify source ""
+	source_session="$(runtime_state_seed)" || fail "source runtime state setup failed"
 
 	# 1. Snapshot create returns Creating; the row converges from the
 	# SandboxSnapshot CR via the server watcher.
@@ -4530,6 +4782,8 @@ snapshot_verify() {
 	log "verify (snapshot): osb sandbox create --snapshot-id $SNAPSHOT_ID (pool profile restated)"
 	t3="$(now_ms)"
 	restored="$(osb_api sandbox create --snapshot-id "$SNAPSHOT_ID" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
+		--env FSB_RUNTIME_CHANGE=restored --env FSB_RUNTIME_ADD=added \
 		--resource cpu=1 --resource memory=512Mi --resource pids=128 \
 		--skip-health-check -o json 2>/dev/null)" \
 		|| fail "osb sandbox create (snapshotId=$SNAPSHOT_ID) failed"
@@ -4541,6 +4795,12 @@ snapshot_verify() {
 	wait_for "restored execd /ping 200 through the gateway" 300 execd_ping_ok
 	log "verify (snapshot): restored $restore_id create->Running $(( (t4 - t3) / 1000000 ))ms"
 	pass "snapshot: restore -> sandbox boots the published artifact set -> execd /ping OK"
+	[[ "$restore_id" != "$source_id" ]] || fail "snapshot restore reused the source sandbox ID"
+	restore_token="$(runtime_token)" || fail "restored endpoint has no execd token"
+	[[ "$restore_token" != "$source_token" ]] || fail "snapshot restore reused the source token"
+	runtime_auth_verify "$restore_token" "$source_token"
+	runtime_env_verify restored added
+	runtime_state_verify "$source_id" full "$source_session"
 
 	# 7. Cleanup; the server forwards artifact deletion per snapshot row.
 	osb_api sandbox kill "$restore_id" >/dev/null 2>&1 \
@@ -4646,16 +4906,21 @@ rootfs_only_verify() {
 	local created out source_id snapshot_id restore_id cr t0 t1 t2 t3
 	t0="$(now_ms)"
 
-	log "verify (rootfs-only): creating the source sandbox via the opensandbox CLI (templateId=$template_id)"
-	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
-		--metadata origin=fast-sandbox-env-rootfs-only --skip-health-check -o json 2>/dev/null)" \
-		|| fail "osb sandbox create failed against $SERVER_URL"
+	local source_token restore_token restore_session
+	log "verify (rootfs-only): creating the source sandbox with runtime env (templateId=$template_id)"
+	created="$(server_api POST /sandboxes "$(jq -nc --arg template "$template_id" \
+		'{templateId:$template,timeout:3600,metadata:{origin:"fast-sandbox-env-rootfs-only"},extensions:{"bootstrap.execd.runtime-init":"enable"},env:{FSB_RUNTIME_KEEP:"inherited",FSB_RUNTIME_CHANGE:"source"}}')")" \
+		|| fail "rootfs-only source create failed against $SERVER_URL"
 	source_id="$(printf '%s' "$created" | jq -r '.id')"
 	[[ -n "$source_id" && "$source_id" != "null" ]] || fail "create response carried no id"
 	VERIFY_ID="$source_id"
 	rootfs_log_id="$source_id"
 	wait_for "rootfs-only source sandbox Running" 300 sandbox_running
 	wait_for "pre-snapshot execd /ping 200 through the gateway" 100 execd_ping_ok
+	source_token="$(runtime_token)" || fail "source endpoint has no execd token"
+	runtime_auth_verify "$source_token"
+	runtime_env_verify source ""
+	runtime_state_seed >/dev/null || fail "source runtime state setup failed"
 	if [[ "$restore_profile" == memory-only ]]; then
 		[[ "$(ra_leaf_read "$source_id" cpu.max)" == "200000 100000" ]] || fail "expected a 2 CPU source"
 		guest_out sh -c 'printf "%s\n" "$1" > /var/tmp/rootfs-override-marker' sh "$source_id" >/dev/null || fail "write source marker"
@@ -4713,10 +4978,12 @@ rootfs_only_verify() {
 	local restored
 	if [[ "$restore_profile" == memory-only ]]; then
 		local body
-		body="$(jq -nc --arg snapshot "$snapshot_id" '{snapshotId:$snapshot,timeout:3600,resourceLimits:{memory:"768Mi"}}')"
+		body="$(jq -nc --arg snapshot "$snapshot_id" '{snapshotId:$snapshot,timeout:3600,resourceLimits:{memory:"768Mi"},extensions:{"bootstrap.execd.runtime-init":"enable"},env:{FSB_RUNTIME_CHANGE:"restored",FSB_RUNTIME_ADD:"added"}}')"
 		restored="$(server_api POST /sandboxes "$body")" || fail "memory-only restore of $snapshot_id failed"
 	else
 		restored="$(osb_api sandbox create --snapshot-id "$snapshot_id" --timeout 1h \
+			--extension bootstrap.execd.runtime-init=enable \
+			--env FSB_RUNTIME_CHANGE=restored --env FSB_RUNTIME_ADD=added \
 			--inherit-snapshot-resources \
 			--skip-health-check -o json 2>/dev/null)" \
 			|| fail "osb sandbox create (snapshotId=$snapshot_id) failed"
@@ -4758,6 +5025,13 @@ rootfs_only_verify() {
 		done
 	fi
 	pass "rootfs-only restore: sandbox cold-booted from the artifact (Running + /ping)"
+	[[ "$restore_id" != "$source_id" ]] || fail "rootfs-only restore reused the source sandbox ID"
+	restore_token="$(runtime_token)" || fail "restored endpoint has no execd token"
+	[[ "$restore_token" != "$source_token" ]] || fail "rootfs-only restore reused the source token"
+	runtime_auth_verify "$restore_token" "$source_token"
+	runtime_env_verify restored added
+	runtime_state_verify "$source_id" rootfsOnly
+	restore_session="$(runtime_state_seed)" || fail "pre-pause runtime state setup failed"
 	dump_latency_evidence "$restore_id" "$rootfs_log_label cold boot" || true
 
 	# One pause/resume round on the cold-booted descendant: PauseSandbox is
@@ -4772,9 +5046,22 @@ rootfs_only_verify() {
 	fi
 	# Durability, not scheme: an OCI-backed sandbox publishes even a Full
 	# pause checkpoint through publishOCISnapshot() (oci:// ref); the native
-	# store would be s3://. Both mean the checkpoint is durable.
-	local checkpoint_ref
-	checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null)"
+	# store would be s3://. Server reports Paused during background OCI
+	# Publishing (oci-provisional:// ref), so poll until remote publication
+	# commits the durable manifestRef.
+	local checkpoint_ref checkpoint_attempt=0
+	while :; do
+		checkpoint_ref="$(kubectl_get "sandbox/$restore_id" '{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
+		if [[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]]; then
+			break
+		fi
+		if [[ "$checkpoint_ref" != "oci-provisional://"* && -n "$checkpoint_ref" ]]; then
+			break
+		fi
+		checkpoint_attempt=$((checkpoint_attempt + 1))
+		(( checkpoint_attempt >= 120 )) && break
+		sleep 1
+	done
 	[[ "$checkpoint_ref" == "s3://"* || "$checkpoint_ref" == "oci://"* ]] \
 		|| fail "pause of the cold-booted sandbox recorded no durable checkpoint (manifestRef: ${checkpoint_ref:-<none>})"
 	pass "pause on the cold-booted descendant: full checkpoint durable, route released"
@@ -4783,6 +5070,9 @@ rootfs_only_verify() {
 	wait_for "cold-booted sandbox Running again (checkpoint restored)" 240 sandbox_running
 	wait_for "resumed sandbox execd /ping 200 through a fresh route" 100 execd_ping_ok
 	pass "resume on the cold-booted descendant: Running + /ping (full checkpoint restored)"
+	runtime_auth_verify "$restore_token" "$source_token"
+	runtime_env_verify restored added
+	runtime_state_verify "$restore_id" full "$restore_session"
 
 	# Cleanup: restored + source sandboxes, then the snapshot row.
 	osb_api sandbox kill "$restore_id" >/dev/null 2>&1 \
@@ -4841,6 +5131,7 @@ sdk_e2e() {
 	for index in "${!template_ids[@]}"; do
 		export OPENSANDBOX_TEST_FSB_TEMPLATE_ID="${template_ids[$index]}"
 		export OPENSANDBOX_TEST_FSB_TEMPLATE_ORIGIN="${template_origins[$index]}"
+		export OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL="${OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL:-$POOL_NAME}"
 		log "sdk e2e: template=${template_ids[$index]} (origin=${template_origins[$index]}) server=$SERVER_URL -> tests/python/tests/test_fsb_e2e.py"
 		uv run pytest tests/test_fsb_e2e.py
 	done
@@ -4875,6 +5166,186 @@ idle_e2e() {
 	log "sdk e2e (idle-pause): template=$template_id server=$SERVER_URL rounds=$OPENSANDBOX_TEST_IDLE_ROUNDS -> tests/python/tests/test_fsb_idle_pause_e2e.py"
 	cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
 	uv run pytest tests/test_fsb_idle_pause_e2e.py
+}
+
+_reconfigure_server_pci_mode() { # <true|false>
+	local target="$1"
+	TEMPLATE_PCI_ENABLED="$target" apply_opensandbox_server
+	kubectl -n "$OSB_NS" rollout restart deploy/opensandbox-server >/dev/null
+	wait_for "opensandbox-server rollout (template_pci_enabled=$target)" 180 \
+		kubectl -n "$OSB_NS" rollout status deploy/opensandbox-server --timeout=10s
+	wait_for "server /health on 127.0.0.1:$SERVER_HOST_PORT" 60 \
+		curl -fsS -m 5 "$SERVER_URL/health"
+}
+
+ensure_legacy_mmio_template() {
+	local legacy_id_file="$WORK/legacy-mmio-template-id"
+	local existing_id=""
+	existing_id="$(cat "$legacy_id_file" 2>/dev/null || true)"
+	if [[ -n "$existing_id" ]]; then
+		local phase
+		phase="$(osb_api template get "$existing_id" -o json 2>/dev/null | jq -r '.status.phase // empty' || true)"
+		if [[ "$phase" == "Succeeded" ]]; then
+			LEGACY_MMIO_TEMPLATE_ID="$existing_id"
+			log "volumes-e2e: reusing Succeeded legacy MMIO template $LEGACY_MMIO_TEMPLATE_ID"
+			return 0
+		fi
+	fi
+	local saved_pci_effective
+	saved_pci_effective="$(effective_template_pci_enabled)"
+	log "volumes-e2e: building legacy MMIO native template (temporarily toggling template_pci_enabled=false)"
+	_reconfigure_server_pci_mode false
+	local created create_err="$WORK/legacy-mmio-create.err"
+	local -a tmpl_args=(
+		template create
+		--image "$SBX_IMAGE"
+		--publish "s3://$RUSTFS_BUCKET/publish"
+		--format native
+		--resource cpu=1 --resource memory=512Mi --resource disk=2Gi
+		--warmup-seconds 15
+		--metadata origin=fast-sandbox-env-legacy-mmio
+	)
+	if ! created="$(osb_api "${tmpl_args[@]}" -o json 2>"$create_err")"; then
+		_reconfigure_server_pci_mode "$saved_pci_effective" || true
+		fail "legacy MMIO template create failed against $SERVER_URL: $(head -c 400 "$create_err")"
+	fi
+	_reconfigure_server_pci_mode "$saved_pci_effective"
+	LEGACY_MMIO_TEMPLATE_ID="$(printf '%s' "$created" | jq -r '.template_id')"
+	[[ -n "$LEGACY_MMIO_TEMPLATE_ID" && "$LEGACY_MMIO_TEMPLATE_ID" != "null" ]] \
+		|| fail "legacy MMIO template create carried no templateId"
+	printf '%s' "$LEGACY_MMIO_TEMPLATE_ID" > "$legacy_id_file"
+	local attempts=0 phase
+	while true; do
+		phase="$(osb_api template get "$LEGACY_MMIO_TEMPLATE_ID" -o json 2>/dev/null | jq -r '.status.phase // empty' || true)"
+		[[ "$phase" == "Succeeded" ]] && break
+		if [[ "$phase" == "Failed" ]]; then
+			failure_dump "legacy-mmio-template-failed"
+			fail "legacy MMIO template $LEGACY_MMIO_TEMPLATE_ID entered Failed"
+		fi
+		attempts=$((attempts + 1))
+		[[ "$attempts" -ge 300 ]] && { failure_dump "legacy-mmio-template-timeout"; fail "legacy MMIO template not Succeeded after 300 attempts"; }
+		sleep 2
+	done
+	local pci_ann
+	pci_ann="$(kubectl -n "$RESOURCE_NS" get sandboxtemplate "$LEGACY_MMIO_TEMPLATE_ID" \
+		-o jsonpath='{.metadata.annotations.sandbox\.fast\.io/pci-enabled}' 2>/dev/null || true)"
+	[[ "$pci_ann" != "true" ]] \
+		|| fail "legacy MMIO template $LEGACY_MMIO_TEMPLATE_ID unexpectedly carries sandbox.fast.io/pci-enabled=true"
+	pass "legacy MMIO SandboxTemplate Succeeded ($LEGACY_MMIO_TEMPLATE_ID)"
+}
+
+volumes_e2e() {
+	if [[ "$VOLUME_STORE" != "1" && ! -f "$WORK/volume-store" ]]; then
+		die "volumes-e2e requires the volumeStore profile (VOLUME_STORE=1 up)"
+	fi
+	VOLUME_STORE="1"
+	kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" >/dev/null \
+		|| die "cluster $KIND_CLUSTER is not up (run up first)"
+	curl -fsS -m 5 "$SERVER_URL/health" >/dev/null 2>&1 \
+		|| die "server $SERVER_URL is not reachable (run up first)"
+	command -v uv >/dev/null 2>&1 \
+		|| die "uv is required on PATH (https://docs.astral.sh/uv/ — curl -LsSf https://astral.sh/uv/install.sh | sh)"
+	[[ -n "$OSB_BIN" ]] || OSB_BIN="$OSB_VENV/bin/osb"
+	[[ -x "$OSB_BIN" ]] || die "osb not found at $OSB_BIN (run up first, or set OSB_BIN)"
+
+	# Restore persisted volume-store metadata from `up` when env vars were not re-exported.
+	local vs_driver="$VOLUME_STORE_DRIVER" vs_delivery vs_host_path="$VOLUME_STORE_HOST_PATH"
+	local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
+	vs_delivery="$(effective_volume_store_delivery_mode)"
+	vs_mount_path="$(effective_volume_store_mount_path)"
+	volume_store_uses_per_node_mounts && vs_per_node="1"
+	volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
+	volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
+	if [[ -f "$WORK/volume-store" ]]; then
+		vs_driver="$(sed -n 's/^driver=//p' "$WORK/volume-store")"
+		vs_delivery="$(sed -n 's/^delivery=//p' "$WORK/volume-store")"
+		vs_host_path="$(sed -n 's/^hostPath=//p' "$WORK/volume-store")"
+		vs_mount_path="$(sed -n 's/^mountPath=//p' "$WORK/volume-store")"
+		vs_per_node="$(sed -n 's/^perNode=//p' "$WORK/volume-store")"
+		vs_self_hosted_nfs4="$(sed -n 's/^selfHostedNfs4=//p' "$WORK/volume-store")"
+		vs_self_hosted_juicefs="$(sed -n 's/^selfHostedJuicefs=//p' "$WORK/volume-store")"
+	fi
+	VOLUME_STORE_DRIVER="$vs_driver"
+	VOLUME_STORE_HOST_PATH="$vs_host_path"
+	if [[ -n "$vs_mount_path" ]]; then
+		VOLUME_STORE_MOUNT_PATH="$vs_mount_path"
+		VOLUME_STORE_MOUNT_PATH_EXPLICIT="$vs_mount_path"
+	fi
+	[[ "$vs_per_node" == "1" ]] && VOLUME_STORE_PER_NODE_MOUNT="1"
+
+	local native_template_id oci_template_id=""
+	native_template_id="$(cat "$WORK/template-id" 2>/dev/null || true)"
+	[[ -n "$native_template_id" ]] \
+		|| die "no native template id at $WORK/template-id (run VOLUME_STORE=1 up first)"
+	TEMPLATE_ID="$native_template_id"
+	local native_pci_ann
+	native_pci_ann="$(kubectl -n "$RESOURCE_NS" get sandboxtemplate "$native_template_id" \
+		-o jsonpath='{.metadata.annotations.sandbox\.fast\.io/pci-enabled}' 2>/dev/null || true)"
+	[[ "$native_pci_ann" == "true" ]] \
+		|| die "native template $native_template_id lacks sandbox.fast.io/pci-enabled=true (run VOLUME_STORE=1 up)"
+
+	if [[ "$OCI_STACK" == "1" ]]; then
+		oci_template_id="$(cat "$WORK/overlaybd-template-id" 2>/dev/null || true)"
+		if [[ -z "$oci_template_id" ]]; then
+			log "volumes-e2e: building PCI overlaybd template (not cached yet)"
+			template_up_overlaybd
+			oci_template_id="$OCI_TEMPLATE_ID"
+		fi
+		local oci_pci_ann
+		oci_pci_ann="$(kubectl -n "$RESOURCE_NS" get sandboxtemplate "$oci_template_id" \
+			-o jsonpath='{.metadata.annotations.sandbox\.fast\.io/pci-enabled}' 2>/dev/null || true)"
+		[[ "$oci_pci_ann" == "true" ]] \
+			|| die "overlaybd template $oci_template_id lacks sandbox.fast.io/pci-enabled=true"
+	fi
+
+	LEGACY_MMIO_TEMPLATE_ID=""
+	ensure_legacy_mmio_template
+
+	local node_count multinode="0"
+	node_count="$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d ' ')"
+	if [[ "${node_count:-0}" -ge 2 && "$vs_driver" != "posix" ]]; then
+		# Real cross-node checks only apply to genuinely shared filesystems (nfs4/juicefs/cephfs);
+		# Kind nodes bind-mounting the same local posix directory stay single-host Tier 1.
+		multinode="1"
+	fi
+
+	local e2fsck_store_path="$vs_host_path"
+	if [[ "$vs_per_node" == "1" ]]; then
+		e2fsck_store_path="$(volume_store_nfs4_node_mountpoint control-plane)"
+	fi
+
+	export OPENSANDBOX_TEST_DOMAIN="127.0.0.1:$SERVER_HOST_PORT"
+	export OPENSANDBOX_TEST_PROTOCOL="http"
+	export OPENSANDBOX_TEST_API_KEY="$SERVER_API_KEY"
+	export OPENSANDBOX_TEST_FSB_VOLUMES="1"
+	export OPENSANDBOX_TEST_FSB_VOLUME_NATIVE_TEMPLATE_ID="$native_template_id"
+	export OPENSANDBOX_TEST_FSB_VOLUME_OVERLAYBD_TEMPLATE_ID="$oci_template_id"
+	export OPENSANDBOX_TEST_FSB_VOLUME_LEGACY_TEMPLATE_ID="$LEGACY_MMIO_TEMPLATE_ID"
+	export OPENSANDBOX_TEST_FSB_VOLUME_BACKEND="${vs_driver:-auto}"
+	export OPENSANDBOX_TEST_FSB_VOLUME_DELIVERY="${vs_delivery:-hostpath}"
+	export OPENSANDBOX_TEST_FSB_VOLUME_MULTINODE="$multinode"
+	export OPENSANDBOX_TEST_FSB_VOLUME_KUBE_NS="$RESOURCE_NS"
+	export OPENSANDBOX_TEST_FSB_VOLUME_POOL="$POOL_NAME"
+	if [[ "$vs_delivery" == "hostpath" && -d "$e2fsck_store_path" ]]; then
+		export OPENSANDBOX_TEST_FSB_VOLUME_STORE_PATH="$e2fsck_store_path"
+	fi
+
+	if [[ "$vs_driver" == "all" ]]; then
+		run_volumes_e2e_all_matrix "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
+	if [[ "$vs_self_hosted_nfs4" == "1" ]]; then
+		run_volumes_e2e_nfs4_matrix "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
+	if [[ "$vs_self_hosted_juicefs" == "1" ]]; then
+		run_volumes_e2e_juicefs "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
+
+	log "sdk e2e (volumes): native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID backend=$OPENSANDBOX_TEST_FSB_VOLUME_BACKEND multinode=$multinode -> tests/python/tests/test_fsb_volumes_e2e.py"
+	cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
+	uv run pytest tests/test_fsb_volumes_e2e.py
 }
 
 # --- verify actions (native / overlaybd) --------------------------------------
@@ -4952,7 +5423,11 @@ verify_native() {
 	run_stage "end-to-end verify (API create -> gateway -> execd /ping)" opensandbox_verify "$TEMPLATE_ID" 3
 	# Lives in verify/network-security-rules.sh (the split copy this stage executes).
 	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
-	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	# Credential-bound interception is egress-layer and storage-independent:
+	# verify_overlaybd proves it once; only OCI_STACK=0 stacks need it here.
+	if [[ "$OCI_STACK" != "1" ]]; then
+		credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	fi
 	# Rootfs-only verify (FSEP-0001) on the native lane, default-on: the
 	# pinned fast-sandbox derives qualification from the deployment (managed
 	# VMM directory + the standard StateRoot this env renders), the fastlet
@@ -5543,6 +6018,10 @@ down() {
 	fi
 	[[ -z "$(kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" || true)" ]] \
 		|| fail "kind cluster $KIND_CLUSTER still exists after delete"
+	# Unmount host volumeStore mounts (especially JuiceFS FUSE) before stopping
+	# RustFS so FUSE daemons flush and exit cleanly without retrying against a
+	# dead S3 backend.
+	volume_store_down
 	docker rm -f "$RUSTFS_CONTAINER" >/dev/null 2>&1 || true
 	[[ -z "$(docker ps -a --filter "name=$RUSTFS_CONTAINER" --format '{{.Names}}' || true)" ]] \
 		|| fail "RustFS container still present"
@@ -5560,13 +6039,14 @@ down() {
 	# Server/gateway die with the cluster; only the signing key outlives it.
 	rm -f "$WORK/agent-registry.json" "$SIGNING_KEY_FILE"
 	rm -rf "$GEN_DIR" "$FSB_GEN_DIR"
-	# A stale profile marker would let idle-e2e run against a stack whose
-	# Redis/sweeper are gone.
-	rm -f "$WORK/idle-pause"
-	# Same stale-marker risk: sdk-e2e, idle-e2e, hardening, and
+	# A stale profile marker would let idle-e2e or volumes-e2e run against a
+	# stack whose Redis/sweeper or volumeStore are gone.
+	rm -f "$WORK/idle-pause" "$WORK/volume-store" "$WORK/rustfs-endpoint"
+	# Same stale-marker risk: sdk-e2e, idle-e2e, volumes-e2e, hardening, and
 	# verify-resourceaware read template ID caches under $WORK that only stay
 	# valid for the cluster that built them.
 	rm -f "$WORK/template-id" "$WORK/overlaybd-template-id" \
+		"$WORK/legacy-mmio-template-id" \
 		"$WORK/hardening-template-id" "$WORK/hardening-template-fp" \
 		"$WORK"/ra-template-*.id
 	# RustFS data is owned by UID/GID 10001; leftovers pollute the host and
@@ -5610,7 +6090,7 @@ down() {
 
 usage() {
 	cat <<'EOF'
-usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|verify-resourceaware|verify-credential-bound|bench-credential-bound|down|status|pool|sdk-e2e|idle-e2e}
+usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|verify-resourceaware|verify-credential-bound|bench-credential-bound|down|status|pool|sdk-e2e|idle-e2e|volumes-e2e}
 
   up       initialize the environment: fast-sandbox@pinned-commit images,
            two-node kind cluster (KVM), RustFS, control plane, firecracker
@@ -5659,6 +6139,12 @@ usage: integration-env.sh [--auto-clean] {up|verify-native|verify-overlaybd|veri
   idle-e2e run the OSEP-0024 idle-pause/wake SDK suite
            (tests/python/tests/test_fsb_idle_pause_e2e.py); requires an
            `up` with IDLE_PAUSE=1 and uv on PATH.
+  volumes-e2e
+           run the OSEP-0037 virtio-blk volumes SDK acceptance suite
+           (tests/python/tests/test_fsb_volumes_e2e.py); requires an `up`
+           with VOLUME_STORE=1 and uv on PATH. Builds the legacy MMIO
+           template on demand if absent and caches it at
+           $WORK/legacy-mmio-template-id.
   down     teardown: kind cluster + RustFS + sysctl + XFS StateRoot + caches
 
   --auto-clean  on up failure, run down automatically before dumping logs
@@ -5688,7 +6174,7 @@ EOF
 for arg in "$@"; do
 	case "$arg" in
 		--auto-clean) AUTO_CLEAN=1 ;;
-		up|down|status|pool|sdk-e2e|idle-e2e|verify-native|verify-overlaybd|verify-resourceaware|bench-credential-bound|verify-egress-mode|verify-credential-bound) ACTION="$arg" ;;
+		up|down|status|pool|sdk-e2e|idle-e2e|volumes-e2e|verify-native|verify-overlaybd|verify-resourceaware|bench-credential-bound|verify-egress-mode|verify-credential-bound) ACTION="$arg" ;;
 		*) usage ;;
 	esac
 done
@@ -5733,9 +6219,13 @@ case "$ACTION" in
 		run_stage "ublk registration check" ublk_module_up
 		run_stage "build images (fast-sandbox + OpenSandbox)" build_images
 		run_stage "XFS StateRoot (reflink)" stateroot_xfs_up
+		run_stage "volumeStore mount (OSEP-0037)" volume_store_up
 		run_stage "render kind config" render_kind_config
 		run_stage "kind cluster (KVM passthrough + labels)" kind_up
 		run_stage "RustFS + bucket" rustfs_up
+		if volume_store_juicefs_is_self_hosted; then
+			run_stage "volumeStore JuiceFS CE dual-instance (OSEP-0037)" volume_store_juicefs_up
+		fi
 		run_stage "RustFS endpoint (kind network)" resolve_rustfs_endpoint
 		run_stage "OCI registry (in-cluster, TLS)" registry_up
 		run_stage "CRDs + control plane" control_plane_up
@@ -5787,6 +6277,16 @@ case "$ACTION" in
 			|| die "cluster $KIND_CLUSTER is not up (run up first)"
 		trap 'on_error idle-e2e' ERR
 		idle_e2e
+		trap - ERR
+		;;
+	volumes-e2e)
+		reap_active_run
+		register_active_run volumes-e2e
+		trap 'clear_active_run' EXIT
+		kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" >/dev/null \
+			|| die "cluster $KIND_CLUSTER is not up (run up first)"
+		trap 'on_error volumes-e2e' ERR
+		volumes_e2e
 		trap - ERR
 		;;
 	verify-native)

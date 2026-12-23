@@ -54,7 +54,10 @@ def test_sync_get_sandbox_endpoint_logs_warning_and_not_error_on_failure(
 def test_sync_resume_sandbox_logs_warning_and_not_error_on_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    def _boom(*, client, sandbox_id):
+    def _boom(*, client, sandbox_id, body):
+        from opensandbox.api.lifecycle.types import UNSET
+
+        assert body is UNSET
         raise RuntimeError("resume exploded")
 
     monkeypatch.setattr(

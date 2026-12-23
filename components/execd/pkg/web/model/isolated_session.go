@@ -188,7 +188,7 @@ func (r *CreateIsolatedSessionRequest) EffectiveOverlays() []OverlaySpec {
 type IsolatedRunRequest struct {
 	Code           string            `json:"code" validate:"required"`
 	Envs           map[string]string `json:"envs,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" validate:"omitempty,gte=0"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty" validate:"omitempty,gte=0,lte=9223372036"` // at most what a time.Duration holds
 	Background     bool              `json:"background,omitempty"`
 }
 

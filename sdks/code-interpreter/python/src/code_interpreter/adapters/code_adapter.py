@@ -41,11 +41,12 @@ from opensandbox.adapters.converter.response_handler import (
     handle_api_error,
     require_parsed,
 )
+from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.sandboxes import SandboxEndpoint
-from opensandbox.transport import streaming_transport
+from opensandbox.transport import sse_timeout, streaming_transport
 
 from code_interpreter.adapters.converter.code_execution_converter import (
     CodeExecutionConverter,
@@ -142,12 +143,7 @@ class CodesAdapter(Codes):
         )
         self._sse_client = httpx.AsyncClient(
             headers=sse_headers,
-            timeout=httpx.Timeout(
-                connect=timeout_seconds,
-                read=None,
-                write=timeout_seconds,
-                pool=None,
-            ),
+            timeout=sse_timeout(timeout_seconds),
             transport=streaming_transport(sse_transport),
             **build_async_redirect_client_options(self.connection_config, base_url),
         )
@@ -337,20 +333,15 @@ class CodesAdapter(Codes):
 
                 dispatcher = ExecutionEventDispatcher(execution, handlers)
 
-                async for line in response.aiter_lines():
-                    if not line.strip():
+                async for event in aiter_sse_events(response):
+                    data = event.data
+                    if not data.strip():
                         continue
-
-                    # Handle potential SSE format "data: ..."
-                    data = line
-                    if data.startswith("data:"):
-                        data = data[5:].strip()
-
                     try:
                         event_dict = _normalize_sse_event(json.loads(data))
                         event_node = EventNode(**event_dict)
                     except json.JSONDecodeError:
-                        logger.debug(f"Failed to parse SSE line: {line}")
+                        logger.debug(f"Failed to parse SSE event: {data}")
                         continue
                     except Exception as e:
                         logger.error(f"Failed to decode SSE event: {data}", exc_info=e)

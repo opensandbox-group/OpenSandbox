@@ -17,9 +17,12 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, cast
@@ -39,12 +42,15 @@ from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathConflict,
     FastPathError,
+    FastPathFailedPrecondition,
+    FastPathInvalidArgument,
     FastPathNotFound,
 )
 from opensandbox_server.services.fast_sandbox.generated import fastpath_pb2 as pb2
 from opensandbox_server.services.fast_sandbox.service import FastSandboxService
 from opensandbox_server.services.fast_sandbox.snapshot_runtime import (
     PLURAL,
+    SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED,
     SNAPSHOT_ID_LABEL_KEY,
     SNAPSHOT_ID_METADATA_KEY,
     FastSandboxSnapshotRuntime,
@@ -59,7 +65,10 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotStatusRecord,
 )
 from opensandbox_server.services.snapshot_repository import SnapshotListQuery
-from opensandbox_server.services.snapshot_restore import resolve_sandbox_image_from_request
+from opensandbox_server.services.snapshot_restore import (
+    resolve_sandbox_image_from_request,
+    snapshot_restore_inflight,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
     SNAPSHOT_PUBLISHING_REASON,
@@ -78,17 +87,22 @@ class FakeFastPathClient:
         self.create_requests: list = []
         self.restore_requests: list[pb2.CreateSandboxRequest] = []
         self.deleted: list[tuple[str, str]] = []
+        self.retired_crs: list[tuple[str, str]] = []
+        self.deleted_manifests: list[tuple[str, str, str, str, str]] = []
         self.get_by_name: dict[tuple[str, str], object] = {}
         self.get_snapshot_error: Exception | None = None
         self.create_error: Exception | None = None
         self.create_response: object | None = None
         self.delete_error: Exception | None = None
+        self.manifest_delete_error: Exception | None = None
+        self.manifest_delete_unimplemented: bool = False
         self.get_sandbox_error: Exception | None = None
         self.get_sandbox_error_after_submit: Exception | None = None
         self.get_sandbox_calls: list[tuple[str, str]] = []
         self.sandbox_uid = SANDBOX_UID
         # Per-sandbox limits reported by SandboxInfo.resources.
         self.sandbox_limits: tuple[str, str] | None = None
+        self.sandbox_volumes: list = []
 
     def get_sandbox(self, namespace: str, sandbox_name: str, *, expected_uid: str = ""):
         self.get_sandbox_calls.append((namespace, sandbox_name))
@@ -113,14 +127,15 @@ class FakeFastPathClient:
         class _Info:
             ready = True
 
-            def __init__(self, limits):
+            def __init__(self, limits, volumes):
                 self.resources = _Resources(_Limits(*limits)) if limits else None
+                self.volumes = volumes
 
         class _Response:
             def __init__(self, sandbox):
                 self.sandbox = sandbox
 
-        return _Response(_Info(self.sandbox_limits))
+        return _Response(_Info(self.sandbox_limits, self.sandbox_volumes))
 
     def create_sandbox_snapshot(self, request):
         if self.create_error is not None:
@@ -154,10 +169,43 @@ class FakeFastPathClient:
             raise FastPathNotFound("NOT_FOUND", "no such snapshot")
         return info
 
-    def delete_sandbox_snapshot(self, namespace: str, snapshot_name: str, *, expected_uid: str = ""):
+    def delete_sandbox_snapshot(
+        self,
+        namespace: str,
+        snapshot_name: str,
+        *,
+        expected_uid: str = "",
+        retain_artifact: bool = False,
+    ):
+        del expected_uid
         if self.delete_error is not None:
             raise self.delete_error
-        self.deleted.append((namespace, snapshot_name))
+        if retain_artifact:
+            self.retired_crs.append((namespace, snapshot_name))
+        else:
+            self.deleted.append((namespace, snapshot_name))
+
+    def delete_snapshot_manifest(
+        self,
+        namespace: str,
+        *,
+        pool_ref: str,
+        manifest_ref: str,
+        snapshot_id: str,
+        artifact_digest: str = "",
+    ):
+        if self.manifest_delete_unimplemented:
+            raise FastPathError("UNIMPLEMENTED", "unknown method DeleteSnapshotManifest")
+        if not pool_ref or not manifest_ref or not snapshot_id:
+            raise FastPathInvalidArgument(
+                "INVALID_ARGUMENT",
+                "pool_ref, manifest_ref, and snapshot_id are required",
+            )
+        if self.manifest_delete_error is not None:
+            raise self.manifest_delete_error
+        self.deleted_manifests.append(
+            (namespace, pool_ref, manifest_ref, snapshot_id, artifact_digest)
+        )
 
 
 class _Info:
@@ -264,6 +312,7 @@ async def _restore_snapshot(
     k8s.get_cached_custom_object.return_value = None
     k8s.get_custom_object.return_value = {
         "spec": {
+            "actionHandlers": [{"name": "runtime-init"}],
             "sandboxResources": {
                 "mode": "ResourceAware",
                 "cpu": "1",
@@ -331,6 +380,110 @@ def test_create_snapshot_submits_intent_without_waiting() -> None:
     assert request.sandbox.namespaced_name.name == SANDBOX_ID
     assert request.sandbox.expected_uid == SANDBOX_UID
     assert request.metadata[SNAPSHOT_ID_METADATA_KEY] == SNAPSHOT_ID
+
+
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+@pytest.mark.parametrize("image", ["native-template", "oci://registry/template@sha256:abc"])
+@pytest.mark.parametrize(
+    "payload, expected_envs, expected_auth",
+    [
+        (None, {}, False),
+        ({}, {}, False),
+        ({"envs": {}}, {}, False),
+        (
+            {"envs": {"GREETING": "你好 café", "EMPTY": ""}},
+            {"GREETING": "你好 café", "EMPTY": ""},
+            False,
+        ),
+        ({"accessTokenHash": "old-hash"}, {}, True),
+        ({"accessTokenVerifier": "old-verifier"}, {}, True),
+        ({"accessTokenHash": None}, {}, True),
+        (
+            {
+                "envs": {"A": "1"},
+                "accessTokenHash": "old-hash",
+                "accessTokenVerifier": "old-verifier",
+                "accessToken": "old-raw-token",
+            },
+            {"A": "1"},
+            True,
+        ),
+    ],
+)
+def test_create_captures_runtime_init_without_credentials(
+    mode, image, payload, expected_envs, expected_auth
+) -> None:
+    runtime, fastpath, k8s = _runtime()
+    source = _sandbox_cr(image)
+    if payload is not None:
+        source["spec"]["actionBindings"] = [
+            {"handler": "runtime-init", "input": json.dumps(payload, ensure_ascii=False)}
+        ]
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+    original = deepcopy(source)
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, mode=mode)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.runtime_envs == expected_envs
+    assert status.execd_auth_enabled is expected_auth
+    assert len(k8s.custom_object_reads) == 1
+    assert source == original
+    request = fastpath.create_requests[0]
+    assert dict(request.metadata) == {SNAPSHOT_ID_METADATA_KEY: SNAPSHOT_ID}
+    serialized = json.dumps(asdict(status)) + str(request)
+    for secret in ("old-hash", "old-verifier", "old-raw-token", "accessToken"):
+        assert secret not in serialized
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        {"handler": "runtime-init", "input": "private-payload-not-json"},
+        {"handler": "runtime-init", "input": "[]"},
+        {"handler": "runtime-init", "input": "null"},
+        {"handler": "runtime-init", "input": '"private-payload"'},
+        {"handler": "runtime-init", "input": '{"envs": null}'},
+        {"handler": "runtime-init", "input": '{"envs": []}'},
+        {"handler": "runtime-init", "input": '{"envs": "private-payload"}'},
+        {"handler": "runtime-init", "input": '{"envs": {"SECRET": 123}}'},
+        {"handler": "runtime-init", "input": '{"envs": {"SECRET": false}}'},
+        {"handler": "runtime-init", "input": '{"envs": {"SECRET": null}}'},
+        {"handler": "runtime-init", "input": {"envs": {}}},
+        {"handler": "runtime-init"},
+        {},
+        None,
+    ],
+)
+def test_invalid_runtime_init_fails_before_snapshot_rpc(binding, caplog) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["actionBindings"] = [binding]
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
+    assert fastpath.get_sandbox_calls == []
+    assert "private-payload" not in (status.message or "") + caplog.text
+    assert "SECRET" not in (status.message or "") + caplog.text
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        None, {}, "invalid",
+        [
+            {"handler": "runtime-init", "input": "{}"},
+            {"handler": "runtime-init", "input": "{}"},
+        ],
+    ],
+)
+def test_invalid_action_bindings_fail_before_snapshot_rpc(bindings) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["actionBindings"] = bindings
+
+    assert runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID).state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
 
 
 @pytest.mark.asyncio
@@ -529,7 +682,7 @@ async def test_full_snapshot_without_overrides_restores_with_pool_defaults(
         with closing(sqlite3.connect(repo.db_path)) as conn, conn:
             conn.execute(
                 "UPDATE snapshots SET restore_config = ? WHERE id = ?",
-                ('{"image": "legacy-template", "backend": "fsb"}', snapshot_id),
+                ('{"image": "legacy-template", "backend": "fsb", "runtime_envs": {}}', snapshot_id),
             )
     else:
         created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
@@ -558,6 +711,7 @@ async def test_unfinished_full_snapshot_recovers_source_limits_when_it_becomes_r
         SnapshotRecord(
             id=SNAPSHOT_ID,
             source_sandbox_id=SANDBOX_ID,
+            restore_config=SnapshotRestoreConfig(runtime_envs={}),
         )
     )
     snapshot_name = build_public_snapshot_name(SNAPSHOT_ID)
@@ -569,7 +723,6 @@ async def test_unfinished_full_snapshot_recovers_source_limits_when_it_becomes_r
         fastpath.create_error = FastPathConflict("ALREADY_EXISTS", "snapshot intent already exists")
     service.recover_unfinished_snapshots()
     assert service.get_snapshot(SNAPSHOT_ID).status.state == SnapshotState.CREATING.value
-
     fastpath.sandbox_limits = ("2", "1Gi")
     _publish_full_snapshot(fastpath, SNAPSHOT_ID)
 
@@ -744,6 +897,25 @@ def test_preflight_accepts_rootfs_only_for_oci_source() -> None:
     runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="rootfsOnly")
 
 
+def test_preflight_rejects_full_snapshot_for_volume_attached_sandbox() -> None:
+    fastpath = FakeFastPathClient()
+    fastpath.sandbox_volumes = [
+        pb2.SandboxVolume(
+            name="ws",
+            claim_name="ws-claim",
+            size_bytes=64 * 1024 * 1024,
+            mounts=[pb2.SandboxVolumeMount(mount_path="/workspace")],
+        )
+    ]
+    runtime, _, _ = _runtime(fastpath=fastpath)
+
+    with pytest.raises(SnapshotRuntimePreflightError, match="attached volumes"):
+        runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="full")
+
+    # RootfsOnly remains allowed on volume-attached sandboxes.
+    runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="rootfsOnly")
+
+
 def test_create_snapshot_passes_rootfs_only_mode() -> None:
     fastpath = FakeFastPathClient()
     fastpath.sandbox_limits = ("2", "1Gi")
@@ -822,7 +994,7 @@ def test_inspect_treats_unspecified_mode_as_unknown() -> None:
     assert status.mode is None
 
 
-def test_create_snapshot_unreadable_sandbox_cr_fails_without_rpc() -> None:
+def test_create_snapshot_unreadable_sandbox_cr_fails_without_rpc(caplog) -> None:
     fastpath = FakeFastPathClient()
     k8s = WatchRecordingK8sClient()
     k8s.sandbox_cr_error = KeyError("api unavailable")
@@ -832,7 +1004,8 @@ def test_create_snapshot_unreadable_sandbox_cr_fails_without_rpc() -> None:
 
     assert status.state == SnapshotState.FAILED
     assert status.reason == "snapshot_runtime_create_failed"
-    assert "image could not be read" in (status.message or "")
+    assert "configuration could not be read" in (status.message or "")
+    assert "api unavailable" not in (status.message or "") + caplog.text
     assert fastpath.create_requests == []
 
 
@@ -1016,6 +1189,77 @@ def test_close_stops_informers_when_client_supports_it() -> None:
     runtime.close()
 
     assert k8s.stopped == 1
+
+
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+@pytest.mark.parametrize("image", ["native-template", "oci://registry/template@sha256:abc"])
+@pytest.mark.parametrize("envs", [{}, {"GREETING": "你好 café", "EMPTY": ""}])
+@pytest.mark.parametrize("auth_enabled", [False, True])
+def test_ready_preserves_captured_config_after_source_deletion(
+    tmp_path, mode, image, envs, auth_enabled
+) -> None:
+    runtime, fastpath, k8s = _runtime()
+    payload = {"envs": envs}
+    if auth_enabled:
+        payload.update(
+            accessTokenHash="old-hash", accessTokenVerifier="old-verifier",
+            accessToken="old-raw-token",
+        )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        image,
+        actionBindings=[{"handler": "runtime-init", "input": json.dumps(payload)}],
+        resources={"limits": {"cpu": "2", "memory": "1Gi"}},
+    )
+    fastpath.sandbox_limits = ("2", "1Gi")
+
+    class _SandboxService:
+        @staticmethod
+        def get_sandbox(sandbox_id: str):
+            return {"id": sandbox_id, "status": {"state": "Running"}}
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(repo, _SandboxService(), snapshot_runtime=runtime)
+    try:
+        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(mode=mode))
+        stored = repo.get(created.id)
+        assert stored.status.state == SnapshotState.CREATING
+        assert stored.restore_config.runtime_envs == envs
+        assert stored.restore_config.execd_auth_enabled is auth_enabled
+        with repo._connect() as conn:
+            metadata = conn.execute("SELECT restore_config FROM snapshots").fetchone()[0]
+        for secret in ("old-hash", "old-verifier", "old-raw-token", "accessToken"):
+            assert secret not in metadata
+
+        k8s.sandbox_crs.clear()
+        k8s.sandbox_cr_error = KeyError("source deleted")
+        fastpath.get_sandbox_error = FastPathNotFound("NOT_FOUND", "source deleted")
+        snapshot_name = build_public_snapshot_name(created.id)
+        restore_image = (
+            "oci://registry/snapshot@sha256:def" if image.startswith("oci://") else snapshot_name
+        )
+        fastpath.get_by_name[("default", snapshot_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                template_name="" if image.startswith("oci://") else restore_image,
+                manifest_ref=restore_image if image.startswith("oci://") else "",
+                mode=(
+                    pb2.SNAPSHOT_MODE_ROOTFS_ONLY
+                    if mode == "rootfsOnly" else pb2.SNAPSHOT_MODE_FULL
+                ),
+            )
+        )
+        status = runtime.inspect_snapshot(created.id, source_sandbox_id=SANDBOX_ID)
+        assert status.state == SnapshotState.READY
+        assert status.runtime_envs is None
+        assert service.get_snapshot(created.id).status.state == "Ready"
+        ready = repo.get(created.id)
+        assert ready.restore_config.runtime_envs == envs
+        assert ready.restore_config.execd_auth_enabled is auth_enabled
+        assert ready.restore_config.limits == {"cpu": "2", "memory": "1Gi"}
+        assert ready.restore_config.image == restore_image
+        assert len(k8s.custom_object_reads) == 1
+    finally:
+        service.close()
 
 
 def test_inspect_ready_attaches_source_limits_for_retry() -> None:
@@ -1478,3 +1722,463 @@ def test_rootfs_only_backfills_limits_on_convergence_with_bound_create_source(
     assert ready_row.restore_config.manifest_ref == manifest_ref
     assert ready_row.restore_config.artifact_digest == digest
     assert ready_row.restore_config.fsb_snapshot_id == "fsb-pair-backfill"
+    assert fastpath.retired_crs == [("default", snap_name)]
+
+
+def test_snapshot_cr_24h_ttl_retirement_and_manifest_delete_conflicts(
+    tmp_path: Path,
+) -> None:
+    digest = "c" * 64
+    fsb_snap_id = "fsb-pair-42"
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fastpath = FakeFastPathClient()
+    k8s = WatchRecordingK8sClient()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base@sha256:" + "3" * 64,
+        poolRef="pool-oci",
+        resources={"limits": {"cpu": "1", "memory": "2Gi"}},
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
+    try:
+        # 1. Create request always declares the hardcoded 24h CR TTL with delete_manifest_on_ttl=False.
+        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="oci-ttl"))
+        snap_name = build_public_snapshot_name(created.id)
+        sent = fastpath.create_requests[-1]
+        assert sent.ttl_seconds_after_finished == SNAPSHOT_CR_TTL_SECONDS_AFTER_FINISHED == 86400
+        assert sent.delete_manifest_on_ttl is False
+
+        # 2. Publishing state is not retired early and rejects DELETE with 409 INVALID_STATE.
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_PUBLISHING,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                local_consumable=True,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        assert service.get_snapshot(created.id).status.reason == SNAPSHOT_PUBLISHING_REASON
+        assert fastpath.retired_crs == []
+
+        with pytest.raises(HTTPException) as pub_del_exc:
+            service.delete_snapshot(created.id)
+        assert pub_del_exc.value.status_code == 409
+        assert pub_del_exc.value.detail["code"] == "SNAPSHOT::INVALID_STATE"
+        assert fastpath.deleted_manifests == []
+
+        # 3. Converging to Succeeded immediately retires the SandboxSnapshot CR with retain_artifact=True.
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        assert service.get_snapshot(created.id).status.reason == "snapshot_runtime_ready"
+        assert fastpath.retired_crs == [("default", snap_name)]
+        # Simulate CR gone from etcd after retirement.
+        fastpath.get_by_name.pop(("default", snap_name), None)
+
+        # 4. In-flight restore holds a lease -> pre-CAS fast-reject returns 409 without flipping DB to DELETING.
+        cas_transitions: list[SnapshotState] = []
+        orig_update_if_state = repo.update_if_state
+
+        def _spy_update_if_state(record, expected_state, **kwargs):
+            cas_transitions.append(record.status.state)
+            return orig_update_if_state(record, expected_state, **kwargs)
+
+        repo.update_if_state = _spy_update_if_state  # type: ignore[method-assign]
+        try:
+            with snapshot_restore_inflight(created.id):
+                with pytest.raises(HTTPException) as inflight_exc:
+                    service.delete_snapshot(created.id)
+            assert inflight_exc.value.status_code == 409
+            assert inflight_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+            assert cas_transitions == [], "pre-CAS inflight check must not transiently flip DB to DELETING"
+            assert fastpath.deleted_manifests == []
+
+            # Post-CAS race (restore lease acquired concurrently during _mark_snapshot_deleting) rolls back DELETING -> READY.
+            entered_post_cas_lease = False
+
+            def _race_update_if_state(record, expected_state, **kwargs):
+                nonlocal entered_post_cas_lease
+                ok = orig_update_if_state(record, expected_state, **kwargs)
+                if ok and record.status.state == SnapshotState.DELETING and not entered_post_cas_lease:
+                    entered_post_cas_lease = True
+                    lease_cm.__enter__()
+                return ok
+
+            lease_cm = snapshot_restore_inflight(created.id)
+            repo.update_if_state = _race_update_if_state  # type: ignore[method-assign]
+            try:
+                with pytest.raises(HTTPException) as post_cas_exc:
+                    service.delete_snapshot(created.id)
+                assert post_cas_exc.value.status_code == 409
+                assert post_cas_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+            finally:
+                if entered_post_cas_lease:
+                    lease_cm.__exit__(None, None, None)
+        finally:
+            repo.update_if_state = orig_update_if_state  # type: ignore[method-assign]
+        rolled_back = repo.get(created.id)
+        assert rolled_back is not None and rolled_back.status.state == SnapshotState.READY
+
+        # 5. Active consumer on FastPath -> DeleteSnapshotManifest FailedPrecondition maps to 409 DELETE_CONFLICT and rolls back.
+        fastpath.manifest_delete_error = FastPathFailedPrecondition(
+            "FAILED_PRECONDITION",
+            f"snapshot manifest is in use: {manifest_ref} still referenced by 1 sandbox(es)",
+        )
+        with pytest.raises(HTTPException) as in_use_exc:
+            service.delete_snapshot(created.id)
+        assert in_use_exc.value.status_code == 409
+        assert in_use_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+        still_ready = repo.get(created.id)
+        assert still_ready is not None and still_ready.status.state == SnapshotState.READY
+
+        # 6. Non-consumer FailedPrecondition (e.g. missing pool registry Secret) raises 500 RuntimeError, not 409.
+        fastpath.manifest_delete_error = FastPathFailedPrecondition(
+            "FAILED_PRECONDITION",
+            "pool or registry credentials not found",
+        )
+        with pytest.raises(RuntimeError, match="pool or registry credentials not found"):
+            service.delete_snapshot(created.id)
+        # Recoverable DELETING row succeeds once credentials are restored and consumers are gone.
+        assert repo.get(created.id) is not None and repo.get(created.id).status.state == SnapshotState.DELETING
+
+        fastpath.manifest_delete_error = None
+        service.recover_unfinished_snapshots()
+        assert repo.get(created.id) is None
+        assert fastpath.deleted_manifests == [
+            ("default", "pool-oci", manifest_ref, fsb_snap_id, digest)
+        ]
+        assert fastpath.deleted == []
+    finally:
+        service.close()
+
+
+def test_legacy_oci_snapshot_without_pool_or_pair_id_skips_early_retirement_and_falls_back_on_delete(
+    tmp_path: Path,
+) -> None:
+    manifest_ref = "oci://registry.example.com/sandbox/snapshots@sha256:" + "d" * 64
+    legacy_id = "99999999-1111-4222-8333-444444444444"
+    legacy_name = build_public_snapshot_name(legacy_id)
+    fastpath = FakeFastPathClient()
+    fastpath.get_by_name[("default", legacy_name)] = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref)
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    # Pre-#3766 row converging without pool_ref or fsb_snapshot_id.
+    repo.create(_ready_record(legacy_id, "default", manifest_ref, SNAPSHOT_PUBLISHING_REASON))
+    service = PersistedSnapshotService(
+        repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False
+    )
+    try:
+        assert service.get_snapshot(legacy_id).status.reason == "snapshot_runtime_ready"
+        assert fastpath.retired_crs == []
+
+        service.delete_snapshot(legacy_id)
+        assert repo.get(legacy_id) is None
+        assert fastpath.deleted_manifests == []
+        assert fastpath.deleted == [("default", legacy_name)]
+    finally:
+        service.close()
+
+
+def test_retire_cr_edge_cases_and_manifest_delete_generic_errors() -> None:
+    digest = "e" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fastpath = FakeFastPathClient()
+    runtime, _, _ = _runtime(fastpath=fastpath)
+
+    # 1. None restore_config and legacy rootfsOnly missing artifact_digest skip early CR retirement.
+    runtime.retire_snapshot_cr(SNAPSHOT_ID, restore_config=None)
+    runtime.retire_snapshot_cr(
+        SNAPSHOT_ID,
+        restore_config=SnapshotRestoreConfig(
+            image=manifest_ref,
+            backend="fsb",
+            manifest_ref=manifest_ref,
+            pool_ref="pool-a",
+            fsb_snapshot_id="pair-1",
+        ),
+        mode="rootfsOnly",
+    )
+    assert fastpath.retired_crs == []
+
+    # 2. Best-effort CR retirement tolerates FastPathNotFound and transient FastPathError without raising.
+    complete_cfg = SnapshotRestoreConfig(
+        image=manifest_ref,
+        backend="fsb",
+        manifest_ref=manifest_ref,
+        artifact_digest=digest,
+        pool_ref="pool-a",
+        fsb_snapshot_id="pair-1",
+    )
+    fastpath.delete_error = FastPathNotFound("NOT_FOUND", "already expired")
+    runtime.retire_snapshot_cr(SNAPSHOT_ID, restore_config=complete_cfg, mode="rootfsOnly")
+    fastpath.delete_error = FastPathError("UNAVAILABLE", "transient")
+    runtime.retire_snapshot_cr(SNAPSHOT_ID, restore_config=complete_cfg, mode="rootfsOnly")
+    fastpath.delete_error = None
+
+    # 3. Generic FastPathError on delete_snapshot_manifest raises RuntimeError.
+    fastpath.manifest_delete_error = FastPathError("INTERNAL", "registry 502")
+    with pytest.raises(RuntimeError, match="registry 502"):
+        runtime.delete_snapshot(
+            SNAPSHOT_ID,
+            image=manifest_ref,
+            restore_config=complete_cfg,
+        )
+
+
+def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    digest = "f" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fastpath = FakeFastPathClient()
+    fastpath.manifest_delete_unimplemented = True
+    k8s = WatchRecordingK8sClient()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/sandbox/templates@sha256:" + "1" * 64,
+        poolRef="pool-oci",
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(
+        repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False
+    )
+    try:
+        created = service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest(name="rolling-upgrade", mode=None)
+        )
+        snap_name = build_public_snapshot_name(created.id)
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                artifact_digest=digest,
+                snapshot_id="pair-old-peer",
+            )
+        )
+        # Old FastPath (< #461) would ignore retain_artifact=True and delete OCI manifests;
+        # capability probe detects UNIMPLEMENTED and skips early CR retirement.
+        assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+        assert fastpath.retired_crs == []
+        assert fastpath.deleted == []
+
+        # Delete falls back cleanly to legacy DeleteSandboxSnapshot(retain_artifact=False).
+        service.delete_snapshot(created.id)
+        assert repo.get(created.id) is None
+        assert fastpath.deleted_manifests == []
+        assert fastpath.deleted == [("default", snap_name)]
+
+        # Once FastPath upgrades and the negative cache expires, CR retirement activates.
+        fastpath.manifest_delete_unimplemented = False
+        runtime._retain_artifact_reprobe_at = 0.0
+        created_after = service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest(name="post-upgrade", mode=None)
+        )
+        snap_name_after = build_public_snapshot_name(created_after.id)
+        fastpath.get_by_name[("default", snap_name_after)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                artifact_digest=digest,
+                snapshot_id="pair-new-peer",
+            )
+        )
+        assert service.get_snapshot(created_after.id).status.state == SnapshotState.READY.value
+        assert fastpath.retired_crs == [("default", snap_name_after)]
+    finally:
+        service.close()
+
+
+def test_create_replay_and_cr_retirement_do_not_recreate_retired_cr(
+    tmp_path: Path,
+) -> None:
+    digest = "a" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fastpath = FakeFastPathClient()
+    k8s = WatchRecordingK8sClient()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/sandbox/templates@sha256:" + "2" * 64,
+        poolRef="pool-oci",
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(
+        repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False
+    )
+    try:
+        # Subcase A: watch converges & retires CR after recovery observes CREATING, before replay RPC starts.
+        created_a = service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest(name="race-before-replay", mode=None)
+        )
+        snap_name_a = build_public_snapshot_name(created_a.id)
+        fastpath.get_by_name[("default", snap_name_a)] = _Response(
+            _Info(pb2.SNAPSHOT_PHASE_PENDING)
+        )
+        initial_creates = len(fastpath.create_requests)
+        orig_inspect = runtime.inspect_snapshot
+        converged_during_observe = False
+
+        def _inspect_then_watch_converges(snapshot_id: str, *args, **kwargs):
+            nonlocal converged_during_observe
+            observed = orig_inspect(snapshot_id, *args, **kwargs)
+            if snapshot_id == created_a.id and not converged_during_observe:
+                converged_during_observe = True
+                fastpath.get_by_name[("default", snap_name_a)] = _Response(
+                    _Info(
+                        pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                        manifest_ref=manifest_ref,
+                        mode=pb2.SNAPSHOT_MODE_FULL,
+                        artifact_digest=digest,
+                        snapshot_id="pair-race-a",
+                    )
+                )
+                service._on_runtime_change(created_a.id, "default")
+            return observed
+
+        runtime.inspect_snapshot = _inspect_then_watch_converges  # type: ignore[method-assign]
+        try:
+            service.recover_unfinished_snapshots()
+        finally:
+            runtime.inspect_snapshot = orig_inspect  # type: ignore[method-assign]
+
+        assert repo.get(created_a.id).status.state == SnapshotState.READY
+        assert fastpath.retired_crs == [("default", snap_name_a)]
+        assert len(fastpath.create_requests) == initial_creates
+
+        # Subcase B: watch converges to READY while replay CreateSandboxSnapshot RPC is mid-flight.
+        created_b = service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest(name="race-mid-replay", mode=None)
+        )
+        snap_name_b = build_public_snapshot_name(created_b.id)
+        fastpath.get_by_name[("default", snap_name_b)] = _Response(
+            _Info(pb2.SNAPSHOT_PHASE_PENDING)
+        )
+        orig_create_rpc = fastpath.create_sandbox_snapshot
+        retired_while_rpc_inflight: list[tuple[str, str]] = []
+
+        def _create_with_concurrent_watch_convergence(request):
+            result = orig_create_rpc(request)
+            if request.request_id == snap_name_b:
+                fastpath.get_by_name[("default", snap_name_b)] = _Response(
+                    _Info(
+                        pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                        manifest_ref=manifest_ref,
+                        mode=pb2.SNAPSHOT_MODE_FULL,
+                        artifact_digest=digest,
+                        snapshot_id="pair-race-b",
+                    )
+                )
+                service._on_runtime_change(created_b.id, "default")
+                retired_while_rpc_inflight.extend(fastpath.retired_crs)
+            return result
+
+        fastpath.create_sandbox_snapshot = _create_with_concurrent_watch_convergence  # type: ignore[method-assign]
+        try:
+            service.recover_unfinished_snapshots()
+        finally:
+            fastpath.create_sandbox_snapshot = orig_create_rpc  # type: ignore[method-assign]
+
+        assert ("default", snap_name_b) not in retired_while_rpc_inflight
+        assert fastpath.retired_crs == [
+            ("default", snap_name_a),
+            ("default", snap_name_b),
+        ]
+    finally:
+        service.close()
+
+
+def test_background_deleting_recovery_respects_active_http_delete_rollback_and_restore_leases(
+    tmp_path: Path,
+) -> None:
+    digest = "c" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    fsb_snap_id = "pair-del-race"
+    fastpath = FakeFastPathClient()
+    k8s = WatchRecordingK8sClient()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/sandbox/templates@sha256:" + "3" * 64,
+        poolRef="pool-oci",
+    )
+    runtime, _, _ = _runtime(fastpath=fastpath, k8s=k8s)
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(
+        repo, _RunningSandboxService(), snapshot_runtime=runtime, recover_unfinished_snapshots=False
+    )
+    try:
+        created = service.create_snapshot(
+            SANDBOX_ID, CreateSnapshotRequest(name="delete-race", mode=None)
+        )
+        snap_name = build_public_snapshot_name(created.id)
+        fastpath.get_by_name[("default", snap_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                manifest_ref=manifest_ref,
+                mode=pb2.SNAPSHOT_MODE_FULL,
+                artifact_digest=digest,
+                snapshot_id=fsb_snap_id,
+            )
+        )
+        assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+        fastpath.get_by_name.pop(("default", snap_name), None)
+
+        # Subcase A: background recovery runs inside the post-CAS DELETING window of an HTTP delete
+        # that hits an active restore lease and rolls back DELETING -> READY.
+        orig_update_if_state = repo.update_if_state
+        lease_cm = snapshot_restore_inflight(created.id)
+        entered_lease = False
+
+        def _hook_deleting_transition(record, expected_state, **kwargs):
+            nonlocal entered_lease
+            ok = orig_update_if_state(record, expected_state, **kwargs)
+            if ok and record.status.state == SnapshotState.DELETING and not entered_lease:
+                entered_lease = True
+                lease_cm.__enter__()
+                service.recover_unfinished_snapshots()
+            return ok
+
+        repo.update_if_state = _hook_deleting_transition  # type: ignore[method-assign]
+        try:
+            with pytest.raises(HTTPException) as conflict_exc:
+                service.delete_snapshot(created.id)
+            assert conflict_exc.value.status_code == 409
+            assert conflict_exc.value.detail["code"] == "SNAPSHOT::DELETE_CONFLICT"
+        finally:
+            if entered_lease:
+                lease_cm.__exit__(None, None, None)
+            repo.update_if_state = orig_update_if_state  # type: ignore[method-assign]
+
+        still_ready = repo.get(created.id)
+        assert still_ready is not None and still_ready.status.state == SnapshotState.READY
+        assert fastpath.deleted_manifests == []
+
+        # Subcase B: orphaned DELETING row waits for in-flight restore lease before deleting manifest.
+        fastpath.manifest_delete_error = FastPathError("UNAVAILABLE", "transient registry outage")
+        with pytest.raises(RuntimeError, match="transient registry outage"):
+            service.delete_snapshot(created.id)
+        fastpath.manifest_delete_error = None
+        assert repo.get(created.id).status.state == SnapshotState.DELETING
+
+        with snapshot_restore_inflight(created.id):
+            service.recover_unfinished_snapshots()
+            assert repo.get(created.id) is not None
+            assert fastpath.deleted_manifests == []
+
+        service.recover_unfinished_snapshots()
+        assert repo.get(created.id) is None
+        assert fastpath.deleted_manifests == [
+            ("default", "pool-oci", manifest_ref, fsb_snap_id, digest)
+        ]
+    finally:
+        service.close()

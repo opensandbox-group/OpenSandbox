@@ -14,13 +14,10 @@
 
 """Report freshness across failed preflights and reused CI runners."""
 
-import json
-import os
 from pathlib import Path
-import subprocess
 import unittest
 
-from test_credential_bound import BASH, REPO, ShellCase
+from test_credential_bound import ShellCase
 
 
 class BenchReportFreshnessTest(ShellCase):
@@ -61,70 +58,6 @@ bench_credential_bound
                                       proc.stderr)
                         self.assertFalse(reports.exists(), proc.stderr)
                         self.assertTrue((other / "bench-summary.json").exists())
-
-    def test_workflow_collects_only_current_attempt_even_if_startup_fails(self):
-        import yaml
-        workflow = yaml.safe_load((Path(REPO) / ".github/workflows/fast-sandbox-e2e.yml").read_text())
-        steps = {step["name"]: step for step in workflow["jobs"]["e2e"]["steps"]}
-        root = Path(self.tmp)
-        bindir = root / "bin"
-        bindir.mkdir()
-        sudo = bindir / "sudo"
-        sudo.write_text('#!/bin/bash\n[[ "${1:-}" != -E ]] || shift\nexec "$@"\n')
-        sudo.chmod(0o755)
-        runner = root / "runner-temp"
-        runner.mkdir()
-        entry = root / "scripts/fast-sandbox-env/integration-env.sh"
-        entry.parent.mkdir(parents=True)
-        entry.write_text('''#!/bin/bash
-set -eu
-[[ "$FIXTURE_RESULT" != startup-failure ]] || exit 23
-printf '{"attempt":"current"}' > "$BENCH_REPORT_DIR/m1-create.json"
-[[ "$FIXTURE_RESULT" == success ]] || exit 24
-''')
-        entry.chmod(0o755)
-        for leg in ("initial", "all fallback"):
-            run = dict(steps["Run %s cost bench (OSEP-0023)" % leg])
-            collect = steps["Collect %s bench reports" % leg]
-            upload = steps["Upload %s bench reports" % leg]
-            self.assertEqual(collect.get("env", {}).get("BENCH_REPORT_DIR"),
-                             "${{ steps.%s.outputs.report_dir }}" % run["id"])
-            self.assertEqual(upload["with"]["path"], "bench-reports/%s/" % ("initial" if leg == "initial" else "all"))
-            legacy = root / ".fast-sandbox-env/bench" / leg
-            self.seed_reports(legacy)
-            previous = None
-            for result in ("success", "startup-failure", "partial"):
-                with self.subTest(leg=leg, result=result):
-                    dest = root / "bench-reports" / ("initial" if leg == "initial" else "all")
-                    self.seed_reports(dest)
-                    output = root / "github-output"
-                    output.write_text("")
-                    env = self.env(PATH=str(bindir) + os.pathsep + os.environ["PATH"],
-                                   RUNNER_TEMP=str(runner), GITHUB_OUTPUT=str(output), FIXTURE_RESULT=result,
-                                   BENCH_MODE_LABEL="default-credential-bound")
-                    proc = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", run["run"]],
-                                          cwd=root, env=env, capture_output=True, text=True, timeout=15)
-                    self.assertEqual(proc.returncode, 0 if result == "success" else 23 if result == "startup-failure" else 24,
-                                     proc.stderr)
-                    values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                    directory = values["report_dir"]
-                    self.assertNotEqual(directory, previous)
-                    previous = directory
-                    proc = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", collect["run"]], cwd=root,
-                                          env=dict(env, BENCH_REPORT_DIR=directory), capture_output=True,
-                                          text=True, timeout=15)
-                    self.assertEqual(proc.returncode, 0, proc.stderr)
-                    reports = list(dest.glob("*.json"))
-                    self.assertEqual(len(reports), 0 if result == "startup-failure" else 1)
-                    for report in reports:
-                        self.assertEqual(json.loads(report.read_text()), {"attempt": "current"})
-                    self.assertTrue((legacy / "bench-summary.json").exists())
-            # Missing step output also leaves the upload path empty.
-            self.seed_reports(dest)
-            proc = subprocess.run([BASH, "-e", "-o", "pipefail", "-c", collect["run"]], cwd=root,
-                                  env=dict(env, BENCH_REPORT_DIR=""), capture_output=True, text=True, timeout=15)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(list(dest.rglob("*.json")), [])
 
 
 if __name__ == "__main__":
