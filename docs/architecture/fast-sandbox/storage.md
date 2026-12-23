@@ -30,6 +30,10 @@ The node readiness probe continuously verifies XFS reflink capability and enforc
 
 ## Persistent Shared-Filesystem Volumes (`virtio-blk`)
 
+::: warning Experimental Capability
+Shared-filesystem `virtio-blk` volume support on Fast Sandbox is **experimental**. Operator configuration (`runtime.volumeStore`, pool wiring, VirtIO-PCI build settings) and `Volume.pvc` API semantics may change in future releases.
+:::
+
 While `runtime.stateRoot` is strictly node-private, AI coding agents and build workflows often require persistent workspaces or shared read-only datasets that survive sandbox deletion and cross-node migration. Upstream Firecracker intentionally omits `virtio-fs` and `virtio-9p`, and running a FUSE daemon inside every microVM over `virtio-net` imposes a 150–300 MiB per-VM memory tax, routes small-file metadata across the sandbox network stack, and exposes storage credentials inside the guest.
 
 Fast Sandbox resolves this by combining a **node-shared POSIX `volumeStore` mount** with **sparse `ext4` block images attached over VirtIO-PCI `virtio-blk`** and **private `virtio-vsock` guest mounting** — keeping [`execd`](/architecture/data-plane/execd) completely unchanged:

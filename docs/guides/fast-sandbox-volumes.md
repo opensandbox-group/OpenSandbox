@@ -1,9 +1,13 @@
 ---
 title: Fast Sandbox Volumes
-description: Attach persistent ext4 virtio-blk volumes to Fast Sandbox microVMs — usage patterns, durability and concurrency guarantees, and platform constraints.
+description: Experimental persistent ext4 virtio-blk volumes for Fast Sandbox microVMs — usage patterns, durability and concurrency guarantees, and platform constraints.
 ---
 
 # Fast Sandbox Volumes
+
+::: warning Experimental Capability
+Persistent `virtio-blk` volume support on Fast Sandbox is **experimental**. Cluster configuration keys (`runtime.volumeStore`, `SandboxPool` environment variables, `template_pci_enabled`) and API semantics (`Volume.pvc` mapping, `storageClass` tiers, lifecycle and snapshot rules) may change in future releases without strict backward-compatibility guarantees.
+:::
 
 Fast Sandbox (`fsb-`) microVMs support persistent workspaces and shared read-only datasets through the standard `CreateSandboxRequest.volumes[]` API using the `Volume.pvc` backend. Under the hood, each claim is backed by a sparse `ext4` disk image on a cluster-shared filesystem and hot-attached to the Firecracker microVM over VirtIO-PCI `virtio-blk` (see [Fast Sandbox Storage Architecture](/architecture/fast-sandbox/storage#persistent-shared-filesystem-volumes-virtio-blk)).
 

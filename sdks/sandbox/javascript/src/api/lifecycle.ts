@@ -2467,9 +2467,10 @@ export interface components {
          *
          *     - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
          *     - Docker: maps to a Docker named volume (created via `docker volume create`).
-         *     - Fast Sandbox: maps to a shared-filesystem sparse `ext4` disk image
-         *       attached over Firecracker `virtio-blk` (VirtIO-PCI) in the sandbox's
-         *       namespace on volume-enabled Firecracker pools.
+         *     - Fast Sandbox (experimental — configuration and API semantics may change):
+         *       maps to a shared-filesystem sparse `ext4` disk image attached over
+         *       Firecracker `virtio-blk` (VirtIO-PCI) in the sandbox's namespace on
+         *       volume-enabled Firecracker pools.
          */
         PVC: {
             /**

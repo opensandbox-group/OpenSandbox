@@ -1,9 +1,13 @@
 ---
 title: Fast Sandbox Volume Store Setup
-description: Operator guide for configuring shared-filesystem virtio-blk volume storage on Fast Sandbox — backend mounts, Helm values, volume-enabled SandboxPools, and VirtIO-PCI templates.
+description: Operator guide for configuring experimental shared-filesystem virtio-blk volume storage on Fast Sandbox — backend mounts, Helm values, volume-enabled SandboxPools, and VirtIO-PCI templates.
 ---
 
 # Fast Sandbox Volume Store Setup
+
+::: warning Experimental Capability
+Shared-filesystem `virtio-blk` volume storage on Fast Sandbox is **experimental**. Helm chart values (`runtime.volumeStore.*`), `SandboxPool` environment variables (`FAST_SANDBOX_VOLUME_*`), Lifecycle Server settings (`[kubernetes].template_pci_enabled`), and `Volume.pvc` API semantics may change in future releases. Pin chart and companion runtime versions together and review release notes before upgrading.
+:::
 
 This guide walks cluster administrators through enabling persistent `Volume.pvc` (`virtio-blk`) storage for [Fast Sandbox Volumes](/guides/fast-sandbox-volumes).
 
