@@ -4,7 +4,7 @@ authors:
   - "@Mucy-coder"
   - "@noxlys"
 creation-date: 2026-12-11
-last-updated: 2026-12-20
+last-updated: 2026-12-23
 status: draft
 ---
 
@@ -83,6 +83,8 @@ In those clusters the sandbox lifecycle is still simple: one Pod per sandbox, a 
 | R9 | Deleting a sandbox removes its Deployment, Service, and provider-owned side resources. Deletion is idempotent and succeeds when resources are already gone. |
 | R10 | The provider works with tenant namespaces from OSEP-0014: every read, write, and sweep is scoped to the request namespace or tenant namespace. |
 | R11 | When `ingress.mode = "gateway"`, the ingress gateway resolves Deployment sandboxes through a `deployment` gateway provider, so a sandbox reported `Running` with a gateway address is routable without CRDs. |
+| R12 | A container restart or replacement Pod is reported as terminal `Failed` (`ContainerRestarted`) by default. The provider setting `kubernetes.deployment_reset_is_terminal = false` (default `true`) makes a reset non-terminal: the sandbox stays `Running` and status surfaces `restartCount` and the reset reason instead of failing. |
+| R13 | Managed PVCs follow the existing opt-in rule: a PVC is provider-managed (ownerReference, explicit delete, orphan sweep) only when the caller sets `deleteOnSandboxTermination = true`. Pre-existing PVCs and PVCs with `deleteOnSandboxTermination = false` are never deleted by sandbox delete, TTL expiry, or the orphan sweep, so "delete the workload, keep the volume" is supported. |
 
 ## Proposal
 
@@ -127,9 +129,12 @@ type = "kubernetes"
 [kubernetes]
 workload_provider = "deployment"
 namespace = "sandbox-team-a"
+# Optional: report a container restart or replacement Pod as terminal Failed (default true).
+# Set to false when all sandbox state lives on a PVC and a restart can be recovered from.
+deployment_reset_is_terminal = true
 ```
 
-Configuration uses the existing `kubernetes.namespace`, kubeconfig/in-cluster auth, rate limiters, and tenant namespace mapping. No new top-level runtime type is required. The provider sets `group = "apps"`, `version = "v1"`, `plural = "deployments"` for workload reads and patches, and uses a separate Service client path for `v1/services`.
+Configuration uses the existing `kubernetes.namespace`, kubeconfig/in-cluster auth, rate limiters, and tenant namespace mapping. `deployment_reset_is_terminal` (default `true`) keeps the terminal `Failed`/`ContainerRestarted` behavior; when set to `false`, a container restart or replacement Pod leaves the sandbox `Running` and the reset is surfaced through status (see Lifecycle operations). No new top-level runtime type is required. The provider sets `group = "apps"`, `version = "v1"`, `plural = "deployments"` for workload reads and patches, and uses a separate Service client path for `v1/services`.
 
 The provider reports `supports_image_auth() = True` only if it implements image pull secret injection; otherwise requests with `image.auth` fail before creation with the existing image-auth error. In the first implementation, image pull secrets are created and attached using the existing helper and cleaned up on delete.
 
@@ -163,11 +168,11 @@ For sandbox ID `<id>` in namespace `<ns>`:
 Status mapping uses the Deployment's `status.replicas`, `readyReplicas`, `availableReplicas`, `observedGeneration`, and conditions:
 
 - `Pending` while the Deployment has no ready Pod and no terminal failure; include the Pod's `Pending` reason, `Unschedulable`/`FailedScheduling`, or the Deployment's `ProgressDeadlineExceeded` condition when available. A progress deadline is retryable, not terminal: Kubernetes keeps reconciling the Deployment and the Pod can still become ready later, so the sandbox stays `Pending` until the Pod becomes ready, is replaced, or reports an unrecoverable failure.
-- `Running` when the Deployment is observed at the current generation, has one ready Pod whose UID matches the recorded `opensandbox.io/pod-uid` (a missing baseline never matches), and the main container's `restartCount` is zero.
-- `Failed` when the main container has restarted (`restartCount > 0`, reason `ContainerRestarted`), when the ready/current Pod UID differs from the recorded `opensandbox.io/pod-uid` (a replacement Pod created by the Deployment controller after eviction, node loss, Pod deletion, or rollout resets `restartCount` and has a fresh writable layer and in-memory state, reason `ContainerRestarted`), when the `opensandbox.io/pod-uid` baseline is missing (reason `PodBaselineMissing`, failing closed because a Pod replaced before the baseline was recorded cannot be distinguished from the original), or when the Pod reports a terminal failure that cannot recover. `apps/v1` forces `restartPolicy: Always`, so both an in-place restart and a replacement Pod have already recreated the container from its image and wiped the writable layer and in-memory state; reporting the reset as terminal keeps it visible instead of silently returning to `Running` (mounted PVC data survives).
+- `Running` when the Deployment is observed at the current generation, has one ready Pod whose UID matches the recorded `opensandbox.io/pod-uid` (a missing baseline never matches), and the main container's `restartCount` is zero. With `deployment_reset_is_terminal = false`, `Running` also covers a ready Pod after a container restart or replacement Pod (state is expected on a PVC); status includes the observed `restartCount` and a `resetReason` (`ContainerRestarted` or the replacement-Pod reason) so callers can see that a reset happened without the sandbox failing.
+- `Failed` when the main container has restarted (`restartCount > 0`, reason `ContainerRestarted`), when the ready/current Pod UID differs from the recorded `opensandbox.io/pod-uid` (a replacement Pod created by the Deployment controller after eviction, node loss, Pod deletion, or rollout resets `restartCount` and has a fresh writable layer and in-memory state, reason `ContainerRestarted`), when the `opensandbox.io/pod-uid` baseline is missing (reason `PodBaselineMissing`, failing closed because a Pod replaced before the baseline was recorded cannot be distinguished from the original), or when the Pod reports a terminal failure that cannot recover. `apps/v1` forces `restartPolicy: Always`, so both an in-place restart and a replacement Pod have already recreated the container from its image and wiped the writable layer and in-memory state; reporting the reset as terminal keeps it visible instead of silently returning to `Running` (mounted PVC data survives). When `deployment_reset_is_terminal = false` the reset is not terminal: the sandbox stays `Running` (with `restartCount` and `resetReason` in status) so a restart on a PVC-backed sandbox does not turn routine node maintenance into mass `Failed` sandboxes. `PodBaselineMissing` still fails closed because the original Pod identity cannot be verified.
 - `Terminating` when the Deployment still exists and `metadata.deletionTimestamp` is set. Once the Deployment is gone (TTL sweep or out-of-band deletion), `get`/`list` follow the existing Kubernetes provider behavior and return not found (`404`) rather than retaining a tombstone, so `Terminated` is only observable while the object is still present; clients that need a durable terminal record should observe deletion events or keep their own state.
 
-Because Deployments restart crashed containers, a sandbox process exit is reported through execd command status, not by changing the sandbox state to `Succeeded`; a container restart is reported as `Failed`/`ContainerRestarted` as described above. The first phase does not implement `Completed` terminal sandbox state.
+Because Deployments restart crashed containers, a sandbox process exit is reported through execd command status, not by changing the sandbox state to `Succeeded`; a container restart is reported as `Failed`/`ContainerRestarted` as described above (or stays `Running` with `restartCount`/`resetReason` when `deployment_reset_is_terminal = false`). The first phase does not implement `Completed` terminal sandbox state.
 
 ### Execd injection and authentication
 
@@ -192,8 +197,8 @@ The provider builds the egress sidecar from `EgressWorkloadSettings` using the e
 
 Reuse `Volume` and PVC validation helpers for request volumes:
 
-- Existing PVCs mount directly into the main container.
-- Server-managed PVCs are created with existing labels and owner tracking and deleted on sandbox delete using the existing cleanup path.
+- Existing PVCs mount directly into the main container. They are pre-existing caller-owned claims and are never deleted by the provider.
+- Server-managed PVCs follow the existing opt-in rule: a PVC is managed (created with existing labels, an `ownerReference` to the Deployment, and the `opensandbox.io/workload-provider: deployment` marker) only when the caller sets `deleteOnSandboxTermination = true`. Pre-existing PVCs and PVCs with `deleteOnSandboxTermination = false` (or unset) are only mounted; they are never deleted by sandbox delete, TTL expiry, or the orphan sweep. Managed PVCs are deleted on sandbox delete through the existing cleanup path and reconciled by the sweeper.
 - EmptyDir and supported projected volumes map directly into the Pod spec.
 - Unsupported volume features for this provider (for example Fast Sandbox-only options) are rejected before create.
 
@@ -204,7 +209,7 @@ The lifecycle server starts a sweeper when `workload_provider = "deployment"`. E
 1. Lists Deployments in the configured namespace or in tenant namespaces with the sandbox label selector.
 2. Parses `opensandbox.io/expires-at` and skips entries without an expiration or with a future deadline.
 3. Deletes expired Deployments using a `resourceVersion` precondition or JSON patch test, then deletes the matching Service and provider-owned side resources.
-4. Reconciles side resources independently of the Deployment list: lists Services, image pull Secrets, egress signing Secrets, and managed PVCs that carry both the `opensandbox.io/id` label and the Deployment-provider marker (`opensandbox.io/workload-provider: deployment`, or an `ownerReference` to an `apps/v1` Deployment in the same namespace), and deletes any whose sandbox ID has no Deployment, so a crash between deleting the Deployment and its side resources, or an out-of-band Deployment deletion, cannot orphan them. Only provider-marked resources are considered: `KubernetesSandboxService` also stamps `opensandbox.io/id` on managed PVCs for BatchSandbox and AgentSandbox workloads, and those live claims must not be deleted when a Deployment provider shares the namespace. Side resources created within a short grace period are skipped so a sweep cannot race an in-flight create; owner references provide a second cleanup path through Kubernetes garbage collection.
+4. Reconciles side resources independently of the Deployment list: lists Services, image pull Secrets, egress signing Secrets, and managed PVCs that carry both the `opensandbox.io/id` label and the Deployment-provider marker (`opensandbox.io/workload-provider: deployment`, or an `ownerReference` to an `apps/v1` Deployment in the same namespace), and deletes any whose sandbox ID has no Deployment, so a crash between deleting the Deployment and its side resources, or an out-of-band Deployment deletion, cannot orphan them. Only provider-marked resources are considered: `KubernetesSandboxService` also stamps `opensandbox.io/id` on managed PVCs for BatchSandbox and AgentSandbox workloads, and those live claims must not be deleted when a Deployment provider shares the namespace. For PVCs the marker and `ownerReference` are only attached to opt-in managed claims (`deleteOnSandboxTermination = true`); pre-existing PVCs and opt-out PVCs (`deleteOnSandboxTermination = false` or unset) carry neither and are never deleted by the sweeper, so a PVC-backed sandbox whose workload is deleted on expiry keeps its volume. Side resources created within a short grace period are skipped so a sweep cannot race an in-flight create; owner references provide a second cleanup path through Kubernetes garbage collection.
 5. Treats `404` and `409` as benign: `404` means already cleaned, `409` means the object changed and will be reconsidered on the next sweep.
 6. Reapplies `opensandbox.io/metadata-label-overrides` to the current Pod labels (without touching `spec.template`) when a replacement Pod is observed.
 
@@ -238,6 +243,8 @@ Expose the provider name in startup logs and existing lifecycle metrics/logs (`w
 - Verify create rollback removes the Deployment and Service when Service creation or Secret creation fails.
 - Verify a metadata patch updates Deployment metadata and live Pod labels without changing `spec.template`, the ReplicaSet, or the Pod UID, and that the override is reapplied to a replacement Pod.
 - Verify a container restart (`restartCount > 0`) and a replacement Pod with a new UID (`restartCount == 0`) both map to `Failed`/`ContainerRestarted`, and that `ProgressDeadlineExceeded` stays `Pending` while the Deployment continues reconciling.
+- Verify `deployment_reset_is_terminal = false`: a container restart and a replacement Pod keep the sandbox `Running` and surface `restartCount` and `resetReason`; `PodBaselineMissing` still fails closed.
+- Verify PVC opt-in semantics: a pre-existing PVC and an opt-out PVC (`deleteOnSandboxTermination = false`) survive sandbox delete, TTL expiry, and the orphan sweep, while an opt-in managed PVC (`deleteOnSandboxTermination = true`) is deleted on sandbox delete and swept when orphaned.
 - Verify status while a Deployment is being deleted reports `Terminating`, and that a missing Deployment follows the existing `404` behavior.
 - Verify the sweeper removes provider-marked Service, image pull Secret, egress signing Secret, and managed PVC left behind after a Deployment delete crash or an out-of-band Deployment deletion, while leaving a live BatchSandbox/AgentSandbox PVC that shares the `opensandbox.io/id` label untouched.
 - Verify `poolRef`, pause/resume, snapshot, and task-template requests return deterministic errors before creating resources.
