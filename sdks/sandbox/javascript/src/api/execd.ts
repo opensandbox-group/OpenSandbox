@@ -2021,7 +2021,7 @@ export interface components {
         LifecycleStatus: {
             startup: components["schemas"]["LifecycleStartupStatus"];
             preStart?: components["schemas"]["LifecycleHookStatus"];
-            /** @description Active periodic hooks in their configured order; omitted when there are none */
+            /** @description Periodic hooks in their configured order; omitted when there are none */
             periodic?: components["schemas"]["PeriodicLifecycleHookStatus"][];
         };
         LifecycleStartupStatus: {

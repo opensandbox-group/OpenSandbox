@@ -134,6 +134,30 @@ func TestPeriodicStatus(t *testing.T) {
 	assert.Zero(t, manager.Status()[0].ConsecutiveFailures)
 }
 
+func TestPeriodicStatusIgnoresRunCanceledDuringShutdown(t *testing.T) {
+	started := filepath.Join(t.TempDir(), "started")
+	hook := PeriodicHook{
+		Name: "sync", Schedule: "@every 1h",
+		Command: []string{"sh", "-c", `touch "$1"; sleep 10`, "_", started},
+	}
+	manager, err := StartPeriodic(&Config{Periodic: []PeriodicHook{hook}})
+	require.NoError(t, err)
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		manager.run(hook)
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	manager.Stop()
+	<-finished
+
+	assert.Equal(t, HookStatus{}, manager.Status()[0].HookStatus)
+}
+
 func TestPeriodicStatusOmitsNextRunOfDisabledHook(t *testing.T) {
 	manager, err := StartPeriodic(&Config{Periodic: []PeriodicHook{
 		{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}},

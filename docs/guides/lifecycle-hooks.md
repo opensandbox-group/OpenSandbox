@@ -119,7 +119,7 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 
 ## Check Hook Status
 
-`GET /v1/lifecycle/status` on the `execd` endpoint (port `44772`) reports how startup and the hooks are doing:
+`GET /v1/lifecycle/status` on the `execd` endpoint (port `44772`) reports how startup and the hooks are doing. Unlike `/ping` and `/ready`, it requires the sandbox access token when one is configured:
 
 ```json
 {
@@ -141,7 +141,7 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 }
 ```
 
-- `startup.state` is `pending`, `running`, `succeeded`, or `failed`. A `preStart` failure also stops the container, so `failed` may only be visible briefly.
+- `startup.state` is `pending`, `running`, `succeeded`, or `failed`. A `preStart` failure also stops the container, so `failed` may only be visible briefly. A runtime restored from a snapshot reports `succeeded` without `preStart`, because the hook did not run in this `execd` process.
 - The `last*` fields describe the most recent finished run. `lastExitCode` is missing when the command could not be started or was killed, for example on timeout.
 - `nextRunAt` is missing once a periodic hook has been disabled.
 - The status is kept in memory and starts over when the container restarts. Hook output is in the `execd` logs, not in the status.

@@ -3693,7 +3693,7 @@ components:
           $ref: "#/components/schemas/LifecycleHookStatus"
         periodic:
           type: array
-          description: Active periodic hooks in their configured order; omitted when there are none
+          description: Periodic hooks in their configured order; omitted when there are none
           items:
             $ref: "#/components/schemas/PeriodicLifecycleHookStatus"
 

@@ -40,8 +40,8 @@ class LifecycleStatus:
         startup (LifecycleStartupStatus):
         pre_start (LifecycleHookStatus | Unset): Most recent finished run of a hook; omitted for `preStart` until it has
             finished
-        periodic (list[PeriodicLifecycleHookStatus] | Unset): Active periodic hooks in their configured order; omitted
-            when there are none
+        periodic (list[PeriodicLifecycleHookStatus] | Unset): Periodic hooks in their configured order; omitted when
+            there are none
     """
 
     startup: LifecycleStartupStatus

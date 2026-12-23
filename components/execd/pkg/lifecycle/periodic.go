@@ -16,6 +16,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -83,7 +84,10 @@ func (m *PeriodicManager) run(periodic PeriodicHook) {
 	log.Info("lifecycle: periodic hook %q started", periodic.Name)
 	hook := periodic.hook()
 	result := RunHook(m.ctx, hook)
-	m.record(periodic.Name, result)
+	canceled := errors.Is(result.Err, context.Canceled)
+	if !canceled {
+		m.record(periodic.Name, result)
+	}
 	if result.Incomplete {
 		releaseRunning = false
 		m.cron.Remove(m.entryIDs[periodic.Name])
@@ -94,7 +98,7 @@ func (m *PeriodicManager) run(periodic PeriodicHook) {
 		log.Warn("lifecycle: periodic hook %q timed out after %s", periodic.Name, hook.timeout())
 		return
 	}
-	if result.Err != nil && m.ctx.Err() != nil {
+	if canceled {
 		log.Info("lifecycle: periodic hook %q canceled during shutdown", periodic.Name)
 		return
 	}
