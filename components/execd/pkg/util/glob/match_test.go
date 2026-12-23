@@ -217,6 +217,19 @@ var matchTests = []MatchTest{
 	{"a!b(c)", "a!b(c)", true, true, nil, false, false, true, true, 0, 0},
 	{"a!b(c)", "ac", false, false, nil, false, false, true, true, 0, 0},
 	{"\\!(a", "!(a", true, true, nil, false, false, true, !onWindows, 0, 0},
+	{"!(test_*).py", "main.py", true, false, nil, false, false, false, true, 0, 0},
+	{"!(test_*).py", "README.md", false, false, nil, false, false, false, true, 0, 0},
+	{"!(test_*).py", "test_a.py", false, false, nil, false, false, false, true, 0, 0},
+	{"!(a).txt", "b.txt", true, false, nil, false, false, false, true, 0, 0},
+	{"!(a).txt", "b.go", false, false, nil, false, false, false, true, 0, 0},
+	{"!(a).txt", "a.txt", false, false, nil, false, false, false, true, 0, 0},
+	{"*.!(go)", "main.py", true, false, nil, false, false, false, true, 0, 0},
+	{"*.!(go)", "main.go", false, false, nil, false, false, false, true, 0, 0},
+	{"*.!(go)", "main.", true, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/app/x.go", true, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/app/x.txt", false, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/vendor/x.go", false, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/app/sub/x.go", false, false, nil, false, false, false, true, 0, 0},
 }
 
 func TestValidatePattern(t *testing.T) {

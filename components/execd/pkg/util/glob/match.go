@@ -181,14 +181,38 @@ MATCH:
 				}
 				closingIdx += patIdx
 
-				result, err := doMatchWithSeparator(pattern[:negateIdx]+pattern[patIdx+1:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, negateIdx, nameIdx)
-				if err != nil {
-					return false, err
-				} else if !result {
-					return true, nil
-				} else {
-					return false, nil
+				// The group matches a run of name within the current segment
+				// that the group's pattern does not match, and the rest of the
+				// pattern must still match what follows that run.
+				inner := pattern[patIdx+1 : closingIdx]
+				rest := pattern[:negateIdx] + pattern[closingIdx+1:]
+				segmentEnd := nameIdx
+				for segmentEnd < nameLen {
+					nameRune, nameRuneLen := utf8.DecodeRuneInString(name[segmentEnd:])
+					if nameRune == separator {
+						break
+					}
+					segmentEnd += nameRuneLen
 				}
+				for runEnd := nameIdx; ; {
+					innerMatched, err := matchWithSeparator(inner, name[nameIdx:runEnd], separator, validate)
+					if err != nil {
+						return false, err
+					}
+					if !innerMatched {
+						restMatched, err := doMatchWithSeparator(rest, name, separator, validate, -1, -1, -1, -1, negateIdx, runEnd)
+						if err != nil || restMatched {
+							return restMatched, err
+						}
+					}
+					if runEnd >= segmentEnd {
+						break
+					}
+					_, nameRuneLen := utf8.DecodeRuneInString(name[runEnd:])
+					runEnd += nameRuneLen
+				}
+				// No run fits here; let an earlier `*` or `**` consume more.
+				patIdx = negateIdx
 			case '{':
 				startOfSegment = false //nolint:ineffassign
 				beforeIdx := patIdx
@@ -291,6 +315,20 @@ func isZeroLengthPattern(pattern string, separator rune) (ret bool, err error) {
 	// `/**` is a special case - a pattern such as `path/to/a/**` *should* match
 	if pattern == "" || pattern == "*" || pattern == "**" || pattern == string(separator)+"**" {
 		return true, nil
+	}
+
+	if len(pattern) > 1 && pattern[0] == '!' && pattern[1] == '(' {
+		// A negated group matches the empty string unless its pattern does.
+		closingIdx := findMatchedClosingBracketIndex(pattern[1:], separator != '\\')
+		if closingIdx == -1 {
+			return false, globutil.ErrBadPattern
+		}
+		closingIdx++
+		innerEmpty, innerErr := isZeroLengthPattern(pattern[2:closingIdx], separator)
+		if innerEmpty || innerErr != nil {
+			return false, innerErr
+		}
+		return isZeroLengthPattern(pattern[closingIdx+1:], separator)
 	}
 
 	if pattern[0] == '{' {
