@@ -23,6 +23,7 @@ import (
 	"errors"
 	"math"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -70,6 +71,10 @@ type Coordinator struct {
 	confirmed, pending       *Identity
 	commitSent, busy, closed bool
 	cancel                   context.CancelFunc
+	// admitted mirrors the confirmed identity when readable without fencing:
+	// nil before first confirmation, while a commit is pending or indeterminate,
+	// or after Close. Updated exclusively while holding mu.
+	admitted atomic.Pointer[Identity]
 }
 
 // New starts with unknown state. Even authoritative empty state requires Apply.
@@ -101,6 +106,28 @@ func (c *Coordinator) available() error {
 		return ErrBusy
 	}
 	return nil
+}
+
+func (c *Coordinator) syncAdmittedLocked() {
+	if c.closed || c.confirmed == nil || (c.pending != nil && c.commitSent) {
+		c.admitted.Store(nil)
+		return
+	}
+	c.admitted.Store(copyIdentity(c.confirmed))
+}
+
+// AdmittedIdentity returns the last confirmed identity that is not fenced by a
+// pending or indeterminate commit or a closed coordinator, without acquiring
+// the coordinator mutex.
+func (c *Coordinator) AdmittedIdentity() (Identity, bool) {
+	if c == nil {
+		return Identity{}, false
+	}
+	id := c.admitted.Load()
+	if id == nil {
+		return Identity{}, false
+	}
+	return *id, true
 }
 
 // Confirmed returns a metadata copy, or nil for unknown initial state. It refuses
@@ -152,6 +179,7 @@ func (c *Coordinator) Apply(ctx context.Context, vaultRevision, policyEpoch int6
 	c.epoch++
 	r := Identity{c.control, c.subject, c.epoch, vaultRevision, policyEpoch, hex.EncodeToString(digest[:])}
 	c.pending, c.commitSent, c.busy = &r, false, true
+	c.syncAdmittedLocked()
 	ctx, c.cancel = context.WithCancel(ctx)
 	c.mu.Unlock()
 	ack, err := c.transport.Prepare(ctx, r, data)
@@ -171,6 +199,7 @@ func (c *Coordinator) Apply(ctx context.Context, vaultRevision, policyEpoch int6
 		return Identity{}, c.finish(false, ErrClosed)
 	}
 	c.commitSent = true
+	c.syncAdmittedLocked()
 	c.mu.Unlock()
 	ack, err = c.transport.Commit(ctx, r)
 	if err != nil || ack != r {
@@ -255,6 +284,7 @@ func (c *Coordinator) finish(committed bool, err error) error {
 	if err != ErrIndeterminate {
 		c.pending = nil
 	}
+	c.syncAdmittedLocked()
 	return err
 }
 
@@ -266,6 +296,7 @@ func (c *Coordinator) Close() {
 	defer c.mu.Unlock()
 	c.closed = true
 	c.confirmed, c.pending = nil, nil
+	c.syncAdmittedLocked()
 	if c.cancel != nil {
 		c.cancel()
 	}

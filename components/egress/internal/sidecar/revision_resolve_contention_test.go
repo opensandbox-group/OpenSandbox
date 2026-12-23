@@ -245,7 +245,12 @@ func TestResolveVaultAccessContentionDuringMutationPrepareAndCommit(t *testing.T
 
 			t.Logf("[%s] resolveVaultAccess elapsed=%s accessErr=%v", phase, elapsed, accessErr)
 			require.Less(t, elapsed, 50*time.Millisecond, "resolveVaultAccess must not block on %s", phase)
-			require.Nil(t, accessErr)
+			if phase == "held_at_prepare" {
+				require.Nil(t, accessErr)
+			} else {
+				require.NotNil(t, accessErr)
+				require.Equal(t, http.StatusConflict, accessErr.Status)
+			}
 
 			require.NoError(t, <-mutDone)
 
@@ -554,4 +559,103 @@ func TestResolveVaultAccessFencedDuringIndeterminateCommitReconcile(t *testing.T
 	_, staleErr := s.resolveVaultAccess(reqV1)
 	require.NotNil(t, staleErr)
 	require.Equal(t, http.StatusConflict, staleErr.Status)
+}
+
+func TestResolveHandlerFencedDuringPolicyOnlyCommit(t *testing.T) {
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	commitEntered := make(chan struct{})
+	commitRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.commitEnter = commitEntered
+	transport.commitRelease = commitRelease
+	transport.mu.Unlock()
+
+	nextPolicy := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionAllow, Target: "api.example.com"},
+			{Action: policy.ActionAllow, Target: "extra.example.com"},
+		},
+	}
+
+	mutDone := make(chan error, 1)
+	go func() {
+		s.mu.Lock()
+		m.mu.Lock()
+		_, pErr := s.applyRevisionPolicyLocked(mutationContext(t), m, effectivePolicyInputs{user: nextPolicy}, false)
+		m.mu.Unlock()
+		s.mu.Unlock()
+		mutDone <- pErr
+	}()
+
+	<-commitEntered
+
+	reqV1 := admissionRequest(t, *v1)
+	start := time.Now()
+	_, accessErr := s.resolveVaultAccess(reqV1)
+	elapsed := time.Since(start)
+	require.Less(t, elapsed, 50*time.Millisecond)
+	require.NotNil(t, accessErr)
+	require.Equal(t, http.StatusConflict, accessErr.Status)
+
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, admissionRequest(t, *v1))
+	require.Equal(t, http.StatusConflict, rec.Code)
+
+	close(commitRelease)
+	require.NoError(t, <-mutDone)
+
+	// Stale V1 (PolicyEpoch 0, same VaultRevision) must stay 409; V2 (PolicyEpoch 1) must succeed.
+	recStale := httptest.NewRecorder()
+	handler.ServeHTTP(recStale, admissionRequest(t, *v1))
+	require.Equal(t, http.StatusConflict, recStale.Code)
+
+	v2, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v2)
+	require.Equal(t, v1.VaultRevision, v2.VaultRevision)
+	require.Equal(t, int64(1), v2.PolicyEpoch)
+
+	recV2 := httptest.NewRecorder()
+	handler.ServeHTTP(recV2, admissionRequest(t, *v2))
+	require.Equal(t, http.StatusOK, recV2.Code)
+}
+
+func TestResolveVaultAccessFencedBetweenCommitAckAndPublishAndOnClose(t *testing.T) {
+	s, _, _, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	// Simulate Coordinator having committed V2 before s.resolveAdmission is republished.
+	v2, err := coord.Apply(context.Background(), v1.VaultRevision, v1.PolicyEpoch+1, []byte("v2"))
+	require.NoError(t, err)
+
+	_, v1Err := s.resolveVaultAccess(admissionRequest(t, *v1))
+	require.NotNil(t, v1Err)
+	require.Equal(t, http.StatusConflict, v1Err.Status)
+
+	_, v2Err := s.resolveVaultAccess(admissionRequest(t, v2))
+	require.NotNil(t, v2Err)
+	require.Equal(t, http.StatusConflict, v2Err.Status)
+
+	// Re-publish V2, then close Coordinator without calling clearResolveAdmission().
+	s.mu.Lock()
+	s.mitm.mu.RLock()
+	s.publishResolveAdmissionLocked(s.mitm)
+	s.mitm.mu.RUnlock()
+	s.mu.Unlock()
+
+	_, okErr := s.resolveVaultAccess(admissionRequest(t, v2))
+	require.Nil(t, okErr)
+
+	coord.Close()
+	_, closedErr := s.resolveVaultAccess(admissionRequest(t, v2))
+	require.NotNil(t, closedErr)
+	require.Equal(t, http.StatusConflict, closedErr.Status)
 }

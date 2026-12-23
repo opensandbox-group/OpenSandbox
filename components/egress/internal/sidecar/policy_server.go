@@ -274,7 +274,8 @@ type policyServer struct {
 }
 
 type resolveAdmissionSnapshot struct {
-	confirmed revision.Identity
+	confirmed   revision.Identity
+	coordinator *revision.Coordinator
 }
 
 func (s *policyServer) clearResolveAdmission() {
@@ -284,7 +285,8 @@ func (s *policyServer) clearResolveAdmission() {
 // publishResolveAdmissionLocked publishes an immutable snapshot of the current
 // confirmed revision identity. The caller must hold m.mu (read or write) when m != nil.
 func (s *policyServer) publishResolveAdmissionLocked(m *mitmTransparent) {
-	if s.revisionRecoveryRequired.Load() || m == nil || m.stopping || m.running == nil {
+	if s.revisionRecoveryRequired.Load() || m == nil || s.mitm != m || m.stopping || m.running == nil ||
+		(s.mitmGate != nil && s.mitmGate.MitmPending()) {
 		s.clearResolveAdmission()
 		return
 	}
@@ -305,7 +307,10 @@ func (s *policyServer) publishResolveAdmissionLocked(m *mitmTransparent) {
 		s.clearResolveAdmission()
 		return
 	}
-	s.resolveAdmission.Store(&resolveAdmissionSnapshot{confirmed: *confirmed})
+	s.resolveAdmission.Store(&resolveAdmissionSnapshot{
+		confirmed:   *confirmed,
+		coordinator: coordinator,
+	})
 }
 
 type policyStatusResponse struct {
@@ -754,10 +759,16 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	var expected *int64
 	if admission != nil {
 		snap := s.resolveAdmission.Load()
-		valid := admission.SubjectKey == "" &&
+		valid := false
+		if admission.SubjectKey == "" &&
 			!s.revisionRecoveryRequired.Load() &&
+			(s.mitmGate == nil || !s.mitmGate.MitmPending()) &&
 			snap != nil &&
-			snap.confirmed == admission.Revision
+			snap.confirmed == admission.Revision &&
+			snap.coordinator != nil {
+			admitted, ok := snap.coordinator.AdmittedIdentity()
+			valid = ok && admitted == snap.confirmed
+		}
 		if !valid {
 			return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusConflict, Reason: "resolution invalidated"}
 		}
