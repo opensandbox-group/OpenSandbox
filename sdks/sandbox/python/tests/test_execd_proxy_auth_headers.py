@@ -20,6 +20,10 @@ and cannot be guessed. When the client declared server-proxy mode the
 request passes the server's auth gate and must carry the API key; in direct
 mode the key would travel straight into the untrusted sandbox and must
 never be attached.
+
+The same holds for a key supplied through ``headers`` or returned by the
+endpoint: in server-proxy mode it wins over the configured one and is sent
+once, and in direct mode it is removed before the first request.
 """
 
 from __future__ import annotations
@@ -186,5 +190,138 @@ def test_sync_execd_request_never_carries_api_key_in_direct_mode() -> None:
     adapter.write_files([WriteEntry(path="/tmp/a.txt", data="hello")])
 
     assert "open-sandbox-api-key" not in _headers(transport.request)
+
+    adapter._httpx_client.close()
+
+
+def _api_key_lines(request: httpx.Request | None) -> list[tuple[str, str]]:
+    """Every API-key header on the wire, with the name as it was sent."""
+    assert request is not None
+    return [
+        (name.decode(), value.decode())
+        for name, value in request.headers.raw
+        if name.lower() == b"open-sandbox-api-key"
+    ]
+
+
+# A key supplied through `headers` or returned by the endpoint follows the contract the
+# JS, Go and C# SDKs keep: header names are case-insensitive, an explicit key (even an
+# empty one) wins over the configured one in server-proxy mode, and no key at all
+# reaches a sandbox the client connects to directly.
+_HEADER_PRECEDENCE_CASES = [
+    pytest.param(
+        {"OPEN-SANDBOX-API-KEY": "explicit"},
+        {},
+        True,
+        [("OPEN-SANDBOX-API-KEY", "explicit")],
+        id="proxy-explicit-key-ahead-of-configured-key",
+    ),
+    pytest.param(
+        {"open-sandbox-api-key": "explicit"},
+        {},
+        True,
+        [("open-sandbox-api-key", "explicit")],
+        id="proxy-lowercase-key-sent-once",
+    ),
+    pytest.param(
+        {"OPEN-SANDBOX-API-KEY": ""},
+        {},
+        True,
+        [("OPEN-SANDBOX-API-KEY", "")],
+        id="proxy-explicit-empty-key-preserved",
+    ),
+    pytest.param(
+        {},
+        {"OPEN-SANDBOX-API-KEY": "endpoint-key"},
+        True,
+        [("OPEN-SANDBOX-API-KEY", "endpoint-key")],
+        id="proxy-endpoint-key-ahead-of-configured-key",
+    ),
+    pytest.param(
+        {"open-sandbox-api-key": "explicit"},
+        {"OPEN-SANDBOX-API-KEY": "endpoint-key"},
+        True,
+        [("OPEN-SANDBOX-API-KEY", "endpoint-key")],
+        id="proxy-endpoint-key-replaces-connection-key",
+    ),
+    pytest.param(
+        {"OPEN-SANDBOX-API-KEY": "explicit"},
+        {},
+        False,
+        [],
+        id="direct-strips-explicit-key",
+    ),
+    pytest.param(
+        {"open-sandbox-api-key": "explicit"},
+        {},
+        False,
+        [],
+        id="direct-strips-lowercase-explicit-key",
+    ),
+    pytest.param(
+        {},
+        {"OPEN-SANDBOX-API-KEY": "endpoint-key"},
+        False,
+        [],
+        id="direct-strips-endpoint-key",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("connection_headers", "endpoint_headers", "use_server_proxy", "expected"),
+    _HEADER_PRECEDENCE_CASES,
+)
+async def test_async_execd_api_key_header_precedence(
+    connection_headers: dict[str, str],
+    endpoint_headers: dict[str, str],
+    use_server_proxy: bool,
+    expected: list[tuple[str, str]],
+) -> None:
+    transport = _CaptureAsyncTransport()
+    adapter = FilesystemAdapter(
+        ConnectionConfig(
+            api_key="tenant-key-1",
+            protocol="https",
+            transport=transport,
+            use_server_proxy=use_server_proxy,
+            headers=connection_headers,
+        ),
+        SandboxEndpoint(endpoint=PROXY_FORM_ENDPOINT, headers=endpoint_headers),
+    )
+
+    await adapter.write_files([WriteEntry(path="/tmp/a.txt", data="hello")])
+
+    assert _api_key_lines(transport.request) == expected
+
+    await adapter._httpx_client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("connection_headers", "endpoint_headers", "use_server_proxy", "expected"),
+    _HEADER_PRECEDENCE_CASES,
+)
+def test_sync_execd_api_key_header_precedence(
+    connection_headers: dict[str, str],
+    endpoint_headers: dict[str, str],
+    use_server_proxy: bool,
+    expected: list[tuple[str, str]],
+) -> None:
+    transport = _CaptureSyncTransport()
+    adapter = FilesystemAdapterSync(
+        ConnectionConfigSync(
+            api_key="tenant-key-1",
+            protocol="https",
+            transport=transport,
+            use_server_proxy=use_server_proxy,
+            headers=connection_headers,
+        ),
+        SandboxEndpoint(endpoint=PROXY_FORM_ENDPOINT, headers=endpoint_headers),
+    )
+
+    adapter.write_files([WriteEntry(path="/tmp/a.txt", data="hello")])
+
+    assert _api_key_lines(transport.request) == expected
 
     adapter._httpx_client.close()
