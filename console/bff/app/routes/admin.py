@@ -235,15 +235,23 @@ async def admin_delete_sandbox(
     tenant = _require_tenant_query(request)
     ns = tenant_namespace_for_name(tenant)
     final_sandbox = await admin_get_sandbox(tenant, sandbox_id)
-    result = await admin_lifecycle_request(tenant, "DELETE", f"/sandboxes/{sandbox_id}", request=request)
-    if isinstance(result, dict):
+    api_key = api_key_for_tenant_name(tenant)
+    params = forwarded_query_params(request, exclude={"tenant"})
+    client = LifecycleClient(get_settings())
+    resp = await client.request(
+        api_key,
+        "DELETE",
+        f"/sandboxes/{sandbox_id}",
+        params=params,
+    )
+    if resp.status_code < 400:
         history_tasks.schedule_mark_deleted(
             sandbox_id,
             tenant=tenant,
             namespace=ns,
             final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
         )
-    return result
+    return await passthrough_json(resp)
 
 
 @router.post("/sandboxes/{sandbox_id}/renew-expiration")

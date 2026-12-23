@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from app.config import Settings
@@ -33,17 +34,18 @@ _PAGE_SIZE = 200
 async def _live_sandboxes_for_tenant(
     settings: Settings,
     tenant: TenantRecord,
-) -> tuple[list[dict[str, Any]] | None, bool]:
+) -> tuple[list[dict[str, Any]] | None, bool, datetime]:
     """Paginated Lifecycle list for one tenant.
 
-    Returns ``(items, scan_complete)``. ``items`` is ``None`` when upstream failed.
-  When the page cap is hit while more pages remain, ``scan_complete`` is false and
-    callers must not treat missing IDs as terminated.
+    Returns ``(items, scan_complete, scan_started_at)``. ``items`` is ``None`` when
+    upstream failed. When the page cap is hit while more pages remain,
+    ``scan_complete`` is false and callers must not treat missing IDs as terminated.
     """
     client = LifecycleClient(settings)
     items: list[dict[str, Any]] = []
     page = 1
     scan_complete = True
+    scan_started_at = datetime.now(timezone.utc)
     while page <= _MAX_PAGES:
         resp = await client.request(
             tenant.api_key,
@@ -57,13 +59,13 @@ async def _live_sandboxes_for_tenant(
                 tenant.name,
                 resp.status_code,
             )
-            return None, True
+            return None, True, scan_started_at
         try:
             data = resp.json()
         except Exception:
-            return None, True
+            return None, True, scan_started_at
         if not isinstance(data, dict):
-            return None, True
+            return None, True, scan_started_at
         for item in data.get("items") or []:
             if isinstance(item, dict) and item.get("id"):
                 items.append(item)
@@ -79,7 +81,7 @@ async def _live_sandboxes_for_tenant(
                 tenant.name,
                 _MAX_PAGES,
             )
-    return items, scan_complete
+    return items, scan_complete, scan_started_at
 
 
 def _sync_tenant_history(
@@ -88,6 +90,7 @@ def _sync_tenant_history(
     live_items: list[dict[str, Any]],
     *,
     scan_complete: bool,
+    scan_started_at: datetime,
 ) -> None:
     store.claim_blank_tenant_rows(
         settings,
@@ -113,6 +116,7 @@ def _sync_tenant_history(
             settings,
             tenant_name=tenant.name,
             live_sandbox_ids=live_ids,
+            reconcile_started_at=scan_started_at,
         )
 
 
@@ -143,7 +147,9 @@ async def sync_with_lifecycle(
         return
 
     async def _one(tenant: TenantRecord) -> None:
-        live_items, scan_complete = await _live_sandboxes_for_tenant(settings, tenant)
+        live_items, scan_complete, scan_started_at = await _live_sandboxes_for_tenant(
+            settings, tenant
+        )
         if live_items is None:
             return
         await asyncio.to_thread(
@@ -152,6 +158,7 @@ async def sync_with_lifecycle(
             tenant,
             live_items,
             scan_complete=scan_complete,
+            scan_started_at=scan_started_at,
         )
 
     await asyncio.gather(*[_one(t) for t in tenants])

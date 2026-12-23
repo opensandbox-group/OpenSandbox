@@ -144,8 +144,8 @@ def _ensure_schema(pool: ConnectionPool) -> None:
             """
             CREATE TABLE IF NOT EXISTS sandbox_lifecycle_history (
                 sandbox_id TEXT PRIMARY KEY,
-                tenant_name TEXT NOT NULL,
-                namespace TEXT NOT NULL,
+                tenant_name TEXT NOT NULL DEFAULT '',
+                namespace TEXT NOT NULL DEFAULT '',
                 state TEXT,
                 image_uri TEXT,
                 lifecycle_created_at TIMESTAMPTZ,
@@ -186,6 +186,12 @@ def _ensure_schema(pool: ConnectionPool) -> None:
         )
         conn.execute(
             "ALTER TABLE sandbox_lifecycle_history ADD COLUMN IF NOT EXISTS metadata JSONB"
+        )
+        conn.execute(
+            "ALTER TABLE sandbox_lifecycle_history ALTER COLUMN tenant_name SET DEFAULT ''"
+        )
+        conn.execute(
+            "ALTER TABLE sandbox_lifecycle_history ALTER COLUMN namespace SET DEFAULT ''"
         )
         conn.execute(
             """
@@ -1145,11 +1151,24 @@ def claim_blank_tenant_rows(
         )
 
 
+def _eligible_for_missing_close(row: dict[str, Any], reconcile_started_at: datetime | None) -> bool:
+    """Skip rows first seen at or after the reconcile scan began (in-list race)."""
+    if reconcile_started_at is None:
+        return True
+    created = row.get("lifecycle_created_at") or row.get("first_recorded_at")
+    if created is None:
+        return True
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return created < reconcile_started_at
+
+
 def mark_missing_as_terminated(
     settings: Settings,
     *,
     tenant_name: str,
     live_sandbox_ids: set[str],
+    reconcile_started_at: datetime | None = None,
 ) -> int:
     """Close history rows that Lifecycle no longer lists.
 
@@ -1163,14 +1182,21 @@ def mark_missing_as_terminated(
     with _pool.connection() as conn:
         rows = conn.execute(
             """
-            SELECT sandbox_id FROM sandbox_lifecycle_history
+            SELECT sandbox_id, lifecycle_created_at, first_recorded_at
+            FROM sandbox_lifecycle_history
             WHERE tenant_name = %s
               AND deleted_at IS NULL
               AND (state IS NULL OR state NOT IN ('Terminated', 'Failed', 'Stopping'))
             """,
             (tenant_name,),
         ).fetchall()
-        stale = [r["sandbox_id"] for r in rows if r["sandbox_id"] not in live_sandbox_ids]
+        cutoff = reconcile_started_at
+        stale = [
+            r["sandbox_id"]
+            for r in rows
+            if r["sandbox_id"] not in live_sandbox_ids
+            and _eligible_for_missing_close(r, cutoff)
+        ]
         if not stale:
             return 0
         conn.execute(
