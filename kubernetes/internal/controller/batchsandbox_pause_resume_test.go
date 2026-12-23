@@ -2428,8 +2428,11 @@ func TestBuildRuntimeView_OnFailureCleanExitCompletes(t *testing.T) {
 }
 
 func TestBuildRuntimeView_MultiReplicaCompletionRequiresAllPods(t *testing.T) {
-	// One finished replica must not complete a multi-replica sandbox while its
-	// sibling is still running; the sandbox stays Succeed until every pod is done.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(2))},
+		Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed},
+	}
 	completedPod := completedMainContainerPod("sbx-0", nil)
 	runningReadyPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "sbx-1", Namespace: "default"},
@@ -2455,26 +2458,35 @@ func TestBuildRuntimeView_MultiReplicaCompletionRequiresAllPods(t *testing.T) {
 	}
 
 	t.Run("partial completion keeps the sandbox running", func(t *testing.T) {
-		bs := &sandboxv1alpha1.BatchSandbox{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default"},
-			Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed},
-		}
-
 		view := buildRuntimeView(bs, []*corev1.Pod{completedPod, runningReadyPod})
 
 		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, view.status.Phase,
 			"a single finished replica must not complete the whole sandbox")
 	})
 
+	t.Run("waits for a missing replica", func(t *testing.T) {
+		view := buildRuntimeView(bs, []*corev1.Pod{completedPod})
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, view.status.Phase)
+		assert.Nil(t, findReadyCondition(view.status.Conditions))
+	})
+
+	t.Run("a surplus pod cannot stand in for a missing index", func(t *testing.T) {
+		view := buildRuntimeView(bs, []*corev1.Pod{completedPod, completedMainContainerPod("sbx-2", nil)})
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, view.status.Phase)
+	})
+
 	t.Run("all replicas completed converges to Completed", func(t *testing.T) {
-		bs := &sandboxv1alpha1.BatchSandbox{
-			ObjectMeta: metav1.ObjectMeta{Name: "test-bs", Namespace: "default"},
-			Status:     sandboxv1alpha1.BatchSandboxStatus{Phase: sandboxv1alpha1.BatchSandboxPhaseSucceed},
-		}
 		second := completedMainContainerPod("sbx-1", nil)
 
 		view := buildRuntimeView(bs, []*corev1.Pod{completedPod, second})
 
+		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase)
+	})
+
+	t.Run("pooled pods can be released individually", func(t *testing.T) {
+		pooled := bs.DeepCopy()
+		pooled.Spec.PoolRef = "warm"
+		view := buildRuntimeView(pooled, []*corev1.Pod{completedMainContainerPod("warm-abc", nil)})
 		assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseCompleted, view.status.Phase)
 	})
 }
