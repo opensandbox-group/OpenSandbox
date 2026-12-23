@@ -90,7 +90,7 @@ osb file mv <sandbox-id> /old/path /new/path -o json
 
 Prefer `replace` for small text substitutions and `mv` for rename/path changes. Do not rewrite a full file when a targeted replace is enough.
 
-`replace` changes every exact match and exits 0 even when nothing matches. Check `replaced_count` in the output before continuing: `0` means the edit was not applied, and `null` means an older sandbox did not report a count, so read the file back.
+`replace` changes every exact match and exits 0 even when nothing matches. Check `replaced_count` in the output before continuing: `0` means the edit was not applied, and `null` means an older sandbox did not report a count, so read the file back. With table output, look for `No match found` or `match count not reported` instead.
 
 Create directories:
 

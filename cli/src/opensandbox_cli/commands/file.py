@@ -467,8 +467,9 @@ def file_replace(
         results = sandbox.files.replace_contents_detailed(
             [ContentReplaceEntry(path=path, old_content=old, new_content=new)]
         )
-        # Older execd builds return an empty body, so the count is unknown.
-        count = results[0].replaced_count if results else None
+        # Results are keyed by path. Older execd builds return an empty body, so
+        # the count is unknown.
+        count = next((r.replaced_count for r in results if r.path == path), None)
         if count == 0:
             message = f"No match found in: {path}"
         elif count is None:
@@ -477,6 +478,8 @@ def file_replace(
             message = f"Replaced in: {path} ({count} {'match' if count == 1 else 'matches'})"
 
         if obj.output.fmt != "table":
+            # The request succeeded even with no match, so status stays "ok" for
+            # existing scripts; replaced_count carries the outcome.
             obj.output.print_dict({"status": "ok", "message": message, "replaced_count": count})
         elif count == 0:
             obj.output.info(message)
