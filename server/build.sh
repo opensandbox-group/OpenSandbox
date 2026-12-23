@@ -45,6 +45,11 @@ fi
 # .git-less image build. The workflow sets this to the tag without the leading
 # "v" (e.g. 0.2.2). Unset for local/non-release builds -> current behavior.
 BUILD_ARGS=()
+# IMAGE_REVISION (the release workflow sets it) records the source commit, so a
+# reused image can prove which commit it was built from.
+if [[ -n "${IMAGE_REVISION:-}" ]]; then
+  BUILD_ARGS+=(--label "org.opencontainers.image.revision=${IMAGE_REVISION}")
+fi
 if [[ -n "${SETUPTOOLS_SCM_PRETEND_VERSION:-}" ]]; then
   BUILD_ARGS+=(--build-arg "SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION}")
 fi

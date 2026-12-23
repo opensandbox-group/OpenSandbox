@@ -540,7 +540,8 @@ cp "$BOM_FILE_TMP" "$BOM_FILE"
 git add "$BOM_FILE" "$NOTES_FILE"
 if git diff --cached --quiet; then
   warn "BOM commit is empty; reusing HEAD as C_bom."
-  C_BOM="$C_BUILD"
+  # HEAD holds the BOM; with --build-commit, C_BUILD may be an older commit without it.
+  C_BOM="$(git rev-parse HEAD)"
 else
   git commit -m "release(opensandbox): pin BOM for ${VERSION}"
   C_BOM="$(git rev-parse HEAD)"

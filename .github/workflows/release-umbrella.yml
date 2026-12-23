@@ -186,6 +186,8 @@ jobs:
         env:
           COMPONENT: ${{ matrix.component }}
           SETUPTOOLS_SCM_PRETEND_VERSION: ${{ needs.resolve.outputs.version }}
+          # build.sh labels the image org.opencontainers.image.revision with it
+          IMAGE_REVISION: ${{ github.sha }}
           # release tags once the publish gate opens, run-scoped staging
           # tags before that; dry runs push nothing (PUSH=false)
           IMAGE_TAG: "${{ (inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true') && format('release-{0}', needs.resolve.outputs.version) || format('staging-{0}-{1}', github.sha, github.run_id) }}"
@@ -217,6 +219,7 @@ jobs:
           printf '{"%s": "%s"}\n' \
             "${{ matrix.component }}" \
             "${{ steps.build.outputs.digest }}" > "digest-${{ matrix.component }}.json"
+          printf '{"%s": "%s"}\n' "${{ matrix.component }}" "$GITHUB_SHA" > "revision-${{ matrix.component }}.json"
 
       - name: Record existing release digest
         if: steps.already_released.outputs.released == 'true'
@@ -225,14 +228,23 @@ jobs:
           COMPONENT: ${{ matrix.component }}
         run: |
           set -euo pipefail
-          digest="$(crane digest "docker.io/opensandbox/${COMPONENT}:release-${VERSION}")"
+          image="docker.io/opensandbox/${COMPONENT}:release-${VERSION}"
+          digest="$(crane digest "$image")"
+          revision="$(crane config --platform linux/amd64 "$image" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
+          if [[ -z "$revision" ]]; then
+            echo "::error::${image} has no org.opencontainers.image.revision label, so the commit it was built from is unknown. Delete the release-${VERSION} tags to rebuild, or release a new version."
+            exit 1
+          fi
           printf '{"%s": "%s"}\n' "$COMPONENT" "$digest" > "digest-${COMPONENT}.json"
+          printf '{"%s": "%s"}\n' "$COMPONENT" "$revision" > "revision-${COMPONENT}.json"
 
       - name: Upload digest manifest
         uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.component }}
-          path: digest-${{ matrix.component }}.json
+          path: |
+            digest-${{ matrix.component }}.json
+            revision-${{ matrix.component }}.json
           retention-days: 14
 
   build-fast-sandbox:
@@ -310,6 +322,8 @@ jobs:
           # same publish gate as build-images; dry runs push nothing (PUSH=false)
           IMAGE_TAG: "${{ (inputs.dry_run == false && vars.UMBRELLA_PUBLISH_ENABLED == 'true') && format('release-{0}', needs.resolve.outputs.version) || format('staging-{0}-{1}', github.sha, github.run_id) }}"
           PUSH: ${{ inputs.dry_run == false }}
+          # build-fast-sandbox.sh and the fast-sandbox Makefile pass these to docker build
+          DOCKER_BUILD_FLAGS: --label org.opencontainers.image.revision=${{ github.sha }}
         run: |
           GHCR_REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/opensandbox"
           export GHCR_REPO
@@ -340,6 +354,7 @@ jobs:
             jq --arg k "${img}" --arg v "${d}" '. + {($k): $v}' digest-fast-sandbox.json > tmp.json && mv tmp.json digest-fast-sandbox.json
           done
           cat digest-fast-sandbox.json
+          jq 'map_values(env.GITHUB_SHA)' digest-fast-sandbox.json > revision-fast-sandbox.json
 
       - name: Record existing release digests
         if: steps.already_released.outputs.released == 'true'
@@ -348,9 +363,17 @@ jobs:
         run: |
           set -euo pipefail
           jq -n '{}' > digest-fast-sandbox.json
+          jq -n '{}' > revision-fast-sandbox.json
           for img in fsb-controller fsb-fastlet fsb-fastlet-proxy fsb-janitor fsb-firecracker-runtime fsb-sandboxtemplate-builder; do
-            d="$(crane digest "docker.io/opensandbox/${img}:release-${VERSION}")"
+            ref="docker.io/opensandbox/${img}:release-${VERSION}"
+            d="$(crane digest "$ref")"
+            rev="$(crane config --platform linux/amd64 "$ref" | jq -r '.config.Labels["org.opencontainers.image.revision"] // empty')"
+            if [[ -z "$rev" ]]; then
+              echo "::error::${ref} has no org.opencontainers.image.revision label, so the commit it was built from is unknown. Delete the release-${VERSION} tags to rebuild, or release a new version."
+              exit 1
+            fi
             jq --arg k "${img}" --arg v "${d}" '. + {($k): $v}' digest-fast-sandbox.json > tmp.json && mv tmp.json digest-fast-sandbox.json
+            jq --arg k "${img}" --arg v "${rev}" '. + {($k): $v}' revision-fast-sandbox.json > tmp.json && mv tmp.json revision-fast-sandbox.json
           done
           cat digest-fast-sandbox.json
 
@@ -358,7 +381,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: digest-fast-sandbox
-          path: digest-fast-sandbox.json
+          path: |
+            digest-fast-sandbox.json
+            revision-fast-sandbox.json
           retention-days: 14
 
   packages:
@@ -411,12 +436,28 @@ jobs:
           jq -s 'add' digests/digest-*/digest-*.json > /tmp/digests.json
           cat /tmp/digests.json
 
+      # Every image, built now or reused from an earlier run, names the commit
+      # it was built from; the BOM pairs the digests with that one commit.
+      - name: Resolve the build commit
+        id: build_commit
+        run: |
+          set -euo pipefail
+          jq -s 'add' digests/digest-*/revision-*.json > /tmp/revisions.json
+          cat /tmp/revisions.json
+          count="$(jq '[.[]] | unique | length' /tmp/revisions.json)"
+          if [[ "$count" -ne 1 ]]; then
+            echo "::error::The images were not built from one commit: $(jq -c '[.[]] | unique' /tmp/revisions.json). Rebuild them from one commit."
+            exit 1
+          fi
+          echo "commit=$(jq -r '[.[]] | first' /tmp/revisions.json)" >> "$GITHUB_OUTPUT"
+
       - name: Commit BOM and release notes
         id: bom
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
           CHANNEL: ${{ needs.resolve.outputs.channel }}
           RELEASE_BRANCH: ${{ needs.resolve.outputs.release_branch }}
+          BUILD_COMMIT: ${{ steps.build_commit.outputs.commit }}
         run: |
           git config user.name "opensandbox-release-bot"
           git config user.email "opensandbox-release-bot@users.noreply.github.com"
@@ -426,7 +467,7 @@ jobs:
             --channel "$CHANNEL" \
             --release-branch "$RELEASE_BRANCH" \
             --digests-manifest /tmp/digests.json \
-            --build-commit "$GITHUB_SHA" \
+            --build-commit "$BUILD_COMMIT" \
             --no-tags \
             --skip-remote-check
           if [[ "$(git rev-parse HEAD)" == "$base_head" ]]; then
@@ -440,6 +481,7 @@ jobs:
       # mandates review. Requires the repo setting "Allow GitHub Actions to
       # create and approve pull requests".
       - name: Open BOM PR and merge
+        id: merge
         if: steps.bom.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -456,13 +498,16 @@ jobs:
           pr_num="$(gh pr list --head "$HEAD_BRANCH" --base "$RELEASE_BRANCH" \
             --state open --json number --jq '.[0].number // empty' || true)"
           if [[ -z "$pr_num" ]]; then
-            gh pr create \
+            pr_url="$(gh pr create \
               --base "$RELEASE_BRANCH" \
               --head "$HEAD_BRANCH" \
               --title "release(opensandbox): pin BOM for ${VERSION}" \
-              --body "Umbrella release BOM for \`${VERSION}\` (generated by the release-umbrella workflow). Needs one code-owner approval; the workflow merges once review requirements are satisfied."
-            pr_num="$(gh pr view "$HEAD_BRANCH" --json number --jq .number)"
+              --body "Umbrella release BOM for \`${VERSION}\` (generated by the release-umbrella workflow). Needs one code-owner approval; the workflow merges once review requirements are satisfied.")"
+            pr_num="${pr_url##*/}"
           fi
+          # release/<version> is reused by every same-version run, so later
+          # steps look the PR up by this number, never by the branch name
+          echo "pr_num=${pr_num}" >> "$GITHUB_OUTPUT"
 
           # merge as soon as mergeable (or wait up to 90 min for code-owner
           # approval when the branch ruleset mandates review), guarded so a
@@ -470,7 +515,7 @@ jobs:
           echo "Waiting for BOM PR #${pr_num} to become mergeable (up to 90m if review is required)..."
           deadline=$((SECONDS + 90 * 60))
           while :; do
-            read -r pr_state merge_state <<<"$(gh pr view "$HEAD_BRANCH" \
+            read -r pr_state merge_state <<<"$(gh pr view "$pr_num" \
               --json state,mergeStateStatus --jq '.state + " " + .mergeStateStatus')"
             case "$pr_state" in
               MERGED) echo "BOM PR #${pr_num} merged."; exit 0 ;;
@@ -499,22 +544,36 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.resolve.outputs.version }}
           CHANGED: ${{ steps.bom.outputs.changed }}
-          HEAD_BRANCH: release/${{ needs.resolve.outputs.version }}
+          PR_NUM: ${{ steps.merge.outputs.pr_num }}
+          BUILD_COMMIT: ${{ steps.build_commit.outputs.commit }}
         run: |
           set -euo pipefail
           if [[ "$CHANGED" == "true" ]]; then
-            commit="$(gh pr view "$HEAD_BRANCH" --json mergeCommit --jq '.mergeCommit.oid')"
+            # for a rebase merge this is the commit the base branch moved to
+            commit="$(gh pr view "$PR_NUM" --json mergeCommit --jq '.mergeCommit.oid // empty')"
+            if [[ -z "$commit" ]]; then
+              echo "::error::BOM PR #${PR_NUM} reports no merge commit."
+              exit 1
+            fi
             git fetch --no-tags origin "$commit"
           else
             commit="$(git rev-parse HEAD)"
           fi
-          drift="$(git diff --name-only "$GITHUB_SHA" "$commit" -- . ":(exclude)docs/releases/${VERSION}.yaml")"
+          if ! git cat-file -e "${commit}:docs/releases/${VERSION}.yaml"; then
+            echo "::error::Release commit ${commit} does not contain docs/releases/${VERSION}.yaml."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$BUILD_COMMIT" "$commit"; then
+            echo "::error::Build commit ${BUILD_COMMIT} is not an ancestor of release commit ${commit}."
+            exit 1
+          fi
+          drift="$(git diff --name-only "$BUILD_COMMIT" "$commit" -- . ":(exclude)docs/releases/${VERSION}.yaml")"
           if [[ -n "$drift" ]]; then
-            echo "::error::Release commit ${commit} differs from build commit ${GITHUB_SHA} beyond the BOM: ${drift//$'\n'/, }"
+            echo "::error::Release commit ${commit} differs from build commit ${BUILD_COMMIT} beyond the BOM: ${drift//$'\n'/, }"
             exit 1
           fi
           echo "release_commit=${commit}" >> "$GITHUB_OUTPUT"
-          echo "Release commit ${commit}: build commit ${GITHUB_SHA} plus the ${VERSION} BOM."
+          echo "Release commit ${commit}: build commit ${BUILD_COMMIT} plus the ${VERSION} BOM."
 
   release:
     name: Mint tags and publish GitHub Release

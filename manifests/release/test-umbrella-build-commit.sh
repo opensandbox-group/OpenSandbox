@@ -27,8 +27,24 @@ trap 'rm -rf "$work"' EXIT
 failures=0
 
 run() {
-  # Prints the script's output; the guard runs before anything that needs a full checkout.
-  "$script" --version 9.9.9 --release-branch main --skip-remote-check --dry-run "$@" 2>&1 || true
+  # Prints the script's output and then its exit status; the guard runs before
+  # anything that needs a full checkout.
+  local status=0
+  "$script" --version 9.9.9 --release-branch main --skip-remote-check --dry-run "$@" 2>&1 || status=$?
+  echo "[exit ${status}]"
+}
+
+# A refused build commit must stop the script with an error, not warn and go
+# on: a dry run in this scratch repo fails later anyway, so the exit status
+# alone would not tell the two apart.
+refused() {
+  local name="$1" pattern="$2" out="$3"
+  if grep -q -- "^\[umbrella\]\[error\] .*${pattern}" <<<"$out" && ! grep -q '^\[exit 0\]$' <<<"$out"; then
+    echo "ok   - $name stops with an error"
+  else
+    echo "FAIL - $name (expected '$pattern' as an error that stops the script)"
+    failures=$((failures + 1))
+  fi
 }
 
 expect() {
@@ -65,9 +81,12 @@ git add -A && git commit -q -m "later change"
 out="$(run --build-commit "$build")"
 expect "branch moved past the build commit" "differs from build commit" present "$out"
 expect "the changed file is named" "spec.yaml" present "$out"
+refused "branch moved past the build commit" "differs from build commit" "$out"
 
 git checkout -q --orphan other && git commit -q --allow-empty -m unrelated && git branch -q -M other main
-expect "build commit not on the branch" "is not an ancestor" present "$(run --build-commit "$build")"
+out="$(run --build-commit "$build")"
+expect "build commit not on the branch" "is not an ancestor" present "$out"
+refused "build commit not on the branch" "is not an ancestor" "$out"
 
 [[ "$failures" -eq 0 ]] || { echo "$failures check(s) failed"; exit 1; }
 echo "all checks passed"
