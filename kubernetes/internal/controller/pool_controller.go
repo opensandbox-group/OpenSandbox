@@ -1025,6 +1025,7 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
 
 	// Results are written by index so each goroutine writes to a unique slot without synchronization.
 	results := make([]recycleResult, len(tasks))
+	evictHandler := eviction.NewEvictionHandler(ctx, r.Client, pool)
 	sem := make(chan struct{}, recyclePodConcurrency)
 	var wg sync.WaitGroup
 	for idx, task := range tasks {
@@ -1040,20 +1041,34 @@ func (r *PoolReconciler) runRecycleTasks(ctx context.Context, pool *sandboxv1alp
 				results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, status: &recycle.Status{State: recycle.StateSucceeded}}
 				return
 			}
-			pod := podByName[localTask.podName]
-			if pod == nil {
-				// Scheduling excludes terminating pods. Confirm absence before
-				// treating a missing entry as completed recycling.
-				pod = &corev1.Pod{}
-				err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: localTask.podName}, pod)
+			var pod *corev1.Pod
+			if r.APIReader != nil {
+				fetched := &corev1.Pod{}
+				err := r.APIReader.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: localTask.podName}, fetched)
 				if errors.IsNotFound(err) {
 					pod = nil
 				} else if err != nil {
 					results[localIdx] = recycleResult{sandboxName: localTask.sandboxName, podName: localTask.podName, err: err}
 					return
-				} else if !metav1.IsControlledBy(pod, pool) {
-					// This Pool has nothing to recycle for a foreign reservation.
-					pod = nil
+				} else if metav1.IsControlledBy(fetched, pool) {
+					pod = fetched
+				}
+			} else {
+				pod = podByName[localTask.podName]
+			}
+			if pod != nil {
+				_, hasEvictLabel := pod.Labels[eviction.LabelEvict]
+				if evictHandler.NeedsEviction(pod) || (hasEvictLabel && !pod.DeletionTimestamp.IsZero()) {
+					results[localIdx] = recycleResult{
+						sandboxName: localTask.sandboxName,
+						podName:     localTask.podName,
+						status: &recycle.Status{
+							State:      recycle.StateRecycling,
+							Message:    "pod marked for eviction: waiting for deletion",
+							NeedDelete: pod.DeletionTimestamp.IsZero(),
+						},
+					}
+					return
 				}
 			}
 			status, err := handler.TryRecycle(ctx, pool, pod, &recycle.Spec{ID: localTask.sandboxName})

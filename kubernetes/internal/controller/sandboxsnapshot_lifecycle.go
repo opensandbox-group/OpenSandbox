@@ -70,7 +70,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	}
 
 	bs := &sandboxv1alpha1.BatchSandbox{}
-	if err := r.Get(ctx, types.NamespacedName{
+	if err := r.liveReader().Get(ctx, types.NamespacedName{
 		Name:      snapshot.Spec.SandboxName,
 		Namespace: snapshot.Namespace,
 	}, bs); err != nil {
@@ -313,12 +313,19 @@ func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot
 	return ctrl.Result{}, nil
 }
 
+func (r *SandboxSnapshotReconciler) liveReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 // findPodForSandbox returns (nil, nil) only when the lookups found no running Pod.
 // Read errors must reach the reconciler so a temporary failure cannot fail the snapshot.
 func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, namespace string) (*corev1.Pod, error) {
 	getRunningPod := func(name string) (*corev1.Pod, error) {
 		pod := &corev1.Pod{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
+		if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
 		if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
@@ -354,8 +361,13 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 			if _, skip := excluded[name]; skip {
 				continue
 			}
-			if pod, err := getRunningPod(name); err != nil || pod != nil {
-				return pod, err
+			if pod, err := getRunningPod(name); err != nil {
+				return nil, err
+			} else if pod != nil {
+				if podPool := pod.Labels[labelPoolName]; podPool != "" && podPool != bs.Spec.PoolRef {
+					continue
+				}
+				return pod, nil
 			}
 		}
 		return nil, nil

@@ -16,11 +16,13 @@ package controller
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -31,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
@@ -817,4 +820,367 @@ func TestPooledPause_CrashBetweenEvictLabelAndDetachRecovery(t *testing.T) {
 	require.NoError(t, err)
 	err = c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, &corev1.Pod{})
 	assert.True(t, apierrors.IsNotFound(err), "expected detached pool-pod-1 to be evicted, got err=%v", err)
+}
+
+func TestCompletePause_RevalidatesStaleBatchSandboxViaAPIReader(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	oldPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-old",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool-revalidate",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "old-image:v1"}},
+		},
+	}
+	activePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-active",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool-revalidate",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "active-image:v2"}},
+		},
+	}
+	liveBS := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-1",
+			Namespace:  "default",
+			UID:        types.UID("sbx-1-uid"),
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey:   `{"pods":["pool-pod-old","pool-pod-active"],"poolRef":"test-pool-revalidate"}`,
+				annoAllocReleasedKey: `{"pods":["pool-pod-old"]}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			PoolRef:  "test-pool-revalidate",
+		},
+	}
+	sbx2 := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sbx-2",
+			Namespace: "default",
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-old"],"poolRef":"test-pool-revalidate"}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			PoolRef:  "test-pool-revalidate",
+		},
+	}
+
+	// Stale reconcile-local bs still lacks annoAllocReleasedKey.
+	staleBS := liveBS.DeepCopy()
+	delete(staleBS.Annotations, annoAllocReleasedKey)
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}).WithObjects(oldPod, activePod, liveBS, sbx2).Build()
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	require.NoError(t, r.completePause(context.Background(), staleBS))
+
+	gotOldPod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-old"}, gotOldPod))
+	assert.NotContains(t, gotOldPod.Labels, eviction.LabelEvict, "reallocated pod must not be labeled for eviction")
+
+	gotActivePod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-active"}, gotActivePod))
+	assert.Equal(t, "true", gotActivePod.Labels[eviction.LabelEvict])
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-1"}, updatedBS))
+	assert.Empty(t, updatedBS.Spec.PoolRef)
+	require.NotNil(t, updatedBS.Spec.Template)
+	assert.Equal(t, "active-image:v2", updatedBS.Spec.Template.Spec.Containers[0].Image)
+	assert.NotContains(t, updatedBS.Annotations, annoAllocStatusKey)
+	assert.NotContains(t, updatedBS.Annotations, annoAllocReleaseKey)
+	assert.NotContains(t, updatedBS.Annotations, annoAllocReleasedKey)
+}
+
+func TestCompletePause_AbortsEvictLabelingWhenOwnershipChangesMidFlight(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-1",
+			Namespace: "default",
+			Labels:    map[string]string{labelPoolName: "test-pool-abort-label"},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-1",
+			Namespace:  "default",
+			UID:        types.UID("sbx-1-uid"),
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-1"],"poolRef":"test-pool-abort-label"}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			PoolRef:  "test-pool-abort-label",
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod, bs).Build()
+	var bsReads atomic.Int32
+	apiReader := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && key.Name == "sbx-1" {
+				if bsReads.Add(1) == 2 {
+					live := &sandboxv1alpha1.BatchSandbox{}
+					if err := cli.Get(ctx, key, live); err != nil {
+						return err
+					}
+					if live.Annotations == nil {
+						live.Annotations = map[string]string{}
+					}
+					live.Annotations[annoAllocReleasedKey] = `{"pods":["pool-pod-1"]}`
+					if err := cli.Update(ctx, live); err != nil {
+						return err
+					}
+				}
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           apiReader,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	err := r.completePause(context.Background(), bs.DeepCopy())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no longer actively allocated")
+
+	gotPod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, gotPod))
+	assert.NotContains(t, gotPod.Labels, eviction.LabelEvict)
+
+	gotBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-1"}, gotBS))
+	assert.Equal(t, "test-pool-abort-label", gotBS.Spec.PoolRef)
+}
+
+func TestCompletePause_AbortsDetachWhenNewPodAllocatedAfterLabeling(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	pod1 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-1",
+			Namespace: "default",
+			Labels:    map[string]string{labelPoolName: "test-pool-abort-detach"},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}},
+	}
+	pod2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-2",
+			Namespace: "default",
+			Labels:    map[string]string{labelPoolName: "test-pool-abort-detach"},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-1",
+			Namespace:  "default",
+			UID:        types.UID("sbx-1-uid"),
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-1"],"poolRef":"test-pool-abort-detach"}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			PoolRef:  "test-pool-abort-detach",
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod1, pod2, bs).Build()
+	var bsReads atomic.Int32
+	apiReader := interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && key.Name == "sbx-1" {
+				if bsReads.Add(1) == 3 {
+					live := &sandboxv1alpha1.BatchSandbox{}
+					if err := cli.Get(ctx, key, live); err != nil {
+						return err
+					}
+					live.Annotations[annoAllocStatusKey] = `{"pods":["pool-pod-1","pool-pod-2"],"poolRef":"test-pool-abort-detach"}`
+					if err := cli.Update(ctx, live); err != nil {
+						return err
+					}
+				}
+			}
+			return cli.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           apiReader,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	err := r.completePause(context.Background(), bs.DeepCopy())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "gained unlabelled pool pod pool-pod-2")
+
+	gotBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-1"}, gotBS))
+	assert.Equal(t, "test-pool-abort-detach", gotBS.Spec.PoolRef)
+}
+
+func TestPoolReconcile_EvictsLabeledOrphanEvenWithStalePodCache(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool-stale-pod-cache", Namespace: "default", UID: types.UID("pool-stale-uid")},
+		Spec: sandboxv1alpha1.PoolSpec{
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}},
+			},
+			CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMax: 2, BufferMin: 0, BufferMax: 1},
+			RecycleStrategy: &sandboxv1alpha1.RecycleStrategy{
+				Type: sandboxv1alpha1.RecycleTypeNoop,
+			},
+		},
+	}
+	t.Cleanup(func() {
+		poolScaleExpectations.DeleteExpectations("default/test-pool-stale-pod-cache")
+	})
+
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-1",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName:       pool.Name,
+				eviction.LabelEvict: "true",
+			},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, sandboxv1alpha1.SchemeGroupVersion.WithKind("Pool"))},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "busybox"}}},
+	}
+	// Stale pod cache snapshot does NOT have eviction.LabelEvict yet.
+	staleCachedPod := livePod.DeepCopy()
+	delete(staleCachedPod.Labels, eviction.LabelEvict)
+
+	sbx2 := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sbx-2", Namespace: "default"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Replicas: ptr.To(int32(1)), PoolRef: pool.Name},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&sandboxv1alpha1.Pool{}, &sandboxv1alpha1.BatchSandbox{}).WithObjects(pool, livePod, sbx2).Build()
+	alloc := NewDefaultAllocator(c, c)
+	// Seed sbx-1's orphan reservation in the store, simulating sbx-1 detached after pause.
+	alloc.(*defaultAllocator).store.UpdateAllocation(context.Background(), "default", pool.Name, "sbx-1", []string{"pool-pod-1"})
+	_, err := alloc.GetPoolAllocation(context.Background(), pool)
+	require.NoError(t, err)
+
+	r := &PoolReconciler{
+		Client:    c,
+		APIReader: c,
+		Scheme:    scheme,
+		Recorder:  record.NewFakeRecorder(10),
+		Allocator: alloc,
+	}
+
+	res, err := r.reconcilePool(context.Background(), pool, []*sandboxv1alpha1.BatchSandbox{sbx2}, []*corev1.Pod{staleCachedPod}, 1)
+	require.NoError(t, err)
+	assert.Greater(t, res.RequeueAfter, time.Duration(0))
+
+	// pool-pod-1 must be deleted rather than handed to sbx-2.
+	err = c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, &corev1.Pod{})
+	assert.True(t, apierrors.IsNotFound(err), "expected stale-cache evict-labeled pod to be deleted, got err=%v", err)
+
+	updatedSbx2 := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-2"}, updatedSbx2))
+	assert.Empty(t, updatedSbx2.Annotations[annoAllocStatusKey])
+}
+
+func TestSnapshotHandlePending_ReadsLiveBatchSandboxViaAPIReader(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	oldPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-old",
+			Namespace: "default",
+			Labels:    map[string]string{labelPoolName: "test-pool-snap"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	staleBS := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sbx-1",
+			Namespace: "default",
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-old"],"poolRef":"test-pool-snap"}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: "test-pool-snap"},
+	}
+	liveBS := staleBS.DeepCopy()
+	liveBS.Annotations[annoAllocReleasedKey] = `{"pods":["pool-pod-old"]}`
+
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap-1", Namespace: "default"},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "sbx-1"},
+	}
+
+	cachedClient := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&sandboxv1alpha1.SandboxSnapshot{}).WithObjects(oldPod, staleBS, snapshot).Build()
+	apiReader := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&sandboxv1alpha1.SandboxSnapshot{}).WithObjects(oldPod, liveBS, snapshot).Build()
+
+	r := &SandboxSnapshotReconciler{
+		Client:           cachedClient,
+		APIReader:        apiReader,
+		Scheme:           scheme,
+		Recorder:         record.NewFakeRecorder(10),
+		SnapshotRegistry: "registry.example.com/snapshots",
+	}
+
+	_, err := r.handlePending(context.Background(), snapshot)
+	require.NoError(t, err)
+
+	updatedSnap := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, cachedClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "snap-1"}, updatedSnap))
+	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updatedSnap.Status.Phase)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, cachedClient.List(context.Background(), jobs))
+	assert.Empty(t, jobs.Items)
 }
