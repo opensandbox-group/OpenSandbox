@@ -1381,6 +1381,13 @@ class TestSandboxPause:
         mock_mgr.pause_sandbox.assert_called_once_with("sb-123")
         assert "Pause request accepted: sb-123" in result.output
 
+    def test_pause_forwards_optimize_flag(self, runner: CliRunner) -> None:
+        mock_mgr = MagicMock()
+        result = _invoke(runner, ["sandbox", "pause", "sb-123", "--optimize"], manager=mock_mgr)
+        assert result.exit_code == 0
+        mock_mgr.pause_sandbox.assert_called_once_with("sb-123", optimize=True)
+        assert "Pause request accepted: sb-123" in result.output
+
 
 class TestSandboxResume:
     def test_resume_uses_sdk_resume_and_waits_for_readiness(self, runner: CliRunner) -> None:

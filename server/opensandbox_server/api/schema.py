@@ -1695,6 +1695,19 @@ class ListSandboxesResponse(BaseModel):
 
 
 
+class PauseSandboxRequest(BaseModel):
+    """Optional parameters for pausing a sandbox."""
+
+    optimize: bool | None = Field(
+        default=None,
+        strict=True,
+        description=(
+            "Request best-effort pre-pause optimization for this single pause call. "
+            "Omit or use null/false for standard pause behavior."
+        ),
+    )
+
+
 class ResumeSandboxRequest(BaseModel):
     """Optional parameters for resuming a sandbox."""
 

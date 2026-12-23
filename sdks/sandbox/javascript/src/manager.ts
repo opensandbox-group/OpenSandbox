@@ -24,6 +24,7 @@ import type {
   ListSandboxesResponse,
   ListSnapshotsParams,
   ListSnapshotsResponse,
+  PauseSandboxOptions,
   RenewSandboxExpirationResponse,
   SandboxId,
   SandboxInfo,
@@ -157,8 +158,10 @@ export class SandboxManager {
     return this.sandboxes.deleteSandbox(sandboxId, signal);
   }
 
-  pauseSandbox(sandboxId: SandboxId): Promise<void> {
-    return this.sandboxes.pauseSandbox(sandboxId);
+  pauseSandbox(sandboxId: SandboxId, opts?: PauseSandboxOptions): Promise<void> {
+    return opts === undefined
+      ? this.sandboxes.pauseSandbox(sandboxId)
+      : this.sandboxes.pauseSandbox(sandboxId, opts);
   }
 
   resumeSandbox(sandboxId: SandboxId, timeoutSeconds?: number): Promise<void> {

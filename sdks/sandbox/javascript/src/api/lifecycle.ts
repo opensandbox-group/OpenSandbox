@@ -864,7 +864,16 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    /**
+                     * @example {
+                     *       "optimize": true
+                     *     }
+                     */
+                    "application/json": components["schemas"]["PauseSandboxRequest"];
+                };
+            };
             responses: {
                 /**
                  * @description Pause operation accepted.
@@ -880,6 +889,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
@@ -2057,6 +2067,14 @@ export interface components {
          */
         FsbTemplateResourceLimits: {
             [key: string]: string;
+        };
+        PauseSandboxRequest: {
+            /**
+             * @description Request best-effort pre-pause optimization for this single pause call (reclaiming clean guest page cache and slabs before checkpointing).
+             *     Omit or pass null/false for standard pause behavior. Enabling may add up to ~1-3s to pause and causes cold reads after resume in exchange for smaller checkpoints and faster resume on cache-heavy workloads.
+             *     Unsupported runtimes or templates ignore this hint.
+             */
+            optimize?: boolean | null;
         };
         ResumeSandboxRequest: {
             /**

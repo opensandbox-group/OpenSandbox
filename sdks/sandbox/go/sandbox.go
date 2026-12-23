@@ -539,6 +539,15 @@ func (s *Sandbox) Pause(ctx context.Context) error {
 	return s.lifecycle.PauseSandbox(ctx, s.id)
 }
 
+// PauseWithOptions pauses the sandbox with optional pause behavior while preserving its state.
+// Endpoint cache is invalidated because endpoints may change across pause/resume.
+func (s *Sandbox) PauseWithOptions(ctx context.Context, opts PauseOptions) error {
+	if s.lifecycle.cache != nil {
+		s.lifecycle.cache.Invalidate(s.id)
+	}
+	return s.lifecycle.PauseSandboxWithOptions(ctx, s.id, opts)
+}
+
 // GetInfo returns the sandbox's current info (status, metadata, image, etc.).
 func (s *Sandbox) GetInfo(ctx context.Context) (*SandboxInfo, error) {
 	return s.lifecycle.GetSandbox(ctx, s.id)

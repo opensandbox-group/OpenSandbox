@@ -1852,8 +1852,29 @@ def test_http_pause_and_resume_use_uid_fences_and_return_accepted(http_fsb):
     assert fake.pause_requests[0].sandbox.expected_uid == f"uid-{sandbox_id}"
     assert fake.pause_requests[0].sandbox.namespaced_name.name == sandbox_id
     assert fake.pause_requests[0].request_id != ""
+    assert not fake.pause_requests[0].optimize
     assert fake.resume_requests[0].sandbox.expected_uid == f"uid-{sandbox_id}"
     assert not fake.resume_requests[0].HasField("expires_at_unix_seconds")
+
+
+@pytest.mark.parametrize(
+    "payload,expected_optimize",
+    [
+        ({"optimize": True}, True),
+        ({"optimize": False}, False),
+        ({"optimize": None}, False),
+        ({}, False),
+    ],
+)
+def test_http_pause_forwards_optimize_flag_to_fastpath(http_fsb, payload, expected_optimize):
+    client, fake, _ = http_fsb
+    sandbox_id = _create_fsb_sandbox(client)
+
+    paused = client.post(f"/v1/sandboxes/{sandbox_id}/pause", json=payload)
+
+    assert paused.status_code == 202
+    assert len(fake.pause_requests) == 1
+    assert fake.pause_requests[0].optimize is expected_optimize
 
 
 def test_http_resume_null_timeout_preserves_fastpath_default(http_fsb):
@@ -2642,6 +2663,15 @@ def test_composite_routes_only_fsb_prefix(sandbox_id, is_fsb):
     service.resume_sandbox_with_timeout(sandbox_id, 120)
     expected.resume_sandbox_with_timeout.assert_called_once_with(sandbox_id, 120)
     other.resume_sandbox_with_timeout.assert_not_called()
+
+    service.pause_sandbox(sandbox_id)
+    expected.pause_sandbox.assert_called_once_with(sandbox_id)
+    other.pause_sandbox.assert_not_called()
+
+    expected.pause_sandbox.reset_mock()
+    service.pause_sandbox(sandbox_id, optimize=True)
+    expected.pause_sandbox.assert_called_once_with(sandbox_id, optimize=True)
+    other.pause_sandbox.assert_not_called()
 
 
 def test_fsb_list_excludes_old_prefix(persisted_fsb):

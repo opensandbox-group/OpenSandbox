@@ -46,6 +46,7 @@ import type {
   IdlePolicy,
   NetworkPolicy,
   NetworkRule,
+  PauseSandboxOptions,
   PlatformSpec,
   RenewSandboxExpirationResponse,
   SandboxId,
@@ -1096,9 +1097,13 @@ export class Sandbox {
     return await this.metrics.getMetrics();
   }
 
-  async pause(): Promise<void> {
+  async pause(opts?: PauseSandboxOptions): Promise<void> {
     this.sandboxes.invalidateEndpointCache?.(this.id);
-    await this.sandboxes.pauseSandbox(this.id);
+    if (opts === undefined) {
+      await this.sandboxes.pauseSandbox(this.id);
+    } else {
+      await this.sandboxes.pauseSandbox(this.id, opts);
+    }
   }
 
   /**

@@ -1217,6 +1217,14 @@ paths:
       description: Pause a running sandbox while preserving its state. Poll GET /sandboxes/{sandboxId} to track state transition through Pausing and eventually Paused.
       parameters:
         - $ref: '#/components/parameters/SandboxId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PauseSandboxRequest'
+            example:
+              optimize: true
       responses:
         '202':
           description: |
@@ -1228,6 +1236,8 @@ paths:
           headers:
             X-Request-ID:
               $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2751,6 +2761,18 @@ components:
         cpu: "1"
         memory: "512Mi"
         disk: "2Gi"
+    PauseSandboxRequest:
+      type: object
+      properties:
+        optimize:
+          oneOf:
+            - type: boolean
+            - type: 'null'
+          description: |
+            Request best-effort pre-pause optimization for this single pause call (reclaiming clean guest page cache and slabs before checkpointing).
+            Omit or pass null/false for standard pause behavior. Enabling may add up to ~1-3s to pause and causes cold reads after resume in exchange for smaller checkpoints and faster resume on cache-heavy workloads.
+            Unsupported runtimes or templates ignore this hint.
+
     ResumeSandboxRequest:
       type: object
       properties:

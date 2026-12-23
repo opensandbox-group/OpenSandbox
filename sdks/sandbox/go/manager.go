@@ -58,6 +58,11 @@ func (m *SandboxManager) PauseSandbox(ctx context.Context, sandboxID string) err
 	return m.lifecycle.PauseSandbox(ctx, sandboxID)
 }
 
+// PauseSandboxWithOptions pauses a running sandbox by ID with optional pause behavior.
+func (m *SandboxManager) PauseSandboxWithOptions(ctx context.Context, sandboxID string, opts PauseOptions) error {
+	return m.lifecycle.PauseSandboxWithOptions(ctx, sandboxID, opts)
+}
+
 // ResumeSandbox resumes a paused sandbox by ID.
 func (m *SandboxManager) ResumeSandbox(ctx context.Context, sandboxID string) error {
 	return m.lifecycle.ResumeSandbox(ctx, sandboxID)

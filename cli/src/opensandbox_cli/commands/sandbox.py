@@ -920,15 +920,29 @@ def sandbox_kill(
 
 @sandbox_group.command("pause")
 @click.argument("sandbox_id")
+@click.option(
+    "--optimize",
+    is_flag=True,
+    default=False,
+    help="Request best-effort pre-pause memory reclamation (Fast Sandbox).",
+)
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
-def sandbox_pause(obj: ClientContext, sandbox_id: str, output_format: str | None) -> None:
+def sandbox_pause(
+    obj: ClientContext,
+    sandbox_id: str,
+    optimize: bool,
+    output_format: str | None,
+) -> None:
     """Pause a running sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
     with obj.output.spinner("Pausing sandbox..."):
-        mgr.pause_sandbox(sandbox_id)
+        if optimize:
+            mgr.pause_sandbox(sandbox_id, optimize=True)
+        else:
+            mgr.pause_sandbox(sandbox_id)
     obj.output.success(f"Pause request accepted: {sandbox_id}")
 
 

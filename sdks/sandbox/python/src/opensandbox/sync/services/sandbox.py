@@ -215,12 +215,13 @@ class SandboxesSync(Protocol):
         """
         ...
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         """
         Pause a running sandbox, preserving its state.
 
         Args:
             sandbox_id: Unique identifier of the sandbox.
+            optimize: Request best-effort pre-pause memory reclamation (Fast Sandbox).
 
         Raises:
             SandboxException: If the operation fails.

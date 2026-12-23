@@ -31,6 +31,7 @@ import com.alibaba.opensandbox.sandbox.api.infrastructure.Success
 import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxRequest
 import com.alibaba.opensandbox.sandbox.api.models.CreateSandboxResponse
 import com.alibaba.opensandbox.sandbox.api.models.Endpoint
+import com.alibaba.opensandbox.sandbox.api.models.PauseSandboxRequest
 import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
@@ -595,11 +596,21 @@ internal class SandboxesAdapter(
         }
     }
 
-    override fun pauseSandbox(sandboxId: String) {
+    override fun pauseSandbox(sandboxId: String) = sendPause(sandboxId, null)
+
+    override fun pauseSandbox(
+        sandboxId: String,
+        optimize: Boolean,
+    ) = sendPause(sandboxId, if (optimize) PauseSandboxRequest(optimize = true) else null)
+
+    private fun sendPause(
+        sandboxId: String,
+        request: PauseSandboxRequest?,
+    ) {
         logger.info("Pausing sandbox: {}", sandboxId)
 
         try {
-            api.sandboxesSandboxIdPausePost(sandboxId)
+            api.sandboxesSandboxIdPausePost(sandboxId, request)
             logger.info("Initiated pause for sandbox: {}", sandboxId)
         } catch (e: Exception) {
             logger.error("Failed to initiate pause sandbox: {}", sandboxId, e)

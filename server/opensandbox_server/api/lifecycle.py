@@ -36,6 +36,7 @@ from opensandbox_server.api.schema import (
     ListSandboxesResponse,
     PaginationRequest,
     PatchSandboxMetadataRequest,
+    PauseSandboxRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
     ResumeSandboxRequest,
@@ -292,6 +293,7 @@ def delete_sandbox(
     status_code=status.HTTP_202_ACCEPTED,
     responses={
         202: {"description": "Pause operation accepted"},
+        400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
         404: {"model": ErrorResponse, "description": "The requested resource does not exist"},
@@ -302,6 +304,7 @@ def delete_sandbox(
 )
 def pause_sandbox(
     sandbox_id: str,
+    request: PauseSandboxRequest | None = Body(None),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
     """
@@ -310,7 +313,10 @@ def pause_sandbox(
     Pauses a running sandbox while preserving its state.
     Poll GET /sandboxes/{sandboxId} to track state transition through Pausing and eventually Paused.
     """
-    sandbox_service.pause_sandbox(sandbox_id)
+    if request is not None and request.optimize:
+        sandbox_service.pause_sandbox(sandbox_id, optimize=True)
+    else:
+        sandbox_service.pause_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 

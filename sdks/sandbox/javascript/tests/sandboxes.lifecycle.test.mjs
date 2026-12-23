@@ -20,6 +20,66 @@ import createClient from "openapi-fetch";
 import { SandboxApiException } from "../dist/index.js";
 import { createLifecycleClient, SandboxesAdapter } from "../dist/internal.js";
 
+test("Pause sends the optional optimize body through the lifecycle client", async () => {
+  const requests = [];
+  const baseUrl = "http://sandbox.test/v1";
+  const client = createLifecycleClient({
+    baseUrl,
+    fetch: async (request) => {
+      requests.push({
+        method: request.method,
+        url: request.url,
+        body: await request.text(),
+      });
+      return new Response(null, { status: 202, headers: { "Content-Length": "0" } });
+    },
+  });
+  const params = { path: { sandboxId: "sandbox-1" } };
+
+  for (const options of [
+    { params },
+    { params, body: {} },
+    { params, body: { optimize: true } },
+    { params, body: { optimize: false } },
+    { params, body: { optimize: null } },
+  ]) {
+    const { response } = await client.POST("/sandboxes/{sandboxId}/pause", options);
+    assert.equal(response.status, 202);
+  }
+
+  assert.equal(requests.length, 5);
+  assert.deepEqual(
+    requests.map(({ body }) => body),
+    ["", "{}", '{"optimize":true}', '{"optimize":false}', '{"optimize":null}'],
+  );
+  for (const { method, url } of requests) {
+    assert.equal(method, "POST");
+    assert.equal(url, `${baseUrl}/sandboxes/sandbox-1/pause`);
+  }
+});
+
+test("Pause adapter omits body by default and sends optimize only when true", async () => {
+  const requests = [];
+  const adapter = new SandboxesAdapter(createLifecycleClient({
+    baseUrl: "http://sandbox.test/v1",
+    fetch: async (request) => {
+      requests.push(await request.text());
+      return new Response(null, { status: 202, headers: { "Content-Length": "0" } });
+    },
+  }));
+  await adapter.pauseSandbox("sandbox-1");
+  await adapter.pauseSandbox("sandbox-1", {});
+  await adapter.pauseSandbox("sandbox-1", { optimize: false });
+  await adapter.pauseSandbox("sandbox-1", { optimize: true });
+  for (const invalidOpts of [null, true, false, "true", 1, []]) {
+    await assert.rejects(adapter.pauseSandbox("sandbox-1", invalidOpts), TypeError);
+  }
+  for (const invalid of ["true", 1, null]) {
+    await assert.rejects(adapter.pauseSandbox("sandbox-1", { optimize: invalid }), TypeError);
+  }
+  assert.deepEqual(requests, ["", "", "", '{"optimize":true}']);
+});
+
 test("Resume sends the optional timeout body through the lifecycle client", async () => {
   const requests = [];
   const baseUrl = "http://sandbox.test/v1";

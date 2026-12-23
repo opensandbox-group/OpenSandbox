@@ -44,6 +44,43 @@ def _assert_invalid_parameter(response, message: str) -> None:
 
 @pytest.mark.parametrize(
     "kwargs",
+    [{}, {"json": {}}, {"json": {"optimize": None}}, {"json": {"optimize": False}}],
+    ids=["no-body", "empty-object", "null-optimize", "false-optimize"],
+)
+def test_pause_uses_standard_behavior_without_optimize_true(client, auth_headers, kwargs):
+    with patch("opensandbox_server.api.lifecycle.sandbox_service.pause_sandbox") as pause:
+        response = client.post("/v1/sandboxes/sbx-001/pause", headers=auth_headers, **kwargs)
+
+    assert response.status_code == 202
+    pause.assert_called_once_with("sbx-001")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"optimize":1}',
+        '{"optimize":0}',
+        '{"optimize":"true"}',
+        '{"optimize":"false"}',
+        '{"optimize":[]}',
+        '{"optimize":',
+    ],
+)
+def test_pause_rejects_invalid_optimize(client, auth_headers, body):
+    with patch("opensandbox_server.api.lifecycle.sandbox_service.pause_sandbox") as pause:
+        response = client.post(
+            "/v1/sandboxes/sbx-001/pause",
+            content=body,
+            headers={**auth_headers, "Content-Type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["code"] == INVALID_PARAMETER
+    pause.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
     [{}, {"json": {}}, {"json": {"timeout": None}}],
     ids=["no-body", "empty-object", "null-timeout"],
 )
