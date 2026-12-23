@@ -1,45 +1,49 @@
 ---
 title: Developer Console
-description: Web UI and FastAPI BFF for managing sandboxes, endpoints, and diagnostics without exposing API keys to the browser.
+description: Optional React console and FastAPI BFF for sandbox lifecycle operations, deployed beside the lifecycle server.
 ---
 
 # Developer Console
 
-OpenSandbox ships an optional web console under [`console/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/console) (React SPA + FastAPI BFF) for day-to-day sandbox management:
+OpenSandbox includes an **optional** developer console under [`console/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/console) in the monorepo. It provides a web UI for common lifecycle tasks (list, create, renew, delete, endpoints, diagnostics, and an interactive shell) without putting API keys in the browser.
 
-- **Sign in safely**: Authenticate with a tenant API key or platform `BFF_ADMIN_TOKEN`. The BFF holds credentials server-side and issues `httpOnly` session cookies so API keys never enter browser storage.
-- **Lifecycle operations**: List, create, renew, and terminate sandboxes, open an interactive browser shell (`/sandboxes/:id/shell` bridged through BFF WebSocket to `execd` PTY), inspect exposed endpoints, and view workload diagnostics (note that `/pools` views are platform-scoped rather than tenant-isolated).
+This guide is the **published entry point**. Detailed BFF configuration, API notes, and Kubernetes examples live next to the code:
+
+| Topic | Location |
+|-------|----------|
+| Quick start | [console/README.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/README.md) |
+| Architecture | [console/docs/01-architecture.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/01-architecture.md) |
+| BFF env / secrets | [console/docs/02-bff-config-and-secrets.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/02-bff-config-and-secrets.md) |
+| Build & deploy | [console/docs/06-build-and-deploy.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/06-build-and-deploy.md) |
+| Feature status | [console/docs/05-feature-matrix.md](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/05-feature-matrix.md) |
+
+## Relation to OSEP-0006
+
+[OSEP-0006](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0006-developer-console.md) describes a phased console and server-side auth. The in-tree implementation is a **BFF adjunct**:
+
+- Tenant **API keys** and **`BFF_ADMIN_TOKEN`** stay on the server/BFF; the SPA uses **httpOnly cookies**.
+- Optional **`[store.lifecycle_history]`** with `enabled = true` on the lifecycle server ([`server/configuration.md`](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md)) can write PostgreSQL history rows consumed by the console BFF.
+
+## High-level layout
 
 ```text
-Browser ──(httpOnly cookie)──► Console Web (SPA) ──► Console BFF (/api) ──► Lifecycle Server (/v1)
-                                                           │
-                                                    tenants.toml (shared with Server)
+Browser → Console Web (static) → Console BFF (/api) → Lifecycle API (/v1)
+                                      ↓
+                              tenants.toml (same as server)
+                                      ↓
+                              Kubernetes API (image preheat pods only)
+                                      ↓
+                              execd PTY (shell only, after endpoint lookup)
 ```
 
-## Run Locally
+## Minimum deployment
 
-Start the FastAPI BFF pointed at a running Lifecycle Server, then launch the Vite web frontend:
+1. Deploy the lifecycle server (see [Kubernetes deployment](../deployment/)).
+2. Provide **`opensandbox-tenants`** ConfigMap (multi-tenant) or equivalent `tenants.toml` for the BFF.
+3. Build and apply manifests under `console/k8s/` (see [deployment checklist](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/docs/04-deployment-checklist.md)).
 
-```bash
-# 1. Start the BFF (port 8091)
-cd console/bff
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-export LIFECYCLE_API_BASE=http://127.0.0.1:8080/v1
-export TENANTS_TOML_PATH=/path/to/tenants.toml
-export BFF_SESSION_SECRET="replace-with-at-least-32-random-chars"
-export BFF_ADMIN_TOKEN="replace-with-admin-token"
-uvicorn app.main:app --port 8091
+The console is **not** yet bundled in the umbrella Helm chart; run it as separate Deployments.
 
-# 2. Start the Web UI (default http://localhost:5173)
-cd ../web
-npm install && npm run dev
-```
+## CI
 
-## Deploy on Kubernetes
-
-The console runs as standalone `web` and `bff` Deployments alongside `opensandbox-server` (not bundled in the umbrella Helm chart):
-
-1. Ensure the Lifecycle Server is running (see [Kubernetes Deployment](/deployment/)) and prepare the shared `opensandbox-tenants` ConfigMap (`tenants.toml`) if using [Multi-Tenancy](/guides/multi-tenancy).
-2. Customize image tags, `LIFECYCLE_API_BASE`, `BFF_SESSION_SECRET`, `BFF_ADMIN_TOKEN`, `BFF_CORS_ORIGINS`, and Ingress `host` in [`console/k8s/*.example.yaml`](https://github.com/opensandbox-group/OpenSandbox/tree/main/console/k8s).
-3. Apply the manifests in order (`secret` → `rbac` → `bff-deployment` → `web-deployment` → `ingress`); see [`console/k8s/README.md`](https://github.com/opensandbox-group/OpenSandbox/blob/main/console/k8s/README.md) for verification commands.
+Pull requests touching `console/` run the **Console Tests** workflow (`console/web` build and BFF compile).

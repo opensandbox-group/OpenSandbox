@@ -1,11 +1,11 @@
 // Copyright 2026 The OpenSandbox Authors
-// 
+//
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
-// 
+//
 //     http://www.apache.org/licenses/LICENSE-2.0
-// 
+//
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
@@ -14,29 +14,52 @@
 
 import {
   AppstoreOutlined,
-  CameraOutlined,
-  DashboardOutlined,
   DatabaseOutlined,
   FileSearchOutlined,
+  HomeOutlined,
   LogoutOutlined,
-  PlusOutlined,
+  PieChartOutlined,
+  PictureOutlined,
   SettingOutlined,
   UnorderedListOutlined,
 } from '@ant-design/icons';
-import { Layout, Menu, Typography } from 'antd';
-import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Breadcrumb, Layout, Menu, Typography } from 'antd';
+import type { MenuProps } from 'antd';
+import { useMemo, useState } from 'react';
+import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 
 import { useAuth } from '../auth/AuthContext';
 import { LanguageSelect } from '../components/LanguageSelect';
 import { useI18n } from '../i18n';
+import { buildRouteBreadcrumbs } from './routeBreadcrumbs';
+
+import './AppLayout.css';
 
 const { Header, Sider, Content } = Layout;
 
-function menuKey(pathname: string, isAdmin: boolean): string {
-  if (pathname === '/sandboxes/new') return '/sandboxes/new';
-  if (pathname.startsWith('/admin/sandboxes')) return '/admin/sandboxes';
-  if (pathname.startsWith('/sandboxes')) return isAdmin ? '/admin/sandboxes' : '/sandboxes';
-  return pathname;
+const PLATFORM_SUBMENU_KEY = 'platform';
+const IMAGE_SUBMENU_KEY = 'image';
+const SANDBOX_SUBMENU_KEY = 'sandbox';
+
+function SiderLogo() {
+  return (
+    <div className="console-sider-brand-logo" aria-hidden>
+      <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
+        <path
+          d="M18 3L31 10.5V25.5L18 33L5 25.5V10.5L18 3Z"
+          stroke="#4096ff"
+          strokeWidth="1.5"
+          fill="rgba(22, 119, 255, 0.15)"
+        />
+        <path
+          d="M18 11L24 14.5V21.5L18 25L12 21.5V14.5L18 11Z"
+          stroke="#69b1ff"
+          strokeWidth="1.2"
+          fill="rgba(105, 177, 255, 0.25)"
+        />
+      </svg>
+    </div>
+  );
 }
 
 export function AppLayout() {
@@ -46,87 +69,143 @@ export function AppLayout() {
   const { t } = useI18n();
 
   const isAdmin = user?.role === 'admin';
+  const sandboxListKey = isAdmin ? '/admin/sandboxes' : '/sandboxes';
+  const sandboxListLabel = isAdmin ? t('nav.sandboxesAllTenants') : t('nav.sandboxes');
 
-  const items = [
-    { key: '/', icon: <DashboardOutlined />, label: t('common.overview') },
-    isAdmin
-      ? {
-          key: '/admin/sandboxes',
-          icon: <UnorderedListOutlined />,
-          label: t('nav.sandboxesAllTenants'),
-        }
-      : { key: '/sandboxes', icon: <UnorderedListOutlined />, label: t('nav.sandboxes') },
-    ...(isAdmin
-      ? []
-      : [
-          {
-            key: '/sandboxes/new',
-            icon: <PlusOutlined />,
-            label: t('common.createSandbox'),
-          },
-        ]),
-    { key: '/snapshots', icon: <CameraOutlined />, label: t('nav.snapshots') },
-    ...(isAdmin ? [{ key: '/pools', icon: <DatabaseOutlined />, label: t('nav.pool') }] : []),
-    { key: '/diagnostics', icon: <FileSearchOutlined />, label: t('nav.diagnostics') },
-    {
-      key: 'platform',
-      icon: <SettingOutlined />,
-      label: t('nav.platform'),
-      children: [
-        { key: '/platform/health', label: t('nav.componentHealth') },
-        { key: '/platform/version', label: t('nav.version') },
-        ...(isAdmin
-          ? [
-              { key: '/platform/k8s/workloads', label: t('nav.k8sWorkloads') },
-              { key: '/platform/k8s/events', label: t('nav.k8sEvents') },
-            ]
-          : []),
-      ],
-    },
-  ];
+  const items: MenuProps['items'] = useMemo(
+    () => [
+      {
+        key: '/',
+        icon: <HomeOutlined />,
+        label: t('common.overview'),
+      },
+      {
+        key: SANDBOX_SUBMENU_KEY,
+        icon: <UnorderedListOutlined />,
+        label: t('nav.sandboxMenu'),
+        children: [
+          { key: sandboxListKey, label: sandboxListLabel },
+          { key: '/history/sandboxes', label: t('nav.applyHistory') },
+          { key: '/history/resource-recommendations', label: t('nav.resourceRecommendations') },
+          { key: '/history/label-stats', label: t('nav.labelStats') },
+        ],
+      },
+      {
+        key: IMAGE_SUBMENU_KEY,
+        icon: <PictureOutlined />,
+        label: t('nav.imageMenu'),
+        children: [
+          { key: '/images/list', label: t('nav.imageCatalog') },
+          { key: '/snapshots', label: t('nav.snapshotHistory') },
+          { key: '/history/images', label: t('nav.imageRunStats') },
+          { key: '/history/mirror-accel', label: t('nav.mirrorAccel') },
+          { key: '/images/sandbox-build', label: t('nav.imageBuild') },
+        ],
+      },
+      {
+        key: '/history/usage',
+        icon: <PieChartOutlined />,
+        label: t('nav.usageAllocation'),
+      },
+      ...(isAdmin
+        ? [
+            {
+              key: '/pools',
+              icon: <DatabaseOutlined />,
+              label: t('nav.pool'),
+            },
+          ]
+        : []),
+      {
+        key: '/diagnostics',
+        icon: <FileSearchOutlined />,
+        label: t('nav.diagnostics'),
+      },
+      {
+        key: PLATFORM_SUBMENU_KEY,
+        icon: <SettingOutlined />,
+        label: t('nav.platform'),
+        children: [
+          ...(isAdmin ? [{ key: '/platform/settings', label: t('nav.systemSettings') }] : []),
+          { key: '/platform/health', label: t('nav.componentHealth') },
+          { key: '/platform/version', label: t('nav.version') },
+          { key: '/platform/k8s/workloads', label: t('nav.k8sWorkloads') },
+          { key: '/platform/k8s/events', label: t('nav.k8sEvents') },
+        ],
+      },
+    ],
+    [isAdmin, sandboxListKey, sandboxListLabel, t],
+  );
 
-  const selectedKey = menuKey(location.pathname, Boolean(isAdmin));
+  const selectedKey = useMemo(() => {
+    const path = location.pathname;
+    if (path === '/' || path === '') return '/';
+    if (path === '/history/sandboxes') return '/history/sandboxes';
+    if (path === '/history/resource-recommendations' || path.startsWith('/history/resource-recommendations/')) {
+      return '/history/resource-recommendations';
+    }
+    if (path === '/sandboxes/new') return sandboxListKey;
+    if (path.startsWith('/admin/sandboxes') || (isAdmin && path.startsWith('/sandboxes/'))) {
+      return sandboxListKey;
+    }
+    if (path === '/sandboxes' || path.startsWith('/sandboxes/')) return sandboxListKey;
+    return path;
+  }, [location.pathname, isAdmin, sandboxListKey]);
+
+  /** 「平台」「沙箱镜像管理」分组默认展开 */
+  const [openKeys, setOpenKeys] = useState<string[]>([
+    SANDBOX_SUBMENU_KEY,
+    PLATFORM_SUBMENU_KEY,
+    IMAGE_SUBMENU_KEY,
+  ]);
+
+  const brandSubtitle = isAdmin ? t('nav.admin') : user?.tenant ?? 'Tenant';
+  const params = useParams();
+  const breadcrumbItems = useMemo(
+    () => buildRouteBreadcrumbs(location.pathname, params, isAdmin, t),
+    [location.pathname, params, isAdmin, t],
+  );
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      <Sider breakpoint="lg" collapsedWidth={0}>
-        <div style={{ padding: 16 }}>
-          <Typography.Title level={5} style={{ color: '#fff', margin: 0 }}>
-            OpenSandbox
-          </Typography.Title>
-          <Typography.Text style={{ color: 'rgba(255,255,255,0.65)', fontSize: 12 }}>
-            {isAdmin ? t('nav.admin') : user?.tenant}
-          </Typography.Text>
+      <Sider breakpoint="lg" collapsedWidth={0} width={228}>
+        <div className="console-sider-brand">
+          <div className="console-sider-brand-row">
+            <SiderLogo />
+            <div className="console-sider-brand-text">
+              <div className="console-sider-brand-title">OpenSandbox</div>
+              <div className="console-sider-brand-sub">{brandSubtitle}</div>
+            </div>
+          </div>
         </div>
         <Menu
           theme="dark"
           mode="inline"
+          className="console-sider-menu"
           selectedKeys={[selectedKey]}
-          defaultOpenKeys={['platform']}
+          openKeys={openKeys}
+          onOpenChange={setOpenKeys}
           items={items}
           onClick={({ key }) => {
-            if (key !== 'platform') navigate(key);
+            if (key === PLATFORM_SUBMENU_KEY || key === IMAGE_SUBMENU_KEY || key === SANDBOX_SUBMENU_KEY) {
+              return;
+            }
+            navigate(key);
           }}
         />
       </Sider>
       <Layout>
-        <Header
-          style={{
-            background: '#fff',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'flex-end',
-            paddingInline: 24,
-            gap: 16,
-          }}
-        >
-          <Typography.Text type="secondary">
-            <AppstoreOutlined /> {user?.namespace ?? t('nav.platformFallback')}
-          </Typography.Text>
-          <LanguageSelect />
-          <Typography.Link onClick={() => void logout()}>
-            <LogoutOutlined /> {t('nav.signOut')}
-          </Typography.Link>
+        <Header className="console-app-header">
+          <Breadcrumb className="console-app-header-breadcrumb" items={breadcrumbItems} />
+          <div className="console-app-header-actions">
+            <Typography.Text type="secondary">
+              <AppstoreOutlined /> {user?.namespace ?? t('nav.platformFallback')}
+            </Typography.Text>
+            <LanguageSelect />
+            <Typography.Link onClick={() => void logout()}>
+              <LogoutOutlined /> {t('nav.signOut')}
+            </Typography.Link>
+          </div>
         </Header>
         <Content style={{ margin: 24 }}>
           <Outlet />
