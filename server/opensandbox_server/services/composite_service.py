@@ -24,7 +24,6 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
-    NetworkPolicy,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
@@ -153,9 +152,6 @@ class CompositeSandboxService(SandboxService, ExtensionService):
 
     def get_network_policy(self, sandbox_id: str) -> dict:
         return self._fsb.get_network_policy(sandbox_id)
-
-    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        return self._fsb.replace_network_policy(sandbox_id, policy)
 
     def patch_network_policy(self, sandbox_id: str, rules: list) -> dict:
         return self._fsb.patch_network_policy(sandbox_id, rules)

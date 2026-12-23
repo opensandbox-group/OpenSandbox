@@ -68,6 +68,85 @@ jobs:
             grep -Fq -- "$argument" <<<"$legacy_rendered"
           done
 
+      - name: Verify fast-sandbox runtime.volumeStore matrices and legacy values
+        run: |
+          set -euo pipefail
+          default_rendered="$(helm template fast-sandbox manifests/charts/fast-sandbox)"
+          for forbidden in \
+            "volumeStore:" \
+            "FAST_SANDBOX_VOLUME_DELIVERY_MODE" \
+            "--volume-mount-path=" \
+            "name: volume-store"; do
+            if grep -Fq -- "$forbidden" <<<"$default_rendered"; then
+              echo "::error::Unexpected volumeStore output '$forbidden' with runtime.volumeStore.enabled=false"
+              exit 1
+            fi
+          done
+
+          # `helm upgrade --reuse-values` from a release without the volumeStore subtree.
+          helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore=null >/dev/null
+
+          # hostPath mode (driver=auto and driver=juicefs).
+          hostpath_auto="$(helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore.enabled=true \
+            --set runtime.volumeStore.driver=auto)"
+          for expected in \
+            "volumeStore:" \
+            "mountPath: /var/lib/fast-sandbox/volumes" \
+            "driver: auto" \
+            "minMemory: 2GiB" \
+            "name: FAST_SANDBOX_VOLUME_DELIVERY_MODE" \
+            'value: "hostpath"' \
+            "--volume-mount-path=/var/lib/fast-sandbox/volumes" \
+            "--volume-driver=auto" \
+            "--volume-delivery-mode=hostpath" \
+            "mountPropagation: HostToContainer"; do
+            grep -Fq -- "$expected" <<<"$hostpath_auto"
+          done
+          if [ "$(grep -cF -- "mountPropagation: HostToContainer" <<<"$hostpath_auto")" -ne 2 ]; then
+            echo "::error::Expected HostToContainer on both firecracker-agent and janitor"
+            exit 1
+          fi
+
+          hostpath_juicefs="$(helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore.enabled=true \
+            --set runtime.volumeStore.driver=juicefs)"
+          grep -Fq -- "driver: juicefs" <<<"$hostpath_juicefs"
+          grep -Fq -- "minMemory: 6GiB" <<<"$hostpath_juicefs"
+
+          # Kernel-CSI PVC mode (existingClaim + driver=nfs4).
+          csi_pvc="$(helm template fast-sandbox manifests/charts/fast-sandbox \
+            --set runtime.volumeStore.enabled=true \
+            --set runtime.volumeStore.existingClaim=fsb-nas-rwx \
+            --set runtime.volumeStore.driver=nfs4)"
+          for expected in \
+            "driver: nfs4" \
+            "minMemory: 2GiB" \
+            'value: "csi-pvc"' \
+            "--volume-mount-path=/var/lib/fast-sandbox/volumes" \
+            "--volume-driver=nfs4" \
+            "--volume-delivery-mode=csi-pvc" \
+            'claimName: "fsb-nas-rwx"'; do
+            grep -Fq -- "$expected" <<<"$csi_pvc"
+          done
+          if grep -Fq -- "mountPropagation: HostToContainer" <<<"$csi_pvc"; then
+            echo "::error::csi-pvc mode must not set HostToContainer propagation"
+            exit 1
+          fi
+
+          # Invalid configurations fail template rendering cleanly.
+          for invalid_args in \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.mountPath=" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=s3fs" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=juicefs --set runtime.volumeStore.existingClaim=fsb-jfs-rwx"; do
+            # shellcheck disable=SC2086
+            if helm template fast-sandbox manifests/charts/fast-sandbox $invalid_args >/dev/null 2>&1; then
+              echo "::error::Expected invalid volumeStore args to fail: $invalid_args"
+              exit 1
+            fi
+          done
+
       - name: Verify ingress-gateway renew-intent arguments and legacy values
         run: |
           set -euo pipefail

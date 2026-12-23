@@ -111,7 +111,7 @@ func (m *MergedView) resolveRel(path string) (string, error) {
 		}
 		return strings.TrimPrefix(cleaned, m.LowerDir+"/"), nil
 	}
-	if strings.HasPrefix(cleaned, "..") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal denied: %s", path)
 	}
 	return cleaned, nil
@@ -129,12 +129,17 @@ func denyStagingName(rel, path string) error {
 	return &os.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
 }
 
-func (m *MergedView) rejectSymlink(path string) error {
-	// Check every existing component, not just the final element.
-	var check string
-	for _, seg := range strings.Split(filepath.Clean(path), string(filepath.Separator)) {
-		if seg == "" {
-			check = string(filepath.Separator)
+// ErrSymlinkDenied is returned when a path in upper passes through a symlink.
+var ErrSymlinkDenied = errors.New("symlink target denied")
+
+// rejectSymlink refuses a path in upper whose existing components below
+// UpperDir include a symlink, not just the final one. UpperDir and its
+// parents are fixed when the session starts, so a symlink there is not one
+// the session planted.
+func (m *MergedView) rejectSymlink(rel string) error {
+	check := m.UpperDir
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "." {
 			continue
 		}
 		check = filepath.Join(check, seg)
@@ -148,7 +153,7 @@ func (m *MergedView) rejectSymlink(path string) error {
 			return err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink target denied: %s", check)
+			return fmt.Errorf("%w: %s", ErrSymlinkDenied, check)
 		}
 	}
 	return nil
@@ -230,7 +235,7 @@ func (m *MergedView) Stat(path string) (os.FileInfo, error) {
 
 	if m.UpperDir != "" {
 		upperPath := m.resolveUpper(rel)
-		if err := m.rejectSymlink(upperPath); err != nil {
+		if err := m.rejectSymlink(rel); err != nil {
 			return nil, err
 		}
 		if info, err := os.Lstat(upperPath); err == nil && !isKernelWhiteout(info) {
@@ -322,7 +327,7 @@ func (m *MergedView) Open(path string) (*os.File, error) {
 
 	if m.UpperDir != "" {
 		upperPath := m.resolveUpper(rel)
-		if err := m.rejectSymlink(upperPath); err != nil {
+		if err := m.rejectSymlink(rel); err != nil {
 			return nil, err
 		}
 		if inUpper(upperPath) {
@@ -344,7 +349,7 @@ func (m *MergedView) ReadFile(path string) ([]byte, error) {
 
 	if m.UpperDir != "" {
 		upperPath := m.resolveUpper(rel)
-		if err := m.rejectSymlink(upperPath); err != nil {
+		if err := m.rejectSymlink(rel); err != nil {
 			return nil, err
 		}
 		if inUpper(upperPath) {
@@ -374,7 +379,7 @@ func (m *MergedView) WriteFile(path string, data []byte, perm os.FileMode) error
 	}
 
 	upperPath := m.resolveUpper(rel)
-	if err := m.rejectSymlink(upperPath); err != nil {
+	if err := m.rejectSymlink(rel); err != nil {
 		return err
 	}
 	if err := m.rejectLowerNonRegular(rel, path); err != nil {
@@ -404,7 +409,7 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 	}
 
 	upperPath := m.resolveUpper(rel)
-	if err := m.rejectSymlink(upperPath); err != nil {
+	if err := m.rejectSymlink(rel); err != nil {
 		return 0, err
 	}
 	if err := m.rejectLowerNonRegular(rel, path); err != nil {
@@ -712,7 +717,7 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 
 	if m.UpperDir != "" {
 		upperPath := m.resolveUpper(rel)
-		if err := m.rejectSymlink(upperPath); err != nil {
+		if err := m.rejectSymlink(rel); err != nil {
 			return err
 		}
 		if !inUpper(upperPath) {
@@ -727,7 +732,7 @@ func (m *MergedView) Chmod(path string, mode os.FileMode) error {
 			// chmod follows a symlink, and on the host its target is not
 			// the namespace path it names.
 			if info.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("symlink target denied: %s", path)
+				return fmt.Errorf("%w: %s", ErrSymlinkDenied, path)
 			}
 			if err := m.copyUp(rel, info); err != nil {
 				return err

@@ -133,6 +133,71 @@ jobs:
           exit 1
 
   # ---------------------------------------------------------------------------
+  # MCP Registry: list opensandbox-mcp once its PyPI release is out
+  # ---------------------------------------------------------------------------
+
+  mcp-registry:
+    name: MCP Registry (opensandbox-mcp)
+    needs: pypi
+    # install and validate on every versioned run (dry runs too); publish only on a stable publish
+    if: ${{ inputs.version != '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: sdks/mcp/sandbox/python
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      # this job must never block tag minting or the GitHub Release:
+      # every step that calls out continues on error, and a failure is reported as a warning
+      - name: Install mcp-publisher
+        id: install
+        continue-on-error: true
+        env:
+          MCP_PUBLISHER_VERSION: 1.8.37
+          MCP_PUBLISHER_SHA256: b02fb3df0a3ae35a1ebcf66cf64f367890360ac7a143c8a2a597f541586be4e4
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/mcp-publisher.tar.gz" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/v${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  $RUNNER_TEMP/mcp-publisher.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mcp-publisher.tar.gz" -C "$RUNNER_TEMP" mcp-publisher
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # server.json carries a placeholder version; the release version is set here, not committed
+      - name: Set server.json version
+        id: validate
+        if: ${{ steps.install.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.json.tmp
+          mv server.json.tmp server.json
+          mcp-publisher validate server.json
+
+      - name: Publish to the MCP Registry
+        id: publish
+        if: ${{ steps.validate.outcome == 'success' && inputs.publish && inputs.channel == 'stable' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mcp-publisher login github-oidc
+          # --skip-existing accepts a version already listed; publish itself retries while PyPI catches up
+          mcp-publisher publish --skip-existing server.json
+
+      - name: Report a failed MCP Registry step
+        if: ${{ steps.install.outcome == 'failure' || steps.validate.outcome == 'failure' || steps.publish.outcome == 'failure' }}
+        env:
+          VERSION: ${{ inputs.version }}
+        run: echo "::warning::MCP Registry step failed for opensandbox-mcp ${VERSION}; packages and the release are unaffected. Re-run this job to retry."
+
+  # ---------------------------------------------------------------------------
   # npm — install, build, pack, publish both SDKs
   # ---------------------------------------------------------------------------
 
