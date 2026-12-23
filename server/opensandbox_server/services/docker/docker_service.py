@@ -760,6 +760,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         cancelled = False
         provisioned = False
 
+        def _rollback_cancelled() -> None:
+            try:
+                self.delete_sandbox(sandbox_id)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    logger.warning(f"sandbox={sandbox_id} | failed to roll back cancelled create: {exc.detail}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"sandbox={sandbox_id} | failed to roll back cancelled create: {exc}")
+
         def _run() -> None:
             nonlocal provisioned
             auto_created_volumes: list[str] = []
@@ -810,7 +819,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     pass
             finally:
                 if should_rollback:
-                    self._rollback_started_sandbox(sandbox_id)
+                    _rollback_cancelled()
                 try:
                     loop.call_soon_threadsafe(
                         lambda: settled.set_result(None) if not settled.done() else None
@@ -827,7 +836,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 already_provisioned = provisioned
             await await_shielded(settled)
             if already_provisioned:
-                await await_shielded(loop.run_in_executor(None, self._rollback_started_sandbox, sandbox_id))
+                await await_shielded(loop.run_in_executor(None, _rollback_cancelled))
             raise
         except ValueError as e:
             raise HTTPException(
@@ -837,19 +846,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": str(e),
                 },
             ) from e
-
-    def _rollback_started_sandbox(self, sandbox_id: str, *, lock_held: bool = False) -> None:
-        """Clean up a started container without masking the original create failure."""
-        try:
-            if lock_held:
-                self._delete_sandbox_locked(sandbox_id)
-            else:
-                self.delete_sandbox(sandbox_id)
-        except HTTPException as exc:
-            if exc.status_code != 404:
-                logger.warning(f"sandbox={sandbox_id} | failed to roll back create: {exc.detail}")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"sandbox={sandbox_id} | failed to roll back create: {exc}")
 
     def _prepare_resource_limits(
         self, request: CreateSandboxRequest
@@ -1242,8 +1238,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 entrypoint=entrypoint,
             )
         except Exception:
-            # The worker still holds the lifecycle lock and has no result to roll back.
-            self._rollback_started_sandbox(sandbox_id, lock_held=True)
+            # The worker still holds the lifecycle lock. The client has no sandbox ID yet.
+            try:
+                self._delete_sandbox_locked(sandbox_id)
+            except Exception as cleanup_exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to roll back create "
+                    f"after container startup: {cleanup_exc}"
+                )
             raise
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:

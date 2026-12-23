@@ -19,6 +19,10 @@ import {
 } from "../core/exceptions.js";
 import { subscribeAbort, type AbortSubscription } from "./abort.js";
 
+export function isReadinessAuthError(error: unknown): boolean {
+  return error instanceof SandboxApiException && (error.statusCode === 401 || error.statusCode === 403);
+}
+
 export function validatePollingInterval(interval: number): void {
   // setTimeout() runs a negative delay immediately, which would hammer the
   // endpoint until the deadline. The Python SDK rejects the same values.

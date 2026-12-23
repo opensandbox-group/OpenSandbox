@@ -7882,72 +7882,86 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
     client.api.remove_volume.assert_called_once_with(runtime_volume)
 
 
-@pytest.mark.parametrize("failure", ["timer", "timer-after-cancel", "platform"])
+@pytest.mark.parametrize("remove_fails", [False, True])
 @pytest.mark.asyncio
-async def test_create_rolls_back_after_container_start(
-    egress_port_retry_sandbox, egress_port_binding_sets, failure
+async def test_create_sandbox_rolls_back_when_expiration_timer_fails_to_start(
+    egress_port_retry_sandbox, egress_port_binding_sets, remove_fails
 ):
     service, request, client = egress_port_retry_sandbox
     request = request.model_copy(update={"timeout": 60})
-    container = MagicMock()
-    timer_entered = threading.Event()
-    release_timer = threading.Event()
-    error = RuntimeError("creation failed after container start")
-    lifecycle_lock = threading.Lock()
+    bindings = egress_port_binding_sets[0]
+    sandbox_id = "timer-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+    if remove_fails:
+        main.remove.side_effect = DockerException("container removal failed")
 
-    def get_lifecycle_lock(sandbox_id):
-        # Fail immediately if scheduling or rollback tries to re-enter the lock.
-        assert not lifecycle_lock.locked()
-        return lifecycle_lock
-
-    def start_container(sandbox_id, image_uri, entrypoint, labels, *args, **kwargs):
-        assert lifecycle_lock.locked()
-        container.attrs = {"Config": {"Labels": dict(labels)}}
-        return container
-
-    def start_timer():
-        timer_entered.set()
-        assert release_timer.wait(5)
-        raise error
-
+    timer_error = RuntimeError("can't start new thread")
     with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=bindings),
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(threading.Timer, "start", side_effect=timer_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is timer_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    release.assert_called_once_with(bindings)
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+    if remove_fails:
+        sidecar.remove.assert_not_called()
+        client.api.remove_volume.assert_not_called()
+    else:
+        sidecar.remove.assert_called_once_with(force=True)
+        client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+
+
+@pytest.mark.parametrize("timeout", [None, 60])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_response_construction_fails(
+    egress_port_retry_sandbox, egress_port_binding_sets, timeout
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": timeout})
+    sandbox_id = "response-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+
+    response_error = RuntimeError("failed to build create response")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
         patch.object(docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]),
         patch.object(docker_service, "release_port_bindings"),
-        patch.object(service, "_start_egress_sidecar"),
-        patch.object(service, "_create_and_start_container", side_effect=start_container),
-        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-        patch.object(service, "_sandbox_lifecycle_lock", side_effect=get_lifecycle_lock) as get_lock,
-        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
-        patch.object(service, "_resolve_platform_for_container") as resolve_platform,
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
         patch.object(docker_service, "Timer") as timer,
+        patch.object(docker_service, "CreateSandboxResponse", side_effect=response_error),
+        pytest.raises(RuntimeError) as exc,
     ):
-        if failure == "platform":
-            resolve_platform.side_effect = error
-        else:
-            timer.return_value.start.side_effect = start_timer
-        task = asyncio.create_task(service.create_sandbox(request))
-        if failure == "timer-after-cancel":
-            assert await asyncio.to_thread(timer_entered.wait, 5)
-            task.cancel()
-            release_timer.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        else:
-            release_timer.set()
-            with pytest.raises(RuntimeError) as exc:
-                await task
-            assert exc.value is error
+        await service.create_sandbox(request)
 
-    sandbox_id = container.attrs["Config"]["Labels"][SANDBOX_ID_LABEL]
-    get_lock.assert_called_once_with(sandbox_id)
-    assert not lifecycle_lock.locked()
-    container.remove.assert_called_once_with(force=True)
-    cleanup_sidecar.assert_called_once_with(sandbox_id)
+    assert exc.value is response_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    sidecar.remove.assert_called_once_with(force=True)
     client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
-    if failure == "platform":
+    if timeout is not None:
+        timer.return_value.start.assert_called_once_with()
         timer.return_value.cancel.assert_called_once_with()
-    assert service._expiration_timers == {}
-    assert service._sandbox_expirations == {}
+    else:
+        timer.assert_not_called()
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
 
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])

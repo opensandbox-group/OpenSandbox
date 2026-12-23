@@ -28,6 +28,7 @@ import (
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 )
@@ -69,6 +70,31 @@ func acknowledge(t *testing.T, s *source, e *api.SourceEvent) {
 	}
 	if err := s.Acknowledge(context.Background(), []api.AckResult{{Token: e.Delivery.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestConsoleChunkFitsAccountedBudget(t *testing.T) {
+	requireFileIdentity(t)
+	s, st, filename := fixture(t)
+	s.cfg.PerSandboxQueueBytes = recordcost.MinVMConsoleQueueBytes
+	input := bytes.Repeat([]byte("x"), 16<<10)
+	if err := os.WriteFile(filename, input, 0640); err != nil {
+		t.Fatal(err)
+	}
+	var collected []byte
+	for len(collected) < len(input) {
+		event, err := s.read(st, false)
+		if err != nil || event == nil || event.Delivery == nil {
+			t.Fatalf("read()=%+v, %v", event, err)
+		}
+		if cost := recordcost.Delivery(event.Delivery); cost > s.cfg.PerSandboxQueueBytes {
+			t.Fatalf("chunk costs %d bytes, budget=%d", cost, s.cfg.PerSandboxQueueBytes)
+		}
+		collected = append(collected, event.Delivery.Record.Body...)
+		acknowledge(t, s, event)
+	}
+	if !bytes.Equal(collected, input) {
+		t.Fatal("chunk sizing changed console bytes")
 	}
 }
 

@@ -390,6 +390,3 @@ runtime:
     driver: auto
     # -- Pre-formatted sparse ext4 seed sizes initialized by firecracker-agent.
     seedSizes: ["1Gi", "10Gi", "20Gi", "50Gi"]
-    # -- Allow local posix volumeStore sharing host root st_dev (dev/CI only).
-    # Allowed only with driver "posix" or "auto" and hostPath delivery.
-    allowRootDevice: false

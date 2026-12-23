@@ -22,9 +22,11 @@ import {
   PoolEmptyException,
   PoolAcquireFailedException,
   PoolLifecycleState,
+  PoolNotRunningException,
   PoolStateStoreUnavailableException,
   PooledSandboxCreateReason,
   Sandbox,
+  SandboxApiException,
   SandboxPool,
   SandboxReadyTimeoutException,
 } from "../dist/index.js";
@@ -620,6 +622,51 @@ for (const phase of ["before", "after"]) {
     assert.equal(fixture.calls.filter(call => call.method === "creator-close").length, expected);
   });
 }
+
+test("acquire stops after the first idle sandbox rejects ping credentials", async (t) => {
+  for (const statusCode of [401, 403]) {
+    const error = new SandboxApiException({ message: "ping denied", statusCode });
+    const denied = () => { throw error; };
+    const fixture = createPoolFixture({ healthById: { first: denied, second: denied, "direct-1": denied } });
+    const store = new InMemoryPoolStateStore();
+    const poolName = "auth-pool";
+    const pool = SandboxPool.create({
+      poolName, maxIdle: 0, stateStore: store,
+      connectionConfig: fixture.connectionConfig,
+      creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+    });
+    t.after(() => pool.shutdown());
+    await pool.start();
+    await store.putIdle(poolName, "first");
+    await store.putIdle(poolName, "second");
+
+    await assert.rejects(pool.acquire({ policy: AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE }), e => e === error);
+    await eventually(async () => (await pool.snapshot()).inFlightOperations === 0);
+    assert.deepEqual(fixture.calls.filter(call => call.method === "kill").map(call => call.sandboxId), ["first"]);
+    assert.deepEqual((await pool.snapshotIdleEntries()).map(entry => entry.sandboxId), ["second"]);
+    assert.equal(fixture.calls.some(call => call.method === "create"), false);
+  }
+});
+
+test("pool shutdown during acquire takes precedence over a ping auth error", async (t) => {
+  let pool;
+  const denied = () => {
+    void pool.shutdown();
+    throw new SandboxApiException({ message: "ping denied", statusCode: 401 });
+  };
+  const fixture = createPoolFixture({ healthById: { first: denied } });
+  const store = new InMemoryPoolStateStore();
+  pool = SandboxPool.create({
+    poolName: "auth-shutdown", maxIdle: 0, stateStore: store,
+    connectionConfig: fixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+  });
+  t.after(() => pool.shutdown());
+  await pool.start();
+  await store.putIdle("auth-shutdown", "first");
+
+  await assert.rejects(pool.acquire(), PoolNotRunningException);
+});
 
 test("renew failure is terminal and does not consume another idle sandbox", async () => {
   const fixture = createPoolFixture({ renewFailureIds: new Set(["first"]) });
