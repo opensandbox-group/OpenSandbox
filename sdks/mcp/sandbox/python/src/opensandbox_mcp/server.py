@@ -372,8 +372,28 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
+        # Reject a connect that was killed while it was in flight before
+        # touching the registry or issuing any request through the handle.
+        async with state.lock:
+            killed_while_connecting = (
+                state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            )
+        if killed_while_connecting:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise ToolError(
+                f"Sandbox {sandbox_id} was killed while connection was in progress"
+            )
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise
         old: Sandbox | None = None
-        killed_while_connecting = False
         async with state.lock:
             if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
                 killed_while_connecting = True
@@ -389,19 +409,6 @@ def register_tools(
         if old is not None and old is not sandbox:
             with contextlib.suppress(Exception):
                 await old.close()
-        try:
-            info = await sandbox.get_info()
-        except BaseException:
-            async with state.lock:
-                if state.sandboxes.get(sandbox.id) is sandbox:
-                    state.sandboxes.pop(sandbox.id, None)
-                    should_close = True
-                else:
-                    should_close = False
-            if should_close:
-                with contextlib.suppress(Exception):
-                    await sandbox.close()
-            raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
