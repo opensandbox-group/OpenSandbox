@@ -66,6 +66,7 @@ from opensandbox_server.services.helpers import (
     format_ingress_endpoint,
     is_egress_forward_mode,
 )
+from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
@@ -615,6 +616,25 @@ class KubernetesSandboxService(
                         logger.debug(f"Workload not found yet for sandbox {sandbox_id}")
                         await wait_for_change()
                         continue
+                    if isinstance(self.workload_provider, AgentSandboxProvider) and last_workload:
+                        # A delayed LIST can follow a newer direct GET. The older
+                        # object's Ready condition may match its own generation.
+                        # LIST preserves the UID. A name can be reused, so only
+                        # compare generations when both UIDs identify the same object.
+                        previous = last_workload.get("metadata") or {}
+                        current = workload.get("metadata") or {}
+                        previous_generation = previous.get("generation")
+                        generation = current.get("generation")
+                        if (
+                            current.get("uid")
+                            and current["uid"] == previous.get("uid")
+                            and not current.get("deletionTimestamp")
+                            and previous_generation is not None
+                            and generation is not None
+                            and generation < previous_generation
+                        ):
+                            await wait_for_change()
+                            continue
                     last_workload = workload
                     workload_seen = True
 
@@ -659,10 +679,16 @@ class KubernetesSandboxService(
                             },
                         )
                     if current_state == "Failed":
+                        error_code = SandboxErrorCodes.K8S_POD_FAILED
+                        if (
+                            isinstance(self.workload_provider, AgentSandboxProvider)
+                            and current_reason == AgentSandboxProvider.INVALID_CONFIGURATION_REASON
+                        ):
+                            error_code = SandboxErrorCodes.K8S_INVALID_CONFIGURATION
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
-                                "code": SandboxErrorCodes.K8S_POD_FAILED,
+                                "code": error_code,
                                 "message": (
                                     f"Sandbox {sandbox_id} failed: "
                                     f"{current_message or current_reason or 'no failure details'}"
