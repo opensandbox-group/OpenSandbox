@@ -583,6 +583,9 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`--timeout` (required), `--env`, `--metadata`" in content
+        assert "runtime environment overrides for new commands and sessions" in content
+        assert "does not restart the template entrypoint" in content
         assert "`config set connection.api_key` also redacts the value" in content
 
     def test_sandbox_troubleshooting_keeps_cli_first_and_http_fallback_guidance(self) -> None:
@@ -618,7 +621,7 @@ class TestSkillCliAlignment:
 
         assert {
             "-i", "--image", "-t", "--timeout", "--entrypoint", "--network-policy-file",
-            "--credential-proxy", "--volumes-file", "--skip-health-check",
+            "--credential-proxy", "--secure-access", "--volumes-file", "--skip-health-check",
             "--ready-timeout", "--template", "--snapshot-id", "--inherit-snapshot-resources", "-o", "--output",
         } <= _option_names(create_cmd)
         assert {"--skip-health-check", "--resume-timeout", "-o", "--output"} <= _option_names(resume_cmd)

@@ -120,7 +120,8 @@ jobs:
             TestNftRealMissingTableFallback \
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
-            TestNftOrdinaryPortDenyPreservesLiveDNSStream
+            TestNftOrdinaryPortDenyPreservesLiveDNSStream \
+            TestNftPreInboundReplySurvivesColdStartDeny
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \

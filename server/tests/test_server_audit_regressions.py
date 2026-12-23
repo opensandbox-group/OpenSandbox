@@ -870,10 +870,10 @@ def test_internal_proxy_normalizes_sidecar_text_errors_to_json_except_501(
         server_main.app.state.http_client = make_client(
             400, "text/plain; charset=utf-8", b"invalid policy rule\n"
         )
-        r400 = client.put(
+        r400 = client.patch(
             "/v1/sandboxes/sbx-1/networkpolicy",
             headers=headers,
-            json={"defaultAction": "deny", "egress": []},
+            json=[{"action": "deny", "target": "example.com"}],
         )
         assert r400.status_code == 400
         assert r400.headers["content-type"].startswith("application/json")
@@ -886,10 +886,10 @@ def test_internal_proxy_normalizes_sidecar_text_errors_to_json_except_501(
         server_main.app.state.http_client = make_client(
             501, "text/plain; charset=utf-8", b"conntrack flush unsupported"
         )
-        r501 = client.put(
+        r501 = client.patch(
             "/v1/sandboxes/sbx-1/networkpolicy?dropEstablished=true",
             headers=headers,
-            json={"defaultAction": "deny", "egress": []},
+            json=[{"action": "deny", "target": "example.com"}],
         )
         assert r501.status_code == 501
         assert r501.headers["content-type"].startswith("text/plain")

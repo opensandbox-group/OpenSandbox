@@ -253,7 +253,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		TemplateLifecycle:       lifecycleConfig,
 		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
 		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
-		WaitForResourceSnapshot: waitForResourceSnapshot,
+		TriggerResourceSnapshot: resources.TriggerSample,
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},
