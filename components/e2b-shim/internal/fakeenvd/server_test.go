@@ -62,6 +62,21 @@ func TestInitAndTokenChecks(t *testing.T) {
 	}
 }
 
+func TestDefaultUser(t *testing.T) {
+	s := New(Config{})
+	for _, tt := range []struct{ body, want string }{
+		{`{}`, `{"user":"root","fallback":true}`},
+		{`{"defaultUser":"user"}`, `{"user":"user","fallback":false}`},
+		{`{}`, `{"user":"user","fallback":false}`},
+	} {
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, httptest.NewRequest("POST", "/init", strings.NewReader(tt.body)))
+		if got := w.Header().Get("X-Envd-Defaults"); got != tt.want {
+			t.Fatalf("%s: defaults = %s, want %s", tt.body, got, tt.want)
+		}
+	}
+}
+
 func TestRestartAfterInit(t *testing.T) {
 	s := New(Config{RestartAfterInit: true})
 	w := httptest.NewRecorder()
