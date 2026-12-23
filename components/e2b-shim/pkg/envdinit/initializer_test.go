@@ -48,7 +48,7 @@ var (
 
 func initRequest(target string) adapter.EnvdInitRequest {
 	return adapter.EnvdInitRequest{
-		SandboxID: "sbx-1", AccessToken: testToken, ExpectedEnvdVersion: fakeenvd.DefaultVersion,
+		SandboxID: "sbx-1", AccessToken: testToken, ExpectedEnvdVersion: fakeenvd.DefaultVersion, DefaultUser: "user",
 		Endpoint: &native.Endpoint{URL: target, Headers: map[string]string{"OpenSandbox-Ingress-To": "test-route"}},
 		EnvVars:  map[string]string{"NAME": "test-value"},
 	}
@@ -66,6 +66,7 @@ func TestInitialize(t *testing.T) {
 		{"same token already set", fakeenvd.Config{}, testToken, "", allCalls},
 		{"another token already set", fakeenvd.Config{}, "old-token", "POST /init returned 401", []string{initCall}},
 		{"wrong version", fakeenvd.Config{Version: "0.7.9"}, "", "unexpected version", []string{initCall}},
+		{"default user ignored", fakeenvd.Config{IgnoreDefaultUser: true}, "", "did not apply the default user", []string{initCall}},
 		{"lost reply is not resent", fakeenvd.Config{DropInitResponse: true}, "", "POST /init: request failed", []string{initCall}},
 		{"restart drops the token", fakeenvd.Config{RestartAfterInit: true}, "", "returned 200 with a wrong access token", []string{initCall, probeCall, probeCall}},
 	} {
@@ -118,13 +119,30 @@ func TestRequestsUseTheNativeRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []seen{
-		{"POST", "/a%2Fb/init?sig=x%2By", "test-route", "", "application/json", `{"accessToken":"` + testToken + `","envVars":{"NAME":"test-value"}}`},
+		{"POST", "/a%2Fb/init?sig=x%2By", "test-route", "", "application/json", `{"accessToken":"` + testToken + `","defaultUser":"user","envVars":{"NAME":"test-value"}}`},
 		{"GET", "/a%2Fb/metrics?sig=x%2By", "test-route", testToken, "", ""},
 		{"GET", "/a%2Fb/metrics?sig=x%2By", "test-route", strings.Repeat("0", 64), "", ""},
 		{"GET", "/a%2Fb/metrics?sig=x%2By", "test-route", "", "", ""},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("requests:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestUnconfirmedDefaultUserStopsInitialization(t *testing.T) {
+	for _, defaults := range []string{"", "{", `{}`, `{"user":"User"}`, `{"user":"root","fallback":true}`} {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.Header().Set("X-Envd-Version", fakeenvd.DefaultVersion)
+			w.Header().Set("X-Envd-Defaults", defaults)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		_, err := New(nil).Initialize(context.Background(), initRequest(srv.URL))
+		srv.Close()
+		if err == nil || err.Error() != "envdinit: envd did not apply the default user" || calls.Load() != 1 {
+			t.Errorf("defaults %q: error = %v, calls = %d", defaults, err, calls.Load())
+		}
 	}
 }
 
@@ -167,6 +185,7 @@ func TestFormatCheckIsNotEnforcement(t *testing.T) {
 	for _, token := range []string{testToken, strings.Repeat("0", 64)} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Envd-Version", fakeenvd.DefaultVersion)
+			w.Header().Set("X-Envd-Defaults", `{"user":"user"}`)
 			switch {
 			case r.URL.Path == "/init":
 				w.WriteHeader(http.StatusNoContent)
@@ -243,6 +262,7 @@ func TestInvalidRequestsSendNothing(t *testing.T) {
 		"no endpoint":    func(r *adapter.EnvdInitRequest) { r.Endpoint = nil },
 		"no token":       func(r *adapter.EnvdInitRequest) { r.AccessToken = "" },
 		"no version":     func(r *adapter.EnvdInitRequest) { r.ExpectedEnvdVersion = "" },
+		"no user":        func(r *adapter.EnvdInitRequest) { r.DefaultUser = "" },
 		"unparsable URL": func(r *adapter.EnvdInitRequest) { r.Endpoint.URL = "http://private.invalid/%zz" },
 	} {
 		t.Run(name, func(t *testing.T) {
