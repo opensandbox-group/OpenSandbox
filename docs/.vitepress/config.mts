@@ -230,6 +230,7 @@ export default withMermaid(defineConfig({
             { text: "OCI Templates", link: "/guides/oci-templates" },
             { text: "Lifecycle Hooks", link: "/guides/lifecycle-hooks" },
             { text: "Client Pool", link: "/guides/client-pool" },
+            { text: "Sandbox Extensions", link: "/guides/sandbox-extensions" },
           ],
         },
         {
@@ -237,6 +238,7 @@ export default withMermaid(defineConfig({
           collapsed: false,
           items: [
             { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
+            { text: "Filesystem Watch", link: "/guides/filesystem-watch" },
             {
               text: "In-Sandbox Privilege Reduction",
               link: "/guides/privilege-reduction",

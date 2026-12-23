@@ -23,6 +23,7 @@ from io import IOBase
 from typing import Protocol, runtime_checkable
 
 from opensandbox.models.filesystem import (
+    AsyncFilesystemWatch,
     AsyncReadBytesStream,
     ContentReplaceEntry,
     ContentReplaceResult,
@@ -312,3 +313,39 @@ class DownloadFilesystem(Filesystem, Protocol):
         offset: int | None = None,
         limit: int | None = None,
     ) -> ReadBytesResponse[AsyncReadBytesStream]: ...
+
+
+@runtime_checkable
+class WatchFilesystem(Filesystem, Protocol):
+    """Optional filesystem capability for watching a directory."""
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> AsyncFilesystemWatch:
+        """
+        Watch a directory for changes.
+
+        The request starts when the first event is read; the first event is
+        ``init``, once the watch is live. Leave its context (or ``aclose()``
+        it) from the task that reads it; to stop a read in progress from
+        elsewhere, cancel that task. An ``error`` event is delivered, and
+        reading on raises SandboxException with code FILESYSTEM_WATCH_FAILED.
+        After the watched directory is removed or moved, iteration ends. A
+        stream that stops in any other way, such as a lost connection, raises
+        SandboxException with code FILESYSTEM_WATCH_INTERRUPTED. The watch is
+        never resumed: events in a gap would be lost unseen, so rescan and
+        watch again.
+
+        Args:
+            path: Directory to watch
+            recursive: Also watch subdirectories, including ones created later
+            events: Deliver only these change types (``create``, ``write``,
+                ``remove``, ``rename``, ``chmod``); None or empty for all. ``init``,
+                ``overflow``, ``error`` and the event that ends the stream are
+                always delivered.
+        """
+        ...

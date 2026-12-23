@@ -45,6 +45,11 @@ func TestCapacityMetricsExposePoolAndBatchSandboxState(t *testing.T) {
 
 	pool := &sandboxv1alpha1.Pool{
 		ObjectMeta: metav1.ObjectMeta{Name: "warm", Namespace: "tenant-a", UID: "warm-a"},
+		Spec: sandboxv1alpha1.PoolSpec{
+			CapacitySpec: sandboxv1alpha1.CapacitySpec{
+				PoolMin: 1, PoolMax: 10, BufferMin: 1, BufferMax: 3,
+			},
+		},
 		Status: sandboxv1alpha1.PoolStatus{
 			Total: 2, Allocated: 1, Available: 1, Updated: 2,
 		},
@@ -96,6 +101,12 @@ func TestCapacityMetricsExposePoolAndBatchSandboxState(t *testing.T) {
 		"namespace=tenant-a,pool_name=warm,state=updated":   2,
 	}, intGaugePoints(t, &rm, poolPodsMetricName))
 	require.Equal(t, map[string]int64{
+		"bound=buffer_max,namespace=tenant-a,pool_name=warm": 3,
+		"bound=buffer_min,namespace=tenant-a,pool_name=warm": 1,
+		"bound=pool_max,namespace=tenant-a,pool_name=warm":   10,
+		"bound=pool_min,namespace=tenant-a,pool_name=warm":   1,
+	}, intGaugePoints(t, &rm, poolCapacityMetricName))
+	require.Equal(t, map[string]int64{
 		"allocation_mode=direct,namespace=tenant-a,phase=Pending": 1,
 		"allocation_mode=pool,namespace=tenant-a,phase=Succeed":   1,
 	}, intGaugePoints(t, &rm, batchSandboxCountMetricName))
@@ -113,7 +124,7 @@ func TestCapacityMetricsExposePoolAndBatchSandboxState(t *testing.T) {
 	require.Contains(t, collectionDuration, "")
 	require.GreaterOrEqual(t, collectionDuration[""], float64(0))
 
-	for _, name := range []string{poolPodsMetricName, batchSandboxCountMetricName, batchSandboxPodsMetricName} {
+	for _, name := range []string{poolPodsMetricName, poolCapacityMetricName, batchSandboxCountMetricName, batchSandboxPodsMetricName} {
 		for key := range intGaugePoints(t, &rm, name) {
 			require.NotContains(t, key, "sandbox_id")
 			require.NotContains(t, key, "pod_name")

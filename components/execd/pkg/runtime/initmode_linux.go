@@ -90,6 +90,62 @@ func (i *siginfoWait) waitStatus() syscall.WaitStatus {
 	}
 }
 
+// CheckProcessWaitSupport checks the Linux wait operations needed at startup.
+func CheckProcessWaitSupport(initMode bool) error {
+	return checkProcessWaitSupport(initMode, unix.Waitid, unix.Wait4)
+}
+
+func checkProcessWaitSupport(
+	initMode bool,
+	waitid func(int, int, *unix.Siginfo, int, *unix.Rusage) error,
+	wait4 func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error),
+) error {
+	// Our own PID cannot be a child. PID-specific probes return
+	// ECHILD without blocking or consuming another child's exit status.
+	idType, id := unix.P_PID, os.Getpid()
+	options := unix.WEXITED | unix.WNOWAIT
+	if initMode {
+		idType, id = unix.P_ALL, 0
+		options |= unix.WNOHANG
+	}
+	if err := probeWait("waitid(WNOWAIT)", func() error {
+		var info unix.Siginfo
+		return waitid(idType, id, &info, options, nil)
+	}); err != nil {
+		return err
+	}
+
+	if initMode {
+		// The reaper also needs a consuming wait with different arguments.
+		if err := probeWait("waitid(P_PID) for init reaping", func() error {
+			var info unix.Siginfo
+			return waitid(unix.P_PID, os.Getpid(), &info, unix.WEXITED|unix.WNOHANG, nil)
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Go also uses wait4 to reap a child when exec fails, even with pidfds.
+	return probeWait("wait4", func() error {
+		var status unix.WaitStatus
+		_, err := wait4(os.Getpid(), &status, 0, nil)
+		return err
+	})
+}
+
+func probeWait(name string, call func() error) error {
+	for {
+		err := call()
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err == nil || errors.Is(err, unix.ECHILD) {
+			return nil
+		}
+		return fmt.Errorf("execd requires %s on Linux: %w", name, err)
+	}
+}
+
 func waitidObserve(info *siginfoWait) error {
 	_, _, errno := unix.Syscall6(unix.SYS_WAITID,
 		uintptr(unix.P_ALL), 0,

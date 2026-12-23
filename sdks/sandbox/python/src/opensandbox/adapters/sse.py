@@ -15,11 +15,14 @@
 #
 """SSE parsing with compatibility for execd's legacy bare-JSON frames."""
 
+import re
 from codecs import BOM_UTF8
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 
 import httpx
 from httpx_sse import EventSource, ServerSentEvent
+
+_LEGACY_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
 
 class _LegacyJsonSseNormalizer:
@@ -50,7 +53,8 @@ class _LegacyJsonSseNormalizer:
                 del self._buffer[: len(BOM_UTF8)]
             self._at_start = False
         if self._legacy is None:
-            first = self._buffer[self._detect_offset :].lstrip()[:1]
+            stripped = self._buffer[self._detect_offset :].lstrip()
+            first = stripped[:1]
             if not first:
                 self._detect_offset = len(self._buffer)
                 return []
@@ -59,21 +63,20 @@ class _LegacyJsonSseNormalizer:
                 data = bytes(self._buffer)
                 self._buffer.clear()
                 return [data]
+            leading_ws = len(self._buffer) - len(stripped)
+            if leading_ws:
+                del self._buffer[:leading_ws]
+            self._detect_offset = 0
+            self._scan_offset = 0
 
         output: list[bytes] = []
-        separator = b"\n\n"
         consumed = 0
-        while True:
-            boundary = self._buffer.find(separator, self._scan_offset)
-            if boundary < 0:
-                break
-            frame = bytes(self._buffer[consumed:boundary])
-            consumed = boundary + len(separator)
-            self._scan_offset = consumed
-            output.append(b"data: " + frame + separator)
-        # Keep one byte of overlap for a separator split across chunks. Compact
-        # only once, so multiple frames do not repeatedly move the same tail.
-        self._scan_offset = max(consumed, len(self._buffer) - 1) - consumed
+        for match in _LEGACY_SEPARATOR.finditer(self._buffer, self._scan_offset):
+            frame = bytes(self._buffer[consumed : match.start()])
+            consumed = match.end()
+            output.append(b"data: " + frame + b"\n\n")
+        # A CRLF blank line may be split after any of its first three bytes.
+        self._scan_offset = max(consumed, len(self._buffer) - 3) - consumed
         if consumed:
             del self._buffer[:consumed]
         return output

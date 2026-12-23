@@ -96,6 +96,7 @@ mkdir -p "$WORKDIR"
 CERT="$WORKDIR/cert.pem"
 KEY="$WORKDIR/key.pem"
 MITM_LOG="$WORKDIR/mitm.log"
+VAULT_SOCK="$WORKDIR/vault.sock"
 cleanup() {
   [[ "$KEEP_WORKDIR" -eq 1 ]] && info "workdir kept: $WORKDIR" || rm -rf "$WORKDIR"
 }
@@ -163,12 +164,59 @@ stop_all() {
 }
 trap 'stop_all; cleanup' EXIT
 
+"$PYTHON" -u -c '
+import os, socket, sys, threading
+sock_path = sys.argv[1]
+payload = b"{\"revision\":1,\"bindings\":[],\"redactions\":[]}"
+etag = b"\"sse-control-v1\""
+def handle(conn):
+    try:
+        conn.settimeout(5)
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        if b"\r\nif-none-match: " + etag + b"\r\n" in data.lower():
+            conn.sendall(b"HTTP/1.1 304 Not Modified\r\netag: " + etag + b"\r\ncontent-length: 0\r\n\r\n")
+        else:
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\netag: " + etag
+                + b"\r\ncontent-type: application/json\r\ncontent-length: "
+                + str(len(payload)).encode("ascii") + b"\r\n\r\n" + payload
+            )
+    except OSError:
+        pass
+    finally:
+        conn.close()
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+while True:
+    conn, _ = srv.accept()
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+' "$VAULT_SOCK" > "$WORKDIR/vault.log" 2>&1 &
+pids+=("$!")
+for _ in $(seq 1 30); do
+  [[ -S "$VAULT_SOCK" ]] && break
+  sleep 0.1
+done
+if [[ ! -S "$VAULT_SOCK" ]]; then
+  echo "vault stub socket did not appear at $VAULT_SOCK" >&2
+  stop_all
+  exit 1
+fi
+
 MITM_ARGS=(--mode regular --listen-port "$PORT" --set flow_detail=0)
 MITM_ARGS+=(--set connection_strategy=lazy --set ssl_insecure=true)
 MITM_ARGS+=(-s "$SYSTEM_ADDON")
 [[ "$USE_PROBE" -eq 1 ]] && MITM_ARGS+=(-s "$SCRIPT_DIR/probe.py")
 
-"$MITMDUMP" "${MITM_ARGS[@]}" > "$MITM_LOG" 2>&1 &
+OPENSANDBOX_CREDENTIAL_PROXY_SOCKET="$VAULT_SOCK" \
+  "$MITMDUMP" "${MITM_ARGS[@]}" > "$MITM_LOG" 2>&1 &
 pids+=("$!")
 "$PYTHON" "$SCRIPT_DIR/upstream_server.py" --listen-port "$UPSTREAM_PORT" \
   --payload-size "$SIZE" "${UPSTREAM_ARGS[@]}" > "$WORKDIR/upstream.log" 2>&1 &

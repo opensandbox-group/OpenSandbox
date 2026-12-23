@@ -247,13 +247,10 @@ export class SandboxesAdapter implements Sandboxes {
     req: CreateSandboxFromTemplateRequest,
     signal?: AbortSignal,
   ): Promise<CreateSandboxResponse> {
-    // Template mode fixes the workload shape server-side; only the template id,
-    // timeout, metadata, networkPolicy, extensions and the idle policy are
-    // forwarded. The idle policy is control-plane state (OSEP-0024), so it
-    // rides the lifecycle object while hooks stay template-owned.
     const body: ApiCreateSandboxRequest = {
       templateId: req.templateId,
       timeout: req.timeout,
+      ...(req.env === undefined ? {} : { env: req.env }),
       metadata: req.metadata,
       networkPolicy: req.networkPolicy,
       extensions: req.extensions,
@@ -334,13 +331,23 @@ export class SandboxesAdapter implements Sandboxes {
   async pauseSandbox(sandboxId: SandboxId): Promise<void> {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/pause", {
       params: { path: { sandboxId } },
+      // Pause and resume return bodyless 202s. Without Content-Length,
+      // openapi-fetch would otherwise try to parse the empty body as JSON.
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
   }
 
-  async resumeSandbox(sandboxId: SandboxId): Promise<void> {
+  async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void> {
+    if (timeoutSeconds !== undefined && (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds <= 0)) {
+      throw new RangeError("Resume lifetime must be a positive whole number of seconds");
+    }
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/resume", {
       params: { path: { sandboxId } },
+      ...(timeoutSeconds === undefined ? {} : { body: { timeout: timeoutSeconds } }),
+      // Like pause, resume has no success payload to decode.
+      parseAs: "text",
+      signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Resume sandbox failed");
   }

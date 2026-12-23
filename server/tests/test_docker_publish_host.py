@@ -22,6 +22,19 @@ from opensandbox_server.config import DockerConfig
 from opensandbox_server.services.docker import port_allocator
 
 
+@pytest.fixture(autouse=True)
+def _clean_reserved_ports():
+    with port_allocator._RESERVATION_LOCK:
+        saved = set(port_allocator._RESERVED_HOST_PORTS)
+        port_allocator._RESERVED_HOST_PORTS.clear()
+    try:
+        yield
+    finally:
+        with port_allocator._RESERVATION_LOCK:
+            port_allocator._RESERVED_HOST_PORTS.clear()
+            port_allocator._RESERVED_HOST_PORTS.update(saved)
+
+
 class _FakeSocket:
     def __init__(self, bound_addresses, refuse=None):
         self._bound_addresses = bound_addresses

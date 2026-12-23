@@ -75,20 +75,282 @@ def config_checksum(rendered: list[dict[str, Any]]) -> str:
 
 class HelmOptionsTests(unittest.TestCase):
     def test_defaults(self) -> None:
-        server = deployment(objects(CHARTS / "server"), "opensandbox-server")
-        gateway = deployment(
-            objects(CHARTS / "ingress-gateway"), "opensandbox-ingress-gateway"
-        )
+        server_rendered = objects(CHARTS / "server")
+        server = deployment(server_rendered, "opensandbox-server")
+        gateway_rendered = objects(CHARTS / "ingress-gateway")
+        gateway = deployment(gateway_rendered, "opensandbox-ingress-gateway")
         self.assertEqual(server["spec"]["replicas"], 1)
         self.assertEqual(server["spec"]["strategy"], {"type": "Recreate"})
-        self.assertNotIn("strategy", gateway["spec"])
-        for deploy in (server, gateway):
-            self.assertNotIn(
-                "terminationGracePeriodSeconds", deploy["spec"]["template"]["spec"]
-            )
-            self.assertNotIn("lifecycle", container(deploy))
+        self.assertEqual(
+            server["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 45
+        )
+        self.assertEqual(
+            container(server)["lifecycle"],
+            {"preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 5"]}}},
+        )
+        self.assertEqual(
+            container(server)["resources"],
+            {
+                "limits": {"cpu": "4", "memory": "8Gi"},
+                "requests": {"cpu": "2", "memory": "4Gi"},
+            },
+        )
+        self.assertIn(
+            "timeout_graceful_shutdown = 30",
+            resource(server_rendered, "ConfigMap", "opensandbox-server-config")["data"][
+                "config.toml"
+            ],
+        )
+        cleared_server = deployment(
+            objects(
+                CHARTS / "server",
+                {
+                    "server": {
+                        "terminationGracePeriodSeconds": None,
+                        "lifecycle": None,
+                    }
+                },
+            ),
+            "opensandbox-server",
+        )
+        self.assertNotIn(
+            "terminationGracePeriodSeconds",
+            cleared_server["spec"]["template"]["spec"],
+        )
+        self.assertNotIn("lifecycle", container(cleared_server))
+        for custom_lifecycle in (
+            {"preStop": {"httpGet": {"path": "/health", "port": "http"}}},
+            {"preStop": {"sleep": {"seconds": 10}}},
+        ):
+            with self.subTest(lifecycle=custom_lifecycle):
+                overridden = deployment(
+                    objects(
+                        CHARTS / "server",
+                        {"server": {"lifecycle": custom_lifecycle}},
+                    ),
+                    "opensandbox-server",
+                )
+                self.assertEqual(container(overridden)["lifecycle"], custom_lifecycle)
+                self.assertNotIn("exec", container(overridden)["lifecycle"]["preStop"])
+        self.assertEqual(gateway["spec"]["replicas"], 2)
+        self.assertEqual(
+            gateway["spec"]["strategy"],
+            {
+                "type": "RollingUpdate",
+                "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
+            },
+        )
+        self.assertEqual(
+            gateway["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 60
+        )
+        self.assertEqual(
+            container(gateway)["lifecycle"],
+            {"preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 5"]}}},
+        )
+        self.assertEqual(
+            container(gateway)["resources"],
+            {
+                "limits": {"cpu": "4", "memory": "8Gi"},
+                "requests": {"cpu": "2", "memory": "4Gi"},
+            },
+        )
+        self.assertEqual(
+            gateway["spec"]["template"]["spec"]["affinity"],
+            {
+                "podAntiAffinity": {
+                    "preferredDuringSchedulingIgnoredDuringExecution": [
+                        {
+                            "weight": 100,
+                            "podAffinityTerm": {
+                                "labelSelector": {
+                                    "matchLabels": {
+                                        "app.kubernetes.io/name": "opensandbox-ingress-gateway",
+                                        "app.kubernetes.io/instance": "test",
+                                    }
+                                },
+                                "topologyKey": "kubernetes.io/hostname",
+                            },
+                        }
+                    ]
+                }
+            },
+        )
+        gateway_pdb = resource(
+            gateway_rendered, "PodDisruptionBudget", "opensandbox-ingress-gateway"
+        )
+        self.assertEqual(gateway_pdb["spec"]["minAvailable"], 1)
+        self.assertNotIn("maxUnavailable", gateway_pdb["spec"])
+        self.assertEqual(
+            gateway_pdb["spec"]["selector"]["matchLabels"],
+            {
+                "app.kubernetes.io/name": "opensandbox-ingress-gateway",
+                "app.kubernetes.io/instance": "test",
+            },
+        )
+        gateway_args = container(gateway)["args"]
+        for expected_arg in (
+            "--http-max-idle-conns=1024",
+            "--http-max-idle-conns-per-host=128",
+            "--http-idle-conn-timeout=90s",
+        ):
+            self.assertIn(expected_arg, gateway_args)
+        self.assertTrue(
+            all(not arg.startswith("--shutdown-timeout=") for arg in gateway_args),
+            "default shutdownTimeout must be omitted for released-image compatibility",
+        )
         self.assertNotIn("startupProbe", container(gateway))
         self.assertEqual(len(container(server)["volumeMounts"]), 1)
+
+        cleared_gateway = deployment(
+            objects(
+                CHARTS / "ingress-gateway",
+                {
+                    "gateway": {
+                        "strategy": None,
+                        "terminationGracePeriodSeconds": None,
+                        "lifecycle": None,
+                        "affinity": None,
+                    }
+                },
+            ),
+            "opensandbox-ingress-gateway",
+        )
+        self.assertNotIn("strategy", cleared_gateway["spec"])
+        self.assertNotIn(
+            "terminationGracePeriodSeconds",
+            cleared_gateway["spec"]["template"]["spec"],
+        )
+        self.assertNotIn("lifecycle", container(cleared_gateway))
+        self.assertNotIn("affinity", cleared_gateway["spec"]["template"]["spec"])
+
+        for custom_lifecycle in (
+            {"preStop": {"httpGet": {"path": "/status.ok", "port": "http"}}},
+            {"preStop": {"sleep": {"seconds": 10}}},
+        ):
+            with self.subTest(gateway_lifecycle=custom_lifecycle):
+                overridden = deployment(
+                    objects(
+                        CHARTS / "ingress-gateway",
+                        {"gateway": {"lifecycle": custom_lifecycle}},
+                    ),
+                    "opensandbox-ingress-gateway",
+                )
+                self.assertEqual(container(overridden)["lifecycle"], custom_lifecycle)
+                self.assertNotIn("exec", container(overridden)["lifecycle"]["preStop"])
+
+        recreate_gateway = deployment(
+            objects(
+                CHARTS / "ingress-gateway",
+                {"gateway": {"strategy": {"type": "Recreate"}}},
+            ),
+            "opensandbox-ingress-gateway",
+        )
+        self.assertEqual(recreate_gateway["spec"]["strategy"], {"type": "Recreate"})
+        self.assertNotIn("rollingUpdate", recreate_gateway["spec"]["strategy"])
+
+        custom_affinity = {
+            "nodeAffinity": {
+                "requiredDuringSchedulingIgnoredDuringExecution": {
+                    "nodeSelectorTerms": [
+                        {
+                            "matchExpressions": [
+                                {
+                                    "key": "role",
+                                    "operator": "In",
+                                    "values": ["gateway"],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        affinity_gateway = deployment(
+            objects(
+                CHARTS / "ingress-gateway",
+                {"gateway": {"affinity": custom_affinity}},
+            ),
+            "opensandbox-ingress-gateway",
+        )
+        self.assertEqual(
+            affinity_gateway["spec"]["template"]["spec"]["affinity"], custom_affinity
+        )
+        self.assertNotIn(
+            "podAntiAffinity", affinity_gateway["spec"]["template"]["spec"]["affinity"]
+        )
+
+    def test_core_chart_resource_grace_and_pdb_defaults(self) -> None:
+        fsb_rendered = objects(
+            CHARTS / "fast-sandbox", {"runtime": {"overlaybd": {"enabled": True}}}
+        )
+        self.assertFalse(
+            any(obj["kind"] == "PodDisruptionBudget" for obj in fsb_rendered),
+            "single-replica fast-sandbox-controller must not render a PodDisruptionBudget",
+        )
+        fsb_ctrl = deployment(fsb_rendered, "fast-sandbox-controller")
+        self.assertEqual(
+            fsb_ctrl["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 60
+        )
+        fsb_mgr = container(fsb_ctrl)
+        self.assertEqual(
+            fsb_mgr["resources"],
+            {
+                "limits": {"cpu": "4", "memory": "4Gi"},
+                "requests": {"cpu": "2", "memory": "2Gi"},
+            },
+        )
+        for expected_arg in (
+            "--kube-client-qps=100",
+            "--kube-client-burst=200",
+            "--fastlet-proxy-request-cpu=1",
+            "--fastlet-proxy-request-memory=512Mi",
+            "--fastlet-proxy-limit-cpu=2",
+            "--fastlet-proxy-limit-memory=1Gi",
+        ):
+            self.assertIn(expected_arg, fsb_mgr["args"])
+        fsb_ds = resource(fsb_rendered, "DaemonSet", "firecracker-runtime")
+        ublkd = next(
+            c
+            for c in fsb_ds["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "overlaybd-ublkd"
+        )
+        self.assertEqual(
+            ublkd["resources"], {"requests": {"cpu": "2", "memory": "4Gi"}}
+        )
+
+        osb_ctrl = deployment(
+            objects(CHARTS / "controller"), "opensandbox-controller-manager"
+        )
+        self.assertEqual(
+            osb_ctrl["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 30
+        )
+        self.assertEqual(
+            container(osb_ctrl)["resources"],
+            {
+                "limits": {"cpu": "1", "memory": "1Gi"},
+                "requests": {"cpu": "500m", "memory": "512Mi"},
+            },
+        )
+
+        node_agent = resource(
+            objects(CHARTS / "node-agent"),
+            "DaemonSet",
+            "test-opensandbox-node-agent",
+        )
+        self.assertEqual(
+            node_agent["spec"]["updateStrategy"],
+            {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 1}},
+        )
+        self.assertEqual(
+            node_agent["spec"]["template"]["spec"]["terminationGracePeriodSeconds"], 60
+        )
+        self.assertEqual(
+            container(node_agent)["resources"],
+            {
+                "limits": {"cpu": 1, "memory": "1Gi"},
+                "requests": {"cpu": "500m", "memory": "512Mi"},
+            },
+        )
 
     def test_server_strategy_with_legacy_values(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -139,6 +401,131 @@ class HelmOptionsTests(unittest.TestCase):
                         grace,
                     )
                     self.assertEqual(container(deploy)["lifecycle"], lifecycle)
+
+    def test_gateway_ha_pdb_pool_and_shutdown_options(self) -> None:
+        single_replica = objects(
+            CHARTS / "ingress-gateway", {"gateway": {"replicaCount": 1}}
+        )
+        self.assertFalse(
+            any(obj["kind"] == "PodDisruptionBudget" for obj in single_replica),
+            "single-replica ingress-gateway must not render a PodDisruptionBudget",
+        )
+
+        disabled_pdb = objects(
+            CHARTS / "ingress-gateway",
+            {
+                "gateway": {
+                    "replicaCount": 2,
+                    "podDisruptionBudget": {"enabled": False},
+                }
+            },
+        )
+        self.assertFalse(
+            any(obj["kind"] == "PodDisruptionBudget" for obj in disabled_pdb),
+            "podDisruptionBudget.enabled=false must suppress PodDisruptionBudget",
+        )
+
+        max_unavail_rendered = objects(
+            CHARTS / "ingress-gateway",
+            {
+                "fullnameOverride": "custom-gw",
+                "gateway": {
+                    "replicaCount": 3,
+                    "podDisruptionBudget": {"maxUnavailable": 1},
+                },
+            },
+        )
+        max_unavail_pdb = resource(
+            max_unavail_rendered, "PodDisruptionBudget", "custom-gw"
+        )
+        self.assertEqual(max_unavail_pdb["spec"]["maxUnavailable"], 1)
+        self.assertNotIn("minAvailable", max_unavail_pdb["spec"])
+        self.assertEqual(
+            max_unavail_pdb["spec"]["selector"]["matchLabels"]["app.kubernetes.io/name"],
+            "custom-gw",
+        )
+
+        both_pdb = render(
+            CHARTS / "ingress-gateway",
+            {
+                "gateway": {
+                    "replicaCount": 2,
+                    "podDisruptionBudget": {"minAvailable": 1, "maxUnavailable": 1},
+                }
+            },
+        )
+        self.assertNotEqual(both_pdb.returncode, 0)
+        self.assertIn("set either minAvailable or maxUnavailable", both_pdb.stderr)
+
+        custom_flags = deployment(
+            objects(
+                CHARTS / "ingress-gateway",
+                {
+                    "gateway": {
+                        "shutdownTimeout": "90s",
+                        "httpConnectionPool": {
+                            "maxIdleConns": 0,
+                            "maxIdleConnsPerHost": 0,
+                            "idleConnTimeout": "0s",
+                        },
+                    }
+                },
+            ),
+            "opensandbox-ingress-gateway",
+        )
+        for expected_arg in (
+            "--shutdown-timeout=90s",
+            "--http-max-idle-conns=0",
+            "--http-max-idle-conns-per-host=0",
+            "--http-idle-conn-timeout=0s",
+        ):
+            self.assertIn(expected_arg, container(custom_flags)["args"])
+
+        # Simulate `helm upgrade --reuse-values` where newly added subtrees are absent
+        # while pre-existing empty maps (strategy, lifecycle, affinity) remain `{}`.
+        with tempfile.TemporaryDirectory() as directory:
+            chart = Path(directory) / "ingress-gateway"
+            shutil.copytree(CHARTS / "ingress-gateway", chart)
+            values_file = chart / "values.yaml"
+            values = yaml.safe_load(values_file.read_text(encoding="utf-8"))
+            for key in (
+                "shutdownTimeout",
+                "podDisruptionBudget",
+                "httpConnectionPool",
+            ):
+                values["gateway"].pop(key, None)
+            values_file.write_text(yaml.safe_dump(values), encoding="utf-8")
+            legacy_rendered = objects(chart)
+            legacy_deploy = deployment(legacy_rendered, "opensandbox-ingress-gateway")
+            self.assertEqual(
+                legacy_deploy["spec"]["strategy"],
+                {
+                    "type": "RollingUpdate",
+                    "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
+                },
+            )
+            self.assertEqual(
+                container(legacy_deploy)["lifecycle"],
+                {"preStop": {"exec": {"command": ["/bin/sh", "-c", "sleep 5"]}}},
+            )
+            self.assertIn(
+                "podAntiAffinity",
+                legacy_deploy["spec"]["template"]["spec"]["affinity"],
+            )
+            self.assertEqual(
+                resource(
+                    legacy_rendered,
+                    "PodDisruptionBudget",
+                    "opensandbox-ingress-gateway",
+                )["spec"]["minAvailable"],
+                1,
+            )
+            for expected_arg in (
+                "--http-max-idle-conns=1024",
+                "--http-max-idle-conns-per-host=128",
+                "--http-idle-conn-timeout=90s",
+            ):
+                self.assertIn(expected_arg, container(legacy_deploy)["args"])
 
     def test_gateway_startup_probe(self) -> None:
         probe = {

@@ -32,7 +32,13 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 import httpx
-import jwt
+
+try:
+    import jwt
+except ImportError as exc:  # pragma: no cover
+    raise ImportError(
+        "Install opensandbox[resolver-auth] to use opensandbox.resolver_auth"
+    ) from exc
 
 from .verifier import (
     VerifierConfig,
@@ -120,6 +126,8 @@ class JWKSClient:
             )
         if max_concurrent_fetches < 1:
             raise ValueError("max_concurrent_fetches must be >= 1")
+        if cache_cap < 1:
+            raise ValueError("cache_cap must be >= 1")
         self._config = config
         self._owned_transport: _HTTPXTransport | None = (
             _HTTPXTransport(ca_cert=ca_cert) if transport is None else None
@@ -281,7 +289,9 @@ class JWKSClient:
         return raw_matches[0]
 
     def _record(self, store: dict, kid: str, value: Any) -> None:
+        store.pop(kid, None)
         store[kid] = value
         if len(store) > self._cache_cap:
-            for stale in list(store)[: len(store) // 2]:
+            evict_count = max(1, len(store) // 2)
+            for stale in list(store)[:evict_count]:
                 del store[stale]

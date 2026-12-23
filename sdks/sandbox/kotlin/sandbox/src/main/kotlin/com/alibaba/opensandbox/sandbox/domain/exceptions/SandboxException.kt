@@ -475,6 +475,15 @@ data class SandboxError(
         /** The requested file or directory does not exist (server responds with HTTP 404). */
         const val FILE_NOT_FOUND = "FILE_NOT_FOUND"
 
+        /** execd ended a filesystem watch with an `error` event. */
+        const val FILESYSTEM_WATCH_FAILED = "FILESYSTEM_WATCH_FAILED"
+
+        /**
+         * A filesystem watch stream ended without the watched directory going away
+         * or an `error` event, so changes after that point were not seen.
+         */
+        const val FILESYSTEM_WATCH_INTERRUPTED = "FILESYSTEM_WATCH_INTERRUPTED"
+
         /**
          * The target sandbox instance does not exist on the runtime backend. Reported bare
          * (`SANDBOX_NOT_FOUND`) or prefixed with the runtime backend (`DOCKER::SANDBOX_NOT_FOUND`,

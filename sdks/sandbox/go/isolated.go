@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -218,13 +219,15 @@ type HardeningStatus struct {
 
 // IsolatedCapabilities reports isolation capabilities.
 type IsolatedCapabilities struct {
-	Available        bool             `json:"available"`
-	Isolator         string           `json:"isolator,omitempty"`
-	Version          string           `json:"version,omitempty"`
-	Message          string           `json:"message,omitempty"`
-	SetprivAvailable bool             `json:"setpriv_available"`
-	UsernsAvailable  bool             `json:"userns_available"`
-	Hardening        *HardeningStatus `json:"hardening,omitempty"`
+	Available           bool             `json:"available"`
+	Isolator            string           `json:"isolator,omitempty"`
+	Version             string           `json:"version,omitempty"`
+	Message             string           `json:"message,omitempty"`
+	SetprivAvailable    bool             `json:"setpriv_available"`
+	SetprivNetAvailable bool             `json:"setpriv_net_available"`
+	UsernsAvailable     bool             `json:"userns_available"`
+	UsernsNetAvailable  bool             `json:"userns_net_available"`
+	Hardening           *HardeningStatus `json:"hardening,omitempty"`
 }
 
 // IsolatedCreate creates an isolated bash session.
@@ -283,6 +286,12 @@ func (e *ExecdClient) IsolatedRunBackground(ctx context.Context, sessionID, code
 	var result IsolatedBackgroundRun
 	path := "/v1/isolated/session/" + url.PathEscape(sessionID) + "/run"
 	err := e.client.doRequest(ctx, http.MethodPost, path, req, &result)
+	if errors.Is(err, ErrUnexpectedEventStream) {
+		// execd before v1.0.22 ignores the background flag and runs the code in
+		// the foreground, which stops once the stream is closed.
+		return nil, fmt.Errorf("opensandbox: execd does not support background runs (v1.0.22 or later): "+
+			"the code started in the foreground and was cancelled: %w", err)
+	}
 	if err != nil {
 		return nil, err
 	}

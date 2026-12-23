@@ -20,6 +20,8 @@ Supports two modes:
 - Multi-tenant: delegates to a TenantProvider for key→tenant resolution
 """
 
+import asyncio
+import hmac
 import logging
 import re
 from typing import Callable, Optional
@@ -30,7 +32,10 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from opensandbox_server.config import AppConfig, get_config
 from opensandbox_server.services.egress_signing import is_valid_kid
+from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
 from opensandbox_server.tenants.context import set_current_tenant
+from opensandbox_server.tenants.file_provider import FileTenantProvider
+from opensandbox_server.tenants.http_provider import HTTPTenantProvider
 from opensandbox_server.tenants.provider import TenantProvider, TenantProviderUnavailable
 
 logger = logging.getLogger(__name__)
@@ -46,7 +51,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
     Returns 401 Unauthorized if authentication fails.
     """
 
-    EXEMPT_PATHS = ["/health", "/version", "/docs", "/redoc", "/openapi.json"]
+    EXEMPT_PATHS = frozenset(
+        {"/health", "/version", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
+    )
 
     # Strict pattern for proxy-to-sandbox: /sandboxes/{id}/proxy/{port}/... with numeric port only.
     # Matches the actual route in proxy.py; rejects path traversal (..) and malformed port.
@@ -98,7 +105,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
         return self.tenant_provider is not None
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if any(request.url.path.startswith(path) for path in self.EXEMPT_PATHS):
+        if request.url.path in self.EXEMPT_PATHS:
             return await call_next(request)
 
         if self._is_jwks_request(request):
@@ -131,11 +138,19 @@ class AuthMiddleware(BaseHTTPMiddleware):
     async def _authenticate_multi_tenant(
         self, api_key: str, request: Request, call_next: Callable
     ) -> Response:
-        import asyncio
-
         assert self.tenant_provider is not None
         try:
-            tenant = await asyncio.to_thread(self.tenant_provider.lookup, api_key)
+            if isinstance(self.tenant_provider, (FileTenantProvider, ConfigMapTenantProvider)):
+                tenant = self.tenant_provider.lookup(api_key)
+            elif isinstance(self.tenant_provider, HTTPTenantProvider):
+                hit, cached_tenant = self.tenant_provider.lookup_cached(api_key)
+                tenant = (
+                    cached_tenant
+                    if hit
+                    else await asyncio.to_thread(self.tenant_provider.lookup, api_key)
+                )
+            else:
+                tenant = await asyncio.to_thread(self.tenant_provider.lookup, api_key)
         except TenantProviderUnavailable as e:
             logger.error(f"Tenant provider unavailable: {e}")
             return JSONResponse(
@@ -164,7 +179,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
     async def _authenticate_single_tenant(
         self, api_key: str, request: Request, call_next: Callable
     ) -> Response:
-        if self.valid_api_keys and api_key not in self.valid_api_keys:
+        if self.valid_api_keys and not any(
+            hmac.compare_digest(api_key.encode("utf-8"), valid.encode("utf-8"))
+            for valid in self.valid_api_keys
+        ):
             return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={

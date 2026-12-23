@@ -22,16 +22,17 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
 // Fixed paths for operator-managed lists. Missing files are ignored (no effect).
 const (
-	alwaysDenyFilePath  = "/var/egress/rules/deny.always"
-	alwaysAllowFilePath = "/var/egress/rules/allow.always"
+	alwaysDenyFilePath  = constants.AlwaysDenyFilePath
+	alwaysAllowFilePath = constants.AlwaysAllowFilePath
 	// reachablePortsFilePath is the platform TCP port cap: whitelist lines
 	// enforced as their complement, ahead of every sandbox rule.
-	reachablePortsFilePath = "/var/egress/rules/reachable.ports.cap"
+	reachablePortsFilePath = constants.ReachablePortsFilePath
 )
 
 // LoadAlwaysRuleFiles loads optional /var/egress/rules/deny|allow.always (ignore if missing); errors on unreadable.
@@ -262,12 +263,11 @@ func MergeAlwaysOverlay(user *NetworkPolicy, alwaysDeny, alwaysAllow []EgressRul
 		user = DefaultDenyPolicy()
 	}
 	out := *user
-	out.Egress = append([]EgressRule(nil), user.Egress...)
-	n := len(alwaysDeny) + len(alwaysAllow) + len(out.Egress)
+	n := len(alwaysDeny) + len(alwaysAllow) + len(user.Egress)
 	merged := make([]EgressRule, 0, n)
 	merged = append(merged, alwaysDeny...)
 	merged = append(merged, alwaysAllow...)
-	merged = append(merged, out.Egress...)
+	merged = append(merged, user.Egress...)
 	out.Egress = merged
 	warnPortAllowRulesBlockedByCap(user.Egress, alwaysDeny)
 	return ensureDefaults(&out)

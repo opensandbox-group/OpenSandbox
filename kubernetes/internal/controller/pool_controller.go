@@ -24,6 +24,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -1812,6 +1813,30 @@ func (r *PoolReconciler) createPoolPods(ctx context.Context, pool *sandboxv1alph
 		remaining -= batchSize
 	}
 	return nil
+}
+
+const poolUIDLabelPrefix = "uid_"
+
+// An underscore distinguishes UID labels from literal DNS subdomain names.
+func poolNameLabelValue(name string, uid types.UID) string {
+	if len(name) <= validation.LabelValueMaxLength {
+		return name
+	}
+	return poolUIDLabelPrefix + string(uid)
+}
+
+func poolNameForPod(pod *corev1.Pod) string {
+	value := pod.Labels[labelPoolName]
+	if !strings.HasPrefix(value, poolUIDLabelPrefix) {
+		return value
+	}
+	owner := metav1.GetControllerOfNoCopy(pod)
+	poolKind := sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool")
+	if owner == nil || owner.Kind != poolKind.Kind || owner.APIVersion != poolKind.GroupVersion().String() ||
+		owner.Name == "" || owner.UID == "" || value != poolNameLabelValue(owner.Name, owner.UID) {
+		return ""
+	}
+	return owner.Name
 }
 
 func (r *PoolReconciler) createPoolPod(ctx context.Context, pool *sandboxv1alpha1.Pool, updateRevision string) error {

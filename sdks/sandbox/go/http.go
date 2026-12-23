@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -46,13 +47,14 @@ const streamResponseHeaderTimeout = 30 * time.Second
 
 // Client is the base HTTP client shared by LifecycleClient and EgressClient.
 type Client struct {
-	baseURL    string
-	apiKey     string
-	authHeader string
-	httpClient *http.Client
-	timeout    *time.Duration // stored separately, applied after all options
-	headers    map[string]string
-	retry      *RetryConfig
+	baseURL                  string
+	apiKey                   string
+	authHeader               string
+	protectedRedirectHeaders []string
+	httpClient               *http.Client
+	timeout                  *time.Duration // stored separately, applied after all options
+	headers                  map[string]string
+	retry                    *RetryConfig
 
 	// streamClient is a dedicated HTTP client for SSE streaming, created lazily.
 	// It disables connection pooling/keep-alive and has no overall request
@@ -70,12 +72,13 @@ type Client struct {
 func (c *Client) cloneWithBaseURL(baseURL string) *Client {
 	// Streaming state contains sync.Once and must never be copied from a live client.
 	cloned := &Client{
-		baseURL:    baseURL,
-		apiKey:     c.apiKey,
-		authHeader: c.authHeader,
-		httpClient: c.httpClient,
-		timeout:    c.timeout,
-		retry:      c.retry,
+		baseURL:                  baseURL,
+		apiKey:                   c.apiKey,
+		authHeader:               c.authHeader,
+		protectedRedirectHeaders: append([]string(nil), c.protectedRedirectHeaders...),
+		httpClient:               c.httpClient,
+		timeout:                  c.timeout,
+		retry:                    c.retry,
 	}
 	if c.headers != nil {
 		cloned.headers = make(map[string]string, len(c.headers))
@@ -206,6 +209,27 @@ func hasHeaderName(headers http.Header, name string) bool {
 	return ok
 }
 
+// ErrUnexpectedEventStream is returned when a call that expects a JSON response
+// gets an event stream instead, for example from an execd too old to support
+// the request. The stream is closed without being read.
+var ErrUnexpectedEventStream = errors.New("opensandbox: expected a JSON response, got an event stream")
+
+// isEventStream reports whether a response is a server-sent event stream.
+func isEventStream(headers http.Header) bool {
+	mediaType, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
+	return err == nil && mediaType == "text/event-stream"
+}
+
+func withProtectedRedirectHeaders(names ...string) Option {
+	return func(cl *Client) {
+		for _, name := range names {
+			if name != "" {
+				cl.protectedRedirectHeaders = append(cl.protectedRedirectHeaders, name)
+			}
+		}
+	}
+}
+
 // WithAuthHeader overrides the default auth header name. Use this when the
 // server expects a different header (e.g. "X-API-Key" instead of
 // "OPEN-SANDBOX-API-KEY").
@@ -244,7 +268,8 @@ func NewClient(baseURL, apiKey, authHeader string, opts ...Option) *Client {
 	if c.httpClient.Transport == nil {
 		c.httpClient.Transport = DefaultTransport()
 	}
-	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, authHeader, c.authHeader)
+	extraProtected := append([]string{authHeader, c.authHeader}, c.protectedRedirectHeaders...)
+	c.httpClient.CheckRedirect = protectedHeaderRedirectPolicy(c.httpClient.CheckRedirect, extraProtected...)
 	// Apply deferred timeout after all options so it works regardless of
 	// WithHTTPClient ordering and guards against a nil httpClient.
 	if c.timeout != nil {
@@ -448,6 +473,14 @@ func (c *Client) doRequestOnce(ctx context.Context, method, path string, body an
 
 	if resp.StatusCode >= 400 {
 		return handleError(resp)
+	}
+
+	// A JSON call answered with an event stream reached a server that does not
+	// support it, such as an execd that predates isolated background runs and
+	// runs the code in the foreground. Reading on would wait for the stream to
+	// end; closing it instead also cancels that foreground run.
+	if result != nil && isEventStream(resp.Header) {
+		return fmt.Errorf("%w: %s %s returned status %d", ErrUnexpectedEventStream, method, path, resp.StatusCode)
 	}
 
 	if capture != nil {

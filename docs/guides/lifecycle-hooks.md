@@ -1,6 +1,6 @@
 ---
 title: Lifecycle Hooks
-description: Run setup commands before a sandbox entrypoint starts and schedule recurring background tasks on Kubernetes sandboxes.
+description: Run setup commands before a sandbox entrypoint starts and schedule recurring background tasks on Docker and Kubernetes sandboxes.
 ---
 
 # Lifecycle Hooks
@@ -16,7 +16,8 @@ Lifecycle hooks run declarative commands inside a sandbox at defined points in i
 
 ## Availability and Constraints
 
-- **Kubernetes Pod sandboxes only**: Lifecycle hooks (`preStart` and `periodic`) are supported on the Kubernetes provider and rejected (`400 Bad Request`) on Docker and Fast Sandbox.
+- Kubernetes Pod sandboxes and Linux Docker sandboxes support `preStart` and `periodic`. The Docker Windows profile and Fast Sandbox reject hooks with `400 Bad Request`.
+- Creating a snapshot of a Docker sandbox with lifecycle hooks returns `409 Conflict`.
 - **On-demand image creation only**: Lifecycle hooks cannot be combined with `templateId` or `extensions.poolRef` (note that non-hook fields under `lifecycle`, such as [`renewalPolicy`](/guides/renew-on-access), remain compatible with `poolRef`).
 - **Direct exec, no implicit shell**: `command` is executed directly as an argument vector without a shell. Wrap shell pipelines, redirections, or `$VAR` expansion with `["sh", "-c", "..."]`.
 

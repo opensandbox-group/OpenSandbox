@@ -15,14 +15,14 @@
 {{- include "opensandbox-ingress-gateway.secureAccess.validate" . }}
 {{/* 兼容旧 values 缺少此节点，并按键回退以保留显式 0。 */}}
 {{- $httpPool := .Values.gateway.httpConnectionPool | default dict }}
-{{- $maxIdleConns := dig "maxIdleConns" 100 $httpPool }}
-{{- $maxIdleConnsPerHost := dig "maxIdleConnsPerHost" 2 $httpPool }}
+{{- $maxIdleConns := dig "maxIdleConns" 1024 $httpPool }}
+{{- $maxIdleConnsPerHost := dig "maxIdleConnsPerHost" 128 $httpPool }}
 {{- $idleConnTimeout := dig "idleConnTimeout" "90s" $httpPool }}
 {{- if kindIs "invalid" $maxIdleConns }}
-{{- $maxIdleConns = 100 }}
+{{- $maxIdleConns = 1024 }}
 {{- end }}
 {{- if kindIs "invalid" $maxIdleConnsPerHost }}
-{{- $maxIdleConnsPerHost = 2 }}
+{{- $maxIdleConnsPerHost = 128 }}
 {{- end }}
 {{- if kindIs "invalid" $idleConnTimeout }}
 {{- $idleConnTimeout = "90s" }}
@@ -47,9 +47,17 @@ metadata:
     {{- include "opensandbox-ingress-gateway.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.gateway.replicaCount }}
-  {{- with .Values.gateway.strategy }}
+  {{- if and (hasKey .Values.gateway "strategy") (ne .Values.gateway.strategy nil) }}
+  {{- if .Values.gateway.strategy }}
   strategy:
-    {{- toYaml . | nindent 4 }}
+    {{- toYaml .Values.gateway.strategy | nindent 4 }}
+  {{- else }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- end }}
   {{- end }}
   selector:
     matchLabels:
@@ -95,9 +103,21 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.gateway.affinity }}
+      {{- if and (hasKey .Values.gateway "affinity") (ne .Values.gateway.affinity nil) }}
+      {{- if .Values.gateway.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.gateway.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "opensandbox-ingress-gateway.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
       {{- end }}
       containers:
         - name: main
@@ -107,9 +127,19 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
-          {{- with .Values.gateway.lifecycle }}
+          {{- if and (hasKey .Values.gateway "lifecycle") (ne .Values.gateway.lifecycle nil) }}
+          {{- if .Values.gateway.lifecycle }}
           lifecycle:
-            {{- toYaml . | nindent 12 }}
+            {{- toYaml .Values.gateway.lifecycle | nindent 12 }}
+          {{- else }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep 5
+          {{- end }}
           {{- end }}
           args:
             - "--port={{ .Values.gateway.port }}"
@@ -119,16 +149,12 @@ spec:
             {{- if .Values.gateway.h2cEnabled }}
             - "--h2c-enabled=true"
             {{- end }}
-            {{/* 默认发布镜像尚不支持新参数；仅传入偏离默认值的配置，显式 0 仍保留。 */}}
-            {{- if ne (toString $maxIdleConns) "100" }}
+            {{- if .Values.gateway.shutdownTimeout }}
+            - "--shutdown-timeout={{ .Values.gateway.shutdownTimeout }}"
+            {{- end }}
             - "--http-max-idle-conns={{ $maxIdleConns }}"
-            {{- end }}
-            {{- if ne (toString $maxIdleConnsPerHost) "2" }}
             - "--http-max-idle-conns-per-host={{ $maxIdleConnsPerHost }}"
-            {{- end }}
-            {{- if ne (toString $idleConnTimeout) "90s" }}
             - "--http-idle-conn-timeout={{ $idleConnTimeout }}"
-            {{- end }}
             {{- if .Values.gateway.fastpathEndpoint }}
             # FastPath gRPC endpoint for the fast-sandbox provider.
             - "--fastpath-endpoint={{ .Values.gateway.fastpathEndpoint }}"

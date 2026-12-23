@@ -109,23 +109,10 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
         iproute2 \
         nftables \
         ca-certificates \
-        sudo \
         curl \
-        wget \
-        net-tools \
         dnsutils \
-        netcat-openbsd \
-        iputils-ping \
-        traceroute \
-        telnet \
-        tcpdump \
-        nmap \
-        htop \
         procps \
-        strace \
-        lsof \
         python3 \
-        python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
 # Python mitmproxy (transparent mode): mitmdump runs as user mitmproxy; iptables skips this uid.
@@ -137,8 +124,12 @@ COPY components/egress/requirements-mitmproxy.txt /tmp/requirements-mitmproxy.tx
 RUN useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy \
     && mkdir -p /var/lib/mitmproxy/.mitmproxy \
     && chown -R mitmproxy:mitmproxy /var/lib/mitmproxy \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip \
     && PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-packages \
         -r /tmp/requirements-mitmproxy.txt \
+    && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip \
+    && rm -rf /var/lib/apt/lists/* /tmp/requirements-mitmproxy.txt \
     && (command -v mitmdump && mitmdump --version) \
     && mkdir -p /var/egress/mitmscripts
 

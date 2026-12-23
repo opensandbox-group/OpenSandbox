@@ -190,7 +190,7 @@ sandbox.commands().run(request);
 
 ### 4. Comprehensive File Operations
 
-Manage files and directories, including read, write, list, delete, and search.
+Manage files and directories, including read, write, list, delete, search, and watch.
 
 ```java
 // 1. Write file
@@ -217,6 +217,17 @@ files.forEach(f -> System.out.println("Found: " + f.getPath()));
 
 // 4. Delete file
 sandbox.files().deleteFiles(List.of("/tmp/hello.txt"));
+```
+
+`watch` follows changes under a directory. See [File Operations](../../../docs/sdks/kotlin.md#file-operations) for how a watch ends.
+
+```java
+try (FilesystemWatch watch = sandbox.files().watch(
+        "/tmp",
+        WatchOptions.builder().recursive(true).build(),
+        event -> System.out.println(event.getType() + " " + event.getPath()))) {
+    watch.await();
+}
 ```
 
 ### 5. Snapshots

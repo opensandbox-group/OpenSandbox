@@ -92,6 +92,28 @@ public class EndpointReadinessTests
         factory.Verify(f => f.CreateExecdStack(It.Is<CreateExecdStackOptions>(o => o.ExecdHeaders!["token"] == "new")), Times.Once);
     }
 
+    [Fact]
+    public async Task ResumeForwardsTimeoutSecondsIndependentlyOfReadinessBudget()
+    {
+        var sandboxes = new Mock<ISandboxes>();
+        var resume = sandboxes.As<IResumeSandboxWithTimeout>();
+        sandboxes.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+
+        await using var sandbox = await Sandbox.ResumeAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb", AdapterFactory = Factory(sandboxes.Object).Object,
+            TimeoutSeconds = 3600, ReadyTimeoutSeconds = 5, SkipHealthCheck = true
+        });
+        resume.Verify(s => s.ResumeSandboxWithTimeoutAsync("sb", 3600, It.IsAny<CancellationToken>()), Times.Once);
+
+        await using var resumed = await sandbox.ResumeAsync(new SandboxResumeOptions
+        {
+            TimeoutSeconds = 600, ReadyTimeoutSeconds = 5, SkipHealthCheck = true
+        });
+        resume.Verify(s => s.ResumeSandboxWithTimeoutAsync("sb", 600, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Theory]
     [InlineData("SANDBOX_NOT_FOUND", 404)]
     [InlineData("KUBERNETES::POD_IP_NOT_AVAILABLE", 401)]

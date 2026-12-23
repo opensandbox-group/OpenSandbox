@@ -1226,3 +1226,61 @@ func TestPoolStateStoreUnavailableError(t *testing.T) {
 	}
 
 }
+
+type slowSetMaxIdleStore struct {
+	PoolStateStore
+	delay time.Duration
+}
+
+func (s *slowSetMaxIdleStore) SetMaxIdle(ctx context.Context, poolName string, maxIdle int) error {
+	time.Sleep(s.delay)
+	return s.PoolStateStore.SetMaxIdle(ctx, poolName, maxIdle)
+}
+
+func TestPool_ConcurrentStartAndResizeLinearizesMaxIdle(t *testing.T) {
+	execdSrv := newMockExecdServer(t)
+	srv := newMockLifecycleServer(t, execdSrv.URL)
+
+	for i := 0; i < 10; i++ {
+		store := &slowSetMaxIdleStore{
+			PoolStateStore: NewInMemoryPoolStateStore(),
+			delay:          2 * time.Millisecond,
+		}
+		pool := newTestPool(t, srv.URL, func(b *SandboxPoolBuilder) {
+			b.MaxIdle(0).
+				StateStore(store).
+				ReconcileInterval(time.Hour)
+		})
+
+		ctx := context.Background()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := pool.Start(ctx); err != nil {
+				t.Errorf("Start failed: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Millisecond)
+			if err := pool.Resize(ctx, 7); err != nil {
+				t.Errorf("Resize failed: %v", err)
+			}
+		}()
+		wg.Wait()
+
+		gotStore, err := store.GetMaxIdle(ctx, "test-pool")
+		if err != nil {
+			t.Fatalf("GetMaxIdle failed: %v", err)
+		}
+		pool.mu.Lock()
+		gotMem := pool.config.MaxIdle
+		pool.mu.Unlock()
+
+		if gotStore != gotMem {
+			t.Fatalf("iter %d: store maxIdle (%d) != memory maxIdle (%d)", i, gotStore, gotMem)
+		}
+		_ = pool.Shutdown(ctx, false)
+	}
+}
