@@ -133,6 +133,7 @@ func TestActiveStreamFollowsNativeState(t *testing.T) {
 			b.err = errors.New("unavailable")
 			time.AfterFunc(staleness/2+time.Millisecond, func() { b.set(func(b *fakeBackend) { b.err = nil }) })
 		}, 0, 204, nil},
+		{"expiration moved before the next read", update(func(s *native.Sandbox) { s.ExpiresAt = new(time.Now().Add(staleness / 4)) }), staleness / 2, 502, errNotFound},
 		{"expired", update(func(s *native.Sandbox) { s.ExpiresAt = new(time.Now().Add(5 * staleness / 4)) }), 5 * staleness / 4, 502, errNotFound},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
