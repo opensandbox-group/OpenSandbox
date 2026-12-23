@@ -225,7 +225,10 @@ func (e *processExecutor) buildShimScript(exitPath, cmdStr string) string {
 	// The shim script acts as a mini-init process.
 	// 1. It runs the user command in the background.
 	// 2. It traps SIGTERM and forwards it to the child process.
-	// 3. It waits for the child to exit and captures the exit code.
+	// 3. It waits for the child to exit and captures the exit code. A trapped
+	//    SIGTERM ends wait while the child may still be shutting down, so the shim
+	//    keeps waiting until the child is gone. It reports the status of the first
+	//    wait, so a stopped task counts as failed even if the child then exits 0.
 	// This ensures graceful shutdown propagation in sidecar/host modes.
 	script := fmt.Sprintf(`
 cleanup() {
@@ -239,6 +242,9 @@ trap cleanup TERM
 CHILD_PID=$!
 wait "$CHILD_PID"
 EXIT_CODE=$?
+while kill -0 "$CHILD_PID" 2>/dev/null; do
+    wait "$CHILD_PID"
+done
 
 printf "%%d" $EXIT_CODE > %s
 exit $EXIT_CODE
