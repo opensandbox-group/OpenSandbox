@@ -25,18 +25,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// commandGroupTracker preserves a PID-reuse-safe way to detect and escalate
-// surviving process-group descendants after the command leader exits on
-// SIGTERM and is reaped (in either classic Linux mode or --init mode).
+// commandGroupTracker detects and escalates surviving process-group
+// descendants after the leader exits on SIGTERM and is reaped.
 //
-// Normal (non-interrupted) exits observe armed == false in beforeReap and do
-// zero /proc scanning. When Interrupt/Reset delivers SIGTERM, it arms the
-// tracker while holding the reap barrier lock so beforeReap is guaranteed to
-// capture pidfd anchors for any surviving same-group members before the leader
-// is reaped and the numeric PGID can be recycled.
+// Normal exits see armed == false and skip /proc scanning. Interrupt/Reset arms
+// the tracker under the reap barrier so beforeReap captures pidfd anchors
+// before the leader is reaped and the numeric PGID can be recycled.
 //
-// mu is strictly a leaf lock: beforeReap may run under initReaper.mu, and
-// openGroupTargetsFn runs outside mu so /proc scanning never stalls reaping.
+// mu is a leaf lock: beforeReap may run under initReaper.mu, and /proc scans
+// run outside mu so they never stall reaping.
 type commandGroupTracker struct {
 	armed atomic.Bool
 
@@ -73,25 +70,24 @@ func (g *commandGroupTracker) release() {
 	if g == nil {
 		return
 	}
+	var anchors []groupAnchor
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
 		return
 	}
-	g.refs--
-	if g.refs > 0 {
-		g.mu.Unlock()
-		return
+	if g.refs--; g.refs <= 0 {
+		g.closed = true
+		anchors, g.anchors = g.anchors, nil
 	}
-	g.closed = true
-	anchors := g.anchors
-	g.anchors = nil
 	g.mu.Unlock()
 	closeGroupAnchors(anchors)
 }
 
-func (g *commandGroupTracker) beforeReapOption(cmd *exec.Cmd) launchOption {
-	return withBeforeReap(func() {
+// beforeReapHook returns the pre-reap callback that captures anchors for
+// same-group members while the leader still pins pgid.
+func (g *commandGroupTracker) beforeReapHook(cmd *exec.Cmd) func() {
+	return func() {
 		if g == nil || !g.armed.Load() || cmd == nil || cmd.Process == nil {
 			return
 		}
@@ -105,12 +101,12 @@ func (g *commandGroupTracker) beforeReapOption(cmd *exec.Cmd) launchOption {
 			return
 		}
 		g.anchors = append(g.anchors, anchors...)
-	})
+	}
 }
 
-// isLiveAnchorInGroup checks that an anchor pidfd still refers to a live
-// (non-zombie) process in pgid. Excluding zombies avoids waiting the full
-// grace period when only unreaped zombies remain.
+// isLiveAnchorInGroup checks that fd still refers to a live non-zombie in
+// pgid; excluding zombies avoids waiting out the grace period for unreaped
+// corpses.
 func isLiveAnchorInGroup(pid, fd, pgid int) bool {
 	if err := unix.PidfdSendSignal(fd, 0, nil, 0); err != nil {
 		return false
@@ -140,8 +136,8 @@ func (g *commandGroupTracker) hasLiveMembers(pgid int) bool {
 }
 
 // killRemaining SIGKILLs surviving members of pgid using only pidfd-verified
-// targets while a pre-reap anchor continuously pins pgid across /proc scanning.
-// It never signals a raw numeric PGID.
+// targets while a pre-reap anchor pins pgid across /proc scanning. It never
+// signals a raw numeric PGID.
 func (g *commandGroupTracker) killRemaining(pgid int) bool {
 	if g == nil || pgid <= 0 {
 		return false
@@ -173,7 +169,6 @@ func (g *commandGroupTracker) killRemaining(pgid int) bool {
 	if !anchored {
 		return false
 	}
-
 	for _, t := range targets {
 		_ = unix.PidfdSendSignal(t.fd, syscall.SIGKILL, nil, 0)
 	}

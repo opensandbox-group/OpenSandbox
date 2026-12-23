@@ -1,4 +1,4 @@
-//go:build windows
+//go:build !linux
 
 // Copyright 2026 The OpenSandbox Authors
 //
@@ -16,6 +16,22 @@
 
 package runtime
 
-// commandGroupTracker is unused on Windows; declared so commandKernel stays
-// platform-independent.
+import "os/exec"
+
+// commandGroupTracker is a no-op off Linux, where pidfd and /proc group
+// anchoring are unavailable.
 type commandGroupTracker struct{}
+
+func newCommandGroupTracker() *commandGroupTracker { return nil }
+
+func (*commandGroupTracker) arm() {}
+
+func (*commandGroupTracker) retain() bool { return false }
+
+func (*commandGroupTracker) release() {}
+
+func (*commandGroupTracker) beforeReapHook(_ *exec.Cmd) func() { return nil }
+
+func (*commandGroupTracker) hasLiveMembers(_ int) bool { return false }
+
+func (*commandGroupTracker) killRemaining(_ int) bool { return false }

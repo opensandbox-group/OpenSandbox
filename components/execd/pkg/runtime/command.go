@@ -259,7 +259,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	})
 
 	groupTracker := newCommandGroupTracker()
-	mp, err := launchManaged(cmd, groupTracker.beforeReapOption(cmd))
+	mp, err := launchManaged(cmd, withBeforeReap(groupTracker.beforeReapHook(cmd)))
 	if err != nil {
 		groupTracker.release()
 		close(done)
@@ -452,7 +452,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	}
 
 	groupTracker := newCommandGroupTracker()
-	mp, err := launchManaged(cmd, groupTracker.beforeReapOption(cmd))
+	mp, err := launchManaged(cmd, withBeforeReap(groupTracker.beforeReapHook(cmd)))
 	kernel := &commandKernel{
 		pid:          -1,
 		stdoutPath:   stdoutPath,
