@@ -97,13 +97,16 @@ var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a 
 var errStaticPlanExpired = errors.New("nftables replacement expired before submission")
 
 type Manager struct {
-	run          runner // Raw nft runner; full table writes add telemetry at submission.
-	opts         Options
-	mu           sync.Mutex
-	quiesced     atomic.Bool
-	tracker      *connectionTracker
-	domainPolicy *policy.NetworkPolicy
-	domains      map[string]*resolvedDomain
+	run               runner // Raw nft runner; full table writes add telemetry at submission.
+	opts              Options
+	mu                sync.Mutex
+	quiesced          atomic.Bool
+	tracker           *connectionTracker
+	domainPolicy      *policy.NetworkPolicy
+	domains           map[string]*resolvedDomain
+	retiredDomains    map[string]map[netip.Addr]struct{}
+	retiredAddrCount  int
+	retiredOverflowed bool
 
 	staticStateUncertain bool // Protected by mu; cleared only by a successful apply.
 
@@ -211,7 +214,11 @@ func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldP
 	flows := snapshotTeardownFlows()
 	buildDrops := func(at time.Time) (EstablishedDrops, time.Time) {
 		prior, live := m.snapshotResolvedDomainsLocked(at)
-		return computeEstablishedDrops(oldPol, newPol, prior, live), time.Time{}
+		drops := computeEstablishedDrops(oldPol, newPol, prior, live)
+		if m.retiredOverflowed && newPol.DefaultAction != policy.ActionAllow && !domainRulesPreserveAllAllows(oldPol, newPol) {
+			drops.CatchAll = true
+		}
+		return drops, time.Time{}
 	}
 	return m.applyStaticDropEstablishedLocked(ctx, newPol, buildDrops, flows, m.now(), dropReason)
 }
@@ -309,6 +316,21 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	}
 	m.domainPolicy = p
 	m.domains = plan.domains
+	if p.DefaultAction == policy.ActionAllow {
+		m.retiredDomains = nil
+		m.retiredAddrCount = 0
+		m.retiredOverflowed = false
+	} else {
+		for name, addrs := range m.retiredDomains {
+			if p.Evaluate(name) != policy.ActionAllow {
+				m.retiredAddrCount -= len(addrs)
+				delete(m.retiredDomains, name)
+			}
+		}
+		if plan.drops.CatchAll {
+			m.retiredOverflowed = false
+		}
+	}
 	m.staticStateUncertain = false
 	if preInboundScanned {
 		m.preInboundDone = true
@@ -600,6 +622,9 @@ func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.tracker.clear()
 	m.domainPolicy = nil
 	m.domains = make(map[string]*resolvedDomain)
+	m.retiredDomains = nil
+	m.retiredAddrCount = 0
+	m.retiredOverflowed = false
 	m.preInbound = nil
 	m.preInboundExpiry = time.Time{}
 	m.setLastDropsLocked(EstablishedDrops{}, time.Time{})

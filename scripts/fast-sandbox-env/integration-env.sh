@@ -298,60 +298,11 @@ REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 REDIS_RELEASE="idle-pause-redis"
 REDIS_DSN="redis://$REDIS_RELEASE.$OSB_NS.svc.cluster.local:6379/0"
 
-# OSEP-0037 shared-filesystem virtio-blk volumeStore profile (default off).
-# Supports hostPath delivery (posix, nfs4, juicefs, cephfs, auto) and
-# kernel-client CSI RWX PVC delivery (VOLUME_STORE_EXISTING_CLAIM).
-# fast-sandbox enforces mountpoint isolation (st_dev != parent.st_dev,
-# mountinfo root == "/", and st_dev != stateRoot.st_dev) unconditionally;
-# VOLUME_STORE_HOST_PATH defaults to a sibling path outside $XFS_MOUNT_POINT
-# and volume_store_posix_up() backs it with a dedicated loop XFS/ext4
-# filesystem in Tier 1 posix CI unless already mounted by the host.
-VOLUME_STORE="${VOLUME_STORE:-0}"
-VOLUME_STORE_DRIVER="${VOLUME_STORE_DRIVER:-auto}"
-VOLUME_STORE_MOUNT_PATH="${VOLUME_STORE_MOUNT_PATH:-/var/lib/fast-sandbox/volumes}"
-VOLUME_STORE_HOST_PATH="${VOLUME_STORE_HOST_PATH:-/var/lib/fast-sandbox-volumes}"
-VOLUME_STORE_EXISTING_CLAIM="${VOLUME_STORE_EXISTING_CLAIM:-}"
-VOLUME_STORE_SEED_SIZES="${VOLUME_STORE_SEED_SIZES:-1Gi,10Gi}"
-VOLUME_STORE_LOOP_FILE="${VOLUME_STORE_LOOP_FILE:-$WORK/volume-store.img}"
-VOLUME_STORE_LOOP_SIZE="${VOLUME_STORE_LOOP_SIZE:-16G}"
-# Server-side [kubernetes].template_pci_enabled toggle (defaults to true when
-# VOLUME_STORE=1, false otherwise).
-TEMPLATE_PCI_ENABLED="${TEMPLATE_PCI_ENABLED:-}"
+# OSEP-0037 shared-filesystem virtio-blk volumeStore backend lifecycle,
+# per-node HostToContainer mounts, hot-switching (all), and negative admission.
+# shellcheck source=volume-store.sh
+source "$SCRIPT_DIR/volume-store.sh"
 
-case "$VOLUME_STORE_DRIVER" in
-	auto|posix|nfs4|juicefs|cephfs) ;;
-	*)
-		printf '[fast-sandbox-env] ERROR: VOLUME_STORE_DRIVER must be one of auto, posix, nfs4, juicefs, cephfs (got: %s)\n' "$VOLUME_STORE_DRIVER" >&2
-		exit 1 ;;
-esac
-if [[ -n "$VOLUME_STORE_EXISTING_CLAIM" && "$VOLUME_STORE_DRIVER" == "juicefs" ]]; then
-	printf '[fast-sandbox-env] ERROR: VOLUME_STORE_EXISTING_CLAIM cannot be used with VOLUME_STORE_DRIVER=juicefs (FUSE requires host systemd + hostPath)\n' >&2
-	exit 1
-fi
-
-effective_volume_store_delivery_mode() {
-	if [[ -n "$VOLUME_STORE_EXISTING_CLAIM" ]]; then
-		printf 'csi-pvc'
-	else
-		printf 'hostpath'
-	fi
-}
-
-effective_template_pci_enabled() {
-	case "$TEMPLATE_PCI_ENABLED" in
-		1|true|TRUE) printf 'true' ;;
-		0|false|FALSE) printf 'false' ;;
-		"")
-			if [[ "$VOLUME_STORE" == "1" ]]; then
-				printf 'true'
-			else
-				printf 'false'
-			fi ;;
-		*)
-			printf '[fast-sandbox-env] ERROR: TEMPLATE_PCI_ENABLED must be true, false, 1, or 0 (got: %s)\n' "$TEMPLATE_PCI_ENABLED" >&2
-			exit 1 ;;
-	esac
-}
 # Per-workdir f1.* route-scope signing key: re-applies must keep old routes
 # verifiable.
 SIGNING_KEY_FILE="$WORK/opensandbox-signing-key"
@@ -1250,69 +1201,6 @@ stateroot_xfs_down() {
 	rm -f "$XFS_LOOP_FILE"
 }
 
-volume_store_is_loop_mount() {
-	local src backing
-	findmnt --mountpoint "$VOLUME_STORE_HOST_PATH" >/dev/null 2>&1 || return 1
-	src="$(findmnt -no SOURCE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null || true)"
-	[[ -n "$src" ]] || return 1
-	[[ "$src" == "$VOLUME_STORE_LOOP_FILE" ]] && return 0
-	[[ "$src" == /dev/loop* ]] || return 1
-	if command -v losetup >/dev/null 2>&1; then
-		if sudo_ losetup -l -n -O NAME -j "$VOLUME_STORE_LOOP_FILE" 2>/dev/null | grep -Fxq "$src"; then
-			return 0
-		fi
-		backing="$(sudo_ losetup -l -n -O BACK-FILE "$src" 2>/dev/null | head -n 1 || true)"
-		backing="${backing% (deleted)}"
-		[[ "$backing" == "$VOLUME_STORE_LOOP_FILE" ]] && return 0
-	fi
-	if [[ -r "/sys/block/${src#/dev/}/loop/backing_file" ]]; then
-		backing="$(cat "/sys/block/${src#/dev/}/loop/backing_file" 2>/dev/null || true)"
-		backing="${backing% (deleted)}"
-		[[ "$backing" == "$VOLUME_STORE_LOOP_FILE" ]] && return 0
-	fi
-	return 1
-}
-
-# Dedicated loop filesystem for Tier 1 posix hostPath volumeStore so
-# CheckVolumeStoreMount sees an isolated mountpoint (st_dev != parent.st_dev,
-# mountinfo root == "/", and st_dev != stateRoot.st_dev). Skips when an
-# operator-managed mount (nfs4/juicefs/cephfs/dedicated disk) already exists.
-volume_store_posix_up() {
-	[[ "$VOLUME_STORE" == "1" ]] || return 0
-	[[ -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
-	if findmnt --mountpoint "$VOLUME_STORE_HOST_PATH" >/dev/null 2>&1; then
-		log "volumeStore host mount already active at $VOLUME_STORE_HOST_PATH ($(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null || echo unknown))"
-		return 0
-	fi
-	if [[ "$VOLUME_STORE_DRIVER" != "posix" && "$VOLUME_STORE_DRIVER" != "auto" ]]; then
-		die "VOLUME_STORE_DRIVER=$VOLUME_STORE_DRIVER requires an already-mounted filesystem at $VOLUME_STORE_HOST_PATH"
-	fi
-	mkdir -p "$(dirname "$VOLUME_STORE_LOOP_FILE")"
-	rm -f "$VOLUME_STORE_LOOP_FILE"
-	truncate -s "$VOLUME_STORE_LOOP_SIZE" "$VOLUME_STORE_LOOP_FILE"
-	if command -v mkfs.xfs >/dev/null 2>&1; then
-		mkfs.xfs -q -m reflink=1,crc=1 -f "$VOLUME_STORE_LOOP_FILE" \
-			|| die "mkfs.xfs failed on $VOLUME_STORE_LOOP_FILE"
-	elif command -v mkfs.ext4 >/dev/null 2>&1; then
-		mkfs.ext4 -q -F "$VOLUME_STORE_LOOP_FILE" \
-			|| die "mkfs.ext4 failed on $VOLUME_STORE_LOOP_FILE"
-	else
-		die "mkfs.xfs or mkfs.ext4 is required to create the dedicated posix volumeStore loop mount"
-	fi
-	sudo_ mkdir -p "$VOLUME_STORE_HOST_PATH"
-	sudo_ mount -o loop,noatime "$VOLUME_STORE_LOOP_FILE" "$VOLUME_STORE_HOST_PATH" \
-		|| die "mount $VOLUME_STORE_LOOP_FILE at $VOLUME_STORE_HOST_PATH failed"
-	pass "volumeStore dedicated loop mount ready at $VOLUME_STORE_HOST_PATH ($(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null || echo loop), $VOLUME_STORE_LOOP_SIZE)"
-}
-
-volume_store_posix_down() {
-	if volume_store_is_loop_mount; then
-		log "unmounting dedicated volumeStore loop mount $VOLUME_STORE_HOST_PATH"
-		sudo_ umount "$VOLUME_STORE_HOST_PATH"
-	fi
-	rm -f "$VOLUME_STORE_LOOP_FILE"
-}
-
 # --- stage: kind cluster
 
 render_kind_config() { # > $GEN_DIR/kind-cluster.yaml
@@ -1337,13 +1225,30 @@ render_kind_config() { # > $GEN_DIR/kind-cluster.yaml
 		grep -v '^  # @UBLK_DEV_MOUNT@$' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
 	if [[ "$VOLUME_STORE" == 1 && -z "$VOLUME_STORE_EXISTING_CLAIM" ]]; then
-		vol_host="$VOLUME_STORE_HOST_PATH" vol_container="$VOLUME_STORE_MOUNT_PATH" awk '
-			/^  # @VOLUME_STORE_MOUNT@$/ {
-				print "  - hostPath: " ENVIRON["vol_host"]
-				print "    containerPath: " ENVIRON["vol_container"]
-				next }
-			{ print }
-		' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		if volume_store_uses_per_node_mounts; then
+			local vs_container_root
+			vs_container_root="$(effective_volume_store_kind_container_root)"
+			vol_host_base="${VOLUME_STORE_HOST_PATH%/}" vol_container="$vs_container_root" awk '
+				/^- role: control-plane$/ { role = "control-plane" }
+				/^- role: worker$/ { role = "worker" }
+				/^  # @VOLUME_STORE_MOUNT@$/ {
+					print "  - hostPath: " ENVIRON["vol_host_base"] "/" role
+					print "    containerPath: " ENVIRON["vol_container"]
+					print "    propagation: HostToContainer"
+					next }
+				{ print }
+			' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		else
+			local vs_mount_path
+			vs_mount_path="$(effective_volume_store_mount_path)"
+			vol_host="$VOLUME_STORE_HOST_PATH" vol_container="$vs_mount_path" awk '
+				/^  # @VOLUME_STORE_MOUNT@$/ {
+					print "  - hostPath: " ENVIRON["vol_host"]
+					print "    containerPath: " ENVIRON["vol_container"]
+					next }
+				{ print }
+			' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
+		fi
 	else
 		grep -v '^  # @VOLUME_STORE_MOUNT@$' "$out" > "$out.tmp" && mv "$out.tmp" "$out"
 	fi
@@ -1506,6 +1411,8 @@ resolve_rustfs_endpoint() {
 		-e http_proxy= -e https_proxy= -e all_proxy= \
 		-v "$RC_CONFIG_DIR:/config" "$RC_IMAGE" ls "kind-rustfs/$RUSTFS_BUCKET" >/dev/null 2>&1 \
 		|| die "RustFS authenticated bucket access failed from the kind network at $RUSTFS_ENDPOINT"
+	mkdir -p "$WORK"
+	printf '%s\n' "$RUSTFS_ENDPOINT" > "$WORK/rustfs-endpoint"
 	pass "RustFS reachable from the kind network"
 }
 
@@ -1917,21 +1824,17 @@ CNF
 		--dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
 
-control_plane_up() {
-	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
-	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
-	apply_ns "$NS"
-	fastpath_tls_up
-	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
-		--set fastSandbox.callerAuth.enabled=true
-	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
+apply_fast_sandbox_chart() {
 	# Keep poolSizeGB=2 in sync with the disk=2Gi template builds below.
 	local -a volume_store_helm_args=()
 	if [[ "$VOLUME_STORE" == "1" ]]; then
+		local vs_mount_path vs_runtime_driver
+		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_runtime_driver="$(effective_volume_store_runtime_driver)"
 		volume_store_helm_args=(
 			--set runtime.volumeStore.enabled=true
-			--set runtime.volumeStore.mountPath="$VOLUME_STORE_MOUNT_PATH"
-			--set runtime.volumeStore.driver="$VOLUME_STORE_DRIVER"
+			--set runtime.volumeStore.mountPath="$vs_mount_path"
+			--set runtime.volumeStore.driver="$vs_runtime_driver"
 			--set runtime.volumeStore.existingClaim="$VOLUME_STORE_EXISTING_CLAIM"
 			--set "runtime.volumeStore.seedSizes={$VOLUME_STORE_SEED_SIZES}"
 		)
@@ -1970,6 +1873,17 @@ control_plane_up() {
 		--set runtime.resources.ublkd.requests.memory=128Mi \
 		"${volume_store_helm_args[@]}"
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
+}
+
+control_plane_up() {
+	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
+	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
+	apply_ns "$NS"
+	fastpath_tls_up
+	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
+		--set fastSandbox.callerAuth.enabled=true
+	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
+	apply_fast_sandbox_chart
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
 		"$IMG_JANITOR" "$IMG_RUNTIME" "$IMG_EGRESS"; do
@@ -2061,10 +1975,16 @@ runtime_up() {
 		fi
 	done
 	if [[ "$VOLUME_STORE" == "1" ]]; then
-		printf 'driver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\n' \
-			"$VOLUME_STORE_DRIVER" "$(effective_volume_store_delivery_mode)" \
-			"$VOLUME_STORE_MOUNT_PATH" "$VOLUME_STORE_HOST_PATH" \
-			"$VOLUME_STORE_EXISTING_CLAIM" > "$WORK/volume-store"
+		local vs_mount_path vs_active_driver vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
+		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_active_driver="$(effective_volume_store_runtime_driver)"
+		volume_store_uses_per_node_mounts && vs_per_node="1"
+		volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
+		volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
+		printf 'driver=%s\nactiveDriver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\nperNode=%s\nselfHostedNfs4=%s\nselfHostedJuicefs=%s\n' \
+			"$VOLUME_STORE_DRIVER" "$vs_active_driver" "$(effective_volume_store_delivery_mode)" \
+			"$vs_mount_path" "$VOLUME_STORE_HOST_PATH" \
+			"$VOLUME_STORE_EXISTING_CLAIM" "$vs_per_node" "$vs_self_hosted_nfs4" "$vs_self_hosted_juicefs" > "$WORK/volume-store"
 	else
 		rm -f "$WORK/volume-store"
 	fi
@@ -3002,16 +2922,18 @@ VOLUMES
 	# and volume-store-ready nodeSelector on fastlet Pods. When VOLUME_STORE=0,
 	# drop all markers so default pool renders stay byte-identical.
 	if [[ "$VOLUME_STORE" == "1" ]]; then
-		local vs_delivery vs_env vs_mounts vs_volumes vs_selector
+		local vs_delivery vs_mount_path vs_runtime_driver vs_env vs_mounts vs_volumes vs_selector
 		vs_delivery="$(effective_volume_store_delivery_mode)"
+		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_runtime_driver="$(effective_volume_store_runtime_driver)"
 		vs_env="$(printf '        - name: FAST_SANDBOX_VOLUME_MOUNT_PATH\n          value: "%s"\n        - name: FAST_SANDBOX_VOLUME_DRIVER\n          value: "%s"\n        - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE\n          value: "%s"' \
-			"$VOLUME_STORE_MOUNT_PATH" "$VOLUME_STORE_DRIVER" "$vs_delivery")"
+			"$vs_mount_path" "$vs_runtime_driver" "$vs_delivery")"
 		if [[ "$vs_delivery" == "csi-pvc" ]]; then
-			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"' "$VOLUME_STORE_MOUNT_PATH")"
+			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"' "$vs_mount_path")"
 			vs_volumes="$(printf '      - name: volume-store\n        persistentVolumeClaim:\n          claimName: "%s"' "$VOLUME_STORE_EXISTING_CLAIM")"
 		else
-			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"\n          mountPropagation: HostToContainer' "$VOLUME_STORE_MOUNT_PATH")"
-			vs_volumes="$(printf '      - name: volume-store\n        hostPath:\n          path: "%s"\n          type: DirectoryOrCreate' "$VOLUME_STORE_MOUNT_PATH")"
+			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"\n          mountPropagation: HostToContainer' "$vs_mount_path")"
+			vs_volumes="$(printf '      - name: volume-store\n        hostPath:\n          path: "%s"\n          type: DirectoryOrCreate' "$vs_mount_path")"
 		fi
 		vs_selector='        fast-sandbox.io/volume-store-ready: "true"'
 		vs_env="$vs_env" vs_mounts="$vs_mounts" vs_volumes="$vs_volumes" vs_selector="$vs_selector" awk '
@@ -4675,8 +4597,10 @@ idle_pause_verify() {
 	idle_wake_wait "pre-redis-down wake"
 	t0="$(now_ms)"
 	kubectl -n "$OSB_NS" scale deploy/idle-pause-redis --replicas=0 >/dev/null
+	# X + 3 sweeps (5s each): a healthy auto-pause lands at ~X + 1 sweep +
+	# checkpoint, so a Redis-down pause would show up well inside this window.
 	while sandbox_running; do
-		(( $(now_ms) - t0 >= 90000000000 )) && break
+		(( $(now_ms) - t0 >= (x + 15) * 1000000000 )) && break
 		sleep 5
 	done
 	sandbox_running || fail "sandbox paused while Redis was scaled down"
@@ -5326,17 +5250,34 @@ volumes_e2e() {
 
 	# Restore persisted volume-store metadata from `up` when env vars were not re-exported.
 	local vs_driver="$VOLUME_STORE_DRIVER" vs_delivery vs_host_path="$VOLUME_STORE_HOST_PATH"
+	local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
 	vs_delivery="$(effective_volume_store_delivery_mode)"
+	vs_mount_path="$(effective_volume_store_mount_path)"
+	volume_store_uses_per_node_mounts && vs_per_node="1"
+	volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
+	volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
 	if [[ -f "$WORK/volume-store" ]]; then
 		vs_driver="$(sed -n 's/^driver=//p' "$WORK/volume-store")"
 		vs_delivery="$(sed -n 's/^delivery=//p' "$WORK/volume-store")"
 		vs_host_path="$(sed -n 's/^hostPath=//p' "$WORK/volume-store")"
+		vs_mount_path="$(sed -n 's/^mountPath=//p' "$WORK/volume-store")"
+		vs_per_node="$(sed -n 's/^perNode=//p' "$WORK/volume-store")"
+		vs_self_hosted_nfs4="$(sed -n 's/^selfHostedNfs4=//p' "$WORK/volume-store")"
+		vs_self_hosted_juicefs="$(sed -n 's/^selfHostedJuicefs=//p' "$WORK/volume-store")"
 	fi
+	VOLUME_STORE_DRIVER="$vs_driver"
+	VOLUME_STORE_HOST_PATH="$vs_host_path"
+	if [[ -n "$vs_mount_path" ]]; then
+		VOLUME_STORE_MOUNT_PATH="$vs_mount_path"
+		VOLUME_STORE_MOUNT_PATH_EXPLICIT="$vs_mount_path"
+	fi
+	[[ "$vs_per_node" == "1" ]] && VOLUME_STORE_PER_NODE_MOUNT="1"
 
 	local native_template_id oci_template_id=""
 	native_template_id="$(cat "$WORK/template-id" 2>/dev/null || true)"
 	[[ -n "$native_template_id" ]] \
 		|| die "no native template id at $WORK/template-id (run VOLUME_STORE=1 up first)"
+	TEMPLATE_ID="$native_template_id"
 	local native_pci_ann
 	native_pci_ann="$(kubectl -n "$RESOURCE_NS" get sandboxtemplate "$native_template_id" \
 		-o jsonpath='{.metadata.annotations.sandbox\.fast\.io/pci-enabled}' 2>/dev/null || true)"
@@ -5368,6 +5309,11 @@ volumes_e2e() {
 		multinode="1"
 	fi
 
+	local e2fsck_store_path="$vs_host_path"
+	if [[ "$vs_per_node" == "1" ]]; then
+		e2fsck_store_path="$(volume_store_nfs4_node_mountpoint control-plane)"
+	fi
+
 	export OPENSANDBOX_TEST_DOMAIN="127.0.0.1:$SERVER_HOST_PORT"
 	export OPENSANDBOX_TEST_PROTOCOL="http"
 	export OPENSANDBOX_TEST_API_KEY="$SERVER_API_KEY"
@@ -5380,8 +5326,21 @@ volumes_e2e() {
 	export OPENSANDBOX_TEST_FSB_VOLUME_MULTINODE="$multinode"
 	export OPENSANDBOX_TEST_FSB_VOLUME_KUBE_NS="$RESOURCE_NS"
 	export OPENSANDBOX_TEST_FSB_VOLUME_POOL="$POOL_NAME"
-	if [[ "$vs_delivery" == "hostpath" && -d "$vs_host_path" ]]; then
-		export OPENSANDBOX_TEST_FSB_VOLUME_STORE_PATH="$vs_host_path"
+	if [[ "$vs_delivery" == "hostpath" && -d "$e2fsck_store_path" ]]; then
+		export OPENSANDBOX_TEST_FSB_VOLUME_STORE_PATH="$e2fsck_store_path"
+	fi
+
+	if [[ "$vs_driver" == "all" ]]; then
+		run_volumes_e2e_all_matrix "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
+	if [[ "$vs_self_hosted_nfs4" == "1" ]]; then
+		run_volumes_e2e_nfs4_matrix "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
+	if [[ "$vs_self_hosted_juicefs" == "1" ]]; then
+		run_volumes_e2e_juicefs "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
 	fi
 
 	log "sdk e2e (volumes): native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID backend=$OPENSANDBOX_TEST_FSB_VOLUME_BACKEND multinode=$multinode -> tests/python/tests/test_fsb_volumes_e2e.py"
@@ -5464,7 +5423,11 @@ verify_native() {
 	run_stage "end-to-end verify (API create -> gateway -> execd /ping)" opensandbox_verify "$TEMPLATE_ID" 3
 	# Lives in verify/network-security-rules.sh (the split copy this stage executes).
 	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
-	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	# Credential-bound interception is egress-layer and storage-independent:
+	# verify_overlaybd proves it once; only OCI_STACK=0 stacks need it here.
+	if [[ "$OCI_STACK" != "1" ]]; then
+		credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	fi
 	# Rootfs-only verify (FSEP-0001) on the native lane, default-on: the
 	# pinned fast-sandbox derives qualification from the deployment (managed
 	# VMM directory + the standard StateRoot this env renders), the fastlet
@@ -6055,6 +6018,10 @@ down() {
 	fi
 	[[ -z "$(kind get clusters 2>/dev/null | grep -x "$KIND_CLUSTER" || true)" ]] \
 		|| fail "kind cluster $KIND_CLUSTER still exists after delete"
+	# Unmount host volumeStore mounts (especially JuiceFS FUSE) before stopping
+	# RustFS so FUSE daemons flush and exit cleanly without retrying against a
+	# dead S3 backend.
+	volume_store_down
 	docker rm -f "$RUSTFS_CONTAINER" >/dev/null 2>&1 || true
 	[[ -z "$(docker ps -a --filter "name=$RUSTFS_CONTAINER" --format '{{.Names}}' || true)" ]] \
 		|| fail "RustFS container still present"
@@ -6074,7 +6041,7 @@ down() {
 	rm -rf "$GEN_DIR" "$FSB_GEN_DIR"
 	# A stale profile marker would let idle-e2e or volumes-e2e run against a
 	# stack whose Redis/sweeper or volumeStore are gone.
-	rm -f "$WORK/idle-pause" "$WORK/volume-store"
+	rm -f "$WORK/idle-pause" "$WORK/volume-store" "$WORK/rustfs-endpoint"
 	# Same stale-marker risk: sdk-e2e, idle-e2e, volumes-e2e, hardening, and
 	# verify-resourceaware read template ID caches under $WORK that only stay
 	# valid for the cluster that built them.
@@ -6087,7 +6054,6 @@ down() {
 	sudo_ rm -rf "$RUSTFS_DATA"
 	sudo_ rm -rf "$RC_CONFIG_DIR"
 	sysctl_restore
-	volume_store_posix_down
 	stateroot_xfs_down
 	# A committed DART cache is FINAL (never refreshed): purge it, or a
 	# rebuilt SandboxTemplate stays ignored when the StateRoot survives.
@@ -6253,10 +6219,13 @@ case "$ACTION" in
 		run_stage "ublk registration check" ublk_module_up
 		run_stage "build images (fast-sandbox + OpenSandbox)" build_images
 		run_stage "XFS StateRoot (reflink)" stateroot_xfs_up
-		run_stage "volumeStore mount (OSEP-0037)" volume_store_posix_up
+		run_stage "volumeStore mount (OSEP-0037)" volume_store_up
 		run_stage "render kind config" render_kind_config
 		run_stage "kind cluster (KVM passthrough + labels)" kind_up
 		run_stage "RustFS + bucket" rustfs_up
+		if volume_store_juicefs_is_self_hosted; then
+			run_stage "volumeStore JuiceFS CE dual-instance (OSEP-0037)" volume_store_juicefs_up
+		fi
 		run_stage "RustFS endpoint (kind network)" resolve_rustfs_endpoint
 		run_stage "OCI registry (in-cluster, TLS)" registry_up
 		run_stage "CRDs + control plane" control_plane_up

@@ -163,14 +163,14 @@ class VolumeStoreRenderTest(unittest.TestCase):
         kind_rendered = self._run_sourced(
             'render_kind_config; cat "$GEN_DIR/kind-cluster.yaml"',
             VOLUME_STORE="1",
-            VOLUME_STORE_DRIVER="juicefs",
-            VOLUME_STORE_HOST_PATH="/mnt/jfs/fsb-volumes",
+            VOLUME_STORE_DRIVER="cephfs",
+            VOLUME_STORE_HOST_PATH="/mnt/cephfs/fsb-volumes",
             VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox/volumes",
         ).stdout
         kind_doc = yaml.safe_load(kind_rendered)
         for node in kind_doc["nodes"]:
             mounts = {(m["hostPath"], m["containerPath"]) for m in node["extraMounts"]}
-            self.assertIn(("/mnt/jfs/fsb-volumes", "/var/lib/fast-sandbox/volumes"), mounts)
+            self.assertIn(("/mnt/cephfs/fsb-volumes", "/var/lib/fast-sandbox/volumes"), mounts)
 
         self._run_sourced("render_server_config", VOLUME_STORE="1", OCI_STACK="0")
         with open(os.path.join(self.work, "gen", "osb-server-config.toml"), encoding="utf-8") as fh:
@@ -213,11 +213,231 @@ class VolumeStoreRenderTest(unittest.TestCase):
         bad_cases = [
             {"VOLUME_STORE_DRIVER": "bogus"},
             {"VOLUME_STORE_DRIVER": "juicefs", "VOLUME_STORE_EXISTING_CLAIM": "pvc-1"},
+            {"VOLUME_STORE_DRIVER": "all", "VOLUME_STORE_EXISTING_CLAIM": "pvc-1"},
+            {"VOLUME_STORE_PER_NODE_MOUNT": "maybe"},
+            {"VOLUME_STORE_NFS_VERS": "3.0"},
         ]
         for env_vars in bad_cases:
             with self.subTest(env_vars=env_vars):
                 proc = self._run_sourced("true", check=False, **env_vars)
                 self.assertNotEqual(proc.returncode, 0)
+
+    def test_self_hosted_nfs4_renders_per_node_host_to_container_kind_and_pool(self):
+        kind_rendered = self._run_sourced(
+            'render_kind_config; cat "$GEN_DIR/kind-cluster.yaml"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+            VOLUME_STORE_HOST_PATH="/var/lib/fast-sandbox-volumes",
+        ).stdout
+        kind_doc = yaml.safe_load(kind_rendered)
+        nodes_by_role = {n["role"]: n for n in kind_doc["nodes"]}
+        self.assertEqual(set(nodes_by_role.keys()), {"control-plane", "worker"})
+        for role in ("control-plane", "worker"):
+            vol_mounts = [
+                m
+                for m in nodes_by_role[role]["extraMounts"]
+                if m["containerPath"] == "/var/lib/fast-sandbox-volumes"
+            ]
+            self.assertEqual(len(vol_mounts), 1)
+            self.assertEqual(vol_mounts[0]["hostPath"], f"/var/lib/fast-sandbox-volumes/{role}")
+            self.assertEqual(vol_mounts[0]["propagation"], "HostToContainer")
+
+        for profile in PROFILES:
+            pool_rendered = self._run_sourced(
+                'TEMPLATE_ID=tpl-1; render_pool; cat "$GEN_DIR/$POOL_PROFILE.yaml"',
+                POOL_MODE=_pool_mode(profile),
+                VOLUME_STORE="1",
+                VOLUME_STORE_DRIVER="nfs4",
+            ).stdout
+            doc = yaml.safe_load(pool_rendered)
+            pod_spec = doc["spec"]["fastletTemplate"]["spec"]
+            containers = {c["name"]: c for c in pod_spec["containers"]}
+            fastlet_env = {e["name"]: e["value"] for e in containers["fastlet"]["env"]}
+            self.assertEqual(
+                fastlet_env["FAST_SANDBOX_VOLUME_MOUNT_PATH"], "/var/lib/fast-sandbox-volumes/store"
+            )
+            self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DRIVER"], "nfs4")
+            self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DELIVERY_MODE"], "hostpath")
+            mounts = {m["name"]: m for m in containers["fastlet"]["volumeMounts"]}
+            self.assertEqual(
+                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes/store"
+            )
+            self.assertEqual(mounts["volume-store"]["mountPropagation"], "HostToContainer")
+            volumes = {v["name"]: v for v in pod_spec["volumes"]}
+            self.assertEqual(
+                volumes["volume-store"]["hostPath"]["path"], "/var/lib/fast-sandbox-volumes/store"
+            )
+
+    def test_nfs4_mount_options_and_exports_generation(self):
+        cases = [
+            ("4.0", "0", "", "vers=4.0,hard,timeo=600,retrans=2"),
+            ("4.0", "1", "", "vers=4.0,nosharecache,hard,timeo=600,retrans=2"),
+            ("4.1", "1", "", "vers=4.1,nosharecache,hard,timeo=600,retrans=2"),
+            ("4.2", "1", "", "vers=4.2,nosharecache,hard,timeo=600,retrans=2"),
+            ("3", "1", "", "vers=3,nolock,nosharecache,hard,timeo=600,retrans=2"),
+            ("4.0", "1", "nocto", "vers=4.0,nosharecache,hard,timeo=600,retrans=2,nocto"),
+            (
+                "4.0",
+                "1",
+                "local_lock=all",
+                "vers=4.0,nosharecache,hard,timeo=600,retrans=2,local_lock=all",
+            ),
+        ]
+        for vers, secondary, extra, expected in cases:
+            with self.subTest(vers=vers, secondary=secondary, extra=extra):
+                out = self._run_sourced(
+                    f'volume_store_nfs4_mount_opts "{vers}" "{secondary}" "{extra}"',
+                    VOLUME_STORE="1",
+                    VOLUME_STORE_DRIVER="nfs4",
+                ).stdout
+                self.assertEqual(out, expected)
+
+        exports = self._run_sourced(
+            "volume_store_nfs4_exports_line",
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+            VOLUME_STORE_NFS_EXPORT_PATH="/var/lib/fast-sandbox-nfs-export",
+            VOLUME_STORE_NFS_FSID="3701",
+        ).stdout.strip()
+        self.assertEqual(
+            exports,
+            "/var/lib/fast-sandbox-nfs-export 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=3701)",
+        )
+
+    def test_per_node_mount_path_colliding_with_stateroot_is_rejected(self):
+        proc = self._run_sourced(
+            "render_kind_config",
+            check=False,
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+            VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox/volumes",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("collides with root or StateRoot", proc.stderr + proc.stdout)
+
+    def test_self_hosted_juicefs_renders_per_node_host_to_container_kind_and_pool(self):
+        kind_rendered = self._run_sourced(
+            'render_kind_config; cat "$GEN_DIR/kind-cluster.yaml"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="juicefs",
+            VOLUME_STORE_HOST_PATH="/var/lib/fast-sandbox-volumes",
+        ).stdout
+        kind_doc = yaml.safe_load(kind_rendered)
+        nodes_by_role = {n["role"]: n for n in kind_doc["nodes"]}
+        self.assertEqual(set(nodes_by_role.keys()), {"control-plane", "worker"})
+        for role in ("control-plane", "worker"):
+            vol_mounts = [
+                m
+                for m in nodes_by_role[role]["extraMounts"]
+                if m["containerPath"] == "/var/lib/fast-sandbox-volumes"
+            ]
+            self.assertEqual(len(vol_mounts), 1)
+            self.assertEqual(vol_mounts[0]["hostPath"], f"/var/lib/fast-sandbox-volumes/{role}")
+            self.assertEqual(vol_mounts[0]["propagation"], "HostToContainer")
+
+        for profile in PROFILES:
+            pool_rendered = self._run_sourced(
+                'TEMPLATE_ID=tpl-1; render_pool; cat "$GEN_DIR/$POOL_PROFILE.yaml"',
+                POOL_MODE=_pool_mode(profile),
+                VOLUME_STORE="1",
+                VOLUME_STORE_DRIVER="juicefs",
+            ).stdout
+            doc = yaml.safe_load(pool_rendered)
+            pod_spec = doc["spec"]["fastletTemplate"]["spec"]
+            containers = {c["name"]: c for c in pod_spec["containers"]}
+            fastlet_env = {e["name"]: e["value"] for e in containers["fastlet"]["env"]}
+            self.assertEqual(
+                fastlet_env["FAST_SANDBOX_VOLUME_MOUNT_PATH"], "/var/lib/fast-sandbox-volumes/store"
+            )
+            self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DRIVER"], "juicefs")
+            self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DELIVERY_MODE"], "hostpath")
+            mounts = {m["name"]: m for m in containers["fastlet"]["volumeMounts"]}
+            self.assertEqual(
+                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes/store"
+            )
+            self.assertEqual(mounts["volume-store"]["mountPropagation"], "HostToContainer")
+
+    def test_juicefs_mount_args_generation(self):
+        default_args = self._run_sourced(
+            'volume_store_juicefs_mount_args "/tmp/jfs-cache/worker" "0" "0" "/tmp/jfs.log"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="juicefs",
+        ).stdout.splitlines()
+        self.assertIn("--cache-dir=/tmp/jfs-cache/worker", default_args)
+        self.assertIn("--open-cache=0", default_args)
+        self.assertNotIn("--writeback", default_args)
+        self.assertIn("--log=/tmp/jfs.log", default_args)
+        self.assertEqual(default_args[-2:], ["-o", "allow_other"])
+
+        wb_args = self._run_sourced(
+            'volume_store_juicefs_mount_args "/tmp/jfs-cache/worker" "0" "1"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="juicefs",
+        ).stdout.splitlines()
+        self.assertIn("--writeback", wb_args)
+        self.assertIn("--open-cache=0", wb_args)
+
+        oc_args = self._run_sourced(
+            'volume_store_juicefs_mount_args "/tmp/jfs-cache/worker" "5" "0"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="juicefs",
+        ).stdout.splitlines()
+        self.assertIn("--open-cache=5", oc_args)
+        self.assertNotIn("--open-cache=0", oc_args)
+        self.assertNotIn("--writeback", oc_args)
+
+    def test_all_matrix_renders_per_node_mounts_and_tracks_active_driver(self):
+        kind_rendered = self._run_sourced(
+            'render_kind_config; cat "$GEN_DIR/kind-cluster.yaml"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="all",
+            VOLUME_STORE_HOST_PATH="/var/lib/fast-sandbox-volumes",
+        ).stdout
+        kind_doc = yaml.safe_load(kind_rendered)
+        nodes_by_role = {n["role"]: n for n in kind_doc["nodes"]}
+        for role in ("control-plane", "worker"):
+            vol_mounts = [
+                m
+                for m in nodes_by_role[role]["extraMounts"]
+                if m["containerPath"] == "/var/lib/fast-sandbox-volumes"
+            ]
+            self.assertEqual(len(vol_mounts), 1)
+            self.assertEqual(vol_mounts[0]["hostPath"], f"/var/lib/fast-sandbox-volumes/{role}")
+            self.assertEqual(vol_mounts[0]["propagation"], "HostToContainer")
+
+        # Initial `up` starts on posix (concrete runtime driver, never literal "all").
+        pool_initial = self._run_sourced(
+            'TEMPLATE_ID=tpl-1; render_pool; cat "$GEN_DIR/$POOL_PROFILE.yaml"',
+            POOL_MODE="resource-aware",
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="all",
+        ).stdout
+        doc_initial = yaml.safe_load(pool_initial)
+        fastlet_env = {
+            e["name"]: e["value"]
+            for e in doc_initial["spec"]["fastletTemplate"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DRIVER"], "posix")
+        self.assertEqual(
+            fastlet_env["FAST_SANDBOX_VOLUME_MOUNT_PATH"], "/var/lib/fast-sandbox-volumes/store"
+        )
+
+        # After hot-switching persists activeDriver=juicefs, subsequent CLI stages
+        # (such as verify-egress-mode) resolve the live active driver automatically.
+        with open(os.path.join(self.work, "volume-store"), "w", encoding="utf-8") as fh:
+            fh.write("driver=all\nactiveDriver=juicefs\nperNode=1\n")
+        pool_after = self._run_sourced(
+            'TEMPLATE_ID=tpl-1; render_pool; cat "$GEN_DIR/$POOL_PROFILE.yaml"',
+            POOL_MODE="resource-aware",
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="all",
+        ).stdout
+        doc_after = yaml.safe_load(pool_after)
+        fastlet_env_after = {
+            e["name"]: e["value"]
+            for e in doc_after["spec"]["fastletTemplate"]["spec"]["containers"][0]["env"]
+        }
+        self.assertEqual(fastlet_env_after["FAST_SANDBOX_VOLUME_DRIVER"], "juicefs")
 
 
 if __name__ == "__main__":

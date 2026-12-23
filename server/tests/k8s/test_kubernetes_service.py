@@ -1806,6 +1806,100 @@ class TestWaitForSandboxReady:
         assert result == mock_workload
 
     @pytest.mark.asyncio
+    async def test_create_invalid_configuration_rolls_back_without_waiting(
+        self, k8s_service, create_sandbox_request, mock_workload
+    ):
+        provider = AgentSandboxProvider(k8s_service.k8s_client)
+        k8s_service.workload_provider = provider
+        mock_workload["metadata"]["generation"] = 1
+        mock_workload["status"] = {
+            "conditions": [{
+                "type": "Ready",
+                "status": "False",
+                "observedGeneration": 1,
+                "reason": "InvalidConfiguration",
+                "message": "spec.activeDeadlineSeconds: Invalid value: 0",
+            }],
+        }
+        with (
+            patch.object(provider, "create_workload", return_value=mock_workload["metadata"]),
+            patch.object(provider, "get_workload", return_value=mock_workload),
+            patch.object(provider, "subscribe_workload"),
+            patch.object(provider, "delete_workload") as delete_workload,
+            _fake_wait_clock(k8s_service) as clock,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 500
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert detail["code"] == "KUBERNETES::INVALID_CONFIGURATION"
+        assert "template" in detail["message"]
+        assert "activeDeadlineSeconds" not in detail["message"]
+        assert clock.now == 0
+        delete_workload.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_uid", [True, False])
+    async def test_create_does_not_roll_back_a_newer_agent_sandbox_generation(
+        self, k8s_service, mock_workload, same_uid
+    ):
+        provider = AgentSandboxProvider(k8s_service.k8s_client)
+        k8s_service.workload_provider = provider
+        current = {**mock_workload["metadata"], "generation": 2}
+        older = {**current, "generation": 1}
+        if not same_uid:
+            older["uid"] = "replacement"
+
+        def snapshot(metadata, status, reason):
+            condition = {
+                "type": "Ready",
+                "status": status,
+                "reason": reason,
+                "observedGeneration": metadata["generation"],
+            }
+            return {"metadata": metadata, "status": {"conditions": [condition]}}
+
+        # A delayed informer LIST can publish an older, internally consistent
+        # snapshot after a direct GET has already seen the corrected spec.
+        pending = snapshot(current, "False", "DependenciesNotReady")
+        rejected = snapshot(older, "False", "InvalidConfiguration")
+        ready = snapshot(current, "True", "SandboxReady")
+        with (
+            patch.object(provider, "get_workload", side_effect=[pending, rejected, ready]),
+            patch.object(provider, "subscribe_workload"),
+            _fake_wait_clock(k8s_service),
+        ):
+            if same_uid:
+                assert await k8s_service._wait_for_sandbox_ready("example") is ready
+            else:
+                with pytest.raises(HTTPException) as exc_info:
+                    await k8s_service._wait_for_sandbox_ready("example")
+                detail = cast(dict[str, str], exc_info.value.detail)
+                assert detail["code"] == SandboxErrorCodes.K8S_INVALID_CONFIGURATION
+
+    @pytest.mark.asyncio
+    async def test_batchsandbox_invalid_configuration_reason_keeps_pod_error(
+        self, k8s_service, mock_workload
+    ):
+        provider = BatchSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        k8s_service.workload_provider = provider
+        mock_workload["status"] = {
+            "phase": "Failed",
+            "conditions": [{"type": "PodFailed", "status": "True", "reason": "InvalidConfiguration"}],
+        }
+        with (
+            patch.object(provider, "get_workload", return_value=mock_workload),
+            patch.object(provider, "subscribe_workload", return_value=None),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await k8s_service._wait_for_sandbox_ready("test-sandbox-id", timeout_seconds=1)
+
+        assert exc_info.value.status_code == 500
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_POD_FAILED
+
+    @pytest.mark.asyncio
     async def test_wait_fails_fast_when_quota_admission_rejects_pod(self, k8s_service, mock_workload):
         """ResourceQuota admission rejection surfaces as 403 QUOTA_EXCEEDED instead of blind-waiting to timeout."""
         k8s_service.workload_provider.get_workload.return_value = mock_workload
@@ -2527,6 +2621,21 @@ class TestDeleteSandbox:
             uid=None,
         )
 
+    def test_delete_sandbox_retries_transient_pvc_list_error(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        k8s_service.workload_provider.delete_workload.side_effect = Exception("Sandbox not found")
+        k8s_service.k8s_client.list_pvcs.side_effect = [
+            ApiException(status=503),
+            [_managed_pvc("orphan-pvc", "uid-orphan")],
+        ]
+
+        with pytest.raises(HTTPException):
+            k8s_service.delete_sandbox("ghost-id")
+
+        k8s_service.k8s_client.delete_pvc.assert_called_once_with(
+            k8s_service.namespace, "orphan-pvc", uid="uid-orphan"
+        )
+
     def test_delete_sandbox_pvc_cleanup_is_best_effort(self, k8s_service, mock_workload):
         # list_pvcs failure (e.g. 403) must not break sandbox deletion.
         k8s_service.workload_provider.get_workload.return_value = mock_workload
@@ -2626,6 +2735,33 @@ class TestDeleteSandboxPvcInventory:
         self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
 
         assert k8s_service.k8s_client.delete_pvc.call_count == 2
+
+    @pytest.mark.parametrize(
+        ("status", "waits"),
+        [(408, [0.5, 1.0]), (429, [0.5, 1.0]), (500, [0.5, 1.0]), (400, [])],
+    )
+    def test_only_transient_errors_are_retried(self, k8s_service, monkeypatch, status, waits):
+        slept = []
+        monkeypatch.setattr(kubernetes_service_module.time, "sleep", slept.append)
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=status)
+
+        with patch.object(kubernetes_service_module.logger, "info") as log_info:
+            self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        assert slept == waits
+        messages = [call.args[0] for call in log_info.call_args_list]
+        assert [message for message in messages if "retrying" in message] == [
+            f"Failed to read managed PVC 'a' (HTTP {status}), retrying in {wait}s" for wait in waits
+        ]
+
+    def test_persistent_read_errors_stop_after_bounded_retries(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=503)
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        assert k8s_service.k8s_client.get_pvc.call_count == 3
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
 
     def test_read_forbidden_stops_cleanup_without_list(self, k8s_service):
         k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=403)
@@ -3525,6 +3661,27 @@ class TestCreateSandboxPvcInventory:
                 await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
 
         assert mock_cleanup.call_args.args[1] == [ManagedPvc("auto-data", "uid-auto")]
+
+    @pytest.mark.asyncio
+    async def test_rollback_retries_transient_pvc_errors(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        client = k8s_service.k8s_client
+
+        def create_pvc(_namespace, body):
+            pvc = _managed_pvc("auto-data", "uid-auto", body.metadata.labels[SANDBOX_ID_LABEL])
+            client.get_pvc.side_effect = [ApiException(status=503), ApiException(status=429), pvc]
+            return pvc
+
+        client.create_pvc.side_effect = create_pvc
+        client.get_pvc.side_effect = [None]
+        client.delete_pvc.side_effect = [ApiException(status=503), True]
+        k8s_service.workload_provider.create_workload.side_effect = ValueError("preflight")
+
+        with pytest.raises(HTTPException):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert client.delete_pvc.call_count == 2
+        client.delete_pvc.assert_called_with(k8s_service.namespace, "auto-data", uid="uid-auto")
 
     @pytest.mark.asyncio
     async def test_partial_provisioning_failure_uses_label_discovery(self, k8s_service):
