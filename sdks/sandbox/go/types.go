@@ -657,6 +657,17 @@ type PolicyStatusResponse struct {
 	DroppedEstablished *int           `json:"droppedEstablished,omitempty"`
 }
 
+// PolicyMutationOptions configures optional parameters for egress policy rule
+// mutations (PATCH and DELETE).
+type PolicyMutationOptions struct {
+	// DropEstablished asks a dns+nft egress sidecar to tear down established
+	// and related flows to destinations removed by the mutation
+	// (query parameter dropEstablished=true). Omitted when false.
+	// Unsupported sidecar configurations return HTTP 501 without changing the
+	// policy; template-backed (Fsb) sandboxes ignore this parameter.
+	DropEstablished bool
+}
+
 type CredentialSourceType string
 
 const (
