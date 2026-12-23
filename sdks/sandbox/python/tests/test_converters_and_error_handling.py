@@ -263,6 +263,29 @@ def test_handle_api_error_prefers_parsed_message_over_raw_body() -> None:
     assert ei.value.response_body == b"{unparsed raw body}"
 
 
+def test_handle_api_error_parses_structured_json_when_unparsed() -> None:
+    body = (
+        b'{"code":"VOLUME::PVC_NOT_FOUND",'
+        b'"message":"VolumeNotFound: volume not found: ns/claim"}'
+    )
+
+    class Resp:
+        status_code = 404
+        parsed = None
+        headers: dict[str, str] = {"X-Request-ID": "req-404"}
+        content = body
+
+    with pytest.raises(SandboxApiException) as ei:
+        handle_api_error(Resp(), "Create sandbox")
+    assert ei.value.status_code == 404
+    assert ei.value.request_id == "req-404"
+    assert ei.value.error is not None
+    assert ei.value.error.code == "VOLUME::PVC_NOT_FOUND"
+    assert ei.value.error.message == "VolumeNotFound: volume not found: ns/claim"
+    assert ei.value.response_body == body
+    assert "VolumeNotFound: volume not found: ns/claim" in str(ei.value)
+
+
 def test_build_api_exception_from_httpx_maps_429_to_rate_limit() -> None:
     from opensandbox.adapters.converter.response_handler import (
         build_api_exception_from_httpx,

@@ -726,5 +726,5 @@ def test_spec_declares_409_on_every_egress_api_operation():
         if method in {"get", "put", "post", "patch", "delete"}
     }
 
-    assert len(operations) == 12
+    assert len(operations) == 11
     assert [name for name, operation in operations.items() if "409" not in operation["responses"]] == []

@@ -622,7 +622,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim", "mixed-workload", "mixed-oom-isolation":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim", "mixed-workload", "mixed-oom-isolation", "runtime-init-overhead":
 		return true
 	default:
 		return false

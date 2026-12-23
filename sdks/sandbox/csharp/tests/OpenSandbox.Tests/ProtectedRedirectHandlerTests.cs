@@ -92,6 +92,35 @@ public class ProtectedRedirectHandlerTests
         Assert.Equal(new Uri(location), response.Headers.Location);
     }
 
+    [Theory]
+    [InlineData(301, 1)]
+    [InlineData(303, 1)]
+    [InlineData(307, 2)]
+    [InlineData(308, 2)]
+    public async Task BodyRequiredStopsOnlyRedirectsThatDropTheBody(int status, int expectedCalls)
+    {
+        using var redirectBody = new TrackingContent();
+        var calls = 0;
+        using var client = Client((request, _) =>
+        {
+            if (calls++ == 0)
+            {
+                return Task.FromResult(Redirect(status, "/final", redirectBody));
+            }
+            Assert.Equal("POST", request.Method.Method);
+            Assert.NotNull(request.Content);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+        using var message = new HttpRequestMessage(HttpMethod.Post, "http://example.test/start") { Content = new StringContent("upload") };
+        ProtectedRedirectHandler.RequireBodyOnRedirect(message);
+
+        using var response = await client.SendAsync(message);
+
+        Assert.Equal(expectedCalls, calls);
+        Assert.Equal(expectedCalls == 1 ? (HttpStatusCode)status : HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(expectedCalls == 2, redirectBody.Disposed);
+    }
+
     [Fact]
     public async Task RedirectLimitReturnsLastResponseAndDisposesIntermediateResponses()
     {

@@ -466,6 +466,14 @@ spec:
 
         assert exc_info.value.status == 500
 
+    def test_delete_workload_returns_deleted_object(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        workload = {"metadata": {"name": "sandbox-test-id"}}
+        mock_k8s_client.get_custom_object.return_value = workload
+
+        assert provider.delete_workload("test-id", "test-ns") is workload
+        assert mock_k8s_client.delete_custom_object.call_args.kwargs["name"] == "sandbox-test-id"
+
     def test_update_expiration_patches_spec(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {"metadata": {"name": "sandbox-test-id"}}
@@ -755,6 +763,38 @@ spec:
 
         assert result["state"] == "Failed"
         assert result["reason"] == "PodFailed"
+
+    @pytest.mark.parametrize(
+        "metadata, observed, status, expected",
+        [
+            ({"generation": 2}, {"observedGeneration": 2}, "False", "Failed"),
+            ({"generation": 2}, {"observedGeneration": 1}, "False", "Pending"),
+            ({"generation": 2}, {}, "False", "Pending"),
+            ({}, {}, "False", "Pending"),
+            ({"generation": 2}, {"observedGeneration": 2}, "Unknown", "Pending"),
+        ],
+    )
+    def test_invalid_configuration_requires_current_ready_false(
+        self, mock_k8s_client, metadata, observed, status, expected
+    ):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        ready = {
+            "type": "Ready",
+            "status": status,
+            "reason": "InvalidConfiguration",
+            "message": "spec.containers[0].resources.requests: invalid value",
+            "lastTransitionTime": "2025-12-31T10:00:00Z",
+            **observed,
+        }
+        result = provider.get_status({"metadata": metadata, "status": {"conditions": [ready]}})
+
+        assert result["state"] == expected
+        assert result["reason"] == "InvalidConfiguration"
+        assert result["last_transition_at"] == ready["lastTransitionTime"]
+        if expected == "Failed":
+            assert "configuration" in result["message"]
+            assert "spec.containers" not in result["message"]
+        mock_k8s_client.list_pods.assert_not_called()
 
     def test_get_status_falls_back_to_pod_state(self, mock_k8s_client):
         provider = AgentSandboxProvider(mock_k8s_client)

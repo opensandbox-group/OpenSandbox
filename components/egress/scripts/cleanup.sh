@@ -86,13 +86,26 @@ kill_stray_mitmdump() {
   # mitmdump runs as the `mitmproxy` user (uid 10042 per egress Dockerfile).
   # `-u mitmproxy` scopes pkill to that uid so we never touch anything else;
   # `-f mitmdump` is the cmdline match safety net inside that uid.
-  # SIGTERM first; give it a moment; SIGKILL anything that ignored TERM.
-  try pkill -TERM -u mitmproxy -f mitmdump
-  # Short sleep, but bounded so this hook still finishes inside the
-  # supervisor's PreStartTimeout (default 30s) with plenty of headroom.
-  sleep 1
-  try pkill -KILL -u mitmproxy -f mitmdump
-  log "stray mitmdump processes reaped (best-effort)"
+  # SIGTERM first; only wait and SIGKILL when pkill actually matched a process.
+  out=$(pkill -TERM -u mitmproxy -f mitmdump 2>&1)
+  rc=$?
+  if [ -n "$out" ]; then
+    printf '%s\n' "$out" | sed 's/^/  /' >&2
+  fi
+  case "$rc" in
+    0)
+      # Bounded sleep so this hook finishes well inside PreStartTimeout (default 30s).
+      sleep 1
+      try pkill -KILL -u mitmproxy -f mitmdump
+      log "stray mitmdump processes reaped (best-effort)"
+      ;;
+    1)
+      log "no stray mitmdump processes found"
+      ;;
+    *)
+      log "pkill exited $rc; skipping mitmdump reap"
+      ;;
+  esac
 }
 
 main() {
