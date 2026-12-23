@@ -281,7 +281,12 @@ def _drain_background_logs(
 @command_group.command("logs")
 @click.argument("sandbox_id")
 @click.argument("execution_id")
-@click.option("--cursor", type=int, default=None, help="Cursor for incremental reads.")
+@click.option(
+    "--cursor",
+    type=click.IntRange(min=0, max=2**63 - 1),
+    default=None,
+    help="Byte offset for incremental reads.",
+)
 @output_option("table", "json", "yaml", "raw")
 @click.pass_obj
 @handle_errors
