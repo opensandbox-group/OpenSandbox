@@ -206,7 +206,7 @@ def test_forward_mode_allows_plain_request():
     )
 
 
-@pytest.mark.parametrize("method", ["get", "put", "patch", "delete"])
+@pytest.mark.parametrize("method", ["get", "patch", "delete"])
 def test_network_policy_operations_rejected_in_forward_mode(monkeypatch, method):
     proxied = MagicMock()
     monkeypatch.setattr(network_policy_api, "_proxy_http_request", proxied)
@@ -214,9 +214,7 @@ def test_network_policy_operations_rejected_in_forward_mode(monkeypatch, method)
     app = FastAPI()
     app.include_router(network_policy_api.router)
     kwargs = {}
-    if method == "put":
-        kwargs["json"] = {"defaultAction": "allow", "egress": []}
-    elif method == "patch":
+    if method == "patch":
         kwargs["json"] = []
     elif method == "delete":
         kwargs["json"] = ["example.com"]

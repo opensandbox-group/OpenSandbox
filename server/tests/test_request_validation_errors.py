@@ -157,10 +157,10 @@ def test_resume_rejects_unsupported_or_invalid_timeout(client, auth_headers, bod
             "body.createDurationMs: Field required",
         ),
         (
-            "put",
+            "patch",
             "/v1/sandboxes/sbx-001/networkpolicy",
-            {"json": {"defaultAction": "deny", "egres": []}},
-            "body.egres: Extra inputs are not permitted",
+            {"json": [{"action": "deny", "target": "example.com", "extra": 1}]},
+            "body[0].extra: Extra inputs are not permitted",
         ),
         (
             "get",
@@ -282,7 +282,7 @@ def test_openapi_documents_validation_errors_as_400() -> None:
                 assert "400" in responses, label
             if "400" in responses:
                 assert responses["400"].get("content") == error_response, label
-    networkpolicy_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/networkpolicy"]["put"]["responses"]["400"]
+    networkpolicy_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/networkpolicy"]["patch"]["responses"]["400"]
     assert networkpolicy_400 == {"description": "The request was invalid or malformed", "content": error_response}
     # Routes that declare their own 400 keep its description and gain the schema.
     logs_400 = schema["paths"]["/v1/sandboxes/{sandbox_id}/diagnostics/logs"]["get"]["responses"]["400"]

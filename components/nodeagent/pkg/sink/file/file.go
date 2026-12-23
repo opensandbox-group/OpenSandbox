@@ -402,6 +402,11 @@ func (s *fileSink) Finalize(ctx context.Context, request api.FinalizeRequest) er
 		if err := s.state.PutSinkStream(name, stream); err != nil {
 			return err
 		}
+		// A retry in this process must see the intent, or it takes a partly
+		// written temporary marker for a conflict.
+		if w != nil {
+			w.stream = stream
+		}
 	}
 	if !temporaryExists {
 		tmp, err := createNoFollowExclusive(tmpName)
@@ -845,6 +850,9 @@ func (s *fileSink) closeGeneration(w *writer) error {
 	if w.stream.AppendIntent != nil {
 		return api.Permanent(errors.New("cannot close durable-file generation with an unresolved append intent"))
 	}
+	if w.stream.Position == 0 {
+		return s.dropEmptyGeneration(w)
+	}
 	if err := syncData(w.file); err != nil {
 		return err
 	}
@@ -859,6 +867,34 @@ func (s *fileSink) closeGeneration(w *writer) error {
 		w.stream.ClosedObjects = append(w.stream.ClosedObjects, object)
 	}
 	return s.state.PutSinkStream(name, w.stream)
+}
+
+// dropEmptyGeneration forgets the open generation when no append reached it.
+// The checkpoint rejects an empty closed object, so closing it would fail
+// forever. The stream returns to its last closed generation, or to the state
+// before its first append.
+func (s *fileSink) dropEmptyGeneration(w *writer) error {
+	path, err := safeObjectPath(s.cfg.Root, w.stream.ObjectKey)
+	if err != nil {
+		return err
+	}
+	next := w.stream
+	next.Generation, next.ObjectKey, next.Device, next.Inode, next.CRC64State = 0, "", 0, 0, nil
+	if count := len(next.ClosedObjects); count > 0 {
+		last := next.ClosedObjects[count-1]
+		next.Generation, next.ObjectKey, next.Position, next.CurrentClosed = last.Generation, last.Key, last.Size, true
+	}
+	// Checkpoint first: a recorded generation whose file is gone cannot reopen.
+	if err := s.state.PutSinkStream(name, next); err != nil {
+		return err
+	}
+	_ = w.file.Close()
+	w.file = nil
+	w.stream = next
+	delete(s.writers, next.StreamRef)
+	// An empty file left behind is reused by the next append.
+	_ = os.Remove(path)
+	return nil
 }
 
 func familyPath(root string, family objectlayout.Family) (string, error) {

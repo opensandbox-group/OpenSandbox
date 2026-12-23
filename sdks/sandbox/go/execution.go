@@ -84,6 +84,10 @@ type Execution struct {
 	// Results contains execution results (for code interpreter).
 	Results []ExecutionResult
 
+	// ExecutionCount is the kernel's cell execution number in the session (for
+	// code interpreter). Nil for commands and when the server reports no count.
+	ExecutionCount *int
+
 	// Error is set if the execution failed.
 	Error *ExecutionError
 
@@ -148,6 +152,9 @@ type sseEvent struct {
 	Timestamp     int64  `json:"timestamp"`
 	ExitCode      *int   `json:"exit_code,omitempty"`
 	ExecutionTime int64  `json:"execution_time,omitempty"`
+
+	// Cell number carried by execution_count events.
+	ExecutionCount *int `json:"execution_count,omitempty"`
 
 	// Nested error object (spec: {"type":"error","error":{...}})
 	Error *sseErrorPayload `json:"error,omitempty"`
@@ -277,6 +284,11 @@ func processStreamEvent(exec *Execution, event StreamEvent, handlers *ExecutionH
 		}
 		if handlers != nil && handlers.OnError != nil {
 			return handlers.OnError(execErr)
+		}
+
+	case "execution_count":
+		if ev.ExecutionCount != nil {
+			exec.ExecutionCount = ev.ExecutionCount
 		}
 
 	case "execution_complete":

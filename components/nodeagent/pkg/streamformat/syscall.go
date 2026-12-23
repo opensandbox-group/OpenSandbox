@@ -40,6 +40,11 @@ func (syscallFormat) ContentType() string { return "application/x-ndjson" }
 
 func (syscallFormat) EncodeBatch(batch api.Batch) ([]byte, error) {
 	var out bytes.Buffer
+	size := 0
+	for _, item := range batch.Items {
+		size += len(item.Record.Body) + 1
+	}
+	out.Grow(size)
 	for _, item := range batch.Items {
 		body := item.Record.Body
 		if len(body) == 0 || bytes.IndexByte(body, '\n') >= 0 || !json.Valid(body) || body[0] != '{' {

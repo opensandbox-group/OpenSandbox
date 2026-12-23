@@ -28,7 +28,7 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0020](0020-sandbox-lifecycle-hooks.md)                   |      Sandbox Lifecycle Hooks                                             | implementing  |  2026-08-26  |
 | [OSEP-0021](0021-scalable-asynchronous-client-side-pool-warmup.md) |      Scalable Asynchronous Client-Side Pool Warmup                      |  implemented  |  2026-08-19  |
 | [OSEP-0022](0022-multi-sandbox-egress-control-plane.md)        |      Multi-Sandbox Egress Control Plane                                  | implementing  |  2026-12-18  |
-| [OSEP-0023](0023-credential-bound-tls-interception.md)          |      Credential-Bound TLS Interception                                    | implementing  |  2026-12-18  |
+| [OSEP-0023](0023-credential-bound-tls-interception.md)          |      Credential-Bound TLS Interception                                    | implementing  |  2026-12-23  |
 | [OSEP-0024](0024-auto-pause-and-wake-on-access-for-fast-sandbox.md) |      Auto-Pause and Wake-on-Access for Fast Sandbox                  |  implemented  |  2026-10-13  |
 | [OSEP-0025](0025-credential-vault-provider-spi.md)             |      Credential Vault Exchange and Delegated Header Resolution           | implementing  |  2026-12-16  |
 | [OSEP-0026](0026-resource-oversubscription-accounting-for-fast-sandbox.md) |      Resource Oversubscription Accounting for Fast Sandbox       |  implemented  |  2026-11-09  |
@@ -42,7 +42,7 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0034](0034-fast-sandbox-overlaybd-benchmark-and-tracing.md) | Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tracing for Fast Sandbox (OverlayBD) | implementing | 2026-11-27 |
 | [OSEP-0035](0035-near-end-runtime-init-for-fast-sandbox.md)    |      Near-End Runtime Initialization for Fast Sandbox             | implementing  |  2026-11-26  |
 | [OSEP-0036](0036-filesystem-watch-api.md) | Filesystem Watch API | provisional | 2026-12-08 |
-| [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | implementing | 2026-12-20 |
+| [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | implementing | 2026-12-22 |
 | [OSEP-0038](0038-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-10 |
-| [OSEP-0039](0039-opt-in-pause-optimization.md) | Opt-In Pause Optimization | provisional | 2026-12-20 |
+| [OSEP-0039](0039-pre-pause-memory-reclaim-for-fast-sandbox.md) | Opt-In Pre-Pause Memory Reclaim for Fast Sandbox | provisional | 2026-12-22 |
 | [OSEP-0045](0045-runtime-prewarming-for-native-kubernetes-pools.md) | Runtime Prewarming for Native Kubernetes Pools | draft | 2026-12-18 |

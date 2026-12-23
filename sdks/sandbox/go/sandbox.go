@@ -250,10 +250,16 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 }
 
 // SandboxFromTemplateOptions configures template-based sandbox creation.
+// Without env or Extensions["bootstrap.execd.runtime-init"] = "enable", template
+// creates remain compatible with legacy pools. Passing env requires that opt-in
+// extension on a runtime-init-capable pool.
 type SandboxFromTemplateOptions struct {
 	// TimeoutSeconds is the sandbox TTL. Required: the server rejects
 	// template-based creation without a timeout.
 	TimeoutSeconds int
+
+	// Env applies only to new standard commands and bash/PTY sessions without restarting the entrypoint.
+	Env map[string]string
 
 	// Metadata for filtering and tagging.
 	Metadata map[string]string
@@ -285,12 +291,10 @@ type SandboxFromTemplateOptions struct {
 // CreateSandboxFromTemplate creates a new sandbox from a Succeeded fsb
 // template and waits for it to be ready.
 //
-// Template mode fixes the workload shape on the server: the entrypoint, env,
-// resources, volumes, platform and lifecycle hooks of the sandbox come from
-// the template's golden image and cannot be overridden here. Only metadata,
-// network policy, extensions and the OSEP-0024 idle policy (control-plane
-// state, not workload shape) may accompany the template ID, and the timeout
-// is required.
+// Without env or Extensions["bootstrap.execd.runtime-init"] = "enable", template
+// creates remain compatible with legacy pools. Passing env requires that opt-in
+// extension on a runtime-init-capable pool.
+// Env applies only to new standard commands and bash/PTY sessions without restarting the prewarmed entrypoint.
 func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, templateID string, opts SandboxFromTemplateOptions) (*Sandbox, error) {
 	if templateID == "" {
 		return nil, &InvalidArgumentError{Field: "templateID", Message: "template ID is required"}
@@ -309,6 +313,7 @@ func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, tem
 	req := CreateSandboxRequest{
 		TemplateID:    templateID,
 		Timeout:       &opts.TimeoutSeconds,
+		Env:           opts.Env,
 		Metadata:      opts.Metadata,
 		NetworkPolicy: opts.NetworkPolicy,
 		Extensions:    opts.Extensions,
@@ -680,9 +685,16 @@ func (s *Sandbox) waitForRunning(ctx context.Context, timeout time.Duration) err
 		if info.Status.State == StateRunning {
 			return nil
 		}
-		if info.Status.State == StateFailed || info.Status.State == StateTerminated {
-			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s (%s)",
-				s.id, info.Status.State, info.Status.Reason)
+		if status := info.Status; status.State == StateFailed || status.State == StateTerminated {
+			detail := string(status.State)
+			message := strings.TrimSpace(status.Message)
+			if status.Reason != "" || message == "" {
+				detail += " (" + status.Reason + ")"
+			}
+			if message != "" {
+				detail += ": " + message
+			}
+			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s", s.id, detail)
 		}
 		timer := time.NewTimer(2 * time.Second)
 		select {
