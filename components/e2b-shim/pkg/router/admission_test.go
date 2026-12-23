@@ -22,6 +22,7 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -152,6 +153,62 @@ func TestActiveStreamFollowsNativeState(t *testing.T) {
 				}
 				if got := status(t, h, sandboxID); got != tt.status {
 					t.Errorf("new request = %d, want %d", got, tt.status)
+				}
+				if err := h.Close(t.Context(), sandboxID); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
+
+func TestSlowReadAndNearExpiration(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		open  bool          // Admit through Open instead of the first request.
+		read  time.Duration // Duration of the first native read.
+		left  time.Duration // Remaining sandbox lifetime. Zero keeps the default.
+		fails bool          // Later reads fail.
+		want  time.Duration // End of the stream after the first read started. Zero means that it continues.
+	}{
+		{"request, slow read", false, staleness/2 + 100*time.Millisecond, 0, false, 0},
+		{"request, very slow read", false, staleness - time.Millisecond, 0, false, 0},
+		{"request, slow read, then failures", false, 3 * staleness / 4, 0, true, staleness},
+		{"request, near expiration", false, 0, staleness / 8, false, staleness / 8},
+		{"open, slow read", true, 3 * staleness / 4, 0, false, 0},
+		{"open, then failures", true, 3 * staleness / 8, 0, true, staleness},
+		{"open, near expiration", true, 0, staleness / 8, false, staleness / 8},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+				var first sync.Once
+				started := time.Now()
+				b.set(func(b *fakeBackend) {
+					if sbx := b.sandboxes[sandboxID]; tt.left > 0 {
+						sbx.ExpiresAt = new(started.Add(tt.left))
+						b.sandboxes[sandboxID] = sbx
+					}
+					b.hook = func(context.Context, string) {
+						first.Do(func() {
+							time.Sleep(tt.read)
+							if tt.fails {
+								b.set(func(b *fakeBackend) { b.err = errors.New("unavailable") })
+							}
+						})
+					}
+				})
+				if tt.open {
+					if err := h.Open(t.Context(), record(sandboxID)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				offset := time.Since(started)
+				stream := startStream(t, h, sandboxID)
+				time.Sleep(10 * staleness)
+				if tt.want == 0 {
+					requireOpen(t, stream)
+				} else if got := offset + <-stream; got != tt.want {
+					t.Errorf("stream ended after %v, want %v", got, tt.want)
 				}
 				if err := h.Close(t.Context(), sandboxID); err != nil {
 					t.Error(err)

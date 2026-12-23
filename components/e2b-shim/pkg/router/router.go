@@ -293,6 +293,7 @@ type route struct {
 	createdAt time.Time
 	deadline  time.Time // The sandbox's native expiration.
 	expires   time.Time // The observation must not be used from this time on.
+	reread    time.Time // When to start the next observation.
 }
 
 func (r *route) same(other *route) bool {
@@ -334,10 +335,14 @@ func (h *Handler) observe(ctx context.Context, id string, limit time.Time) (*rou
 	}
 	next := &route{
 		url: target, headers: maps.Clone(endpoint.Headers), revision: own.Revision,
-		createdAt: sbx.CreatedAt, deadline: *sbx.ExpiresAt, expires: started.Add(staleness),
+		createdAt: sbx.CreatedAt, deadline: *sbx.ExpiresAt,
+		expires: started.Add(staleness), reread: started.Add(staleness / 2),
 	}
 	if next.deadline.Before(next.expires) {
 		next.expires = next.deadline
+	}
+	if next.expires.Before(next.reread) {
+		next.reread = next.expires
 	}
 	return next, nil
 }

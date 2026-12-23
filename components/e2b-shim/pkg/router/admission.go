@@ -146,7 +146,7 @@ func (h *Handler) releaseLocked(id string, a *admission) {
 func (h *Handler) watch(id string, a *admission, current *route) {
 	wait, limit := time.Duration(0), time.Now().Add(staleness)
 	if current != nil {
-		wait, limit = staleness/2, current.expires
+		wait, limit = time.Until(current.reread), current.expires
 	}
 	for {
 		select {
@@ -169,7 +169,7 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 				close(a.ready)
 			}
 			current, a.route = next, next
-			wait, limit = min(staleness/2, next.expires.Sub(now)), next.expires
+			wait, limit = next.reread.Sub(now), next.expires
 		case current != nil && !now.Before(current.deadline):
 			h.revokeLocked(id, a, errNotFound)
 		case current != nil && err == errUnavailable && now.Before(current.expires):
