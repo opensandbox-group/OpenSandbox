@@ -407,6 +407,37 @@ def test_same_claim_size_and_rox_conflicts_and_size_promotion():
     assert exc_info.value.code == SandboxErrorCodes.INVALID_PARAMETER
 
 
+@pytest.mark.parametrize("sizes", [(None, "2Gi"), ("2Gi", None)])
+def test_unused_default_size_is_not_validated(sizes):
+    volumes = [
+        Volume(name=f"v{i}", pvc=PVC(claimName="c1", storage=size), mountPath=f"/mnt/v{i}")
+        for i, size in enumerate(sizes)
+    ]
+    created = map_create_request(
+        _req(volumes),
+        "fsb-1",
+        "ns-1",
+        now=NOW,
+        pool_runtime="firecracker",
+        pool_volumes_enabled=True,
+        volume_default_size="1G",
+    )
+    assert [volume.size_bytes for volume in created.volumes] == [2 * 1024 * 1024 * 1024]
+
+
+def test_invalid_default_size_is_rejected_when_used():
+    with pytest.raises(UnsupportedFieldError, match="'1G' must be a whole MiB multiple"):
+        map_create_request(
+            _req([Volume(name="v1", pvc=PVC(claimName="c1"), mountPath="/mnt/a")]),
+            "fsb-1",
+            "ns-1",
+            now=NOW,
+            pool_runtime="firecracker",
+            pool_volumes_enabled=True,
+            volume_default_size="1G",
+        )
+
+
 def test_eight_drive_cap_enforced():
     vols = [
         Volume(name=f"v{i}", pvc=PVC(claimName=f"claim-{i}"), mountPath=f"/mnt/v{i}")
