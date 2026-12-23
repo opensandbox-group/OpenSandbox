@@ -322,10 +322,10 @@ func (h *Handler) observe(ctx context.Context, id string, limit time.Time) (*rou
 	if sbx.Status.State != native.StateRunning || sbx.ExpiresAt == nil {
 		return nil, errNotReady
 	}
-	if !started.Before(*sbx.ExpiresAt) {
+	endpoint, err := h.native.GetEndpoint(ctx, id, adapter.EnvdPort)
+	if !time.Now().Before(*sbx.ExpiresAt) { // It can expire during the read.
 		return nil, errNotFound
 	}
-	endpoint, err := h.native.GetEndpoint(ctx, id, adapter.EnvdPort)
 	if err != nil || endpoint == nil {
 		return nil, errUnavailable
 	}
@@ -335,15 +335,12 @@ func (h *Handler) observe(ctx context.Context, id string, limit time.Time) (*rou
 	}
 	next := &route{
 		url: target, headers: maps.Clone(endpoint.Headers), revision: own.Revision,
-		createdAt: sbx.CreatedAt, deadline: *sbx.ExpiresAt,
-		expires: started.Add(staleness), reread: started.Add(staleness / 2),
+		createdAt: sbx.CreatedAt, deadline: *sbx.ExpiresAt, expires: started.Add(staleness),
 	}
 	if next.deadline.Before(next.expires) {
 		next.expires = next.deadline
 	}
-	if next.expires.Before(next.reread) {
-		next.reread = next.expires
-	}
+	next.reread = nextRead(started, next.expires)
 	return next, nil
 }
 

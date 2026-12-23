@@ -28,6 +28,8 @@ const (
 	// staleness limits how long one native observation admits requests and keeps
 	// them running.
 	staleness = 2 * time.Second
+	// minReadInterval stops the rereads shortly before an observation expires.
+	minReadInterval = 25 * time.Millisecond
 	// closeTimeout limits how long Close waits for active requests to end.
 	closeTimeout = 5 * time.Second
 )
@@ -173,7 +175,7 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 		case current != nil && !now.Before(current.deadline):
 			h.revokeLocked(id, a, errNotFound)
 		case current != nil && err == errUnavailable && now.Before(current.expires):
-			wait = min(staleness/4, current.expires.Sub(now))
+			wait = nextRead(now, current.expires).Sub(now)
 		default:
 			h.revokeLocked(id, a, err)
 		}
@@ -183,6 +185,16 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 			return
 		}
 	}
+}
+
+// nextRead returns when to read native state again after a read at from: halfway
+// to expires, so that the read has time to finish and a failed one can be
+// repeated. It returns expires, when access ends, if too little time is left.
+func nextRead(from, expires time.Time) time.Time {
+	if half := expires.Sub(from) / 2; half >= minReadInterval {
+		return from.Add(half)
+	}
+	return expires
 }
 
 func (h *Handler) endIdle(id string, a *admission) bool {

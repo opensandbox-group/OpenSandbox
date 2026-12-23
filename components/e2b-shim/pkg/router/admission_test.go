@@ -218,6 +218,77 @@ func TestSlowReadAndNearExpiration(t *testing.T) {
 	}
 }
 
+// The last read before access ends must still have time to succeed, and the
+// router must not flood the native API while it waits for that.
+func TestRereadsUntilAccessEnds(t *testing.T) {
+	expireIn := func(b *fakeBackend, d time.Duration) {
+		sbx := b.sandboxes[sandboxID]
+		sbx.ExpiresAt = new(time.Now().Add(d))
+		b.sandboxes[sandboxID] = sbx
+	}
+	const left = staleness / 8
+	for _, tt := range []struct {
+		name   string
+		left   time.Duration // Remaining sandbox lifetime. Zero keeps the default.
+		fails  bool          // Reads after the first one fail.
+		after  time.Duration // When change happens.
+		change func(*fakeBackend)
+		want   time.Duration // Zero means that the stream continues.
+		reads  int           // Native reads until the stream ends.
+	}{
+		{"recovery after a retry", 0, true, 3*staleness/4 + time.Millisecond, func(b *fakeBackend) { b.err = nil }, 0, 0},
+		{"late recovery", 0, true, staleness - 50*time.Millisecond, func(b *fakeBackend) { b.err = nil }, 0, 0},
+		{"no recovery", 0, true, 0, nil, staleness, 7},
+		{"renewed", left, false, left / 4, func(b *fakeBackend) { expireIn(b, time.Hour) }, 0, 0},
+		{"renewed late", left, false, left - 50*time.Millisecond, func(b *fakeBackend) { expireIn(b, time.Hour) }, 0, 0},
+		{"not renewed", left, false, 0, nil, left, 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+				if tt.left > 0 {
+					b.set(func(b *fakeBackend) { expireIn(b, tt.left) })
+				}
+				stream := startStream(t, h, sandboxID)
+				if tt.fails {
+					b.set(func(b *fakeBackend) { b.err = errors.New("unavailable") })
+				}
+				if tt.change != nil {
+					time.AfterFunc(tt.after, func() { b.set(tt.change) })
+				}
+				time.Sleep(10 * staleness)
+				if tt.want == 0 {
+					requireOpen(t, stream)
+				} else if got := <-stream; got != tt.want || b.readCount() != tt.reads {
+					t.Errorf("stream ended after %v and %d reads, want %v and %d", got, b.readCount(), tt.want, tt.reads)
+				}
+				if err := h.Close(t.Context(), sandboxID); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
+
+func TestSandboxExpiresDuringRead(t *testing.T) {
+	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+		b.set(func(b *fakeBackend) {
+			for id, sbx := range b.sandboxes {
+				sbx.ExpiresAt = new(time.Now().Add(staleness / 4))
+				b.sandboxes[id] = sbx
+			}
+			b.hook = func(context.Context, string) { time.Sleep(staleness / 2) }
+		})
+		requested := make(chan int, 1)
+		go func() { requested <- status(t, h, "sbx-2") }()
+		if err := h.Open(t.Context(), record(sandboxID)); err == nil {
+			t.Error("Open succeeded after the sandbox expired")
+		}
+		if got := <-requested; got != 502 {
+			t.Errorf("status = %d", got)
+		}
+	})
+}
+
 func TestOneWatchServesAllRequestsAndStopsWhenIdle(t *testing.T) {
 	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
 		release := make(chan struct{})
