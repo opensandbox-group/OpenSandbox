@@ -12,19 +12,10 @@ on:
         type: boolean
         default: false
       verify_volumes:
-        description: Enable OSEP-0037 volumeStore and run test_fsb_volumes_e2e.py
+        description: Run OSEP-0037 volumes E2E (posix, nfs4, juicefs)
         required: false
         type: boolean
         default: true
-      volume_store_driver:
-        description: OSEP-0037 volumeStore driver when verify_volumes is true (posix | nfs4 | juicefs)
-        required: false
-        type: choice
-        default: posix
-        options:
-          - posix
-          - nfs4
-          - juicefs
       pool_mode:
         description: SandboxPool profile (resource-aware | legacy)
         required: false
@@ -58,7 +49,7 @@ permissions:
 # shared group would let cancel-in-progress kill an in-flight KVM run before
 # the gate gets a chance to skip.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ok-to-test' && ((github.event.label.name != 'test-disk-hotplug' && github.event.label.name != 'test-volumes-nfs4' && github.event.label.name != 'test-volumes-juicefs') || !contains(github.event.pull_request.labels.*.name, 'ok-to-test'))) && format('{0}-label-noise', github.event.pull_request.number) || github.event.pull_request.number || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '' && format('fsb-pr-{0}', github.event.client_payload.pr)) || github.run_id }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ok-to-test' && (github.event.label.name != 'test-disk-hotplug' || !contains(github.event.pull_request.labels.*.name, 'ok-to-test'))) && format('{0}-label-noise', github.event.pull_request.number) || github.event.pull_request.number || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '' && format('fsb-pr-{0}', github.event.client_payload.pr)) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '') }}
 
 jobs:
@@ -147,9 +138,7 @@ jobs:
       contains(github.event.pull_request.labels.*.name, 'ok-to-test') &&
       ( github.event.action != 'labeled' ||
       github.event.label.name == 'ok-to-test' ||
-      github.event.label.name == 'test-disk-hotplug' ||
-      github.event.label.name == 'test-volumes-nfs4' ||
-      github.event.label.name == 'test-volumes-juicefs' ) )
+      github.event.label.name == 'test-disk-hotplug' ) )
     # The initial leg renders the switch unset for default coverage; the all
     # delta drains sandboxes and recreates only the Pool on the same KVM host.
     strategy:
@@ -167,7 +156,6 @@ jobs:
       fsb_commit_override: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
       verify_disk_hotplug: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_disk_hotplug) || (github.event_name == 'pull_request' && matrix.egress_interception_mode == '' && contains(github.event.pull_request.labels.*.name, 'test-disk-hotplug')) }}
       verify_volumes: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_volumes) || (github.event_name != 'workflow_dispatch' && matrix.egress_interception_mode == '') }}
-      volume_store_driver: ${{ (github.event_name == 'workflow_dispatch' && inputs.volume_store_driver) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-volumes-juicefs') && 'juicefs') || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'test-volumes-nfs4') && 'nfs4') || 'posix' }}
       bench: ${{ (github.event_name == 'workflow_dispatch' && inputs.bench) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'fast-sandbox-bench')) }}
       idle_pause_rounds: "1"
       artifact_prefix: fast-sandbox-diagnostics-${{ matrix.egress_interception_mode || 'default' }}

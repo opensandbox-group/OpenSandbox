@@ -298,216 +298,11 @@ REDIS_IMAGE="${REDIS_IMAGE:-redis:7-alpine}"
 REDIS_RELEASE="idle-pause-redis"
 REDIS_DSN="redis://$REDIS_RELEASE.$OSB_NS.svc.cluster.local:6379/0"
 
-# OSEP-0037 shared-filesystem virtio-blk volumeStore profile (default off).
-# Supports hostPath delivery (posix, nfs4, juicefs, cephfs, auto) and
-# kernel-client CSI RWX PVC delivery (VOLUME_STORE_EXISTING_CLAIM).
-# fast-sandbox enforces mountpoint isolation (st_dev != parent.st_dev,
-# mountinfo root == "/", and st_dev != stateRoot.st_dev) unconditionally;
-# VOLUME_STORE_HOST_PATH defaults to a sibling path outside $XFS_MOUNT_POINT
-# and volume_store_posix_up() backs it with a dedicated loop XFS/ext4
-# filesystem in Tier 1 posix CI unless already mounted by the host.
-VOLUME_STORE="${VOLUME_STORE:-0}"
-VOLUME_STORE_DRIVER="${VOLUME_STORE_DRIVER:-auto}"
-# Preserve whether the caller explicitly pinned VOLUME_STORE_MOUNT_PATH so
-# self-hosted per-node drivers (nfs4, etc.) can default to a mount path under a
-# dedicated parent (/var/lib/fast-sandbox-volumes/store) without colliding with
-# Kind's /var/lib/fast-sandbox StateRoot bind mount.
-VOLUME_STORE_MOUNT_PATH_EXPLICIT="${VOLUME_STORE_MOUNT_PATH:-}"
-VOLUME_STORE_MOUNT_PATH="${VOLUME_STORE_MOUNT_PATH:-/var/lib/fast-sandbox/volumes}"
-VOLUME_STORE_HOST_PATH="${VOLUME_STORE_HOST_PATH:-/var/lib/fast-sandbox-volumes}"
-VOLUME_STORE_PER_NODE_MOUNT="${VOLUME_STORE_PER_NODE_MOUNT:-auto}"
-VOLUME_STORE_PER_NODE_CONTAINER_ROOT="${VOLUME_STORE_PER_NODE_CONTAINER_ROOT:-/var/lib/fast-sandbox-volumes}"
-VOLUME_STORE_EXISTING_CLAIM="${VOLUME_STORE_EXISTING_CLAIM:-}"
-VOLUME_STORE_SEED_SIZES="${VOLUME_STORE_SEED_SIZES:-1Gi,10Gi}"
-VOLUME_STORE_LOOP_FILE="${VOLUME_STORE_LOOP_FILE:-$WORK/volume-store.img}"
-# Sparse loopback backing image (48G gives enough headroom for full-suite
-# physical clones on NFSv4.0/4.1, which lack wire SEEK_DATA).
-VOLUME_STORE_LOOP_SIZE="${VOLUME_STORE_LOOP_SIZE:-48G}"
-# Self-hosted Tier 2 NFSv4 profile (nfs-kernel-server / nfs-utils on loopback).
-# Note: single-host loopback NFSv4 validates mount admission, SEEK_DATA sparse
-# seed cloning, F_OFD_SETLK fencing, COMMIT durability, and -o nosharecache
-# cross-node cache isolation, but cannot replace a two-host check for real
-# NFSv4.0 hard-panic lease grace periods (45-90s) or cross-network disconnects.
-VOLUME_STORE_NFS_EXPORT_PATH="${VOLUME_STORE_NFS_EXPORT_PATH:-/var/lib/fast-sandbox-nfs-export}"
-VOLUME_STORE_NFS_VERS="${VOLUME_STORE_NFS_VERS:-4.0}"
-VOLUME_STORE_NFS_VERSIONS="${VOLUME_STORE_NFS_VERSIONS:-4.0,4.1}"
-VOLUME_STORE_NFS_TRY_42="${VOLUME_STORE_NFS_TRY_42:-1}"
-VOLUME_STORE_NFS_EXPORTS_FILE="${VOLUME_STORE_NFS_EXPORTS_FILE:-/etc/exports.d/fast-sandbox-env.exports}"
-VOLUME_STORE_NFS_FSID="${VOLUME_STORE_NFS_FSID:-3701}"
-VOLUME_STORE_NFS_STATE_FILE="$WORK/nfs4-state"
-# Self-hosted Tier 3 JuiceFS CE profile (ephemeral Redis + existing RustFS S3
-# bucket, two independent host FUSE mount processes with distinct --cache-dir
-# directories propagated into Kind nodes via HostToContainer).
-VOLUME_STORE_JFS_VERSION="${VOLUME_STORE_JFS_VERSION:-1.3.0}"
-VOLUME_STORE_JFS_BIN="${VOLUME_STORE_JFS_BIN:-}"
-VOLUME_STORE_JFS_REDIS_PORT="${VOLUME_STORE_JFS_REDIS_PORT:-16379}"
-VOLUME_STORE_JFS_REDIS_CONTAINER="${VOLUME_STORE_JFS_REDIS_CONTAINER:-fast-sandbox-jfs-redis}"
-VOLUME_STORE_JFS_BUCKET="${VOLUME_STORE_JFS_BUCKET:-opensandbox-jfs-volumes}"
-VOLUME_STORE_JFS_VOL_NAME="${VOLUME_STORE_JFS_VOL_NAME:-fsb-volumes}"
-VOLUME_STORE_JFS_BLOCK_SIZE_KIB="${VOLUME_STORE_JFS_BLOCK_SIZE_KIB:-4096}"
-VOLUME_STORE_JFS_BUFFER_SIZE_MIB="${VOLUME_STORE_JFS_BUFFER_SIZE_MIB:-512}"
-VOLUME_STORE_JFS_CACHE_SIZE_MIB="${VOLUME_STORE_JFS_CACHE_SIZE_MIB:-4096}"
-VOLUME_STORE_JFS_CACHE_ROOT="${VOLUME_STORE_JFS_CACHE_ROOT:-$WORK/juicefs-cache}"
-VOLUME_STORE_JFS_META_URL="redis://127.0.0.1:${VOLUME_STORE_JFS_REDIS_PORT}/1"
-# Server-side [kubernetes].template_pci_enabled toggle (defaults to true when
-# VOLUME_STORE=1, false otherwise).
-TEMPLATE_PCI_ENABLED="${TEMPLATE_PCI_ENABLED:-}"
+# OSEP-0037 shared-filesystem virtio-blk volumeStore backend lifecycle,
+# per-node HostToContainer mounts, hot-switching (all), and negative admission.
+# shellcheck source=volume-store.sh
+source "$SCRIPT_DIR/volume-store.sh"
 
-case "$VOLUME_STORE_DRIVER" in
-	auto|posix|nfs4|juicefs|cephfs) ;;
-	*)
-		printf '[fast-sandbox-env] ERROR: VOLUME_STORE_DRIVER must be one of auto, posix, nfs4, juicefs, cephfs (got: %s)\n' "$VOLUME_STORE_DRIVER" >&2
-		exit 1 ;;
-esac
-case "$VOLUME_STORE_PER_NODE_MOUNT" in
-	auto|0|1) ;;
-	*)
-		printf '[fast-sandbox-env] ERROR: VOLUME_STORE_PER_NODE_MOUNT must be auto, 0, or 1 (got: %s)\n' "$VOLUME_STORE_PER_NODE_MOUNT" >&2
-		exit 1 ;;
-esac
-case "$VOLUME_STORE_NFS_VERS" in
-	4.0|4.1|4.2) ;;
-	*)
-		printf '[fast-sandbox-env] ERROR: VOLUME_STORE_NFS_VERS must be 4.0, 4.1, or 4.2 (got: %s)\n' "$VOLUME_STORE_NFS_VERS" >&2
-		exit 1 ;;
-esac
-if [[ -n "$VOLUME_STORE_EXISTING_CLAIM" && "$VOLUME_STORE_DRIVER" == "juicefs" ]]; then
-	printf '[fast-sandbox-env] ERROR: VOLUME_STORE_EXISTING_CLAIM cannot be used with VOLUME_STORE_DRIVER=juicefs (FUSE requires host systemd + hostPath)\n' >&2
-	exit 1
-fi
-
-effective_volume_store_delivery_mode() {
-	if [[ -n "$VOLUME_STORE_EXISTING_CLAIM" ]]; then
-		printf 'csi-pvc'
-	else
-		printf 'hostpath'
-	fi
-}
-
-volume_store_has_external_nfs4_mount() {
-	command -v findmnt >/dev/null 2>&1 || return 1
-	local fstype
-	fstype="$(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null || true)"
-	[[ "$fstype" == "nfs4" ]]
-}
-
-volume_store_nfs4_is_self_hosted() {
-	[[ "$VOLUME_STORE" == "1" ]] || return 1
-	[[ "$VOLUME_STORE_DRIVER" == "nfs4" ]] || return 1
-	[[ -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 1
-	! volume_store_has_external_nfs4_mount
-}
-
-volume_store_has_external_juicefs_mount() {
-	command -v findmnt >/dev/null 2>&1 || return 1
-	local fstype
-	fstype="$(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null | tail -n 1 || true)"
-	[[ "$fstype" == fuse.juicefs* ]]
-}
-
-volume_store_juicefs_is_self_hosted() {
-	[[ "$VOLUME_STORE" == "1" ]] || return 1
-	[[ "$VOLUME_STORE_DRIVER" == "juicefs" ]] || return 1
-	[[ -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 1
-	! volume_store_has_external_juicefs_mount
-}
-
-# Per-node host mounts bind $VOLUME_STORE_HOST_PATH/<role> -> parent containerPath
-# with Kind propagation=HostToContainer so each Kind node sees an independent
-# mount (e.g. NFSv4 -o nosharecache or dual independent JuiceFS FUSE clients)
-# and host-side remounts propagate live.
-volume_store_uses_per_node_mounts() {
-	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 1
-	case "$VOLUME_STORE_PER_NODE_MOUNT" in
-		1) return 0 ;;
-		0) return 1 ;;
-		auto) volume_store_nfs4_is_self_hosted || volume_store_juicefs_is_self_hosted ;;
-	esac
-}
-
-effective_volume_store_mount_path() {
-	if [[ -n "$VOLUME_STORE_MOUNT_PATH_EXPLICIT" ]]; then
-		printf '%s' "$VOLUME_STORE_MOUNT_PATH_EXPLICIT"
-	elif volume_store_uses_per_node_mounts; then
-		printf '%s/store' "${VOLUME_STORE_PER_NODE_CONTAINER_ROOT%/}"
-	else
-		printf '%s' "$VOLUME_STORE_MOUNT_PATH"
-	fi
-}
-
-effective_volume_store_kind_container_root() {
-	local mp parent
-	mp="$(effective_volume_store_mount_path)"
-	parent="$(dirname "$mp")"
-	if [[ "$parent" == "/" || "$parent" == "/var/lib/fast-sandbox" ]]; then
-		die "per-node volumeStore mountPath '$mp' cannot live directly under '$parent' (collides with root or StateRoot)"
-	fi
-	printf '%s' "$parent"
-}
-
-effective_volume_store_mount_leaf() {
-	basename "$(effective_volume_store_mount_path)"
-}
-
-volume_store_nfs4_exports_line() {
-	printf '%s 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=%s)\n' \
-		"$VOLUME_STORE_NFS_EXPORT_PATH" "$VOLUME_STORE_NFS_FSID"
-}
-
-volume_store_juicefs_mount_args() { # <cache_dir> [open_cache=0] [writeback=0]
-	local cache_dir="$1" open_cache="${2:-0}" writeback="${3:-0}" log_file="${4:-}"
-	printf '%s\n' \
-		"--cache-dir=${cache_dir}" \
-		"--cache-size=${VOLUME_STORE_JFS_CACHE_SIZE_MIB}" \
-		"--free-space-ratio=0.15" \
-		"--buffer-size=${VOLUME_STORE_JFS_BUFFER_SIZE_MIB}" \
-		"--max-uploads=32" \
-		"--prefetch=1" \
-		"--open-cache=${open_cache}" \
-		"--attr-cache=1" \
-		"--entry-cache=1" \
-		"--heartbeat=12" \
-		"--no-usage-report"
-	if [[ "$writeback" == "1" ]]; then
-		printf '%s\n' "--writeback"
-	fi
-	if [[ -n "$log_file" ]]; then
-		printf '%s\n' "--log=${log_file}"
-	fi
-	printf '%s\n' "-o" "allow_other"
-}
-
-volume_store_nfs4_mount_opts() { # <vers> <is_secondary:0|1> [extra_opts]
-	local vers="$1" is_secondary="${2:-0}" extra="${3:-}" opts=""
-	opts="vers=${vers}"
-	if [[ "$vers" == "3" ]]; then
-		opts+=",nolock"
-	fi
-	if [[ "$is_secondary" == "1" ]]; then
-		opts+=",nosharecache"
-	fi
-	opts+=",hard,timeo=600,retrans=2"
-	if [[ -n "$extra" ]]; then
-		opts+=",${extra}"
-	fi
-	printf '%s' "$opts"
-}
-
-effective_template_pci_enabled() {
-	case "$TEMPLATE_PCI_ENABLED" in
-		1|true|TRUE) printf 'true' ;;
-		0|false|FALSE) printf 'false' ;;
-		"")
-			if [[ "$VOLUME_STORE" == "1" ]]; then
-				printf 'true'
-			else
-				printf 'false'
-			fi ;;
-		*)
-			printf '[fast-sandbox-env] ERROR: TEMPLATE_PCI_ENABLED must be true, false, 1, or 0 (got: %s)\n' "$TEMPLATE_PCI_ENABLED" >&2
-			exit 1 ;;
-	esac
-}
 # Per-workdir f1.* route-scope signing key: re-applies must keep old routes
 # verifiable.
 SIGNING_KEY_FILE="$WORK/opensandbox-signing-key"
@@ -1406,489 +1201,6 @@ stateroot_xfs_down() {
 	rm -f "$XFS_LOOP_FILE"
 }
 
-volume_store_is_loop_mount() { # [mountpoint]
-	local mp="${1:-$VOLUME_STORE_HOST_PATH}" src backing
-	findmnt --mountpoint "$mp" >/dev/null 2>&1 || return 1
-	src="$(findmnt -no SOURCE --mountpoint "$mp" 2>/dev/null || true)"
-	[[ -n "$src" ]] || return 1
-	[[ "$src" == "$VOLUME_STORE_LOOP_FILE" ]] && return 0
-	[[ "$src" == /dev/loop* ]] || return 1
-	if command -v losetup >/dev/null 2>&1; then
-		if sudo_ losetup -l -n -O NAME -j "$VOLUME_STORE_LOOP_FILE" 2>/dev/null | grep -Fxq "$src"; then
-			return 0
-		fi
-		backing="$(sudo_ losetup -l -n -O BACK-FILE "$src" 2>/dev/null | head -n 1 || true)"
-		backing="${backing% (deleted)}"
-		[[ "$backing" == "$VOLUME_STORE_LOOP_FILE" ]] && return 0
-	fi
-	if [[ -r "/sys/block/${src#/dev/}/loop/backing_file" ]]; then
-		backing="$(cat "/sys/block/${src#/dev/}/loop/backing_file" 2>/dev/null || true)"
-		backing="${backing% (deleted)}"
-		[[ "$backing" == "$VOLUME_STORE_LOOP_FILE" ]] && return 0
-	fi
-	return 1
-}
-
-volume_store_create_loop_fs() { # <mountpoint>
-	local mp="$1"
-	mkdir -p "$(dirname "$VOLUME_STORE_LOOP_FILE")"
-	rm -f "$VOLUME_STORE_LOOP_FILE"
-	truncate -s "$VOLUME_STORE_LOOP_SIZE" "$VOLUME_STORE_LOOP_FILE"
-	if command -v mkfs.xfs >/dev/null 2>&1; then
-		mkfs.xfs -q -m reflink=1,crc=1 -f "$VOLUME_STORE_LOOP_FILE" \
-			|| die "mkfs.xfs failed on $VOLUME_STORE_LOOP_FILE"
-	elif command -v mkfs.ext4 >/dev/null 2>&1; then
-		mkfs.ext4 -q -F "$VOLUME_STORE_LOOP_FILE" \
-			|| die "mkfs.ext4 failed on $VOLUME_STORE_LOOP_FILE"
-	else
-		die "mkfs.xfs or mkfs.ext4 is required to create the dedicated volumeStore loop mount"
-	fi
-	sudo_ mkdir -p "$mp"
-	sudo_ mount -o loop,noatime "$VOLUME_STORE_LOOP_FILE" "$mp" \
-		|| die "mount $VOLUME_STORE_LOOP_FILE at $mp failed"
-}
-
-# Dedicated loop filesystem for Tier 1 posix hostPath volumeStore so
-# CheckVolumeStoreMount sees an isolated mountpoint (st_dev != parent.st_dev,
-# mountinfo root == "/", and st_dev != stateRoot.st_dev). Skips when an
-# operator-managed mount (nfs4/juicefs/cephfs/dedicated disk) already exists.
-volume_store_posix_up() {
-	[[ "$VOLUME_STORE" == "1" ]] || return 0
-	[[ -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
-	if findmnt --mountpoint "$VOLUME_STORE_HOST_PATH" >/dev/null 2>&1; then
-		log "volumeStore host mount already active at $VOLUME_STORE_HOST_PATH ($(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null || echo unknown))"
-		return 0
-	fi
-	if [[ "$VOLUME_STORE_DRIVER" != "posix" && "$VOLUME_STORE_DRIVER" != "auto" ]]; then
-		die "VOLUME_STORE_DRIVER=$VOLUME_STORE_DRIVER requires an already-mounted filesystem at $VOLUME_STORE_HOST_PATH"
-	fi
-	volume_store_create_loop_fs "$VOLUME_STORE_HOST_PATH"
-	pass "volumeStore dedicated loop mount ready at $VOLUME_STORE_HOST_PATH ($(findmnt -no FSTYPE --mountpoint "$VOLUME_STORE_HOST_PATH" 2>/dev/null || echo loop), $VOLUME_STORE_LOOP_SIZE)"
-}
-
-volume_store_posix_down() {
-	if volume_store_is_loop_mount "$VOLUME_STORE_HOST_PATH"; then
-		log "unmounting dedicated volumeStore loop mount $VOLUME_STORE_HOST_PATH"
-		sudo_ umount "$VOLUME_STORE_HOST_PATH"
-	fi
-	rm -f "$VOLUME_STORE_LOOP_FILE"
-}
-
-volume_store_nfs4_has_bin() {
-	local name="$1"
-	command -v "$name" >/dev/null 2>&1 || [[ -x "/sbin/$name" || -x "/usr/sbin/$name" ]]
-}
-
-volume_store_nfs4_ensure_tools() {
-	if volume_store_nfs4_has_bin exportfs && volume_store_nfs4_has_bin mount.nfs4; then
-		return 0
-	fi
-	[[ "$SKIP_TOOL_INSTALL" != "1" ]] \
-		|| die "exportfs/mount.nfs4 missing and SKIP_TOOL_INSTALL=1; install nfs-kernel-server+nfs-common or nfs-utils"
-	log "installing NFSv4 server/client packages for self-hosted Tier 2 volumeStore"
-	if command -v apt-get >/dev/null 2>&1; then
-		sudo_ apt-get update -qq >/dev/null 2>&1 || true
-		sudo_ env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nfs-kernel-server nfs-common >/dev/null \
-			|| die "failed to install nfs-kernel-server nfs-common"
-	elif command -v dnf >/dev/null 2>&1; then
-		sudo_ dnf install -y -q nfs-utils >/dev/null || die "failed to install nfs-utils"
-	elif command -v yum >/dev/null 2>&1; then
-		sudo_ yum install -y -q nfs-utils >/dev/null || die "failed to install nfs-utils"
-	else
-		die "no supported package manager (apt-get/dnf/yum) to install NFSv4 server/client tools"
-	fi
-	volume_store_nfs4_has_bin exportfs && volume_store_nfs4_has_bin mount.nfs4 \
-		|| die "exportfs/mount.nfs4 still missing after package installation"
-}
-
-volume_store_nfs4_detect_service() {
-	command -v systemctl >/dev/null 2>&1 || return 1
-	local svc
-	for svc in nfs-kernel-server nfs-server; do
-		if systemctl list-unit-files "${svc}.service" 2>/dev/null | grep -Fq "${svc}.service"; then
-			printf '%s' "$svc"
-			return 0
-		fi
-	done
-	return 1
-}
-
-volume_store_nfs4_roles() {
-	if [[ "$KIND_SINGLE" == "1" ]]; then
-		printf 'control-plane\n'
-	else
-		printf 'control-plane\nworker\n'
-	fi
-}
-
-volume_store_nfs4_node_host_root() { # <role>
-	printf '%s/%s' "${VOLUME_STORE_HOST_PATH%/}" "$1"
-}
-
-volume_store_nfs4_node_mountpoint() { # <role>
-	printf '%s/%s/%s' "${VOLUME_STORE_HOST_PATH%/}" "$1" "$(effective_volume_store_mount_leaf)"
-}
-
-volume_store_nfs4_ensure_rshared_root() { # <role>
-	local host_root
-	host_root="$(volume_store_nfs4_node_host_root "$1")"
-	sudo_ mkdir -p "$host_root"
-	if ! findmnt --mountpoint "$host_root" >/dev/null 2>&1; then
-		sudo_ mount --bind "$host_root" "$host_root" \
-			|| die "self-bind mount failed on $host_root"
-		# Detach from the parent mount's shared peer group before creating a
-		# fresh rshared peer group; otherwise a mount under $host_root reflects
-		# back onto the parent mount and creates duplicate stacked mounts.
-		# Only run on initial creation so Kind's existing rslave link stays intact.
-		sudo_ mount --make-private "$host_root" \
-			|| die "mount --make-private failed on $host_root"
-		sudo_ mount --make-rshared "$host_root" \
-			|| die "mount --make-rshared failed on $host_root"
-	fi
-}
-
-volume_store_nfs4_unmount_node() { # <role>
-	local mp attempt=0
-	mp="$(volume_store_nfs4_node_mountpoint "$1")"
-	while findmnt --mountpoint "$mp" >/dev/null 2>&1 && (( attempt < 5 )); do
-		sudo_ umount "$mp" 2>/dev/null || sudo_ umount -l "$mp" 2>/dev/null || break
-		attempt=$((attempt + 1))
-	done
-}
-
-volume_store_nfs4_mount_node() { # <role> <vers> [extra_opts]
-	local role="$1" vers="$2" extra="${3:-}" is_secondary="0" fstype="nfs4" opts mp
-	[[ "$role" == "worker" ]] && is_secondary="1"
-	[[ "$vers" == "3" ]] && fstype="nfs"
-	volume_store_nfs4_ensure_rshared_root "$role"
-	volume_store_nfs4_unmount_node "$role"
-	mp="$(volume_store_nfs4_node_mountpoint "$role")"
-	sudo_ mkdir -p "$mp"
-	opts="$(volume_store_nfs4_mount_opts "$vers" "$is_secondary" "$extra")"
-	sudo_ mount -t "$fstype" -o "$opts" "127.0.0.1:${VOLUME_STORE_NFS_EXPORT_PATH}" "$mp" \
-		|| die "mount -t $fstype -o $opts 127.0.0.1:${VOLUME_STORE_NFS_EXPORT_PATH} $mp failed"
-	local got_fs got_opts
-	got_fs="$(findmnt -no FSTYPE --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
-	got_opts="$(findmnt -no OPTIONS --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
-	log "nfs4 mount ($role): $mp fstype=$got_fs opts=$got_opts"
-	if [[ "$vers" != "3" ]]; then
-		[[ "$got_fs" == "nfs4" ]] || die "expected fstype=nfs4 at $mp, got '$got_fs'"
-		[[ ",$got_opts," == *",vers=${vers},"* ]] \
-			|| die "expected vers=${vers} at $mp, got '$got_opts'"
-	fi
-}
-
-volume_store_nfs4_service_up() {
-	sudo_ modprobe nfsd 2>/dev/null || true
-	sudo_ mkdir -p "$(dirname "$VOLUME_STORE_NFS_EXPORTS_FILE")"
-	volume_store_nfs4_exports_line | sudo_ tee "$VOLUME_STORE_NFS_EXPORTS_FILE" >/dev/null
-
-	local nfs_svc started_nfs="0" started_rpcbind="0"
-	nfs_svc="$(volume_store_nfs4_detect_service)" \
-		|| die "could not find nfs-kernel-server or nfs-server systemd service"
-	if systemctl list-unit-files rpcbind.service 2>/dev/null | grep -Fq rpcbind.service; then
-		if ! systemctl is-active --quiet rpcbind.service; then
-			sudo_ systemctl start rpcbind.service || true
-			started_rpcbind="1"
-		fi
-	fi
-	if ! systemctl is-active --quiet "${nfs_svc}.service"; then
-		sudo_ systemctl start "${nfs_svc}.service" \
-			|| die "failed to start ${nfs_svc}.service"
-		started_nfs="1"
-	fi
-	mkdir -p "$WORK"
-	printf 'nfs_service=%s\nstarted_nfs=%s\nstarted_rpcbind=%s\n' \
-		"$nfs_svc" "$started_nfs" "$started_rpcbind" > "$VOLUME_STORE_NFS_STATE_FILE"
-	sudo_ exportfs -ra || die "exportfs -ra failed"
-	local attempt
-	for attempt in $(seq 1 30); do
-		if (exec 3<>/dev/tcp/127.0.0.1/2049) 2>/dev/null; then
-			exec 3>&- 3<&- 2>/dev/null || true
-			break
-		fi
-		sleep 0.5
-	done
-	(exec 3<>/dev/tcp/127.0.0.1/2049) 2>/dev/null \
-		|| die "NFS server did not listen on 127.0.0.1:2049"
-	exec 3>&- 3<&- 2>/dev/null || true
-	sudo_ exportfs -v | grep -Fq "$VOLUME_STORE_NFS_EXPORT_PATH" \
-		|| die "exportfs did not expose $VOLUME_STORE_NFS_EXPORT_PATH"
-	if [[ -r /proc/fs/nfsd/versions ]]; then
-		log "nfsd supported versions: $(tr -s ' ' < /proc/fs/nfsd/versions)"
-	fi
-}
-
-volume_store_nfs4_up() {
-	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
-	if volume_store_has_external_nfs4_mount; then
-		log "volumeStore external nfs4 mount already active at $VOLUME_STORE_HOST_PATH"
-		return 0
-	fi
-	volume_store_nfs4_ensure_tools
-	if ! volume_store_is_loop_mount "$VOLUME_STORE_NFS_EXPORT_PATH"; then
-		volume_store_create_loop_fs "$VOLUME_STORE_NFS_EXPORT_PATH"
-	fi
-	sudo_ chmod 0755 "$VOLUME_STORE_NFS_EXPORT_PATH"
-	volume_store_nfs4_service_up
-	local role
-	while IFS= read -r role; do
-		volume_store_nfs4_mount_node "$role" "$VOLUME_STORE_NFS_VERS"
-	done < <(volume_store_nfs4_roles)
-	if [[ "$KIND_SINGLE" != "1" ]]; then
-		local cp_dev worker_dev
-		cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
-		worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
-		[[ "$cp_dev" != "$worker_dev" ]] \
-			|| die "expected distinct st_dev across control-plane ($cp_dev) and worker ($worker_dev) with -o nosharecache"
-		log "nfs4 nosharecache verified: control-plane st_dev=$cp_dev != worker st_dev=$worker_dev"
-	fi
-	pass "volumeStore self-hosted nfs4 (vers=$VOLUME_STORE_NFS_VERS) ready (single-host loopback; multi-host hard-panic grace periods require two hosts)"
-}
-
-volume_store_nfs4_down() {
-	local role host_root
-	for role in control-plane worker; do
-		volume_store_nfs4_unmount_node "$role"
-		host_root="$(volume_store_nfs4_node_host_root "$role")"
-		if findmnt --mountpoint "$host_root" >/dev/null 2>&1; then
-			log "unmounting volumeStore per-node root $host_root"
-			sudo_ umount "$host_root" 2>/dev/null || sudo_ umount -l "$host_root" 2>/dev/null || true
-		fi
-	done
-	if [[ -f "$VOLUME_STORE_NFS_EXPORTS_FILE" ]]; then
-		log "removing self-hosted NFS export $VOLUME_STORE_NFS_EXPORTS_FILE"
-		sudo_ rm -f "$VOLUME_STORE_NFS_EXPORTS_FILE"
-		if volume_store_nfs4_has_bin exportfs; then
-			sudo_ exportfs -ra 2>/dev/null || true
-		fi
-	fi
-	if [[ -f "$VOLUME_STORE_NFS_STATE_FILE" ]]; then
-		local nfs_svc started_nfs started_rpcbind
-		nfs_svc="$(sed -n 's/^nfs_service=//p' "$VOLUME_STORE_NFS_STATE_FILE")"
-		started_nfs="$(sed -n 's/^started_nfs=//p' "$VOLUME_STORE_NFS_STATE_FILE")"
-		started_rpcbind="$(sed -n 's/^started_rpcbind=//p' "$VOLUME_STORE_NFS_STATE_FILE")"
-		if [[ "$started_nfs" == "1" && -n "$nfs_svc" ]]; then
-			log "stopping ${nfs_svc}.service started by fast-sandbox-env"
-			sudo_ systemctl stop "${nfs_svc}.service" 2>/dev/null || true
-		fi
-		if [[ "$started_rpcbind" == "1" ]]; then
-			sudo_ systemctl stop rpcbind.service 2>/dev/null || true
-		fi
-		rm -f "$VOLUME_STORE_NFS_STATE_FILE"
-	fi
-	if volume_store_is_loop_mount "$VOLUME_STORE_NFS_EXPORT_PATH"; then
-		log "unmounting NFS backing loop filesystem $VOLUME_STORE_NFS_EXPORT_PATH"
-		sudo_ umount "$VOLUME_STORE_NFS_EXPORT_PATH" 2>/dev/null || sudo_ umount -l "$VOLUME_STORE_NFS_EXPORT_PATH" 2>/dev/null || true
-	fi
-	rm -f "$VOLUME_STORE_LOOP_FILE"
-}
-
-volume_store_juicefs_ensure_bin() {
-	if [[ -n "$VOLUME_STORE_JFS_BIN" ]]; then
-		[[ -x "$VOLUME_STORE_JFS_BIN" ]] || die "VOLUME_STORE_JFS_BIN=$VOLUME_STORE_JFS_BIN is not executable"
-		return 0
-	fi
-	if command -v juicefs >/dev/null 2>&1; then
-		VOLUME_STORE_JFS_BIN="$(command -v juicefs)"
-		return 0
-	fi
-	local cached="$WORK/tools/bin/juicefs"
-	if [[ -x "$cached" ]]; then
-		VOLUME_STORE_JFS_BIN="$cached"
-		return 0
-	fi
-	[[ "$SKIP_TOOL_INSTALL" != "1" ]] \
-		|| die "juicefs binary missing and SKIP_TOOL_INSTALL=1; install juicefs or set VOLUME_STORE_JFS_BIN"
-	local arch tmp_dir url
-	case "$(uname -m)" in
-		x86_64|amd64) arch="amd64" ;;
-		aarch64|arm64) arch="arm64" ;;
-		*) die "unsupported host architecture $(uname -m) for automatic JuiceFS CE download" ;;
-	esac
-	url="https://github.com/juicedata/juicefs/releases/download/v${VOLUME_STORE_JFS_VERSION}/juicefs-${VOLUME_STORE_JFS_VERSION}-linux-${arch}.tar.gz"
-	log "downloading JuiceFS CE v${VOLUME_STORE_JFS_VERSION} (${arch}) -> $cached"
-	mkdir -p "$WORK/tools/bin"
-	tmp_dir="$(mktemp -d)"
-	curl -fL --retry 3 -o "$tmp_dir/jfs.tgz" "$url" \
-		|| { rm -rf "$tmp_dir"; die "failed to download JuiceFS CE from $url (pre-install juicefs or set VOLUME_STORE_JFS_BIN)"; }
-	tar -xzf "$tmp_dir/jfs.tgz" -C "$tmp_dir" juicefs \
-		|| { rm -rf "$tmp_dir"; die "failed to extract juicefs from $url"; }
-	install -m 0755 "$tmp_dir/juicefs" "$cached"
-	rm -rf "$tmp_dir"
-	VOLUME_STORE_JFS_BIN="$cached"
-	log "juicefs ready: $("$VOLUME_STORE_JFS_BIN" --version 2>&1 | head -n1)"
-}
-
-volume_store_juicefs_ensure_fuse() {
-	sudo_ modprobe fuse 2>/dev/null || true
-	[[ -c /dev/fuse ]] || die "/dev/fuse is unavailable on the host (required for JuiceFS FUSE)"
-	if command -v fusermount >/dev/null 2>&1 || command -v fusermount3 >/dev/null 2>&1; then
-		return 0
-	fi
-	if [[ "$SKIP_TOOL_INSTALL" == "1" ]]; then
-		return 0
-	fi
-	log "installing FUSE userspace utilities for self-hosted Tier 3 JuiceFS"
-	if command -v apt-get >/dev/null 2>&1; then
-		sudo_ apt-get update -qq >/dev/null 2>&1 || true
-		sudo_ env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 >/dev/null 2>&1 \
-			|| sudo_ env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse >/dev/null 2>&1 || true
-	elif command -v dnf >/dev/null 2>&1; then
-		sudo_ dnf install -y -q fuse3 >/dev/null 2>&1 || sudo_ dnf install -y -q fuse >/dev/null 2>&1 || true
-	elif command -v yum >/dev/null 2>&1; then
-		sudo_ yum install -y -q fuse >/dev/null 2>&1 || true
-	fi
-}
-
-volume_store_juicefs_prepare_roots() {
-	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
-	if volume_store_has_external_juicefs_mount; then
-		log "volumeStore external juicefs mount already active at $VOLUME_STORE_HOST_PATH"
-		return 0
-	fi
-	volume_store_juicefs_ensure_bin
-	volume_store_juicefs_ensure_fuse
-	local role mp
-	while IFS= read -r role; do
-		volume_store_nfs4_ensure_rshared_root "$role"
-		mp="$(volume_store_nfs4_node_mountpoint "$role")"
-		sudo_ mkdir -p "$mp"
-	done < <(volume_store_nfs4_roles)
-	log "volumeStore per-node rshared roots prepared for self-hosted JuiceFS (will mount after RustFS)"
-}
-
-volume_store_juicefs_unmount_node() { # <role>
-	local role="$1" mp attempt=0
-	mp="$(volume_store_nfs4_node_mountpoint "$role")"
-	if findmnt --mountpoint "$mp" >/dev/null 2>&1; then
-		while findmnt --mountpoint "$mp" >/dev/null 2>&1 && (( attempt < 5 )); do
-			sudo_ umount "$mp" 2>/dev/null || sudo_ umount -l "$mp" 2>/dev/null || true
-			sleep 0.2
-			attempt=$((attempt + 1))
-		done
-	fi
-	sudo_ pkill -f "juicefs mount.*${mp}" 2>/dev/null || true
-}
-
-volume_store_juicefs_mount_node() { # <role> [open_cache=0] [writeback=0]
-	local role="$1" open_cache="${2:-0}" writeback="${3:-0}" mp cache_dir log_file
-	local -a args=()
-	volume_store_juicefs_ensure_bin
-	volume_store_nfs4_ensure_rshared_root "$role"
-	volume_store_juicefs_unmount_node "$role"
-	mp="$(volume_store_nfs4_node_mountpoint "$role")"
-	cache_dir="${VOLUME_STORE_JFS_CACHE_ROOT%/}/${role}"
-	log_file="$LOGS_DIR/juicefs-${role}.log"
-	mkdir -p "$LOGS_DIR" "$cache_dir"
-	sudo_ mkdir -p "$mp"
-	mapfile -t args < <(volume_store_juicefs_mount_args "$cache_dir" "$open_cache" "$writeback" "$log_file")
-	sudo_ env HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= \
-		"$VOLUME_STORE_JFS_BIN" mount -d "${args[@]}" "$VOLUME_STORE_JFS_META_URL" "$mp" \
-		|| die "juicefs mount ($role, open_cache=$open_cache, writeback=$writeback) failed at $mp (see $log_file)"
-	local attempt got_fs=""
-	for attempt in $(seq 1 30); do
-		got_fs="$(findmnt -no FSTYPE --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
-		if [[ "$got_fs" == fuse.juicefs* && -r "$mp/.config" ]]; then
-			break
-		fi
-		sleep 0.2
-	done
-	[[ "$got_fs" == fuse.juicefs* && -r "$mp/.config" ]] \
-		|| die "juicefs mount ($role) at $mp did not become ready (fstype='$got_fs', see $log_file)"
-	log "juicefs mount ($role): $mp fstype=$got_fs cache=$cache_dir open_cache=$open_cache writeback=$writeback"
-}
-
-volume_store_juicefs_up() {
-	volume_store_juicefs_is_self_hosted || return 0
-	volume_store_juicefs_ensure_bin
-	volume_store_juicefs_ensure_fuse
-
-	ensure_image "$REDIS_IMAGE"
-	docker rm -f "$VOLUME_STORE_JFS_REDIS_CONTAINER" >/dev/null 2>&1 || true
-	docker run -d --name "$VOLUME_STORE_JFS_REDIS_CONTAINER" \
-		-p "127.0.0.1:${VOLUME_STORE_JFS_REDIS_PORT}:6379" \
-		"$REDIS_IMAGE" redis-server --appendonly yes --save "" >/dev/null \
-		|| die "failed to start JuiceFS Redis on 127.0.0.1:${VOLUME_STORE_JFS_REDIS_PORT}"
-	local attempt
-	for attempt in $(seq 1 30); do
-		if docker exec "$VOLUME_STORE_JFS_REDIS_CONTAINER" redis-cli ping 2>/dev/null | grep -qx PONG; then
-			break
-		fi
-		sleep 0.2
-	done
-	docker exec "$VOLUME_STORE_JFS_REDIS_CONTAINER" redis-cli ping 2>/dev/null | grep -qx PONG \
-		|| die "JuiceFS Redis did not become ready"
-
-	rc mb --ignore-existing "chain/$VOLUME_STORE_JFS_BUCKET" >/dev/null \
-		|| rc mb "chain/$VOLUME_STORE_JFS_BUCKET" >/dev/null \
-		|| die "failed to create RustFS bucket $VOLUME_STORE_JFS_BUCKET for JuiceFS"
-
-	local s3_bucket="http://127.0.0.1:${RUSTFS_PORT}/${VOLUME_STORE_JFS_BUCKET}"
-	env HTTP_PROXY= HTTPS_PROXY= ALL_PROXY= http_proxy= https_proxy= all_proxy= \
-		ACCESS_KEY="$RUSTFS_AK" SECRET_KEY="$RUSTFS_SK" \
-		"$VOLUME_STORE_JFS_BIN" format \
-		--storage minio \
-		--bucket "$s3_bucket" \
-		--access-key "$RUSTFS_AK" \
-		--secret-key "$RUSTFS_SK" \
-		--block-size "$VOLUME_STORE_JFS_BLOCK_SIZE_KIB" \
-		--compress lz4 \
-		"$VOLUME_STORE_JFS_META_URL" "$VOLUME_STORE_JFS_VOL_NAME" >/dev/null 2>&1 \
-		|| die "juicefs format failed against $VOLUME_STORE_JFS_META_URL and $s3_bucket"
-	log "formatted JuiceFS CE ($VOLUME_STORE_JFS_VOL_NAME, block-size=${VOLUME_STORE_JFS_BLOCK_SIZE_KIB}KiB, meta=$VOLUME_STORE_JFS_META_URL, s3=$s3_bucket)"
-
-	sudo_ rm -rf "$VOLUME_STORE_JFS_CACHE_ROOT"
-	local role
-	while IFS= read -r role; do
-		volume_store_juicefs_mount_node "$role" "0" "0"
-	done < <(volume_store_nfs4_roles)
-
-	if [[ "$KIND_SINGLE" != "1" ]]; then
-		local cp_dev worker_dev
-		cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
-		worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
-		[[ "$cp_dev" != "$worker_dev" ]] \
-			|| die "expected distinct st_dev across control-plane ($cp_dev) and worker ($worker_dev) JuiceFS mounts"
-		log "juicefs dual-instance isolation verified: control-plane st_dev=$cp_dev != worker st_dev=$worker_dev"
-	fi
-	pass "volumeStore self-hosted dual-instance JuiceFS CE ready (writeback=false, open-cache=0)"
-}
-
-volume_store_juicefs_down() {
-	local role host_root
-	for role in control-plane worker; do
-		volume_store_juicefs_unmount_node "$role"
-		host_root="$(volume_store_nfs4_node_host_root "$role")"
-		if findmnt --mountpoint "$host_root" >/dev/null 2>&1; then
-			log "unmounting volumeStore per-node root $host_root"
-			sudo_ umount "$host_root" 2>/dev/null || sudo_ umount -l "$host_root" 2>/dev/null || true
-		fi
-	done
-	if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -Fxq "$VOLUME_STORE_JFS_REDIS_CONTAINER"; then
-		log "removing self-hosted JuiceFS Redis container $VOLUME_STORE_JFS_REDIS_CONTAINER"
-		docker rm -f "$VOLUME_STORE_JFS_REDIS_CONTAINER" >/dev/null 2>&1 || true
-	fi
-	sudo_ rm -rf "$VOLUME_STORE_JFS_CACHE_ROOT"
-}
-
-volume_store_up() {
-	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 0
-	if volume_store_nfs4_is_self_hosted; then
-		volume_store_nfs4_up
-	elif volume_store_juicefs_is_self_hosted; then
-		volume_store_juicefs_prepare_roots
-	else
-		volume_store_posix_up
-	fi
-}
-
-volume_store_down() {
-	volume_store_juicefs_down
-	volume_store_nfs4_down
-	volume_store_posix_down
-}
-
 # --- stage: kind cluster
 
 render_kind_config() { # > $GEN_DIR/kind-cluster.yaml
@@ -2099,6 +1411,8 @@ resolve_rustfs_endpoint() {
 		-e http_proxy= -e https_proxy= -e all_proxy= \
 		-v "$RC_CONFIG_DIR:/config" "$RC_IMAGE" ls "kind-rustfs/$RUSTFS_BUCKET" >/dev/null 2>&1 \
 		|| die "RustFS authenticated bucket access failed from the kind network at $RUSTFS_ENDPOINT"
+	mkdir -p "$WORK"
+	printf '%s\n' "$RUSTFS_ENDPOINT" > "$WORK/rustfs-endpoint"
 	pass "RustFS reachable from the kind network"
 }
 
@@ -2510,23 +1824,17 @@ CNF
 		--dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
 
-control_plane_up() {
-	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
-	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
-	apply_ns "$NS"
-	fastpath_tls_up
-	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
-		--set fastSandbox.callerAuth.enabled=true
-	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
+apply_fast_sandbox_chart() {
 	# Keep poolSizeGB=2 in sync with the disk=2Gi template builds below.
 	local -a volume_store_helm_args=()
 	if [[ "$VOLUME_STORE" == "1" ]]; then
-		local vs_mount_path
+		local vs_mount_path vs_runtime_driver
 		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_runtime_driver="$(effective_volume_store_runtime_driver)"
 		volume_store_helm_args=(
 			--set runtime.volumeStore.enabled=true
 			--set runtime.volumeStore.mountPath="$vs_mount_path"
-			--set runtime.volumeStore.driver="$VOLUME_STORE_DRIVER"
+			--set runtime.volumeStore.driver="$vs_runtime_driver"
 			--set runtime.volumeStore.existingClaim="$VOLUME_STORE_EXISTING_CLAIM"
 			--set "runtime.volumeStore.seedSizes={$VOLUME_STORE_SEED_SIZES}"
 		)
@@ -2565,6 +1873,17 @@ control_plane_up() {
 		--set runtime.resources.ublkd.requests.memory=128Mi \
 		"${volume_store_helm_args[@]}"
 	kubectl apply -f "$GEN_DIR/fast-sandbox.yaml" >/dev/null
+}
+
+control_plane_up() {
+	# Charts are the source of truth (CRDs + RBAC + control plane), replacing
+	# the fast-sandbox checkout's kustomize applies and env-owned node manifests.
+	apply_ns "$NS"
+	fastpath_tls_up
+	helm_render fsb-base "$OSB_ROOT/manifests/charts/base" "$NS" "$GEN_DIR/fsb-base.yaml" \
+		--set fastSandbox.callerAuth.enabled=true
+	kubectl apply -f "$GEN_DIR/fsb-base.yaml" >/dev/null
+	apply_fast_sandbox_chart
 	local image
 	for image in "$IMG_CONTROLLER" "$IMG_FASTLET" "$IMG_FASTLET_PROXY" \
 		"$IMG_JANITOR" "$IMG_RUNTIME" "$IMG_EGRESS"; do
@@ -2656,13 +1975,14 @@ runtime_up() {
 		fi
 	done
 	if [[ "$VOLUME_STORE" == "1" ]]; then
-		local vs_mount_path vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
+		local vs_mount_path vs_active_driver vs_per_node="0" vs_self_hosted_nfs4="0" vs_self_hosted_juicefs="0"
 		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_active_driver="$(effective_volume_store_runtime_driver)"
 		volume_store_uses_per_node_mounts && vs_per_node="1"
 		volume_store_nfs4_is_self_hosted && vs_self_hosted_nfs4="1"
 		volume_store_juicefs_is_self_hosted && vs_self_hosted_juicefs="1"
-		printf 'driver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\nperNode=%s\nselfHostedNfs4=%s\nselfHostedJuicefs=%s\n' \
-			"$VOLUME_STORE_DRIVER" "$(effective_volume_store_delivery_mode)" \
+		printf 'driver=%s\nactiveDriver=%s\ndelivery=%s\nmountPath=%s\nhostPath=%s\nexistingClaim=%s\nperNode=%s\nselfHostedNfs4=%s\nselfHostedJuicefs=%s\n' \
+			"$VOLUME_STORE_DRIVER" "$vs_active_driver" "$(effective_volume_store_delivery_mode)" \
 			"$vs_mount_path" "$VOLUME_STORE_HOST_PATH" \
 			"$VOLUME_STORE_EXISTING_CLAIM" "$vs_per_node" "$vs_self_hosted_nfs4" "$vs_self_hosted_juicefs" > "$WORK/volume-store"
 	else
@@ -3602,11 +2922,12 @@ VOLUMES
 	# and volume-store-ready nodeSelector on fastlet Pods. When VOLUME_STORE=0,
 	# drop all markers so default pool renders stay byte-identical.
 	if [[ "$VOLUME_STORE" == "1" ]]; then
-		local vs_delivery vs_mount_path vs_env vs_mounts vs_volumes vs_selector
+		local vs_delivery vs_mount_path vs_runtime_driver vs_env vs_mounts vs_volumes vs_selector
 		vs_delivery="$(effective_volume_store_delivery_mode)"
 		vs_mount_path="$(effective_volume_store_mount_path)"
+		vs_runtime_driver="$(effective_volume_store_runtime_driver)"
 		vs_env="$(printf '        - name: FAST_SANDBOX_VOLUME_MOUNT_PATH\n          value: "%s"\n        - name: FAST_SANDBOX_VOLUME_DRIVER\n          value: "%s"\n        - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE\n          value: "%s"' \
-			"$vs_mount_path" "$VOLUME_STORE_DRIVER" "$vs_delivery")"
+			"$vs_mount_path" "$vs_runtime_driver" "$vs_delivery")"
 		if [[ "$vs_delivery" == "csi-pvc" ]]; then
 			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"' "$vs_mount_path")"
 			vs_volumes="$(printf '      - name: volume-store\n        persistentVolumeClaim:\n          claimName: "%s"' "$VOLUME_STORE_EXISTING_CLAIM")"
@@ -6007,6 +5328,10 @@ volumes_e2e() {
 		export OPENSANDBOX_TEST_FSB_VOLUME_STORE_PATH="$e2fsck_store_path"
 	fi
 
+	if [[ "$vs_driver" == "all" ]]; then
+		run_volumes_e2e_all_matrix "$native_template_id" "$oci_template_id" "$multinode"
+		return 0
+	fi
 	if [[ "$vs_self_hosted_nfs4" == "1" ]]; then
 		run_volumes_e2e_nfs4_matrix "$native_template_id" "$oci_template_id" "$multinode"
 		return 0
@@ -6019,215 +5344,6 @@ volumes_e2e() {
 	log "sdk e2e (volumes): native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID backend=$OPENSANDBOX_TEST_FSB_VOLUME_BACKEND multinode=$multinode -> tests/python/tests/test_fsb_volumes_e2e.py"
 	cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
 	uv run pytest tests/test_fsb_volumes_e2e.py
-}
-
-volume_store_nfs4_pool_teardown_for_remount() {
-	if kubectl -n "$RESOURCE_NS" get sandboxpool "$POOL_NAME" >/dev/null 2>&1; then
-		kubectl -n "$RESOURCE_NS" delete sandboxpool "$POOL_NAME" --wait=true --timeout=180s >/dev/null
-	fi
-	wait_for "fastlet pods terminated before NFS remount" 120 bash -c \
-		"[[ -z \"\$(kubectl -n '$RESOURCE_NS' get pods -l 'app=sandbox-fastlet,fast-sandbox.io/pool=$POOL_NAME' -o name 2>/dev/null)\" ]]"
-}
-
-volume_store_nfs4_restart_runtime_node() { # <node>
-	local node="$1" old_pod new_pod
-	old_pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
-		--field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
-	if [[ -n "$old_pod" ]]; then
-		kubectl -n "$NS" delete pod "$old_pod" --wait=true --timeout=120s >/dev/null
-	fi
-	wait_for "new firecracker-runtime pod scheduled on $node" 90 bash -c \
-		"p=\$(kubectl -n '$NS' get pods -l component=firecracker-runtime --field-selector 'spec.nodeName=$node' -o jsonpath='{.items[0].metadata.name}' 2>/dev/null); [[ -n \"\$p\" && \"\$p\" != '$old_pod' ]]"
-	new_pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
-		--field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}')"
-	wait_for "firecracker-runtime pod $new_pod Ready" 120 \
-		kubectl -n "$NS" wait --for=condition=Ready "pod/$new_pod" --timeout=10s
-}
-
-volume_store_nfs4_switch_version() { # <vers>
-	local vers="$1" role node
-	log "nfs4: switching self-hosted mounts to vers=$vers across all nodes"
-	volume_store_nfs4_pool_teardown_for_remount
-	if [[ -d "$VOLUME_STORE_NFS_EXPORT_PATH/claims" ]]; then
-		log "nfs4: clearing previous version claims under $VOLUME_STORE_NFS_EXPORT_PATH/claims"
-		sudo_ find "$VOLUME_STORE_NFS_EXPORT_PATH/claims" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-		sudo_ fstrim "$VOLUME_STORE_NFS_EXPORT_PATH" 2>/dev/null || true
-	fi
-	while IFS= read -r role; do
-		volume_store_nfs4_mount_node "$role" "$vers"
-	done < <(volume_store_nfs4_roles)
-	if [[ "$KIND_SINGLE" != "1" ]]; then
-		local cp_dev worker_dev
-		cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
-		worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
-		[[ "$cp_dev" != "$worker_dev" ]] \
-			|| die "expected distinct st_dev on vers=$vers across control-plane ($cp_dev) and worker ($worker_dev)"
-	fi
-	for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
-		volume_store_nfs4_restart_runtime_node "$node"
-	done
-	runtime_up
-	pool_up
-	pass "nfs4 mounts switched to vers=$vers and all nodes volume-store-ready=true"
-}
-
-volume_store_nfs4_negative_case() { # <role> <node> <label> <vers> <extra_opts> <expected_reason>
-	local role="$1" node="$2" label="$3" vers="$4" extra="$5" expected_reason="$6"
-	log "nfs4 negative admission check ($label): mounting on $role ($node) expecting $expected_reason"
-	volume_store_nfs4_mount_node "$role" "$vers" "$extra"
-	volume_store_nfs4_restart_runtime_node "$node"
-	local pod logs
-	pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
-		--field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}')"
-	wait_for "firecracker-agent degraded log ($expected_reason) on $node" 90 bash -c \
-		"kubectl -n '$NS' exec '$pod' -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -Fq 'reason=$expected_reason'"
-	logs="$(kubectl -n "$NS" exec "$pod" -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
-	log "nfs4 negative admission ($label) agent log: $logs"
-	wait_for "node $node withdraws $VOLUME_STORE_READY_LABEL" 30 bash -c \
-		"! kubectl get node '$node' -o json 2>/dev/null | jq -e --arg vs '$VOLUME_STORE_READY_LABEL' '(.metadata.labels[\$vs] == \"true\")' >/dev/null"
-	pass "nfs4 negative admission ($label): rejected fail-closed ($expected_reason) and $VOLUME_STORE_READY_LABEL not published"
-}
-
-verify_volume_store_nfs4_negative_admission() {
-	local target_role="worker" target_node=""
-	if [[ "$KIND_SINGLE" == "1" ]]; then
-		target_role="control-plane"
-		target_node="${KIND_CLUSTER}-control-plane"
-	else
-		target_node="${KIND_CLUSTER}-worker"
-	fi
-	log "nfs4 negative admission suite on $target_node (role=$target_role)"
-	volume_store_nfs4_pool_teardown_for_remount
-	volume_store_nfs4_negative_case "$target_role" "$target_node" "vers=3" "3" "" "NFSVersionUnsupported"
-	volume_store_nfs4_negative_case "$target_role" "$target_node" "nocto" "4.0" "nocto" "NFSNoctoRejected"
-
-	# Linux NFSv4 kernels (including 6.6+) may coerce local_lock=all to
-	# local_lock=none at mount time because NFSv4 enforces native protocol locks.
-	# Probe the actual mountinfo options: verify NFSLocalLockRejected when the
-	# kernel honors local_lock=all, or record kernel-enforced local_lock=none.
-	local probe_mp probe_opts
-	probe_mp="$(volume_store_nfs4_node_mountpoint "$target_role")"
-	volume_store_nfs4_mount_node "$target_role" "4.0" "local_lock=all"
-	probe_opts="$(findmnt -no OPTIONS --mountpoint "$probe_mp" 2>/dev/null | tail -n 1 || true)"
-	if [[ ",$probe_opts," == *",local_lock=none,"* ]]; then
-		log "nfs4 negative admission (local_lock=all): host kernel coerced local_lock=all to local_lock=none on nfs4 (remote locking enforced by kernel); skipping runtime NFSLocalLockRejected check"
-	else
-		volume_store_nfs4_negative_case "$target_role" "$target_node" "local_lock=all" "4.0" "local_lock=all" "NFSLocalLockRejected"
-	fi
-
-	# Restore healthy NFSv4 mount + pool so downstream workflow steps see a healthy stack.
-	log "nfs4 negative admission: restoring valid vers=$VOLUME_STORE_NFS_VERS mount on $target_node"
-	volume_store_nfs4_mount_node "$target_role" "$VOLUME_STORE_NFS_VERS"
-	volume_store_nfs4_restart_runtime_node "$target_node"
-	wait_for "node $target_node recovers $VOLUME_STORE_READY_LABEL=true" 120 \
-		runtime_node_volume_store_ready "$target_node"
-	pool_up
-	pass "nfs4 negative admission suite passed (vers=3, nocto, local_lock=all) and cluster restored"
-}
-
-run_volumes_e2e_nfs4_matrix() { # <native_tpl> <oci_tpl> <multinode>
-	local native_template_id="$1" oci_template_id="$2" multinode="$3"
-	local -a versions=()
-	local raw v current_opts
-	IFS=',' read -ra raw <<<"$VOLUME_STORE_NFS_VERSIONS"
-	for v in "${raw[@]}"; do
-		v="$(printf '%s' "$v" | tr -d '[:space:]')"
-		[[ -n "$v" ]] && versions+=("$v")
-	done
-	if [[ "$VOLUME_STORE_NFS_TRY_42" == "1" && -r /proc/fs/nfsd/versions ]] \
-		&& grep -Fq '+4.2' /proc/fs/nfsd/versions; then
-		if [[ " ${versions[*]} " != *" 4.2 "* ]]; then
-			versions+=("4.2")
-		fi
-	fi
-	log "nfs4 E2E version matrix: ${versions[*]} (native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID multinode=$multinode)"
-
-	for v in "${versions[@]}"; do
-		current_opts="$(findmnt -no OPTIONS --mountpoint "$(volume_store_nfs4_node_mountpoint control-plane)" 2>/dev/null | tail -n 1 || true)"
-		if [[ ",$current_opts," != *",vers=${v},"* ]]; then
-			volume_store_nfs4_switch_version "$v"
-		fi
-		log "sdk e2e (volumes, nfs4 vers=$v): -> tests/python/tests/test_fsb_volumes_e2e.py"
-		(
-			cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
-			uv run pytest tests/test_fsb_volumes_e2e.py
-		)
-		pass "nfs4 vers=$v full volumes E2E passed"
-	done
-
-	verify_volume_store_nfs4_negative_admission
-}
-
-volume_store_juicefs_negative_mount_case() { # <role> <node> <label> <open_cache> <writeback> <expected_reason>
-	local role="$1" node="$2" label="$3" open_cache="$4" writeback="$5" expected_reason="$6"
-	log "juicefs negative admission check ($label): mounting on $role ($node) expecting $expected_reason"
-	volume_store_juicefs_mount_node "$role" "$open_cache" "$writeback"
-	volume_store_nfs4_restart_runtime_node "$node"
-	local pod logs
-	pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
-		--field-selector "spec.nodeName=$node" -o jsonpath='{.items[0].metadata.name}')"
-	wait_for "firecracker-agent degraded log ($expected_reason) on $node" 90 bash -c \
-		"kubectl -n '$NS' exec '$pod' -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -Fq 'reason=$expected_reason'"
-	logs="$(kubectl -n "$NS" exec "$pod" -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
-	log "juicefs negative admission ($label) agent log: $logs"
-	wait_for "node $node withdraws $VOLUME_STORE_READY_LABEL" 30 bash -c \
-		"! kubectl get node '$node' -o json 2>/dev/null | jq -e --arg vs '$VOLUME_STORE_READY_LABEL' '(.metadata.labels[\$vs] == \"true\")' >/dev/null"
-	pass "juicefs negative admission ($label): rejected fail-closed ($expected_reason) and $VOLUME_STORE_READY_LABEL not published"
-}
-
-verify_volume_store_juicefs_negative_admission() {
-	local target_role="worker" target_node=""
-	if [[ "$KIND_SINGLE" == "1" ]]; then
-		target_role="control-plane"
-		target_node="${KIND_CLUSTER}-control-plane"
-	else
-		target_node="${KIND_CLUSTER}-worker"
-	fi
-	log "juicefs negative admission suite on $target_node (role=$target_role)"
-	volume_store_nfs4_pool_teardown_for_remount
-
-	volume_store_juicefs_negative_mount_case "$target_role" "$target_node" "writeback=true" "0" "1" "JuiceFSWritebackEnabled"
-	volume_store_juicefs_negative_mount_case "$target_role" "$target_node" "open-cache=5" "5" "0" "JuiceFSOpenCacheEnabled"
-
-	# Restore valid JuiceFS mount before testing deliveryMode=csi-pvc on FUSE_SUPER_MAGIC.
-	log "juicefs negative admission (csi-pvc): restoring valid mount on $target_role and setting FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc"
-	volume_store_juicefs_mount_node "$target_role" "0" "0"
-	kubectl -n "$NS" set env daemonset/firecracker-runtime -c firecracker-agent \
-		FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc >/dev/null
-	wait_for "firecracker-runtime DaemonSet rolled out with csi-pvc" 180 \
-		kubectl -n "$NS" rollout status daemonset/firecracker-runtime --timeout=15s
-	local pod logs
-	pod="$(kubectl -n "$NS" get pods -l component=firecracker-runtime \
-		--field-selector "spec.nodeName=$target_node" -o jsonpath='{.items[0].metadata.name}')"
-	wait_for "firecracker-agent degraded log (FUSEOverCSIPVCRejected) on $target_node" 90 bash -c \
-		"kubectl -n '$NS' exec '$pod' -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -Fq 'reason=FUSEOverCSIPVCRejected'"
-	logs="$(kubectl -n "$NS" exec "$pod" -c firecracker-agent -- sh -c 'cat /var/log/fast-sandbox/* 2>/dev/null' | grep -F 'volume store readiness check degraded' | tail -n 3 || true)"
-	log "juicefs negative admission (csi-pvc) agent log: $logs"
-	wait_for "node $target_node withdraws $VOLUME_STORE_READY_LABEL" 30 bash -c \
-		"! kubectl get node '$target_node' -o json 2>/dev/null | jq -e --arg vs '$VOLUME_STORE_READY_LABEL' '(.metadata.labels[\$vs] == \"true\")' >/dev/null"
-	pass "juicefs negative admission (csi-pvc): rejected fail-closed (FUSEOverCSIPVCRejected) and $VOLUME_STORE_READY_LABEL not published"
-
-	# Restore deliveryMode=hostpath + pool so downstream workflow steps see a healthy stack.
-	log "juicefs negative admission: restoring FAST_SANDBOX_VOLUME_DELIVERY_MODE=hostpath on firecracker-runtime"
-	kubectl -n "$NS" set env daemonset/firecracker-runtime -c firecracker-agent \
-		FAST_SANDBOX_VOLUME_DELIVERY_MODE=hostpath >/dev/null
-	wait_for "firecracker-runtime DaemonSet restored to hostpath" 180 \
-		kubectl -n "$NS" rollout status daemonset/firecracker-runtime --timeout=15s
-	runtime_up
-	pool_up
-	pass "juicefs negative admission suite passed (writeback, open-cache>0, csi-pvc) and cluster restored"
-}
-
-run_volumes_e2e_juicefs() { # <native_tpl> <oci_tpl> <multinode>
-	local native_template_id="$1" oci_template_id="$2" multinode="$3"
-	log "sdk e2e (volumes, juicefs dual-instance): native=$native_template_id overlaybd=${oci_template_id:-disabled} legacy=$LEGACY_MMIO_TEMPLATE_ID multinode=$multinode -> tests/python/tests/test_fsb_volumes_e2e.py"
-	(
-		cd "$OSB_ROOT/tests/python" || die "tests/python not found under $OSB_ROOT"
-		uv run pytest tests/test_fsb_volumes_e2e.py
-	)
-	pass "juicefs dual-instance full volumes E2E passed"
-
-	verify_volume_store_juicefs_negative_admission
 }
 
 # --- verify actions (native / overlaybd) --------------------------------------
@@ -6919,7 +6035,7 @@ down() {
 	rm -rf "$GEN_DIR" "$FSB_GEN_DIR"
 	# A stale profile marker would let idle-e2e or volumes-e2e run against a
 	# stack whose Redis/sweeper or volumeStore are gone.
-	rm -f "$WORK/idle-pause" "$WORK/volume-store"
+	rm -f "$WORK/idle-pause" "$WORK/volume-store" "$WORK/rustfs-endpoint"
 	# Same stale-marker risk: sdk-e2e, idle-e2e, volumes-e2e, hardening, and
 	# verify-resourceaware read template ID caches under $WORK that only stay
 	# valid for the cluster that built them.
