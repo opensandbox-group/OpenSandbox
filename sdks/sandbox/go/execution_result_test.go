@@ -35,6 +35,21 @@ func TestProcessStreamEvent_ExecdResultShape(t *testing.T) {
 			want: map[string]string{"text": "x", "text/plain": "x", "application/json": `{"a":1}`},
 		},
 		{
+			name: "null MIME value",
+			data: `{"type":"result","results":{"text":"None","application/json":null},"timestamp":5}`,
+			want: map[string]string{"text": "None", "text/plain": "None", "application/json": "null"},
+		},
+		{
+			name: "empty string MIME value",
+			data: `{"type":"result","results":{"application/json":""},"timestamp":6}`,
+			want: map[string]string{"application/json": ""},
+		},
+		{
+			name: "quoted null MIME value",
+			data: `{"type":"result","results":{"application/json":"null"},"timestamp":7}`,
+			want: map[string]string{"application/json": "null"},
+		},
+		{
 			name: "text/plain wins over text",
 			data: `{"type":"result","results":{"text/plain":"4","text":"other"},"timestamp":4}`,
 			want: map[string]string{"text/plain": "4", "text": "other"},
