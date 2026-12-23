@@ -40,6 +40,8 @@ func (s *IsolationSession) Info() *IsolatedSessionInfo { return s.info }
 func (s *IsolationSession) Files() *ExecdClient { return s.files }
 
 // Run executes code in this isolated session.
+// If the stream ends normally without a completion or execution error event,
+// it returns the result collected so far and [ErrIncompleteCommand].
 func (s *IsolationSession) Run(ctx context.Context, req IsolatedRunRequest, handlers *ExecutionHandlers) (*Execution, error) {
 	if s.sandbox.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
@@ -48,6 +50,9 @@ func (s *IsolationSession) Run(ctx context.Context, req IsolatedRunRequest, hand
 	err := s.sandbox.execd.IsolatedRun(ctx, s.info.SessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
+	if isIncompleteCommandStream(exec, err) {
+		err = ErrIncompleteCommand
+	}
 	return exec, err
 }
 
