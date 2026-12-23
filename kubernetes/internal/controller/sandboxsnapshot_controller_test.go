@@ -779,7 +779,8 @@ func TestSandboxSnapshotHandlePending_UsesSourcePodContainersWhenTemplateMissing
 
 func TestFindPodForSandboxRequiresCurrentDedicatedPodOwner(t *testing.T) {
 	env := &envtest.Environment{
-		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
 	}
 	cfg, err := env.Start()
 	require.NoError(t, err)
@@ -836,6 +837,8 @@ func TestFindPodForSandboxRequiresCurrentDedicatedPodOwner(t *testing.T) {
 	require.NoError(t, client.Create(context.Background(), bs))
 	oldPod.OwnerReferences[0].Name = bs.Name
 	require.NoError(t, client.Create(context.Background(), oldPod))
+	oldPod.Status.Phase = corev1.PodRunning
+	require.NoError(t, client.Status().Update(context.Background(), oldPod))
 	r := &SandboxSnapshotReconciler{Client: client, APIReader: client, Scheme: scheme}
 	found, err := r.findPodForSandbox(context.Background(), bs, bs.Namespace)
 	require.NoError(t, err)
