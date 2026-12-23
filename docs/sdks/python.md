@@ -215,6 +215,18 @@ user_files = sandbox.files_with_identity(1001, 1001)
 
 *(For HTTP status and `Content-Range` metadata on partial downloads, check `isinstance(sandbox.files, DownloadFilesystem)` and call `read_bytes_detailed(..., range_header="bytes=0-1023")`.)*
 
+To follow changes under a directory, check `isinstance(sandbox.files, WatchFilesystem)` (`WatchFilesystemSync` for `SandboxSync`) and call `watch`. The first event is `init`, once the watch is live; after an `overflow`, some events were lost, so rescan. The watch is not resumed once it ends: an `error` event raises `SandboxException` with code `FILESYSTEM_WATCH_FAILED`, and a cut-off stream (a lost connection, for example) raises one with code `FILESYSTEM_WATCH_INTERRUPTED`. Close the watch from the task that reads it; to stop it from elsewhere, cancel that task.
+
+```python
+from opensandbox.services import WatchFilesystem
+
+files = sandbox.files
+assert isinstance(files, WatchFilesystem)
+async with files.watch("/workspace", recursive=True) as events:
+    async for event in events:
+        print(event.type, event.path, event.new_path)
+```
+
 ### Administration & Metrics (`SandboxManager`)
 
 ```python
@@ -243,6 +255,8 @@ async with await SandboxManager.create(connection_config=config) as manager:
 | Build & manage Fast Sandbox templates | `manager.create_template`, `get_template`, `list_templates`, `delete_template` | [OCI Templates](/guides/oci-templates) |
 | Create from `Succeeded` template | `Sandbox.create_from_template(template_id, timeout=..., connection_config=config)` | — |
 | Update or delete metadata (`None` deletes) | `sandbox.patch_metadata({"team": "ai", "old": None})` | [Configuration](/getting-started/configuration#updating-kubernetes-pod-labels-from-metadata) |
+
+Optional `env` on `create_from_template` requires `extensions={"bootstrap.execd.runtime-init": "enable"}` and applies to new standard commands and bash/PTY sessions without restarting the prewarmed entrypoint; enabling `bootstrap.execd.runtime-init` requires a pool with `runtime-init` support. See [per-create environment variables](/guides/oci-templates#per-create-environment-variables) for prerequisites.
 
 ```python
 import asyncio

@@ -87,7 +87,7 @@ class ActivityProber:
         client: Optional[httpx.AsyncClient] = None,
     ) -> None:
         self._endpoint_builder = endpoint_builder
-        self._client = client or httpx.AsyncClient()
+        self._client = client or httpx.AsyncClient(trust_env=False)
 
     async def probe(self, candidate: SandboxCandidate) -> ProbeVerdict:
         """Probe one candidate; never raises (every failure is a verdict).

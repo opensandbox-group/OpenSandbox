@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING, Dict, Optional
 
 from fastapi import HTTPException, status
@@ -24,7 +25,12 @@ from opensandbox_server.constants import (
     RENEW_EXTEND_MIN_SECONDS,
 )
 from opensandbox_server.extensions.codec import access_renew_extend_seconds_from_lifecycle
-from opensandbox_server.extensions.keys import ACCESS_RENEW_EXTEND_SECONDS_KEY
+from opensandbox_server.extensions.keys import (
+    ACCESS_RENEW_EXTEND_SECONDS_KEY,
+    ANNOTATION_METADATA_PREFIX,
+    BOOTSTRAP_EXECD_RUNTIME_INIT_KEY,
+    EXTENSIONS_ANNOTATION_PREFIX,
+)
 from opensandbox_server.services.constants import SandboxErrorCodes
 
 if TYPE_CHECKING:
@@ -36,11 +42,9 @@ logger = logging.getLogger(__name__)
 ACCESS_RENEW_EXTEND_SECONDS_MIN = RENEW_EXTEND_MIN_SECONDS
 ACCESS_RENEW_EXTEND_SECONDS_MAX = RENEW_EXTEND_MAX_SECONDS
 
-_LEGACY_RENEW_KEY_DEPRECATION = (
-    'extensions["%s"] is deprecated: use lifecycle.renewalPolicy.extendSeconds '
-    "instead. The extensions key stays supported throughout 1.x and is "
-    "removed in 2.0."
-)
+_ANNOTATION_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?$")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_ANNOTATION_NAME_PREFIX = ANNOTATION_METADATA_PREFIX.partition("/")[2]
 
 _access_renew_deprecation_logged = False
 
@@ -51,7 +55,11 @@ def _warn_access_renew_deprecation() -> None:
     if _access_renew_deprecation_logged:
         return
     _access_renew_deprecation_logged = True
-    logger.warning(_LEGACY_RENEW_KEY_DEPRECATION, ACCESS_RENEW_EXTEND_SECONDS_KEY)
+    logger.warning(
+        f'extensions["{ACCESS_RENEW_EXTEND_SECONDS_KEY}"] is deprecated: use '
+        "lifecycle.renewalPolicy.extendSeconds instead. The extensions key stays "
+        "supported throughout 1.x and is removed in 2.0."
+    )
 
 
 # TODO(2.0): remove with the legacy request entry (#2289).
@@ -96,9 +104,7 @@ def _validate_access_renew_extend_seconds(extensions: Dict[str, str]) -> None:
                 ),
             },
         )
-    try:
-        n = int(s)
-    except ValueError:
+    if not _ASCII_DIGITS_RE.fullmatch(s):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
@@ -109,7 +115,21 @@ def _validate_access_renew_extend_seconds(extensions: Dict[str, str]) -> None:
                     "Prefer lifecycle.renewalPolicy."
                 ),
             },
-        ) from None
+        )
+    try:
+        n = int(s)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f'Invalid extensions["{key}"]: must be between {ACCESS_RENEW_EXTEND_SECONDS_MIN} and '
+                    f"{ACCESS_RENEW_EXTEND_SECONDS_MAX} seconds (5 minutes to 24 hours inclusive). "
+                    "Prefer lifecycle.renewalPolicy."
+                ),
+            },
+        ) from exc
     if n < ACCESS_RENEW_EXTEND_SECONDS_MIN or n > ACCESS_RENEW_EXTEND_SECONDS_MAX:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -122,6 +142,26 @@ def _validate_access_renew_extend_seconds(extensions: Dict[str, str]) -> None:
                 ),
             },
         )
+
+
+def _validate_annotation_extension_keys(extensions: Dict[str, str]) -> None:
+    for key in extensions:
+        if not key.startswith(EXTENSIONS_ANNOTATION_PREFIX):
+            continue
+        suffix = key[len(EXTENSIONS_ANNOTATION_PREFIX):]
+        annotation_name = _ANNOTATION_NAME_PREFIX + suffix
+        if not suffix or len(annotation_name) > 63 or not _ANNOTATION_NAME_RE.fullmatch(annotation_name):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Invalid extension key {key!r}: '{EXTENSIONS_ANNOTATION_PREFIX}<name>' "
+                        "must produce a valid Kubernetes annotation name (<= 63 chars, "
+                        "alphanumeric start/end with '-', '_', '.')."
+                    ),
+                },
+            )
 
 
 def validate_extensions(extensions: Optional[Dict[str, str]]) -> None:
@@ -138,6 +178,42 @@ def validate_extensions(extensions: Optional[Dict[str, str]]) -> None:
         return
 
     _validate_access_renew_extend_seconds(extensions)
+    _validate_annotation_extension_keys(extensions)
+
+
+def validate_runtime_init_extension(
+    extensions: Optional[Dict[str, str]],
+    *,
+    template_id: Optional[str] = None,
+    snapshot_id: Optional[str] = None,
+) -> None:
+    """Validate ``extensions["bootstrap.execd.runtime-init"]`` value and target source."""
+    if not extensions or BOOTSTRAP_EXECD_RUNTIME_INIT_KEY not in extensions:
+        return
+    raw = extensions[BOOTSTRAP_EXECD_RUNTIME_INIT_KEY]
+    if raw != "enable":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f'Invalid extensions["{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY}"]: '
+                    "must be 'enable'."
+                ),
+            },
+        )
+    has_source = bool((template_id or "").strip()) or bool((snapshot_id or "").strip())
+    if not has_source:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f'extensions["{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY}"] '
+                    "is only supported for templateId and snapshotId creates."
+                ),
+            },
+        )
 
 
 def validate_renew_policy_conflict(
@@ -164,8 +240,11 @@ def validate_renew_policy_conflict(
     raw = extensions.get(ACCESS_RENEW_EXTEND_SECONDS_KEY)
     if raw is None or not str(raw).strip():
         return
+    raw_str = str(raw).strip()
+    if not _ASCII_DIGITS_RE.fullmatch(raw_str):
+        return
     try:
-        legacy = int(str(raw).strip())
+        legacy = int(raw_str)
     except ValueError:
         return
     if legacy != declared:

@@ -57,7 +57,9 @@ class SandboxImageAuth(BaseModel):
     """
 
     username: str = Field(description="Registry username")
-    password: str = Field(description="Registry password or access token")
+    password: str = Field(
+        description="Registry password or access token", repr=False
+    )
 
     @field_validator("username")
     @classmethod
@@ -666,6 +668,18 @@ class CredentialMutationSet(BaseModel):
     replace: list[Credential | dict[str, object]] | None = None
     delete: list[str] | None = None
 
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_credentials(
+        cls, v: list[Credential | dict[str, object]] | None
+    ) -> list[Credential | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item if isinstance(item, Credential) else Credential.model_validate(item)
+            for item in v
+        ]
+
 
 class CredentialBindingMutationSet(BaseModel):
     """Atomic binding mutation set for Credential Vault patch."""
@@ -673,6 +687,20 @@ class CredentialBindingMutationSet(BaseModel):
     add: list[CredentialBinding | dict[str, object]] | None = None
     replace: list[CredentialBinding | dict[str, object]] | None = None
     delete: list[str] | None = None
+
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_bindings(
+        cls, v: list[CredentialBinding | dict[str, object]] | None
+    ) -> list[CredentialBinding | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item
+            if isinstance(item, CredentialBinding)
+            else CredentialBinding.model_validate(item)
+            for item in v
+        ]
 
 
 class CredentialVaultPatchRequest(BaseModel):
@@ -683,6 +711,24 @@ class CredentialVaultPatchRequest(BaseModel):
     bindings: CredentialBindingMutationSet | dict[str, object] | None = None
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("credentials", mode="after")
+    @classmethod
+    def _coerce_credential_mutations(
+        cls, v: CredentialMutationSet | dict[str, object] | None
+    ) -> CredentialMutationSet | None:
+        if v is None or isinstance(v, CredentialMutationSet):
+            return v
+        return CredentialMutationSet.model_validate(v)
+
+    @field_validator("bindings", mode="after")
+    @classmethod
+    def _coerce_binding_mutations(
+        cls, v: CredentialBindingMutationSet | dict[str, object] | None
+    ) -> CredentialBindingMutationSet | None:
+        if v is None or isinstance(v, CredentialBindingMutationSet):
+            return v
+        return CredentialBindingMutationSet.model_validate(v)
 
 
 
@@ -800,6 +846,7 @@ class OSSFS(BaseModel):
         default=None,
         alias="accessKeySecret",
         description="OSS access key secret for inline credentials mode.",
+        repr=False,
     )
     model_config = ConfigDict(populate_by_name=True)
 
@@ -1290,6 +1337,7 @@ class SandboxState:
         RUNNING (str): Sandbox is running and ready to accept requests.
         PAUSING (str): Sandbox is in the process of pausing.
         PAUSED (str): Sandbox has been paused while retaining its state.
+        RESUMING (str): Sandbox is being restored after a pause.
         STOPPING (str): Sandbox is being terminated.
         TERMINATED (str): Sandbox has been successfully terminated.
         FAILED (str): Sandbox encountered a critical error.
@@ -1299,16 +1347,18 @@ class SandboxState:
         - Pending -> Running: After creation completes.
         - Running -> Pausing: When pause is requested.
         - Pausing -> Paused: After pause operation completes.
-        - Paused -> Running: When resume is requested.
+        - Paused -> Resuming: When resume is requested.
+        - Resuming -> Running: When resume completes.
         - Running/Paused -> Stopping: When kill is requested or TTL expires.
         - Stopping -> Terminated: After kill/timeout operation completes.
-        - Pending/Running/Paused -> Failed: On critical error.
+        - Pending/Running/Paused/Resuming -> Failed: On critical error.
     """
 
     PENDING = "Pending"
     RUNNING = "Running"
     PAUSING = "Pausing"
     PAUSED = "Paused"
+    RESUMING = "Resuming"
     STOPPING = "Stopping"
     TERMINATED = "Terminated"
     FAILED = "Failed"

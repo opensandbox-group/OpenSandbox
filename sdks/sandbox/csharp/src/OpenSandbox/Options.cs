@@ -156,11 +156,15 @@ public class SandboxCreateOptions
 /// Options for creating a new sandbox from a Succeeded fsb template.
 /// </summary>
 /// <remarks>
-/// Template mode fixes the workload shape on the server: the entrypoint, env,
-/// resources, volumes, platform and lifecycle of the sandbox come from the
-/// template's golden image and cannot be overridden here. Only metadata,
-/// network policy and extensions may accompany the template id, and the
-/// timeout is required.
+/// Template mode fixes the workload shape on the server: the entrypoint,
+/// resources, volumes, platform and lifecycle hooks come from the template's
+/// golden image and cannot be overridden here. Metadata, network policy,
+/// extensions, idle policy and env may accompany the template id, and the
+/// timeout is required. Without env or <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c>,
+/// template creates remain compatible with legacy pools. Passing env requires
+/// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c> on a runtime-init-capable
+/// pool; env applies only to new standard commands and bash/PTY sessions and does not
+/// restart the entrypoint.
 /// </remarks>
 public class SandboxCreateFromTemplateOptions
 {
@@ -189,6 +193,9 @@ public class SandboxCreateFromTemplateOptions
     /// Gets or sets the sandbox timeout in seconds. Required in template mode.
     /// </summary>
     public required int TimeoutSeconds { get; set; }
+
+    /// <summary>Env applies only to new commands/sessions without restarting the entrypoint.</summary>
+    public IReadOnlyDictionary<string, string>? Env { get; set; }
 
     /// <summary>
     /// Gets or sets the custom metadata tags.
@@ -239,6 +246,11 @@ public class SandboxCreateFromTemplateOptions
 public class SandboxConnectOptions
 {
     /// <summary>
+    /// Optional new Fast Sandbox lifetime in seconds. Only used by ResumeAsync.
+    /// </summary>
+    public int? TimeoutSeconds { get; set; }
+
+    /// <summary>
     /// Gets or sets the connection configuration.
     /// </summary>
     public ConnectionConfig? ConnectionConfig { get; set; }
@@ -286,6 +298,11 @@ public class SandboxConnectOptions
 /// </summary>
 public class SandboxResumeOptions
 {
+    /// <summary>
+    /// Optional new Fast Sandbox lifetime in seconds. Only used by ResumeAsync.
+    /// </summary>
+    public int? TimeoutSeconds { get; set; }
+
     /// <summary>
     /// Gets or sets whether to skip health checks after resuming.
     /// </summary>

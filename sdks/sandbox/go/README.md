@@ -2,10 +2,11 @@
 
 Go client library for the [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) API.
 
-Covers all three OpenAPI specs:
+Covers all four OpenAPI specs:
 - **Lifecycle** — Create, manage, and destroy sandbox instances
 - **Execd** — Execute commands, manage files, monitor metrics inside sandboxes
 - **Egress** — Inspect and mutate sandbox network policy at runtime
+- **Diagnostics** — Retrieve sandbox diagnostic context, events, and logs
 
 ## Installation
 
@@ -257,6 +258,8 @@ updated, err := egress.PatchPolicy(ctx, []opensandbox.NetworkRule{
 })
 ```
 
+For incremental updates, pass `opensandbox.PolicyMutationOptions{DropEstablished: true}` to `sandbox.PatchEgressRulesWithOptions` or `sandbox.DeleteEgressRulesWithOptions` to ask a `dns+nft` sidecar to close connections to newly forbidden destinations. Template-backed Fast Sandbox sandboxes ignore this option. The response reports the best-effort count in `DroppedEstablished`.
+
 ### Use Credential Vault
 
 Credential Vault injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through the sandbox helpers or `EgressClient`.
@@ -375,7 +378,7 @@ info, err := sbx.GetFileInfo(ctx, "/workspace/app.py")
 
 // Watch for changes. Events start with init, once the watch is live. After
 // an overflow some events were lost, so rescan. The watch is not resumed
-// once it ends.
+// once it ends; ErrWatchInterrupted means the stream was cut off.
 err = sbx.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: true},
     func(event opensandbox.FilesystemEvent) error {
         fmt.Println(event.Type, event.Path, event.NewPath)
@@ -500,7 +503,9 @@ Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
 | `DeleteTemplate(ctx, id)` | Delete a template |
 | `GetNetworkPolicy(ctx, sandboxID)` | Get the network policy of a sandbox |
 | `PatchNetworkPolicy(ctx, sandboxID, rules)` | Merge rules into a sandbox's network policy |
+| `PatchNetworkPolicyWithOptions(ctx, sandboxID, rules, opts)` | Merge rules with options such as `DropEstablished` |
 | `DeleteNetworkPolicyRules(ctx, sandboxID, targets)` | Remove rules from a sandbox's network policy |
+| `DeleteNetworkPolicyRulesWithOptions(ctx, sandboxID, targets, opts)` | Remove rules with options such as `DropEstablished` |
 
 ### SandboxManager
 
@@ -604,6 +609,9 @@ Created with `NewEgressClient(baseURL, authToken string, opts ...Option)`.
 |--------|-------------|
 | `GetPolicy(ctx)` | Get current egress policy |
 | `PatchPolicy(ctx, rules)` | Merge rules into current policy |
+| `PatchPolicyWithOptions(ctx, rules, opts)` | Merge rules into current policy with options such as `DropEstablished` |
+| `DeletePolicy(ctx, targets)` | Remove rules by target from current policy |
+| `DeletePolicyWithOptions(ctx, targets, opts)` | Remove rules by target with options such as `DropEstablished` |
 | `CreateCredentialVault(ctx, req)` | Create sandbox-local Credential Vault state |
 | `GetCredentialVault(ctx)` | Get sanitized Credential Vault state |
 | `PatchCredentialVault(ctx, req)` | Atomically mutate credentials and bindings |
@@ -679,7 +687,7 @@ client := opensandbox.NewExecdClient(url, token,
 )
 ```
 
-SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, DSA P >= 2048/Q >= 224, hash >= 224). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
+SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, Ed25519, hash >= 224; DSA keys are rejected). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
 
 ## Error Handling
 

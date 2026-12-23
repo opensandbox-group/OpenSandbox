@@ -22,7 +22,7 @@ from both API schemas and runtime-specific objects.
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -70,6 +70,9 @@ class SnapshotRestoreConfig:
     backend: str | None = None
     # Source sandbox's per-sandbox limits, replayed on restore.
     limits: dict[str, str] | None = None
+    # None denotes legacy/unknown configuration; {} is a captured empty env.
+    runtime_envs: dict[str, str] | None = None
+    execd_auth_enabled: bool = False
     # Persisted alongside captured source metadata while a submission can replay.
     create_source: SnapshotCreateSource | None = None
     # Published runtime manifest URI (immutable oci://...@sha256:... or native s3://...).
@@ -127,8 +130,8 @@ class SnapshotRecord:
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
     )
-    created_at: datetime = field(default_factory=datetime.utcnow)
-    updated_at: datetime = field(default_factory=datetime.utcnow)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 __all__ = [

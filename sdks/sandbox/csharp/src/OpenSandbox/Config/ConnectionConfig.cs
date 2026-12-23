@@ -247,15 +247,27 @@ public sealed class ConnectionConfig
         options ??= new ConnectionConfigOptions();
 
         var envDomain = Environment.GetEnvironmentVariable(Constants.EnvDomain);
+        if (string.IsNullOrWhiteSpace(envDomain))
+        {
+            envDomain = null;
+        }
         var envApiKey = Environment.GetEnvironmentVariable(Constants.EnvApiKey);
+        if (string.IsNullOrWhiteSpace(envApiKey))
+        {
+            envApiKey = null;
+        }
 
         var rawDomain = options.Domain ?? envDomain ?? "localhost:8080";
         var (protocol, domainBase) = NormalizeDomainBase(rawDomain);
 
-        Protocol = protocol ?? options.Protocol ?? ConnectionProtocol.Http;
+        Protocol = options.Protocol ?? protocol ?? ConnectionProtocol.Http;
         Domain = domainBase;
         ApiKey = options.ApiKey ?? envApiKey;
         RequestTimeoutSeconds = options.RequestTimeoutSeconds ?? Constants.DefaultRequestTimeoutSeconds;
+        if (RequestTimeoutSeconds <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(options), "RequestTimeoutSeconds must be positive.");
+        }
 #pragma warning disable CS0618 // Reading the deprecated option here is intentional.
         UseServerProxy = options.UseServerProxy ?? false;
 #pragma warning restore CS0618
@@ -283,10 +295,10 @@ public sealed class ConnectionConfig
         // Add API key header if not already present. HTTP header names are
         // case-insensitive, so any casing of the header set by the caller
         // suppresses the default; an explicit empty value is preserved.
-        if (!string.IsNullOrEmpty(ApiKey) &&
+        if (ApiKey is { Length: > 0 } apiKey &&
             !headers.Keys.Any(k => string.Equals(k, Constants.ApiKeyHeader, StringComparison.OrdinalIgnoreCase)))
         {
-            headers[Constants.ApiKeyHeader] = ApiKey;
+            headers[Constants.ApiKeyHeader] = apiKey;
         }
 
         Headers = headers;
@@ -352,13 +364,7 @@ public sealed class ConnectionConfig
 
         foreach (var header in Headers)
         {
-            if (!client.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value))
-            {
-                if (header.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue; // Content-Type is set per request
-                }
-            }
+            client.DefaultRequestHeaders.TryAddWithoutValidation(header.Key, header.Value);
         }
 
         ApplyClientIpDefaultHeader(client);

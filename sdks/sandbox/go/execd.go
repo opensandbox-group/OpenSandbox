@@ -154,8 +154,11 @@ func (e *ExecdClient) RunCommand(ctx context.Context, req RunCommandRequest, han
 		if err := handler(event); err != nil {
 			return err
 		}
+		if event.Event == "execution_complete" {
+			return complete
+		}
 		var payload struct{ Type string }
-		if json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete" {
+		if event.Event == "" && json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete" {
 			return complete
 		}
 		return nil
@@ -384,6 +387,7 @@ func (e *ExecdClient) UploadFiles(ctx context.Context, entries []UploadFileEntry
 	if resp.StatusCode >= 400 {
 		return handleError(resp)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 	return nil
 }
 
@@ -643,10 +647,14 @@ func (e *ExecdClient) DownloadFileResponse(ctx context.Context, remotePath strin
 // CreateDirectory creates a directory at the given path with the specified mode.
 // Parent directories are created as needed (like mkdir -p).
 // Mode is specified as octal digits in decimal form (e.g. 755 for rwxr-xr-x).
+// A zero mode is omitted so the server uses its default creation mode.
 // Use OctalMode() to convert Go os.FileMode to the expected format.
 func (e *ExecdClient) CreateDirectory(ctx context.Context, path string, mode int) error {
 	body := map[string]map[string]int{
-		path: {"mode": mode},
+		path: {},
+	}
+	if mode != 0 {
+		body[path]["mode"] = mode
 	}
 	return e.client.doRequest(ctx, http.MethodPost, "/directories", body, nil)
 }

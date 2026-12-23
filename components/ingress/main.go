@@ -71,6 +71,13 @@ func validateHTTPConnectionPool(maxIdleConns, maxIdleConnsPerHost int, idleConnT
 	return nil
 }
 
+func validateShutdownTimeout(shutdownTimeout time.Duration) error {
+	if shutdownTimeout <= 0 {
+		return errors.New("--shutdown-timeout must be positive")
+	}
+	return nil
+}
+
 func main() {
 	version.EchoVersion("OpenSandbox Ingress")
 	flag.InitFlags()
@@ -90,6 +97,9 @@ func main() {
 
 func run(logger slogger.Logger) error {
 	if err := validateHTTPConnectionPool(flag.HTTPMaxIdleConns, flag.HTTPMaxIdleConnsPerHost, flag.HTTPIdleConnTimeout); err != nil {
+		return err
+	}
+	if err := validateShutdownTimeout(flag.ShutdownTimeout); err != nil {
 		return err
 	}
 
@@ -194,7 +204,7 @@ func run(logger slogger.Logger) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("startup interrupted: %w", ctx.Err())
 	}
-	serveErr := runIngressServer(sigCtx, server, 15*time.Second)
+	serveErr := runIngressServer(sigCtx, server, flag.ShutdownTimeout, reverseProxy.Shutdown)
 	// Stop background workers before deferred Redis and OTel shutdowns run.
 	cancelBackground()
 	if serveErr != nil {
@@ -300,7 +310,7 @@ func newIngressServer(addr string, handler http.Handler, h2c bool) *http.Server 
 	}
 }
 
-func runIngressServer(sigCtx context.Context, server *http.Server, shutdownTimeout time.Duration) error {
+func runIngressServer(sigCtx context.Context, server *http.Server, shutdownTimeout time.Duration, onShutdown func(context.Context) error) error {
 	serveDone := make(chan struct{})
 	shutdownDone := make(chan error, 1)
 	go func() {
@@ -308,7 +318,22 @@ func runIngressServer(sigCtx context.Context, server *http.Server, shutdownTimeo
 		case <-sigCtx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 			defer cancel()
-			shutdownDone <- server.Shutdown(shutdownCtx)
+			var wg sync.WaitGroup
+			var httpErr, extraErr error
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				httpErr = server.Shutdown(shutdownCtx)
+			}()
+			if onShutdown != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					extraErr = onShutdown(shutdownCtx)
+				}()
+			}
+			wg.Wait()
+			shutdownDone <- errors.Join(httpErr, extraErr)
 		case <-serveDone:
 			close(shutdownDone)
 		}

@@ -470,18 +470,29 @@ class K8sClient:
         self,
         namespace: str,
         name: str,
-    ) -> None:
-        """Delete a PersistentVolumeClaim by name. 404 is swallowed."""
+        uid: Optional[str] = None,
+    ) -> bool:
+        """Delete a PersistentVolumeClaim by name.
+
+        Return True when the delete was accepted and False when the claim was
+        already gone (404). If ``uid`` is set, the API server rejects the
+        delete with 409 when the claim has a different UID.
+        """
         if self._write_limiter:
             self._write_limiter.acquire()
+        kwargs: Dict[str, Any] = {}
+        if uid:
+            kwargs["body"] = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
         try:
             self.get_core_v1_api().delete_namespaced_persistent_volume_claim(
                 name=name,
                 namespace=namespace,
+                **kwargs,
             )
+            return True
         except ApiException as e:
             if e.status == 404:
-                return
+                return False
             raise
 
     def patch_pvc(
@@ -542,25 +553,6 @@ class K8sClient:
         except ApiException as exc:
             if exc.status == 404:
                 return
-            raise
-
-    def upsert_secret(self, namespace: str, name: str, body: Any) -> Any:
-        """Replace an existing namespaced Secret, or create it on 404."""
-        if self._write_limiter:
-            self._write_limiter.acquire()
-        api = self.get_core_v1_api()
-        try:
-            return api.replace_namespaced_secret(
-                name=name,
-                namespace=namespace,
-                body=body,
-            )
-        except ApiException as exc:
-            if exc.status == 404:
-                return api.create_namespaced_secret(
-                    namespace=namespace,
-                    body=body,
-                )
             raise
 
 

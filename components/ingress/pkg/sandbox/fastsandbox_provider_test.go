@@ -222,6 +222,28 @@ func TestFastSandboxProviderInvalidateIfCurrentPreservesReplacement(t *testing.T
 	require.NotContains(t, provider.cache, target)
 }
 
+func TestFastSandboxProviderMarksCachedEndpointsFromCache(t *testing.T) {
+	resolver := &fakeFastPathResolver{now: time.Unix(2_000_000_000, 0)}
+	provider := NewFastSandboxProviderWithResolver(resolver, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return resolver.now }
+	target := EndpointTarget{Namespace: "tenant-a", SandboxID: "sandbox", Port: ExecdPort}
+
+	first, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.False(t, first.FromCache)
+	require.False(t, provider.cache[target].FromCache)
+
+	second, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.True(t, second.FromCache)
+	require.False(t, provider.cache[target].FromCache)
+
+	provider.InvalidateIfCurrent(target, *second)
+	third, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.False(t, third.FromCache)
+}
+
 func TestWaitForFastPathReady(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
