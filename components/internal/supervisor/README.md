@@ -40,6 +40,7 @@ ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
 | `--post-exit-timeout` | `30s` | Timeout for each post-exit hook execution. |
 | `--name` | _(basename of worker cmd)_ | Worker name shown in logs and events. |
 | `--log-level` | `info` | Supervisor diagnostic log level (`debug`\|`info`\|`warn`\|`error`). |
+| `--termination-log` | `/dev/termination-log` | Kubernetes termination message file. It is cleared before each attempt; on a fatal exit the supervisor writes its error there unless the last worker attempt already wrote a message. Empty disables; a missing file is never created. |
 
 ## Restart Behavior
 
@@ -57,7 +58,7 @@ Each delay is perturbed by ±`backoff-jitter` (default ±10%) to avoid thunderin
 
 A sliding-window counter tracks launches. If more than `burst-max` (default 10) launches occur within `burst-window` (default 5 min), the supervisor either:
 
-- **Exits non-zero** (`--on-burst-exit=true`, default) — surfacing the crashloop via Kubernetes pod status instead of silently retrying.
+- **Exits non-zero** (`--on-burst-exit=true`, default) — surfacing the crashloop via Kubernetes pod status instead of silently retrying. The burst error (budget and last exit code / signal / reason) goes to `--termination-log` when the last worker attempt left no message there, so it shows up in `state.terminated.message`.
 - **Continues retrying** (`--on-burst-exit=false`) — for environments without an outer restart supervisor.
 
 ## Lifecycle Hooks
@@ -159,4 +160,4 @@ defer cancel()
 err := supervisor.Run(ctx, spec)
 ```
 
-`Run` blocks until context cancellation or `ErrBurstExceeded`. Zero-valued fields receive sensible defaults (see Flags table above for values).
+`Run` blocks until context cancellation or an error wrapping `ErrBurstExceeded` (match it with `errors.Is`). Zero-valued fields receive sensible defaults (see Flags table above for values).

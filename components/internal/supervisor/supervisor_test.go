@@ -23,12 +23,15 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/alibaba/opensandbox/internal/terminationlog"
 )
 
 // The test binary re-execs itself to act as a fake child process. The mode
@@ -59,6 +62,15 @@ func TestMain(m *testing.M) {
 		signal.Ignore(syscall.SIGTERM)
 		time.Sleep(time.Hour)
 		os.Exit(99)
+	case "termlog-first-attempt":
+		// Only the first attempt leaves a termination message; later
+		// attempts die without one, like an OOM kill or a panic.
+		if _, err := os.Stat(os.Getenv("CHILD_MARKER")); err != nil {
+			_ = os.WriteFile(os.Getenv("CHILD_MARKER"), nil, 0o644)
+			_ = os.WriteFile(os.Getenv("CHILD_TERMLOG"), []byte("stale: first attempt"), 0o644)
+			os.Exit(1)
+		}
+		os.Exit(3)
 	case "write-stdout":
 		fmt.Println("hello from child")
 		os.Exit(0)
@@ -278,6 +290,9 @@ func TestRun_BurstExitTriggers(t *testing.T) {
 	if !errors.Is(err, ErrBurstExceeded) {
 		t.Fatalf("want ErrBurstExceeded, got %v", err)
 	}
+	if want := "(3 launches within 5s); last exit: code=1 reason=crashed"; !strings.Contains(err.Error(), want) {
+		t.Errorf("burst error %q should contain %q", err, want)
+	}
 	events := parseEvents(t, &buf)
 	if len(filterEvents(events, EventBurstExit)) != 1 {
 		t.Fatalf("expected 1 burst_exit event\nevents: %+v", events)
@@ -300,6 +315,9 @@ func TestRun_PreStartFailureCountsAsBurst(t *testing.T) {
 	if !errors.Is(err, ErrBurstExceeded) {
 		t.Fatalf("want ErrBurstExceeded, got %v", err)
 	}
+	if want := `last exit: pre-start hook failed: prestart hook "/bin/false"`; !strings.Contains(err.Error(), want) {
+		t.Errorf("burst error %q should contain %q", err, want)
+	}
 	events := parseEvents(t, &buf)
 	ps := filterEvents(events, EventPreStart)
 	if len(ps) < 2 {
@@ -312,6 +330,64 @@ func TestRun_PreStartFailureCountsAsBurst(t *testing.T) {
 	}
 	if got := filterEvents(events, EventStart); len(got) != 0 {
 		t.Errorf("expected zero start events, got %d", len(got))
+	}
+}
+
+func TestRun_LaunchFailureBurstErrorCarriesLaunchError(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd = "/nonexistent/opensandbox-supervisor-test-worker"
+	spec.BurstMax = 2
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(ctx, spec)
+	if !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+	if want := "last exit: launch failed: "; !strings.Contains(err.Error(), want) {
+		t.Errorf("burst error %q should contain %q", err, want)
+	}
+}
+
+func TestRun_ClearsStaleTerminationLogBeforeEachAttempt(t *testing.T) {
+	dir := t.TempDir()
+	termLog := filepath.Join(dir, "termination-log")
+	if err := os.WriteFile(termLog, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd("termlog-first-attempt",
+		"CHILD_MARKER="+filepath.Join(dir, "marker"), "CHILD_TERMLOG="+termLog)
+	spec.TerminationLog = termLog
+	spec.BurstMax = 3
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(ctx, spec)
+	if !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+	// cmd/supervisor writes the burst error only into an empty file.
+	if werr := terminationlog.WriteIfEmpty(termLog, err.Error()); werr != nil {
+		t.Fatal(werr)
+	}
+	got, rerr := os.ReadFile(termLog)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if string(got) != err.Error() {
+		t.Errorf("termination log = %q, want burst summary %q", got, err)
+	}
+	if !strings.Contains(string(got), "last exit: code=3 reason=crashed") {
+		t.Errorf("termination log %q should name the last attempt's exit", got)
 	}
 }
 

@@ -15,10 +15,13 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	"github.com/alibaba/opensandbox/internal/supervisor"
 )
 
 func TestSplitOnDoubleDash(t *testing.T) {
@@ -127,4 +130,45 @@ func TestEventLogDest(t *testing.T) {
 	if eventLogDest("/var/log/x.jsonl") != "/var/log/x.jsonl" {
 		t.Error("path label")
 	}
+}
+
+func TestWriteTerminationLog_PreservesWorkerMessage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "termination-log")
+	worker := "failed to load initial egress policy: invalid JSON"
+	if err := os.WriteFile(path, []byte(worker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTerminationLog(path, fmt.Errorf("%w; last exit: code=1 reason=crashed", supervisor.ErrBurstExceeded))
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != worker {
+		t.Errorf("termination log = %q, want worker message %q preserved", got, worker)
+	}
+}
+
+func TestWriteTerminationLog_WritesSummaryWhenEmpty(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "termination-log")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	burst := fmt.Errorf("%w (10 launches within 5m0s); last exit: code=-1 signal=killed reason=signaled", supervisor.ErrBurstExceeded)
+	writeTerminationLog(path, burst)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != burst.Error() {
+		t.Errorf("termination log = %q, want %q", got, burst.Error())
+	}
+}
+
+func TestWriteTerminationLog_MissingOrDisabledIsNoop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "termination-log")
+	writeTerminationLog(path, supervisor.ErrBurstExceeded)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("missing termination log must not be created, stat err = %v", err)
+	}
+	writeTerminationLog("", supervisor.ErrBurstExceeded)
 }

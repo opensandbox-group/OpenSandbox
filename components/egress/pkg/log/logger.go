@@ -16,13 +16,19 @@ package log
 
 import (
 	"context"
+	"fmt"
 	"os"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
+	"github.com/alibaba/opensandbox/internal/terminationlog"
 )
 
 // Logger is the package-global sink used by egress; WithLogger is called from main after OTel/fields setup.
 var Logger slogger.Logger = slogger.MustNew(slogger.Config{Level: "info"}).Named("opensandbox.egress")
+
+// terminationLogPath receives the Fatalf message so Kubernetes can surface it
+// in the container's terminated state; tests point it at a temp file.
+var terminationLogPath = terminationlog.DefaultPath
 
 // WithLogger installs the process-wide logger for the egress binary.
 func WithLogger(ctx context.Context, logger slogger.Logger) context.Context {
@@ -48,8 +54,11 @@ func Errorf(template string, args ...any) {
 	Logger.Errorf(template, args...)
 }
 
+// Fatalf logs the message, records it in the termination log (best-effort,
+// skipped when the file is missing or unwritable) and exits with status 1.
 func Fatalf(template string, args ...any) {
 	Logger.Errorf(template, args...)
 	_ = Logger.Sync()
+	_ = terminationlog.Write(terminationLogPath, fmt.Sprintf(template, args...))
 	os.Exit(1)
 }

@@ -36,6 +36,7 @@ import (
 
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/supervisor"
+	"github.com/alibaba/opensandbox/internal/terminationlog"
 	"github.com/alibaba/opensandbox/internal/version"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
@@ -65,6 +66,7 @@ func main() {
 		postTimeout   time.Duration
 		name          string
 		logLevel      string
+		termLog       string
 	)
 
 	fs := flag.NewFlagSet("opensandbox-supervisor", flag.ExitOnError)
@@ -83,6 +85,7 @@ func main() {
 	fs.DurationVar(&postTimeout, "post-exit-timeout", 30*time.Second, "Timeout for each post-exit hook.")
 	fs.StringVar(&name, "name", "", "Worker name shown in logs and events (default: basename of the worker cmd).")
 	fs.StringVar(&logLevel, "log-level", "info", "Supervisor diagnostic log level (debug|info|warn|error).")
+	fs.StringVar(&termLog, "termination-log", terminationlog.DefaultPath, "Kubernetes termination message file, cleared before each attempt, that receives the fatal exit reason unless the last worker attempt wrote one. Empty disables. Never created if missing.")
 
 	args := os.Args[1:]
 	workerArgs := splitOnDoubleDash(&args)
@@ -122,6 +125,7 @@ func main() {
 		PreStartTimeout: preTimeout,
 		PostExitTimeout: postTimeout,
 		EventLog:        eventWriter,
+		TerminationLog:  termLog,
 		Logger:          log,
 	}
 	if spec.Name == "" {
@@ -138,11 +142,20 @@ func main() {
 		os.Exit(0)
 	case errors.Is(err, supervisor.ErrBurstExceeded):
 		log.Errorf("supervisor: %v", err)
+		writeTerminationLog(termLog, err)
 		os.Exit(1)
 	default:
 		log.Errorf("supervisor: %v", err)
+		writeTerminationLog(termLog, err)
 		os.Exit(2)
 	}
+}
+
+// writeTerminationLog records the fatal supervisor error in the termination
+// message file on a best-effort basis. A message the worker already wrote
+// there is kept, since it names the root cause more precisely.
+func writeTerminationLog(path string, err error) {
+	_ = terminationlog.WriteIfEmpty(path, err.Error())
 }
 
 // splitOnDoubleDash takes everything after the first "--" as the worker

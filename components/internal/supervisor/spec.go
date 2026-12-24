@@ -109,6 +109,12 @@ type Spec struct {
 	WorkerStdout io.Writer
 	WorkerStderr io.Writer
 
+	// TerminationLog, when set, is the Kubernetes termination message file
+	// shared with the worker. It is cleared (never created) before each
+	// attempt so a message left there on burst exit comes from the last
+	// attempt rather than an earlier one. Empty disables.
+	TerminationLog string
+
 	// Logger receives free-form supervisor diagnostics. nil => a no-op logger.
 	Logger logger.Logger
 

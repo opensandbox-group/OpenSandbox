@@ -23,15 +23,19 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/alibaba/opensandbox/internal/terminationlog"
 )
 
-// ErrBurstExceeded is returned by Run when the crashloop budget is exhausted
-// and Spec.OnBurstExit is true.
+// ErrBurstExceeded is returned (wrapped, with the budget and last exit) by Run
+// when the crashloop budget is exhausted and Spec.OnBurstExit is true. Match it
+// with errors.Is.
 var ErrBurstExceeded = errors.New("supervisor: crashloop budget exceeded")
 
 // Run supervises the worker described by spec until ctx is cancelled or the
 // crashloop budget is exhausted. It returns ctx.Err() on graceful shutdown,
-// ErrBurstExceeded on burst exit, or a setup error if Spec is invalid.
+// an error wrapping ErrBurstExceeded on burst exit, or a setup error if Spec is
+// invalid.
 func Run(ctx context.Context, spec Spec) error {
 	if spec.Cmd == "" {
 		return errors.New("supervisor: Spec.Cmd is required")
@@ -45,6 +49,8 @@ func Run(ctx context.Context, spec Spec) error {
 		gen     uint64
 		attempt int
 		backoff time.Duration
+		// lastExit describes the most recent failed attempt for the burst error.
+		lastExit string
 	)
 
 	shutdown := func() error {
@@ -59,13 +65,16 @@ func Run(ctx context.Context, spec Spec) error {
 
 		attempt++
 		curGen := atomic.AddUint64(&gen, 1)
+		// Best-effort: a missing or unwritable file must not block the launch.
+		_ = terminationlog.Clear(spec.TerminationLog)
 
 		// Pre-start hooks. Failure aborts the launch, counts toward burst.
 		if hookErr := runHooks(ctx, spec.PreStart, spec.PreStartTimeout, spec.Env, ew, EventPreStart); hookErr != nil {
 			spec.Logger.Warnf("supervisor: pre-start hook failed: %v", hookErr)
 			starts.record()
+			lastExit = "pre-start hook failed: " + hookErr.Error()
 			if exitOnBurst(starts, spec, ew, attempt) {
-				return ErrBurstExceeded
+				return burstError(starts, spec, lastExit)
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
 			if backoff < 0 {
@@ -96,8 +105,9 @@ func Run(ctx context.Context, spec Spec) error {
 				Reason:  "launch_failed",
 				Error:   err.Error(),
 			})
+			lastExit = "launch failed: " + err.Error()
 			if exitOnBurst(starts, spec, ew, attempt) {
-				return ErrBurstExceeded
+				return burstError(starts, spec, lastExit)
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
 			if backoff < 0 {
@@ -138,6 +148,7 @@ func Run(ctx context.Context, spec Spec) error {
 			DurationMS: runDur.Milliseconds(),
 			Reason:     reason,
 		})
+		lastExit = describeExit(exitCode, sigName, reason)
 
 		// Stable: reset backoff if the worker stayed alive long enough.
 		if runDur >= spec.StableAfter {
@@ -175,7 +186,7 @@ func Run(ctx context.Context, spec Spec) error {
 		}
 
 		if exitOnBurst(starts, spec, ew, attempt) {
-			return ErrBurstExceeded
+			return burstError(starts, spec, lastExit)
 		}
 
 		backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
@@ -211,6 +222,21 @@ func exitOnBurst(b *burstTracker, spec Spec, ew *eventWriter, attempt int) bool 
 		Reason:   "crashloop budget exceeded",
 	})
 	return *spec.OnBurstExit
+}
+
+// burstError wraps ErrBurstExceeded with the budget and the last attempt's
+// outcome so the caller can surface an actionable exit reason.
+func burstError(b *burstTracker, spec Spec, lastExit string) error {
+	return fmt.Errorf("%w (%d launches within %s); last exit: %s",
+		ErrBurstExceeded, b.count(), spec.BurstWindow, lastExit)
+}
+
+// describeExit renders a worker exit in the same terms as the exit event.
+func describeExit(exitCode int, sigName, reason string) string {
+	if sigName != "" {
+		return fmt.Sprintf("code=%d signal=%s reason=%s", exitCode, sigName, reason)
+	}
+	return fmt.Sprintf("code=%d reason=%s", exitCode, reason)
 }
 
 // classifyExit extracts the worker's exit code and (if killed) the signal
