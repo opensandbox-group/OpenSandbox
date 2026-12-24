@@ -9,7 +9,7 @@ description: Operator guide for configuring experimental shared-filesystem virti
 Shared-filesystem `virtio-blk` volume storage on Fast Sandbox is **experimental**. Helm values (`runtime.volumeStore.*`), `SandboxPool` environment variables (`FAST_SANDBOX_VOLUME_*`), server settings (`template_pci_enabled`), and `Volume.pvc` semantics may change in future releases; pin chart and runtime image versions together.
 :::
 
-This guide explains how cluster administrators enable persistent `Volume.pvc` (`virtio-blk`) storage for [Fast Sandbox Volumes](/guides/fast-sandbox-volumes).
+This guide explains how cluster administrators enable persistent `Volume.pvc` (`virtio-blk`) storage for [Fast Sandbox Volumes](/guides/fast-sandbox-volumes). It requires **OpenSandbox `1.3.2-rc.2` or later across every component** — the `opensandbox-server` image, the `opensandbox` / `fast-sandbox` charts (CRDs, controller, runtime agent, janitor, and template builder), and `fsb-fastlet` (earlier releases such as `1.3.2-rc.1` do not support Fast Sandbox volumes).
 
 Fast Sandbox runtime containers consume the shared volume store as a **plain POSIX directory** — neither `firecracker-runtime` nor `fastlet` bundles storage vendor CLIs or cloud credentials. Enabling volumes spans four layers:
 
@@ -30,7 +30,7 @@ Select the backend profile and Kubernetes delivery mode matching your infrastruc
 | **Single-Node Local Disk** *(dev/CI only)* | `posix` *(or `auto`)* | Dedicated local filesystem mount (`hostPath`) | Isolated mountpoint (dedicated disk or loopback XFS/ext4) outside `runtime.stateRoot`, never a plain directory on the host root filesystem. |
 
 ::: warning Host `systemd` + Parent-Directory `hostPath` Required for FUSE (JuiceFS)
-Never deliver JuiceFS or any FUSE filesystem through a CSI `existingClaim` — restarting or upgrading a CSI `MountPod` severs active Firecracker microVM block handles (`ENOTCONN`), so the runtime rejects FUSE-over-CSI fail-closed. Mount JuiceFS on the host via `systemd` (`Before=kubelet.service`) under a **dedicated parent directory** outside `runtime.stateRoot` (default `/var/lib/fast-sandbox-volumes/store`), and bind-mount the **parent directory** (`/var/lib/fast-sandbox-volumes`) into `firecracker-runtime` and `fastlet` with `mountPropagation: HostToContainer`. Mounting the parent directory ensures Linux `rslave` propagation delivers host remounts into already-running Pods instead of leaving them stuck on a dead `ENOTCONN` superblock.
+Never deliver JuiceFS or any FUSE filesystem through a CSI `existingClaim` — restarting or upgrading a CSI `MountPod` severs active Firecracker microVM block handles (`ENOTCONN`), so the runtime rejects FUSE-over-CSI fail-closed. Mount JuiceFS on the host via `systemd` (`Before=kubelet.service`) under a **dedicated parent directory** outside `runtime.stateRoot` (default `/var/lib/fast-sandbox-volumes/store`), and bind-mount the **parent directory** (`/var/lib/fast-sandbox-volumes`) into `firecracker-runtime` and `fastlet` with `mountPropagation: HostToContainer`. Parent-directory `rslave` propagation delivers replacement mounts into running Pods so node readiness and subsequent volume opens recover automatically after a crash or hard restart; to upgrade the JuiceFS daemon without interrupting active microVM block I/O (`EIO`), use JuiceFS's seamless `/dev/fuse` FD-handoff reload rather than stopping and remounting underneath live writers.
 :::
 
 ::: code-group
@@ -89,7 +89,7 @@ spec:
 
 ## 2. Enable `runtime.volumeStore` in the Helm Chart
 
-Enable `runtime.volumeStore` on the [`fast-sandbox` chart](https://github.com/opensandbox-group/OpenSandbox/tree/main/manifests/charts/fast-sandbox) (or under `fast-sandbox:` in the `opensandbox` umbrella chart). No extra ClusterRole permissions are required:
+Enable `runtime.volumeStore` on the `1.3.2-rc.2`+ [`fast-sandbox` chart](https://github.com/opensandbox-group/OpenSandbox/tree/main/manifests/charts/fast-sandbox) (or under `fast-sandbox:` in the `opensandbox` umbrella chart), ensuring every component (`opensandbox-server`, `fsb-controller`, `fsb-firecracker-runtime`, `fsb-janitor`, `fsb-sandboxtemplate-builder`, and `fsb-fastlet`) runs a matching `release-1.3.2-rc.2` or newer image. No extra ClusterRole permissions are required:
 
 ::: code-group
 
