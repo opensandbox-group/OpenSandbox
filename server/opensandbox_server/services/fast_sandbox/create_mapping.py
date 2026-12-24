@@ -249,6 +249,14 @@ def map_create_request(
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
 
     if request.snapshot_id:
+        # A full restore keeps the policy recorded in the snapshot, so a
+        # requested one would be dropped without the caller knowing.
+        if request.network_policy is not None and not request._resolved_rootfs_only:
+            raise UnsupportedFieldError(
+                "networkPolicy",
+                "is not supported with a full snapshot restore on fsb; the restored sandbox "
+                "keeps the recorded policy, change it through the networkpolicy endpoints",
+            )
         if runtime_init_enabled:
             if request._resolved_snapshot_runtime_envs is None:
                 raise UnsupportedFieldError(
