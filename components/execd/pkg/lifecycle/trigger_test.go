@@ -129,8 +129,9 @@ func TestHookForReportsUnconfiguredHooks(t *testing.T) {
 }
 
 func TestRunHookReportedReturnsExitCodeAndOutputTail(t *testing.T) {
+	// The sleep gives the run a duration a whole-milliseconds report can show.
 	result := RunHookReported(context.Background(), Hook{
-		Command: []string{"sh", "-c", "echo out; echo err >&2; exit 3"},
+		Command: []string{"sh", "-c", "sleep 0.02; echo out; echo err >&2; exit 3"},
 	})
 
 	assert.True(t, result.Executed)
@@ -139,7 +140,7 @@ func TestRunHookReportedReturnsExitCodeAndOutputTail(t *testing.T) {
 	assert.Equal(t, 3, *result.ExitCode)
 	assert.Equal(t, "out\n", result.Stdout)
 	assert.Equal(t, "err\n", result.Stderr)
-	assert.Greater(t, result.DurationMs, int64(0))
+	assert.GreaterOrEqual(t, result.DurationMs, int64(20))
 }
 
 func TestRunHookReportedBoundsTheOutputItReturns(t *testing.T) {
