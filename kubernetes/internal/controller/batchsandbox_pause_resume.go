@@ -512,12 +512,18 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 			reason = "PodNotFound"
 		}
 
-		if err := r.ackPauseWithPhase(ctx, bs, phase, ""); err != nil {
-			return ctrl.Result{}, err
+		// Once we leave Pausing, reconciliation no longer visits this snapshot.
+		// Publish PauseFailed with the phase so the server can retry the pause.
+		updated := bs.DeepCopy()
+		updated.Status.Phase = phase
+		updated.Status.PauseObservedGeneration = bs.Generation
+		applyBatchSandboxPhaseConditions(&updated.Status)
+		setConditionInStatus(&updated.Status, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, reason, msg)
+		if err := r.Status().Update(ctx, updated); err != nil {
+			return ctrl.Result{}, fmt.Errorf("record pause failure: %w", err)
 		}
-		if err := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, reason, msg); err != nil {
-			return ctrl.Result{}, err
-		}
+		r.StatusRVExpectation.Expect(updated)
+		bs.Status = updated.Status
 		return ctrl.Result{}, nil
 	case sandboxv1alpha1.SandboxSnapshotPhasePending, sandboxv1alpha1.SandboxSnapshotPhaseCommitting:
 		log.Info("SandboxSnapshot in progress", "phase", snapshot.Status.Phase)
