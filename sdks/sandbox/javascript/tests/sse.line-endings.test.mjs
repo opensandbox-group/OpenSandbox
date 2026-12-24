@@ -156,8 +156,8 @@ test("strict stream rejects malformed closed data object immediately without wai
 
 test("multiline JSON object with braces inside strings still buffers across data lines", async () => {
   const wire = [
-    'data: {"type":"stdout",',
-    'data: "text":"contains } and ] and \\"}\\" inside string"}',
+    'data: {"text":"contains } and ] and \\"}\\" inside string",',
+    'data: "type":"stdout"}',
     "",
     'data: {"type":"execution_complete","timestamp":3,"execution_time":2,"exit_code":0}',
     "",
