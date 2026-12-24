@@ -14,6 +14,8 @@
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { createReadStream } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
@@ -82,6 +84,27 @@ function reusedReadableStream() {
   }, { highWaterMark: 0 });
 }
 
+async function* reusedArrayBuffer() {
+  const view = new Uint8Array(2);
+  yield view.fill(65).buffer;
+  yield view.fill(66).buffer;
+}
+
+async function* textChunks() {
+  yield "héllo ";
+  yield "w0rld\n";
+}
+
+function textReadableStream() {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue("héllo ");
+      controller.enqueue("w0rld\n");
+      controller.close();
+    },
+  });
+}
+
 // Node's test runner isolates files in separate processes and runs these tests
 // serially. Only "browser" hides process to select the non-Node fallback; it
 // exercises the real adapter and multipart body, not an actual browser engine.
@@ -90,6 +113,7 @@ for (const kind of ["browser", "isolated", "node"]) {
     ["Uint8Array subview", () => reuseBuffer(new Uint8Array(4).subarray(1, 3))],
     ["Buffer subview", () => reuseBuffer(Buffer.alloc(4).subarray(1, 3))],
     ["ReadableStream", reusedReadableStream],
+    ["ArrayBuffer", reusedArrayBuffer],
   ]) {
     test(`${kind} upload snapshots a reused ${name}`, async () => {
       const { upload, uploads } = await createUploader(kind);
@@ -101,6 +125,24 @@ for (const kind of ["browser", "isolated", "node"]) {
       assert.deepEqual(uploads[0].bytes, new Uint8Array([65, 65, 66, 66]));
     });
   }
+
+  for (const [name, source] of [
+    ["async iterable", textChunks],
+    ["ReadableStream", textReadableStream],
+  ]) {
+    test(`${kind} upload encodes text chunks as UTF-8 (${name})`, async () => {
+      const { upload, uploads } = await createUploader(kind);
+      await upload(source());
+      assert.equal(Buffer.from(uploads[0].bytes).toString(), "héllo w0rld\n");
+    });
+  }
+
+  test(`${kind} upload copies a file opened with createReadStream(file, "utf8")`, async () => {
+    const { upload, uploads } = await createUploader(kind);
+    const file = new URL(import.meta.url);
+    await upload(createReadStream(file, "utf8"));
+    assert.ok(Buffer.from(uploads[0].bytes).equals(await readFile(file)));
+  });
 
   test(`${kind} upload preserves independent binary chunks and empty input`, async () => {
     const { upload, uploads } = await createUploader(kind);

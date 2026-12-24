@@ -104,7 +104,8 @@ export interface WriteEntry {
    *
    * Supports:
    * - string / bytes / Blob (in-memory)
-   * - AsyncIterable<Uint8Array> or ReadableStream<Uint8Array> (streaming upload for large files)
+   * - AsyncIterable<Uint8Array> or ReadableStream<Uint8Array> (streaming upload for large files).
+   *   Text chunks, as from `createReadStream(path, "utf8")`, are encoded as UTF-8.
    */
   data?: string | Uint8Array | ArrayBuffer | Blob | AsyncIterable<Uint8Array> | ReadableStream<Uint8Array>;
   mode?: number;
