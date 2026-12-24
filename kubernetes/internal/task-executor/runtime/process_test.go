@@ -159,6 +159,8 @@ func TestProcessExecutor_StopWaitsForGracefulShutdown(t *testing.T) {
 	assert.Equal(t, 143, status.SubStatuses[0].ExitCode)
 }
 
+// This test waits out the full grace period that Stop gives a process before
+// SIGKILL.
 func TestProcessExecutor_StopKillsProcessThatIgnoresSIGTERM(t *testing.T) {
 	skipIfBinaryMissing(t, "sh")
 	t.Parallel()
@@ -174,10 +176,12 @@ func TestProcessExecutor_StopKillsProcessThatIgnoresSIGTERM(t *testing.T) {
 
 	// SIGKILL is delivered asynchronously. Once it has landed, nothing
 	// recreates the heartbeat.
-	time.Sleep(200 * time.Millisecond)
-	_ = os.Remove(heartbeatPath)
-	time.Sleep(500 * time.Millisecond)
-	assert.NoFileExists(t, heartbeatPath, "the process is still running after Stop")
+	require.Eventually(t, func() bool {
+		_ = os.Remove(heartbeatPath)
+		time.Sleep(500 * time.Millisecond)
+		_, err := os.Stat(heartbeatPath)
+		return errors.Is(err, os.ErrNotExist)
+	}, 5*time.Second, 10*time.Millisecond, "the process is still running after Stop")
 }
 
 // startSignalTask starts a shell script as a task and kills its process group
