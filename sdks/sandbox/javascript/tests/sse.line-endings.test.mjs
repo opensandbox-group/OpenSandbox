@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CommandsAdapter } from "../dist/internal.js";
+import { CommandsAdapter, parseJsonEventStream } from "../dist/internal.js";
 
 function eventResponse(ending, format, fragmented) {
   const events = [
@@ -91,4 +91,88 @@ test("background output and multiline completion are delivered before the next r
   assert.equal(execution.complete?.executionTimeMs, 3);
   assert.equal(execution.exitCode, undefined);
   assert.equal(body.locked, false);
+});
+
+test("malformed closed data object without blank line does not swallow later events", async () => {
+  const wire = [
+    'data: {"type":]}',
+    'data: {"type":"stdout","text":"after-bad"}',
+    'data: {"type":"execution_complete","timestamp":3,"execution_time":5,"exit_code":0}',
+  ].join("\n") + "\n";
+
+  const adapter = new CommandsAdapter({}, {
+    baseUrl: "http://sandbox.invalid",
+    fetch: async () => new Response(wire, { headers: { "content-type": "text/event-stream" } }),
+  });
+
+  const execution = await adapter.run("echo after-bad");
+  assert.deepEqual(execution.logs.stdout.map((entry) => entry.text), ["after-bad"]);
+  assert.equal(execution.complete?.executionTimeMs, 5);
+  assert.equal(execution.exitCode, 0);
+});
+
+test("closed object with trailing open brace does not swallow later events", async () => {
+  const wire = [
+    'data: {"a":1} {',
+    'data: {"type":"stdout","text":"still-delivered"}',
+    'data: {"type":"execution_complete","timestamp":3,"execution_time":2,"exit_code":0}',
+  ].join("\n") + "\n";
+
+  const adapter = new CommandsAdapter({}, {
+    baseUrl: "http://sandbox.invalid",
+    fetch: async () => new Response(wire, { headers: { "content-type": "text/event-stream" } }),
+  });
+
+  const execution = await adapter.run("echo still-delivered");
+  assert.deepEqual(execution.logs.stdout.map((entry) => entry.text), ["still-delivered"]);
+  assert.equal(execution.complete?.executionTimeMs, 2);
+  assert.equal(execution.exitCode, 0);
+});
+
+test("strict stream rejects malformed closed data object immediately without waiting for EOF", async () => {
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":]}\n'));
+    },
+    pull() {
+      // Keep the stream open indefinitely to verify immediate rejection without waiting for EOF.
+      return new Promise(() => {});
+    },
+  }, { highWaterMark: 0 });
+
+  const res = new Response(body, { headers: { "content-type": "text/event-stream" } });
+  const events = [];
+  await assert.rejects(
+    async () => {
+      for await (const ev of parseJsonEventStream(res, { strict: true })) {
+        events.push(ev);
+      }
+    },
+    SyntaxError,
+  );
+  assert.deepEqual(events, []);
+  assert.equal(body.locked, false);
+});
+
+test("multiline JSON object with braces inside strings still buffers across data lines", async () => {
+  const wire = [
+    'data: {"type":"stdout",',
+    'data: "text":"contains } and ] and \\"}\\" inside string"}',
+    "",
+    'data: {"type":"execution_complete","timestamp":3,"execution_time":2,"exit_code":0}',
+    "",
+  ].join("\n");
+
+  const adapter = new CommandsAdapter({}, {
+    baseUrl: "http://sandbox.invalid",
+    fetch: async () => new Response(wire, { headers: { "content-type": "text/event-stream" } }),
+  });
+
+  const execution = await adapter.run("echo braces");
+  assert.deepEqual(
+    execution.logs.stdout.map((entry) => entry.text),
+    ['contains } and ] and "}" inside string'],
+  );
+  assert.equal(execution.complete?.executionTimeMs, 2);
+  assert.equal(execution.exitCode, 0);
 });
