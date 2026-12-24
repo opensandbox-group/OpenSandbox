@@ -11,6 +11,7 @@ This guide covers deploying OpenSandbox on Kubernetes using the official Helm ch
 
 - Kubernetes 1.22+
 - Helm 3.x and `kubectl` configured for your cluster
+- High-density Fast Sandbox nodes (`maxSandboxesPerPod` around 500–1,000): kubelet `podPidsLimit` raised to `>= 65536` (or `-1`), because all nested Firecracker microVM cgroups share the Fastlet Pod's PID limit. See [ACK Deployment](/deployment/ack#2-sandbox-workload-node-pools).
 
 ## Deployment Order
 

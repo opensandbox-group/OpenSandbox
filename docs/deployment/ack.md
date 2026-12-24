@@ -27,6 +27,13 @@ Isolate sandbox workloads from control-plane components using dedicated ACK node
   1. **Bare-metal instances (`ecs.ebm*`)**: Firecracker requires `/dev/kvm` hardware virtualization.
   2. **Homogeneous CPU model**: Every node in a `SandboxPool` must share the same CPU identity (`fast-sandbox.io/cpu-identity`, vendor-family-model) so microVM memory snapshots can resume across nodes. Pin a single bare-metal instance type per node pool.
   3. **Load `kvm` kernel modules at boot**: ACK bare-metal OS images often do not load `kvm` automatically, causing `firecracker-runtime` readiness to fail with `/dev/kvm unusable`. Add `modprobe kvm && (modprobe kvm_intel || modprobe kvm_amd)` to the node pool's **bootstrap / user-data script** (or custom image) so it persists across reboots. If enabling manually on running nodes, restart the DaemonSet afterward (`kubectl rollout restart daemonset/firecracker-runtime -n opensandbox-system`).
+  4. **Raise kubelet `podPidsLimit` on high-density nodes**: every Fastlet Pod (and each nested Firecracker microVM cgroup under `<pod-slice>/fast-sandbox/fsb-*`) shares the Pod's cgroup v2 `pids.max`, which kubelet caps through `podPidsLimit`. ACK managed bare-metal images default to `16384` (`/var/lib/kubelet/ack-managed-config.yaml`), which is exhausted well before the container's own `pids.max`. At 500–1,000 sandboxes per Fastlet Pod, `fastlet-proxy` fails with `EAGAIN`/`fatal error: newosproc` and burst teardown stalls. Set `podPidsLimit` to `>= 65536` (or `-1` for unlimited) on those node pools, then verify:
+
+     ```bash
+     grep -A1 podPidsLimit /var/lib/kubelet/ack-managed-config.yaml
+     # after a Fastlet Pod starts, its slice ceiling should reflect the new limit
+     cat /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid>.slice/pids.max
+     ```
 
 ## 3. Fast Sandbox Artifact Store on OSS
 
