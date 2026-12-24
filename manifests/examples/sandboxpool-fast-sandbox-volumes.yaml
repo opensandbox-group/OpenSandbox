@@ -38,7 +38,7 @@ spec:
         # Required by opensandbox-server PoolCRReader (volumes_enabled) and
         # fastlet VolumeDriver assembly.
         - name: FAST_SANDBOX_VOLUME_MOUNT_PATH
-          value: /var/lib/fast-sandbox/volumes
+          value: /var/lib/fast-sandbox-volumes/store
         # Match runtime.volumeStore.driver: "auto" | "nfs4" | "juicefs" | "cephfs" | "posix".
         - name: FAST_SANDBOX_VOLUME_DRIVER
           value: auto
@@ -50,11 +50,16 @@ spec:
         - name: agent-socket
           mountPath: /run/fast-sandbox/firecracker
         # hostPath mode (mandatory for host systemd JuiceFS; also works with
-        # /etc/fstab NFSv4.0+, CephFS, or local posix). For Kernel-CSI RWX PVC
-        # mode (FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc), remove
-        # mountPropagation and switch the volume below to persistentVolumeClaim.
+        # /etc/fstab NFSv4.0+, CephFS, or local posix): mount the dedicated
+        # parent directory (/var/lib/fast-sandbox-volumes, outside stateRoot)
+        # with HostToContainer rather than bind-mounting the leaf mountpoint
+        # directly, so host FUSE remounts propagate to running Fastlet Pods
+        # instead of stranding them on ENOTCONN. For Kernel-CSI RWX PVC mode
+        # (FAST_SANDBOX_VOLUME_DELIVERY_MODE=csi-pvc), remove mountPropagation,
+        # set mountPath to /var/lib/fast-sandbox-volumes/store, and switch the
+        # volume below to persistentVolumeClaim.
         - name: volume-store
-          mountPath: /var/lib/fast-sandbox/volumes
+          mountPath: /var/lib/fast-sandbox-volumes
           mountPropagation: HostToContainer
       volumes:
       - name: agent-socket
@@ -63,7 +68,7 @@ spec:
           type: DirectoryOrCreate
       - name: volume-store
         hostPath:
-          path: /var/lib/fast-sandbox/volumes
+          path: /var/lib/fast-sandbox-volumes
           type: DirectoryOrCreate
         # Kernel-CSI RWX PVC alternative (bind a static PV/PVC with the same
         # claimName in both systemNamespace and resourceNamespace pointing to

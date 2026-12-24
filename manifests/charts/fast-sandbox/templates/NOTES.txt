@@ -51,9 +51,10 @@ Next steps:
   - Shared-filesystem volumeStore is enabled on the nodes: wait for
     fast-sandbox.io/volume-store-ready=true on target nodes, and configure
     volume-enabled SandboxPools with that nodeSelector, a matching mount at
-    {{ .Values.runtime.volumeStore.mountPath }} ({{ if eq (include "fast-sandbox.volumeStoreDeliveryMode" .) "csi-pvc" }}static RWX PVC {{ .Values.runtime.volumeStore.existingClaim }} in {{ .Values.resourceNamespace }}{{ else }}hostPath HostToContainer{{ end }}),
-    and FAST_SANDBOX_VOLUME_{MOUNT_PATH,DRIVER,DELIVERY_MODE} env vars on
-    the fastlet container (see manifests/examples/sandboxpool-fast-sandbox-volumes.yaml).
+    {{ include "fast-sandbox.volumeStoreHostMountPath" . }} ({{ if eq (include "fast-sandbox.volumeStoreDeliveryMode" .) "csi-pvc" }}static RWX PVC {{ .Values.runtime.volumeStore.existingClaim }} in {{ .Values.resourceNamespace }}{{ else }}dedicated parent directory hostPath with HostToContainer{{ end }}),
+    and FAST_SANDBOX_VOLUME_MOUNT_PATH={{ include "fast-sandbox.volumeStoreMountPath" . }}
+    plus FAST_SANDBOX_VOLUME_{DRIVER,DELIVERY_MODE} env vars on the fastlet
+    container (see manifests/examples/sandboxpool-fast-sandbox-volumes.yaml).
 {{- end }}
 {{- if and .Values.routeKeys.create (not .Values.routeKeys.existingSecret) .Values.routeKeys.developmentOnly }}
 

@@ -30,12 +30,12 @@ Select the backend profile and Kubernetes delivery mode that match your infrastr
 | **Single-Node Local Disk** *(dev/CI only)* | `posix` *(or `auto`)* | Dedicated local filesystem mount (`hostPath`) | Must be an **isolated mountpoint** (`st_dev != parent.st_dev`, mount root `/`, and distinct from `runtime.stateRoot`, such as a dedicated disk or loopback XFS/ext4 mount). Plain unmounted directories on the host root disk or inside `stateRoot` fail closed (`MountPointNotIsolated`). |
 
 ::: warning Why FUSE CSI (`MountPod`) Is Rejected Fail-Closed
-Never deliver JuiceFS or any FUSE filesystem through a CSI `existingClaim` (`FUSEOverCSIPVCRejected`). If a CSI `MountPod` restarts or upgrades, active Firecracker microVMs lose their backing block file descriptors mid-flight (`ENOTCONN`). Always mount JuiceFS on the host via `systemd` (`Before=kubelet.service`) and pass it into `firecracker-runtime` and `fastlet` via `hostPath` with `mountPropagation: HostToContainer`.
+Never deliver JuiceFS or any FUSE filesystem through a CSI `existingClaim` (`FUSEOverCSIPVCRejected`). If a CSI `MountPod` restarts or upgrades, active Firecracker microVMs lose their backing block file descriptors mid-flight (`ENOTCONN`). Always mount JuiceFS on the host via `systemd` (`Before=kubelet.service`) beneath a **dedicated parent directory** outside `runtime.stateRoot` (default `/var/lib/fast-sandbox-volumes/store`), and pass the **parent directory** (`/var/lib/fast-sandbox-volumes`) into `firecracker-runtime` and `fastlet` via `hostPath` with `mountPropagation: HostToContainer`. Mounting the parent directory rather than the leaf mountpoint itself ensures Linux `rslave` propagation delivers host FUSE remounts into running Pods instead of leaving them pinned to a dead `ENOTCONN` superblock.
 :::
 
 ::: code-group
 
-```ini [Host systemd JuiceFS (/etc/systemd/system/var-lib-fast\x2dsandbox-volumes.service)]
+```ini [Host systemd JuiceFS (/etc/systemd/system/juicefs-fsb-volumes.service)]
 [Unit]
 Description=JuiceFS shared volumeStore for Fast Sandbox
 After=network-online.target
@@ -44,7 +44,8 @@ Before=kubelet.service
 
 [Service]
 Type=simple
-ExecStartPre=/usr/bin/mkdir -p /var/lib/fast-sandbox/volumes
+ExecStartPre=/usr/bin/mkdir -p /var/lib/fast-sandbox-volumes/store /var/jfsCache
+ExecStartPre=-/usr/bin/umount -l /var/lib/fast-sandbox-volumes/store
 ExecStart=/usr/local/bin/juicefs mount \
   --cache-dir=/var/jfsCache \
   --cache-size=20480 \
@@ -53,9 +54,9 @@ ExecStart=/usr/local/bin/juicefs mount \
   --attr-cache=1 \
   --entry-cache=1 \
   -o allow_other \
-  redis://<meta-host>:6379/1 /var/lib/fast-sandbox/volumes
-ExecStop=/usr/bin/umount -l /var/lib/fast-sandbox/volumes
-Restart=always
+  redis://<meta-host>:6379/1 /var/lib/fast-sandbox-volumes/store
+ExecStop=/usr/bin/umount -l /var/lib/fast-sandbox-volumes/store
+Restart=on-failure
 RestartSec=3s
 
 [Install]
@@ -63,7 +64,7 @@ WantedBy=multi-user.target
 ```
 
 ```fstab [Host /etc/fstab NFSv4.1]
-<nas-endpoint>:/fsb-volumes  /var/lib/fast-sandbox/volumes  nfs4  vers=4.1,hard,timeo=600,retrans=2,_netdev  0  0
+<nas-endpoint>:/fsb-volumes  /var/lib/fast-sandbox-volumes/store  nfs4  vers=4.1,hard,timeo=600,retrans=2,_netdev  0  0
 ```
 
 ```yaml [Kernel-CSI RWX PVC (Cloud NAS / Kernel CephFS)]
@@ -95,7 +96,7 @@ Enable `runtime.volumeStore` on the [`fast-sandbox` chart](https://github.com/op
 runtime:
   volumeStore:
     enabled: true
-    mountPath: /var/lib/fast-sandbox/volumes
+    mountPath: /var/lib/fast-sandbox-volumes/store
     existingClaim: ""
     driver: auto          # "auto" | "juicefs" | "nfs4" | "cephfs" | "posix"
     seedSizes: ["1Gi", "10Gi", "20Gi", "50Gi"]
@@ -105,7 +106,7 @@ runtime:
 runtime:
   volumeStore:
     enabled: true
-    mountPath: /var/lib/fast-sandbox/volumes
+    mountPath: /var/lib/fast-sandbox-volumes/store
     existingClaim: fsb-nas-rwx
     driver: nfs4          # "auto" | "nfs4" | "cephfs" (never "juicefs")
     seedSizes: ["1Gi", "10Gi", "20Gi", "50Gi"]
@@ -117,7 +118,7 @@ fast-sandbox:
   runtime:
     volumeStore:
       enabled: true
-      mountPath: /var/lib/fast-sandbox/volumes
+      mountPath: /var/lib/fast-sandbox-volumes/store
       existingClaim: ""
       driver: auto
       seedSizes: ["1Gi", "10Gi", "20Gi", "50Gi"]
@@ -142,8 +143,8 @@ helm upgrade --install fast-sandbox manifests/charts/fast-sandbox \
 `SandboxPool` resources are managed outside the `fast-sandbox` chart so operators can run dedicated or mixed pools. A volume-enabled pool must:
 
 1. Select **`fast-sandbox.io/volume-store-ready: "true"`** alongside `fast-sandbox.io/firecracker-node: "true"` in `spec.fastletTemplate.spec.nodeSelector`.
-2. Mount the **exact same `volumeStore`** into the `fastlet` container (`hostPath` with `mountPropagation: HostToContainer` when `existingClaim` is empty, or the matching `persistentVolumeClaim` in `resourceNamespace` when using Kernel-CSI).
-3. Set **`FAST_SANDBOX_VOLUME_MOUNT_PATH`**, **`FAST_SANDBOX_VOLUME_DRIVER`**, and **`FAST_SANDBOX_VOLUME_DELIVERY_MODE`** (`hostpath` or `csi-pvc`) on the `fastlet` container. `opensandbox-server` reads the `SandboxPool` CR (`PoolCRReader`) and checks `FAST_SANDBOX_VOLUME_MOUNT_PATH` on `fastlet` before admitting `volumes` requests.
+2. Mount the **matching `volumeStore`** into the `fastlet` container: in `hostPath` mode (`existingClaim: ""`), mount the **dedicated parent directory** (`dir(mountPath)`, default `/var/lib/fast-sandbox-volumes`) with `mountPropagation: HostToContainer` so host FUSE remounts propagate to running Fastlets; in Kernel-CSI mode, mount the matching `persistentVolumeClaim` in `resourceNamespace` directly at `mountPath`.
+3. Set **`FAST_SANDBOX_VOLUME_MOUNT_PATH`** (the child mountpoint, default `/var/lib/fast-sandbox-volumes/store`), **`FAST_SANDBOX_VOLUME_DRIVER`**, and **`FAST_SANDBOX_VOLUME_DELIVERY_MODE`** (`hostpath` or `csi-pvc`) on the `fastlet` container. `opensandbox-server` reads the `SandboxPool` CR (`PoolCRReader`) and checks `FAST_SANDBOX_VOLUME_MOUNT_PATH` on `fastlet` before admitting `volumes` requests.
 
 See [`manifests/examples/sandboxpool-fast-sandbox-volumes.yaml`](https://github.com/opensandbox-group/OpenSandbox/blob/main/manifests/examples/sandboxpool-fast-sandbox-volumes.yaml) for the complete reference manifest:
 
@@ -179,7 +180,7 @@ spec:
         - name: FAST_SANDBOX_RUNTIME_AGENT_SOCKET
           value: /run/fast-sandbox/firecracker/runtime.sock
         - name: FAST_SANDBOX_VOLUME_MOUNT_PATH
-          value: /var/lib/fast-sandbox/volumes
+          value: /var/lib/fast-sandbox-volumes/store
         - name: FAST_SANDBOX_VOLUME_DRIVER
           value: auto
         - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE
@@ -188,7 +189,7 @@ spec:
         - name: agent-socket
           mountPath: /run/fast-sandbox/firecracker
         - name: volume-store
-          mountPath: /var/lib/fast-sandbox/volumes
+          mountPath: /var/lib/fast-sandbox-volumes
           mountPropagation: HostToContainer
       volumes:
       - name: agent-socket
@@ -197,7 +198,7 @@ spec:
           type: DirectoryOrCreate
       - name: volume-store
         hostPath:
-          path: /var/lib/fast-sandbox/volumes
+          path: /var/lib/fast-sandbox-volumes
           type: DirectoryOrCreate
 ```
 
@@ -207,7 +208,7 @@ spec:
         - name: FAST_SANDBOX_RUNTIME_AGENT_SOCKET
           value: /run/fast-sandbox/firecracker/runtime.sock
         - name: FAST_SANDBOX_VOLUME_MOUNT_PATH
-          value: /var/lib/fast-sandbox/volumes
+          value: /var/lib/fast-sandbox-volumes/store
         - name: FAST_SANDBOX_VOLUME_DRIVER
           value: nfs4
         - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE
@@ -216,7 +217,7 @@ spec:
         - name: agent-socket
           mountPath: /run/fast-sandbox/firecracker
         - name: volume-store
-          mountPath: /var/lib/fast-sandbox/volumes
+          mountPath: /var/lib/fast-sandbox-volumes/store
       volumes:
       - name: agent-socket
         hostPath:
@@ -261,12 +262,13 @@ volume_default_size = "1Gi"
 kubectl get nodes -l fast-sandbox.io/firecracker-node=true,fast-sandbox.io/volume-store-ready=true
 
 # 2. Verify pre-formatted ext4 seed images (.seeds/) and probe directory (.probe/) exist
-kubectl -n opensandbox-system exec ds/fast-sandbox-firecracker-runtime -c agent -- \
-  ls -lh /var/lib/fast-sandbox/volumes/.seeds
+kubectl -n opensandbox-system exec ds/firecracker-runtime -c firecracker-agent -- \
+  ls -lh /var/lib/fast-sandbox-volumes/store/.seeds
 
 # 3. Inspect agent readiness logs and janitor orphan-reconciler logs if a node lacks the label
-kubectl -n opensandbox-system logs ds/fast-sandbox-firecracker-runtime -c agent --tail=100
-kubectl -n opensandbox-system logs ds/fast-sandbox-firecracker-runtime -c janitor --tail=100
+kubectl -n opensandbox-system exec ds/firecracker-runtime -c firecracker-agent -- \
+  tail -n 100 /var/log/fast-sandbox/firecracker-runtime.log
+kubectl -n opensandbox-system logs ds/firecracker-runtime -c janitor --tail=100
 ```
 
 ### Common Readiness Failure Reasons
