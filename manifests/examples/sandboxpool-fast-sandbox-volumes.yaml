@@ -30,7 +30,7 @@ spec:
     spec:
       containers:
       - name: fastlet
-        image: opensandbox/fsb-fastlet:release-1.3.2-rc.1
+        image: opensandbox/fsb-fastlet:release-1.3.2-rc.2
         imagePullPolicy: IfNotPresent
         env:
         - name: FAST_SANDBOX_RUNTIME_AGENT_SOCKET

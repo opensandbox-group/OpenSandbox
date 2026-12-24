@@ -6,13 +6,13 @@ description: Experimental persistent ext4 virtio-blk volumes for Fast Sandbox mi
 # Fast Sandbox Volumes
 
 ::: warning Experimental Capability
-Persistent `virtio-blk` volume support on Fast Sandbox is **experimental**. Cluster configuration keys (`runtime.volumeStore`, `SandboxPool` environment variables, `template_pci_enabled`) and API semantics (`Volume.pvc` mapping, `storageClass` tiers, lifecycle and snapshot rules) may change in future releases without strict backward-compatibility guarantees.
+Persistent `virtio-blk` volume support on Fast Sandbox is **experimental**. Helm/server settings and `Volume.pvc` API semantics may change in future releases.
 :::
 
-Fast Sandbox (`fsb-`) microVMs support persistent workspaces and shared read-only datasets through the standard `CreateSandboxRequest.volumes[]` API using the `Volume.pvc` backend. Under the hood, each claim is backed by a sparse `ext4` disk image on a cluster-shared filesystem and hot-attached to the Firecracker microVM over VirtIO-PCI `virtio-blk` (see [Fast Sandbox Storage Architecture](/architecture/fast-sandbox/storage#persistent-shared-filesystem-volumes-virtio-blk)).
+Fast Sandbox (`fsb-`) microVMs support persistent workspaces and shared read-only datasets through `CreateSandboxRequest.volumes[]` using the `Volume.pvc` backend. Each claim is backed by a sparse `ext4` disk image on a cluster-shared filesystem and hot-attached to the Firecracker microVM over VirtIO-PCI `virtio-blk` (see [Fast Sandbox Storage Architecture](/architecture/fast-sandbox/storage#persistent-shared-filesystem-volumes-virtio-blk)).
 
 ::: info Cluster Prerequisite
-Attaching `volumes` to a Fast Sandbox instance requires a **volume-enabled Firecracker `SandboxPool`** and a **VirtIO-PCI-enabled template** (or a [`rootfsOnly` snapshot](/guides/rootfs-only-snapshots) captured from one). Ask your cluster administrator to complete [Fast Sandbox Volume Store Setup](/guides/fast-sandbox-volume-setup) before creating volume-backed sandboxes.
+Attaching `volumes` to a Fast Sandbox instance requires a **volume-enabled Firecracker `SandboxPool`** and a **VirtIO-PCI-enabled template** (or a [`rootfsOnly` snapshot](/guides/rootfs-only-snapshots) captured from one). Ask your cluster administrator to complete [Fast Sandbox Volume Store Setup](/guides/fast-sandbox-volume-setup) first.
 :::
 
 ## Lifecycle Modes
@@ -23,7 +23,7 @@ Attaching `volumes` to a Fast Sandbox instance requires a **volume-enabled Firec
 |---|---|---|---|
 | **Auto-provision & persist** *(default)* | `true` | `false` | Creates and formats the volume on first use, then retains it after the sandbox terminates so later sandboxes can re-attach the same `claimName`. |
 | **Attach existing only** | `false` | `false` *(ignored)* | Requires the `claimName` to exist already (`404 VOLUME::PVC_NOT_FOUND` if missing) and never deletes it on termination. Ideal for pre-seeded datasets or strict two-step workflows. |
-| **Auto-provision & clean up** | `true` | `true` | Creates a fresh volume for this sandbox and deletes it automatically when the sandbox is killed or expires (provided this request created the volume and no active `ReadOnlyMany` readers remain). |
+| **Auto-provision & clean up** | `true` | `true` | Creates a fresh volume for this sandbox and deletes it automatically when the sandbox is killed or expires (only when this request created the volume and no active `ReadOnlyMany` readers remain). |
 
 ## Quick Start
 
@@ -58,7 +58,7 @@ writer = await Sandbox.create_from_template(
 try:
     await writer.commands.run("git init /mnt/workspace/repo && echo 'hello' > /mnt/workspace/repo/README.md")
 finally:
-    await writer.kill()
+    await writer.destroy()
 
 # Second sandbox: re-attach the existing volume and read persisted files
 reader = await Sandbox.create_from_template(
@@ -80,7 +80,7 @@ try:
     result = await reader.commands.run("cat /mnt/workspace/repo/README.md")
     print(result.logs.stdout[0].text)
 finally:
-    await reader.kill()
+    await reader.destroy()
 ```
 
 ```bash [CLI (osb)]
@@ -106,36 +106,15 @@ osb sandbox create \
   --volumes-file volumes.json
 ```
 
-```bash [HTTP (cURL)]
-curl -sS -X POST "http://localhost:8080/v1/sandboxes" \
-  -H "OPEN-SANDBOX-API-KEY: $OPEN_SANDBOX_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "templateId": "<pci-template-id>",
-    "timeout": 1800,
-    "volumes": [
-      {
-        "name": "workspace",
-        "mountPath": "/mnt/workspace",
-        "pvc": {
-          "claimName": "agent-workspace-01",
-          "storage": "5Gi",
-          "storageClass": "fsb-blk"
-        }
-      }
-    ]
-  }'
-```
-
 :::
 
 ::: tip SDK Surface Note
-`POST /v1/sandboxes`, `osb sandbox create --template ... --volumes-file ...`, and the Python SDK (`Sandbox.create_from_template(..., volumes=...)` and `Sandbox.create(snapshot_id=..., volumes=...)`) pass `volumes` directly. In TypeScript, Go, Kotlin, and C#, pass `volumes` through snapshot `create` or the low-level `LifecycleClient` (`CreateSandboxRequest`). To target a non-default volume-enabled pool, include `extensions={"poolRef": "<volume-pool-name>"}` on template creates.
+`osb sandbox create --template ... --volumes-file ...` and the Python SDK (`Sandbox.create_from_template(..., volumes=...)` and `Sandbox.create(snapshot_id=..., volumes=...)`) pass `volumes` directly. In TypeScript, Go, Kotlin, and C#, pass `volumes` through snapshot `create` or the low-level `LifecycleClient` (`CreateSandboxRequest`). To target a non-default volume-enabled pool, include `extensions={"poolRef": "<volume-pool-name>"}` on template creates.
 :::
 
 ### 2. Share a read-only dataset across multiple sandboxes (`ReadOnlyMany`)
 
-Once a volume has been populated and its writer sandbox has terminated, any number of sandboxes in the same namespace can mount that `claimName` concurrently by requesting `accessModes: ["ReadOnlyMany"]` with `readOnly: true`:
+Once a writer sandbox terminates, any number of sandboxes in the same namespace can mount that `claimName` concurrently with `accessModes: ["ReadOnlyMany"]` and `readOnly: true`:
 
 ```python
 dataset_mount = Volume(
@@ -151,11 +130,17 @@ dataset_mount = Volume(
 
 sbx_a = await Sandbox.create_from_template("<pci-template-id>", timeout=timedelta(minutes=30), volumes=[dataset_mount], connection_config=config)
 sbx_b = await Sandbox.create_from_template("<pci-template-id>", timeout=timedelta(minutes=30), volumes=[dataset_mount], connection_config=config)
+try:
+    await sbx_a.commands.run("ls /mnt/corpus")
+    await sbx_b.commands.run("ls /mnt/corpus")
+finally:
+    await sbx_a.destroy()
+    await sbx_b.destroy()
 ```
 
 ### 3. Share one drive across multiple `subPath` directories
 
-Multiple `Volume` entries in the same create request can reference the same `claimName` with different `subPath`s. Fast Sandbox attaches a single `virtio-blk` drive and bind-mounts each subdirectory inside the guest (counting as **1** drive toward the 8-drive per-sandbox limit):
+Multiple `Volume` entries referencing the same `claimName` with different `subPath`s share a single `virtio-blk` drive (counting as **1** toward the 8-drive per-sandbox limit):
 
 ```python
 volumes = [
@@ -176,7 +161,7 @@ volumes = [
 
 ### 4. Restore a `rootfsOnly` snapshot with volumes (including `WORKDIR`)
 
-[`rootfsOnly` snapshots](/guides/rootfs-only-snapshots) cold-boot a fresh guest kernel and mount attached volumes via an early PID 1 boot barrier *before* `cd <WORKDIR>` and `ENTRYPOINT` run. Unlike prewarmed golden-template creates, `rootfsOnly` restores allow mounting a volume directly onto the workload's `WORKDIR`:
+[`rootfsOnly` snapshots](/guides/rootfs-only-snapshots) cold-boot a fresh guest kernel and mount attached volumes *before* `cd <WORKDIR>` and `ENTRYPOINT` run, allowing a volume to be mounted directly onto the workload's `WORKDIR`:
 
 ```python
 restored = await Sandbox.create(
@@ -191,44 +176,42 @@ restored = await Sandbox.create(
     ],
     connection_config=config,
 )
+try:
+    await restored.commands.run("pwd && ls -la")
+finally:
+    await restored.destroy()
 ```
 
 ## Guarantees
 
-Fast Sandbox volumes provide the following runtime commitments:
-
-- **Native Linux `ext4` POSIX semantics**: Volumes are mounted by the guest Linux kernel as real `ext4` filesystems (`/dev/vd[b-z]`), not emulated network or userspace FUSE mounts. Workloads get native kernel VFS performance and full POSIX fidelity — including `inotify` ([Filesystem Watch](/guides/filesystem-watch)), `mmap(MAP_SHARED)`, SQLite WAL locking, hardlinks (`uv`, `pip`, `pnpm`, `git`), Unix domain sockets, and standard file permissions (`chmod` / `chown`).
-- **Zero guest memory tax and zero credential exposure**: Storage mounts live outside the microVM on the host. No FUSE daemon runs inside the guest, no RAM is deducted from your sandbox's memory limit, and no object-storage or NAS credentials ever enter the sandbox or require egress allowlist rules.
+- **Native Linux `ext4` POSIX semantics**: Volumes mount inside the guest as real `ext4` block filesystems (`/dev/vd[b-z]`) with full POSIX fidelity — `inotify` ([Filesystem Watch](/guides/filesystem-watch)), `mmap(MAP_SHARED)`, SQLite WAL locking, hardlinks (`uv`, `pip`, `pnpm`, `git`), Unix sockets, and `chmod` / `chown`.
+- **Zero guest memory tax and zero credential exposure**: Shared-filesystem mounts stay on the host. No FUSE daemon runs inside the microVM, no guest RAM is consumed, and no storage credentials enter the sandbox or require egress allowlist rules.
 - **Explicit durability tiers (`PVC.storageClass`)**:
-  - **`"fsb-blk"`** *(default when omitted, `null`, or `""`)*: Runs the block drive in page-cache mode for high small-file metadata throughput while enforcing explicit guest `FIFREEZE` / `syncfs` and host `fdatasync` + page-cache invalidation barriers on clean `Pause` and sandbox termination (`DELETE` or TTL expiry). Data committed before a clean `Pause` or `DELETE` is durable across nodes on subsequent `Resume` or re-attach.
-  - **`"fsb-blk-sync"`**: Runs the block drive in `Writeback` mode so guest `fsync` / `fdatasync` syscalls flush through to the host shared filesystem during execution. Choose `"fsb-blk-sync"` for embedded transactional databases that require per-transaction durability against abrupt host kernel panics, trading off higher small-file write latency.
-- **Cluster-wide `ReadWriteOnce` / `ReadOnlyMany` mutual exclusion**: Control-plane claim tracking and data-plane file-lock fencing guarantee that an `RWO` volume has at most one active or paused writer across the cluster, and an `ROX` volume cannot be opened for writing while any active or paused reader holds it. Conflicting requests fail immediately with `409 VOLUME::IN_USE` without corrupting filesystem state.
-- **Cross-node `Pause → Resume` continuity**: Pausing a volume-backed sandbox flushes dirty guest and host buffers cleanly; resuming on a different worker node re-attaches the same underlying volume image with filesystem state intact.
+  - **`"fsb-blk"`** *(default when omitted, `null`, or `""`)*: Buffers block I/O in page cache for high small-file throughput while flushing guest and host buffers cleanly on `Pause`, `DELETE`, and TTL expiry. Data written before a clean `Pause` or termination is durable across nodes on subsequent `Resume` or re-attach.
+  - **`"fsb-blk-sync"`**: Passes every guest `fsync` / `fdatasync` through to the host shared filesystem during execution (Firecracker `cache_type=Writeback`, distinct from JuiceFS's host `--writeback` flag). Use this for embedded transactional databases that need per-commit crash durability against abrupt host power loss, at higher small-file write latency.
+- **Cluster-wide mutual exclusion and cross-node `Pause → Resume`**: Control-plane claim tracking and data-plane file-lock fencing enforce single-writer `RWO` and multi-reader `ROX` isolation across `Running` and `Paused` sandboxes (`409 VOLUME::IN_USE` on conflict), and preserve filesystem state seamlessly across cross-node `Pause → Resume`.
 - **Tenant namespace isolation**: `claimName` resolution is strictly scoped to your authenticated tenant's Kubernetes namespace.
 
 ## Constraints and Limits
 
-Plan your integration around these enforced boundaries:
-
-- **`Volume.pvc` only**: `Volume.host` and `Volume.ossfs` are rejected on Fast Sandbox (`400 SANDBOX::FSB_UNSUPPORTED`).
-- **VirtIO-PCI templates only**: Both [OCI/OverlayBD](/guides/oci-templates) and Native S3 templates are supported, but the template must have been built with VirtIO-PCI enabled (`sandbox.fast.io/pci-enabled=true`). Attaching `volumes` to a legacy MMIO template fails fast with `400 SANDBOX::FSB_UNSUPPORTED` — rebuild the template after your administrator enables VirtIO-PCI builds.
-- **Golden-template `WORKDIR` non-overlap**: On `templateId` creates, the template's processes are already running when drives hot-attach, so `mountPath` **must not** overlap the active working directory (`WORKDIR`) or open file paths of running processes in the golden image (the guest mount agent inspects `/proc/*/cwd` and `/proc/*/fd` and fails closed on overlap). Mount volumes at a dedicated path such as `/mnt/workspace`, or boot from a `rootfsOnly` snapshot when `WORKDIR` itself must reside on the volume.
-- **Naming rules**: Both `Volume.name` and `PVC.claimName` must be valid single **DNS labels** (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, lowercase alphanumeric and hyphens, **no dots**, max 63 characters).
-- **Capacity bounds and immutability**: `PVC.storage` must be between **`64Mi`** and **`1024Gi`** (`1Ti`) in whole MiB increments (defaults to the server's `storage.volume_default_size`, typically `"1Gi"`). Once a volume is created, its capacity is **fixed** (no online resize): re-attaching an existing volume with a `storage` value larger than its provisioned size returns `400 VOLUME::CAPACITY_MISMATCH`, while omitting `storage` or specifying an equal/smaller size attaches the volume at its existing capacity.
-- **Up to 8 unique drives per sandbox**: A sandbox may attach at most **8** distinct `claimName`s. Multiple `Volume` entries sharing the same `claimName` (via different `subPath`s) count as a single drive, and must specify matching `createIfNotExists`, `deleteOnSandboxTermination`, `storageClass`, and explicit `storage` values (`400` on conflict).
-- **No `ReadWriteMany` (`RWX`)**: Concurrent multi-VM read-write access to a single `ext4` block image would corrupt filesystem metadata; `"ReadWriteMany"` is rejected with `400`, and `"ReadOnlyMany"` requires `readOnly: true` on every mount of that claim.
-- **`Paused` sandboxes hold their volume claims**: A `Paused` sandbox retains its `RWO` or `ROX` reservation so its restored guest memory and mounted `ext4` superblock remain consistent on `Resume`. Another sandbox cannot acquire a conflicting claim on that `claimName` (`409 VOLUME::IN_USE`) until the paused holder resumes and terminates, or is deleted directly while paused.
-- **Snapshot boundaries**:
-  - `mode: "full"` snapshots are **not supported** on sandboxes with attached volumes: calling `POST /v1/sandboxes/{id}/snapshots` (`mode: "full"`) returns `409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`, and passing `volumes` when restoring a `full` snapshot returns `400 SANDBOX::FSB_UNSUPPORTED`.
-  - `mode: "rootfsOnly"` snapshots **are supported**, but capture **only the root filesystem** — data inside mounted `Volume.pvc` volumes is excluded from the snapshot artifact and continues living independently in the volume claim.
-- **Reserved guest `mountPath`s and path traversal protection**: Mounting at `/` or under `/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`, or `/.fast` is rejected with `400`. `subPath` must be a relative path without `..`, and the guest mount agent rejects symlink traversal along both `mountPath` and `subPath` components.
+- **`Volume.pvc` only**: `Volume.host` and `Volume.ossfs` return `400 FSB::API_NOT_SUPPORTED`.
+- **VirtIO-PCI templates only**: Both [OCI/OverlayBD](/guides/oci-templates) and Native S3 templates are supported once built with VirtIO-PCI (`sandbox.fast.io/pci-enabled=true`). Legacy MMIO templates return `400 FSB::API_NOT_SUPPORTED`.
+- **Golden-template `WORKDIR` non-overlap**: On `templateId` creates, `mountPath` must not overlap the active `WORKDIR` or open file paths of processes already running in the prewarmed golden image. Mount at a dedicated path (such as `/mnt/workspace`), or boot from a `rootfsOnly` snapshot when `WORKDIR` itself must live on the volume.
+- **Naming rules**: `Volume.name` and `PVC.claimName` must be valid single **DNS labels** (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, lowercase alphanumeric and hyphens, **no dots**, max 63 characters).
+- **Fixed capacity (`64Mi`–`1024Gi`)**: `PVC.storage` must be between `64Mi` and `1024Gi` in whole MiB increments (default: server's `storage.volume_default_size`, typically `"1Gi"`). Provisioned capacity is immutable (no online resize): requesting a size larger than an existing volume returns `400 VOLUME::CAPACITY_MISMATCH`; omitting `storage` or specifying an equal/smaller size attaches at the existing capacity.
+- **Up to 8 unique drives per sandbox**: At most **8** distinct `claimName`s per sandbox. Multiple entries sharing one `claimName` must use matching `createIfNotExists`, `deleteOnSandboxTermination`, `storageClass`, and explicit `storage` values.
+- **No `ReadWriteMany` (`RWX`)**: `"ReadWriteMany"` is rejected (`400`), and `"ReadOnlyMany"` requires `readOnly: true` on every mount of that claim.
+- **`Paused` sandboxes hold claims**: A `Paused` sandbox keeps its `RWO`/`ROX` claim until resumed and terminated, or deleted while paused.
+- **Snapshot boundaries**: `mode: "full"` snapshots are rejected on volume-backed sandboxes (`409 SNAPSHOT::RUNTIME_PREFLIGHT_FAILED`), and passing `volumes` when restoring a `full` snapshot returns `400 FSB::API_NOT_SUPPORTED`. `mode: "rootfsOnly"` snapshots are supported and capture **only the root filesystem** (mounted volume data stays independently in the volume claim).
+- **Reserved `mountPath`s and traversal protection**: Mounting at `/` or under `/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`, or `/.fast` returns `400`. `subPath` must be relative without `..`, and symlink traversal is rejected along both `mountPath` and `subPath`.
 
 ## Error Reference
 
 | HTTP Status | Error Code | Typical Cause & Resolution |
 |---|---|---|
-| `400` | `SANDBOX::FSB_UNSUPPORTED` | Target `SandboxPool` does not have volumes enabled, template was built without VirtIO-PCI, `host`/`ossfs` backend was used, or `volumes` was passed on a `full` snapshot restore. |
-| `400` | `SANDBOX::INVALID_PARAMETER` | Invalid DNS-label `claimName`, unsupported `storageClass` (expected `"fsb-blk"` or `"fsb-blk-sync"`), `ReadWriteMany`, `ReadOnlyMany` with `readOnly: false`, > 8 unique claims, duplicate/reserved `mountPath`, or conflicting flags across shared `claimName` entries. |
+| `400` | `FSB::API_NOT_SUPPORTED` | Target `SandboxPool` lacks volumes support, template was built without VirtIO-PCI, `host`/`ossfs` backend was used, or `volumes` was passed on a `full` snapshot restore. |
+| `400` | `SANDBOX::INVALID_PARAMETER` | Invalid DNS-label `claimName`, unsupported `storageClass` (expected `"fsb-blk"` or `"fsb-blk-sync"`), `ReadWriteMany`, `ReadOnlyMany` with `readOnly: false`, > 8 unique claims, reserved/duplicate `mountPath`, or conflicting flags across shared `claimName` entries. |
+| `400` | `VOLUME::DUPLICATE_NAME` | Two `volumes[]` entries in the same request reuse the same `Volume.name`. |
 | `400` | `VOLUME::CAPACITY_MISMATCH` | `storage` is outside `64Mi`–`1024Gi`, not a whole MiB multiple, conflicts across entries for the same `claimName`, or exceeds an existing volume's provisioned capacity. |
 | `404` | `VOLUME::PVC_NOT_FOUND` | `createIfNotExists: false` was set and no volume named `claimName` exists in the tenant's namespace. |
 | `409` | `VOLUME::IN_USE` | Another `Running` or `Paused` sandbox holds an incompatible `ReadWriteOnce` or `ReadOnlyMany` claim on `claimName`. Wait for or delete the holder, or use a distinct `claimName`. |
