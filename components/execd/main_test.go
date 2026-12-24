@@ -412,14 +412,15 @@ func TestWatchShutdownSignalsLeavesOtherSignalsToTheServer(t *testing.T) {
 				if err := syscall.Kill(os.Getpid(), test.signal.(syscall.Signal)); err != nil {
 					t.Fatal(err)
 				}
+				// The watcher has to observe the signal before Stop: with no handler
+				// left, a signal still pending kills the process by default.
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("signal did not cancel the server context")
+				}
 			}
 			stop()
-
-			select {
-			case <-ctx.Done():
-			default:
-				t.Fatal("server context was not cancelled")
-			}
 		})
 	}
 }
