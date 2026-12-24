@@ -889,13 +889,17 @@ func allocatedPoolPodKey(poolName, podName string) string {
 
 func (r *BatchSandboxReconciler) findBatchSandboxesForPooledPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
-	if !ok || pod.Labels[labelPoolName] == "" {
+	if !ok {
+		return nil
+	}
+	poolName := poolNameForPod(pod)
+	if poolName == "" {
 		return nil
 	}
 
 	batchSandboxes := &sandboxv1alpha1.BatchSandboxList{}
 	if err := r.List(ctx, batchSandboxes, client.InNamespace(pod.Namespace), client.MatchingFields{
-		allocatedPoolPodIndex: allocatedPoolPodKey(pod.Labels[labelPoolName], pod.Name),
+		allocatedPoolPodIndex: allocatedPoolPodKey(poolName, pod.Name),
 	}); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to find BatchSandbox for pooled Pod", "pod", pod.Name)
 		return nil

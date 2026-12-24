@@ -36,7 +36,7 @@ func TestDomainRefresh_KeepsCapacityChargedWhileGrantsRemainLive(t *testing.T) {
 			}
 			previous := make([]ResolvedIP, limitSize)
 			for i := range previous {
-				previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), TTL: time.Minute}
+				previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, byte((i + 1) >> 8), byte(i + 1)}), TTL: time.Minute}
 			}
 			if limit == "domains" {
 				for i := range previous {

@@ -1367,6 +1367,12 @@ export interface components {
              *     print(result)
              */
             code: string;
+            /**
+             * @description When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
         };
         /** @description Execute exactly one of command (shell text) or argv (native arguments). */
         RunCommandRequest: {
@@ -1395,6 +1401,12 @@ export interface components {
              * @example false
              */
             background: boolean;
+            /**
+             * @description When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
             /**
              * Format: int64
              * @description Maximum allowed execution time in milliseconds before the command is forcefully terminated by the server. If omitted, the server will not enforce any timeout.

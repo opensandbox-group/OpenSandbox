@@ -436,6 +436,20 @@ class IsolatedCapabilities(BaseModel):
     userns_available: bool = Field(
         default=False, description="Whether userns uid mode is available"
     )
+    setpriv_net_available: bool = Field(
+        default=False,
+        description=(
+            "Whether sessions using uid_mode setpriv can also create the private "
+            "network namespace required by share_net=false."
+        ),
+    )
+    userns_net_available: bool = Field(
+        default=False,
+        description=(
+            "Whether sessions using uid_mode userns can also create the private "
+            "network namespace required by share_net=false."
+        ),
+    )
     hardening: HardeningStatus | None = Field(
         default=None,
         description="execd init-mode and workload-hardening state (OSEP-0018)",

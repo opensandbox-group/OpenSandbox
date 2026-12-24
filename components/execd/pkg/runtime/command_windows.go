@@ -146,6 +146,8 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if timedOut {
 		eName = "CommandTimeout"
 		errorMessage = fmt.Sprintf("command timed out after %s: %s", request.Timeout, errorMessage)
+	} else if clientDisconnected(request) {
+		errorMessage = "client disconnected: " + errorMessage
 	}
 
 	request.Hooks.OnExecuteError(&execute.ErrorOutput{

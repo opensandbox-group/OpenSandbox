@@ -48,7 +48,8 @@ const validFile = `{
       "aliases": ["base-envd"],
       "native_template_id": "tpl-base",
       "revision": "tpl-base.rev-1",
-      "expected_envd_version": "0.8.0"
+      "expected_envd_version": "0.8.0",
+      "default_user": "user"
     }
   ]
 }`
@@ -171,7 +172,7 @@ func TestLoadEnvOverridesFile(t *testing.T) {
 		"E2B_SHIM_TIMEOUT_DEFAULT_SECONDS": "120",
 		"E2B_SHIM_TIMEOUT_MIN_SECONDS":     "90",
 		"E2B_SHIM_TIMEOUT_MAX_SECONDS":     "600",
-		"E2B_SHIM_TEMPLATES":               `[{"template_id":"t2","native_template_id":"tpl2","revision":"tpl2.r1","expected_envd_version":"0.8.0"}]`,
+		"E2B_SHIM_TEMPLATES":               `[{"template_id":"t2","native_template_id":"tpl2","revision":"tpl2.r1","expected_envd_version":"0.8.0","default_user":"user"}]`,
 	})
 	cfg := mustLoad(t, config.Source{Path: writeConfig(t, validFile)}, env)
 	if cfg.Listen != "127.0.0.1:19090" || cfg.CompatPrefix != "/compat/e2b-test" || cfg.AdapterID != "adapter-2" ||
@@ -257,6 +258,7 @@ func TestLoadTemplateOptionalFields(t *testing.T) {
       "native_template_id": "tpl-1",
       "revision": "rev-1",
       "expected_envd_version": "0.8.0",
+      "default_user": "user",
       "ready": false,
       "profile_compatible": true,
       "timeout_max_seconds": 60
@@ -266,6 +268,7 @@ func TestLoadTemplateOptionalFields(t *testing.T) {
       "native_template_id": "tpl-2",
       "revision": "` + strings.Repeat("r", 63) + `",
       "expected_envd_version": "0.8.0",
+      "default_user": "user",
       "ready": true,
       "profile_compatible": false,
       "timeout_max_seconds": 1800
@@ -376,19 +379,21 @@ func TestLoadFailures(t *testing.T) {
 		{name: "timeout default below min", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_DEFAULT_SECONDS": "30"}), wantErr: "timeout_default_seconds: must not be below timeout_min_seconds"},
 		{name: "timeout min zero", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_MIN_SECONDS": "0"}), wantErr: "timeout_min_seconds: must be at least 60"},
 		{name: "timeout min below floor", file: validFile, env: envWith(map[string]string{"E2B_SHIM_TIMEOUT_MIN_SECONDS": "59"}), wantErr: "timeout_min_seconds: must be at least 60"},
-		{name: "duplicate selector", file: `{"templates":[{"template_id":"a","native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0"},{"template_id":"a","native_template_id":"t2","revision":"r2","expected_envd_version":"0.8.0"}]}`, wantErr: "duplicate template selector"},
-		{name: "duplicate alias", file: `{"templates":[{"template_id":"a","aliases":["x"],"native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0"},{"template_id":"b","aliases":["x"],"native_template_id":"t2","revision":"r2","expected_envd_version":"0.8.0"}]}`, wantErr: "duplicate template selector"},
-		{name: "duplicate revision", file: `{"templates":[{"template_id":"a","native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0"},{"template_id":"b","native_template_id":"t2","revision":"r1","expected_envd_version":"0.8.0"}]}`, wantErr: "duplicate revision"},
-		{name: "empty template field", file: `{"templates":[{"template_id":"a","native_template_id":"t","expected_envd_version":"0.8.0"}]}`, wantErr: "templates[0].revision: must not be empty"},
-		{name: "empty alias", file: `{"templates":[{"template_id":"b","aliases":[""],"native_template_id":"t","revision":"r","expected_envd_version":"0.8.0"}]}`, wantErr: "templates[0].aliases[0]: must not be empty"},
+		{name: "duplicate selector", file: `{"templates":[{"template_id":"a","native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0","default_user":"user"},{"template_id":"a","native_template_id":"t2","revision":"r2","expected_envd_version":"0.8.0","default_user":"user"}]}`, wantErr: "duplicate template selector"},
+		{name: "duplicate alias", file: `{"templates":[{"template_id":"a","aliases":["x"],"native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0","default_user":"user"},{"template_id":"b","aliases":["x"],"native_template_id":"t2","revision":"r2","expected_envd_version":"0.8.0","default_user":"user"}]}`, wantErr: "duplicate template selector"},
+		{name: "duplicate revision", file: `{"templates":[{"template_id":"a","native_template_id":"t1","revision":"r1","expected_envd_version":"0.8.0","default_user":"user"},{"template_id":"b","native_template_id":"t2","revision":"r1","expected_envd_version":"0.8.0","default_user":"user"}]}`, wantErr: "duplicate revision"},
+		{name: "empty template field", file: `{"templates":[{"template_id":"a","native_template_id":"t","expected_envd_version":"0.8.0","default_user":"user"}]}`, wantErr: "templates[0].revision: must not be empty"},
+		{name: "missing default user", file: `{"templates":[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0"}]}`, wantErr: "templates[0].default_user: must not be empty"},
+		{name: "default user whitespace", file: strings.Replace(validFile, `"default_user": "user"`, `"default_user": "a user"`, 1), wantErr: "templates[0].default_user: must not contain whitespace", doNotEcho: "a user"},
+		{name: "empty alias", file: `{"templates":[{"template_id":"b","aliases":[""],"native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","default_user":"user"}]}`, wantErr: "templates[0].aliases[0]: must not be empty"},
 		{name: "empty templates env", env: envWith(map[string]string{"E2B_SHIM_TEMPLATES": ""}), wantErr: "E2B_SHIM_TEMPLATES"},
 		{name: "null templates env", env: envWith(map[string]string{"E2B_SHIM_TEMPLATES": "null"}), wantErr: "E2B_SHIM_TEMPLATES: must not be null"},
 		{name: "null config file", file: " \nnull\t", wantErr: "config file: must not be null"},
 		{name: "null template element in file", file: `{"templates": [null]}`, wantErr: "templates[0]: must not be null"},
-		{name: "noncanonical ready clears false", file: `{"templates":[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","ready":false,"READY":null}]}`, wantErr: `unknown field "READY"`},
-		{name: "noncanonical timeout cap clears cap", file: `{"templates":[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","timeout_max_seconds":120,"TIMEOUT_MAX_SECONDS":null}]}`, wantErr: `unknown field "TIMEOUT_MAX_SECONDS"`},
-		{name: "noncanonical profile flag in env", env: envWith(map[string]string{"E2B_SHIM_TEMPLATES": `[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","Profile_Compatible":false}]`}), wantErr: `unknown field "Profile_Compatible"`},
-		{name: "noncanonical required template field", file: `{"templates":[{"Template_ID":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0"}]}`, wantErr: `unknown field "Template_ID"`},
+		{name: "noncanonical ready clears false", file: `{"templates":[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","default_user":"user","ready":false,"READY":null}]}`, wantErr: `unknown field "READY"`},
+		{name: "noncanonical timeout cap clears cap", file: `{"templates":[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","default_user":"user","timeout_max_seconds":120,"TIMEOUT_MAX_SECONDS":null}]}`, wantErr: `unknown field "TIMEOUT_MAX_SECONDS"`},
+		{name: "noncanonical profile flag in env", env: envWith(map[string]string{"E2B_SHIM_TEMPLATES": `[{"template_id":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","default_user":"user","Profile_Compatible":false}]`}), wantErr: `unknown field "Profile_Compatible"`},
+		{name: "noncanonical required template field", file: `{"templates":[{"Template_ID":"a","native_template_id":"t","revision":"r","expected_envd_version":"0.8.0","default_user":"user"}]}`, wantErr: `unknown field "Template_ID"`},
 		{name: "noncanonical secret reference", file: `{"adapter_api_key":{"ENV":"FAKE_ADAPTER_KEY"}}`, wantErr: `unknown field "ENV"`},
 		{name: "null template element in env", env: envWith(map[string]string{"E2B_SHIM_TEMPLATES": `[{}, null]`}), wantErr: "templates[1]: must not be null"},
 		{name: "listen port out of range", file: `{"listen": "127.0.0.1:99999"}`, wantErr: "listen: port must be a decimal number", doNotEcho: "99999"},
