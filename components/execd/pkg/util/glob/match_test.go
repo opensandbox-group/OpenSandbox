@@ -238,6 +238,12 @@ var matchTests = []MatchTest{
 	{"a*{,b}", "a", true, false, nil, false, false, false, true, 0, 0},
 	{"!(a)!(a)z", "bbz", true, false, nil, false, false, false, true, 0, 0},
 	{"!(a)!(a)z", "bbb", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**/z", "xb/y/z", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**", "xb", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)*", "xb", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**/z", "xb/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x/!(a)/**/z", "x/b/y/z", true, false, nil, false, false, false, true, 0, 0},
 }
 
 func TestValidatePattern(t *testing.T) {
@@ -349,7 +355,7 @@ func TestNegatedGroupsBoundedWork(t *testing.T) {
 	pattern := strings.Repeat("!(a)", 12) + "z"
 	name := strings.Repeat("b", 20)
 	state := newMatchState()
-	ok, err := state.doMatchWithSeparator(pattern, name, '/', true, -1, -1, -1, -1, 0, 0)
+	ok, err := state.doMatchWithSeparator(pattern, name, '/', true, -1, -1, -1, -1, 0, 0, true)
 	if ok || err != nil {
 		t.Fatalf("match(%#q, %#q) = %v, %v want false, nil", pattern, name, ok, err)
 	}

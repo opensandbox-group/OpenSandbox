@@ -37,7 +37,7 @@ func ValidPattern(pattern string) bool {
 }
 
 func matchWithSeparator(pattern, name string, separator rune, validate bool) (matched bool, err error) {
-	return newMatchState().doMatchWithSeparator(pattern, name, separator, validate, -1, -1, -1, -1, 0, 0)
+	return newMatchState().doMatchWithSeparator(pattern, name, separator, validate, -1, -1, -1, -1, 0, 0, true)
 }
 
 // matchState carries per-match bookkeeping. Negated groups try every run
@@ -52,6 +52,7 @@ type matchState struct {
 type matchKey struct {
 	pattern, name   string
 	patIdx, nameIdx int
+	startOfSegment  bool
 }
 
 func newMatchState() *matchState {
@@ -59,13 +60,13 @@ func newMatchState() *matchState {
 }
 
 //nolint:gocognit,nestif,gocyclo,maintidx
-func (s *matchState) doMatchWithSeparator(pattern, name string, separator rune, validate bool, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, patIdx, nameIdx int) (matched bool, err error) {
+func (s *matchState) doMatchWithSeparator(pattern, name string, separator rune, validate bool, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, patIdx, nameIdx int, startOfSegment bool) (matched bool, err error) {
 	s.calls++
 	if s.memo != nil && doublestarPatternBacktrack < 0 && doublestarNameBacktrack < 0 && starPatternBacktrack < 0 && starNameBacktrack < 0 {
 		// With no pending backtrack the result depends only on these inputs.
 		// The memo is allocated by the first negated group, so patterns
 		// without one pay nothing for it.
-		key := matchKey{pattern: pattern, name: name, patIdx: patIdx, nameIdx: nameIdx}
+		key := matchKey{pattern: pattern, name: name, patIdx: patIdx, nameIdx: nameIdx, startOfSegment: startOfSegment}
 		if cached, ok := s.memo[key]; ok {
 			return cached, nil
 		}
@@ -78,7 +79,6 @@ func (s *matchState) doMatchWithSeparator(pattern, name string, separator rune, 
 
 	patLen := len(pattern)
 	nameLen := len(name)
-	startOfSegment := true
 MATCH:
 	for nameIdx < nameLen {
 		if patIdx < patLen {
@@ -232,12 +232,14 @@ MATCH:
 					segmentEnd += nameRuneLen
 				}
 				for runEnd := nameIdx; ; {
-					innerMatched, err := s.doMatchWithSeparator(inner, name[nameIdx:runEnd], separator, validate, -1, -1, -1, -1, 0, 0)
+					innerMatched, err := s.doMatchWithSeparator(inner, name[nameIdx:runEnd], separator, validate, -1, -1, -1, -1, 0, 0, true)
 					if err != nil {
 						return false, err
 					}
 					if !innerMatched {
-						restMatched, err := s.doMatchWithSeparator(rest, name, separator, validate, -1, -1, -1, -1, negateIdx, runEnd)
+						// What follows the group is inside the same segment, so a
+						// `**` right after it must not cross directories.
+						restMatched, err := s.doMatchWithSeparator(rest, name, separator, validate, -1, -1, -1, -1, negateIdx, runEnd, false)
 						if err != nil || restMatched {
 							return restMatched, err
 						}
@@ -268,14 +270,14 @@ MATCH:
 					}
 					commaIdx += patIdx
 
-					result, err := s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:commaIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx)
+					result, err := s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:commaIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx, true)
 					if result || err != nil {
 						return result, err
 					}
 
 					patIdx = commaIdx + 1
 				}
-				return s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx)
+				return s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx, true)
 
 			case '\\':
 				if separator != '\\' {
