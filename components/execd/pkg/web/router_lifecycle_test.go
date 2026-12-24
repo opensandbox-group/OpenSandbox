@@ -130,7 +130,8 @@ func TestLifecycleRunExecutesConfiguredHook(t *testing.T) {
 	withTestBinding(t, nil)
 	marker := filepath.Join(t.TempDir(), "flushed")
 	r := withLifecycleConfig(t, &lifecycle.Config{
-		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "echo flushed; touch " + marker}},
+		// The sleep gives the run a duration a whole-milliseconds report can show.
+		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "sleep 0.02; echo flushed; touch " + marker}},
 	})
 
 	w := runLifecycleEvent(t, r, "prePause")
@@ -142,7 +143,7 @@ func TestLifecycleRunExecutesConfiguredHook(t *testing.T) {
 	require.NotNil(t, result.ExitCode)
 	require.Equal(t, 0, *result.ExitCode)
 	require.Equal(t, "flushed\n", result.Stdout)
-	require.Greater(t, result.DurationMs, int64(0))
+	require.GreaterOrEqual(t, result.DurationMs, int64(20))
 	require.FileExists(t, marker)
 }
 
