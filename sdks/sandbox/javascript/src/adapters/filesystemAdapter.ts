@@ -114,10 +114,10 @@ async function collectBytes(
 }
 
 function toReadableStream(
-  it: AsyncIterable<Uint8Array>
+  it: AsyncIterable<Uint8Array>,
+  cancelSource: () => Promise<void>,
+  highWaterMark = 1,
 ): ReadableStream<Uint8Array> {
-  const RS: any = ReadableStream as any;
-  if (typeof RS?.from === "function") return RS.from(it);
   const iterator = it[Symbol.asyncIterator]();
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -129,9 +129,10 @@ function toReadableStream(
       controller.enqueue(r.value);
     },
     async cancel() {
+      await cancelSource();
       await iterator.return?.();
     },
-  });
+  }, { highWaterMark });
 }
 
 function basename(p: string): string {
@@ -167,6 +168,7 @@ async function* multipartUploadBody(opts: {
   fileName: string;
   fileContentType: string;
   file: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>;
+  fileReader: { current?: ReadableStreamDefaultReader<Uint8Array> };
 }): AsyncIterable<Uint8Array> {
   const b = opts.boundary;
 
@@ -188,6 +190,7 @@ async function* multipartUploadBody(opts: {
 
   if (isReadableStream(opts.file)) {
     const reader = opts.file.getReader();
+    opts.fileReader.current = reader;
     let completed = false;
     try {
       while (true) {
@@ -199,6 +202,7 @@ async function* multipartUploadBody(opts: {
         if (value) yield value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
       }
     } finally {
+      opts.fileReader.current = undefined;
       if (!completed) {
         await reader.cancel().catch(() => undefined);
       }
@@ -548,14 +552,29 @@ export class FilesystemAdapter implements SandboxFiles {
       const boundary = `opensandbox_${Math.random()
         .toString(16)
         .slice(2)}_${Date.now()}`;
+      const fileReader: { current?: ReadableStreamDefaultReader<Uint8Array> } = {};
       const bodyIt = multipartUploadBody({
         boundary,
         metadataJson,
         fileName,
         fileContentType: "application/octet-stream",
         file: data,
+        fileReader,
       });
-      const stream = toReadableStream(bodyIt);
+      const RS: any = ReadableStream as any;
+      const stream = isReadableStream(data)
+        ? toReadableStream(bodyIt, async () => {
+            // Cancel a pending source read before returning from the multipart
+            // generator; otherwise iterator.return() waits behind that read.
+            await fileReader.current?.cancel().catch(() => undefined);
+          })
+        : typeof RS?.from === "function"
+          ? RS.from(bodyIt)
+          : toReadableStream(
+              bodyIt,
+              async () => undefined,
+              0,
+            );
 
       const headers = new Headers(this.opts.headers);
       headers.set("content-type", `multipart/form-data; boundary=${boundary}`);

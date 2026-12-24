@@ -24,6 +24,7 @@ import kotlin.time.toJavaDuration
  *
  * @property command The command content to execute
  * @property background Whether to run in background (detached)
+ * @property cancelOnDisconnect Cancel a foreground command when the HTTP/SSE client disconnects
  * @property workingDirectory Directory to execute command in
  * @property timeout Maximum execution time; server will terminate when reached.  Null means the server will not enforce any timeout.
  * @property uid Unix user ID used to run the command process
@@ -35,6 +36,7 @@ class RunCommandRequest private constructor(
     val command: String,
     val argv: List<String>?,
     val background: Boolean,
+    val cancelOnDisconnect: Boolean,
     val workingDirectory: String?,
     val timeout: Duration?,
     val uid: Int?,
@@ -51,6 +53,7 @@ class RunCommandRequest private constructor(
         private var command: String? = null
         private var argv: List<String>? = null
         private var background: Boolean = false
+        private var cancelOnDisconnect: Boolean = false
         private var workingDirectory: String? = null
         private var timeout: Duration? = null
         private var uid: Int? = null
@@ -74,6 +77,11 @@ class RunCommandRequest private constructor(
 
         fun background(background: Boolean): Builder {
             this.background = background
+            return this
+        }
+
+        fun cancelOnDisconnect(cancelOnDisconnect: Boolean): Builder {
+            this.cancelOnDisconnect = cancelOnDisconnect
             return this
         }
 
@@ -141,6 +149,7 @@ class RunCommandRequest private constructor(
                 command = commandValue,
                 argv = argv,
                 background = background,
+                cancelOnDisconnect = cancelOnDisconnect,
                 workingDirectory = workingDirectory,
                 timeout = timeout,
                 uid = uid,

@@ -108,6 +108,7 @@ jobs:
           sudo apt-get install -y nftables iproute2 util-linux
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables \
             TestDynamicElementRenewal \
+            TestNftDynamicNetlinkLeases \
             TestNftDomainAnswerDoesNotShortenSharedLease \
             TestNftPolicyReplacementKeepsOnlySurvivingDomainLeases \
             TestNftSharedIPTeardownCountsOnlyDroppedLeases \
@@ -120,7 +121,8 @@ jobs:
             TestNftRealMissingTableFallback \
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
-            TestNftOrdinaryPortDenyPreservesLiveDNSStream
+            TestNftOrdinaryPortDenyPreservesLiveDNSStream \
+            TestNftPreInboundReplySurvivesColdStartDeny
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \

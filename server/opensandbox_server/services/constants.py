@@ -38,6 +38,9 @@ SANDBOX_EMBEDDING_PROXY_PORT_LABEL = (
 SANDBOX_HTTP_PORT_LABEL = "opensandbox.io/http-port"  # maps container 8080 -> host port
 SANDBOX_OSSFS_MOUNTS_LABEL = "opensandbox.io/ossfs-mounts"
 SANDBOX_MANAGED_VOLUMES_LABEL = "opensandbox.io/volume-managed-by"
+# Workload annotation: JSON list of server-managed PVC names and UIDs.
+# An absent annotation means the inventory is unknown, not empty.
+SANDBOX_MANAGED_PVCS_ANNOTATION = "opensandbox.io/managed-pvcs"
 OPEN_SANDBOX_INGRESS_HEADER = "OpenSandbox-Ingress-To"
 OPEN_SANDBOX_EGRESS_AUTH_HEADER = "OPENSANDBOX-EGRESS-AUTH"
 # Response header published by the lifecycle server on endpoint lookups:
@@ -186,6 +189,7 @@ class SandboxErrorCodes:
     K8S_INITIALIZATION_ERROR = "KUBERNETES::INITIALIZATION_ERROR"
     K8S_SANDBOX_NOT_FOUND = "KUBERNETES::SANDBOX_NOT_FOUND"
     K8S_POD_FAILED = "KUBERNETES::POD_FAILED"
+    K8S_INVALID_CONFIGURATION = "KUBERNETES::INVALID_CONFIGURATION"
     K8S_POD_READY_TIMEOUT = "KUBERNETES::POD_READY_TIMEOUT"
     K8S_API_ERROR = "KUBERNETES::API_ERROR"
     K8S_POD_IP_NOT_AVAILABLE = "KUBERNETES::POD_IP_NOT_AVAILABLE"

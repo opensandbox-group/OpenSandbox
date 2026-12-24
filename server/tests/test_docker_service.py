@@ -215,6 +215,184 @@ async def test_create_sandbox_applies_security_defaults(mock_docker):
 
 @pytest.mark.asyncio
 @patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_orders_lifecycle_calls_sent_while_provisioning(mock_docker, tmp_path):
+    """A sandbox is listed once its container exists, before create returns.
+
+    A renew sent in that window used to return 200 and then be overwritten by
+    create's own expiration scheduling, so the sandbox expired at its original
+    time; a delete made create fail with 500. Such calls now run after create.
+    """
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = MagicMock()
+    mock_docker.from_env.return_value = mock_client
+
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+    renewed = datetime.now(timezone.utc) + timedelta(minutes=30)
+    renew_done = threading.Event()
+    renew_threads: list[threading.Thread] = []
+
+    def provision_step(container, sandbox_id, *args, **kwargs):
+        # The container exists now; another client renews the sandbox it just listed.
+        listed = MagicMock()
+        original_expiry = datetime.now(timezone.utc) + timedelta(seconds=120)
+        listed.attrs = {
+            "Config": {
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                    SANDBOX_EXPIRES_AT_LABEL: original_expiry.isoformat(),
+                }
+            }
+        }
+
+        def renew():
+            with patch.object(service, "_get_container_by_sandbox_id", return_value=listed):
+                service.renew_expiration(
+                    sandbox_id, RenewSandboxExpirationRequest(expiresAt=renewed)
+                )
+            renew_done.set()
+
+        t = threading.Thread(target=renew)
+        renew_threads.append(t)
+        t.start()
+        renew_done.wait(0.5)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime", side_effect=provision_step),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 40001),
+                "8080": ("0.0.0.0", 40002),
+            },
+        ),
+    ):
+        response = await service.create_sandbox(request)
+
+    renew_threads[0].join(5)
+    assert renew_done.is_set()
+    assert service._get_tracked_expiration(response.id, {}) == renewed
+    service._remove_expiration_tracking(response.id)
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_orders_delete_sent_while_provisioning(mock_docker, tmp_path):
+    """A delete sent while create is still provisioning must wait until create finishes.
+
+    Without holding the lifecycle lock across provisioning, delete removed the
+    container before create started it, causing create to fail with 500
+    (DockerNotFound). With the lock held, create completes normally and delete
+    then removes the container, expiration tracking, and persisted metadata.
+    """
+    container = MagicMock()
+    container_removed = threading.Event()
+
+    def remove_container(*args, **kwargs):
+        container_removed.set()
+
+    def start_container():
+        if container_removed.is_set():
+            raise DockerNotFound("No such container")
+
+    container.remove.side_effect = remove_container
+    container.start.side_effect = start_container
+
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = container
+    mock_docker.from_env.return_value = mock_client
+
+    metadata_root = tmp_path / "metadata"
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=metadata_root)
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+    delete_started = threading.Event()
+    delete_done = threading.Event()
+    delete_finished_during_provision = False
+    delete_errors: list[BaseException] = []
+    delete_threads: list[threading.Thread] = []
+
+    def provision_step(created_container, sandbox_id, *args, **kwargs):
+        nonlocal delete_finished_during_provision
+        created_container.attrs = {
+            "Config": {
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                }
+            }
+        }
+        service._metadata_store.set_transition(sandbox_id, "Running", datetime.now(timezone.utc))
+
+        def delete():
+            delete_started.set()
+            try:
+                with patch.object(
+                    service, "_get_container_by_sandbox_id", return_value=created_container
+                ):
+                    service.delete_sandbox(sandbox_id)
+            except BaseException as exc:  # noqa: BLE001
+                delete_errors.append(exc)
+            finally:
+                delete_done.set()
+
+        t = threading.Thread(target=delete)
+        delete_threads.append(t)
+        t.start()
+        delete_started.wait(5)
+        # delete_sandbox must stay blocked until _provision_sandbox releases the lock.
+        delete_finished_during_provision = delete_done.wait(0.2)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime", side_effect=provision_step),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 40001),
+                "8080": ("0.0.0.0", 40002),
+            },
+        ),
+    ):
+        response = await service.create_sandbox(request)
+
+    delete_threads[0].join(5)
+    assert delete_started.is_set()
+    assert not delete_finished_during_provision
+    assert delete_done.is_set()
+    assert not delete_errors
+    container.start.assert_called_once()
+    container.kill.assert_called_once()
+    container.remove.assert_called_once_with(force=True)
+    assert response.id not in service._sandbox_expirations
+    assert response.id not in service._expiration_timers
+    assert service._metadata_store.get_transition_time(response.id, "Running") is None
+    assert [p for p in metadata_root.rglob("*") if p.is_file()] == []
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
 async def test_create_sandbox_unconfines_system_paths_for_bwrap_isolation(mock_docker):
     mock_client = MagicMock()
     mock_client.containers.list.return_value = []
@@ -7702,6 +7880,88 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
         name=runtime_volume, labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
     )
     client.api.remove_volume.assert_called_once_with(runtime_volume)
+
+
+@pytest.mark.parametrize("remove_fails", [False, True])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_expiration_timer_fails_to_start(
+    egress_port_retry_sandbox, egress_port_binding_sets, remove_fails
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": 60})
+    bindings = egress_port_binding_sets[0]
+    sandbox_id = "timer-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+    if remove_fails:
+        main.remove.side_effect = DockerException("container removal failed")
+
+    timer_error = RuntimeError("can't start new thread")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=bindings),
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(threading.Timer, "start", side_effect=timer_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is timer_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    release.assert_called_once_with(bindings)
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+    if remove_fails:
+        sidecar.remove.assert_not_called()
+        client.api.remove_volume.assert_not_called()
+    else:
+        sidecar.remove.assert_called_once_with(force=True)
+        client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+
+
+@pytest.mark.parametrize("timeout", [None, 60])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_response_construction_fails(
+    egress_port_retry_sandbox, egress_port_binding_sets, timeout
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": timeout})
+    sandbox_id = "response-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+
+    response_error = RuntimeError("failed to build create response")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(docker_service, "Timer") as timer,
+        patch.object(docker_service, "CreateSandboxResponse", side_effect=response_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is response_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    sidecar.remove.assert_called_once_with(force=True)
+    client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+    if timeout is not None:
+        timer.return_value.start.assert_called_once_with()
+        timer.return_value.cancel.assert_called_once_with()
+    else:
+        timer.assert_not_called()
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
 
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])

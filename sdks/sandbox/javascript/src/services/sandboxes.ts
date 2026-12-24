@@ -44,9 +44,13 @@ export interface Sandboxes {
   /**
    * Create a sandbox from a `Succeeded` fsb template.
    *
-   * Template mode fixes the workload shape on the server: only metadata,
-   * network policy and extensions may accompany the template id, and the
-   * timeout is required.
+   * Template mode fixes the workload shape on the server: env overrides,
+   * metadata, network policy, extensions and the idle policy may accompany
+   * the template id, and the timeout is required. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool. Env applies only to new standard
+   * commands and bash/PTY sessions without restarting the restored entrypoint.
    */
   createSandboxFromTemplate(
     req: CreateSandboxFromTemplateRequest,

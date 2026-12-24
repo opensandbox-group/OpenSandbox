@@ -384,6 +384,17 @@ func TestRuntimeInitGateDisabledByDefault(t *testing.T) {
 	require.Equal(t, http.StatusOK, doRequest(t, r, http.MethodGet, "/api", "").Code)
 }
 
+func TestRecoveryMiddlewareAnswersPanicWithInternalServerError(t *testing.T) {
+	r := gin.New()
+	r.Use(recoveryMiddleware())
+	r.GET("/panic", func(*gin.Context) { panic("boom") })
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/panic", nil))
+
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+}
+
 func TestNewRouterServesInitRoutes(t *testing.T) {
 	withTestBinding(t, nil)
 	withRuntimeInit(t, false)

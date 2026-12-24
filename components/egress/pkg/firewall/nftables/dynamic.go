@@ -24,14 +24,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 const (
-	maxResolvedDomains    = 128
-	maxDomainAddresses    = 64
+	maxResolvedDomains    = 1024
+	maxDomainAddresses    = 256
 	domainRefreshWorkers  = 4
 	domainRefreshInterval = 30 * time.Second
 	domainLookupTimeout   = 5 * time.Second
@@ -44,6 +45,11 @@ const (
 	// number of leases about to expire instead of the number of tracked
 	// domains (issue #1805).
 	domainRefreshLead = 2 * domainRefreshInterval
+	// domainIdleRefreshTTL stops background DNS revalidation for domains that
+	// have had neither a foreground query nor active/grace TCP traffic within
+	// this window, allowing their kernel leases to expire and free slots
+	// without evicting live grants (issue #4062).
+	domainIdleRefreshTTL = 10 * time.Minute
 	// domainBackoffMax caps the exponential retry delay for a domain whose
 	// revalidation keeps failing; domainBackoffMaxStep bounds the shift so
 	// the delay calculation cannot overflow.
@@ -53,6 +59,7 @@ const (
 
 type resolvedDomain struct {
 	addresses   map[netip.Addr]domainLease
+	lastQueried time.Time
 	lastAttempt time.Time
 	failures    int
 	retryAt     time.Time
@@ -113,7 +120,10 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 	if len(deadlines) > maxDomainAddresses {
 		return fmt.Errorf("too many DNS addresses to track for %q (limit %d)", domain, maxDomainAddresses)
 	}
-	entry := &resolvedDomain{addresses: make(map[netip.Addr]domainLease, len(deadlines))}
+	entry := &resolvedDomain{
+		addresses:   make(map[netip.Addr]domainLease, len(deadlines)),
+		lastQueried: now,
+	}
 	for addr, expiry := range deadlines {
 		entry.addresses[addr] = domainLease{dnsUntil: expiry, renewable: true}
 	}
@@ -146,14 +156,7 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 		}
 	} else if len(m.domains) >= maxResolvedDomains {
 		for candidate, tracked := range m.domains {
-			live := false
-			for address, lease := range tracked.addresses {
-				if m.holdsDomainCapacity(address, lease, now) {
-					live = true
-					break
-				}
-			}
-			if !live {
+			if !m.domainHoldsCapacity(tracked, now) {
 				victim = candidate
 				break
 			}
@@ -166,6 +169,7 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 		return err
 	}
 	if victim != "" {
+		m.recordRetiredDomainLocked(victim, m.domains[victim])
 		delete(m.domains, victim)
 	}
 	m.domains[domain] = entry
@@ -177,6 +181,88 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 // poll, but cannot revive an unrelated expired owner of the shared IP.
 func (m *Manager) holdsDomainCapacity(addr netip.Addr, lease domainLease, now time.Time) bool {
 	return lease.deadline().After(now) || m.tracker.previouslyCredited(addr, lease.tcpUntil)
+}
+
+func (m *Manager) domainHoldsCapacity(entry *resolvedDomain, now time.Time) bool {
+	for address, lease := range entry.addresses {
+		if m.holdsDomainCapacity(address, lease, now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) domainHasActiveTCP(entry *resolvedDomain, now time.Time) bool {
+	for address, lease := range entry.addresses {
+		if lease.tcpUntil.After(now) || m.tracker.previouslyCredited(address, lease.tcpUntil) {
+			return true
+		}
+	}
+	return false
+}
+
+// maxRetiredDomainAddrs bounds the revocation history retained for expired
+// domain mappings so dropEstablished can still tear down long-lived non-TCP
+// flows (e.g., UDP/QUIC) without consuming active domain slots (issue #4062).
+const maxRetiredDomainAddrs = 16_384
+
+func (m *Manager) recordRetiredDomainLocked(domain string, entry *resolvedDomain) {
+	if entry == nil || len(entry.addresses) == 0 {
+		return
+	}
+	for addr := range entry.addresses {
+		m.recordRetiredAddrLocked(domain, addr)
+	}
+}
+
+func (m *Manager) recordRetiredAddrLocked(domain string, addr netip.Addr) {
+	if domain == "" || !addr.IsValid() || m.domainPolicy == nil || m.domainPolicy.DefaultAction != policy.ActionDeny {
+		return
+	}
+	if m.retiredDomains == nil {
+		m.retiredDomains = make(map[string]map[netip.Addr]struct{})
+	}
+	addrs := m.retiredDomains[domain]
+	if _, exists := addrs[addr]; exists {
+		return
+	}
+	if m.retiredAddrCount >= maxRetiredDomainAddrs {
+		m.retiredOverflowed = true
+		return
+	}
+	if addrs == nil {
+		addrs = make(map[netip.Addr]struct{}, 1)
+		m.retiredDomains[domain] = addrs
+	}
+	addrs[addr] = struct{}{}
+	m.retiredAddrCount++
+}
+
+// domainNeedsCarryProtection reports whether any renewable address in entry
+// currently relies on dyn_allow_v4/v6 to bypass a carried non-deny teardown
+// drop in m.lastDrops (e.g., an established UDP/QUIC flow admitted after a
+// previous dropEstablished removed an overlapping IP/CIDR allow or installed a
+// catch-all drop). Letting such a lease expire would cut off the still-allowed
+// flow without a policy change (issue #4062).
+func (m *Manager) domainNeedsCarryProtection(entry *resolvedDomain) bool {
+	if m.lastDrops.Empty() {
+		return false
+	}
+	for addr, lease := range entry.addresses {
+		if !lease.renewable {
+			continue
+		}
+		if !targetsMatch(m.lastDrops.DenyAddrs, m.lastDrops.DenyPrefixes, nil, addr, 0) && m.lastDrops.Matches(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) isDomainIdle(entry *resolvedDomain, now time.Time) bool {
+	return now.Sub(entry.lastQueried) > domainIdleRefreshTTL &&
+		!m.domainHasActiveTCP(entry, now) &&
+		!m.domainNeedsCarryProtection(entry)
 }
 
 func (m *Manager) StartDomainRefresh(ctx context.Context, lookup func(context.Context, string) ([]ResolvedIP, error)) {
@@ -227,6 +313,13 @@ func (m *Manager) refreshDomains(ctx context.Context, lookup func(context.Contex
 	due := now.Add(domainRefreshLead)
 	candidates := make([]candidate, 0, len(m.domains))
 	for domain, entry := range m.domains {
+		if m.isDomainIdle(entry, now) {
+			if !m.domainHoldsCapacity(entry, now) {
+				m.recordRetiredDomainLocked(domain, entry)
+				delete(m.domains, domain)
+			}
+			continue
+		}
 		// Only query domains whose earliest observed-address lease expires
 		// within the lead window (or has already lapsed), unless a previous
 		// failure put the domain on backoff.
@@ -362,6 +455,7 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 			}
 		} else {
 			if !m.holdsDomainCapacity(addr, lease, now) {
+				m.recordRetiredAddrLocked(domain, addr)
 				delete(entry.addresses, addr)
 				continue
 			}
@@ -378,14 +472,19 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 }
 
 const (
-	dynAllowV4Set  = "dyn_allow_v4"
-	dynAllowV6Set  = "dyn_allow_v6"
+	dynAllowV4Set  = constants.NftSetDynamicAllowV4
+	dynAllowV6Set  = constants.NftSetDynamicAllowV6
 	dynSetTimeoutS = 360
 	// nftTTLSlackSec is added to the DNS TTL before clamping, so allow entries
 	// slightly outlive the resolver cache and reduce races with short TTLs.
 	nftTTLSlackSec = 60
 	minTTLSec      = 60
-	maxTTLSec      = 360 // max DNS TTL (300) + nftTTLSlackSec
+	// MaxClientDNSTTLSec caps both the DNS TTL used for dynamic leases and the
+	// client-visible A/AAAA/CNAME TTL returned under default-deny dns+nft so
+	// workloads re-query before idle domains stop background revalidation
+	// (issue #4062).
+	MaxClientDNSTTLSec = 300
+	maxTTLSec          = MaxClientDNSTTLSec + nftTTLSlackSec
 )
 
 // ResolvedIP is a single IP learned from DNS with TTL for dynamic nft set.

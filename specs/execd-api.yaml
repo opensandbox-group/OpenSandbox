@@ -2842,6 +2842,11 @@ components:
             import numpy as np
             result = np.array([1, 2, 3])
             print(result)
+        cancel_on_disconnect:
+          type: boolean
+          default: false
+          description: "When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open)."
+          example: false
 
     RunCommandRequest:
       type: object
@@ -2874,6 +2879,11 @@ components:
           type: boolean
           description: Whether to run command in detached mode
           default: false
+          example: false
+        cancel_on_disconnect:
+          type: boolean
+          default: false
+          description: "When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open)."
           example: false
         timeout:
           type: integer

@@ -372,6 +372,29 @@ public class IsolatedSessionsAdapterBackgroundTests
     }
 
     [Fact]
+    public async Task RunAsync_ThrowsWhenStreamEndsWithoutTerminalEvent()
+    {
+        var adapter = CreateAdapter(RunStreamHandler(CutOffRunStream));
+
+        var ex = await Assert.ThrowsAsync<SandboxException>(
+            () => adapter.RunInternalAsync("sess-1", "echo partial"));
+
+        ex.Error.Code.Should().Be(SandboxErrorCodes.CommandStreamIncomplete);
+    }
+
+    [Fact]
+    public async Task RunAsync_ReturnsWhenStreamCompletes()
+    {
+        var adapter = CreateAdapter(RunStreamHandler(
+            CutOffRunStream + "data: {\"type\":\"execution_complete\",\"timestamp\":3}\n\n"));
+
+        var execution = await adapter.RunInternalAsync("sess-1", "echo partial");
+
+        execution.ExitCode.Should().Be(0);
+        execution.Logs.Stdout.Select(m => m.Text).Should().Equal("partial");
+    }
+
+    [Fact]
     public async Task BackgroundMethods_RejectBlankOrNegativeInputs()
     {
         var handler = new RouteHandler(_ => new RouteResponse(HttpStatusCode.OK, "{}"));
@@ -385,6 +408,17 @@ public class IsolatedSessionsAdapterBackgroundTests
         await Assert.ThrowsAsync<InvalidArgumentException>(() => adapter.RunLogsInternalAsync("sess-1", "run-1", cursor: -1));
         handler.Requests.Should().BeEmpty();
     }
+
+    private const string CutOffRunStream =
+        "data: {\"type\":\"init\",\"text\":\"run-1\",\"timestamp\":1}\n\n" +
+        "data: {\"type\":\"stdout\",\"text\":\"partial\",\"timestamp\":2}\n\n";
+
+    private static RouteHandler RunStreamHandler(string stream) =>
+        new(request =>
+            request.Method == HttpMethod.Post &&
+            request.RequestUri!.PathAndQuery == "/v1/isolated/session/sess-1/run"
+                ? new RouteResponse(HttpStatusCode.OK, stream, "text/event-stream")
+                : new RouteResponse(HttpStatusCode.InternalServerError, "wrong endpoint"));
 
     private const string CreateSessionResponse =
         """{ "session_id": "sess-1", "created_at": "2026-01-02T03:04:05Z" }""";

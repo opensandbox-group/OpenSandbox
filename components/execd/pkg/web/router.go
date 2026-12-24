@@ -55,10 +55,23 @@ var unauthenticatedPaths = map[string]struct{}{
 	"/ready": {},
 }
 
+// recoveryMiddleware answers a panic with a 500, like gin.Recovery. It passes
+// http.ErrAbortHandler on to the server: the proxy panics with it when the
+// upstream breaks off a response, and the server then cuts the connection
+// instead of ending the response as if it were complete.
+func recoveryMiddleware() gin.HandlerFunc {
+	return gin.CustomRecovery(func(c *gin.Context, recovered any) {
+		if recovered == http.ErrAbortHandler { //nolint:errorlint // the panic value is never wrapped
+			panic(recovered)
+		}
+		c.AbortWithStatus(http.StatusInternalServerError)
+	})
+}
+
 func NewRouter(accessToken string) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery())
+	r.Use(recoveryMiddleware())
 	// The runtime-init gate runs before auth: pre-init business APIs answer
 	// a uniform 503 regardless of credentials, and the access-token check
 	// only sees requests that passed the gate.
