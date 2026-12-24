@@ -706,3 +706,48 @@ func TestSandboxEntryPointsRejectMultipleReadyOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestSandboxEntryPointsRejectNegativeReadyTimeoutBeforeAnyRequest(t *testing.T) {
+	var requests atomic.Int32
+	config := ConnectionConfig{
+		Domain: "unused.invalid",
+		HTTPClient: &http.Client{Transport: readinessRoundTripper(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+		})},
+	}
+	sb := &Sandbox{id: "example", config: &config}
+	for _, tt := range []struct {
+		name string
+		call func(...ReadyOptions) (*Sandbox, error)
+	}{
+		{"resume", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return ResumeSandbox(context.Background(), config, sb.id, opts...)
+		}},
+		{"resume with timeout", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return ResumeSandboxWithTimeout(context.Background(), config, sb.id, 60, opts...)
+		}},
+		{"instance resume", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return sb.Resume(context.Background(), opts...)
+		}},
+		{"instance resume with timeout", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return sb.ResumeWithTimeout(context.Background(), 60, opts...)
+		}},
+		{"connect", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return ConnectSandbox(context.Background(), config, sb.id, opts...)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tt.call(ReadyOptions{Timeout: -time.Second})
+			var invalid *InvalidArgumentError
+			if result != nil || !errors.As(err, &invalid) || invalid.Field != "Timeout" {
+				t.Fatalf("got sandbox %v and error %v; want no sandbox and InvalidArgumentError for Timeout", result, err)
+			}
+		})
+	}
+	// A negative budget expires at once. Rejected any later, a resume would fail
+	// only after its request had changed the sandbox state.
+	if got := requests.Load(); got != 0 {
+		t.Errorf("requests = %d, want 0", got)
+	}
+}

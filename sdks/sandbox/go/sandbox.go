@@ -605,6 +605,14 @@ func validateReadyOptions(opts []ReadyOptions) error {
 			Message: "at most one ReadyOptions is supported",
 		}
 	}
+	if len(opts) == 1 && opts[0].Timeout < 0 {
+		// A negative budget expires at once. Callers check this before a resume
+		// request, which changes sandbox state, so it must be caught here too.
+		return &InvalidArgumentError{
+			Field:   "Timeout",
+			Message: fmt.Sprintf("must not be negative, got %s", opts[0].Timeout),
+		}
+	}
 	return nil
 }
 
