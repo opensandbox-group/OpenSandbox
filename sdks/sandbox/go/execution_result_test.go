@@ -44,6 +44,21 @@ func TestProcessStreamEvent_ExecdResultShape(t *testing.T) {
 			data: `{"type":"result","results":{"text/plain":"4","text/html":"<b>4</b>"},"timestamp":3}`,
 			want: map[string]string{"text/plain": "4", "text/html": "<b>4</b>"},
 		},
+		{
+			name: "json null stays null text",
+			data: `{"type":"result","results":{"text/plain":null},"timestamp":5}`,
+			want: map[string]string{"text/plain": "null"},
+		},
+		{
+			name: "null text key stays null text",
+			data: `{"type":"result","results":{"text":null},"timestamp":6}`,
+			want: map[string]string{"text": "null", "text/plain": "null"},
+		},
+		{
+			name: "empty string stays empty",
+			data: `{"type":"result","results":{"text/plain":""},"timestamp":7}`,
+			want: map[string]string{"text/plain": ""},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
