@@ -44,6 +44,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -1511,73 +1512,29 @@ func readMitmproxyConfig(path string) string {
 	return string(data)
 }
 
+// parseMitmproxyIgnoreHosts reads ignore_hosts with a YAML decoder, as
+// mitmproxy does, so quoting, escapes and trailing comments match what
+// mitmproxy itself sees.
 func parseMitmproxyIgnoreHosts(config string) []string {
-	lines := strings.Split(config, "\n")
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		key, value, ok := strings.Cut(trimmed, ":")
-		if !ok || strings.TrimSpace(key) != "ignore_hosts" {
-			continue
-		}
-		value = strings.TrimSpace(value)
-		if value != "" {
-			return parseMitmproxyInlineList(value)
-		}
+	var options struct {
+		IgnoreHosts any `yaml:"ignore_hosts"`
+	}
+	if err := yaml.Unmarshal([]byte(config), &options); err != nil {
+		return nil
+	}
+	switch hosts := options.IgnoreHosts.(type) {
+	case string:
+		return []string{hosts}
+	case []any:
 		var out []string
-		for _, itemLine := range lines[i+1:] {
-			itemTrimmed := strings.TrimSpace(itemLine)
-			if itemTrimmed == "" || strings.HasPrefix(itemTrimmed, "#") {
-				continue
-			}
-			if !strings.HasPrefix(itemLine, " ") && !strings.HasPrefix(itemLine, "\t") {
-				break
-			}
-			if !strings.HasPrefix(itemTrimmed, "-") {
-				continue
-			}
-			item := strings.TrimSpace(strings.TrimPrefix(itemTrimmed, "-"))
-			if item != "" {
-				out = append(out, trimYAMLScalar(item))
+		for _, item := range hosts {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
 			}
 		}
 		return out
 	}
 	return nil
-}
-
-func parseMitmproxyInlineList(value string) []string {
-	value = strings.TrimSpace(value)
-	if value == "" || value == "[]" {
-		return nil
-	}
-	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
-		return []string{trimYAMLScalar(value)}
-	}
-	value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
-	if value == "" {
-		return nil
-	}
-	var out []string
-	for _, part := range strings.Split(value, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, trimYAMLScalar(part))
-		}
-	}
-	return out
-}
-
-func trimYAMLScalar(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) >= 2 {
-		if (value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"') {
-			return value[1 : len(value)-1]
-		}
-	}
-	return value
 }
 
 func validateBindingAmbiguity(bindings map[string]Binding) error {

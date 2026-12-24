@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -712,15 +714,36 @@ mode:
   - transparent
 ignore_hosts:
   - '^example\.com$'
-  - ".*\.internal$"
+  - ".*\\.internal$"
 listen_host: 127.0.0.1
 `))
 
 	require.Equal(t, []string{`^example\.com$`, `.*\.internal$`}, parseMitmproxyIgnoreHosts(`
-ignore_hosts: ['^example\.com$', ".*\.internal$"]
+ignore_hosts: ['^example\.com$', ".*\\.internal$"]
 `))
 
 	require.Nil(t, parseMitmproxyIgnoreHosts("ignore_hosts: []"))
+}
+
+func TestParseMitmproxyIgnoreHostsTrailingComments(t *testing.T) {
+	require.Equal(t, []string{`^bank\.example\.com:443$`, `.*\.internal$`}, parseMitmproxyIgnoreHosts(`
+ignore_hosts:
+  - '^bank\.example\.com:443$'  # pinned certificate
+  - .*\.internal$ # internal services
+`))
+
+	require.Equal(t, []string{`^bank\.example\.com$`}, parseMitmproxyIgnoreHosts(`
+ignore_hosts: ['^bank\.example\.com$'] # TLS pass-through
+`))
+}
+
+func TestCompiledIgnoreHostsMatchesCommentedEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("ignore_hosts:\n  - '^api\\.example\\.com$'  # pinned\n"), 0o600))
+
+	compiled := compiledIgnoreHosts(path)
+	require.Len(t, compiled, 1)
+	require.True(t, compiled[0].MatchString("api.example.com"))
 }
 
 func testExchangeCredential(name string) Credential {
