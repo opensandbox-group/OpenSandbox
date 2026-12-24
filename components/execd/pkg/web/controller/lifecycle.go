@@ -20,6 +20,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -82,12 +83,20 @@ func LifecycleRunHandler(ctx *gin.Context) {
 	c.ctx.JSON(status, result)
 }
 
-// LifecycleConfigHandler implements POST /v1/lifecycle/config.
-func LifecycleConfigHandler(ctx *gin.Context) {
+// LifecycleConfigHandler implements POST /v1/lifecycle/config. admitted is
+// the runtime binding the request was authorized under, when there is one.
+func LifecycleConfigHandler(ctx *gin.Context, admitted *binding.Snapshot) {
 	c := newBasicController(ctx)
 	manager := GetRuntimeInitManager()
 	if manager == nil {
 		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, lifecycleUnavailable)
+		return
+	}
+	// Without runtime init the server serves while preStart still runs, and
+	// the startup installs its periodic hooks when it ends. A replacement that
+	// landed before would be overwritten by them.
+	if !manager.Ready() {
+		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, "lifecycle startup has not finished")
 		return
 	}
 	var cfg lifecycle.Config
@@ -95,7 +104,7 @@ func LifecycleConfigHandler(ctx *gin.Context) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "invalid lifecycle config: "+err.Error())
 		return
 	}
-	code, status, err := manager.ApplyLifecycleConfig(&cfg)
+	code, status, err := manager.ApplyLifecycleConfig(&cfg, admitted)
 	if err != nil {
 		c.RespondError(status, code, err.Error())
 		return

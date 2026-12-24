@@ -159,7 +159,12 @@ func (m *RuntimeInitManager) LifecycleConfig() *lifecycle.Config {
 // ApplyLifecycleConfig makes cfg the effective lifecycle config, replacing
 // every hook. The config is persisted first: a later /internal/init that
 // omits the lifecycle, and execd after a restart, must find the same hooks.
-func (m *RuntimeInitManager) ApplyLifecycleConfig(cfg *lifecycle.Config) (model.ErrorCode, int, error) {
+//
+// admitted is the runtime binding the request was authorized under, if any.
+// /internal/init can install another allocation while the request waits for
+// the lock; a request admitted under that other allocation must not write the
+// hooks of the current one.
+func (m *RuntimeInitManager) ApplyLifecycleConfig(cfg *lifecycle.Config, admitted *binding.Snapshot) (model.ErrorCode, int, error) {
 	if err := lifecycle.ValidateConfig(cfg); err != nil {
 		return model.ErrorCodeInvalidRequest, http.StatusBadRequest, fmt.Errorf("invalid lifecycle config: %w", err)
 	}
@@ -167,6 +172,9 @@ func (m *RuntimeInitManager) ApplyLifecycleConfig(cfg *lifecycle.Config) (model.
 	// cannot leave a file that differs from the effective config.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if admitted != nil && !admitted.SameAllocation(binding.CurrentSnapshot()) {
+		return model.ErrorCodeRuntimeError, http.StatusUnauthorized, errors.New("Unauthorized: runtime binding changed concurrently during /v1/lifecycle/config")
+	}
 	if err := lifecycle.PersistConfig(cfg); err != nil {
 		return model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("persist lifecycle config: %w", err)
 	}
