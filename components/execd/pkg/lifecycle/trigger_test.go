@@ -15,6 +15,7 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -145,11 +146,46 @@ func TestRunHookReportedReturnsExitCodeAndOutputTail(t *testing.T) {
 
 func TestRunHookReportedBoundsTheOutputItReturns(t *testing.T) {
 	big := strings.Repeat("x", maxReportedHookOutput) + "tail"
+	var stdout, stderr bytes.Buffer
 
-	result := RunHookReported(context.Background(), Hook{Command: []string{"printf", "%s", big}})
+	result := runHookReported(context.Background(), Hook{Command: []string{"printf", "%s", big}}, &stdout, &stderr)
 
 	assert.Len(t, result.Stdout, maxReportedHookOutput)
 	assert.True(t, strings.HasSuffix(result.Stdout, "tail"))
+	assert.Equal(t, big, stdout.String(), "the execd logs get all of it")
+	assert.Empty(t, stderr.String())
+}
+
+func TestRunHookReportedWritesTheHookOutputToTheExecdLogs(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	result := runHookReported(context.Background(), Hook{
+		Command: []string{"sh", "-c", "echo out; echo err >&2; exit 3"},
+	}, &stdout, &stderr)
+
+	assert.Equal(t, 3, *result.ExitCode)
+	assert.Equal(t, "out\n", result.Stdout)
+	assert.Equal(t, "err\n", result.Stderr)
+	assert.Equal(t, "out\n", stdout.String())
+	assert.Equal(t, "err\n", stderr.String())
+}
+
+func TestRunHookReportedRunsTheHookWhenItsOutputCannotBeCaptured(t *testing.T) {
+	notADirectory := filepath.Join(t.TempDir(), "file")
+	require.NoError(t, os.WriteFile(notADirectory, nil, 0o600))
+	t.Setenv("TMPDIR", notADirectory)
+	var stdout, stderr bytes.Buffer
+
+	result := runHookReported(context.Background(), Hook{
+		Command: []string{"sh", "-c", "echo out; echo err >&2; exit 3"},
+	}, &stdout, &stderr)
+
+	require.NotNil(t, result.ExitCode)
+	assert.Equal(t, 3, *result.ExitCode, "the hook runs uncaptured")
+	assert.Empty(t, result.Stdout)
+	assert.Empty(t, result.Stderr)
+	assert.Equal(t, "out\n", stdout.String())
+	assert.Equal(t, "err\n", stderr.String())
 }
 
 func TestRunHookReportedReportsTimeout(t *testing.T) {
