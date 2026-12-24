@@ -382,6 +382,7 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 				b.StopTimer()
 				for round := 0; round < b.N; round++ {
 					snap := subjectBenchSnapshot(b, bindings, int64(round+2))
+					snap.seq = uint64(round) + 1
 					child.exchange(b, map[string]any{"command": "arm"})
 					s.mu.Lock()
 					a, bch := subjectBenchWatcher(s, 0), subjectBenchWatcher(s, 1)
