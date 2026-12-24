@@ -23,6 +23,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
 // Vault file vectors pin the byte-level persistence contract shared by server and egress.
@@ -100,6 +102,53 @@ func TestVaultFileRoundTrip(t *testing.T) {
 	require.Len(t, body.Bindings, 1)
 	assert.JSONEq(t, `{"type":"inline","value":"sekret"}`, string(body.Credentials[0].Source))
 	assert.Equal(t, "api", body.Bindings[0].Name)
+}
+
+func TestVaultFileReloadAfterEnablingScopedMatch(t *testing.T) {
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+	for _, tc := range []struct {
+		name         string
+		methods      []string
+		paths        []string
+		rejectStrict bool
+	}{
+		{"implicit scope", nil, nil, true},
+		{"explicit wildcard", []string{"GET"}, []string{"/*"}, true},
+		{"implicit methods", nil, []string{"/api/*"}, false},
+		{"explicit scope", []string{"GET"}, []string{"/api/*"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "false")
+			req := CreateRequest(sampleVaultFileBody())
+			req.Bindings[0].Match.Methods = tc.methods
+			req.Bindings[0].Match.Paths = tc.paths
+			candidate, err := NewSubjectStore().PrepareCreate(req, pol)
+			require.NoError(t, err)
+			defer candidate.Discard()
+			full, err := candidate.Full()
+			require.NoError(t, err)
+			raw, err := EncodeVaultFile("rt", "att", full.Revision, VaultFileBody{
+				Credentials: full.Credentials, Bindings: full.Bindings,
+			})
+			require.NoError(t, err)
+			vf, body, err := DecodeVaultFile(raw)
+			require.NoError(t, err)
+			require.Len(t, body.Bindings, 1)
+			// The file stores normalized methods, so only the wildcard survives as a strict-mode violation.
+			if tc.methods == nil {
+				assert.Equal(t, []string{"GET", "POST", "PUT", "PATCH", "DELETE"}, body.Bindings[0].Match.Methods)
+			}
+			require.NoError(t, NewSubjectStore().Reload(vf.Revision, CreateRequest(body), pol))
+
+			t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "true")
+			err = NewSubjectStore().Reload(vf.Revision, CreateRequest(body), pol)
+			if tc.rejectStrict {
+				assert.ErrorContains(t, err, "match.paths must not contain /*")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }
 
 // TestVaultFileUnknownVersionIsIdentifiable: the rejection must distinguish
