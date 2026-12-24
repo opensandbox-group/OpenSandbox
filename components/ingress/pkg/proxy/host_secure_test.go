@@ -63,6 +63,7 @@ func TestGetSandboxHostDefinition_HeaderSecureSig(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 0, code)
 	assert.Equal(t, sb, host.ingressKey)
+	assert.False(t, host.preserveHost)
 	assert.Equal(t, port, host.port)
 }
 

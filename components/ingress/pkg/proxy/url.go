@@ -29,7 +29,6 @@ func rewriteRequestURL(r *http.Request, target *url.URL) {
 	r.URL.Path = target.Path
 	r.URL.RawPath = target.RawPath
 	r.URL.RawQuery = target.RawQuery
-	r.Host = target.Host
 }
 
 func (p *Proxy) resolveRealHost(host *sandboxHost, requestURL *url.URL) (*url.URL, int, error) {
