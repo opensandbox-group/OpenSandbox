@@ -126,6 +126,11 @@ sandbox = await Sandbox.create(
         ),
     ),
 )
+try:
+    # Returns once prePause has finished.
+    await sandbox.pause()
+finally:
+    await sandbox.destroy()
 ```
 
 ```ts [TypeScript]
@@ -145,6 +150,13 @@ const sandbox = await Sandbox.create({
     },
   },
 });
+try {
+  // Returns once prePause has finished.
+  await sandbox.pause();
+} finally {
+  await sandbox.kill();
+  await sandbox.close();
+}
 ```
 
 ```go [Go]
@@ -162,6 +174,42 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 		},
 	},
 })
+if err != nil {
+	return err
+}
+defer sandbox.Close()
+defer sandbox.Kill(ctx)
+
+// Returns once prePause has finished.
+if err := sandbox.Pause(ctx); err != nil {
+	return err
+}
+```
+
+```bash [CLI (osb)]
+# The hooks go in a create-request file; template mode does not accept them.
+cat > sandbox-request.json <<'EOF'
+{
+  "image": "ubuntu:24.04",
+  "lifecycle": {
+    "prePause": {
+      "command": ["sh", "-c", "sync && /opt/hooks/flush.sh"],
+      "timeoutSeconds": 30
+    },
+    "postResume": {
+      "command": ["/opt/hooks/warmup.sh"],
+      "failurePolicy": "Continue"
+    }
+  }
+}
+EOF
+osb sandbox create -f sandbox-request.json
+
+# The hooks run on the usual commands.
+osb sandbox pause <sandbox-id>
+osb sandbox resume <sandbox-id>
+
+osb sandbox kill <sandbox-id>
 ```
 
 :::
@@ -171,6 +219,10 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 - `failurePolicy: Continue` completes the pause or resume anyway and logs the failure on the server. `postResume` is skipped, rather than run, when lifecycle startup did not succeed.
 - The error `message` carries the exit code and the end of the hook's `stderr`.
 - A sandbox paused while `preStart` is still running finishes `preStart` first. A resume with a `postResume` hook waits for that, for at most the `preStart` timeout.
+
+::: warning Client request timeout
+A pause or resume request stays open until its hook has finished, so the client's request timeout has to be longer than the hook's `timeoutSeconds`. The Python and Go SDKs give up after 30 seconds by default, which is shorter than the default hook timeout. Raise it when a hook can run that long, for example `request_timeout=timedelta(seconds=120)` in the Python `ConnectionConfig` or `RequestTimeout: 2 * time.Minute` in the Go one.
+:::
 
 ## Field Reference
 
