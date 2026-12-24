@@ -261,6 +261,21 @@ func subjectBenchWait(tb testing.TB, ch <-chan struct{}) {
 		tb.Fatal("worker ACK timed out")
 	}
 }
+
+// Rejection and retirement also wake ACK waiters. Verify the installed
+// snapshot outside the timed interval before reporting any measurements.
+func subjectBenchRequireACK(tb testing.TB, s *fastSandboxPolicyServer, i int, snap *fastSandboxSubjectSnapshot) {
+	tb.Helper()
+	subj := subject.Subject(subjectBenchTarget(i).SubjectKey)
+	s.mu.RLock()
+	ack, ok := s.subjectDrain.acked[subj]
+	failed := s.subjectDrain.installFailed[subj]
+	s.mu.RUnlock()
+	if failed || !ok || ack.snapshotSeq != snap.seq || ack.digest != snap.digest || ack.identity.VaultRevision != snap.vaultRevision {
+		tb.Fatalf("subject %d did not acknowledge snapshot %d (vault revision %d)", i, snap.seq, snap.vaultRevision)
+	}
+}
+
 func subjectBenchWatcher(s *fastSandboxPolicyServer, i int) <-chan struct{} {
 	subj := subject.Subject(subjectBenchTarget(i).SubjectKey)
 	ch := make(chan struct{})
@@ -291,6 +306,7 @@ func subjectBenchWorker(tb testing.TB, n int, bindings int) (*fastSandboxPolicyS
 	ch := subjectBenchWatcher(s, n-1)
 	go d.run(ctx, s)
 	subjectBenchWait(tb, ch)
+	subjectBenchRequireACK(tb, s, n-1, snap)
 	return s, child
 }
 func subjectBenchCPU() int64 {
@@ -305,18 +321,22 @@ func BenchmarkSubjectWorkerIPC(b *testing.B) {
 			b.Run(fmt.Sprintf("N=%d/B=%d", n, bindings), func(b *testing.B) {
 				s, child := subjectBenchWorker(b, n, bindings)
 				d := s.subjectDrain
-				snap := subjectBenchSnapshot(b, bindings, 1)
+				template := subjectBenchSnapshot(b, bindings, 1)
 				var wall time.Duration
 				var cpu, pythonCPU float64
+				var mem runtime.MemStats
 				b.ResetTimer()
 				b.StopTimer()
 				for round := 0; round < b.N; round++ {
+					// Keep the payload fixed but distinguish this round from setup and prior ACKs.
+					snap := *template
+					snap.seq = uint64(round) + 1
 					before := child.exchange(b, map[string]any{"command": "metrics"})
 					s.mu.Lock()
 					waiters := make([]<-chan struct{}, n)
 					for i := 0; i < n; i++ {
 						waiters[i] = subjectBenchWatcher(s, i)
-						d.enqueueInstallLocked(subjectBenchIntent(d, i, snap))
+						d.enqueueInstallLocked(subjectBenchIntent(d, i, &snap))
 					}
 					startCPU := subjectBenchCPU()
 					start := time.Now()
@@ -331,14 +351,18 @@ func BenchmarkSubjectWorkerIPC(b *testing.B) {
 					cpu += float64(subjectBenchCPU() - startCPU)
 					after := child.exchange(b, map[string]any{"command": "metrics"})
 					pythonCPU += after["cpu_ns"].(float64) - before["cpu_ns"].(float64)
+					if round == b.N-1 {
+						runtime.ReadMemStats(&mem)
+					}
+					for i := range n {
+						subjectBenchRequireACK(b, s, i, &snap)
+					}
 					b.ReportMetric(after["maxrss_kib"].(float64), "python-maxrss-KiB")
 				}
 				b.ReportMetric(float64(n*b.N)/wall.Seconds(), "installs/s")
 				b.ReportMetric(float64(wall.Nanoseconds())/float64(n*b.N), "install-ns/op")
 				b.ReportMetric(cpu/float64(n*b.N), "go-cpu-ns/install")
 				b.ReportMetric(pythonCPU/float64(n*b.N), "python-cpu-ns/install")
-				var mem runtime.MemStats
-				runtime.ReadMemStats(&mem)
 				b.ReportMetric(float64(mem.HeapAlloc), "go-heap-B")
 			})
 		}
@@ -352,13 +376,13 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 				n := max(2, requested)
 				s, child := subjectBenchWorker(b, n, bindings)
 				d := s.subjectDrain
-				other := subject.Subject(subjectBenchTarget(1).SubjectKey)
 				ackLatencies := make([]time.Duration, 0, b.N)
 				var wait time.Duration
 				b.ResetTimer()
 				b.StopTimer()
 				for round := 0; round < b.N; round++ {
 					snap := subjectBenchSnapshot(b, bindings, int64(round+2))
+					snap.seq = uint64(round) + 1
 					child.exchange(b, map[string]any{"command": "arm"})
 					s.mu.Lock()
 					a, bch := subjectBenchWatcher(s, 0), subjectBenchWatcher(s, 1)
@@ -384,12 +408,8 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 					b.StopTimer()
 					child.receive(b) // the control reply is independent of B's ACK
 					subjectBenchWait(b, a)
-					s.mu.Lock()
-					ack := d.acked[other]
-					s.mu.Unlock()
-					if ack.digest != snap.digest || ack.identity.VaultRevision != snap.vaultRevision {
-						b.Fatal("other subject did not acknowledge this round's snapshot")
-					}
+					subjectBenchRequireACK(b, s, 0, snap)
+					subjectBenchRequireACK(b, s, 1, snap)
 					ackLatencies = append(ackLatencies, ackedAt.Sub(enqueuedAt))
 					wait += ackedAt.Sub(start)
 					metrics := child.exchange(b, map[string]any{"command": "metrics"})
