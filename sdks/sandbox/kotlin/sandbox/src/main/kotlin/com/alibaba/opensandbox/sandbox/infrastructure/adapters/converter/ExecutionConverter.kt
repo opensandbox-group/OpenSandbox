@@ -28,6 +28,7 @@ object ExecutionConverter {
             command = command.takeIf { argv == null },
             argv = argv,
             background = background,
+            cancelOnDisconnect = cancelOnDisconnect.takeIf { it },
             cwd = workingDirectory,
             timeout = timeout?.toCommandTimeoutMillis(),
             uid = uid,

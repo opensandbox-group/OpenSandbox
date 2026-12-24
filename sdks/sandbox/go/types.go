@@ -922,6 +922,9 @@ type CreateContextRequest struct {
 type RunCodeRequest struct {
 	Context *CodeContext `json:"context,omitempty"`
 	Code    string       `json:"code"`
+	// CancelOnDisconnect cancels the foreground execution when the HTTP/SSE
+	// client disconnects. Default false keeps execution decoupled.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
 }
 
 // Session represents a bash session with a unique identifier.
@@ -943,6 +946,10 @@ type RunCommandRequest struct {
 	Cwd  string   `json:"cwd,omitempty"`
 	// Background runs the command asynchronously when true.
 	Background bool `json:"background,omitempty"`
+	// CancelOnDisconnect cancels a foreground command when the HTTP/SSE client
+	// disconnects. Default false keeps execution decoupled; ignored when
+	// Background is true.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
 	// Timeout is the maximum command duration in milliseconds. Zero omits the
 	// field and the server enforces no timeout (see execd-api.yaml). Note this
 	// differs from the second-based TimeoutSeconds fields elsewhere in the SDK.

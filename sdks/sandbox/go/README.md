@@ -137,6 +137,18 @@ err := exec.RunCommand(ctx, opensandbox.RunCommandRequest{
 })
 ```
 
+Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground command when the HTTP/SSE client disconnects; background commands stay detached. Only foreground `/command` and `/code` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open). Canceling `ctx` alone only closes the local SSE stream; the remote execution keeps running unless `CancelOnDisconnect` is set.
+
+`CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call the embedded sandbox helper:
+
+```go
+exec, err := ci.ExecuteCode(ctx, opensandbox.RunCodeRequest{
+    Code:               "print('hello')",
+    Context:            &opensandbox.CodeContext{Language: "python"},
+    CancelOnDisconnect: true,
+}, nil)
+```
+
 ### Create and restore snapshots
 
 ```go
