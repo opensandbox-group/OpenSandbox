@@ -16,11 +16,13 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -169,6 +171,79 @@ func (c *CodeInterpretingController) GetCommandStatus() {
 	}
 
 	c.RespondSuccess(resp)
+}
+
+const (
+	defaultListCommandsLimit = 50
+	maxListCommandsLimit     = 100
+)
+
+// ListCommands returns one page of the commands that are running now.
+func (c *CodeInterpretingController) ListCommands() {
+	limit := defaultListCommandsLimit
+	if raw := c.ctx.Query("limit"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 || parsed > maxListCommandsLimit {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("limit must be an integer between 1 and %d", maxListCommandsLimit))
+			return
+		}
+		limit = parsed
+	}
+
+	var after *runtime.CommandListPosition
+	if raw := c.ctx.Query("cursor"); raw != "" {
+		position, err := decodeCommandListCursor(raw)
+		if err != nil {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "invalid cursor")
+			return
+		}
+		after = position
+	}
+
+	commands, hasMore := codeRunner.ListRunningCommands(after, limit)
+	resp := model.ListCommandsResponse{
+		Commands:   make([]model.CommandStatusResponse, 0, len(commands)),
+		Pagination: model.CommandListPagination{Limit: limit},
+	}
+	for _, status := range commands {
+		resp.Commands = append(resp.Commands, model.CommandStatusResponse{
+			ID:        status.Session,
+			Running:   status.Running,
+			StartedAt: status.StartedAt,
+		})
+	}
+	if hasMore && len(commands) > 0 {
+		last := commands[len(commands)-1]
+		resp.Pagination.NextCursor = encodeCommandListCursor(runtime.CommandListPosition{StartedAt: last.StartedAt, ID: last.Session})
+	}
+
+	c.RespondSuccess(resp)
+}
+
+// encodeCommandListCursor turns a list position into an opaque cursor.
+func encodeCommandListCursor(position runtime.CommandListPosition) string {
+	raw := strconv.FormatInt(position.StartedAt.UnixNano(), 10) + ":" + position.ID
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeCommandListCursor(cursor string) (*runtime.CommandListPosition, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, err
+	}
+	nanos, id, ok := strings.Cut(string(raw), ":")
+	if !ok || id == "" {
+		return nil, errors.New("malformed cursor")
+	}
+	startedAt, err := strconv.ParseInt(nanos, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	if startedAt < 0 {
+		return nil, errors.New("malformed cursor")
+	}
+	return &runtime.CommandListPosition{StartedAt: time.Unix(0, startedAt), ID: id}, nil
 }
 
 func (c *CodeInterpretingController) GetBackgroundCommandOutput() {

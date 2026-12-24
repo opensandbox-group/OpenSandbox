@@ -230,7 +230,17 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * List running commands
+         * @description Returns one page of the commands (foreground or background) that are running now,
+         *     newest first. Use it to find running commands whose IDs a client lost, then inspect
+         *     them with `GET /command/status/{id}` or stop them with `DELETE /command`.
+         *     Finished commands are not listed. Each entry has `id`, `running`, and `started_at`;
+         *     command `content` is left out.
+         *     The list is local to this execd process and is not a snapshot: commands can start
+         *     or finish while a client pages through it.
+         */
+        get: operations["listCommands"];
         put?: never;
         /**
          * Execute shell command or native argv
@@ -1465,6 +1475,25 @@ export interface components {
              */
             finished_at?: string | null;
         };
+        /** @description One page of running commands */
+        ListCommandsResponse: {
+            /** @description Running commands, newest first. `content` is not set. */
+            commands: components["schemas"]["CommandStatusResponse"][];
+            pagination: components["schemas"]["CommandListPagination"];
+        };
+        /** @description Paging information for a list of commands */
+        CommandListPagination: {
+            /**
+             * @description Page size used for this response
+             * @example 50
+             */
+            limit: number;
+            /**
+             * @description Cursor for the next page. Absent when no more running commands follow.
+             * @example MTc2NjM5NDQ4NTAwMDAwMDAwMDpjbWQtYWJjMTIz
+             */
+            next_cursor?: string;
+        };
         /** @description Server-sent event for streaming execution output */
         ServerStreamEvent: {
             /**
@@ -2400,6 +2429,54 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    listCommands: {
+        parameters: {
+            query?: {
+                /**
+                 * @description Maximum number of commands to return
+                 * @example 50
+                 */
+                limit?: number;
+                /**
+                 * @description Opaque `next_cursor` value from the previous page. Omit it to start from the
+                 *     newest running command.
+                 */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of running commands */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "commands": [
+                     *         {
+                     *           "id": "cmd-abc123",
+                     *           "running": true,
+                     *           "started_at": "2025-12-22T09:08:05Z"
+                     *         }
+                     *       ],
+                     *       "pagination": {
+                     *         "limit": 50,
+                     *         "next_cursor": "MTc2NjM5NDQ4NTAwMDAwMDAwMDpjbWQtYWJjMTIz"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ListCommandsResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
             500: components["responses"]["InternalServerError"];
         };
     };
