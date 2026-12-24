@@ -2513,6 +2513,41 @@ class TestCommandLogs:
         assert "hello-from-exec" in result.output
         assert "424242" not in result.output
 
+    @pytest.mark.parametrize("fmt", ["raw", "table"])
+    def test_logs_keep_page_without_tail_cursor(self, runner: CliRunner, fmt: str) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False)
+        read = sandbox.commands.get_background_command_logs
+        read.side_effect = [
+            CommandLogs(content="first-", cursor=106),
+            CommandLogs(content="last", cursor=None),
+        ]
+
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "--cursor", "100", "-o", fmt],
+            sandbox=sandbox,
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout.count("first-last") == 1
+        assert "106" not in result.stdout.split()
+        assert [call.kwargs["cursor"] for call in read.call_args_list] == [100, 106]
+
+    def test_logs_stop_on_repeated_cursor(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False)
+        read = sandbox.commands.get_background_command_logs
+        read.side_effect = [CommandLogs(content="tail", cursor=4)] * 2
+
+        result = _invoke(
+            runner, ["command", "logs", "sb-1", "exec-1", "-o", "raw"], sandbox=sandbox
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == "tail\n"
+        assert read.call_count == 2
+
     def test_raw_drains_pages_until_cursor_stops(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
