@@ -166,6 +166,7 @@ volumes = [
 ```python
 restored = await Sandbox.create(
     snapshot_id="<rootfs-only-snapshot-id>",
+    inherit_snapshot_resources=True,
     timeout=timedelta(minutes=30),
     volumes=[
         Volume(
