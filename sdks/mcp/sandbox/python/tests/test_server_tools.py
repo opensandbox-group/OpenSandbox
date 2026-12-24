@@ -431,6 +431,71 @@ async def test_explicit_sandbox_connect_killed_inflight_does_not_register(
     assert connected[0].closed is True
 
 
+class _ReadFiles:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str | None, str | None]] = []
+
+    async def read_file(self, path, encoding=None, range_header=None):
+        self.calls.append((path, encoding, range_header))
+        return "content"
+
+
+class _ReadSandbox(_FakeSandbox):
+    def __init__(self, sandbox_id: str) -> None:
+        super().__init__(sandbox_id)
+        self.files = _ReadFiles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "encoding", ["not-a-codec", "hex", "base64", "rot13", "bz2"]
+)
+async def test_file_read_unsupported_encoding_is_actionable_tool_error(
+    server, monkeypatch, encoding
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    connects: list[str] = []
+
+    class _UnexpectedConnect:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            connects.append(sandbox_id)
+            raise AssertionError(
+                "sandbox must not be contacted for an invalid encoding"
+            )
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _UnexpectedConnect)
+
+    with pytest.raises(ToolError) as excinfo:
+        await fake.tools["file_read"](
+            "sbx-unregistered",
+            "/tmp/a.txt",
+            encoding=encoding,
+            connect_if_missing=True,
+        )
+
+    assert str(excinfo.value) == f"Unsupported text encoding: {encoding!r}"
+    assert connects == []
+    assert "sbx-unregistered" not in state.sandboxes
+
+
+@pytest.mark.asyncio
+async def test_file_read_passes_valid_encoding_to_sdk(server) -> None:
+    fake, state = server
+    sbx = _ReadSandbox("sbx-read")
+    state.sandboxes["sbx-read"] = sbx
+
+    response = await fake.tools["file_read"](
+        "sbx-read", "/tmp/a.txt", encoding="latin-1"
+    )
+
+    assert response.path == "/tmp/a.txt"
+    assert response.content == "content"
+    assert sbx.files.calls == [("/tmp/a.txt", "latin-1", None)]
+
+
 @pytest.mark.asyncio
 async def test_create_server_lifespan_closes_owned_transport_on_exit() -> None:
     from opensandbox_mcp.server import create_server
