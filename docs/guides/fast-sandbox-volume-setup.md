@@ -44,8 +44,9 @@ Before=kubelet.service
 
 [Service]
 Type=simple
-ExecStartPre=/usr/bin/mkdir -p /var/lib/fast-sandbox-volumes/store /var/jfsCache
+# Detach any stale ENOTCONN FUSE mount first; otherwise mkdir -p fails with EEXIST after a SIGKILL/OOM crash.
 ExecStartPre=-/usr/bin/umount -l /var/lib/fast-sandbox-volumes/store
+ExecStartPre=/usr/bin/mkdir -p /var/lib/fast-sandbox-volumes/store /var/jfsCache
 ExecStart=/usr/local/bin/juicefs mount \
   --cache-dir=/var/jfsCache \
   --cache-size=20480 \
