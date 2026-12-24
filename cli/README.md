@@ -322,6 +322,8 @@ osb command session delete <sandbox-id> <session-id> -o json
 
 `osb terminal` attaches your current terminal to a real PTY inside the sandbox (colors, `stty`, and resize all behave like a local shell). Exit the remote shell (or press Ctrl-D) to leave; the remote exit code becomes the command's exit code.
 
+If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
+
 ```bash
 osb terminal <sandbox-id>
 osb terminal <sandbox-id> -w /workspace

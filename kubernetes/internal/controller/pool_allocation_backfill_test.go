@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,25 @@ func TestBackfillLegacyPoolAllocation(t *testing.T) {
 		}
 		if again.ResourceVersion != firstResourceVersion {
 			t.Fatalf("second backfill changed resource version: got %q, want %q", again.ResourceVersion, firstResourceVersion)
+		}
+	})
+
+	t.Run("backfills allocation for UID-labeled pool pod", func(t *testing.T) {
+		longPool := pool.DeepCopy()
+		longPool.Name = strings.Repeat("a", 63) + ".b"
+		longPool.UID = "b48b43dd-ff27-4fc9-92fc-c476819b6dd2"
+		allocatedPod := pod.DeepCopy()
+		allocatedPod.Labels[labelPoolName] = "uid_" + string(longPool.UID)
+
+		sandbox := newLegacyAllocationSandbox("sandbox", longPool.Name)
+		r := newBackfillTestReconciler(t, sandbox)
+		if err := r.backfillLegacyPoolAllocation(ctx, longPool, sandbox, []*corev1.Pod{allocatedPod}, map[string]string{allocatedPod.Name: sandbox.Name}); err != nil {
+			t.Fatalf("backfillLegacyPoolAllocation() error = %v", err)
+		}
+		allocation := parseBackfillAllocation(t, getBackfillSandbox(t, ctx, r, sandbox))
+		want := sandboxAllocation{Pods: []string{allocatedPod.Name}, PoolRef: longPool.Name, Generation: sandbox.Generation}
+		if !reflect.DeepEqual(allocation, want) {
+			t.Fatalf("allocation = %#v, want %#v", allocation, want)
 		}
 	})
 

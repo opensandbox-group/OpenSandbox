@@ -17,9 +17,9 @@ package nftnetlink
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -310,6 +310,52 @@ func TestCompileFallsBackForUnsupportedStatements(t *testing.T) {
 	}
 }
 
+const classicDNSLeaseScript = `
+add element inet opensandbox dyn_allow_v4 { 192.0.2.1 }
+delete element inet opensandbox dyn_allow_v4 { 192.0.2.1 }
+add element inet opensandbox dyn_allow_v4 { 192.0.2.1 timeout 90s }
+add element inet opensandbox dyn_allow_v6 { 2001:db8::1 }
+delete element inet opensandbox dyn_allow_v6 { 2001:db8::1 }
+add element inet opensandbox dyn_allow_v6 { 2001:db8::1 timeout 120s }
+`
+
+func TestCompileClassicDNSLeases(t *testing.T) {
+	batch, ok, err := CompileScript(classicDNSLeaseScript)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []string{"opensandbox"}, batch.Tables)
+	require.Len(t, batch.Messages, 6)
+
+	for i, want := range []struct {
+		set  string
+		addr string
+		ttl  uint64
+	}{
+		{"dyn_allow_v4", "192.0.2.1", 90_000},
+		{"dyn_allow_v6", "2001:db8::1", 120_000},
+	} {
+		ops := []int{nftMsgNewSetElem, nftMsgDelSetElem, nftMsgNewSetElem}
+		for j, msg := range batch.Messages[i*len(ops) : (i+1)*len(ops)] {
+			assert.Equal(t, netlink.HeaderType(nfnlSubsysNftables<<8|ops[j]), msg.Header.Type)
+			attrs := decodeAttrs(t, msg.Data[4:])
+			assert.Equal(t, "opensandbox\x00", string(attrs[nftaSetElemListTable]))
+			assert.Equal(t, want.set+"\x00", string(attrs[nftaSetElemListSet]))
+			assert.NotContains(t, attrs, uint16(nftaSetElemListSetID))
+			elems := decodeListElems(t, attrs[nftaSetElemListElements])
+			require.Len(t, elems, 1)
+			elem := decodeAttrs(t, elems[0])
+			assert.Equal(t, netip.MustParseAddr(want.addr).AsSlice(), decodeAttrs(t, elem[nftaSetElemKey])[nftaDataValue])
+			if j == len(ops)-1 {
+				timeout := elem[nftaSetElemTimeout]
+				require.Len(t, timeout, 8)
+				assert.Equal(t, want.ttl, binary.BigEndian.Uint64(timeout))
+			} else {
+				assert.NotContains(t, elem, uint16(nftaSetElemTimeout))
+			}
+		}
+	}
+}
+
 func TestExecuteBatchOnConnFramingAndErrors(t *testing.T) {
 	batch, ok, err := CompileScript(`
 flush set inet opensandbox_gateway_dns gateways_v4
@@ -509,22 +555,30 @@ func TestNewRunnerFallbackAndErrorPropagation(t *testing.T) {
 		assert.Equal(t, 1, cliCalls)
 	})
 
-	t.Run("kernel error propagates without CLI fallback", func(t *testing.T) {
-		cliCalls := 0
-		kernelErr := errors.Join(syscall.ENOENT, errors.New("missing table"))
-		r := newRunnerWithExec(
-			func(_ context.Context, _ string) ([]byte, error) {
-				cliCalls++
-				return nil, nil
-			},
-			func(_ context.Context, _ []netlink.Message, _ []string) error {
-				return kernelErr
-			},
-		)
-		_, err := r(context.Background(), validScript)
-		require.ErrorIs(t, err, syscall.ENOENT)
-		assert.Zero(t, cliCalls)
-	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"kernel rejection", syscall.ENOENT},
+		{"ACK timeout", os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name+" propagates without CLI fallback", func(t *testing.T) {
+			cliCalls := 0
+			r := newRunnerWithExec(
+				func(_ context.Context, _ string) ([]byte, error) {
+					cliCalls++
+					return nil, nil
+				},
+				func(_ context.Context, _ []netlink.Message, tables []string) error {
+					assert.Equal(t, []string{"opensandbox"}, tables)
+					return formatNetlinkErr("commit batch", tc.err, tables)
+				},
+			)
+			_, err := r(context.Background(), classicDNSLeaseScript)
+			require.ErrorIs(t, err, tc.err)
+			assert.Zero(t, cliCalls)
+		})
+	}
 
 	t.Run("NewRunner delegates unsupported script to CLI", func(t *testing.T) {
 		cliCalls := 0

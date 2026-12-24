@@ -846,6 +846,29 @@ class SandboxesAdapterTest {
     }
 
     @Test
+    fun `listSandboxes sends and reads the Resuming state`() {
+        val responseBody =
+            """
+            {
+                "items": [{
+                    "id": "restoring",
+                    "status": { "state": "Resuming" },
+                    "entrypoint": ["/bin/bash"],
+                    "createdAt": "2023-01-01T10:00:00Z"
+                }],
+                "pagination": { "page": 1, "pageSize": 10, "totalItems": 1, "totalPages": 1, "hasNextPage": false }
+            }
+            """.trimIndent()
+        mockWebServer.enqueue(MockResponse().setBody(responseBody))
+        val filter = SandboxFilter.builder().states(SandboxState.PAUSED, SandboxState.RESUMING).build()
+
+        val result = sandboxesAdapter.listSandboxes(filter)
+
+        assertEquals(listOf("Paused", "Resuming"), mockWebServer.takeRequest().requestUrl!!.queryParameterValues("state"))
+        assertEquals(SandboxState.RESUMING, result.sandboxInfos.single().status.state)
+    }
+
+    @Test
     fun `listSandboxes should construct query params correctly`() {
         val responseBody =
             """

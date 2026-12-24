@@ -4599,8 +4599,10 @@ idle_pause_verify() {
 	idle_wake_wait "pre-redis-down wake"
 	t0="$(now_ms)"
 	kubectl -n "$OSB_NS" scale deploy/idle-pause-redis --replicas=0 >/dev/null
+	# X + 3 sweeps (5s each): a healthy auto-pause lands at ~X + 1 sweep +
+	# checkpoint, so a Redis-down pause would show up well inside this window.
 	while sandbox_running; do
-		(( $(now_ms) - t0 >= 90000000000 )) && break
+		(( $(now_ms) - t0 >= (x + 15) * 1000000000 )) && break
 		sleep 5
 	done
 	sandbox_running || fail "sandbox paused while Redis was scaled down"
@@ -5423,7 +5425,11 @@ verify_native() {
 	run_stage "end-to-end verify (API create -> gateway -> execd /ping)" opensandbox_verify "$TEMPLATE_ID" 3
 	# Lives in verify/network-security-rules.sh (the split copy this stage executes).
 	run_stage "egress network-security-rules verify (configmap -> kernel -> live traffic)" "$SCRIPT_DIR/verify/network-security-rules.sh"
-	credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	# Credential-bound interception is egress-layer and storage-independent:
+	# verify_overlaybd proves it once; only OCI_STACK=0 stacks need it here.
+	if [[ "$OCI_STACK" != "1" ]]; then
+		credential_bound_stage "credential-bound interception verify (native template, OSEP-0023)" "$TEMPLATE_ID"
+	fi
 	# Rootfs-only verify (FSEP-0001) on the native lane, default-on: the
 	# pinned fast-sandbox derives qualification from the deployment (managed
 	# VMM directory + the standard StateRoot this env renders), the fastlet
