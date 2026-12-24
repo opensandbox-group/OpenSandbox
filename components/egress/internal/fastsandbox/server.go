@@ -121,8 +121,10 @@ type fastSandboxPolicyServer struct {
 	policyCommitMu     sync.RWMutex
 	subjectCommitLocks [256]sync.RWMutex
 
-	// gatewayDNSRefs owns the committed subject bindings. gatewayDNSCounts
-	// indexes them by normalized address, or is nil when kernel state is unknown.
+	// Only updateGatewayDNSRedirect and reconcileGatewayDNSRedirectsLocked
+	// may change live bindings or counts, both under gwMu. At unlock,
+	// gatewayDNSCounts is nil when kernel state is unknown. Otherwise it
+	// counts each normalized gateway's exact occurrences in gatewayDNSRefs.
 	gwMu             sync.Mutex
 	gatewayDNSRefs   map[subject.Subject]netip.Addr
 	gatewayDNSCounts map[netip.Addr]int

@@ -458,12 +458,14 @@ func BenchmarkSubjectGatewayDNSChurn(b *testing.B) {
 			b.Run(fmt.Sprintf("N=%d/%s", n, layout), func(b *testing.B) {
 				ctx := b.Context()
 				s := newFastSandboxPolicyServer(ctx, nil, nil)
+				// The applier runs synchronously under gwMu on this benchmark goroutine.
 				calls := 0
 				s.dnsRedirectApply = func(context.Context, []netip.Addr, int) error {
 					calls++
 					return nil
 				}
 				gateway := netip.MustParseAddr("10.0.0.1")
+				// Direct seeding is safe only before the first reconcile builds the counts.
 				for i := range n {
 					s.gatewayDNSRefs[subject.Subject(subjectBenchTarget(i).SubjectKey)] = gateway
 					if layout == "dedicated" {
