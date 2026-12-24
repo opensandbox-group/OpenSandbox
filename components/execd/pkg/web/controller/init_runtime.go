@@ -163,12 +163,13 @@ func (m *RuntimeInitManager) ApplyLifecycleConfig(cfg *lifecycle.Config) (model.
 	if err := lifecycle.ValidateConfig(cfg); err != nil {
 		return model.ErrorCodeInvalidRequest, http.StatusBadRequest, fmt.Errorf("invalid lifecycle config: %w", err)
 	}
+	// The lock spans persistence and the update, so overlapping replacements
+	// cannot leave a file that differs from the effective config.
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := lifecycle.PersistConfig(cfg); err != nil {
 		return model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("persist lifecycle config: %w", err)
 	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.stopPeriodicLocked()
 	m.cfg.TemplateLifecycle = cfg
 	m.config.Store(cfg)

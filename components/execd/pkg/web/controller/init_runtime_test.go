@@ -1077,3 +1077,45 @@ func TestApplyLifecycleConfigBecomesTheAllocationDefault(t *testing.T) {
 	require.Same(t, updated, manager.LifecycleConfig())
 	require.Len(t, getLifecycleStatus(t).Periodic, 1, "the allocation restarted the updated periodic hooks")
 }
+
+// Two overlapping replacements must not leave a file that differs from the
+// effective config: persistence belongs to the same critical section as the
+// update. Holding the manager lock stands in for the other request.
+func TestApplyLifecycleConfigPersistsUnderTheManagerLock(t *testing.T) {
+	clearInitManager(t)
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(lifecycle.ConfigPathEnv, path)
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+	t.Cleanup(manager.StopPeriodic)
+	updated := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+
+	manager.mu.Lock()
+	done := make(chan struct{})
+	var applyErr error
+	go func() {
+		defer close(done)
+		_, _, applyErr = manager.ApplyLifecycleConfig(updated)
+	}()
+	var returnedEarly bool
+	select {
+	case <-done:
+		returnedEarly = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	_, statErr := os.Stat(path)
+	persistedEarly := !os.IsNotExist(statErr)
+	manager.mu.Unlock()
+
+	require.False(t, returnedEarly, "ApplyLifecycleConfig returned while the manager lock was held")
+	require.False(t, persistedEarly, "the config was persisted outside the manager lock")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ApplyLifecycleConfig did not return once the lock was released")
+	}
+	require.NoError(t, applyErr)
+	require.Same(t, updated, manager.LifecycleConfig())
+	persisted, err := lifecycle.LoadConfig()
+	require.NoError(t, err)
+	require.Equal(t, updated, persisted)
+}

@@ -148,8 +148,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		log.Error("lifecycle: config: %v", err)
 		return 1
 	}
-	_ = os.Unsetenv(lifecycle.ConfigEnv)
-	_ = os.Unsetenv(lifecycle.ConfigPathEnv)
+	lifecycle.ClearConfigEnv()
 
 	// Start the eBPF observation layer ([ebpf] enabled, OSEP-0018 §5).
 	// The stub build reports disabled; the execd-ebpf variant attaches the

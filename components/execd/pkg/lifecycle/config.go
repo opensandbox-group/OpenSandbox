@@ -228,7 +228,24 @@ func validateHook(name string, hook Hook) error {
 	return nil
 }
 
+// retainedConfigPath is the config path resolved before ClearConfigEnv
+// removed the environment it was resolved from.
+var retainedConfigPath string
+
+// ClearConfigEnv removes the lifecycle transport and the config path from the
+// process environment, where user processes could read them. The path stays
+// resolved: a live config replacement still replaces the file the sandbox was
+// started with.
+func ClearConfigEnv() {
+	retainedConfigPath, _ = resolveConfigPath()
+	_ = os.Unsetenv(ConfigEnv)
+	_ = os.Unsetenv(ConfigPathEnv)
+}
+
 func resolveConfigPath() (string, error) {
+	if retainedConfigPath != "" {
+		return retainedConfigPath, nil
+	}
 	if configuredPath := os.Getenv(ConfigPathEnv); configuredPath != "" {
 		return configuredPath, nil
 	}
