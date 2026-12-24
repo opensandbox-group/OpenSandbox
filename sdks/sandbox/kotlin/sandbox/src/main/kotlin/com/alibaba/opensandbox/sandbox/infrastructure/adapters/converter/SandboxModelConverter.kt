@@ -54,6 +54,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxRenewRespo
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotInfo
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotMode
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotStatus
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.TransitionLifecycleHook
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Volume
 import java.time.Duration
 import java.time.OffsetDateTime
@@ -73,6 +74,7 @@ import com.alibaba.opensandbox.sandbox.api.models.RenewalPolicy as ApiRenewalPol
 import com.alibaba.opensandbox.sandbox.api.models.Sandbox as ApiSandbox
 import com.alibaba.opensandbox.sandbox.api.models.SandboxLifecycle as ApiSandboxLifecycle
 import com.alibaba.opensandbox.sandbox.api.models.SandboxStatus as ApiSandboxStatus
+import com.alibaba.opensandbox.sandbox.api.models.TransitionLifecycleHook as ApiTransitionLifecycleHook
 import com.alibaba.opensandbox.sandbox.api.models.Volume as ApiVolume
 import com.alibaba.opensandbox.sandbox.api.models.egress.NetworkPolicy as ApiEgressNetworkPolicy
 import com.alibaba.opensandbox.sandbox.api.models.egress.NetworkRule as ApiEgressNetworkRule
@@ -323,6 +325,8 @@ internal object SandboxModelConverter {
                         timeoutSeconds = it.timeoutSeconds,
                     )
                 },
+            prePause = prePause?.toApiTransitionLifecycleHook(),
+            postResume = postResume?.toApiTransitionLifecycleHook(),
             periodic =
                 periodic?.map {
                     ApiPeriodicLifecycleHook(
@@ -336,6 +340,17 @@ internal object SandboxModelConverter {
             renewalPolicy = renewalPolicy?.toApiRenewalPolicy(),
         )
     }
+
+    private fun TransitionLifecycleHook.toApiTransitionLifecycleHook(): ApiTransitionLifecycleHook =
+        ApiTransitionLifecycleHook(
+            command = command,
+            timeoutSeconds = timeoutSeconds,
+            failurePolicy =
+                when (failurePolicy) {
+                    TransitionLifecycleHook.FailurePolicy.ABORT -> ApiTransitionLifecycleHook.FailurePolicy.Abort
+                    TransitionLifecycleHook.FailurePolicy.CONTINUE -> ApiTransitionLifecycleHook.FailurePolicy.Continue
+                },
+        )
 
     /** Converts Domain RenewalPolicy -> API RenewalPolicy (OSEP-0009). */
     internal fun RenewalPolicy.toApiRenewalPolicy(): ApiRenewalPolicy {

@@ -115,6 +115,18 @@ test("createSandbox forwards lifecycle hooks in the standard request body", asyn
   assert.deepEqual(lifecycle, expectedLifecycle);
 });
 
+test("createSandbox forwards transition hooks without inventing a failure policy", async () => {
+  const { adapter, requests } = createAdapter();
+  const lifecycle = {
+    prePause: { command: ["/opt/hooks/flush.sh"] },
+    postResume: { command: ["/opt/hooks/warmup.sh"], failurePolicy: "Continue" },
+  };
+
+  await adapter.createSandbox({ lifecycle });
+
+  assert.deepEqual(requests[0].lifecycle, lifecycle);
+});
+
 test("createSandbox omits lifecycle when it is not configured", async () => {
   const { adapter, rawRequests, requests } = createAdapter();
 

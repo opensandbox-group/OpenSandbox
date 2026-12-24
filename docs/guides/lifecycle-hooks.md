@@ -106,15 +106,65 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 
 `prePause` and `postResume` let a sandbox flush state to disk before it freezes and warm up caches after it thaws. The Lifecycle Server triggers them through `execd` and waits for each one before completing the transition, so a pause or resume request returns only after the hook finishes or times out.
 
-```json
-{
-  "image": { "uri": "ubuntu:24.04" },
-  "lifecycle": {
-    "prePause": { "command": ["sh", "-c", "sync && /opt/hooks/flush.sh"], "timeoutSeconds": 30 },
-    "postResume": { "command": ["/opt/hooks/warmup.sh"], "failurePolicy": "Continue" }
-  }
-}
+::: code-group
+
+```python [Python]
+from opensandbox import Sandbox
+from opensandbox.models.sandboxes import SandboxLifecycle, TransitionLifecycleHook
+
+sandbox = await Sandbox.create(
+    "ubuntu:24.04",
+    connection_config=config,
+    lifecycle=SandboxLifecycle(
+        pre_pause=TransitionLifecycleHook(
+            command=["sh", "-c", "sync && /opt/hooks/flush.sh"],
+            timeout_seconds=30,
+        ),
+        post_resume=TransitionLifecycleHook(
+            command=["/opt/hooks/warmup.sh"],
+            failure_policy="Continue",
+        ),
+    ),
+)
 ```
+
+```ts [TypeScript]
+import { Sandbox } from "@alibaba-group/opensandbox";
+
+const sandbox = await Sandbox.create({
+  connectionConfig: config,
+  image: "ubuntu:24.04",
+  lifecycle: {
+    prePause: {
+      command: ["sh", "-c", "sync && /opt/hooks/flush.sh"],
+      timeoutSeconds: 30,
+    },
+    postResume: {
+      command: ["/opt/hooks/warmup.sh"],
+      failurePolicy: "Continue",
+    },
+  },
+});
+```
+
+```go [Go]
+flushTimeout := 30
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+	Image: "ubuntu:24.04",
+	Lifecycle: &opensandbox.SandboxLifecycle{
+		PrePause: &opensandbox.TransitionLifecycleHook{
+			Command:        []string{"sh", "-c", "sync && /opt/hooks/flush.sh"},
+			TimeoutSeconds: &flushTimeout,
+		},
+		PostResume: &opensandbox.TransitionLifecycleHook{
+			Command:       []string{"/opt/hooks/warmup.sh"},
+			FailurePolicy: opensandbox.FailurePolicyContinue,
+		},
+	},
+})
+```
+
+:::
 
 - `prePause` runs while the sandbox is still running, before anything freezes. Under the default `failurePolicy: Abort`, a hook that exits non-zero, times out, or cannot be run cancels the pause: the sandbox stays `Running` and the request fails with `409 Conflict` and code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
 - `postResume` runs after the sandbox thaws, once lifecycle startup has succeeded. Under `failurePolicy: Abort` a failed hook pauses the sandbox again, and the request fails with `409 Conflict` and code `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.

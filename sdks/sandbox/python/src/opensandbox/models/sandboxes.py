@@ -276,6 +276,28 @@ class PeriodicLifecycleHook(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
+class TransitionLifecycleHook(LifecycleHook):
+    """Command the server triggers through execd when a sandbox pauses or resumes (OSEP-0020)."""
+
+    timeout_seconds: int | None = Field(
+        default=None,
+        alias="timeoutSeconds",
+        ge=1,
+        le=300,
+        description="Maximum execution time in seconds. The server validates the value and defaults to 60.",
+    )
+    failure_policy: Literal["Abort", "Continue"] = Field(
+        default="Abort",
+        alias="failurePolicy",
+        description=(
+            "Abort cancels the transition when the hook fails or times out and keeps "
+            "the sandbox in its previous state; Continue transitions anyway."
+        ),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+
 class ActivityProbe(BaseModel):
     """
     Application-declared activity probe (OSEP-0024 ``idlePolicy.activeProbe``).
@@ -410,9 +432,30 @@ class RenewalPolicy(BaseModel):
 
 
 class SandboxLifecycle(BaseModel):
-    """Optional lifecycle hooks applied when a sandbox is created."""
+    """Optional lifecycle configuration applied when a sandbox is created.
+
+    ``preStart``, ``periodic``, ``prePause``, and ``postResume`` are hooks that run
+    inside the sandbox; ``idlePolicy`` and ``renewalPolicy`` are control-plane
+    policies that never reach the guest.
+    """
 
     pre_start: LifecycleHook | None = Field(default=None, alias="preStart")
+    pre_pause: TransitionLifecycleHook | None = Field(
+        default=None,
+        alias="prePause",
+        description=(
+            "Runs when a pause is requested and finishes before the sandbox freezes "
+            "(OSEP-0020). Docker backend only."
+        ),
+    )
+    post_resume: TransitionLifecycleHook | None = Field(
+        default=None,
+        alias="postResume",
+        description=(
+            "Runs after a resume thaws the sandbox, once lifecycle startup has "
+            "succeeded (OSEP-0020). Docker backend only."
+        ),
+    )
     periodic: list[PeriodicLifecycleHook] | None = None
     idle_policy: IdlePolicy | None = Field(
         default=None,

@@ -161,6 +161,27 @@ type PeriodicLifecycleHook struct {
 	TimeoutSeconds *int     `json:"timeoutSeconds,omitempty"`
 }
 
+const (
+	// FailurePolicyAbort cancels a pause or resume when its transition hook
+	// fails, times out, or cannot be run, leaving the sandbox in its previous
+	// state. It is the server default when the field is omitted.
+	FailurePolicyAbort = "Abort"
+	// FailurePolicyContinue completes the transition anyway.
+	FailurePolicyContinue = "Continue"
+)
+
+// TransitionLifecycleHook is a command the server triggers through execd when
+// the sandbox pauses or resumes (OSEP-0020) and waits for before completing
+// the transition. Docker backend only.
+type TransitionLifecycleHook struct {
+	Command []string `json:"command"`
+	// TimeoutSeconds bounds the run (1-300). The server defaults to 60 when
+	// omitted.
+	TimeoutSeconds *int `json:"timeoutSeconds,omitempty"`
+	// FailurePolicy is FailurePolicyAbort or FailurePolicyContinue.
+	FailurePolicy string `json:"failurePolicy,omitempty"`
+}
+
 // OnIdlePause is the only idle action supported today (OSEP-0024). The value
 // exists as a named constant so future actions are additive.
 const OnIdlePause = "pause"
@@ -319,8 +340,15 @@ func (p *RenewalPolicy) Validate() error {
 // SandboxLifecycle contains optional lifecycle configuration applied during
 // sandbox creation.
 type SandboxLifecycle struct {
-	PreStart *LifecycleHook          `json:"preStart,omitempty"`
-	Periodic []PeriodicLifecycleHook `json:"periodic,omitempty"`
+	PreStart *LifecycleHook `json:"preStart,omitempty"`
+	// PrePause runs when a pause is requested and finishes before the sandbox
+	// freezes. Under FailurePolicyAbort a failed hook cancels the pause.
+	PrePause *TransitionLifecycleHook `json:"prePause,omitempty"`
+	// PostResume runs after a resume thaws the sandbox, once lifecycle startup
+	// has succeeded. Under FailurePolicyAbort a failed hook pauses the sandbox
+	// again.
+	PostResume *TransitionLifecycleHook `json:"postResume,omitempty"`
+	Periodic   []PeriodicLifecycleHook  `json:"periodic,omitempty"`
 	// IdlePolicy is the auto-pause and wake-on-access behavior (OSEP-0024).
 	// Supported only by the fast-sandbox backend; other backends reject the
 	// field. Control-plane policy: it never reaches the guest.

@@ -196,6 +196,63 @@ func TestSandboxRunInSessionSSEFaultMatrix(t *testing.T) {
 	}
 }
 
+func TestCreateSandbox_ForwardsTransitionHooks(t *testing.T) {
+	var wire struct {
+		Lifecycle map[string]any `json:"lifecycle"`
+	}
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&wire))
+			jsonResponse(w, http.StatusCreated, SandboxInfo{
+				ID:        "sbx-transition",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-transition":
+			jsonResponse(w, http.StatusOK, SandboxInfo{
+				ID:        "sbx-transition",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/endpoints/"):
+			jsonResponse(w, http.StatusOK, Endpoint{Endpoint: srv.URL})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	_, err := CreateSandbox(context.Background(), ConnectionConfig{
+		Domain:         srv.URL,
+		DisableMetrics: true,
+	}, SandboxCreateOptions{
+		Image:           "python:3.12",
+		SkipHealthCheck: true,
+		Lifecycle: &SandboxLifecycle{
+			PrePause: &TransitionLifecycleHook{
+				Command: []string{"/opt/hooks/flush.sh"},
+			},
+			PostResume: &TransitionLifecycleHook{
+				Command:       []string{"/opt/hooks/warmup.sh"},
+				FailurePolicy: FailurePolicyContinue,
+			},
+		},
+	})
+	require.NoError(t, err)
+	// An omitted failurePolicy is left to the server default instead of being sent.
+	require.Equal(t, map[string]any{
+		"prePause": map[string]any{
+			"command": []any{"/opt/hooks/flush.sh"},
+		},
+		"postResume": map[string]any{
+			"command":       []any{"/opt/hooks/warmup.sh"},
+			"failurePolicy": FailurePolicyContinue,
+		},
+	}, wire.Lifecycle)
+}
+
 func TestCreateSandbox_ForwardsLifecycle(t *testing.T) {
 	timeout := 300
 	var received *SandboxLifecycle

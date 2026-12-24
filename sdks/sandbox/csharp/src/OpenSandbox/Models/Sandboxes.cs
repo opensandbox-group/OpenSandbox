@@ -1141,6 +1141,51 @@ public enum OnIdleAction
 }
 
 /// <summary>
+/// What a pause or resume does when its transition hook fails, times out, or
+/// cannot be run (OSEP-0020).
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum TransitionFailurePolicy
+{
+    /// <summary>
+    /// Cancels the transition and leaves the sandbox in its previous state. This
+    /// is the server default when the policy is omitted.
+    /// </summary>
+    Abort,
+
+    /// <summary>
+    /// Completes the transition anyway.
+    /// </summary>
+    Continue
+}
+
+/// <summary>
+/// Command the server triggers through execd when a sandbox pauses or resumes,
+/// and waits for before completing the transition (OSEP-0020). Docker backend only.
+/// </summary>
+public class TransitionLifecycleHook
+{
+    /// <summary>
+    /// Gets or sets the command and arguments to execute.
+    /// </summary>
+    [JsonPropertyName("command")]
+    public required IReadOnlyList<string> Command { get; set; }
+
+    /// <summary>
+    /// Gets or sets the execution timeout in seconds. The maximum is 300 seconds.
+    /// </summary>
+    [JsonPropertyName("timeoutSeconds")]
+    public int? TimeoutSeconds { get; set; }
+
+    /// <summary>
+    /// Gets or sets what the transition does when this hook fails, times out, or
+    /// cannot be run. When omitted the server applies <see cref="TransitionFailurePolicy.Abort"/>.
+    /// </summary>
+    [JsonPropertyName("failurePolicy")]
+    public TransitionFailurePolicy? FailurePolicy { get; set; }
+}
+
+/// <summary>
 /// Serializes <see cref="OnIdleAction"/> as the wire-format string ("pause").
 /// <see cref="JsonStringEnumConverter"/> cannot express per-member wire names
 /// through attributes, so the mapping is explicit; extend this converter when
@@ -1373,6 +1418,20 @@ public class SandboxLifecycle
     /// </summary>
     [JsonPropertyName("preStart")]
     public LifecycleHook? PreStart { get; set; }
+
+    /// <summary>
+    /// Gets or sets the hook that runs when a pause is requested and finishes
+    /// before the sandbox freezes (OSEP-0020). Docker backend only.
+    /// </summary>
+    [JsonPropertyName("prePause")]
+    public TransitionLifecycleHook? PrePause { get; set; }
+
+    /// <summary>
+    /// Gets or sets the hook that runs after a resume thaws the sandbox, once
+    /// lifecycle startup has succeeded (OSEP-0020). Docker backend only.
+    /// </summary>
+    [JsonPropertyName("postResume")]
+    public TransitionLifecycleHook? PostResume { get; set; }
 
     /// <summary>
     /// Gets or sets hooks scheduled while the sandbox is running.

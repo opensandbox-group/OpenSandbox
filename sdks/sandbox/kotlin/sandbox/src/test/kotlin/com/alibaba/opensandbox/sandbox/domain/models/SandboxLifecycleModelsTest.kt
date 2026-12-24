@@ -25,6 +25,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.IdlePolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.OnIdleAction
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.RenewalPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxImageSpec
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.TransitionLifecycleHook
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.SandboxModelConverter
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import com.alibaba.opensandbox.sandbox.api.models.ActivityProbe as ApiActivityProbe
 import com.alibaba.opensandbox.sandbox.api.models.IdlePolicy as ApiIdlePolicy
+import com.alibaba.opensandbox.sandbox.api.models.TransitionLifecycleHook as ApiTransitionLifecycleHook
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.LifecycleHook as DomainLifecycleHook
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PeriodicLifecycleHook as DomainPeriodicLifecycleHook
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxLifecycle as DomainSandboxLifecycle
@@ -384,5 +386,43 @@ class SandboxLifecycleModelsTest {
             )
 
         assertEquals(lifecycle, decoded.lifecycle)
+    }
+
+    @Test
+    fun `transition hooks map into create request`() {
+        val lifecycle =
+            DomainSandboxLifecycle.builder()
+                .prePause(TransitionLifecycleHook.builder().command("/opt/hooks/flush.sh").timeoutSeconds(30).build())
+                .postResume(
+                    TransitionLifecycleHook.builder()
+                        .command("/opt/hooks/warmup.sh")
+                        .failurePolicy(TransitionLifecycleHook.FailurePolicy.CONTINUE)
+                        .build(),
+                )
+                .build()
+
+        val request =
+            SandboxModelConverter.toApiCreateSandboxRequest(
+                spec = SandboxImageSpec.builder().image("python:3.11").build(),
+                entrypoint = listOf("python"),
+                env = emptyMap(),
+                metadata = emptyMap(),
+                timeout = null,
+                resource = emptyMap(),
+                platform = null,
+                networkPolicy = null,
+                credentialProxy = null,
+                secureAccess = false,
+                extensions = emptyMap(),
+                volumes = null,
+                snapshotId = null,
+                lifecycle = lifecycle,
+            )
+
+        // A transition-only lifecycle must reach the wire, not be dropped as empty.
+        assertEquals(listOf("/opt/hooks/flush.sh"), request.lifecycle?.prePause?.command)
+        assertEquals(30, request.lifecycle?.prePause?.timeoutSeconds)
+        assertEquals(ApiTransitionLifecycleHook.FailurePolicy.Abort, request.lifecycle?.prePause?.failurePolicy)
+        assertEquals(ApiTransitionLifecycleHook.FailurePolicy.Continue, request.lifecycle?.postResume?.failurePolicy)
     }
 }

@@ -84,6 +84,7 @@ export type {
   PaginationInfo,
   PeriodicLifecycleHook,
   PlatformSpec,
+  TransitionLifecycleHook,
   PVC,
   RenewSandboxExpirationRequest,
   RenewSandboxExpirationResponse,

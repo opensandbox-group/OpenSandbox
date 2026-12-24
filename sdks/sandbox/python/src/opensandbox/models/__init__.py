@@ -109,6 +109,7 @@ from opensandbox.models.sandboxes import (
     SandboxStatus,
     SnapshotFilter,
     SnapshotInfo,
+    TransitionLifecycleHook,
     Volume,
 )
 from opensandbox.models.templates import (
@@ -175,6 +176,7 @@ __all__ = [
     "InlineCredentialSource",
     "LifecycleHook",
     "PeriodicLifecycleHook",
+    "TransitionLifecycleHook",
     "SandboxLifecycle",
     "IdlePolicy",
     "ActivityProbe",

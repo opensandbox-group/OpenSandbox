@@ -525,6 +525,23 @@ export interface PeriodicLifecycleHook extends Record<string, unknown> {
 }
 
 /**
+ * A hook the server triggers when the sandbox pauses or resumes and waits for
+ * before completing the transition (OSEP-0020). Docker backend only.
+ */
+export interface TransitionLifecycleHook extends Record<string, unknown> {
+  /** Command and arguments executed without implicit shell expansion. */
+  command: string[];
+  /** Maximum execution time in seconds, up to 300. Defaults to 60. */
+  timeoutSeconds?: number;
+  /**
+   * `Abort` (the default) cancels the transition when the hook fails, times out,
+   * or cannot be run, leaving the sandbox in its previous state; `Continue`
+   * completes the transition anyway.
+   */
+  failurePolicy?: "Abort" | "Continue";
+}
+
+/**
  * Application-declared activity probe (OSEP-0024).
  *
  * Endpoint inside the sandbox that answers `{"active": bool, "message"?: string}`
@@ -590,6 +607,18 @@ export interface SandboxLifecycle extends Record<string, unknown> {
    * start. A failed or timed-out hook prevents the user entrypoint from starting.
    */
   preStart?: LifecycleHook;
+  /**
+   * Runs when a pause is requested and finishes before the sandbox freezes. Under
+   * the default `failurePolicy: "Abort"` a failed hook cancels the pause and the
+   * sandbox keeps running. Docker backend only.
+   */
+  prePause?: TransitionLifecycleHook;
+  /**
+   * Runs after a resume thaws the sandbox, once lifecycle startup has succeeded.
+   * Under the default `failurePolicy: "Abort"` a failed hook pauses the sandbox
+   * again. Docker backend only.
+   */
+  postResume?: TransitionLifecycleHook;
   /**
    * Scheduled hooks run while the sandbox is running. Runs of the same named hook
    * never overlap; a scheduled run is skipped while its previous run is active.

@@ -114,6 +114,65 @@ class PeriodicLifecycleHook private constructor(
 }
 
 /**
+ * Command the server triggers through execd when a sandbox pauses or resumes, and
+ * waits for before completing the transition (OSEP-0020). Docker backend only.
+ */
+class TransitionLifecycleHook private constructor(
+    val command: List<String>,
+    val timeoutSeconds: Int?,
+    val failurePolicy: FailurePolicy,
+) {
+    /** What the transition does when this hook fails, times out, or cannot be run. */
+    enum class FailurePolicy {
+        /** Cancels the transition and leaves the sandbox in its previous state. This is the server default. */
+        ABORT,
+
+        /** Completes the transition anyway. */
+        CONTINUE,
+    }
+
+    companion object {
+        @JvmStatic
+        fun builder(): Builder = Builder()
+    }
+
+    class Builder {
+        private var command: List<String>? = null
+        private var timeoutSeconds: Int? = null
+        private var failurePolicy: FailurePolicy = FailurePolicy.ABORT
+
+        fun command(command: List<String>): Builder {
+            require(command.isNotEmpty() && command.first().isNotBlank()) {
+                "Lifecycle hook command must not be empty"
+            }
+            this.command = command.toList()
+            return this
+        }
+
+        fun command(vararg command: String): Builder = command(command.toList())
+
+        fun timeoutSeconds(timeoutSeconds: Int): Builder {
+            this.timeoutSeconds = timeoutSeconds
+            return this
+        }
+
+        fun failurePolicy(failurePolicy: FailurePolicy): Builder {
+            this.failurePolicy = failurePolicy
+            return this
+        }
+
+        fun build(): TransitionLifecycleHook {
+            val commandValue = command ?: throw IllegalArgumentException("Lifecycle hook command must be specified")
+            return TransitionLifecycleHook(
+                command = commandValue,
+                timeoutSeconds = timeoutSeconds,
+                failurePolicy = failurePolicy,
+            )
+        }
+    }
+}
+
+/**
  * Application-declared activity probe (OSEP-0024).
  *
  * Endpoint inside the sandbox that answers `{"active": bool, "message"?: string}`
@@ -309,12 +368,20 @@ class RenewalPolicy private constructor(
 /** Optional declarative sandbox lifecycle configuration. */
 class SandboxLifecycle private constructor(
     val preStart: LifecycleHook?,
+    val prePause: TransitionLifecycleHook?,
+    val postResume: TransitionLifecycleHook?,
     val periodic: List<PeriodicLifecycleHook>?,
     val idlePolicy: IdlePolicy?,
     val renewalPolicy: RenewalPolicy?,
 ) {
     internal val isEmpty: Boolean
-        get() = preStart == null && periodic.isNullOrEmpty() && idlePolicy == null && renewalPolicy == null
+        get() =
+            preStart == null &&
+                prePause == null &&
+                postResume == null &&
+                periodic.isNullOrEmpty() &&
+                idlePolicy == null &&
+                renewalPolicy == null
 
     companion object {
         @JvmStatic
@@ -323,12 +390,26 @@ class SandboxLifecycle private constructor(
 
     class Builder {
         private var preStart: LifecycleHook? = null
+        private var prePause: TransitionLifecycleHook? = null
+        private var postResume: TransitionLifecycleHook? = null
         private var periodic: List<PeriodicLifecycleHook>? = null
         private var idlePolicy: IdlePolicy? = null
         private var renewalPolicy: RenewalPolicy? = null
 
         fun preStart(preStart: LifecycleHook): Builder {
             this.preStart = preStart
+            return this
+        }
+
+        /** Runs when a pause is requested and finishes before the sandbox freezes. */
+        fun prePause(prePause: TransitionLifecycleHook): Builder {
+            this.prePause = prePause
+            return this
+        }
+
+        /** Runs after a resume thaws the sandbox, once lifecycle startup has succeeded. */
+        fun postResume(postResume: TransitionLifecycleHook): Builder {
+            this.postResume = postResume
             return this
         }
 
@@ -371,6 +452,8 @@ class SandboxLifecycle private constructor(
         fun build(): SandboxLifecycle =
             SandboxLifecycle(
                 preStart = preStart,
+                prePause = prePause,
+                postResume = postResume,
                 periodic = periodic?.takeIf { it.isNotEmpty() },
                 idlePolicy = idlePolicy?.takeUnless { it.isEmpty },
                 renewalPolicy = renewalPolicy,

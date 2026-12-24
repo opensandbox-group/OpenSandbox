@@ -266,6 +266,43 @@ public class SandboxesAdapterTests
     }
 
     [Fact]
+    public async Task CreateSandboxAsync_ShouldSerializeTransitionHooks()
+    {
+        var handler = new CaptureCreateRequestHandler();
+        var client = new HttpClient(handler);
+        var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
+        var adapter = new SandboxesAdapter(wrapper);
+
+        _ = await adapter.CreateSandboxAsync(new CreateSandboxRequest
+        {
+            ResourceLimits = new Dictionary<string, string>(),
+            Lifecycle = new SandboxLifecycle
+            {
+                PrePause = new TransitionLifecycleHook
+                {
+                    Command = ["/opt/hooks/flush.sh"],
+                    TimeoutSeconds = 30
+                },
+                PostResume = new TransitionLifecycleHook
+                {
+                    Command = ["/opt/hooks/warmup.sh"],
+                    FailurePolicy = TransitionFailurePolicy.Continue
+                }
+            }
+        });
+
+        using var json = JsonDocument.Parse(handler.RequestBody!);
+        var lifecycle = json.RootElement.GetProperty("lifecycle");
+        var prePause = lifecycle.GetProperty("prePause");
+        prePause.GetProperty("command")[0].GetString().Should().Be("/opt/hooks/flush.sh");
+        prePause.GetProperty("timeoutSeconds").GetInt32().Should().Be(30);
+        // An unset policy is left to the server default instead of being sent.
+        prePause.TryGetProperty("failurePolicy", out _).Should().BeFalse();
+        var postResume = lifecycle.GetProperty("postResume");
+        postResume.GetProperty("failurePolicy").GetString().Should().Be("Continue");
+    }
+
+    [Fact]
     public async Task PatchSandboxMetadataAsync_ShouldSendMetadataBodyAndPreserveNull()
     {
         var handler = new CapturePatchMetadataRequestHandler();

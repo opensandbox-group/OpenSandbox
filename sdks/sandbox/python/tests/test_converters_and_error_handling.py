@@ -73,6 +73,7 @@ from opensandbox.models.sandboxes import (
     PlatformSpec,
     SandboxImageSpec,
     SandboxLifecycle,
+    TransitionLifecycleHook,
 )
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
@@ -1297,3 +1298,60 @@ def test_execution_event_dispatcher_sync_preserves_mime_properties() -> None:
         dispatcher.dispatch(node)
 
     _assert_mime_results(execution, seen)
+
+
+def test_sandbox_model_converter_transports_transition_hooks() -> None:
+    req = SandboxModelConverter.to_api_create_sandbox_request(
+        spec=SandboxImageSpec("python:3.11"),
+        entrypoint=["python"],
+        env={},
+        metadata={},
+        timeout=None,
+        resource={},
+        platform=None,
+        network_policy=None,
+        extensions={},
+        volumes=None,
+        lifecycle=SandboxLifecycle(
+            prePause=TransitionLifecycleHook(
+                command=["/opt/hooks/flush.sh"],
+                timeoutSeconds=30,
+            ),
+            postResume=TransitionLifecycleHook(
+                command=["/opt/hooks/warmup.sh"],
+                failurePolicy="Continue",
+            ),
+        ),
+    )
+
+    assert req.to_dict()["lifecycle"] == {
+        "prePause": {
+            "command": ["/opt/hooks/flush.sh"],
+            "timeoutSeconds": 30,
+            "failurePolicy": "Abort",
+        },
+        "postResume": {
+            "command": ["/opt/hooks/warmup.sh"],
+            "failurePolicy": "Continue",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("timeoutSeconds", 0), ("timeoutSeconds", 301), ("failurePolicy", "Ignore")],
+)
+def test_transition_lifecycle_hook_rejects_what_the_server_rejects(
+    field: str, value: object
+) -> None:
+    with pytest.raises(ValidationError):
+        TransitionLifecycleHook(command=["true"], **{field: value})
+
+
+@pytest.mark.parametrize("timeout", [1, 300])
+def test_transition_lifecycle_hook_accepts_the_transition_timeout_range(
+    timeout: int,
+) -> None:
+    hook = TransitionLifecycleHook(command=["true"], timeoutSeconds=timeout)
+
+    assert hook.timeout_seconds == timeout
