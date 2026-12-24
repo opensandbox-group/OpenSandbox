@@ -166,6 +166,8 @@ private data class IsolatedCapabilitiesResponse(
     val message: String? = null,
     val setpriv_available: Boolean = false,
     val userns_available: Boolean = false,
+    val setpriv_net_available: Boolean = false,
+    val userns_net_available: Boolean = false,
     val hardening: HardeningStatusResponse? = null,
 )
 
@@ -603,6 +605,8 @@ internal class IsolatedSessionsAdapter(
                     message = resp.message,
                     setprivAvailable = resp.setpriv_available,
                     usernsAvailable = resp.userns_available,
+                    setprivNetAvailable = resp.setpriv_net_available,
+                    usernsNetAvailable = resp.userns_net_available,
                     hardening =
                         resp.hardening?.let {
                             HardeningStatus(

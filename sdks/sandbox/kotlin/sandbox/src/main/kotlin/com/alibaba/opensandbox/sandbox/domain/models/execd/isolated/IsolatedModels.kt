@@ -172,6 +172,13 @@ data class IsolatedCapabilities(
     val message: String? = null,
     val setprivAvailable: Boolean = false,
     val usernsAvailable: Boolean = false,
+    /**
+     * Whether setpriv sessions can also create the private network namespace that
+     * `shareNet = false` requires. False when the server does not report it.
+     */
+    val setprivNetAvailable: Boolean = false,
+    /** Same as [setprivNetAvailable], for user-namespace sessions. */
+    val usernsNetAvailable: Boolean = false,
     val hardening: HardeningStatus? = null,
 )
 
