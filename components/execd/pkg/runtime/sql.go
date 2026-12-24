@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -185,19 +184,16 @@ var rowReturningStatements = map[string]bool{
 // returnsRows reports whether query's first keyword starts a statement that
 // returns rows, so its result set is read instead of discarded.
 func returnsRows(query string) bool {
-	fields := strings.Fields(query)
-	if len(fields) > 0 && rowReturningStatements[strings.ToUpper(fields[0])] {
-		return true
-	}
-	// WITH can introduce an update statement as well as a query. Preserve
-	// its existing routing rather than expanding it through comment handling.
-	keyword := firstSQLKeyword(query)
-	return keyword != "WITH" && rowReturningStatements[keyword]
+	// Preserve the routing of WITH statements whether or not they contain
+	// comments; distinguishing CTE queries from CTE updates is separate.
+	return rowReturningStatements[firstSQLKeyword(query)]
 }
+
+const sqlWhitespace = " \t\n\r\v\f"
 
 func firstSQLKeyword(query string) string {
 	for {
-		query = strings.TrimLeftFunc(query, unicode.IsSpace)
+		query = strings.TrimLeft(query, sqlWhitespace)
 		switch {
 		case strings.HasPrefix(query, "#"), startsSQLDashComment(query):
 			end := strings.IndexByte(query, '\n')
@@ -206,8 +202,9 @@ func firstSQLKeyword(query string) string {
 			}
 			query = query[end+1:]
 		case strings.HasPrefix(query, "/*"):
-			// MySQL's executable comments are not ordinary leading comments.
-			if strings.HasPrefix(query, "/*!") || strings.HasPrefix(query, "/*+") {
+			// Executable comments may depend on the server version. A leading
+			// optimizer hint, on the other hand, is an ordinary comment.
+			if strings.HasPrefix(query, "/*!") {
 				return ""
 			}
 			end := strings.Index(query[2:], "*/")
@@ -218,7 +215,7 @@ func firstSQLKeyword(query string) string {
 		default:
 			for i, r := range query {
 				rest := query[i:]
-				if unicode.IsSpace(r) || strings.HasPrefix(rest, "/*") ||
+				if strings.ContainsRune(sqlWhitespace, r) || strings.HasPrefix(rest, "/*") ||
 					strings.HasPrefix(rest, "#") || startsSQLDashComment(rest) {
 					return strings.ToUpper(query[:i])
 				}
