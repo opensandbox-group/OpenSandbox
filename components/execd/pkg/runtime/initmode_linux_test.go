@@ -29,8 +29,79 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
+
+func TestCheckProcessWaitSupport(t *testing.T) {
+	type waitidCall struct{ idType, id, options int }
+	for _, tc := range []struct {
+		name string
+		init bool
+		want []waitidCall
+	}{
+		{"direct", false, []waitidCall{
+			{unix.P_PID, os.Getpid(), unix.WEXITED | unix.WNOWAIT},
+		}},
+		{"init", true, []waitidCall{
+			{unix.P_ALL, 0, unix.WEXITED | unix.WNOWAIT | unix.WNOHANG},
+			{unix.P_PID, os.Getpid(), unix.WEXITED | unix.WNOHANG},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, CheckProcessWaitSupport(tc.init))
+			var got []waitidCall
+			waitid := func(idType, id int, _ *unix.Siginfo, options int, _ *unix.Rusage) error {
+				got = append(got, waitidCall{idType, id, options})
+				if idType == unix.P_ALL {
+					return nil
+				}
+				return unix.ECHILD
+			}
+			calls := 0
+			wait4 := func(pid int, _ *unix.WaitStatus, options int, _ *unix.Rusage) (int, error) {
+				require.Equal(t, os.Getpid(), pid)
+				require.Zero(t, options)
+				calls++
+				if calls == 1 {
+					return -1, unix.EINTR
+				}
+				return -1, unix.ECHILD
+			}
+			require.NoError(t, checkProcessWaitSupport(tc.init, waitid, wait4))
+			require.Equal(t, tc.want, got)
+			require.Equal(t, 2, calls)
+		})
+	}
+}
+
+func TestCheckProcessWaitSupportUnavailable(t *testing.T) {
+	for _, cause := range []error{unix.ENOSYS, unix.EPERM, unix.EACCES, unix.EINVAL} {
+		waitid := func(int, int, *unix.Siginfo, int, *unix.Rusage) error {
+			return cause
+		}
+		err := checkProcessWaitSupport(false, waitid, nil)
+		require.ErrorIs(t, err, cause)
+		require.ErrorContains(t, err, "execd requires waitid(WNOWAIT)")
+
+		waitid = func(idType, _ int, _ *unix.Siginfo, _ int, _ *unix.Rusage) error {
+			if idType == unix.P_ALL {
+				return nil
+			}
+			return cause
+		}
+		err = checkProcessWaitSupport(true, waitid, unix.Wait4)
+		require.ErrorIs(t, err, cause)
+		require.ErrorContains(t, err, "execd requires waitid(P_PID) for init reaping")
+
+		wait4 := func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) {
+			return -1, cause
+		}
+		err = checkProcessWaitSupport(false, unix.Waitid, wait4)
+		require.ErrorIs(t, err, cause)
+		require.ErrorContains(t, err, "execd requires wait4")
+	}
+}
 
 func startReaperForTest(t *testing.T) {
 	t.Helper()

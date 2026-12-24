@@ -176,6 +176,104 @@ func registerForwardInfraDomain(proxy *dnsproxy.Proxy, host, resolvPath string, 
 	return names
 }
 
+const forwardGatewayResolveTimeout = 10 * time.Second
+
+var errForwardGatewayResolutionInterrupted = errors.New("forward gateway resolution interrupted")
+
+// Each resolver serves one configured gateway with fixed candidates. The host
+// argument only supplies error context. Returned addresses are read-only.
+func newForwardGatewayResolver(
+	sidecarCtx context.Context,
+	staticIPs []netip.Addr,
+	queryNames []string,
+	resolveDomain func(context.Context, string) ([]nftables.ResolvedIP, error),
+	onResolved func(context.Context, string, []nftables.ResolvedIP) error,
+) func(context.Context, string) ([]netip.Addr, error) {
+	resolve := shared.NewForwardHostResolver(staticIPs, queryNames, resolveDomain, onResolved)
+	if len(staticIPs) > 0 {
+		return resolve
+	}
+	type gatewayBatch struct {
+		done    chan struct{}
+		cancel  context.CancelFunc
+		waiters int
+		ips     []netip.Addr
+		err     error
+	}
+	var mu sync.Mutex
+	var pending *gatewayBatch
+	return func(ctx context.Context, host string) ([]netip.Addr, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		mu.Lock()
+		batch := pending
+		if batch == nil {
+			workCtx, cancel := context.WithTimeout(sidecarCtx, forwardGatewayResolveTimeout)
+			batch = &gatewayBatch{
+				done:   make(chan struct{}),
+				cancel: cancel,
+				err:    errForwardGatewayResolutionInterrupted,
+			}
+			pending = batch
+			safego.Go(func() {
+				defer cancel()
+				defer func() {
+					mu.Lock()
+					if pending == batch {
+						pending = nil
+					}
+					close(batch.done)
+					mu.Unlock()
+				}()
+				var ips []netip.Addr
+				err := workCtx.Err()
+				if err == nil {
+					ips, err = resolve(workCtx, host)
+					if err == nil {
+						err = workCtx.Err()
+					}
+				}
+				// Keep the interruption error if the worker panics before publishing.
+				batch.ips, batch.err = ips, err
+			})
+		}
+		batch.waiters++
+		mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			mu.Lock()
+			batch.waiters--
+			if pending == batch && batch.waiters == 0 {
+				// A new probe can retry while the abandoned lookup unwinds.
+				pending = nil
+				batch.cancel()
+			}
+			mu.Unlock()
+			return nil, ctx.Err()
+		case <-batch.done:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if batch.err != nil {
+				return nil, batch.err
+			}
+			return batch.ips, nil
+		}
+	}
+}
+
+func forwardGatewayAuthorizer(nftMgr *nftables.Manager) func(context.Context, string, []nftables.ResolvedIP) error {
+	return func(ctx context.Context, domain string, ips []nftables.ResolvedIP) error {
+		err := nftMgr.AddUpstreamProxyIPs(ctx, ips)
+		if err != nil && !errors.Is(err, nftables.ErrQuiesced) {
+			log.Warnf("forward mode: gateway nft update for %q failed: %v", domain, err)
+		}
+		return err
+	}
+}
+
 // newForwardTelemetryDialer isolates OTLP exporter resolution from the
 // workload-writable /etc/hosts and loopback DNS socket even when scan
 // detection is disabled (scan == nil), using the immutable hosts/resolv.conf
@@ -330,19 +428,13 @@ func Run(ctx context.Context, cfg config.Config, fm *Mode, scanRt *scan.Runtime)
 	}
 
 	if !gatewayIsLiteral {
-		addGatewayIPs := func(addCtx context.Context, domain string, ips []nftables.ResolvedIP) error {
-			if err := nftMgr.AddUpstreamProxyIPs(addCtx, ips); err != nil && !errors.Is(err, nftables.ErrQuiesced) {
-				log.Warnf("forward mode: gateway nft update for %q failed: %v", domain, err)
-				return err
-			}
-			return nil
-		}
+		addGatewayIPs := forwardGatewayAuthorizer(nftMgr)
 		gatewayNames := registerForwardInfraDomain(proxy, fm.gateway.Host, resolvPath, func(domain string, ips []nftables.ResolvedIP) {
 			addCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = addGatewayIPs(addCtx, domain, ips)
 		})
-		fm.fwd.SetResolveHost(shared.NewForwardHostResolver(ep.IPs, gatewayNames, proxy.ResolveInfra, addGatewayIPs))
+		fm.fwd.SetResolveHost(newForwardGatewayResolver(ctx, ep.IPs, gatewayNames, proxy.ResolveInfra, addGatewayIPs))
 	}
 	if telemetryEP != nil && telemetryHost != "" {
 		registerForwardInfraDomain(proxy, telemetryHost, resolvPath, func(domain string, ips []nftables.ResolvedIP) {

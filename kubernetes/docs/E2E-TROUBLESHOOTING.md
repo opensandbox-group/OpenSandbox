@@ -100,7 +100,7 @@ kubectl logs -n opensandbox-system -l control-plane=controller-manager
 
 **Symptom**: `Eventually` waiting for Pool Pod Running times out.
 
-**Diagnosis**:
+**Diagnosis**: For Pool names longer than 63 characters, use `uid_<pool-uid>` instead of `<pool-name>` as the label value. Get the UID with `kubectl get pool <pool-name> -n <namespace> -o jsonpath='{.metadata.uid}'`.
 
 ```bash
 # Check pod status and reason

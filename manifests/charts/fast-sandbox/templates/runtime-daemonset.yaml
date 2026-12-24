@@ -16,7 +16,6 @@
 {{- $volumeStoreExistingClaim := "" }}
 {{- $volumeStoreDriver := "auto" }}
 {{- $volumeStoreDeliveryMode := "hostpath" }}
-{{- $volumeStoreAllowRootDevice := false }}
 {{- $volumeStoreSeedSizes := list }}
 {{- $nodeReadinessMinMemory := "2GiB" }}
 {{- if $volumeStoreEnabled }}
@@ -29,9 +28,6 @@
 {{-     $volumeStoreDriver = trim (toString (default "" $volumeStore.driver)) }}
 {{-   end }}
 {{-   $volumeStoreDeliveryMode = include "fast-sandbox.volumeStoreDeliveryMode" . }}
-{{-   if hasKey $volumeStore "allowRootDevice" }}
-{{-     $volumeStoreAllowRootDevice = eq (toString (default false $volumeStore.allowRootDevice)) "true" }}
-{{-   end }}
 {{-   if and (hasKey $volumeStore "seedSizes") (kindIs "slice" $volumeStore.seedSizes) }}
 {{-     $volumeStoreSeedSizes = $volumeStore.seedSizes }}
 {{-   end }}
@@ -182,7 +178,6 @@ data:
       seedSizes:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      allowRootDevice: {{ $volumeStoreAllowRootDevice }}
     {{- end }}
     {{- end }}
 ---
@@ -504,9 +499,6 @@ spec:
       {{- $janitorArgs = append $janitorArgs (printf "--volume-mount-path=%s" $volumeStoreMountPath) }}
       {{- $janitorArgs = append $janitorArgs (printf "--volume-driver=%s" $volumeStoreDriver) }}
       {{- $janitorArgs = append $janitorArgs (printf "--volume-delivery-mode=%s" $volumeStoreDeliveryMode) }}
-      {{- if $volumeStoreAllowRootDevice }}
-      {{- $janitorArgs = append $janitorArgs "--volume-allow-root-device=true" }}
-      {{- end }}
       {{- end }}
       - name: janitor
         image: {{ include "fast-sandbox.image" (dict "repository" .Values.janitor.image.repository "tag" .Values.janitor.image.tag "appVersion" .Chart.AppVersion) }}

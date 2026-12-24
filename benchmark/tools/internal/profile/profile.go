@@ -16,6 +16,7 @@ package profile
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,6 +159,7 @@ type FastSandboxPoolSpec struct {
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
 	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
+	RuntimeInitEnabled    bool                    `yaml:"runtimeInitEnabled,omitempty" json:"runtimeInitEnabled,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -191,7 +193,44 @@ type SuitesSpec struct {
 	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 	MixedWorkload       *MixedWorkloadSuiteSpec       `yaml:"mixedWorkload,omitempty" json:"mixedWorkload,omitempty"`
 	MixedOOMIsolation   *MixedWorkloadSuiteSpec       `yaml:"mixedOomIsolation,omitempty" json:"mixedOomIsolation,omitempty"`
+	RuntimeInitOverhead *RuntimeInitOverheadSuiteSpec `yaml:"runtimeInitOverhead,omitempty" json:"runtimeInitOverhead,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
+}
+
+// AllowedRuntimeInitChildSuites lists the child suite names supported by runtime-init-overhead.
+var AllowedRuntimeInitChildSuites = []string{
+	"schedule-burst",
+	"steady-churn",
+	"pause-resume",
+	"full-snapshot",
+	"rootfs-only-restore",
+}
+
+const maxRuntimeInitEnvPayloadBytes = 64 * 1024
+
+// BuildRuntimeInitEnvs constructs deterministic synthetic environment variables for runtime-init benchmarking.
+func BuildRuntimeInitEnvs(count, valBytes int) map[string]string {
+	envs := make(map[string]string, count)
+	val := strings.Repeat("x", max(valBytes, 1))
+	for i := range count {
+		if i == 0 {
+			envs["RI_CHECK"] = val
+		} else {
+			envs[fmt.Sprintf("RI_ENV_%03d", i)] = val
+		}
+	}
+	return envs
+}
+
+// RuntimeInitOverheadSuiteSpec configures the opt-in runtime-init-overhead A/B suite.
+// It reuses existing suites (configured via their own profile sections), running each
+// once without and once with extensions["bootstrap.execd.runtime-init"]="enable".
+type RuntimeInitOverheadSuiteSpec struct {
+	Suites          []string `yaml:"suites,omitempty" json:"suites,omitempty"`
+	EnvCount        int      `yaml:"envCount,omitempty" json:"envCount,omitempty"`
+	EnvValBytes     int      `yaml:"envValBytes,omitempty" json:"envValBytes,omitempty"`
+	CooldownSeconds int      `yaml:"cooldownSeconds,omitempty" json:"cooldownSeconds,omitempty"`
+	TraceSamplerArg *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ScheduleBurstSuiteSpec struct {
@@ -1196,6 +1235,52 @@ func (p *BenchmarkProfile) Validate() error {
 	validateMixedSpec("mixedWorkload", p.Suites.MixedWorkload)
 	validateMixedSpec("mixedOomIsolation", p.Suites.MixedOOMIsolation)
 
+	if ri := p.Suites.RuntimeInitOverhead; ri != nil {
+		validateSampler("runtimeInitOverhead", ri.TraceSamplerArg)
+		if ri.EnvCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.envCount must be >= 0, got %d", ri.EnvCount))
+		}
+		if ri.EnvValBytes < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.envValBytes must be >= 0, got %d", ri.EnvValBytes))
+		}
+		if ri.CooldownSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.cooldownSeconds must be >= 0, got %d", ri.CooldownSeconds))
+		}
+		if ri.EnvCount > 0 {
+			valBytes := max(ri.EnvValBytes, 1)
+			// Short-circuit before allocating large maps when raw values already exceed the cap.
+			if int64(ri.EnvCount)*int64(valBytes) > maxRuntimeInitEnvPayloadBytes {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead env payload (%d * %d bytes) exceeds %d byte cap", ri.EnvCount, valBytes, maxRuntimeInitEnvPayloadBytes))
+			} else if encoded, err := json.Marshal(map[string]any{
+				"sandboxId":            "fsb-00000000-0000-0000-0000-000000000000",
+				"generation":           1,
+				"entrypointPolicy":     "keep",
+				"preserveRuntimeState": false,
+				"envs":                 BuildRuntimeInitEnvs(ri.EnvCount, ri.EnvValBytes),
+			}); err != nil {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead failed to serialize env payload: %w", err))
+			} else {
+				// Account for Python json.dumps default ", " / ": " spacing (server create_mapping.py).
+				estimated := len(encoded) + 8 + 2*ri.EnvCount
+				if estimated > maxRuntimeInitEnvPayloadBytes {
+					errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead serialized init input (~%d bytes) exceeds %d byte cap", estimated, maxRuntimeInitEnvPayloadBytes))
+				}
+			}
+		}
+		seenSuites := make(map[string]struct{}, len(ri.Suites))
+		for i, name := range ri.Suites {
+			if !slices.Contains(AllowedRuntimeInitChildSuites, name) {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is unsupported (allowed: %s)", i, name, strings.Join(AllowedRuntimeInitChildSuites, ", ")))
+				continue
+			}
+			if _, dup := seenSuites[name]; dup {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is duplicated", i, name))
+				continue
+			}
+			seenSuites[name] = struct{}{}
+		}
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -1261,6 +1346,10 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "mixed-oom-isolation":
 		if p.Suites.MixedOOMIsolation != nil && p.Suites.MixedOOMIsolation.TraceSamplerArg != nil {
 			return *p.Suites.MixedOOMIsolation.TraceSamplerArg
+		}
+	case "runtime-init-overhead":
+		if p.Suites.RuntimeInitOverhead != nil && p.Suites.RuntimeInitOverhead.TraceSamplerArg != nil {
+			return *p.Suites.RuntimeInitOverhead.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg

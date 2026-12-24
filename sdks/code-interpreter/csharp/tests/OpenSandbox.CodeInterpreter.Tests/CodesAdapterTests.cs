@@ -153,6 +153,35 @@ public class CodesAdapterTests
     }
 
     [Fact]
+    public async Task RunAsync_OmitsDefaultCancelOnDisconnectAndSendsOptIn()
+    {
+        foreach (var (options, expectFlag) in new (RunCodeOptions?, bool)[]
+        {
+            (null, false),
+            (new RunCodeOptions { CancelOnDisconnect = false }, false),
+            (new RunCodeOptions { CancelOnDisconnect = true }, true),
+        })
+        {
+            var sseHandler = CompletingSseHandler();
+            var adapter = CreateAdapter(
+                new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))),
+                sseHandler);
+
+            await adapter.RunAsync("print('hello')", options);
+
+            Assert.Single(sseHandler.RequestBodies);
+            if (expectFlag)
+            {
+                Assert.Contains("\"cancel_on_disconnect\":true", sseHandler.RequestBodies[0], StringComparison.Ordinal);
+            }
+            else
+            {
+                Assert.DoesNotContain("cancel_on_disconnect", sseHandler.RequestBodies[0], StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Fact]
     public async Task RunAsync_ThrowsOnLanguageMismatch()
     {
         var adapter = CreateAdapter(

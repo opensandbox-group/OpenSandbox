@@ -669,7 +669,12 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
                     f"Request file field 'timeout' in '{path}' must be a positive integer "
                     "of seconds, or null for manual cleanup."
                 )
-            req["timeout"] = timedelta(seconds=raw_timeout)
+            try:
+                req["timeout"] = timedelta(seconds=raw_timeout)
+            except OverflowError as exc:
+                raise click.ClickException(
+                    f"Request file field 'timeout' in '{path}' is out of range."
+                ) from exc
             req["timeout_is_set"] = True
         else:
             raise click.ClickException(
