@@ -27,6 +27,7 @@ import (
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/mitmproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/revision"
@@ -658,4 +659,187 @@ func TestResolveVaultAccessFencedBetweenCommitAckAndPublishAndOnClose(t *testing
 	_, closedErr := s.resolveVaultAccess(admissionRequest(t, v2))
 	require.NotNil(t, closedErr)
 	require.Equal(t, http.StatusConflict, closedErr.Status)
+}
+
+type contentionMockNft struct {
+	stubNft
+	mu           sync.Mutex
+	applyEnter   chan struct{}
+	applyRelease chan struct{}
+	applyErr     error
+}
+
+func (n *contentionMockNft) ApplyStatic(ctx context.Context, p *policy.NetworkPolicy) error {
+	n.mu.Lock()
+	enter := n.applyEnter
+	release := n.applyRelease
+	err := n.applyErr
+	n.mu.Unlock()
+	if enter != nil {
+		close(enter)
+	}
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return n.stubNft.ApplyStatic(ctx, p)
+}
+
+func TestResolveHandlerFencedFromNftApplyStaticThroughCommit(t *testing.T) {
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	applyEntered := make(chan struct{})
+	applyRelease := make(chan struct{})
+	nftMock := &contentionMockNft{
+		applyEnter:   applyEntered,
+		applyRelease: applyRelease,
+	}
+	s.nft = nftMock
+
+	prepEntered := make(chan struct{})
+	prepRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.prepareEnter = prepEntered
+	transport.prepareRelease = prepRelease
+	transport.mu.Unlock()
+
+	nextPolicy := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionAllow, Target: "api.example.com"},
+		},
+	}
+
+	mutDone := make(chan error, 1)
+	go func() {
+		s.mu.Lock()
+		m.mu.Lock()
+		_, pErr := s.applyRevisionPolicyLocked(mutationContext(t), m, effectivePolicyInputs{user: nextPolicy}, false)
+		m.mu.Unlock()
+		s.mu.Unlock()
+		mutDone <- pErr
+	}()
+
+	// Phase 1: while nft.ApplyStatic is in flight, V1 must be fenced fast with 409.
+	<-applyEntered
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	start := time.Now()
+	recApply := httptest.NewRecorder()
+	handler.ServeHTTP(recApply, admissionRequest(t, *v1))
+	require.Less(t, time.Since(start), 50*time.Millisecond)
+	require.Equal(t, http.StatusConflict, recApply.Code)
+
+	// Phase 2: after ApplyStatic finishes and while receiver Prepare is blocked, V1 must stay fenced.
+	close(applyRelease)
+	<-prepEntered
+	start = time.Now()
+	recPrep := httptest.NewRecorder()
+	handler.ServeHTTP(recPrep, admissionRequest(t, *v1))
+	require.Less(t, time.Since(start), 50*time.Millisecond)
+	require.Equal(t, http.StatusConflict, recPrep.Code)
+
+	// Phase 3: after Prepare and Commit finish, V2 is admitted with 200 OK.
+	close(prepRelease)
+	require.NoError(t, <-mutDone)
+
+	v2, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v2)
+	recV2 := httptest.NewRecorder()
+	handler.ServeHTTP(recV2, admissionRequest(t, *v2))
+	require.Equal(t, http.StatusOK, recV2.Code)
+}
+
+func TestResolveHandlerFencedWhenReceiverFailsAfterNftApplyStatic(t *testing.T) {
+	s, m, transport, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	s.nft = &contentionMockNft{}
+
+	prepEntered := make(chan struct{})
+	prepRelease := make(chan struct{})
+	transport.mu.Lock()
+	transport.prepareEnter = prepEntered
+	transport.prepareRelease = prepRelease
+	transport.mu.Unlock()
+
+	nextPolicy := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionAllow, Target: "api.example.com"},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(mutationContext(t))
+	defer cancel()
+
+	mutDone := make(chan error, 1)
+	go func() {
+		s.mu.Lock()
+		m.mu.Lock()
+		_, pErr := s.applyRevisionPolicyLocked(ctx, m, effectivePolicyInputs{user: nextPolicy}, false)
+		m.mu.Unlock()
+		s.mu.Unlock()
+		mutDone <- pErr
+	}()
+
+	<-prepEntered
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	recDuring := httptest.NewRecorder()
+	handler.ServeHTTP(recDuring, admissionRequest(t, *v1))
+	require.Equal(t, http.StatusConflict, recDuring.Code)
+
+	// Fail receiver publication after nft.ApplyStatic already committed.
+	cancel()
+	close(prepRelease)
+	require.Error(t, <-mutDone)
+
+	recAfter := httptest.NewRecorder()
+	handler.ServeHTTP(recAfter, admissionRequest(t, *v1))
+	require.Equal(t, http.StatusConflict, recAfter.Code)
+}
+
+func TestResolveHandlerRestoresV1AfterNftApplyUnchangedFailure(t *testing.T) {
+	s, m, _, coord, _ := contentionTestFixture(t, 0)
+	v1, err := coord.Confirmed()
+	require.NoError(t, err)
+	require.NotNil(t, v1)
+
+	s.nft = &contentionMockNft{
+		applyErr: &nftables.ApplyError{
+			Effect: nftables.ApplyUnchanged,
+			Err:    errors.New("nft unchanged"),
+		},
+	}
+
+	nextPolicy := &policy.NetworkPolicy{
+		DefaultAction: policy.ActionDeny,
+		Egress: []policy.EgressRule{
+			{Action: policy.ActionAllow, Target: "api.example.com"},
+		},
+	}
+
+	s.mu.Lock()
+	m.mu.Lock()
+	_, pErr := s.applyRevisionPolicyLocked(mutationContext(t), m, effectivePolicyInputs{user: nextPolicy}, false)
+	m.mu.Unlock()
+	s.mu.Unlock()
+	require.Error(t, pErr)
+	require.False(t, s.revisionRecoveryRequired.Load())
+
+	handler := credentialvault.NewResolveHandler(s.resolveVaultAccess)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, admissionRequest(t, *v1))
+	require.Equal(t, http.StatusOK, rec.Code)
 }

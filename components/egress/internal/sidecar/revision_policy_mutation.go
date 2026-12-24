@@ -145,6 +145,7 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 	nftCommitted := false
 	if s.nft != nil {
 		s.invalidateRevisionBootstrapLocked()
+		s.clearResolveAdmission()
 		if err := s.nft.ApplyStatic(ctx, nftPolicy); err != nil {
 			if nftables.ApplyEffectOf(err) != nftables.ApplyUnchanged {
 				s.requireRevisionRecoveryLocked(revisionRecoveryExternalEffectsUnknown)
@@ -154,6 +155,8 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 			}
 			if s.revisionRecovery.recoveryErrorLocked() != nil {
 				s.detachRevisionMutationLocked(m)
+			} else {
+				s.publishResolveAdmissionLocked(m)
 			}
 			return nil, &nftables.ApplyError{Effect: nftables.ApplyEffectOf(err), Err: errRevisionPolicyNft}
 		}
