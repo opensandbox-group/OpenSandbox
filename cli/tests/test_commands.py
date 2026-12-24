@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -3190,7 +3191,13 @@ class TestTerminal:
                             timeout=3,
                         )
                     assert probe_seen.is_set()
-                    assert termios.tcgetattr(slave) == previous
+                    restored = termios.tcgetattr(slave)
+                    if sys.platform == "darwin":
+                        # macOS can set PENDIN when canonical mode is restored.
+                        # Compare the terminal settings independently of pending input.
+                        restored[3] &= ~termios.PENDIN
+                        previous[3] &= ~termios.PENDIN
+                    assert restored == previous
                 finally:
                     os.close(master)
                     os.close(slave)
