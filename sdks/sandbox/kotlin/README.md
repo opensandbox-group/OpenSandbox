@@ -188,6 +188,8 @@ RunCommandRequest request = RunCommandRequest.builder()
 sandbox.commands().run(request);
 ```
 
+Set `.cancelOnDisconnect(true)` on `RunCommandRequest` (or the code-interpreter `RunCodeRequest`) to cancel a foreground execution when the HTTP/SSE client disconnects; background commands stay detached. Only foreground `/command` and `/code` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 ### 4. Comprehensive File Operations
 
 Manage files and directories, including read, write, list, delete, search, and watch.
