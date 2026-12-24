@@ -113,6 +113,8 @@ from .sandbox_status import SandboxStatus
 from .snapshot import Snapshot
 from .snapshot_mode import SnapshotMode
 from .snapshot_status import SnapshotStatus
+from .transition_lifecycle_hook import TransitionLifecycleHook
+from .transition_lifecycle_hook_failure_policy import TransitionLifecycleHookFailurePolicy
 from .volume import Volume
 
 __all__ = (
@@ -213,5 +215,7 @@ __all__ = (
     "Snapshot",
     "SnapshotMode",
     "SnapshotStatus",
+    "TransitionLifecycleHook",
+    "TransitionLifecycleHookFailurePolicy",
     "Volume",
 )

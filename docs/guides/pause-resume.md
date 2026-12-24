@@ -10,6 +10,7 @@ Pause suspends a running sandbox while keeping its `sandboxId`. Resume restores 
 ::: tip Related Guides
 - Want idle Fast Sandbox instances to pause and wake automatically on traffic? See [Auto-Pause & Wake-on-Access](/guides/auto-pause-wake).
 - Want to clone new sandboxes from a running sandbox without stopping it? See [Rootfs-Only Snapshots](/guides/rootfs-only-snapshots).
+- Want to flush state before a pause or warm up after a resume? See [Lifecycle Hooks](/guides/lifecycle-hooks#run-hooks-around-pause-and-resume).
 :::
 
 ## Runtime Support and State Preservation

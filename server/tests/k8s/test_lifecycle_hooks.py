@@ -15,13 +15,17 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+from fastapi import HTTPException, status
+
 from opensandbox_server.api.schema import (
     IdlePolicy,
     LifecycleHook,
     PeriodicLifecycleHook,
     SandboxLifecycle,
+    TransitionLifecycleHook,
 )
-from opensandbox_server.services.constants import OPENSANDBOX_LIFECYCLE
+from opensandbox_server.services.constants import OPENSANDBOX_LIFECYCLE, SandboxErrorCodes
 from opensandbox_server.services.k8s.create_helpers import (
     _build_create_workload_context,
 )
@@ -135,3 +139,23 @@ def test_create_context_skips_lifecycle_env_for_policy_only_lifecycle(
     )
 
     assert OPENSANDBOX_LIFECYCLE not in context.sandbox_env
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["prePause", "postResume"])
+async def test_create_sandbox_rejects_transition_hooks_until_pods_orchestrate_them(
+    k8s_service, create_sandbox_request, event
+):
+    """Pod pause/resume does not trigger transition hooks yet; refusing beats a hook that never runs."""
+    create_sandbox_request.lifecycle = SandboxLifecycle(
+        **{event: TransitionLifecycleHook(command=[f"/opt/hooks/{event}.sh"])}
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        await k8s_service.create_sandbox(create_sandbox_request)
+
+    assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert f"lifecycle.{event}" in exc_info.value.detail["message"]
+    assert "docker" in exc_info.value.detail["message"]
+    k8s_service.workload_provider.create_workload.assert_not_called()

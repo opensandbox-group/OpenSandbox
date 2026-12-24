@@ -117,6 +117,10 @@ def sync_detailed(
      Pause a running sandbox while preserving its state. Poll GET /sandboxes/{sandboxId} to track state
     transition through Pausing and eventually Paused.
 
+    When the sandbox declares `lifecycle.prePause`, the hook runs first and the request waits for it. If
+    the hook fails, times out, or cannot be run under `failurePolicy: Abort`, the sandbox keeps running
+    and the request returns 409 with code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
+
     Args:
         sandbox_id (str):
 
@@ -149,6 +153,10 @@ def sync(
      Pause a running sandbox while preserving its state. Poll GET /sandboxes/{sandboxId} to track state
     transition through Pausing and eventually Paused.
 
+    When the sandbox declares `lifecycle.prePause`, the hook runs first and the request waits for it. If
+    the hook fails, times out, or cannot be run under `failurePolicy: Abort`, the sandbox keeps running
+    and the request returns 409 with code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
+
     Args:
         sandbox_id (str):
 
@@ -175,6 +183,10 @@ async def asyncio_detailed(
 
      Pause a running sandbox while preserving its state. Poll GET /sandboxes/{sandboxId} to track state
     transition through Pausing and eventually Paused.
+
+    When the sandbox declares `lifecycle.prePause`, the hook runs first and the request waits for it. If
+    the hook fails, times out, or cannot be run under `failurePolicy: Abort`, the sandbox keeps running
+    and the request returns 409 with code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
 
     Args:
         sandbox_id (str):
@@ -205,6 +217,10 @@ async def asyncio(
 
      Pause a running sandbox while preserving its state. Poll GET /sandboxes/{sandboxId} to track state
     transition through Pausing and eventually Paused.
+
+    When the sandbox declares `lifecycle.prePause`, the hook runs first and the request waits for it. If
+    the hook fails, times out, or cannot be run under `failurePolicy: Abort`, the sandbox keeps running
+    and the request returns 409 with code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
 
     Args:
         sandbox_id (str):

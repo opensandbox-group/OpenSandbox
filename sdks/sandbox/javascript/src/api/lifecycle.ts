@@ -853,6 +853,8 @@ export interface paths {
         /**
          * Pause execution while retaining state
          * @description Pause a running sandbox while preserving its state. Poll GET /sandboxes/{sandboxId} to track state transition through Pausing and eventually Paused.
+         *
+         *     When the sandbox declares `lifecycle.prePause`, the hook runs first and the request waits for it. If the hook fails, times out, or cannot be run under `failurePolicy: Abort`, the sandbox keeps running and the request returns 409 with code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
          */
         post: {
             parameters: {
@@ -920,6 +922,8 @@ export interface paths {
          *     return 409 Conflict.
          *     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
          *     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
+         *
+         *     When the sandbox declares `lifecycle.postResume`, the hook runs after the sandbox thaws and the request waits for it. If the hook fails, times out, or cannot be run under `failurePolicy: Abort`, the sandbox is paused again and the request returns 409 with code `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.
          */
         post: {
             parameters: {
@@ -1599,14 +1603,42 @@ export interface components {
             timeoutSeconds?: number;
         };
         /**
+         * @description A lifecycle hook the server triggers when a sandbox pauses or resumes and
+         *     waits for before completing the transition. Like `LifecycleHook`, the
+         *     command is executed directly as an argv array without implicit shell
+         *     expansion.
+         *
+         *     `prePause` finishes before the container freezes and `postResume` runs after
+         *     it thaws, so a pause or resume request for a sandbox with a transition hook
+         *     blocks until the hook completes or times out.
+         */
+        TransitionLifecycleHook: {
+            /** @description Command and arguments to execute. */
+            command: string[];
+            /** @description Maximum execution time in seconds, up to 300. The server defaults to 60 when omitted. */
+            timeoutSeconds?: number;
+            /**
+             * @description What the transition does when the hook fails, times out, or cannot be
+             *     run. `Abort` (the default) cancels the transition and leaves the sandbox
+             *     in its previous state; the pause or resume request then fails with 409
+             *     and error code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED` or
+             *     `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`. `Continue` completes the
+             *     transition anyway.
+             * @default Abort
+             * @enum {string}
+             */
+            failurePolicy: "Abort" | "Continue";
+        };
+        /**
          * @description Extensible container for sandbox lifecycle configuration. All fields
          *     are optional. Future lifecycle events are added as new optional
          *     fields without changing the semantics of existing fields.
          *
-         *     `preStart` and `periodic` are hooks executed inside the sandbox by
-         *     execd. `idlePolicy` (OSEP-0024) and `renewalPolicy` (OSEP-0009) are
-         *     control-plane policies: they tell the server how to treat the
-         *     sandbox's state machine and never reach the guest.
+         *     `preStart`, `periodic`, `prePause`, and `postResume` are hooks executed
+         *     inside the sandbox by execd; the server triggers `prePause` and
+         *     `postResume` when the sandbox pauses or resumes. `idlePolicy` (OSEP-0024)
+         *     and `renewalPolicy` (OSEP-0009) are control-plane policies: they tell the
+         *     server how to treat the sandbox's state machine and never reach the guest.
          */
         SandboxLifecycle: {
             /**
@@ -1615,6 +1647,22 @@ export interface components {
              *     hook prevents the user entrypoint from starting.
              */
             preStart?: components["schemas"]["LifecycleHook"];
+            /**
+             * @description Runs when a pause is requested and finishes before the sandbox
+             *     freezes (OSEP-0020). Under `failurePolicy: Abort` a failed or
+             *     timed-out hook cancels the pause and the sandbox keeps running.
+             *     Supported by the docker backend; the Kubernetes and fast-sandbox
+             *     backends reject the field.
+             */
+            prePause?: components["schemas"]["TransitionLifecycleHook"];
+            /**
+             * @description Runs after a resume thaws the sandbox, once lifecycle startup
+             *     (`preStart`) has succeeded. Under `failurePolicy: Abort` a failed or
+             *     timed-out hook pauses the sandbox again.
+             *     Supported by the docker backend; the Kubernetes and fast-sandbox
+             *     backends reject the field.
+             */
+            postResume?: components["schemas"]["TransitionLifecycleHook"];
             /**
              * @description Scheduled hooks run by execd while the sandbox is running. Runs of
              *     the same named hook never overlap; a scheduled run is skipped when
@@ -1877,15 +1925,17 @@ export interface components {
                 [key: string]: string;
             };
             /**
-             * @description Optional declarative sandbox lifecycle configuration. `preStart`
-             *     and `periodic` are hooks; the server transports them to execd and
-             *     callers must not depend on the internal transport mechanism. The
-             *     configuration is not included in Sandbox responses.
+             * @description Optional declarative sandbox lifecycle configuration. `preStart`,
+             *     `periodic`, `prePause`, and `postResume` are hooks; the server
+             *     transports their configuration to execd and callers must not depend
+             *     on the internal transport mechanism. The configuration is not
+             *     included in Sandbox responses.
              *
              *     Lifecycle hooks are not supported together with
              *     `extensions.poolRef`, because Pool Pods are pre-created before
-             *     request-specific hooks are known. Runtimes that do not implement
-             *     lifecycle hook transport reject hooks. `lifecycle.idlePolicy` is
+             *     request-specific hooks are known. Runtimes that do not support a
+             *     hook reject it: `prePause` and `postResume` are supported by the
+             *     docker backend only. `lifecycle.idlePolicy` is
              *     not a hook and may accompany `extensions.poolRef`; it is honored
              *     only by the fast-sandbox backend and rejected by others.
              *     `lifecycle.renewalPolicy` is likewise not a hook: it may

@@ -172,10 +172,11 @@ class CreateSandboxRequest:
                 are optional. Future lifecycle events are added as new optional
                 fields without changing the semantics of existing fields.
 
-                `preStart` and `periodic` are hooks executed inside the sandbox by
-                execd. `idlePolicy` (OSEP-0024) and `renewalPolicy` (OSEP-0009) are
-                control-plane policies: they tell the server how to treat the
-                sandbox's state machine and never reach the guest.
+                `preStart`, `periodic`, `prePause`, and `postResume` are hooks executed
+                inside the sandbox by execd; the server triggers `prePause` and
+                `postResume` when the sandbox pauses or resumes. `idlePolicy` (OSEP-0024)
+                and `renewalPolicy` (OSEP-0009) are control-plane policies: they tell the
+                server how to treat the sandbox's state machine and never reach the guest.
             entrypoint (list[str] | Unset): The command to execute as the sandbox's entry process.
 
                 Required when `image` is provided.

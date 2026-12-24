@@ -15,10 +15,11 @@
 """Per-sandbox file-backed metadata store for Docker.
 
 Docker cannot update labels on running containers, so user metadata patches,
-expiration overrides, and lifecycle transitions are persisted to JSON files under
-``~/.opensandbox/metadata/``. Atomic writes (tmp + rename) guard against
-truncation during crash, and one lock serializes every read-modify-write so
-concurrent patches of one sandbox neither fail nor drop each other's keys.
+expiration overrides, lifecycle transitions, and lifecycle hook config are
+persisted to JSON files under ``~/.opensandbox/metadata/``. Atomic writes
+(tmp + rename) guard against truncation during crash, and one lock serializes
+every read-modify-write so concurrent patches of one sandbox neither fail nor
+drop each other's keys.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
+from opensandbox_server.api.schema import SandboxLifecycle
 from opensandbox_server.services.constants import SANDBOX_METADATA_KEYS_LABEL
 
 logger = logging.getLogger(__name__)
@@ -63,6 +65,10 @@ def _extract_user_labels(labels: dict) -> dict:
     if isinstance(keys, list):
         return {k: labels[k] for k in keys if isinstance(k, str) and k in labels}
     return {k: v for k, v in labels.items() if _is_user_label(k)}
+
+
+class UnreadableLifecycleConfig(ValueError):
+    """A persisted lifecycle config exists but cannot be trusted to name the right hooks."""
 
 
 class DockerMetadataStore:
@@ -148,12 +154,39 @@ class DockerMetadataStore:
                 {"state": state, "last_transition_at": transitioned_at.isoformat()},
             )
 
+    def get_lifecycle(self, sandbox_id: str) -> SandboxLifecycle | None:
+        """Return the lifecycle config the server reads back to trigger transition hooks.
+
+        Only sandboxes with ``prePause``/``postResume`` have one persisted. Raises
+        ``UnreadableLifecycleConfig`` when the file exists but cannot be trusted, so
+        a caller never has to guess whether a hook was declared. Fields written by
+        a newer server are ignored.
+        """
+        path = self._lifecycle_path(sandbox_id)
+        if not path.exists():
+            return None
+        try:
+            return SandboxLifecycle.model_validate_json(path.read_text(), extra="ignore")
+        except (OSError, ValueError) as exc:
+            raise UnreadableLifecycleConfig(
+                f"unreadable lifecycle config for sandbox {sandbox_id}: {exc}"
+            ) from exc
+
+    def set_lifecycle(self, sandbox_id: str, lifecycle: SandboxLifecycle) -> None:
+        """Persist the provider-held lifecycle config; raises ``OSError`` when the write fails."""
+        with self._lock:
+            self._write_file(
+                self._lifecycle_path(sandbox_id),
+                lifecycle.model_dump(mode="json", exclude_none=True),
+            )
+
     def delete(self, sandbox_id: str) -> None:
         with self._lock:
             for path in (
                 self._sandbox_path(sandbox_id),
                 self._expiration_path(sandbox_id),
                 self._transition_path(sandbox_id),
+                self._lifecycle_path(sandbox_id),
             ):
                 try:
                     path.unlink(missing_ok=True)
@@ -169,7 +202,7 @@ class DockerMetadataStore:
             or "\\" in sandbox_id
             or "\x00" in sandbox_id
             or ".." in sandbox_id
-            or sandbox_id in {".", "_expiration", "_transition"}
+            or sandbox_id in {".", "_expiration", "_transition", "_lifecycle"}
         ):
             raise ValueError(f"Invalid sandbox_id for metadata store: {sandbox_id!r}")
         return sandbox_id
@@ -185,6 +218,10 @@ class DockerMetadataStore:
     def _transition_path(self, sandbox_id: str) -> Path:
         safe_id = self._validate_sandbox_id(sandbox_id)
         return self._root / "_transition" / f"{safe_id}.json"
+
+    def _lifecycle_path(self, sandbox_id: str) -> Path:
+        safe_id = self._validate_sandbox_id(sandbox_id)
+        return self._root / "_lifecycle" / f"{safe_id}.json"
 
     @staticmethod
     def _read_file(path: Path) -> dict | None:

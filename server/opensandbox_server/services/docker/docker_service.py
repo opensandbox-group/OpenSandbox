@@ -47,6 +47,7 @@ from opensandbox_server.api.schema import (
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
     Sandbox,
+    SandboxLifecycle,
     SandboxStatus,
     PlatformSpec,
 )
@@ -65,7 +66,10 @@ from opensandbox_server.services.docker.networking import (
     DockerNetworkingMixin,
 )
 from opensandbox_server.services.docker.container_ops import DockerContainerOpsMixin
-from opensandbox_server.services.docker.metadata import DockerMetadataStore
+from opensandbox_server.services.docker.metadata import (
+    DockerMetadataStore,
+    UnreadableLifecycleConfig,
+)
 from opensandbox_server.services.docker.port_allocator import (
     MAX_PORT_PUBLISH_ATTEMPTS,
     allocate_port_bindings,
@@ -85,6 +89,7 @@ from opensandbox_server.services.docker.windows_profile import (
 )
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.constants import (
+    DEFAULT_EXECD_PORT,
     EGRESS_SIGNING_JWK_ANNOTATION,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
@@ -119,6 +124,13 @@ from opensandbox_server.services.helpers import (
     validate_scan_docker_host_config,
     validate_upstream_proxy_request,
 )
+from opensandbox_server.services.lifecycle_hooks import (
+    DEFAULT_HOOK_TIMEOUT_SECONDS,
+    HookFailure,
+    run_transition_hook,
+    startup_wait_budget,
+    wait_for_lifecycle_startup,
+)
 from opensandbox_server.services.docker.ossfs_mixin import OSSFSMixin
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
@@ -132,6 +144,15 @@ from opensandbox_server.services.validators import (
     ensure_timeout_within_limit,
 )
 logger = logging.getLogger(__name__)
+
+class _TransitionHookAborted(Exception):
+    """A transition hook failed under ``failurePolicy: Abort``."""
+
+    def __init__(self, event: str, failure: HookFailure) -> None:
+        super().__init__(f"lifecycle.{event} hook {failure.reason}: {failure.detail}")
+        self.event = event
+        self.failure = failure
+
 
 class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVolumesMixin, DockerNetworkingMixin, DockerContainerOpsMixin, OSSFSMixin, SandboxService, ExtensionService):
     def __init__(self, config: Optional[AppConfig] = None):
@@ -257,6 +278,26 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._metadata_store.set_transition(sandbox_id, state, datetime.now(timezone.utc))
         except OSError as exc:
             logger.warning(f"Failed to persist {state} transition for sandbox {sandbox_id}: {exc}")
+
+    def _persist_lifecycle(self, sandbox_id: str, lifecycle: Optional[SandboxLifecycle]) -> None:
+        """Keep the lifecycle config the server reads back to trigger transition hooks.
+
+        Container labels are immutable, so it lives in the metadata store (OSEP-0020 R8).
+        Only transition hooks need it: a failed write fails the create, because a hook
+        that is not persisted would silently never run.
+        """
+        if lifecycle is None or not lifecycle.has_transition_hooks:
+            return
+        try:
+            self._metadata_store.set_lifecycle(sandbox_id, lifecycle)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "code": SandboxErrorCodes.INTERNAL_ERROR,
+                    "message": f"Failed to persist lifecycle config: {exc}",
+                },
+            ) from exc
 
     @contextmanager
     def _docker_operation(self, action: str, sandbox_id: Optional[str] = None):
@@ -724,10 +765,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
                     "code": SandboxErrorCodes.INVALID_PARAMETER,
-                    "message": (
-                        "Windows sandbox profile does not support lifecycle.preStart "
-                        "or lifecycle.periodic hooks."
-                    ),
+                    "message": "Windows sandbox profile does not support lifecycle hooks.",
                 },
             )
         ensure_timeout_within_limit(
@@ -1225,6 +1263,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             if expires_at is not None:
                 self._schedule_expiration(sandbox_id, expires_at)
+            self._persist_lifecycle(sandbox_id, request.lifecycle)
 
             effective_platform = self._resolve_platform_for_container(created_container, labels)
             return CreateSandboxResponse(
@@ -1476,6 +1515,129 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             managed_volumes=managed_volumes,
         )
 
+    def _trigger_transition_hook(self, sandbox_id: str, event: str) -> None:
+        """Run the persisted ``prePause``/``postResume`` hook of a sandbox (OSEP-0020 R5).
+
+        Does nothing for sandboxes without a hook for ``event``. A hook that fails
+        under ``failurePolicy: Continue`` only logs; under ``Abort`` this raises
+        ``_TransitionHookAborted`` for the caller to keep or restore the previous state.
+        ``postResume`` is skipped, not run, when the lifecycle startup it waits for
+        does not succeed. A persisted config that cannot be read aborts the
+        transition the same way, because whether a hook was declared is unknown.
+        """
+        try:
+            lifecycle = self._metadata_store.get_lifecycle(sandbox_id)
+        except UnreadableLifecycleConfig as exc:
+            raise _TransitionHookAborted(event, HookFailure("config_unavailable", str(exc))) from exc
+        if lifecycle is None:
+            return
+        hook = lifecycle.pre_pause if event == "prePause" else lifecycle.post_resume
+        if hook is None:
+            return
+
+        try:
+            endpoint = self.get_endpoint(sandbox_id, DEFAULT_EXECD_PORT, resolve_internal=True)
+        except HTTPException as exc:
+            # An unresolvable endpoint is one more way for the hook to fail, so
+            # failurePolicy decides, as for any other failure.
+            reason = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
+            failure = HookFailure("unreachable", f"the execd endpoint could not be resolved: {reason}")
+        else:
+            # /ping already answers while preStart is still running, so postResume
+            # waits for the lifecycle startup result (R14).
+            failure = None
+            if event == "postResume":
+                failure = wait_for_lifecycle_startup(endpoint, startup_wait_budget(lifecycle))
+            if failure is None:
+                failure = run_transition_hook(
+                    endpoint, event, hook.timeout_seconds or DEFAULT_HOOK_TIMEOUT_SECONDS
+                )
+        if failure is None:
+            return
+        logger.warning(
+            f"sandbox={sandbox_id} | action=run {event} hook | reason={failure.reason} "
+            f"| detail={failure.detail} | failurePolicy={hook.failure_policy}"
+        )
+        if hook.failure_policy == "Abort":
+            raise _TransitionHookAborted(event, failure)
+
+    @staticmethod
+    def _hook_abort_error(aborted: _TransitionHookAborted, remains: str) -> HTTPException:
+        codes = {
+            "prePause": SandboxErrorCodes.LIFECYCLE_PRE_PAUSE_ABORTED,
+            "postResume": SandboxErrorCodes.LIFECYCLE_POST_RESUME_ABORTED,
+        }
+        failure = aborted.failure
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": codes[aborted.event],
+                "message": (
+                    f"lifecycle.{aborted.event} hook did not succeed ({failure.reason}): "
+                    f"{failure.detail}. Sandbox remains {remains}."
+                ),
+            },
+        )
+
+    def _abort_resume(
+        self,
+        sandbox_id: str,
+        container: Any,
+        resumed_sidecars: list[Any],
+        aborted: _TransitionHookAborted,
+    ) -> None:
+        """Put a sandbox back to Paused after its postResume hook aborted the resume.
+
+        Freezes in the order of a regular pause, main first. When that cannot be
+        completed the failure is reported as a 500 instead of the hook's 409.
+        """
+        failure = aborted.failure
+        try:
+            with self._docker_operation("re-pause sandbox after aborted resume", sandbox_id):
+                container.pause()
+        except DockerException as exc:
+            self._persist_transition(sandbox_id, "Running")
+            raise self._resume_rollback_error(failure, [str(exc)]) from exc
+
+        repaused_sidecars: list[Any] = []
+        for sidecar in resumed_sidecars:
+            try:
+                with self._docker_operation("re-pause egress sidecar after aborted resume", sandbox_id):
+                    sidecar.pause()
+            except DockerException as exc:
+                rollback_errors = [str(exc)]
+                # A frozen main container behind a running sidecar is not a valid
+                # state: fall back to running instead of reporting Paused.
+                for repaused_sidecar in reversed(repaused_sidecars):
+                    try:
+                        repaused_sidecar.unpause()
+                    except DockerException as rollback_exc:
+                        rollback_errors.append(str(rollback_exc))
+                try:
+                    container.unpause()
+                except DockerException as rollback_exc:
+                    rollback_errors.append(str(rollback_exc))
+                else:
+                    self._persist_transition(sandbox_id, "Running")
+                raise self._resume_rollback_error(failure, rollback_errors) from exc
+            repaused_sidecars.append(sidecar)
+
+        self._persist_transition(sandbox_id, "Paused")
+        raise self._hook_abort_error(aborted, remains="paused")
+
+    @staticmethod
+    def _resume_rollback_error(failure: HookFailure, rollback_errors: list[str]) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "code": SandboxErrorCodes.SANDBOX_RESUME_FAILED,
+                "message": (
+                    f"lifecycle.postResume hook did not succeed ({failure.reason}): "
+                    f"{failure.detail}; rollback to paused failed: {'; '.join(rollback_errors)}"
+                ),
+            },
+        )
+
     def pause_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._pause_sandbox_locked(sandbox_id)
@@ -1491,6 +1653,13 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": "Sandbox is not in a running state.",
                 },
             )
+
+        # A paused container accepts connections but never answers, so the hook
+        # has to finish before anything freezes.
+        try:
+            self._trigger_transition_hook(sandbox_id, "prePause")
+        except _TransitionHookAborted as aborted:
+            raise self._hook_abort_error(aborted, remains="running") from aborted
 
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         egress_expected = bool(labels.get(SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY))
@@ -1661,6 +1830,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": message,
                 },
             ) from exc
+        try:
+            self._trigger_transition_hook(sandbox_id, "postResume")
+        except _TransitionHookAborted as aborted:
+            self._abort_resume(sandbox_id, container, resumed_sidecars, aborted)
         self._persist_transition(sandbox_id, "Running")
 
     def get_access_renew_extend_seconds(self, sandbox_id: str) -> Optional[int]:

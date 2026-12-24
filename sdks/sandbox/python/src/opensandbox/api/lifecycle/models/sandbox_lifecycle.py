@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from ..models.lifecycle_hook import LifecycleHook
     from ..models.periodic_lifecycle_hook import PeriodicLifecycleHook
     from ..models.renewal_policy import RenewalPolicy
+    from ..models.transition_lifecycle_hook import TransitionLifecycleHook
 
 
 T = TypeVar("T", bound="SandboxLifecycle")
@@ -39,15 +40,34 @@ class SandboxLifecycle:
     are optional. Future lifecycle events are added as new optional
     fields without changing the semantics of existing fields.
 
-    `preStart` and `periodic` are hooks executed inside the sandbox by
-    execd. `idlePolicy` (OSEP-0024) and `renewalPolicy` (OSEP-0009) are
-    control-plane policies: they tell the server how to treat the
-    sandbox's state machine and never reach the guest.
+    `preStart`, `periodic`, `prePause`, and `postResume` are hooks executed
+    inside the sandbox by execd; the server triggers `prePause` and
+    `postResume` when the sandbox pauses or resumes. `idlePolicy` (OSEP-0024)
+    and `renewalPolicy` (OSEP-0009) are control-plane policies: they tell the
+    server how to treat the sandbox's state machine and never reach the guest.
 
         Attributes:
             pre_start (LifecycleHook | Unset): A lifecycle command executed directly as an argv array. No implicit shell
                 expansion is performed. Use an explicit shell command such as
                 `["sh", "-c", "..."]` when shell syntax is required.
+            pre_pause (TransitionLifecycleHook | Unset): A lifecycle hook the server triggers when a sandbox pauses or
+                resumes and
+                waits for before completing the transition. Like `LifecycleHook`, the
+                command is executed directly as an argv array without implicit shell
+                expansion.
+
+                `prePause` finishes before the container freezes and `postResume` runs after
+                it thaws, so a pause or resume request for a sandbox with a transition hook
+                blocks until the hook completes or times out.
+            post_resume (TransitionLifecycleHook | Unset): A lifecycle hook the server triggers when a sandbox pauses or
+                resumes and
+                waits for before completing the transition. Like `LifecycleHook`, the
+                command is executed directly as an argv array without implicit shell
+                expansion.
+
+                `prePause` finishes before the container freezes and `postResume` runs after
+                it thaws, so a pause or resume request for a sandbox with a transition hook
+                blocks until the hook completes or times out.
             periodic (list[PeriodicLifecycleHook] | Unset): Scheduled hooks run by execd while the sandbox is running. Runs
                 of
                 the same named hook never overlap; a scheduled run is skipped when
@@ -78,6 +98,8 @@ class SandboxLifecycle:
     """
 
     pre_start: LifecycleHook | Unset = UNSET
+    pre_pause: TransitionLifecycleHook | Unset = UNSET
+    post_resume: TransitionLifecycleHook | Unset = UNSET
     periodic: list[PeriodicLifecycleHook] | Unset = UNSET
     idle_policy: IdlePolicy | Unset = UNSET
     renewal_policy: RenewalPolicy | Unset = UNSET
@@ -86,6 +108,14 @@ class SandboxLifecycle:
         pre_start: dict[str, Any] | Unset = UNSET
         if not isinstance(self.pre_start, Unset):
             pre_start = self.pre_start.to_dict()
+
+        pre_pause: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.pre_pause, Unset):
+            pre_pause = self.pre_pause.to_dict()
+
+        post_resume: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.post_resume, Unset):
+            post_resume = self.post_resume.to_dict()
 
         periodic: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.periodic, Unset):
@@ -107,6 +137,10 @@ class SandboxLifecycle:
         field_dict.update({})
         if pre_start is not UNSET:
             field_dict["preStart"] = pre_start
+        if pre_pause is not UNSET:
+            field_dict["prePause"] = pre_pause
+        if post_resume is not UNSET:
+            field_dict["postResume"] = post_resume
         if periodic is not UNSET:
             field_dict["periodic"] = periodic
         if idle_policy is not UNSET:
@@ -122,6 +156,7 @@ class SandboxLifecycle:
         from ..models.lifecycle_hook import LifecycleHook
         from ..models.periodic_lifecycle_hook import PeriodicLifecycleHook
         from ..models.renewal_policy import RenewalPolicy
+        from ..models.transition_lifecycle_hook import TransitionLifecycleHook
 
         d = dict(src_dict)
         _pre_start = d.pop("preStart", UNSET)
@@ -130,6 +165,20 @@ class SandboxLifecycle:
             pre_start = UNSET
         else:
             pre_start = LifecycleHook.from_dict(_pre_start)
+
+        _pre_pause = d.pop("prePause", UNSET)
+        pre_pause: TransitionLifecycleHook | Unset
+        if isinstance(_pre_pause, Unset):
+            pre_pause = UNSET
+        else:
+            pre_pause = TransitionLifecycleHook.from_dict(_pre_pause)
+
+        _post_resume = d.pop("postResume", UNSET)
+        post_resume: TransitionLifecycleHook | Unset
+        if isinstance(_post_resume, Unset):
+            post_resume = UNSET
+        else:
+            post_resume = TransitionLifecycleHook.from_dict(_post_resume)
 
         _periodic = d.pop("periodic", UNSET)
         periodic: list[PeriodicLifecycleHook] | Unset = UNSET
@@ -156,6 +205,8 @@ class SandboxLifecycle:
 
         sandbox_lifecycle = cls(
             pre_start=pre_start,
+            pre_pause=pre_pause,
+            post_resume=post_resume,
             periodic=periodic,
             idle_policy=idle_policy,
             renewal_policy=renewal_policy,

@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
   - "@peijianping"
 creation-date: 2026-08-17
-last-updated: 2026-12-22
+last-updated: 2026-12-25
 status: implementing
 ---
 
@@ -252,6 +252,8 @@ Design notes:
 
 Client visibility is unchanged: transitions surface as `Pausing`/`Resuming`/`Stopping`, hook results in `reason`/`message`.
 
+**As implemented (docker backend)**: `prePause`/`postResume` are declared at create time as `lifecycle.prePause`/`lifecycle.postResume` (`TransitionLifecycleHook`: `command`, `timeoutSeconds` 1–300, `failurePolicy` `Abort`|`Continue` defaulting to `Abort`). The env transport carries only `command` and `timeoutSeconds`; `failurePolicy` is the server's decision. The server keeps the config in the Docker metadata store (`_lifecycle/<id>.json`, R8) and fails the create when it cannot be persisted. Pause triggers `prePause` before anything freezes. Resume unpauses, waits for lifecycle startup `succeeded` (bounded by the `preStart` timeout), then triggers `postResume`. An `Abort` result fails the request with `409` and code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED` or `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`, leaving the sandbox `Running` or pausing it again; a failed re-pause is reported as `500` `SANDBOX_RESUME_FAILED`. `executed: false`, an unreachable execd, an execd without the lifecycle API, and a persisted config that cannot be read all count as hook failure (R5). Docker pause and resume stay synchronous, so the outcome travels in the request response rather than through `Pausing`/`Resuming`. The Kubernetes and fast-sandbox backends reject both fields with `400` until their pause and resume orchestrate them.
+
 **preStart**: execd loads and persists the lifecycle config, starts its HTTP server, then runs `[preStart]` with the configured timeout. In normal mode, bootstrap starts execd first and waits on a private, watchdog-bounded startup status channel; only a successful result releases the user entrypoint. In init mode, execd is PID 1 and launches the supervised entrypoint only after `preStart` succeeds. The public lifecycle startup status tracks the same result for orchestrated resume; `/ping` remains responsive while the hook runs. A failure or timeout aborts startup in both modes.
 
 ### 6. Signal-Driven preTerminate
@@ -326,8 +328,8 @@ Properties:
 1. execd: config persistence plus execd-owned `preStart` and `periodic`; tests and execd image release.
 2. `specs/sandbox-lifecycle.yml`: additive `CreateSandboxRequest.lifecycle` with `preStart` and `periodic`; regenerate SDKs and add server create-time transport.
 3. execd: read-only `GET /v1/lifecycle/status` with the startup state and the `preStart`/`periodic` results.
-4. Future phase: `run`/`config` endpoints, PATCH, and the remaining transition hooks after their deferred persistence/failure semantics are resolved.
-5. Docker and K8s provider orchestration, grace-period wiring, and transition E2E coverage.
+4. In progress: `POST /v1/lifecycle/run` and `POST /v1/lifecycle/config` are implemented in execd. The signal-driven `preTerminate`, PATCH, and the orchestration of the transition hooks follow once their deferred persistence/failure semantics are resolved.
+5. In progress: the docker backend orchestrates `prePause`/`postResume` (see the design note under §4). K8s orchestration, grace-period wiring, and transition E2E coverage remain.
 6. Pool-mode parity via per-sandbox `spec.taskTemplate` injection (R11), with `preTerminate` gated on `execd_run_as_init` until another explicit TERM route exists (R13).
 
 **Docs**: `docs/` lifecycle hook guide (hooks, failure policies, idempotency, cron reference), `kubernetes/AGENTS.md` annotation contract note, SDK regeneration for the `lifecycle` field and PATCH endpoint.

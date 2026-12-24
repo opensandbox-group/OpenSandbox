@@ -371,8 +371,13 @@ def apply_lifecycle_hooks(
     # An empty payload would overwrite hooks persisted in the image or snapshot.
     if lifecycle is None or not lifecycle.has_hooks:
         return
+    # failurePolicy is the server's decision when it triggers the hook; execd
+    # only needs the command and timeout to run it.
     env[OPENSANDBOX_LIFECYCLE] = lifecycle.model_dump_json(
-        include={"pre_start", "periodic"}, by_alias=True, exclude_none=True
+        include={"pre_start", "pre_pause", "post_resume", "periodic"},
+        exclude={"pre_pause": {"failure_policy"}, "post_resume": {"failure_policy"}},
+        by_alias=True,
+        exclude_none=True,
     )
 
 

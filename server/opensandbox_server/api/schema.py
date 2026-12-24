@@ -733,6 +733,19 @@ class PeriodicLifecycleHook(BaseModel):
     )
 
 
+class TransitionLifecycleHook(LifecycleHook):
+    """Command the server triggers through execd when a sandbox pauses or resumes (OSEP-0020)."""
+
+    timeout_seconds: Optional[int] = Field(default=None, ge=1, le=300)
+    failure_policy: Literal["Abort", "Continue"] = Field(
+        default="Abort",
+        description=(
+            "Abort cancels the transition when the hook fails or times out and keeps "
+            "the sandbox in its previous state; Continue transitions anyway."
+        ),
+    )
+
+
 class ActivityProbe(BaseModel):
     """App-declared activity probe (``idlePolicy.activeProbe``, OSEP-0024).
 
@@ -846,9 +859,15 @@ class SandboxLifecycle(BaseModel):
     """Extensible lifecycle configuration: hooks run in the guest via execd;
     ``idlePolicy`` (OSEP-0024) and ``renewalPolicy`` (OSEP-0009) are
     control-plane state and never reach it.
+
+    ``prePause``/``postResume`` are triggered by the server through execd at a
+    pause or resume; their ``failurePolicy`` is evaluated by the server and
+    never reaches the guest either.
     """
 
     pre_start: Optional[LifecycleHook] = Field(default=None)
+    pre_pause: Optional[TransitionLifecycleHook] = Field(default=None)
+    post_resume: Optional[TransitionLifecycleHook] = Field(default=None)
     periodic: Optional[List[PeriodicLifecycleHook]] = None
     idle_policy: Optional[IdlePolicy] = Field(
         default=None,
@@ -864,7 +883,15 @@ class SandboxLifecycle(BaseModel):
 
     @property
     def has_hooks(self) -> bool:
-        return self.pre_start is not None or bool(self.periodic)
+        return (
+            self.pre_start is not None
+            or self.has_transition_hooks
+            or bool(self.periodic)
+        )
+
+    @property
+    def has_transition_hooks(self) -> bool:
+        return self.pre_pause is not None or self.post_resume is not None
 
     @model_validator(mode="after")
     def validate_periodic_names(self) -> "SandboxLifecycle":

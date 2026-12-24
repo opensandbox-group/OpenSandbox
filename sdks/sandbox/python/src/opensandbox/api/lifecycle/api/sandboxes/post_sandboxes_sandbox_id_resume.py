@@ -150,6 +150,11 @@ def sync_detailed(
     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
     resuming the sandbox.
 
+    When the sandbox declares `lifecycle.postResume`, the hook runs after the sandbox thaws and the
+    request waits for it. If the hook fails, times out, or cannot be run under `failurePolicy: Abort`,
+    the sandbox is paused again and the request returns 409 with code
+    `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.
+
     Args:
         sandbox_id (str):
         body (ResumeSandboxRequest | Unset):
@@ -190,6 +195,11 @@ def sync(
     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
     resuming the sandbox.
 
+    When the sandbox declares `lifecycle.postResume`, the hook runs after the sandbox thaws and the
+    request waits for it. If the hook fails, times out, or cannot be run under `failurePolicy: Abort`,
+    the sandbox is paused again and the request returns 409 with code
+    `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.
+
     Args:
         sandbox_id (str):
         body (ResumeSandboxRequest | Unset):
@@ -224,6 +234,11 @@ async def asyncio_detailed(
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
     resuming the sandbox.
+
+    When the sandbox declares `lifecycle.postResume`, the hook runs after the sandbox thaws and the
+    request waits for it. If the hook fails, times out, or cannot be run under `failurePolicy: Abort`,
+    the sandbox is paused again and the request returns 409 with code
+    `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.
 
     Args:
         sandbox_id (str):
@@ -262,6 +277,11 @@ async def asyncio(
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without
     resuming the sandbox.
+
+    When the sandbox declares `lifecycle.postResume`, the hook runs after the sandbox thaws and the
+    request waits for it. If the hook fails, times out, or cannot be run under `failurePolicy: Abort`,
+    the sandbox is paused again and the request returns 409 with code
+    `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.
 
     Args:
         sandbox_id (str):

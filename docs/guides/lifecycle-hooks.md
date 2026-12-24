@@ -1,6 +1,6 @@
 ---
 title: Lifecycle Hooks
-description: Run setup commands before a sandbox entrypoint starts and schedule recurring background tasks on Docker and Kubernetes sandboxes.
+description: Run setup commands before a sandbox entrypoint starts, schedule recurring background tasks, and flush or warm up state around pause and resume.
 ---
 
 # Lifecycle Hooks
@@ -11,12 +11,15 @@ Lifecycle hooks run declarative commands inside a sandbox at defined points in i
 |---|---|---|---|
 | `preStart` | `0` or `1` | After `execd` starts listening, **before** the user `entrypoint` starts | Blocks `entrypoint`; a non-zero exit or timeout fails startup |
 | `periodic` | `0` or more | Scheduled after `preStart` succeeds while the sandbox is running | Logged without stopping the sandbox; later runs continue (a hung process that cannot be killed disables that hook) |
+| `prePause` | `0` or `1` | When a [pause](/guides/pause-resume) is requested, before the sandbox freezes | `failurePolicy: Abort` (the default) cancels the pause and the sandbox keeps running; `Continue` pauses anyway |
+| `postResume` | `0` or `1` | After a resume thaws the sandbox and `preStart` has succeeded | `failurePolicy: Abort` (the default) pauses the sandbox again; `Continue` leaves it running |
 
 ![Lifecycle hook timing in bootstrap and execd-as-init modes](../public/images/lifecycle-hooks-startup.png)
 
 ## Availability and Constraints
 
 - Kubernetes Pod sandboxes and Linux Docker sandboxes support `preStart` and `periodic`. The Docker Windows profile and Fast Sandbox reject hooks with `400 Bad Request`.
+- `prePause` and `postResume` are supported by Linux Docker sandboxes only. Kubernetes Pod sandboxes and Fast Sandbox reject them with `400 Bad Request`.
 - Creating a snapshot of a Docker sandbox with lifecycle hooks returns `409 Conflict`.
 - **On-demand image creation only**: Lifecycle hooks cannot be combined with `templateId` or `extensions.poolRef` (note that non-hook fields under `lifecycle`, such as [`renewalPolicy`](/guides/renew-on-access), remain compatible with `poolRef`).
 - **Direct exec, no implicit shell**: `command` is executed directly as an argument vector without a shell. Wrap shell pipelines, redirections, or `$VAR` expansion with `["sh", "-c", "..."]`.
@@ -99,6 +102,26 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 
 :::
 
+## Run Hooks Around Pause and Resume
+
+`prePause` and `postResume` let a sandbox flush state to disk before it freezes and warm up caches after it thaws. The Lifecycle Server triggers them through `execd` and waits for each one before completing the transition, so a pause or resume request returns only after the hook finishes or times out.
+
+```json
+{
+  "image": { "uri": "ubuntu:24.04" },
+  "lifecycle": {
+    "prePause": { "command": ["sh", "-c", "sync && /opt/hooks/flush.sh"], "timeoutSeconds": 30 },
+    "postResume": { "command": ["/opt/hooks/warmup.sh"], "failurePolicy": "Continue" }
+  }
+}
+```
+
+- `prePause` runs while the sandbox is still running, before anything freezes. Under the default `failurePolicy: Abort`, a hook that exits non-zero, times out, or cannot be run cancels the pause: the sandbox stays `Running` and the request fails with `409 Conflict` and code `SANDBOX::LIFECYCLE_PRE_PAUSE_ABORTED`.
+- `postResume` runs after the sandbox thaws, once lifecycle startup has succeeded. Under `failurePolicy: Abort` a failed hook pauses the sandbox again, and the request fails with `409 Conflict` and code `SANDBOX::LIFECYCLE_POST_RESUME_ABORTED`.
+- `failurePolicy: Continue` completes the pause or resume anyway and logs the failure on the server. `postResume` is skipped, rather than run, when lifecycle startup did not succeed.
+- The error `message` carries the exit code and the end of the hook's `stderr`.
+- A sandbox paused while `preStart` is still running finishes `preStart` first. A resume with a `postResume` hook waits for that, for at most the `preStart` timeout.
+
 ## Field Reference
 
 ### `preStart`
@@ -116,6 +139,14 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 | `schedule` | Yes | 5-field cron or `@hourly` / `@every <Ns>` | Cron schedule or interval (`@every` requires whole seconds `>= 1s`, e.g., `@every 30s` or `@every 5m`). |
 | `command` | Yes | Non-empty `string[]` | Command and arguments executed in the sandbox environment. |
 | `timeoutSeconds` | No | `60` (`1`–`300`, up to 5 minutes) | Per-run timeout validated by the Lifecycle Server. |
+
+### `prePause` and `postResume`
+
+| Field | Required | Default / Range | Description |
+|---|---|---|---|
+| `command` | Yes | Non-empty `string[]` | Command and arguments executed in the sandbox when the transition is requested. |
+| `timeoutSeconds` | No | `60` (`1`–`300`, up to 5 minutes) | Maximum execution time. The pause or resume request waits at most this long for the hook. |
+| `failurePolicy` | No | `Abort` (`Abort` or `Continue`) | Whether a failed, timed-out, or unrunnable hook cancels the transition or lets it complete. |
 
 ## Check Hook Status
 

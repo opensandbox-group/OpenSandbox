@@ -934,6 +934,27 @@ class KubernetesSandboxService(
                 },
             )
 
+    def _ensure_transition_hooks_support(self, request: CreateSandboxRequest) -> None:
+        """Refuse prePause/postResume on pod sandboxes (docker backend only)."""
+        lifecycle = request.lifecycle
+        if lifecycle is None or not lifecycle.has_transition_hooks:
+            return
+        hooks = [
+            name
+            for name, hook in (("prePause", lifecycle.pre_pause), ("postResume", lifecycle.post_resume))
+            if hook is not None
+        ]
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f"lifecycle.{', lifecycle.'.join(hooks)} can only be used with the "
+                    "docker backend; pod pause and resume do not run transition hooks."
+                ),
+            },
+        )
+
     def _publish_pool_history_shape(self, pool_manifest: dict[str, Any] | None) -> None:
         """Audit the Pool template. BatchSandbox ignores request image and limits."""
         if not pool_manifest:
@@ -1302,6 +1323,7 @@ class KubernetesSandboxService(
         self._ensure_secure_access_support(request)
         self._ensure_image_auth_support(request)
         self._ensure_idle_policy_support(request)
+        self._ensure_transition_hooks_support(request)
         self._ensure_execd_auth_env_allowed(request)
 
         sandbox_id = self.generate_sandbox_id()
