@@ -3366,6 +3366,49 @@ def test_expire_sandbox_remove_not_found_cleans_up_immediately_without_releasing
     res.cleanup_volumes.assert_called_once_with("sandbox-id", ["managed-vol"])
     res.release_mounts.assert_not_called()
     assert res.service._metadata_store.get_expiration("sandbox-id") is None
+    warning_messages = [c.args[0] for c in res.warning.call_args_list]
+    assert any(
+        "skipping OSSFS mount release" in msg and "shared-mount" in msg
+        for msg in warning_messages
+    )
+
+
+@pytest.mark.parametrize(
+    "lookup_error",
+    [ReadTimeout("daemon read timed out"), RequestsConnectionError("daemon disconnected")],
+)
+def test_expire_sandbox_lookup_request_exception_schedules_retry_without_cleanup(
+    tmp_path, lookup_error,
+):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    expired_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    service._metadata_store.set_expiration("sandbox-id", expired_at)
+    service._sandbox_expirations["sandbox-id"] = expired_at
+
+    before = datetime.now(timezone.utc)
+    with (
+        patch.object(service.docker_client.containers, "get", side_effect=lookup_error),
+        patch.object(service, "_schedule_expiration") as schedule,
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_cleanup_windows_oem_volume") as cleanup_oem,
+        patch.object(service, "_release_ossfs_mounts") as release_mounts,
+    ):
+        service._expire_sandbox("sandbox-id", fallback_mount_keys=["fallback-mount"])
+    after = datetime.now(timezone.utc)
+
+    schedule.assert_called_once()
+    assert schedule.call_args.args[0] == "sandbox-id"
+    retry_at = schedule.call_args.args[1]
+    assert before + timedelta(seconds=30) <= retry_at <= after + timedelta(seconds=30)
+    assert schedule.call_args.kwargs == {
+        "update_expiration": False,
+        "fallback_mount_keys": ["fallback-mount"],
+    }
+    cleanup_sidecar.assert_not_called()
+    cleanup_oem.assert_not_called()
+    release_mounts.assert_not_called()
+    assert service._metadata_store.get_expiration("sandbox-id") == expired_at.isoformat()
 
 
 def test_pause_sandbox_pauses_main_before_egress_sidecar():
@@ -7604,6 +7647,31 @@ def test_get_container_by_sandbox_id_maps_docker_error_to_500(
     service = DockerSandboxService(config=_app_config())
     mock_client.containers.list.reset_mock()
     mock_client.containers.get.side_effect = DockerException("daemon unavailable")
+
+    with pytest.raises(HTTPException) as exc:
+        service._get_container_by_sandbox_id("sbx-error")
+
+    assert exc.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+    assert exc.value.detail["code"] == SandboxErrorCodes.CONTAINER_QUERY_FAILED
+    mock_client.containers.list.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lookup_error",
+    [ReadTimeout("daemon read timed out"), RequestsConnectionError("daemon disconnected")],
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_get_container_by_sandbox_id_maps_request_exception_to_500(
+    mock_docker: MagicMock,
+    lookup_error: Exception,
+) -> None:
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_docker.from_env.return_value = mock_client
+
+    service = DockerSandboxService(config=_app_config())
+    mock_client.containers.list.reset_mock()
+    mock_client.containers.get.side_effect = lookup_error
 
     with pytest.raises(HTTPException) as exc:
         service._get_container_by_sandbox_id("sbx-error")

@@ -304,7 +304,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Sandbox {sandbox_id} not found.",
                 },
             ) from exc
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={
@@ -505,13 +505,24 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container.remove(force=True)
         except DockerNotFound:
             # Another owner may already have released this container's OSSFS
-            # references (e.g. concurrent delete or create rollback), so keep
-            # them while completing the remaining idempotent cleanup now.
+            # references (e.g. create rollback, which does not take the
+            # lifecycle lock, or another replica), so skip releasing them: a
+            # leaked reference only defers unmount (including on an out-of-band
+            # `docker rm`), while a second release can unmount a shared path
+            # another sandbox still uses.
+            skipped_mount_keys = mount_keys or list(fallback_mount_keys or [])
+            if skipped_mount_keys:
+                logger.warning(
+                    f"Expired sandbox {sandbox_id} disappeared before removal; "
+                    f"skipping OSSFS mount release for {skipped_mount_keys} "
+                    "to avoid double-release"
+                )
             self._cleanup_deleted_sandbox_resources(
                 sandbox_id,
                 labels=labels,
                 mount_keys=[],
                 managed_volumes=managed_volumes,
+                release_fallback=False,
             )
             return
         except (DockerException, RequestException) as exc:
@@ -1282,7 +1293,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 filters={"label": [SANDBOX_ID_LABEL]},
                 trunc=False,
             )
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={
@@ -1403,12 +1414,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         labels: Optional[Dict[str, str]] = None,
         mount_keys: Optional[list[str]] = None,
         managed_volumes: Optional[list[str]] = None,
+        release_fallback: bool = True,
     ) -> None:
         """Release sandbox resources after its container is gone.
 
-        ``mount_keys=None`` means the container was not found, so only OSSFS
-        references cached by a pending expiration retry are released; that
-        retry is cancelled here and would otherwise never release them.
+        ``mount_keys=None`` with ``release_fallback=True`` releases only OSSFS
+        references cached by a pending expiration retry (that retry is
+        cancelled here and would otherwise never release them). Pass
+        ``release_fallback=False`` to discard cached fallback references
+        without releasing OSSFS mounts.
         """
         with self._expiration_lock:
             fallback_mount_keys = self._expiration_fallback_mount_keys.pop(sandbox_id, None)
@@ -1418,7 +1432,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
         if mount_keys is None:
-            mount_keys = fallback_mount_keys or []
+            mount_keys = (fallback_mount_keys or []) if release_fallback else []
         if mount_keys:
             self._release_ossfs_mounts(mount_keys)
         if managed_volumes is not None:
@@ -1477,6 +1491,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     labels=labels,
                     mount_keys=[],
                     managed_volumes=managed_volumes,
+                    release_fallback=False,
                 )
             self._raise_if_lifecycle_race(sandbox_id, exc, "delete")
             raise HTTPException(
