@@ -229,6 +229,55 @@ def register_tools(
             raise result
         return result
 
+    async def _validate_and_register(
+        sandbox: Sandbox, sandbox_id: str, expected_epoch: int
+    ) -> SandboxInfoResponse:
+        """Validate a handle obtained for sandbox_id, then register it.
+
+        Every await is followed by a look at the kill epoch: a sandbox_kill
+        that ran meanwhile must not end with the sandbox registered again.
+        """
+        # Kill check 1 (before validation): a sandbox killed while its handle
+        # was being obtained must not issue get_info() through the handle or
+        # touch the registry.
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _killed_while_connecting_error(sandbox_id)
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            # Kill check 2: a kill can make get_info() itself fail; it still
+            # deserves the killed error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _killed_while_connecting_error(sandbox_id) from exc
+            raise
+        # Kill check 3: a kill between validation and registration. A kill
+        # after registration is covered by sandbox_kill popping the entry.
+        old: Sandbox | None = None
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _killed_while_connecting_error(sandbox_id)
+        if old is not None and old is not sandbox:
+            with contextlib.suppress(Exception):
+                await old.close()
+        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+
     @tool()
     async def sandbox_create(
         image: str,
@@ -379,46 +428,74 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        # Kill check 1 (before validation): a connect killed while
-        # Sandbox.connect() was in flight must not issue get_info() through the
-        # handle or touch the registry.
+        return await _validate_and_register(sandbox, sandbox_id, expected_epoch)
+
+    @tool()
+    async def sandbox_pause(
+        sandbox_id: str,
+    ) -> StatusResponse:
+        """Pause a running sandbox and forget its local handle.
+
+        The sandbox keeps its state but stops running; call sandbox_resume to
+        use it again. Whether a sandbox can be paused is left to the server.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+
+        Returns:
+            {"status": "paused"} when successful.
+
+        Example:
+            result = await sandbox_pause(sandbox_id="sbx_123")
+        """
+        sandbox = await state.get(sandbox_id)
+        if sandbox is None:
+            manager = await SandboxManager.create(
+                connection_config=_borrowed_config(state)
+            )
+            try:
+                await manager.pause_sandbox(sandbox_id)
+            finally:
+                await manager.close()
+        else:
+            await sandbox.pause()
+        # A paused sandbox has no reachable endpoint, so its handle is not
+        # kept. Removing it after the pause also catches one that a connect,
+        # still in flight when the pause began, registered meanwhile.
+        paused = await state.remove(sandbox_id)
+        if paused is not None:
+            with contextlib.suppress(Exception):
+                await paused.close()
+        return StatusResponse(status="paused")
+
+    @tool()
+    async def sandbox_resume(
+        sandbox_id: str,
+    ) -> SandboxInfoResponse:
+        """Resume a paused sandbox and register it in this session.
+
+        Waits until the sandbox is ready, so its sandbox_id can be used with
+        the other tools right away. A sandbox already registered under the
+        same ID is replaced.
+
+        Parameters:
+            sandbox_id: Paused sandbox identifier.
+
+        Returns:
+            SandboxInfoResponse with:
+                sandbox_id: The sandbox identifier.
+                info: Sandbox info payload from the SDK.
+
+        Example:
+            result = await sandbox_resume(sandbox_id="sbx_123")
+        """
         async with state.lock:
-            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-        if killed:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            raise _killed_while_connecting_error(sandbox_id)
-        # Validate the new handle before it replaces, and closes, a previously
-        # registered one: a failed get_info() must leave the existing entry
-        # usable instead of emptying the registry.
-        try:
-            info = await sandbox.get_info()
-        except BaseException as exc:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            # Kill check 2: a kill can make get_info() itself fail; it still
-            # deserves the killed error rather than the API failure.
-            async with state.lock:
-                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            if killed:
-                raise _killed_while_connecting_error(sandbox_id) from exc
-            raise
-        # Kill check 3: a kill between validation and registration. A kill
-        # after registration is covered by sandbox_kill popping the entry.
-        old: Sandbox | None = None
-        async with state.lock:
-            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            if not killed:
-                old = state.sandboxes.get(sandbox.id)
-                state.sandboxes[sandbox.id] = sandbox
-        if killed:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            raise _killed_while_connecting_error(sandbox_id)
-        if old is not None and old is not sandbox:
-            with contextlib.suppress(Exception):
-                await old.close()
-        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+            expected_epoch = state.kill_epochs.get(sandbox_id, 0)
+        sandbox = await Sandbox.resume(
+            sandbox_id,
+            connection_config=_borrowed_config(state),
+        )
+        return await _validate_and_register(sandbox, sandbox_id, expected_epoch)
 
     @tool()
     async def sandbox_kill(

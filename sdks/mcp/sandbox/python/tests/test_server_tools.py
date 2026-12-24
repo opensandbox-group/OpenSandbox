@@ -19,6 +19,7 @@ import asyncio
 import httpx
 import pytest
 from opensandbox.config import ConnectionConfig
+from opensandbox.models.sandboxes import SandboxInfo
 
 from opensandbox_mcp.server import ServerState, register_tools
 
@@ -43,6 +44,7 @@ class _FakeManager:
         self.config = config
         self.closed = False
         self.killed: list[str] = []
+        self.paused: list[str] = []
         _FakeManager.instances.append(self)
 
     @classmethod
@@ -51,6 +53,9 @@ class _FakeManager:
 
     async def kill_sandbox(self, sandbox_id: str) -> None:
         self.killed.append(sandbox_id)
+
+    async def pause_sandbox(self, sandbox_id: str) -> None:
+        self.paused.append(sandbox_id)
 
     async def list_sandbox_infos(self, filter=None):
         return None
@@ -78,9 +83,13 @@ class _FakeSandbox:
         self.id = sandbox_id
         self.closed = False
         self.killed = False
+        self.paused = False
 
     async def kill(self) -> None:
         self.killed = True
+
+    async def pause(self) -> None:
+        self.paused = True
 
     async def close(self) -> None:
         self.closed = True
@@ -606,6 +615,187 @@ async def test_sandbox_connect_killed_during_failing_get_info_reports_kill(
 
     assert "sbx-failing-info" not in state.sandboxes
     assert connected[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_pause_drops_the_registered_handle(server) -> None:
+    fake, state = server
+    sandbox = _FakeSandbox("sbx-pause")
+    state.sandboxes["sbx-pause"] = sandbox
+
+    response = await fake.tools["sandbox_pause"]("sbx-pause")
+
+    assert response.status == "paused"
+    assert sandbox.paused is True
+    assert sandbox.closed is True
+    assert "sbx-pause" not in state.sandboxes
+    assert _FakeManager.instances == []
+
+
+@pytest.mark.asyncio
+async def test_pause_without_a_registered_handle_goes_through_the_manager(server) -> None:
+    fake, state = server
+
+    response = await fake.tools["sandbox_pause"]("sbx-unregistered")
+
+    assert response.status == "paused"
+    manager = _FakeManager.instances[-1]
+    assert manager.paused == ["sbx-unregistered"]
+    assert manager.closed
+
+
+@pytest.mark.asyncio
+async def test_failed_pause_keeps_the_registered_handle(server, monkeypatch) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, state = server
+    sandbox = _FakeSandbox("sbx-pause-fail")
+    state.sandboxes["sbx-pause-fail"] = sandbox
+
+    async def _fail(self) -> None:
+        raise SandboxException("sandbox is not running")
+
+    monkeypatch.setattr(_FakeSandbox, "pause", _fail)
+
+    with pytest.raises(ToolError, match="not running"):
+        await fake.tools["sandbox_pause"]("sbx-pause-fail")
+
+    assert state.sandboxes["sbx-pause-fail"] is sandbox
+    assert sandbox.closed is False
+
+
+@pytest.mark.asyncio
+async def test_pause_drops_a_handle_registered_while_it_was_in_flight(
+    server, monkeypatch
+) -> None:
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowPauseManager(_FakeManager):
+        async def pause_sandbox(self, sandbox_id: str) -> None:
+            entered.set()
+            await release.wait()
+            self.paused.append(sandbox_id)
+
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _SlowPauseManager)
+
+    inflight = asyncio.create_task(fake.tools["sandbox_pause"]("sbx-late"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    # A connect that started before the pause finishes while it is in flight.
+    late = _FakeSandbox("sbx-late")
+    state.sandboxes["sbx-late"] = late
+    release.set()
+
+    assert (await inflight).status == "paused"
+
+    assert "sbx-late" not in state.sandboxes
+    assert late.closed is True
+
+
+class _InfoSandbox(_FakeSandbox):
+    def __init__(self, sandbox_id: str) -> None:
+        super().__init__(sandbox_id)
+        self.info = SandboxInfo.model_construct(id=sandbox_id)
+
+    async def get_info(self):
+        return self.info
+
+
+@pytest.mark.asyncio
+async def test_resume_registers_the_resumed_handle_and_closes_the_old_one(
+    server, monkeypatch
+) -> None:
+    fake, state = server
+    old = _FakeSandbox("sbx-resume")
+    state.sandboxes["sbx-resume"] = old
+    resumed = _InfoSandbox("sbx-resume")
+    calls: list[tuple] = []
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def resume(sandbox_id, connection_config=None, **kwargs):
+            calls.append((sandbox_id, kwargs))
+            return resumed
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    response = await fake.tools["sandbox_resume"]("sbx-resume")
+
+    assert calls == [("sbx-resume", {})]
+    assert response.sandbox_id == "sbx-resume"
+    assert response.info is resumed.info
+    assert state.sandboxes["sbx-resume"] is resumed
+    assert old.closed is True
+    assert resumed.closed is False
+
+
+@pytest.mark.asyncio
+async def test_resume_get_info_failure_keeps_existing_registration(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, state = server
+    existing = _FakeSandbox("sbx-keep")
+    state.sandboxes["sbx-keep"] = existing
+
+    class _FailingInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            raise SandboxException("transient failure")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def resume(sandbox_id, connection_config=None, **kwargs):
+            return _FailingInfoSandbox(sandbox_id)
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    with pytest.raises(ToolError, match="transient failure"):
+        await fake.tools["sandbox_resume"]("sbx-keep")
+
+    assert state.sandboxes["sbx-keep"] is existing
+    assert existing.closed is False
+
+
+@pytest.mark.asyncio
+async def test_resume_killed_during_get_info_does_not_register(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    resumed: list[_FakeSandbox] = []
+
+    class _SlowInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            entered.set()
+            await release.wait()
+            return None
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def resume(sandbox_id, connection_config=None, **kwargs):
+            sbx = _SlowInfoSandbox(sandbox_id)
+            resumed.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(fake.tools["sandbox_resume"]("sbx-slow-info"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-slow-info")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-slow-info" not in state.sandboxes
+    assert resumed[0].closed is True
 
 
 @pytest.mark.asyncio
