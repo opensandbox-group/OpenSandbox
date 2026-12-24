@@ -58,7 +58,7 @@ dependencies = [
     "pyyaml",
     "tomli; python_version < \"3.11\"",
     "uvicorn[standard]",
-    "websockets>=14.0",
+    "websockets>=15.0",
     "grpcio>=1.83.0",
     "protobuf>=7.35.1",
 ]

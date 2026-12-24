@@ -830,12 +830,15 @@ async def _proxy_websocket_request(
 
     try:
         # Do not inherit websockets' default max_size (1 MiB); proxy should not cap payloads.
+        # Do not use the host's HTTP(S)_PROXY settings either: like app.state.http_client,
+        # this internal sandbox hop must never traverse an external proxy.
         async with websockets.connect(
             target_url,
             additional_headers=headers or None,
             subprotocols=subprotocols or None,
             origin=origin,
             max_size=None,
+            proxy=None,
         ) as backend:
             await websocket.accept(subprotocol=backend.subprotocol)
             async with anyio.create_task_group() as task_group:
