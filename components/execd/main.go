@@ -99,6 +99,11 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	flag.InitFlags()
 	log.Init(flag.ServerLogLevel)
 
+	if err := runtime.CheckProcessWaitSupport(flag.InitMode); err != nil {
+		log.Error("startup: %v", err)
+		return 1
+	}
+
 	isoCfg, err := isolation.LoadConfig(flag.IsolationConfigPath)
 	if err != nil {
 		log.Error("isolation: config: %v", err)
@@ -253,7 +258,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		TemplateLifecycle:       lifecycleConfig,
 		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
 		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
-		WaitForResourceSnapshot: waitForResourceSnapshot,
+		TriggerResourceSnapshot: resources.TriggerSample,
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},

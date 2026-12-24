@@ -18,7 +18,11 @@ from typing import List, Optional
 from fastapi import APIRouter, BackgroundTasks, Body, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 
-from opensandbox_server.extensions import validate_extensions, validate_renew_policy_conflict
+from opensandbox_server.extensions import (
+    validate_extensions,
+    validate_renew_policy_conflict,
+    validate_runtime_init_extension,
+)
 from opensandbox_server.config import get_config
 from opensandbox_server.api.schema import (
     CreateSnapshotRequest,
@@ -40,6 +44,7 @@ from opensandbox_server.api.schema import (
     Snapshot,
     SnapshotFilter,
 )
+from opensandbox_server.services.composite_service import resolve_public_endpoint
 from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
     OPEN_SANDBOX_INGRESS_HEADER,
@@ -104,7 +109,14 @@ snapshot_service.start_background_sync()
                 }
             },
         },
-        500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        500: {
+            "model": ErrorResponse,
+            "description": (
+                "Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION` "
+                "means Kubernetes rejected a child resource for the current sandbox configuration. "
+                "Correct the resource settings or workload template before retrying."
+            ),
+        },
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
@@ -117,6 +129,11 @@ async def create_sandbox(
 ) -> CreateSandboxResponse | Response:
     """Create a sandbox from an image, snapshot, template, or configured pool."""
     validate_extensions(request.extensions)
+    validate_runtime_init_extension(
+        request.extensions,
+        template_id=request.template_id,
+        snapshot_id=request.snapshot_id,
+    )
     validate_renew_policy_conflict(request.lifecycle, request.extensions)
     normalize_network_policy_actions(request.network_policy)
 
@@ -335,14 +352,9 @@ def resume_sandbox(
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
     if request is not None and request.timeout is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "code": SandboxErrorCodes.API_NOT_SUPPORTED,
-                "message": "Setting a timeout on resume is not supported. Omit timeout or set it to null.",
-            },
-        )
-    sandbox_service.resume_sandbox(sandbox_id)
+        sandbox_service.resume_sandbox_with_timeout(sandbox_id, request.timeout)
+    else:
+        sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -501,7 +513,7 @@ def delete_snapshot(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox_endpoint(
+async def get_sandbox_endpoint(
     request: Request,
     sandbox_id: str,
     port: int,
@@ -556,7 +568,7 @@ def get_sandbox_endpoint(
                 },
             )
 
-    endpoint = sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
+    endpoint = await resolve_public_endpoint(sandbox_service, sandbox_id, port, expires)
 
     if use_server_proxy:
         # Prefer configured external address when available (it is the full

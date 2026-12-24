@@ -23,7 +23,41 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
+
+func TestMakeDirsSetgidInheritance(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(root, os.ModeSetgid|0o755))
+	info, err := os.Stat(root)
+	require.NoError(t, err)
+	if info.Mode()&os.ModeSetgid == 0 {
+		t.Skip("filesystem did not retain setgid")
+	}
+
+	for _, tc := range []struct {
+		name string
+		mode int
+		want os.FileMode
+	}{
+		{"explicit parent mode", 755, 0},
+		{"explicit setgid parent mode", 2755, os.ModeSetgid},
+		{"default parent mode", 0, os.ModeSetgid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := filepath.Join(root, tc.name)
+			child := filepath.Join(parent, "child")
+			require.NoError(t, makeDirs(map[string]model.Permission{
+				parent: {Mode: tc.mode},
+				child:  {},
+			}))
+			info, err := os.Stat(child)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, info.Mode()&os.ModeSetgid)
+		})
+	}
+}
 
 func TestFileOwnershipRoundTripsUnmappedIDs(t *testing.T) {
 	if os.Geteuid() != 0 {
@@ -58,6 +92,9 @@ func TestFileOwnershipRoundTripsUnmappedIDs(t *testing.T) {
 	stat := after.Sys().(*syscall.Stat_t)
 	require.Equal(t, uint32(uid), stat.Uid)
 	require.Equal(t, uint32(gid), stat.Gid)
+
+	require.NoError(t, makeDirs(map[string]model.Permission{path + ".d": {Mode: 2755, Group: info.Group}, path + ".d/child": {}}))
+	requireOwnedBy(t, uploadAccount{uid: 0, gid: gid}, path+".d/child")
 }
 
 func TestSetFileOwnershipRejectsInvalidNumericIDs(t *testing.T) {

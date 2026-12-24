@@ -26,6 +26,7 @@ from uuid import UUID
 
 from kubernetes.client import ApiException
 
+from opensandbox_server.services.k8s.error_helpers import _is_retryable_api_error
 from opensandbox_server.services.k8s.provider_factory import PROVIDER_TYPE_BATCHSANDBOX
 from opensandbox_server.services.k8s.runtime_class import (
     RuntimeClassLookupError,
@@ -224,7 +225,7 @@ class KubernetesSnapshotRuntime:
             )
         except ApiException as exc:
             if exc.status != 409:
-                if self._postgresql_ha_enabled and self._is_retryable_api_error(exc):
+                if self._postgresql_ha_enabled and _is_retryable_api_error(exc):
                     return SnapshotRuntimeStatus(
                         state=SnapshotState.CREATING,
                         reason="snapshot_runtime_create_retryable",
@@ -608,7 +609,7 @@ class KubernetesSnapshotRuntime:
         try:
             return self._get_snapshot_cr(snapshot_name, namespace=namespace)
         except ApiException as exc:
-            if not self._is_retryable_api_error(exc):
+            if not _is_retryable_api_error(exc):
                 return SnapshotRuntimeStatus(
                     state=SnapshotState.FAILED,
                     reason="snapshot_runtime_inspect_failed",
@@ -640,12 +641,6 @@ class KubernetesSnapshotRuntime:
                     f"Failed to observe Kubernetes SandboxSnapshot {snapshot_name} before create: {exc}"
                 ),
             )
-
-    @staticmethod
-    def _is_retryable_api_error(exc: ApiException) -> bool:
-        return exc.status in (408, 429) or (
-            isinstance(exc.status, int) and exc.status >= 500
-        )
 
 
 __all__ = [

@@ -19,19 +19,27 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
 // Operator-managed list of domain patterns whose successful DNS resolutions
 // should not produce an "egress outbound" log line. Missing file is ignored.
 // One-shot load at startup; not hot-reloaded.
-const logSkipFilePath = "/var/egress/rules/log_skip.always"
+const logSkipFilePath = constants.LogSkipFilePath
 
 // LoadLogSkipFile reads optional /var/egress/rules/log_skip.always.
 // Each non-empty/non-comment line is a domain pattern: "foo.com" (exact) or
 // "*.foo.com" (subdomain wildcard). IP/CIDR entries are rejected — only
 // host/domain entries are meaningful for matching against DNS query names.
 func LoadLogSkipFile() ([]string, error) {
-	return loadLogSkipFile(logSkipFilePath)
+	return LoadLogSkipFileFrom(logSkipFilePath)
+}
+
+// LoadLogSkipFileFrom reads an optional outbound-log skip pattern file at path.
+// A missing file returns (nil, nil).
+func LoadLogSkipFileFrom(path string) ([]string, error) {
+	return loadLogSkipFile(path)
 }
 
 func loadLogSkipFile(path string) ([]string, error) {

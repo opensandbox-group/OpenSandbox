@@ -77,6 +77,49 @@ func TestPoolBatchSandboxUpdateReplicas(t *testing.T) {
 	}
 }
 
+func TestPoolBatchSandboxUpdateAllocationRepair(t *testing.T) {
+	const legacy = `{"pods":["p1"]}`
+	const current = `{"pods":["p1"],"poolRef":"warm","generation":2}`
+	const wrongPods = `{"pods":42}`
+	for _, tc := range []struct {
+		name   string
+		key    string
+		before string
+		after  string
+		want   bool
+	}{
+		{"restore status", annoAllocStatusKey, wrongPods, current, true},
+		{"restore legacy status", annoAllocStatusKey, "{", legacy, true},
+		{"repair generation", annoAllocStatusKey, `{"generation":"bad"}`, current, true},
+		{"restore completed handback", annoAllocReleasedKey, wrongPods, legacy, true},
+		{"remove malformed handback", annoAllocReleasedKey, "{", "", true},
+		{"initial allocation", annoAllocStatusKey, "", current, false},
+		{"backfill legacy status", annoAllocStatusKey, legacy, current, false},
+		{"normal handback", annoAllocReleasedKey, legacy, `{"pods":["p1","p2"]}`, false},
+		{"remove valid status", annoAllocStatusKey, current, "", false},
+		{"new decode error", annoAllocStatusKey, current, "{", false},
+		{"unchanged decode error", annoAllocReleasedKey, "{", "{", false},
+		{"still unreadable", annoAllocReleasedKey, "{", wrongPods, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldObj := &sandboxv1alpha1.BatchSandbox{
+				Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: "warm"},
+			}
+			newObj := oldObj.DeepCopy()
+			if tc.before != "" {
+				oldObj.Annotations = map[string]string{tc.key: tc.before}
+			}
+			if tc.after != "" {
+				newObj.Annotations = map[string]string{tc.key: tc.after}
+			}
+			update := event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}
+			if got := shouldReconcilePoolForBatchSandboxUpdate(update); got != tc.want {
+				t.Errorf("update predicate = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestPoolBatchSandboxUpdateFilters verifies unrelated updates are still
 // filtered after a deep copy: status, ordinary annotation, and already-deleting
 // updates do not trigger; release annotation changes and first transition into

@@ -1017,6 +1017,10 @@ paths:
         directory. Descendants reported via `depth>1` follow their parent in
         the same lexical order, so a depth-2 listing yields stable, predictable
         output for file-browser style clients.
+
+        The listing is not a snapshot: an entry removed while the directory is
+        listed, a subdirectory included, is left out instead of failing the
+        request.
       operationId: listDirectory
       tags:
         - Filesystem
@@ -1826,6 +1830,10 @@ paths:
         directory. Descendants reported via `depth>1` follow their parent in
         the same lexical order, so a depth-2 listing yields stable, predictable
         output for file-browser style clients.
+
+        The listing is not a snapshot: an entry removed while the directory is
+        listed, a subdirectory included, is left out instead of failing the
+        request.
       operationId: identityListDirectory
       tags:
         - FilesystemIdentity
@@ -2844,6 +2852,11 @@ components:
             import numpy as np
             result = np.array([1, 2, 3])
             print(result)
+        cancel_on_disconnect:
+          type: boolean
+          default: false
+          description: "When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open)."
+          example: false
 
     RunCommandRequest:
       type: object
@@ -2876,6 +2889,11 @@ components:
           type: boolean
           description: Whether to run command in detached mode
           default: false
+          example: false
+        cancel_on_disconnect:
+          type: boolean
+          default: false
+          description: "When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open)."
           example: false
         timeout:
           type: integer
@@ -3116,7 +3134,7 @@ components:
             Octal permission digits 0-7777 written as a decimal integer (e.g., 644 or 4755).
             On Unix, the 4000/2000/1000 digits request setuid/setgid/sticky bits. Explicit 0 requests mode 0000.
             Omitting mode skips chmod on permission updates and uses the creation default on mkdir.
-            Ordinary mkdir applies explicit modes only to new targets. Isolated-session operations keep session ownership.
+            Ordinary mkdir checks and applies modes only for new targets. Isolated-session operations keep session ownership.
             For compatibility with the Go SDK's OctalMode, larger values may encode a 32-bit Go FileMode
             in octal digits. Only ModePerm, ModeType, ModeSetuid, ModeSetgid and ModeSticky are allowed.
             Type bits are ignored. Mixing Go flags with Unix special-bit digits is invalid.

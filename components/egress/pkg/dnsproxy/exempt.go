@@ -16,10 +16,10 @@ package dnsproxy
 
 import (
 	"net/netip"
-	"os"
 	"strings"
 	"sync"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
@@ -37,7 +37,7 @@ func ParseNameserverExemptList() []netip.Addr {
 }
 
 func parseNameserverExemptListUncached() {
-	raw := strings.TrimSpace(os.Getenv(constants.EnvNameserverExempt))
+	raw := config.EnvGet(constants.EnvNameserverExempt)
 	if raw == "" {
 		exemptAddrs = nil
 		exemptSet = nil

@@ -44,6 +44,7 @@ type MutationCandidate struct {
 	revision        int64
 	credentials     map[string]record
 	bindings        map[string]Binding
+	scopeWarnings   scopeWarnings
 	snapshot        *ActiveSnapshot
 	closed          bool
 }
@@ -63,7 +64,9 @@ func (v *Store) PrepareCreate(req CreateRequest, pol *policy.NetworkPolicy) (*Mu
 	if err != nil {
 		return nil, err
 	}
-	return v.newCandidate(true, 1, credentials, bindings), nil
+	candidate := v.newCandidate(true, 1, credentials, bindings)
+	candidate.scopeWarnings.collect(req.Bindings)
+	return candidate, nil
 }
 
 // PreparePatch validates a replacement Vault revision without publishing it.
@@ -80,7 +83,9 @@ func (v *Store) PreparePatch(req MutationRequest, pol *policy.NetworkPolicy) (*M
 	if err != nil {
 		return nil, err
 	}
-	return v.newCandidate(true, v.revision+1, credentials, bindings), nil
+	candidate := v.newCandidate(true, v.revision+1, credentials, bindings)
+	candidate.scopeWarnings.collectPatch(req.Bindings)
+	return candidate, nil
 }
 
 // PrepareReplace validates a full-revision replace without publishing it —
@@ -107,6 +112,7 @@ func (v *Store) PrepareReplace(req ReplaceRequest, pol *policy.NetworkPolicy) (*
 		return nil, err
 	}
 	candidate := v.newCandidate(true, next, credentials, bindings)
+	candidate.scopeWarnings.collect(req.Bindings)
 	candidate.created = created
 	return candidate, nil
 }
@@ -232,6 +238,8 @@ func (v *Store) CommitCandidate(candidate *MutationCandidate) (State, error) {
 	if candidate == nil {
 		return State{}, ErrInvalidCandidate
 	}
+	var warnings scopeWarnings
+	defer warnings.log()
 	candidate.mu.Lock()
 	defer candidate.mu.Unlock()
 	if candidate.closed {
@@ -251,6 +259,7 @@ func (v *Store) CommitCandidate(candidate *MutationCandidate) (State, error) {
 		return State{}, ErrStaleCandidate
 	}
 	v.publishLocked(candidate.exists, candidate.revision, candidate.credentials, candidate.bindings)
+	warnings = candidate.scopeWarnings
 	state := State{}
 	if candidate.exists {
 		snapshot := cloneActiveSnapshot(*candidate.snapshot)

@@ -45,6 +45,11 @@ func (containerLogFormat) ContentType() string { return "application/octet-strea
 
 func (containerLogFormat) EncodeBatch(batch api.Batch) ([]byte, error) {
 	var out bytes.Buffer
+	size := 0
+	for _, item := range batch.Items {
+		size += len(item.Record.Body) + len(time.RFC3339Nano) + len(" stderr \n")
+	}
+	out.Grow(size)
 	for _, item := range batch.Items {
 		stream := item.Record.Attributes["stream"]
 		if stream != "stdout" && stream != "stderr" {

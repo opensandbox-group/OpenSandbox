@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -44,6 +45,7 @@ from opensandbox_cli.utils import (
     handle_errors,
     load_json_file,
     load_json_object,
+    normalize_state_filters,
     output_option,
     parse_nullable_duration,
     prepare_output,
@@ -59,26 +61,15 @@ def sandbox_group(ctx: click.Context) -> None:
         click.echo(ctx.get_help())
 
 
-_SANDBOX_STATE_CANONICAL = {
-    state.lower(): state for state in SandboxState.values()
-}
-
-
-def _normalize_sandbox_states(states: tuple[str, ...]) -> list[str] | None:
-    """Normalize case-insensitive CLI state filters to SDK canonical values."""
-    if not states:
-        return None
-
-    normalized: list[str] = []
-    for state in states:
-        canonical = _SANDBOX_STATE_CANONICAL.get(state.strip().lower())
-        if canonical is None:
-            choices = ", ".join(sorted(SandboxState.values()))
-            raise click.ClickException(
-                f"Invalid sandbox state '{state}'. Valid values: {choices}"
-            )
-        normalized.append(canonical)
-    return normalized
+def _supports_kwarg(func: Any, name: str) -> bool:
+    """Return True if ``func`` accepts keyword argument ``name``."""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def _parse_default_timeout(raw: str) -> timedelta | None:
@@ -127,7 +118,7 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     help=(
         "JSON request file in the public CreateSandboxRequest wire format "
         "(camelCase keys: image/templateId/snapshotId, timeout in seconds, resourceLimits, "
-        "networkPolicy, volumes, ...). Mutually exclusive with request-building flags; "
+        "env, networkPolicy, volumes, ...). Mutually exclusive with request-building flags; "
         "--skip-health-check, --ready-timeout and -o still apply."
     ),
 )
@@ -138,7 +129,7 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     default=None,
     help="Sandbox lifetime (e.g. 10m, 1h), 'none' for manual cleanup, or omit to use defaults.timeout / SDK default TTL.",
 )
-@click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable.")
+@click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable. With --template, requires --extension bootstrap.execd.runtime-init=enable and overrides env for new standard commands/sessions without restarting the entrypoint.")
 @click.option("--metadata", "-m", "metadata_kv", multiple=True, type=KEY_VALUE, help="Metadata (KEY=VALUE). Repeatable.")
 @click.option("--extension", "extensions_kv", multiple=True, type=KEY_VALUE, help="Extension parameter (KEY=VALUE). Repeatable.")
 @click.option("--resource", "resources_kv", multiple=True, type=KEY_VALUE, help="Resource limit (e.g. cpu=1 memory=2Gi). Repeatable.")
@@ -154,6 +145,15 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     is_flag=True,
     default=False,
     help="Enable Credential Vault transparent proxy support. Requires --network-policy-file.",
+)
+@click.option(
+    "--secure-access",
+    is_flag=True,
+    default=False,
+    help=(
+        "Enable secured access for sandbox endpoints (on-demand Kubernetes "
+        "gateway mode only; not supported for Fast Sandbox, Docker, or poolRef)."
+    ),
 )
 @click.option("--volumes-file", type=click.Path(exists=True, dir_okay=False), default=None, help="Volumes JSON file (list of volume objects).")
 @click.option("--skip-health-check", is_flag=True, default=False, help="Skip waiting for sandbox readiness.")
@@ -178,6 +178,7 @@ def sandbox_create(
     entrypoint: tuple[str, ...],
     network_policy_file: str | None,
     credential_proxy: bool,
+    secure_access: bool,
     volumes_file: str | None,
     skip_health_check: bool,
     ready_timeout: timedelta | None,
@@ -216,6 +217,8 @@ def sandbox_create(
             file_conflicts.append("--network-policy-file")
         if credential_proxy:
             file_conflicts.append("--credential-proxy")
+        if secure_access:
+            file_conflicts.append("--secure-access")
         if volumes_file:
             file_conflicts.append("--volumes-file")
         if file_conflicts:
@@ -270,16 +273,14 @@ def sandbox_create(
                 conflicts.append("--image")
             if image_auth_username or image_auth_password:
                 conflicts.append("--image-auth-username/--image-auth-password")
-            if envs:
-                conflicts.append("--env")
             if resources_kv:
                 conflicts.append("--resource")
             if entrypoint:
                 conflicts.append("--entrypoint")
-            if volumes_file:
-                conflicts.append("--volumes-file")
             if credential_proxy:
                 conflicts.append("--credential-proxy")
+            if secure_access:
+                conflicts.append("--secure-access")
             if conflicts:
                 raise click.ClickException(
                     "Template mode fixes the workload shape on the server; "
@@ -348,7 +349,6 @@ def sandbox_create(
             CredentialProxyConfig(enabled=True) if credential_proxy else None
         )
         volumes = _load_volumes(volumes_file) if volumes_file else None
-        secure_access = False
         lifecycle = None
 
     if template and not timeout_is_set:
@@ -376,12 +376,22 @@ def sandbox_create(
                 template_kwargs: dict = {}
                 if ready_timeout is not None:
                     template_kwargs["ready_timeout"] = ready_timeout
+                if env is not None:
+                    if not _supports_kwarg(SandboxSync.create_from_template, "env"):
+                        raise click.ClickException(
+                            "The installed 'opensandbox' SDK does not support template 'env'. "
+                            "Upgrade 'opensandbox' to a version that accepts "
+                            "SandboxSync.create_from_template(..., env=...)."
+                        )
+                    template_kwargs["env"] = env
                 if metadata is not None:
                     template_kwargs["metadata"] = metadata
                 if extensions is not None:
                     template_kwargs["extensions"] = extensions
                 if network_policy is not None:
                     template_kwargs["network_policy"] = network_policy
+                if volumes is not None:
+                    template_kwargs["volumes"] = volumes
                 if lifecycle is not None and lifecycle.idle_policy is not None:
                     template_kwargs["idle_policy"] = lifecycle.idle_policy
                 sandbox = SandboxSync.create_from_template(
@@ -506,14 +516,12 @@ _SANDBOX_REQUEST_FILE_FIELDS = (
 )
 
 # Rejected alongside templateId: template mode fixes the workload shape on
-# the server (metadata, extensions, networkPolicy, lifecycle.idlePolicy and
+# the server (env, metadata, extensions, networkPolicy, lifecycle.idlePolicy and
 # timeout stay allowed).
 _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
-    "env",
     "entrypoint",
-    "volumes",
     "platform",
     "credentialProxy",
     "secureAccess",
@@ -661,7 +669,12 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
                     f"Request file field 'timeout' in '{path}' must be a positive integer "
                     "of seconds, or null for manual cleanup."
                 )
-            req["timeout"] = timedelta(seconds=raw_timeout)
+            try:
+                req["timeout"] = timedelta(seconds=raw_timeout)
+            except OverflowError as exc:
+                raise click.ClickException(
+                    f"Request file field 'timeout' in '{path}' is out of range."
+                ) from exc
             req["timeout_is_set"] = True
         else:
             raise click.ClickException(
@@ -806,7 +819,7 @@ def sandbox_list(
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     mgr = obj.get_manager()
     filt = SandboxFilter(
-        states=_normalize_sandbox_states(states),
+        states=normalize_state_filters(states, SandboxState.values(), "sandbox"),
         metadata=dict(metadata_kv) if metadata_kv else None,
         page=page,
         page_size=page_size,
@@ -922,6 +935,7 @@ def sandbox_pause(obj: ClientContext, sandbox_id: str, output_format: str | None
 @sandbox_group.command("resume")
 @click.argument("sandbox_id")
 @click.option("--skip-health-check", is_flag=True, default=False, help="Skip waiting for sandbox readiness after resume.")
+@click.option("--timeout", "-t", type=DURATION, default=None, help="Fast Sandbox lifetime after resume (e.g. 1h).")
 @click.option("--resume-timeout", type=DURATION, default=None, help="Max wait time for sandbox readiness after resume (e.g. 30s).")
 @output_option("table", "json", "yaml")
 @click.pass_obj
@@ -930,6 +944,7 @@ def sandbox_resume(
     obj: ClientContext,
     sandbox_id: str,
     skip_health_check: bool,
+    timeout: timedelta | None,
     resume_timeout: timedelta | None,
     output_format: str | None,
 ) -> None:
@@ -944,6 +959,8 @@ def sandbox_resume(
             "connection_config": obj.connection_config,
             "skip_health_check": skip_health_check,
         }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         if resume_timeout is not None:
             kwargs["resume_timeout"] = resume_timeout
 
@@ -1050,6 +1067,9 @@ def sandbox_metrics(
             return
 
         m = sandbox.get_metrics()
+        if obj.output.fmt == "raw":
+            _render_stream_metric(obj, m)
+            return
         obj.output.print_dict(m.model_dump(mode="json", exclude_none=True), title="Sandbox Metrics")
     finally:
         sandbox.close()

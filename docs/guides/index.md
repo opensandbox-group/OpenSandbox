@@ -19,12 +19,14 @@ Manage sandbox startup, expiration, snapshots, and client-side warm pools:
 - [OCI Templates](/guides/oci-templates) — Build and publish Golden Image templates to an OCI registry with `osb template create`.
 - [Lifecycle Hooks](/guides/lifecycle-hooks) — Run declarative `preStart` setup commands and `periodic` background jobs.
 - [Client Pool](/guides/client-pool) — Maintain a client-side buffer of pre-created sandboxes for low-latency acquisition.
+- [Sandbox Extensions](/guides/sandbox-extensions) — Pass provider-specific, experimental, and pool-selection parameters via `CreateSandboxRequest.extensions`.
 
 ## Workload Isolation & Runtimes
 
 Control how processes and guest environments run inside sandboxes:
 
 - [Isolation Sessions](/guides/isolation-sessions) — Run sub-millisecond `bubblewrap`-isolated bash sessions inside a single sandbox.
+- [Filesystem Watch](/guides/filesystem-watch) — Stream the changes under a sandbox directory as they happen.
 - [In-Sandbox Privilege Reduction](/guides/privilege-reduction) — Enforce capability, seccomp, and Landlock baselines inside the sandbox image.
 - [Secure Container](/guides/secure-container) — Isolate untrusted workloads with gVisor, Kata Containers, or Firecracker microVMs.
 - [Windows Sandbox](/guides/windows-sandbox) — Run KVM/QEMU-backed Windows guests through the standard sandbox lifecycle API.

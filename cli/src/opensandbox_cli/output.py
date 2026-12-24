@@ -299,7 +299,7 @@ class OutputFormatter:
         table.add_column("Value")
         for k, v in data.items():
             val_text = _style_value(k, str(v)) if v is not None else Text("-", style="dim")
-            table.add_row(str(k), val_text)
+            table.add_row(Text(str(k)), val_text)
         self.console.print(table)
 
     def _print_table(

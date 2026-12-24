@@ -48,6 +48,25 @@ internal sealed class EndpointCache
 
     private long TtlInTicks => (long)(_ttl.TotalSeconds * Stopwatch.Frequency);
 
+    private static Endpoint CloneEndpoint(Endpoint endpoint)
+    {
+        var headers = new Dictionary<string, string>();
+        if (endpoint.Headers != null)
+        {
+            foreach (var kvp in endpoint.Headers)
+            {
+                headers[kvp.Key] = kvp.Value;
+            }
+        }
+
+        return new Endpoint
+        {
+            EndpointAddress = endpoint.EndpointAddress,
+            Headers = headers,
+            Origin = endpoint.Origin
+        };
+    }
+
     public Endpoint? Get(EndpointCacheKey key)
     {
         lock (_lock)
@@ -63,7 +82,7 @@ internal sealed class EndpointCache
 
             _order.Remove(node);
             _order.AddFirst(node);
-            return node.Value.Endpoint;
+            return CloneEndpoint(node.Value.Endpoint);
         }
     }
 
@@ -90,7 +109,7 @@ internal sealed class EndpointCache
             RemoveLocked(last);
         }
 
-        var entry = new CacheEntry(key, endpoint, GetTimestamp() + TtlInTicks);
+        var entry = new CacheEntry(key, CloneEndpoint(endpoint), GetTimestamp() + TtlInTicks);
         var node = _order.AddFirst(entry);
         _entries[key] = node;
     }
@@ -156,7 +175,7 @@ internal sealed class EndpointCache
                 }
             }
         }
-        return await fetchTask.ConfigureAwait(false);
+        return CloneEndpoint(await fetchTask.ConfigureAwait(false));
     }
 
     private async Task<Endpoint> FetchAndCache(
@@ -164,7 +183,7 @@ internal sealed class EndpointCache
         Func<Task<Endpoint>> fetcher,
         Lazy<Task<Endpoint>> self)
     {
-        var endpoint = await fetcher().ConfigureAwait(false);
+        var endpoint = CloneEndpoint(await fetcher().ConfigureAwait(false));
         lock (_lock)
         {
             // Invalidate() for this sandbox removes the entry, and a later

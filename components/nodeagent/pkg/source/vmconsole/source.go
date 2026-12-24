@@ -34,6 +34,7 @@ import (
 	"github.com/alibaba/opensandbox/nodeagent/internal/fileidentity"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 )
@@ -643,7 +644,13 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 		}
 
 		if info.Size() > st.Offset {
-			chunkSize := min(int64(64<<10), s.cfg.PerSandboxQueueBytes-1024)
+			chunkSize := min(int64(64<<10), info.Size()-st.Offset)
+			t := token{UID: st.UID, Sequence: st.Sequence, Offset: st.Offset + chunkSize}
+			value, _ := json.Marshal(t)
+			id := tokenID(t)
+			ref := streamRef(st.UID)
+			delivery := &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Resource: st.Resource}, StreamRef: ref, Metadata: metadata(st), RecordID: id, AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: id, StreamRef: ref, Value: value}}
+			chunkSize = min(chunkSize, (s.cfg.PerSandboxQueueBytes-recordcost.Delivery(delivery))/recordcost.BodyCopies)
 			if chunkSize <= 0 {
 				return nil, errors.New("VM console queue budget is too small")
 			}
@@ -653,10 +660,16 @@ func (s *source) readInput(st *streamRuntime, ended bool) (*api.SourceEvent, err
 				return nil, err
 			}
 			if n > 0 {
-				t := token{UID: st.UID, Sequence: st.Sequence, Offset: st.Offset + int64(n)}
-				value, _ := json.Marshal(t)
-				st.pending = tokenID(t)
-				return &api.SourceEvent{Delivery: &api.Delivery{Record: api.Record{Kind: api.RecordKindVMConsole, Timestamp: time.Now().UTC(), Resource: st.Resource, Body: body[:n]}, StreamRef: streamRef(st.UID), Metadata: metadata(st), RecordID: tokenID(t), AckToken: api.AckToken{Source: api.SourceNameVMConsole, ID: tokenID(t), StreamRef: streamRef(st.UID), Value: value}}}, nil
+				if t.Offset != st.Offset+int64(n) {
+					t.Offset = st.Offset + int64(n)
+					delivery.AckToken.Value, _ = json.Marshal(t)
+					delivery.AckToken.ID = tokenID(t)
+					delivery.RecordID = delivery.AckToken.ID
+				}
+				st.pending = delivery.RecordID
+				delivery.Record.Body = body[:n]
+				delivery.Record.Timestamp = time.Now().UTC()
+				return &api.SourceEvent{Delivery: delivery}, nil
 			}
 		}
 	}

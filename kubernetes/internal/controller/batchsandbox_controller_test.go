@@ -781,10 +781,17 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 	}
 	otherNamespace := allocated.DeepCopy()
 	otherNamespace.Namespace = "other-namespace"
+	longPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
+		Name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		UID:  "1f09e86e-a4f1-4575-a78b-5596226a1365",
+	}}
+	longAllocated := allocated.DeepCopy()
+	longAllocated.Name = "long-allocated"
+	longAllocated.Spec.PoolRef = longPool.Name
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(testscheme).
 		WithIndex(&sandboxv1alpha1.BatchSandbox{}, allocatedPoolPodIndex, allocatedPoolPodKeys).
-		WithObjects(allocated, released, other, otherNamespace).
+		WithObjects(allocated, released, other, otherNamespace, longAllocated).
 		Build()
 	reconciler := &BatchSandboxReconciler{Client: fakeClient}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -822,6 +829,14 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 	delete(allocated.Annotations, annoAllocReleaseKey)
 	require.NoError(t, fakeClient.Update(ctx, allocated))
 	checkRequests(allocated, other)
+
+	pod.Labels[labelPoolName] = "uid_" + string(longPool.UID)
+	checkRequests()
+	owner := metav1.NewControllerRef(longPool, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool"))
+	pod.OwnerReferences = []metav1.OwnerReference{*owner}
+	checkRequests(longAllocated)
+	pod.OwnerReferences[0].UID = "different-pool"
+	checkRequests()
 }
 
 func TestBatchSandboxPodName(t *testing.T) {

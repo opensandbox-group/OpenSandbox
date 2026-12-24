@@ -519,6 +519,10 @@ export interface paths {
          *     directory. Descendants reported via `depth>1` follow their parent in
          *     the same lexical order, so a depth-2 listing yields stable, predictable
          *     output for file-browser style clients.
+         *
+         *     The listing is not a snapshot: an entry removed while the directory is
+         *     listed, a subdirectory included, is left out instead of failing the
+         *     request.
          */
         get: operations["listDirectory"];
         put?: never;
@@ -884,6 +888,10 @@ export interface paths {
          *     directory. Descendants reported via `depth>1` follow their parent in
          *     the same lexical order, so a depth-2 listing yields stable, predictable
          *     output for file-browser style clients.
+         *
+         *     The listing is not a snapshot: an entry removed while the directory is
+         *     listed, a subdirectory included, is left out instead of failing the
+         *     request.
          */
         get: operations["identityListDirectory"];
         put?: never;
@@ -1359,6 +1367,12 @@ export interface components {
              *     print(result)
              */
             code: string;
+            /**
+             * @description When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
         };
         /** @description Execute exactly one of command (shell text) or argv (native arguments). */
         RunCommandRequest: {
@@ -1387,6 +1401,12 @@ export interface components {
              * @example false
              */
             background: boolean;
+            /**
+             * @description When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
             /**
              * Format: int64
              * @description Maximum allowed execution time in milliseconds before the command is forcefully terminated by the server. If omitted, the server will not enforce any timeout.

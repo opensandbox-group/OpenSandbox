@@ -149,3 +149,53 @@ test("run() infers the exit code the way commands.run() does", async () => {
     assert.equal(execution.exitCode, expected, terminal);
   }
 });
+
+test("cancelOnDisconnect maps to cancel_on_disconnect only when opted in", async () => {
+  for (const [opts, expected] of [
+    [{}, undefined],
+    [{ cancelOnDisconnect: false }, undefined],
+    [{ cancelOnDisconnect: true }, true],
+  ]) {
+    const bodies = [];
+    const codes = makeCodes({
+      fetchImpl: async () => new Response("unused", { status: 404 }),
+      sseFetchImpl: async (_input, init = {}) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return sseResponse([
+          `{"type":"execution_complete","timestamp":1,"execution_time":1}\n`,
+        ]);
+      },
+    });
+
+    await codes.run("print('hi')", opts);
+    assert.equal(bodies[0].cancel_on_disconnect, expected);
+    assert.equal(Object.hasOwn(bodies[0], "cancel_on_disconnect"), expected !== undefined);
+    assert.equal(Object.hasOwn(bodies[0], "cancelOnDisconnect"), false);
+  }
+});
+
+test("runStream maps public cancelOnDisconnect onto the wire field", async () => {
+  for (const [req, expected] of [
+    [{ code: "print('hi')", context: { language: "python" } }, undefined],
+    [{ code: "print('hi')", context: { language: "python" }, cancelOnDisconnect: false }, undefined],
+    [{ code: "print('hi')", context: { language: "python" }, cancelOnDisconnect: true }, true],
+  ]) {
+    let body;
+    const codes = makeCodes({
+      fetchImpl: async () => new Response("unused", { status: 404 }),
+      sseFetchImpl: async (_input, init = {}) => {
+        body = JSON.parse(String(init.body));
+        return sseResponse([
+          `{"type":"execution_complete","timestamp":1,"execution_time":1}\n`,
+        ]);
+      },
+    });
+
+    for await (const _event of codes.runStream(req)) {
+      // Drain the stream so the request body is captured.
+    }
+    assert.equal(body.cancel_on_disconnect, expected);
+    assert.equal(Object.hasOwn(body, "cancel_on_disconnect"), expected !== undefined);
+    assert.equal(Object.hasOwn(body, "cancelOnDisconnect"), false);
+  }
+});

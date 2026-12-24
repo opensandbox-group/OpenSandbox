@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -529,6 +530,25 @@ func TestCreateSnapshotKeepsUnsetModeOffTheWire(t *testing.T) {
 	require.NoErrorf(t, err, "CreateSnapshot")
 	require.Equal(t, "snap-legacy", created.ID)
 	require.Equal(t, SnapshotModeFull, created.Mode)
+}
+
+func TestResumeSandboxWithTimeout(t *testing.T) {
+	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/sandboxes/sbx-paused/resume" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || strings.TrimSpace(string(body)) != `{"timeout":3600}` {
+			t.Errorf("unexpected resume body %s: %v", body, err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+	})
+	ctx := context.Background()
+	opts := SandboxFromTemplateOptions{TimeoutSeconds: 3600}
+	require.NoError(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", opts.TimeoutSeconds))
+	for _, invalid := range []int{0, -1} {
+		require.Error(t, client.ResumeSandboxWithTimeout(ctx, "sbx-paused", invalid))
+	}
 }
 
 func TestResumeSandbox(t *testing.T) {
@@ -1567,6 +1587,8 @@ func TestSandboxManager_RenewSandbox(t *testing.T) {
 }
 
 func TestCreateDirectory(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]map[string]int
 	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			assert.Fail(t, fmt.Sprintf("expected POST, got %s", r.Method))
@@ -1576,20 +1598,30 @@ func TestCreateDirectory(t *testing.T) {
 		}
 
 		var body map[string]map[string]int
-		json.NewDecoder(r.Body).Decode(&body)
-		dirEntry, ok := body["/sandbox/mydir"]
-		if !ok {
-			assert.Fail(t, "expected /sandbox/mydir key in request body")
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if dirEntry["mode"] != 755 {
-			assert.Fail(t, fmt.Sprintf("mode = %d, want 755", dirEntry["mode"]))
-		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
 
 		w.WriteHeader(http.StatusOK)
 	})
 
-	err := client.CreateDirectory(context.Background(), "/sandbox/mydir", 755)
-	require.NoErrorf(t, err, "CreateDirectory")
+	ctx := context.Background()
+	defaultErr := client.CreateDirectory(ctx, "/sandbox/default", 0)
+	explicitErr := client.CreateDirectory(ctx, "/sandbox/mydir", 755)
+
+	want := []map[string]map[string]int{
+		{"/sandbox/default": {}},
+		{"/sandbox/mydir": {"mode": 755}},
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if defaultErr != nil || explicitErr != nil || !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("CreateDirectory request bodies = %v, want %v (default error %v, explicit error %v)", bodies, want, defaultErr, explicitErr)
+	}
 }
 
 func TestDeleteDirectory(t *testing.T) {
@@ -1764,23 +1796,24 @@ func TestSetPermissions(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("expected /files/permissions, got %s", r.URL.Path))
 		}
 
-		var req PermissionsRequest
-		json.NewDecoder(r.Body).Decode(&req)
-		perm, ok := req["/tmp/script.sh"]
-		if !ok {
-			assert.Fail(t, "expected /tmp/script.sh key in request")
+		var body map[string]map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if perm.Mode != 755 {
-			assert.Fail(t, fmt.Sprintf("Mode = %d, want 755", perm.Mode))
+		want := map[string]map[string]any{
+			"/tmp/owned.txt": {"owner": "alice"},
+			"/tmp/script.sh": {"owner": "root", "group": "root", "mode": float64(755)},
 		}
-		if perm.Owner != "root" {
-			assert.Fail(t, fmt.Sprintf("Owner = %q, want root", perm.Owner))
+		if !reflect.DeepEqual(body, want) {
+			t.Errorf("SetPermissions request body = %v, want %v", body, want)
 		}
 
 		w.WriteHeader(http.StatusOK)
 	})
 
 	err := client.SetPermissions(context.Background(), PermissionsRequest{
+		"/tmp/owned.txt": {Owner: "alice"},
 		"/tmp/script.sh": {Owner: "root", Group: "root", Mode: 755},
 	})
 	require.NoErrorf(t, err, "SetPermissions")
@@ -2230,6 +2263,30 @@ func TestExecuteCode_InContext(t *testing.T) {
 	})
 	require.NoErrorf(t, err, "ExecuteCode in context")
 	require.Len(t, events, 2)
+}
+
+func TestExecuteCode_CancelOnDisconnect(t *testing.T) {
+	ssePayload := `{"type":"init","text":"code-cancel-123","timestamp":1000}` + "\n\n" +
+		`{"type":"execution_complete","timestamp":1001,"execution_time":0}` + "\n\n"
+
+	for _, optIn := range []bool{false, true} {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req RunCodeRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, optIn, req.CancelOnDisconnect)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		err := client.ExecuteCode(context.Background(), RunCodeRequest{
+			Context:            &CodeContext{Language: "python"},
+			Code:               "print(1)",
+			CancelOnDisconnect: optIn,
+		}, func(event StreamEvent) error { return nil })
+		require.NoError(t, err)
+	}
 }
 
 func TestInterruptCode(t *testing.T) {
@@ -2934,6 +2991,29 @@ func TestRunCommand_Background(t *testing.T) {
 	})
 	require.NoErrorf(t, err, "RunCommand background")
 	require.Len(t, events, 2)
+}
+
+func TestRunCommand_CancelOnDisconnect(t *testing.T) {
+	ssePayload := `{"type":"init","text":"cmd-cancel-123","timestamp":1000}` + "\n\n" +
+		`{"type":"execution_complete","timestamp":1001,"execution_time":0}` + "\n\n"
+
+	for _, optIn := range []bool{false, true} {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req RunCommandRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, optIn, req.CancelOnDisconnect)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		err := client.RunCommand(context.Background(), RunCommandRequest{
+			Command:            "echo hi",
+			CancelOnDisconnect: optIn,
+		}, func(event StreamEvent) error { return nil })
+		require.NoError(t, err)
+	}
 }
 
 func TestCreateSandbox_WithNetworkPolicy(t *testing.T) {

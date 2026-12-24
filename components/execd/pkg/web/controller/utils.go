@@ -69,32 +69,18 @@ func ChmodFile(file string, perms model.Permission) error {
 }
 
 func SetFileOwnership(absPath string, owner string, group string) error {
-	if owner == "" && group == "" {
-		return nil
-	}
-
-	uid, gid, err := lookupOwnership(owner, group)
+	ownership, err := resolveFileOwnership(owner, group)
 	if err != nil {
 		return err
 	}
-
-	if err := os.Chown(absPath, uid, gid); err != nil {
-		return fmt.Errorf("failed to set owner/group for %s: %w", absPath, err)
-	}
-
-	return nil
+	return ownership.apply(absPath)
 }
 
-func parseOwnershipID(value string) (int, bool) {
-	id, err := strconv.ParseUint(value, 10, 32)
-	// chown reserves (uid_t)-1 and (gid_t)-1 to leave ownership unchanged.
-	return int(id), err == nil && id != 1<<32-1
+type fileOwnership struct {
+	uid, gid int
 }
 
-// lookupOwnership resolves an owner and a group to numeric IDs without
-// changing anything. A name that is not a known user or group is accepted as a
-// numeric ID. An empty value resolves to -1, which os.Chown leaves as is.
-func lookupOwnership(owner string, group string) (int, int, error) {
+func resolveFileOwnership(owner, group string) (fileOwnership, error) {
 	uid := -1
 	if owner != "" {
 		userInfo, lookupErr := user.Lookup(owner)
@@ -102,13 +88,13 @@ func lookupOwnership(owner string, group string) (int, int, error) {
 			var err error
 			uid, err = strconv.Atoi(userInfo.Uid)
 			if err != nil {
-				return 0, 0, fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+				return fileOwnership{}, fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
 			}
 		} else {
 			var ok bool
 			uid, ok = parseOwnershipID(owner)
 			if !ok {
-				return 0, 0, fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
+				return fileOwnership{}, fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
 			}
 		}
 	}
@@ -120,18 +106,43 @@ func lookupOwnership(owner string, group string) (int, int, error) {
 			var err error
 			gid, err = strconv.Atoi(groupInfo.Gid)
 			if err != nil {
-				return 0, 0, fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+				return fileOwnership{}, fmt.Errorf("failed to convert gid for group %s: %w", group, err)
 			}
 		} else {
 			var ok bool
 			gid, ok = parseOwnershipID(group)
 			if !ok {
-				return 0, 0, fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
+				return fileOwnership{}, fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
 			}
 		}
 	}
 
-	return uid, gid, nil
+	return fileOwnership{uid: uid, gid: gid}, nil
+}
+
+func (o fileOwnership) apply(path string) error {
+	if o.uid == -1 && o.gid == -1 {
+		return nil
+	}
+	if err := os.Chown(path, o.uid, o.gid); err != nil {
+		return fmt.Errorf("failed to set owner/group for %s: %w", path, err)
+	}
+	return nil
+}
+
+func (o *fileOwnership) applyGroup(path string) error {
+	group := fileOwnership{uid: -1, gid: o.gid}
+	if err := group.apply(path); err != nil {
+		return err
+	}
+	o.gid = -1
+	return nil
+}
+
+func parseOwnershipID(value string) (int, bool) {
+	id, err := strconv.ParseUint(value, 10, 32)
+	// chown reserves (uid_t)-1 and (gid_t)-1 to leave ownership unchanged.
+	return int(id), err == nil && id != 1<<32-1
 }
 
 func RenameFile(item model.RenameFileItem) error {
@@ -211,34 +222,6 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 		if err := SetFileOwnership(cur, owner, group); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func MakeDir(dir string, perm model.Permission) error {
-	perm.ModeSet = perm.ModeSet || perm.Mode != 0
-	if perm.ModeSet {
-		if _, err := permissionFileMode(perm.Mode); err != nil {
-			return err
-		}
-	}
-	abs, err := pathutil.ExpandAbsPath(dir)
-	if err != nil {
-		return err
-	}
-	if err := rejectStagingPath(abs); err != nil {
-		return err
-	}
-
-	_, statErr := os.Stat(abs)
-	existed := statErr == nil
-
-	if err := MkdirAllWithOwnership(abs, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return err
-	}
-
-	if !existed {
-		return applyFilePermission(abs, perm)
 	}
 	return nil
 }

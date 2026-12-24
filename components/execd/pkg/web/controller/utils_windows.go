@@ -73,10 +73,15 @@ func SetFileOwnership(_ string, _ string, _ string) error {
 	return nil
 }
 
-// lookupOwnership is a placeholder on Windows, where owner and group are ignored.
-func lookupOwnership(_ string, _ string) (int, int, error) {
-	return -1, -1, nil
+type fileOwnership struct{}
+
+func resolveFileOwnership(_, _ string) (fileOwnership, error) {
+	return fileOwnership{}, nil
 }
+
+func (fileOwnership) apply(_ string) error { return nil }
+
+func (*fileOwnership) applyGroup(_ string) error { return nil }
 
 func RenameFile(item model.RenameFileItem) error {
 	srcPath, err := pathutil.ExpandAbsPath(item.Src)
@@ -152,34 +157,6 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 		if err := SetFileOwnership(cur, owner, group); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func MakeDir(dir string, perm model.Permission) error {
-	perm.ModeSet = perm.ModeSet || perm.Mode != 0
-	if perm.ModeSet {
-		if _, err := permissionFileMode(perm.Mode); err != nil {
-			return err
-		}
-	}
-	abs, err := pathutil.ExpandAbsPath(dir)
-	if err != nil {
-		return err
-	}
-	if err := rejectStagingPath(abs); err != nil {
-		return err
-	}
-
-	_, statErr := os.Stat(abs)
-	existed := statErr == nil
-
-	if err := MkdirAllWithOwnership(abs, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return err
-	}
-
-	if !existed {
-		return applyFilePermission(abs, perm)
 	}
 	return nil
 }

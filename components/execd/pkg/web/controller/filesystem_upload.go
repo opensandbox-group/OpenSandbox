@@ -132,7 +132,7 @@ func validateUploadPermission(meta *model.FileMetadata) *uploadError {
 		}
 	}
 
-	if _, _, err := lookupOwnership(meta.Owner, meta.Group); err != nil {
+	if _, err := resolveFileOwnership(meta.Owner, meta.Group); err != nil {
 		var unknownUser user.UnknownUserError
 		var unknownGroup user.UnknownGroupError
 		if errors.As(err, &unknownUser) || errors.As(err, &unknownGroup) {
