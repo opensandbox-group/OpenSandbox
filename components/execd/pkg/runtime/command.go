@@ -258,8 +258,10 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		c.tailStdPipe(stderrPath, request.Hooks.OnExecuteStderr, done)
 	})
 
-	mp, err := launchManaged(cmd)
+	groupTracker := newCommandGroupTracker()
+	mp, err := launchManaged(cmd, withBeforeReap(groupTracker.beforeReapHook(cmd)))
 	if err != nil {
+		groupTracker.release()
 		close(done)
 		wg.Wait()
 		startErr := credentialStartHint(err, cred)
@@ -282,6 +284,8 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		return nil
 	}
 
+	defer groupTracker.release()
+
 	kernel := &commandKernel{
 		pid:          cmd.Process.Pid,
 		stdoutPath:   stdoutPath,
@@ -290,6 +294,9 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		running:      true,
 		content:      request.commandContent(),
 		isBackground: false,
+		managed:      mp,
+		waitDone:     done,
+		groupTracker: groupTracker,
 	}
 	c.storeCommandKernel(session, kernel)
 
@@ -447,7 +454,8 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		defer devNull.Close()
 	}
 
-	mp, err := launchManaged(cmd)
+	groupTracker := newCommandGroupTracker()
+	mp, err := launchManaged(cmd, withBeforeReap(groupTracker.beforeReapHook(cmd)))
 	kernel := &commandKernel{
 		pid:          -1,
 		stdoutPath:   stdoutPath,
@@ -458,6 +466,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		isBackground: true,
 	}
 	if err != nil {
+		groupTracker.release()
 		cancel()
 		_ = pipe.Close()
 		startErr := credentialStartHint(err, cred)
@@ -472,13 +481,17 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	// can find the session immediately after Execute returns. Previously
 	// this happened inside the goroutine, creating a race where the HTTP
 	// handler could return before the kernel was stored.
+	done := make(chan struct{})
 	kernel.pid = cmd.Process.Pid
+	kernel.managed = mp
+	kernel.waitDone = done
+	kernel.groupTracker = groupTracker
 	c.storeCommandKernel(session, kernel)
 
-	done := make(chan struct{})
 	watcherDone := make(chan struct{})
 	var timedOut bool
 	safego.Go(func() {
+		defer groupTracker.release()
 		defer pipe.Close()
 
 		waitErr := mp.Wait()
