@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import { Select, message } from 'antd';
+import { Select } from 'antd';
 import { useEffect, useMemo, useState } from 'react';
 
 import { adminApi } from '../api/client';
@@ -25,13 +25,21 @@ export function tenantFilterToQuery(value: string): string | undefined {
 }
 
 type Props = {
-  value: string;
+  value?: string;
   onChange: (value: string) => void;
   width?: number;
   placeholder?: string;
+  /** When false, the list has no "全部租户" option and a tenant must be chosen. */
+  includeAll?: boolean;
 };
 
-export function AdminTenantSelect({ value, onChange, width = 240, placeholder }: Props) {
+export function AdminTenantSelect({
+  value,
+  onChange,
+  width = 240,
+  placeholder,
+  includeAll = true,
+}: Props) {
   const [tenantOptions, setTenantOptions] = useState<{ label: string; value: string }[]>([]);
 
   useEffect(() => {
@@ -44,16 +52,15 @@ export function AdminTenantSelect({ value, onChange, width = 240, placeholder }:
             value: t.name,
           })),
         );
-      } catch (error) {
+      } catch {
         setTenantOptions([]);
-        message.error(error instanceof Error ? error.message : 'Failed to load tenants');
       }
     })();
   }, []);
 
   const options = useMemo(
-    () => [{ label: 'All tenants', value: ALL_TENANTS }, ...tenantOptions],
-    [tenantOptions],
+    () => (includeAll ? [{ label: '全部租户', value: ALL_TENANTS }, ...tenantOptions] : tenantOptions),
+    [includeAll, tenantOptions],
   );
 
   return (
@@ -64,7 +71,7 @@ export function AdminTenantSelect({ value, onChange, width = 240, placeholder }:
       onChange={onChange}
       options={options}
       optionFilterProp="label"
-      placeholder={placeholder ?? 'All tenants'}
+      placeholder={placeholder}
     />
   );
 }
