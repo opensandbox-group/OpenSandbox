@@ -89,7 +89,7 @@ func NewRouter(accessToken string) *gin.Engine {
 	// Transition hooks and live config updates are served once the runtime is
 	// initialized: there is nothing to flush or to restore before that.
 	r.POST(lifecycleRunPath, controller.LifecycleRunHandler)
-	r.POST(lifecycleConfigPath, controller.LifecycleConfigHandler)
+	r.POST(lifecycleConfigPath, withAdmittedRevision(controller.LifecycleConfigHandler))
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
@@ -207,6 +207,14 @@ func withCode(fn func(*controller.CodeInterpretingController)) gin.HandlerFunc {
 	}
 }
 
+// withAdmittedRevision passes a handler the runtime binding the request was
+// authorized under, so that what it changes can be checked against the current one.
+func withAdmittedRevision(fn func(*gin.Context, *binding.Snapshot)) gin.HandlerFunc {
+	return func(ctx *gin.Context) {
+		fn(ctx, admittedRevision(ctx))
+	}
+}
+
 func withMetric(fn func(*controller.MetricController)) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		fn(controller.NewMetricController(ctx, admittedRevision(ctx)))
@@ -302,7 +310,7 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 		switch fullPath {
 		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
-		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath:
+		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath, lifecycleConfigPath:
 			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()

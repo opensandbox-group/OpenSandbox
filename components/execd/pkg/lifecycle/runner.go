@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"time"
@@ -39,10 +38,10 @@ func RunHook(parent context.Context, hook Hook) Result {
 	return runHook(parent, hook, os.Stdout, os.Stderr)
 }
 
-// runHook runs the hook with its output going to stdout and stderr. Both must
-// be files: any other writer makes os/exec copy through a pipe, which nothing
-// joins when the init reaper reports the hook's exit.
-func runHook(parent context.Context, hook Hook, stdout, stderr io.Writer) Result {
+// runHook runs the hook with its output going to stdout and stderr. They are
+// files on purpose: any other writer makes os/exec copy through a pipe of its
+// own, which nothing joins when the init reaper reports the hook's exit.
+func runHook(parent context.Context, hook Hook, stdout, stderr *os.File) Result {
 	if len(hook.Command) == 0 {
 		return Result{ExitCode: -1, Err: errors.New("hook command must not be empty")}
 	}

@@ -21,6 +21,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -29,6 +31,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/web/controller"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
 func TestLifecycleStatusReachableBeforeRuntimeInit(t *testing.T) {
@@ -228,4 +231,90 @@ func TestLifecycleConfigRejectionKeepsThePreviousConfig(t *testing.T) {
 	result := decodeRunResult(t, runLifecycleEvent(t, r, "prePause"))
 	require.True(t, result.Executed)
 	require.Equal(t, "original\n", result.Stdout, "a rejected update leaves the effective config alone")
+}
+
+// Without runtime init the HTTP server serves while preStart still runs, and
+// the startup installs its periodic hooks when it ends. A replacement that
+// landed before that would be overwritten, so it waits for the startup.
+func TestLifecycleConfigWaitsForLegacyStartup(t *testing.T) {
+	withRuntimeInit(t, false)
+	withTestBinding(t, nil)
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(lifecycle.ConfigPathEnv, path)
+	original := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{TemplateLifecycle: original})
+	t.Cleanup(manager.StopPeriodic)
+	r := NewRouter("")
+
+	w := doJSONRequest(t, r, http.MethodPost, lifecycleConfigPath, "", `{"postResume":{"command":["true"]}}`)
+
+	require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+	require.Same(t, original, manager.LifecycleConfig(), "a refused replacement leaves the config alone")
+	_, err := os.Stat(path)
+	require.True(t, os.IsNotExist(err), "nothing was persisted")
+
+	manager.MarkReady()
+	w = doJSONRequest(t, r, http.MethodPost, lifecycleConfigPath, "", `{"postResume":{"command":["true"]}}`)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+}
+
+// gatedBody holds the request body back until release is closed. reading is
+// closed when the handler first reads the body, which is after the request
+// was admitted.
+type gatedBody struct {
+	reading chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *gatedBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.reading) })
+	<-b.release
+	return strings.NewReader(`{"postResume":{"command":["true"]}}`).Read(p)
+}
+
+// A replacement is authenticated under the allocation that is current when it
+// is admitted. If /internal/init installs another one while its body is still
+// on the way, the hooks must not land in that one.
+func TestLifecycleConfigRefusesARequestThatABindingChangeOutran(t *testing.T) {
+	withRuntimeInit(t, true)
+	withTestBinding(t, &binding.RuntimeBinding{
+		SandboxID:       "sandbox-a",
+		Generation:      1,
+		AccessTokenHash: mustHash(t, "token-1"),
+		HasAccessToken:  true,
+	})
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(lifecycle.ConfigPathEnv, path)
+	original := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{TemplateLifecycle: original})
+	t.Cleanup(manager.StopPeriodic)
+	manager.MarkReady()
+	r := NewRouter("")
+
+	body := &gatedBody{reading: make(chan struct{}), release: make(chan struct{})}
+	req := httptest.NewRequest(http.MethodPost, lifecycleConfigPath, body)
+	req.Header.Set(model.ApiAccessTokenHeader, "token-1")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		r.ServeHTTP(w, req)
+	}()
+
+	<-body.reading
+	binding.Apply(&binding.RuntimeBinding{
+		SandboxID:       "sandbox-b",
+		Generation:      1,
+		AccessTokenHash: mustHash(t, "token-1"),
+		HasAccessToken:  true,
+	})
+	close(body.release)
+	<-served
+
+	require.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
+	require.Same(t, original, manager.LifecycleConfig())
+	_, err := os.Stat(path)
+	require.True(t, os.IsNotExist(err), "nothing was persisted")
 }

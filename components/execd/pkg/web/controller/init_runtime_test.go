@@ -1062,7 +1062,7 @@ func TestApplyLifecycleConfigBecomesTheAllocationDefault(t *testing.T) {
 		Periodic: []lifecycle.PeriodicHook{{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}}},
 	}
 
-	code, status, err := manager.ApplyLifecycleConfig(updated)
+	code, status, err := manager.ApplyLifecycleConfig(updated, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
@@ -1097,7 +1097,7 @@ func TestPreTerminateHookRequiresAReadySandbox(t *testing.T) {
 	// The hook is resolved from the effective config at signal time, not at startup.
 	_, status, err := manager.ApplyLifecycleConfig(&lifecycle.Config{
 		PreTerminate: &lifecycle.Hook{Command: []string{"false"}},
-	})
+	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, []string{"false"}, manager.PreTerminateHook().Command)
@@ -1119,7 +1119,7 @@ func TestApplyLifecycleConfigPersistsUnderTheManagerLock(t *testing.T) {
 	var applyErr error
 	go func() {
 		defer close(done)
-		_, _, applyErr = manager.ApplyLifecycleConfig(updated)
+		_, _, applyErr = manager.ApplyLifecycleConfig(updated, nil)
 	}()
 	var returnedEarly bool
 	select {
@@ -1143,4 +1143,36 @@ func TestApplyLifecycleConfigPersistsUnderTheManagerLock(t *testing.T) {
 	persisted, err := lifecycle.LoadConfig()
 	require.NoError(t, err)
 	require.Equal(t, updated, persisted)
+}
+
+// A replacement is admitted under one allocation. When /internal/init has
+// installed another by the time the request gets the lock, it must not write
+// that allocation's hooks. The same allocation, published again, is still fine.
+func TestApplyLifecycleConfigIsFencedToTheAdmittedAllocation(t *testing.T) {
+	clearInitManager(t)
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(lifecycle.ConfigPathEnv, path)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	original := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: original})
+	t.Cleanup(manager.StopPeriodic)
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox-a", Generation: 1})
+	admitted := binding.CurrentSnapshot()
+	updated := &lifecycle.Config{PostResume: &lifecycle.Hook{Command: []string{"true"}}}
+
+	binding.ApplyPreservingRuntime(&binding.RuntimeBinding{SandboxID: "sandbox-a", Generation: 2})
+	code, status, err := manager.ApplyLifecycleConfig(updated, admitted)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox-b", Generation: 1})
+	_, status, err = manager.ApplyLifecycleConfig(original, admitted)
+	require.Equal(t, http.StatusUnauthorized, status)
+	require.Error(t, err)
+	require.Same(t, updated, manager.LifecycleConfig())
+	persisted, err := lifecycle.LoadConfig()
+	require.NoError(t, err)
+	require.Equal(t, updated, persisted, "the refused request changed nothing")
 }
