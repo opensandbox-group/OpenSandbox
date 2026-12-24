@@ -16,6 +16,7 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"testing"
@@ -220,6 +221,19 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		wantColumns []string
 	}{
 		{code: "SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "-- report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "\v/* report */ \f-- daily\r\n# report\nshow tables", wantColumns: []string{"name"}},
+		{code: "SELECT/* report */ name FROM users", wantColumns: []string{"name"}},
+		{code: "SHOW/* report */ TABLES", wantColumns: []string{"name"}},
+		{code: "\vSELECT\f name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"affected_rows"}},
+		{code: "/* report */ WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "WITH/* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
 		{code: "SHOW TABLES", wantColumns: []string{"name"}},
 		{code: "describe users", wantColumns: []string{"name"}},
 		{code: "DESC users", wantColumns: []string{"name"}},
@@ -232,11 +246,12 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.code, func(t *testing.T) {
 			c := NewController("", "")
-			c.db = newStubDB(t, &stubDriver{
+			c.db = sql.OpenDB(&stubConnector{d: &stubDriver{
 				columns:          []string{"name"},
 				rows:             [][]driver.Value{{"alice"}},
 				execRowsAffected: 1,
-			})
+			}})
+			t.Cleanup(func() { _ = c.db.Close() })
 
 			var gotResult map[string]any
 			req := &ExecuteCodeRequest{

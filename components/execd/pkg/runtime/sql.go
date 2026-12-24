@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -185,7 +186,52 @@ var rowReturningStatements = map[string]bool{
 // returns rows, so its result set is read instead of discarded.
 func returnsRows(query string) bool {
 	fields := strings.Fields(query)
-	return len(fields) > 0 && rowReturningStatements[strings.ToUpper(fields[0])]
+	if len(fields) > 0 && rowReturningStatements[strings.ToUpper(fields[0])] {
+		return true
+	}
+	// WITH can introduce an update statement as well as a query. Preserve
+	// its existing routing rather than expanding it through comment handling.
+	keyword := firstSQLKeyword(query)
+	return keyword != "WITH" && rowReturningStatements[keyword]
+}
+
+func firstSQLKeyword(query string) string {
+	for {
+		query = strings.TrimLeftFunc(query, unicode.IsSpace)
+		switch {
+		case strings.HasPrefix(query, "#"), startsSQLDashComment(query):
+			end := strings.IndexByte(query, '\n')
+			if end < 0 {
+				return ""
+			}
+			query = query[end+1:]
+		case strings.HasPrefix(query, "/*"):
+			// MySQL's executable comments are not ordinary leading comments.
+			if strings.HasPrefix(query, "/*!") || strings.HasPrefix(query, "/*+") {
+				return ""
+			}
+			end := strings.Index(query[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			query = query[end+4:]
+		default:
+			for i, r := range query {
+				rest := query[i:]
+				if unicode.IsSpace(r) || strings.HasPrefix(rest, "/*") ||
+					strings.HasPrefix(rest, "#") || startsSQLDashComment(rest) {
+					return strings.ToUpper(query[:i])
+				}
+			}
+			return strings.ToUpper(query)
+		}
+	}
+}
+
+// MySQL recognizes -- as a line comment only when followed by whitespace or a control character.
+func startsSQLDashComment(query string) bool {
+	return strings.HasPrefix(query, "--") && len(query) > 2 &&
+		(query[2] <= ' ' || query[2] == 0x7f)
 }
 
 // sandboxMySQLDSN is the local sandbox database. Tests point it at a closed
