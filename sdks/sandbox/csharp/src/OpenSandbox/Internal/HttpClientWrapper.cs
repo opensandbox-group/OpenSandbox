@@ -691,7 +691,12 @@ internal sealed class HttpClientWrapper
         {
             return await sender(request, wakeDeadline.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && wakeDeadline.IsCancellationRequested)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The sender only saw the linked token. Report the caller's own, as without a deadline.
+            return await Task.FromCanceled<HttpResponseMessage>(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (wakeDeadline.IsCancellationRequested)
         {
             // Same shape as the transfer header timeout: a TaskCanceledException with a
             // TimeoutException inside.

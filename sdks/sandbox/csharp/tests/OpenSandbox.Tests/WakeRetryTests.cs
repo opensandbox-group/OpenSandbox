@@ -632,8 +632,8 @@ public class WakeRetryTests
 
         var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 }, cts.Token);
 
-        var thrown = await act.Should().ThrowAsync<OperationCanceledException>();
-        thrown.Which.InnerException.Should().NotBeOfType<TimeoutException>();
+        var thrown = await act.Should().ThrowAsync<TaskCanceledException>();
+        thrown.Which.CancellationToken.Should().Be(cts.Token);
         handler.Calls.Should().Be(2);
     }
 
