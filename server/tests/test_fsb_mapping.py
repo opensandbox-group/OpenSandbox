@@ -1062,3 +1062,30 @@ def test_full_snapshot_restore_rejects_network_policy():
 
     assert exc.value.field == "networkPolicy"
     assert exc.value.status_code == 400
+
+def test_rootfs_only_snapshot_restore_keeps_network_policy():
+    policy = NetworkPolicy(egress=[NetworkRule(action="allow", target="*.example.com")])
+    request = _base_request(network_policy=policy)
+    request.snapshot_id = "snap-1"
+    request._resolved_rootfs_only = True
+
+    create = map_create_request(request, "sbx-1", "ns-1", now=NOW)
+
+    assert [binding.handler for binding in create.action_bindings] == ["egress"]
+    assert json.loads(create.action_bindings[0].input) == {
+        "defaultAction": "deny",
+        "egress": [{"action": "allow", "target": "*.example.com"}],
+    }
+
+
+def test_full_snapshot_restore_rejects_credential_proxy_with_hint():
+    request = _base_request(
+        network_policy=NetworkPolicy(default_action="deny", egress=[]),
+        credential_proxy={"enabled": True},
+    )
+    request.snapshot_id = "snap-1"
+
+    with pytest.raises(UnsupportedFieldError, match="omit credentialProxy") as exc:
+        map_create_request(request, "sbx-1", "ns-1", now=NOW)
+
+    assert exc.value.field == "networkPolicy"

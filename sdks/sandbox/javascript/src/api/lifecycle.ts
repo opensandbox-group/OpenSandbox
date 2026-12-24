@@ -1939,6 +1939,8 @@ export interface components {
              *     On Fsb, a full snapshot restore keeps the policy recorded in the
              *     snapshot, so the server rejects this field together with that
              *     restore; use the networkpolicy endpoints afterwards.
+             *     `credentialProxy.enabled` requires `networkPolicy`, so it cannot be
+             *     requested with that restore either.
              */
             networkPolicy?: components["schemas"]["NetworkPolicy"];
             /**
