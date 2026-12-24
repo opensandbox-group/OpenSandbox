@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -596,8 +597,16 @@ func TestTerminateInitOwnsTheShutdownWhenTheEntrypointExits(t *testing.T) {
 	// The entrypoint's own exit path runs concurrently with the SIGTERM shutdown.
 	entry := launchTerminableEntry(t)
 	exitCodes := make(chan int, 2)
-	go waitEntrypointExit(entry, func(code int) { exitCodes <- code })
-	go terminateInit(entry, func(code int) { exitCodes <- code })
+	var watchers sync.WaitGroup
+	watchers.Add(2)
+	go func() {
+		defer watchers.Done()
+		waitEntrypointExit(entry, func(code int) { exitCodes <- code })
+	}()
+	go func() {
+		defer watchers.Done()
+		terminateInit(entry, func(code int) { exitCodes <- code })
+	}()
 
 	select {
 	case code := <-exitCodes:
@@ -613,4 +622,6 @@ func TestTerminateInitOwnsTheShutdownWhenTheEntrypointExits(t *testing.T) {
 		t.Fatalf("shutdown exited a second time with %d", code)
 	case <-time.After(200 * time.Millisecond):
 	}
+	// Both read the reaper, which the cleanup of this test stops and clears.
+	watchers.Wait()
 }
