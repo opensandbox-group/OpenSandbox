@@ -17,13 +17,13 @@
 
 """HTTP-to-gRPC integration tests for the fsb runtime."""
 
-import asyncio
 import base64
 import hashlib
 from concurrent import futures
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from logging.handlers import BufferingHandler
+import asyncio
 import json
 import logging
 from types import SimpleNamespace
