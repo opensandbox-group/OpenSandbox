@@ -19,6 +19,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -145,6 +147,118 @@ func TestCreateIsolatedSession_ReportsOutputOfFailedStartup(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "mount failed") {
 		t.Fatalf("create error = %v, want the startup output", err)
+	}
+}
+
+// TestIsolatedSessionStart_FailsOnceSessionEnds verifies that start does not
+// wait for the shell when the session has already ended, even if a process
+// still holds its output open.
+func TestIsolatedSessionStart_FailsOnceSessionEnds(t *testing.T) {
+	tests := []struct {
+		name    string
+		script  string
+		onReady func(*lifecycleHarness)
+		want    string
+	}{
+		{
+			name:   "process exits",
+			script: "sleep 5 & exit 1",
+			want:   "bwrap process exited",
+		},
+		{
+			name:   "lifecycle ends",
+			script: "exec sleep 5",
+			onReady: func(l *lifecycleHarness) {
+				time.AfterFunc(100*time.Millisecond, func() { l.finish(nil) })
+			},
+			want: "lifecycle ended during startup",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lifecycle := newLifecycleHarness()
+			if tt.onReady != nil {
+				lifecycle.onReady = func() { tt.onReady(lifecycle) }
+			}
+			isolator := &lifecycleHarnessIsolator{
+				lifecycle: lifecycle,
+				configure: func(cmd *exec.Cmd) {
+					cmd.Args = []string{cmd.Path, "-c", tt.script}
+				},
+			}
+			s := newIsolatedSession("test", &IsolatedSessionOptions{}, isolator, nil)
+
+			started := time.Now()
+			err := s.start()
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("start error = %v, want %q", err, tt.want)
+			}
+			if elapsed := time.Since(started); elapsed > 3*time.Second {
+				t.Fatalf("start took %v", elapsed)
+			}
+		})
+	}
+}
+
+func TestWaitForShell_StartupOutput(t *testing.T) {
+	tests := []struct {
+		name      string
+		output    string
+		wantReady bool
+		wantTail  string
+	}{
+		{
+			name:     "failed startup keeps the tail",
+			output:   strings.Repeat("noise\n", startupStderrTailBytes) + "mount failed\n",
+			wantTail: "mount failed\n",
+		},
+		{
+			name:      "ready shell keeps nothing",
+			output:    "warning\n" + shellReadyMarker + "\n",
+			wantReady: true,
+		},
+		{
+			// The é moves the first cut back a byte, so the second one lands
+			// inside the marker.
+			name: "marker split by a long line",
+			output: strings.Repeat("x", maxScanLineBytes-1) + "é" +
+				strings.Repeat("x", maxScanLineBytes-11) + shellReadyMarker + "\n",
+			wantReady: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, shell, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdout.Close()
+			go func() {
+				_, _ = io.WriteString(shell, tt.output)
+				_ = shell.Close()
+			}()
+			stdinR, stdinW, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdinR.Close()
+			defer stdinW.Close()
+
+			s := &isolatedSession{stdin: stdinW, processWaited: make(chan struct{})}
+			err = s.waitForShell(stdout, newLifecycleHarness())
+			if ready := err == nil; ready != tt.wantReady {
+				t.Fatalf("waitForShell error = %v, want ready = %v", err, tt.wantReady)
+			}
+			if tt.wantReady && s.startupOutput != nil {
+				t.Fatalf("kept %d bytes of startup output, want none", len(s.startupOutput))
+			}
+			if len(s.startupOutput) > startupStderrTailBytes {
+				t.Fatalf("kept %d bytes of startup output, want at most %d", len(s.startupOutput), startupStderrTailBytes)
+			}
+			if !strings.HasSuffix(string(s.startupOutput), tt.wantTail) {
+				t.Fatalf("startup output = %q, want it to end with %q", s.startupOutput, tt.wantTail)
+			}
+		})
 	}
 }
 

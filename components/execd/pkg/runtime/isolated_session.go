@@ -17,6 +17,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -123,7 +124,7 @@ type isolatedSession struct {
 	cmd                  *exec.Cmd
 	stdin                io.WriteCloser
 	stdout               io.ReadCloser
-	startupOutput        []byte        // printed before the shell was ready; explains a failed startup
+	startupOutput        []byte        // tail of what was printed before the shell was ready; explains a failed startup
 	processWaited        chan struct{} // closed immediately after cmd.Wait returns
 	processSignalMu      sync.Mutex    // serializes process-group signals with the pre-reap barrier
 	processExited        bool          // set before Linux can reap and reuse the numeric PID/PGID
@@ -359,7 +360,7 @@ func (s *isolatedSession) start() error {
 		return s.failStartup(err)
 	}
 
-	if err := s.waitForShell(stdoutR); err != nil {
+	if err := s.waitForShell(stdoutR, lifecycle); err != nil {
 		if terminalErr := s.startupTerminalError(lifecycle); terminalErr != nil {
 			err = terminalErr
 		}
@@ -375,9 +376,9 @@ func (s *isolatedSession) start() error {
 }
 
 // waitForShell installs the interrupt trap in the new shell and waits until the
-// shell confirms it, so that cancelling the first run cannot kill the shell. A
-// bwrap or shell that fails to start ends the output before that.
-func (s *isolatedSession) waitForShell(stdout *os.File) error {
+// shell confirms it, so that cancelling the first run cannot kill the shell. It
+// fails as soon as the output, the process or the lifecycle ends.
+func (s *isolatedSession) waitForShell(stdout *os.File, lifecycle isolation.WorkloadLifecycle) error {
 	if _, err := io.WriteString(s.stdin, interruptTrapScript+"echo "+shellReadyMarker+"\n"); err != nil {
 		return fmt.Errorf("write to isolated session shell: %w", err)
 	}
@@ -386,24 +387,47 @@ func (s *isolatedSession) waitForShell(stdout *os.File) error {
 	}
 	defer func() { _ = stdout.SetReadDeadline(time.Time{}) }()
 
+	// Another process may still hold stdout open after the session ends, so
+	// end the read then instead of waiting for EOF.
+	scanDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-s.processWaited:
+		case <-lifecycle.DrainDone():
+		case <-scanDone:
+			return
+		}
+		_ = stdout.SetReadDeadline(time.Now())
+	}()
+
 	ready := false
-	err := scanOutputLines(stdout, func(line string, _ bool) bool {
-		if strings.HasSuffix(line, shellReadyMarker) {
+	err := scanOutputLines(stdout, func(line string, complete bool) bool {
+		s.startupOutput = appendOutputTail(s.startupOutput, line)
+		if !complete {
+			return true
+		}
+		// Look in the collected output, since a long line can split the marker.
+		if bytes.HasSuffix(s.startupOutput, []byte(shellReadyMarker)) {
 			ready = true
 			return false
 		}
-		s.startupOutput = append(s.startupOutput, line+"\n"...)
+		s.startupOutput = appendOutputTail(s.startupOutput, "\n")
 		return true
 	})
+	close(scanDone)
+	<-watchDone
 	if err != nil {
 		return fmt.Errorf("wait for isolated session shell: %w", err)
 	}
 	if !ready {
 		return errors.New("bwrap process exited immediately after start")
 	}
-	if len(s.startupOutput) > 0 {
-		log.Warn("isolated session %s: output during startup: %s", s.id, s.startupOutput)
+	if output := bytes.TrimSuffix(s.startupOutput, []byte(shellReadyMarker)); len(output) > 0 {
+		log.Warn("isolated session %s: output during startup: %s", s.id, output)
 	}
+	s.startupOutput = nil
 	return nil
 }
 
@@ -812,21 +836,28 @@ func (s *isolatedSession) readStartupStderrTail() string {
 	buf := make([]byte, 512)
 	for {
 		n, err := file.Read(buf)
-		collected = append(collected, buf[:n]...)
-		// Keep only the tail so early output cannot evict the root-cause
-		// lines at the end of the stream. Advance the head cut to a rune
-		// boundary so truncation cannot split a multi-byte character.
-		if excess := len(collected) - startupStderrTailBytes; excess > 0 {
-			for excess < len(collected) && !utf8.RuneStart(collected[excess]) {
-				excess++
-			}
-			collected = collected[excess:]
-		}
+		collected = appendOutputTail(collected, string(buf[:n]))
 		if err != nil {
 			break
 		}
 	}
 	return strings.TrimSpace(string(collected))
+}
+
+// appendOutputTail appends output to tail and keeps only the last
+// startupStderrTailBytes, so early output cannot evict the root-cause lines at
+// the end of the stream.
+func appendOutputTail(tail []byte, output string) []byte {
+	tail = append(tail, output...)
+	excess := len(tail) - startupStderrTailBytes
+	if excess <= 0 {
+		return tail
+	}
+	// Cut at a rune boundary so truncation cannot split a multi-byte character.
+	for excess < len(tail) && !utf8.RuneStart(tail[excess]) {
+		excess++
+	}
+	return tail[excess:]
 }
 
 func closeCommandExtraFiles(cmd *exec.Cmd) {
