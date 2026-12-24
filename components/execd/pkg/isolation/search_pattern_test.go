@@ -66,3 +66,32 @@ func TestSearchMatchesBraceAlternatives(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got, "bind view")
 }
+
+// A negated group must honor the rest of the pattern in every view (#4111).
+func TestSearchNegatedGroupKeepsRestOfPattern(t *testing.T) {
+	const pattern = "!(test_*).py"
+	want := []string{"main.py"}
+	writeFiles := func(dir string, names ...string) {
+		for _, name := range names {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+		}
+	}
+
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	writeFiles(mv.LowerDir, "test_main.py", "README.md")
+	writeFiles(mv.UpperDir, "main.py")
+	got, err := mv.Search(".", pattern)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "merged view")
+
+	root := t.TempDir()
+	writeFiles(root, "main.py", "test_main.py", "README.md")
+
+	got, err = NewConfinedView(root, uint32(os.Getuid()), uint32(os.Getgid())).Search(root, pattern)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "confined view")
+
+	got, err = NewBindView(root, false, uint32(os.Getuid()), uint32(os.Getgid())).Search(root, pattern)
+	require.NoError(t, err)
+	require.Equal(t, want, got, "bind view")
+}
