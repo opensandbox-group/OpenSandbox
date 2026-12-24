@@ -15,6 +15,7 @@
 """Server orchestration of the OSEP-0020 transition hooks ``prePause``/``postResume``."""
 
 import json
+import os
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -238,6 +239,18 @@ class TestLifecycleMetadataStore:
 
         assert store.get_lifecycle(SANDBOX_ID) == lifecycle
 
+    def test_unreadable_lifecycle_directory_raises_instead_of_looking_hook_free(self, tmp_path):
+        if os.geteuid() == 0:
+            pytest.skip("file permissions do not stop root")
+        store = DockerMetadataStore(root=tmp_path)
+        store.set_lifecycle(SANDBOX_ID, SandboxLifecycle.model_validate({"prePause": _hook()}))
+        (tmp_path / "_lifecycle").chmod(0)
+        try:
+            with pytest.raises(UnreadableLifecycleConfig):
+                store.get_lifecycle(SANDBOX_ID)
+        finally:
+            (tmp_path / "_lifecycle").chmod(0o700)
+
     @pytest.mark.parametrize(
         "content",
         ['{"prePause": ', '{"prePause": {"command": ["a"], "timeoutSeconds": 999}}'],
@@ -402,7 +415,49 @@ class TestPauseRunsPrePauseHook:
             service.pause_sandbox(SANDBOX_ID)
 
         assert execd.calls == ["run:prePause", "main.pause"]
-        get_endpoint.assert_called_once_with(SANDBOX_ID, DEFAULT_EXECD_PORT, resolve_internal=True)
+        get_endpoint.assert_called_once_with(
+            SANDBOX_ID, DEFAULT_EXECD_PORT, resolve_internal=True, use_proxy_host=False
+        )
+        # A sandbox without a token gets no token header.
+        assert "X-EXECD-ACCESS-TOKEN" not in execd.requests[0].headers
+
+    def test_hook_traffic_follows_the_proxy_reachability_setting(self, service, monkeypatch):
+        """The server proxy falls back to host-mapped ports when it cannot route to container IPs."""
+        service._metadata_store.set_lifecycle(
+            SANDBOX_ID, SandboxLifecycle.model_validate({"prePause": _hook()})
+        )
+        service.app_config.proxy.resolve_internal = False
+        main, _, get_endpoint, enter = _patch_sandbox(service, paused=False)
+        _fake_execd(monkeypatch, {"run": [_run()]})
+
+        with enter():
+            service.pause_sandbox(SANDBOX_ID)
+
+        get_endpoint.assert_called_once_with(
+            SANDBOX_ID, DEFAULT_EXECD_PORT, resolve_internal=False, use_proxy_host=True
+        )
+
+    def test_hook_requests_carry_the_execd_access_token_of_the_sandbox(self, service, monkeypatch):
+        """execd demands the token on its lifecycle routes, and only the container env holds it."""
+        service._metadata_store.set_lifecycle(
+            SANDBOX_ID, SandboxLifecycle.model_validate({"prePause": _hook()})
+        )
+        main, _, get_endpoint, enter = _patch_sandbox(service, paused=False)
+        main.attrs["Config"]["Env"] = [
+            "PATH=/usr/bin",
+            "EXECD_ACCESS_TOKEN",
+            "EXECD_ACCESS_TOKEN=s3cret",
+        ]
+        get_endpoint.return_value = Endpoint(endpoint="execd:44772", headers={"X-Existing": "kept"})
+        execd = _fake_execd(monkeypatch, {"run": [_run()]})
+
+        with enter():
+            service.pause_sandbox(SANDBOX_ID)
+
+        (request,) = execd.requests
+        assert request.headers["X-EXECD-ACCESS-TOKEN"] == "s3cret"
+        assert request.headers["X-Existing"] == "kept"
+        main.pause.assert_called_once_with()
 
     def test_sandbox_without_transition_hooks_never_calls_execd(self, service, monkeypatch):
         main, _, get_endpoint, enter = _patch_sandbox(service, paused=False)
@@ -511,7 +566,9 @@ class TestResumeRunsPostResumeHook:
             service.resume_sandbox(SANDBOX_ID)
 
         assert execd.calls == ["sidecar.unpause", "main.unpause", "status", "run:postResume"]
-        get_endpoint.assert_called_once_with(SANDBOX_ID, DEFAULT_EXECD_PORT, resolve_internal=True)
+        get_endpoint.assert_called_once_with(
+            SANDBOX_ID, DEFAULT_EXECD_PORT, resolve_internal=True, use_proxy_host=False
+        )
         assert service._metadata_store.get_transition_time(SANDBOX_ID, "Running") is not None
 
     def test_sandbox_without_transition_hooks_never_calls_execd(self, service, monkeypatch):

@@ -163,11 +163,18 @@ class DockerMetadataStore:
         a newer server are ignored.
         """
         path = self._lifecycle_path(sandbox_id)
-        if not path.exists():
-            return None
         try:
-            return SandboxLifecycle.model_validate_json(path.read_text(), extra="ignore")
-        except (OSError, ValueError) as exc:
+            raw = path.read_text()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            # An inaccessible path says nothing about whether a hook was declared.
+            raise UnreadableLifecycleConfig(
+                f"unreadable lifecycle config for sandbox {sandbox_id}: {exc}"
+            ) from exc
+        try:
+            return SandboxLifecycle.model_validate_json(raw, extra="ignore")
+        except ValueError as exc:
             raise UnreadableLifecycleConfig(
                 f"unreadable lifecycle config for sandbox {sandbox_id}: {exc}"
             ) from exc

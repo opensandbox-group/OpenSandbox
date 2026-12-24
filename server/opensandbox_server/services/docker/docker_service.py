@@ -91,8 +91,10 @@ from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
     EGRESS_SIGNING_JWK_ANNOTATION,
+    EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     SANDBOX_CREATED_AT_LABEL,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
@@ -1515,7 +1517,20 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             managed_volumes=managed_volumes,
         )
 
-    def _trigger_transition_hook(self, sandbox_id: str, event: str) -> None:
+    @staticmethod
+    def _execd_access_token(container: Any) -> Optional[str]:
+        """The access token execd runs with, when the sandbox sets one.
+
+        execd demands it on the lifecycle routes, and a token that arrived through
+        the sandbox environment is known nowhere else on the server.
+        """
+        for entry in container.attrs.get("Config", {}).get("Env") or []:
+            name, separator, value = str(entry).partition("=")
+            if separator and name.strip() == EXECD_ACCESS_TOKEN_ENV:
+                return value
+        return None
+
+    def _trigger_transition_hook(self, sandbox_id: str, event: str, access_token: Optional[str]) -> None:
         """Run the persisted ``prePause``/``postResume`` hook of a sandbox (OSEP-0020 R5).
 
         Does nothing for sandboxes without a hook for ``event``. A hook that fails
@@ -1536,13 +1551,26 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             return
 
         try:
-            endpoint = self.get_endpoint(sandbox_id, DEFAULT_EXECD_PORT, resolve_internal=True)
+            # The same reachability rule as the server proxy: where the server cannot
+            # route to container IPs, the host-mapped port is the way in.
+            resolve_internal = self.app_config.proxy.resolve_internal
+            endpoint = self.get_endpoint(
+                sandbox_id,
+                DEFAULT_EXECD_PORT,
+                resolve_internal=resolve_internal,
+                use_proxy_host=not resolve_internal,
+            )
         except HTTPException as exc:
             # An unresolvable endpoint is one more way for the hook to fail, so
             # failurePolicy decides, as for any other failure.
             reason = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
             failure = HookFailure("unreachable", f"the execd endpoint could not be resolved: {reason}")
         else:
+            if access_token:
+                endpoint.headers = {
+                    **(endpoint.headers or {}),
+                    OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER: access_token,
+                }
             # /ping already answers while preStart is still running, so postResume
             # waits for the lifecycle startup result (R14).
             failure = None
@@ -1657,7 +1685,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         # A paused container accepts connections but never answers, so the hook
         # has to finish before anything freezes.
         try:
-            self._trigger_transition_hook(sandbox_id, "prePause")
+            self._trigger_transition_hook(sandbox_id, "prePause", self._execd_access_token(container))
         except _TransitionHookAborted as aborted:
             raise self._hook_abort_error(aborted, remains="running") from aborted
 
@@ -1831,7 +1859,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             ) from exc
         try:
-            self._trigger_transition_hook(sandbox_id, "postResume")
+            self._trigger_transition_hook(sandbox_id, "postResume", self._execd_access_token(container))
         except _TransitionHookAborted as aborted:
             self._abort_resume(sandbox_id, container, resumed_sidecars, aborted)
         self._persist_transition(sandbox_id, "Running")
