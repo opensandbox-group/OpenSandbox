@@ -19,8 +19,12 @@ package runtime
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 )
 
 func newInterruptTestSession(t *testing.T) (*IsolatedRunner, string) {
@@ -73,11 +77,39 @@ func TestRunInIsolatedSession_InterruptKeepsSessionAlive(t *testing.T) {
 	}
 }
 
+// startupIsolator runs script with sh in place of the session shell. The script
+// gets the shell's path as $0.
+type startupIsolator struct {
+	isolation.LifecycleIsolator
+	script string
+}
+
+func (i *startupIsolator) WrapWithLifecycle(
+	cmd *exec.Cmd,
+	opts isolation.WrapOptions,
+) (isolation.WorkloadLifecycle, error) {
+	cmd.Args = []string{cmd.Path, "-c", i.script, cmd.Path}
+	return i.LifecycleIsolator.WrapWithLifecycle(cmd, opts)
+}
+
 // TestRunInIsolatedSession_InterruptBeforeFirstRunKeepsSessionAlive verifies
 // that a new session survives a SIGINT its shell gets before the first run's
-// script, as when that run is cancelled right after it starts.
+// script, as when that run is cancelled right after it starts, even if the
+// shell was slow to start.
 func TestRunInIsolatedSession_InterruptBeforeFirstRunKeepsSessionAlive(t *testing.T) {
-	runner, id := newInterruptTestSession(t)
+	runner := newTestRunner(t)
+	runner.isolator = &startupIsolator{
+		LifecycleIsolator: runner.isolator.(isolation.LifecycleIsolator),
+		script:            `sleep 0.5; exec "$0"`,
+	}
+	id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		WorkspacePath: t.TempDir(),
+		WorkspaceMode: "rw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(id) })
 
 	if err := runner.lookup(id).interruptWorkloadIfRunning(); err != nil {
 		t.Fatalf("interrupt: %v", err)
@@ -86,7 +118,7 @@ func TestRunInIsolatedSession_InterruptBeforeFirstRunKeepsSessionAlive(t *testin
 	var lines []string
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := runner.RunInIsolatedSession(ctx, id, "echo first", nil, func(line string) {
+	err = runner.RunInIsolatedSession(ctx, id, "echo first", nil, func(line string) {
 		lines = append(lines, line)
 	})
 	if err != nil {
@@ -94,6 +126,25 @@ func TestRunInIsolatedSession_InterruptBeforeFirstRunKeepsSessionAlive(t *testin
 	}
 	if len(lines) != 1 || lines[0] != "first" {
 		t.Fatalf("first run output = %v, want [first]", lines)
+	}
+}
+
+// TestCreateIsolatedSession_ReportsOutputOfFailedStartup verifies that what
+// bwrap or the shell printed while Create waited for the shell reaches the
+// caller.
+func TestCreateIsolatedSession_ReportsOutputOfFailedStartup(t *testing.T) {
+	runner := newTestRunner(t)
+	runner.isolator = &startupIsolator{
+		LifecycleIsolator: runner.isolator.(isolation.LifecycleIsolator),
+		script:            `echo "mount failed" >&2; exit 1`,
+	}
+
+	_, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+		WorkspacePath: t.TempDir(),
+		WorkspaceMode: "rw",
+	})
+	if err == nil || !strings.Contains(err.Error(), "mount failed") {
+		t.Fatalf("create error = %v, want the startup output", err)
 	}
 }
 

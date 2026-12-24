@@ -123,6 +123,7 @@ type isolatedSession struct {
 	cmd                  *exec.Cmd
 	stdin                io.WriteCloser
 	stdout               io.ReadCloser
+	startupOutput        []byte        // printed before the shell was ready; explains a failed startup
 	processWaited        chan struct{} // closed immediately after cmd.Wait returns
 	processSignalMu      sync.Mutex    // serializes process-group signals with the pre-reap barrier
 	processExited        bool          // set before Linux can reap and reuse the numeric PID/PGID
@@ -154,6 +155,10 @@ const isolatedSessionStartupTimeout = 10 * time.Second
 // interruptTrapScript makes the session shell survive the SIGINT that cancels
 // a run, which then ends only the running command.
 const interruptTrapScript = "trap : INT\n"
+
+// shellReadyMarker is what a new session shell prints once its interrupt trap
+// is set.
+const shellReadyMarker = "__EXECD_ISOLATED_SHELL_READY__"
 
 const (
 	// Startup evidence bounds: bwrap's stderr is merged into the session
@@ -261,7 +266,7 @@ func (s *isolatedSession) start() error {
 	}
 	s.lifecycle = lifecycle
 
-	stdinR, stdinW, err := newShellStdinPipe()
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		closeCommandExtraFiles(cmd)
 		return s.failStartup(err)
@@ -354,26 +359,14 @@ func (s *isolatedSession) start() error {
 		return s.failStartup(err)
 	}
 
-	// Brief startup check — if bwrap fails immediately (bad capabilities,
-	// missing binary inside namespace, lifecycle trust loss, etc.) we detect it
-	// here instead of returning a terminal session to the caller.
-	startupTimer := time.NewTimer(100 * time.Millisecond)
-	select {
-	case <-s.processWaited:
-		if !startupTimer.Stop() {
-			<-startupTimer.C
+	if err := s.waitForShell(stdoutR); err != nil {
+		if terminalErr := s.startupTerminalError(lifecycle); terminalErr != nil {
+			err = terminalErr
 		}
-		return s.failStartup(fmt.Errorf("bwrap process exited immediately after start"))
-	case <-lifecycle.DrainDone():
-		if !startupTimer.Stop() {
-			<-startupTimer.C
-		}
-		return s.failStartup(lifecycleStartupErrorAfterDrain(lifecycle))
-	case <-startupTimer.C:
+		return s.failStartup(err)
 	}
-	// DrainDone can close concurrently with the timer. Recheck it before
-	// publishing the session so the random select winner cannot turn a
-	// lifecycle failure into a successful Create.
+	// The lifecycle can fail while the shell starts. Recheck it before
+	// publishing the session, so that failure cannot become a successful Create.
 	if err := s.startupTerminalError(lifecycle); err != nil {
 		return s.failStartup(err)
 	}
@@ -381,20 +374,37 @@ func (s *isolatedSession) start() error {
 	return nil
 }
 
-// newShellStdinPipe returns the session shell's stdin with the interrupt trap
-// already queued, so that cancelling the first run does not kill a shell that
-// has not read that run's script yet.
-func newShellStdinPipe() (*os.File, *os.File, error) {
-	r, w, err := os.Pipe()
+// waitForShell installs the interrupt trap in the new shell and waits until the
+// shell confirms it, so that cancelling the first run cannot kill the shell. A
+// bwrap or shell that fails to start ends the output before that.
+func (s *isolatedSession) waitForShell(stdout *os.File) error {
+	if _, err := io.WriteString(s.stdin, interruptTrapScript+"echo "+shellReadyMarker+"\n"); err != nil {
+		return fmt.Errorf("write to isolated session shell: %w", err)
+	}
+	if err := stdout.SetReadDeadline(time.Now().Add(isolatedSessionStartupTimeout)); err != nil {
+		return fmt.Errorf("set isolated session startup deadline: %w", err)
+	}
+	defer func() { _ = stdout.SetReadDeadline(time.Time{}) }()
+
+	ready := false
+	err := scanOutputLines(stdout, func(line string, _ bool) bool {
+		if strings.HasSuffix(line, shellReadyMarker) {
+			ready = true
+			return false
+		}
+		s.startupOutput = append(s.startupOutput, line+"\n"...)
+		return true
+	})
 	if err != nil {
-		return nil, nil, err
+		return fmt.Errorf("wait for isolated session shell: %w", err)
 	}
-	if _, err := w.WriteString(interruptTrapScript); err != nil {
-		_ = r.Close()
-		_ = w.Close()
-		return nil, nil, fmt.Errorf("queue interrupt trap: %w", err)
+	if !ready {
+		return errors.New("bwrap process exited immediately after start")
 	}
-	return r, w, nil
+	if len(s.startupOutput) > 0 {
+		log.Warn("isolated session %s: output during startup: %s", s.id, s.startupOutput)
+	}
+	return nil
 }
 
 func (s *isolatedSession) prepareStartupIdentity(
@@ -798,7 +808,7 @@ func (s *isolatedSession) readStartupStderrTail() string {
 	if err := file.SetReadDeadline(time.Now().Add(startupStderrReadTimeout)); err != nil {
 		return ""
 	}
-	var collected []byte
+	collected := s.startupOutput
 	buf := make([]byte, 512)
 	for {
 		n, err := file.Read(buf)
