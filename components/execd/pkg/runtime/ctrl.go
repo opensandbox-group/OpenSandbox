@@ -25,6 +25,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 )
 
@@ -41,6 +42,7 @@ var kernelWaitingBackoff = wait.Backoff{
 type Controller struct {
 	baseURL                 string
 	token                   string
+	outputDir               string
 	jupyterRuntimeRoot      string
 	jupyterRuntimeUID       *int
 	mu                      sync.RWMutex
@@ -107,8 +109,9 @@ type commandKernel struct {
 
 func NewController(baseURL, token string) *Controller {
 	return &Controller{
-		baseURL: baseURL,
-		token:   token,
+		baseURL:   baseURL,
+		token:     token,
+		outputDir: flag.CommandOutputDir,
 	}
 }
 

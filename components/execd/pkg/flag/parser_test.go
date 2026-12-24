@@ -17,6 +17,7 @@ package flag
 import (
 	"flag"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -202,6 +203,36 @@ func TestInitFlagsInitAuthFromEnvAndCLI(t *testing.T) {
 		t.Setenv(initAuthEnv, "notabool")
 		require.Panics(t, InitFlags)
 	})
+}
+
+func TestInitFlagsCommandOutputDir(t *testing.T) {
+	envDir, cliDir := t.TempDir(), t.TempDir()
+	for _, tc := range []struct {
+		name, env, want string
+		args            []string
+		wantPanic       bool
+	}{
+		{name: "default"},
+		{name: "env", env: envDir + string(filepath.Separator), want: envDir},
+		{name: "cli overrides env", env: envDir, args: []string{"--command-output-dir", cliDir}, want: cliDir},
+		{name: "relative path", env: "relative", wantPanic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousArgs, previousFlags, previousDir := os.Args, flag.CommandLine, CommandOutputDir
+			t.Cleanup(func() {
+				os.Args, flag.CommandLine, CommandOutputDir = previousArgs, previousFlags, previousDir
+			})
+			flag.CommandLine = flag.NewFlagSet(previousArgs[0], flag.ContinueOnError)
+			os.Args = append([]string{previousArgs[0]}, tc.args...)
+			t.Setenv(commandOutputDirEnv, tc.env)
+			if tc.wantPanic {
+				require.Panics(t, InitFlags)
+				return
+			}
+			InitFlags()
+			require.Equal(t, tc.want, CommandOutputDir)
+		})
+	}
 }
 
 func TestInitFlagsWatchSettings(t *testing.T) {
