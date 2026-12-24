@@ -408,16 +408,24 @@ func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleCli
 	return sb, nil
 }
 
+// validateReadyOptions rejects more than one optional ReadyOptions value.
+func validateReadyOptions(opts []ReadyOptions) error {
+	if len(opts) > 1 {
+		return &InvalidArgumentError{
+			Field:   "opts",
+			Message: "at most one ReadyOptions is supported",
+		}
+	}
+	return nil
+}
+
 // ConnectSandbox connects to an existing sandbox by ID.
 func ConnectSandbox(ctx context.Context, config ConnectionConfig, sandboxID string, opts ...ReadyOptions) (*Sandbox, error) {
 	if sandboxID == "" {
 		return nil, &InvalidArgumentError{Field: "sandboxID", Message: "sandbox ID is required"}
 	}
-	if len(opts) > 1 {
-		return nil, &InvalidArgumentError{
-			Field:   "opts",
-			Message: "at most one ReadyOptions is supported",
-		}
+	if err := validateReadyOptions(opts); err != nil {
+		return nil, err
 	}
 
 	lc := config.lifecycleClient()
@@ -485,6 +493,9 @@ func (s *Sandbox) waitForExecd(ctx context.Context, deadline time.Time, timeout,
 
 // ResumeSandbox resumes a paused sandbox and reconnects to it.
 func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID string, opts ...ReadyOptions) (*Sandbox, error) {
+	if err := validateReadyOptions(opts); err != nil {
+		return nil, err
+	}
 	lc := config.lifecycleClient()
 	if err := lc.ResumeSandbox(ctx, sandboxID); err != nil {
 		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
@@ -495,6 +506,9 @@ func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID strin
 // ResumeSandboxWithTimeout resumes a Fast Sandbox with a new lifetime in seconds.
 // The lifetime is independent of the readiness budget in opts.
 func ResumeSandboxWithTimeout(ctx context.Context, config ConnectionConfig, sandboxID string, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	if err := validateReadyOptions(opts); err != nil {
+		return nil, err
+	}
 	if err := config.lifecycleClient().ResumeSandboxWithTimeout(ctx, sandboxID, timeoutSeconds); err != nil {
 		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
 	}

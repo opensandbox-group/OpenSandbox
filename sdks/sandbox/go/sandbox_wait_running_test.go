@@ -141,6 +141,67 @@ func TestConnectSandbox_MultipleReadyOptionsReturnsError(t *testing.T) {
 	require.Equal(t, "opts", argErr.Field)
 }
 
+func TestResumeHelpers_MultipleReadyOptionsReturnError(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+
+	config := ConnectionConfig{Domain: srv.URL}
+	sb := &Sandbox{id: "sbx-1", config: &config}
+	opts := []ReadyOptions{
+		{Timeout: time.Second},
+		{Timeout: 2 * time.Second},
+	}
+
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "ResumeSandbox",
+			call: func() error {
+				_, err := ResumeSandbox(context.Background(), config, "sbx-1", opts...)
+				return err
+			},
+		},
+		{
+			name: "ResumeSandboxWithTimeout",
+			call: func() error {
+				_, err := ResumeSandboxWithTimeout(context.Background(), config, "sbx-1", 30, opts...)
+				return err
+			},
+		},
+		{
+			name: "Sandbox.Resume",
+			call: func() error {
+				_, err := sb.Resume(context.Background(), opts...)
+				return err
+			},
+		},
+		{
+			name: "Sandbox.ResumeWithTimeout",
+			call: func() error {
+				_, err := sb.ResumeWithTimeout(context.Background(), 30, opts...)
+				return err
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.call()
+			require.Error(t, err)
+
+			var argErr *InvalidArgumentError
+			require.ErrorAs(t, err, &argErr)
+			require.Equal(t, "opts", argErr.Field)
+			require.Equal(t, int32(0), calls.Load(), "validation must happen before any request")
+		})
+	}
+}
+
 func TestWaitUntilReady_RespectsContextCancellationDuringBackoff(t *testing.T) {
 	sb := &Sandbox{id: "sbx-ready-cancel"}
 
