@@ -36,7 +36,7 @@ tags:
   - name: Health
     description: Server health check and status monitoring
   - name: Lifecycle
-    description: Lifecycle hook status
+    description: Lifecycle hook status, transition triggers, and config updates
   - name: CodeInterpreting
     description: Code execution and context management
   - name: Command
@@ -87,6 +87,83 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LifecycleStatus"
+
+  /v1/lifecycle/run:
+    post:
+      summary: Run a transition hook
+      description: |
+        Runs the hook that the sandbox's lifecycle config holds for `event` and
+        waits for it to finish. The lifecycle server calls this before a pause
+        (`prePause`) and after a resume (`postResume`). Only these two events
+        can be triggered: `preStart`, `preTerminate`, and `periodic` run without
+        a request.
+
+        The request names the event only. The command comes from the config
+        that execd validated for the current sandbox: the one delivered at
+        startup or by the latest `POST /v1/lifecycle/config`.
+
+        The hook's output also goes to the execd logs. `stdout` and `stderr`
+        hold at most the last 4 KiB of each.
+      operationId: runLifecycleHook
+      tags:
+        - Lifecycle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LifecycleRunRequest"
+      responses:
+        "200":
+          description: |
+            Outcome of the hook. `executed` is `false` with the reason
+            `not_configured` when the config has no hook for the event. A hook
+            that ran and failed is `executed` with a non-zero `exitCode`. A
+            hook that could not be started is `executed` without `exitCode` and
+            with `error`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LifecycleRunResult"
+        "504":
+          description: The hook did not finish within its `timeoutSeconds` and was killed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LifecycleRunResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /v1/lifecycle/config:
+    post:
+      summary: Replace the lifecycle config
+      description: |
+        Replaces the whole lifecycle config of the sandbox, so a hook that is
+        omitted is removed. `preStart` takes effect the next time the container
+        starts, and `periodic` hooks are rescheduled from the new config.
+
+        The config is saved before it takes effect, so it survives an execd
+        restart. Nothing changes when it cannot be saved.
+      operationId: replaceLifecycleConfig
+      tags:
+        - Lifecycle
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LifecycleConfig"
+      responses:
+        "200":
+          description: The config is saved and in effect
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "500":
+          description: The config could not be saved; the previous config stays in effect
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /code/contexts:
     get:
@@ -3719,6 +3796,131 @@ components:
             `running` while the `preStart` hook runs, then `succeeded` or `failed`.
             Without a `preStart` hook, startup goes from `pending` to `succeeded`.
           example: succeeded
+
+    LifecycleRunRequest:
+      type: object
+      required:
+        - event
+      properties:
+        event:
+          type: string
+          enum: [prePause, postResume]
+          description: Transition to run the hook for
+          example: prePause
+
+    LifecycleRunResult:
+      type: object
+      required:
+        - executed
+        - durationMs
+      properties:
+        executed:
+          type: boolean
+          description: |
+            `false` only when there was no hook to run or the run timed out.
+            A hook that ran and failed is `true`.
+          example: true
+        reason:
+          type: string
+          enum: [not_configured, hook_timeout]
+          description: Why nothing ran; present only when `executed` is `false`
+          example: not_configured
+        exitCode:
+          type: integer
+          description: |
+            Exit code of the hook. Omitted when there is none because the command
+            could not be started or was killed.
+          example: 0
+        error:
+          type: string
+          description: Why the command could not run to an exit code
+        stdout:
+          type: string
+          description: Last 4 KiB the hook wrote to stdout
+        stderr:
+          type: string
+          description: Last 4 KiB the hook wrote to stderr
+        durationMs:
+          type: integer
+          format: int64
+          description: Wall time of the run, including one that timed out
+          example: 412
+
+    LifecycleConfig:
+      type: object
+      description: Lifecycle config of the sandbox; an omitted hook is not configured
+      properties:
+        version:
+          type: integer
+          description: Config version; the current version when omitted
+          example: 1
+        preStart:
+          allOf:
+            - $ref: "#/components/schemas/LifecycleHook"
+          description: Runs before the entrypoint on every container start
+        prePause:
+          allOf:
+            - $ref: "#/components/schemas/LifecycleHook"
+          description: Runs when the lifecycle server triggers it before a pause
+        postResume:
+          allOf:
+            - $ref: "#/components/schemas/LifecycleHook"
+          description: Runs when the lifecycle server triggers it after a resume
+        preTerminate:
+          allOf:
+            - $ref: "#/components/schemas/LifecycleHook"
+          description: Termination hook. execd keeps it with the config and does not run it in this version
+        periodic:
+          type: array
+          items:
+            $ref: "#/components/schemas/PeriodicLifecycleHook"
+          description: Hooks that run on a schedule while the sandbox runs
+
+    LifecycleHook:
+      type: object
+      required:
+        - command
+      properties:
+        command:
+          type: array
+          minItems: 1
+          items:
+            type: string
+          description: Command and arguments, run directly without a shell
+          example: ["/opt/hooks/pre-pause.sh"]
+        timeoutSeconds:
+          type: integer
+          minimum: 0
+          description: Maximum run time; 60 seconds when omitted
+          example: 30
+
+    PeriodicLifecycleHook:
+      type: object
+      required:
+        - name
+        - schedule
+        - command
+      properties:
+        name:
+          type: string
+          description: Unique name of the hook within the sandbox
+          example: checkpoint
+        schedule:
+          type: string
+          description: 5-field cron expression or a descriptor such as `@every 30s`
+          example: "*/5 * * * *"
+        command:
+          type: array
+          minItems: 1
+          items:
+            type: string
+          description: Command and arguments, run directly without a shell
+          example: ["/opt/hooks/checkpoint.sh"]
+        timeoutSeconds:
+          type: integer
+          minimum: 0
+          description: Maximum run time per run; 60 seconds when omitted
+          example: 60
 
     LifecycleHookStatus:
       type: object

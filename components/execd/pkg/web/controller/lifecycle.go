@@ -15,12 +15,17 @@
 package controller
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
+	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
+
+const lifecycleUnavailable = "lifecycle management is not available"
 
 // LifecycleStatusHandler implements GET /v1/lifecycle/status.
 func LifecycleStatusHandler(ctx *gin.Context) {
@@ -31,4 +36,69 @@ func LifecycleStatusHandler(ctx *gin.Context) {
 		return
 	}
 	c.RespondSuccess(manager.LifecycleStatus())
+}
+
+// LifecycleRunHandler implements POST /v1/lifecycle/run. It runs the hook that
+// the effective lifecycle config holds for the event and waits for its outcome.
+func LifecycleRunHandler(ctx *gin.Context) {
+	c := newBasicController(ctx)
+	manager := GetRuntimeInitManager()
+	if manager == nil {
+		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, lifecycleUnavailable)
+		return
+	}
+	var req model.LifecycleRunRequest
+	if err := c.bindJSON(&req); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "invalid lifecycle run request: "+err.Error())
+		return
+	}
+	if !lifecycle.Triggerable(req.Event) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "event must be prePause or postResume")
+		return
+	}
+	hook, ok := manager.LifecycleConfig().HookFor(req.Event)
+	if !ok {
+		c.RespondSuccess(lifecycle.RunResult{Reason: lifecycle.ReasonNotConfigured})
+		return
+	}
+
+	log.Info("lifecycle: %s hook started", req.Event)
+	result := lifecycle.RunHookReported(context.Background(), hook)
+	switch {
+	case result.Reason == lifecycle.ReasonHookTimeout:
+		log.Warn("lifecycle: %s hook timed out duration=%dms", req.Event, result.DurationMs)
+	case result.ExitCode != nil && *result.ExitCode == 0:
+		log.Info("lifecycle: %s hook completed duration=%dms", req.Event, result.DurationMs)
+	case result.ExitCode != nil:
+		log.Warn("lifecycle: %s hook failed exit_code=%d duration=%dms", req.Event, *result.ExitCode, result.DurationMs)
+	default:
+		log.Warn("lifecycle: %s hook could not run duration=%dms: %s", req.Event, result.DurationMs, result.Error)
+	}
+
+	status := http.StatusOK
+	if result.Reason == lifecycle.ReasonHookTimeout {
+		status = http.StatusGatewayTimeout
+	}
+	c.ctx.JSON(status, result)
+}
+
+// LifecycleConfigHandler implements POST /v1/lifecycle/config.
+func LifecycleConfigHandler(ctx *gin.Context) {
+	c := newBasicController(ctx)
+	manager := GetRuntimeInitManager()
+	if manager == nil {
+		c.RespondError(http.StatusServiceUnavailable, model.ErrorCodeServiceUnavailable, lifecycleUnavailable)
+		return
+	}
+	var cfg lifecycle.Config
+	if err := c.bindJSON(&cfg); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "invalid lifecycle config: "+err.Error())
+		return
+	}
+	code, status, err := manager.ApplyLifecycleConfig(&cfg)
+	if err != nil {
+		c.RespondError(status, code, err.Error())
+		return
+	}
+	c.RespondSuccess(nil)
 }

@@ -1,0 +1,124 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package lifecycle
+
+import (
+	"context"
+	"time"
+)
+
+// Events that POST /v1/lifecycle/run serves.
+const (
+	EventPrePause   = "prePause"
+	EventPostResume = "postResume"
+)
+
+// Reasons reported together with Executed=false.
+const (
+	ReasonNotConfigured = "not_configured"
+	ReasonHookTimeout   = "hook_timeout"
+)
+
+const (
+	// maxReportedHookOutput bounds the stdout and the stderr a run reports.
+	maxReportedHookOutput = 4 * 1024
+	// hookPipeCloseGrace bounds the wait for an output pipe that a descendant of
+	// an exited hook keeps open.
+	hookPipeCloseGrace = time.Second
+)
+
+// RunResult is the POST /v1/lifecycle/run response.
+type RunResult struct {
+	// Executed is false only when there was nothing to run or the run timed out.
+	// A hook that ran and failed, or could not be started, is Executed with its
+	// outcome in the other fields.
+	Executed bool   `json:"executed"`
+	Reason   string `json:"reason,omitempty"`
+	// ExitCode is nil when the run has none: the command could not be started or
+	// was killed.
+	ExitCode   *int   `json:"exitCode,omitempty"`
+	Error      string `json:"error,omitempty"`
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+	DurationMs int64  `json:"durationMs"`
+}
+
+// Triggerable reports whether POST /v1/lifecycle/run serves event.
+func Triggerable(event string) bool {
+	return event == EventPrePause || event == EventPostResume
+}
+
+// HookFor returns the hook configured for a triggerable event, and whether
+// there is one.
+func (c *Config) HookFor(event string) (Hook, bool) {
+	if c == nil || !Triggerable(event) {
+		return Hook{}, false
+	}
+	var hook *Hook
+	if event == EventPrePause {
+		hook = c.PrePause
+	} else {
+		hook = c.PostResume
+	}
+	if hook == nil {
+		return Hook{}, false
+	}
+	return *hook, true
+}
+
+// RunHookReported runs a hook that the server triggered and reports its
+// outcome with the tail of its output. The hook keeps writing to execd's own
+// stdout and stderr, like the hooks execd runs on its own.
+func RunHookReported(parent context.Context, hook Hook) RunResult {
+	stdout := &outputTail{limit: maxReportedHookOutput}
+	stderr := &outputTail{limit: maxReportedHookOutput}
+	result := runHook(parent, hook, stdout, stderr)
+	reported := RunResult{
+		Executed:   true,
+		DurationMs: result.Duration.Milliseconds(),
+		Stdout:     string(stdout.buf),
+		Stderr:     string(stderr.buf),
+	}
+	if result.TimedOut {
+		reported.Executed = false
+		reported.Reason = ReasonHookTimeout
+	}
+	if result.ExitCode >= 0 {
+		reported.ExitCode = &result.ExitCode
+	}
+	if result.ExitCode < 0 && result.Err != nil {
+		reported.Error = result.Err.Error()
+	}
+	return reported
+}
+
+// outputTail keeps the last limit bytes written to it.
+type outputTail struct {
+	limit int
+	buf   []byte
+}
+
+func (t *outputTail) Write(p []byte) (int, error) {
+	if len(p) >= t.limit {
+		t.buf = append(t.buf[:0], p[len(p)-t.limit:]...)
+		return len(p), nil
+	}
+	excess := len(t.buf) + len(p) - t.limit
+	if excess > 0 {
+		t.buf = append(t.buf[:0], t.buf[excess:]...)
+	}
+	t.buf = append(t.buf, p...)
+	return len(p), nil
+}

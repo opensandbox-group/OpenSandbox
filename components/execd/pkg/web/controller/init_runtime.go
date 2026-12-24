@@ -103,6 +103,11 @@ type RuntimeInitManager struct {
 	// as preStart runs, so the lifecycle status stays available meanwhile.
 	startup  *lifecycle.Startup
 	periodic atomic.Pointer[lifecycle.PeriodicManager]
+
+	// config is the effective lifecycle config: the one this process validated
+	// for the current allocation, or the latest POST /v1/lifecycle/config.
+	// Triggered hooks are resolved from it without taking mu.
+	config atomic.Pointer[lifecycle.Config]
 }
 
 var runtimeInitManager atomic.Pointer[RuntimeInitManager]
@@ -111,6 +116,7 @@ var runtimeInitManager atomic.Pointer[RuntimeInitManager]
 // main after the runtime collaborators are constructed.
 func InitRuntimeInitManager(cfg *RuntimeInitConfig) *RuntimeInitManager {
 	manager := &RuntimeInitManager{cfg: *cfg, startup: lifecycle.NewStartup()}
+	manager.config.Store(cfg.TemplateLifecycle)
 	runtimeInitManager.Store(manager)
 	return manager
 }
@@ -143,6 +149,36 @@ func (m *RuntimeInitManager) LifecycleStatus() lifecycle.Status {
 	status := m.startup.Status()
 	status.Periodic = m.periodic.Load().Status()
 	return status
+}
+
+// LifecycleConfig returns the config that a triggered hook is resolved from.
+func (m *RuntimeInitManager) LifecycleConfig() *lifecycle.Config {
+	return m.config.Load()
+}
+
+// ApplyLifecycleConfig makes cfg the effective lifecycle config, replacing
+// every hook. The config is persisted first: a later /internal/init that
+// omits the lifecycle, and execd after a restart, must find the same hooks.
+func (m *RuntimeInitManager) ApplyLifecycleConfig(cfg *lifecycle.Config) (model.ErrorCode, int, error) {
+	if err := lifecycle.ValidateConfig(cfg); err != nil {
+		return model.ErrorCodeInvalidRequest, http.StatusBadRequest, fmt.Errorf("invalid lifecycle config: %w", err)
+	}
+	if err := lifecycle.PersistConfig(cfg); err != nil {
+		return model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("persist lifecycle config: %w", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopPeriodicLocked()
+	m.cfg.TemplateLifecycle = cfg
+	m.config.Store(cfg)
+	periodicManager, err := lifecycle.StartPeriodic(cfg)
+	if err != nil {
+		log.Error("lifecycle config: periodic hooks disabled: %v", err)
+		periodicManager = nil
+	}
+	m.periodic.Store(periodicManager)
+	return "", http.StatusOK, nil
 }
 
 // StopPeriodic stops the active periodic manager (process shutdown).
@@ -342,6 +378,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		warnings = append(warnings, "periodic hooks failed to start")
 	}
 	m.periodic.Store(periodicManager)
+	m.config.Store(lifecycleCfg)
 
 	// 4. Entrypoint policy. Default keep: never start or restart the user
 	// entrypoint (a running one is adopted as-is). restart — init mode only
@@ -420,6 +457,9 @@ func (m *RuntimeInitManager) applyPreservingRuntimeLocked(
 func (m *RuntimeInitManager) resetGenerationWorkloadsLocked(policy string) []string {
 	var warnings []string
 	m.stopPeriodicLocked()
+	// The previous allocation's hooks must not be triggerable while the next
+	// one starts.
+	m.config.Store(nil)
 	if m.cfg.Ctrl != nil {
 		m.cfg.Ctrl.Reset()
 	}

@@ -63,13 +63,20 @@ from .isolated_session_summary_status import IsolatedSessionSummaryStatus
 from .isolated_upload_file_body import IsolatedUploadFileBody
 from .isolated_workspace_spec import IsolatedWorkspaceSpec
 from .isolated_workspace_spec_mode import IsolatedWorkspaceSpecMode
+from .lifecycle_config import LifecycleConfig
+from .lifecycle_hook import LifecycleHook
 from .lifecycle_hook_status import LifecycleHookStatus
+from .lifecycle_run_request import LifecycleRunRequest
+from .lifecycle_run_request_event import LifecycleRunRequestEvent
+from .lifecycle_run_result import LifecycleRunResult
+from .lifecycle_run_result_reason import LifecycleRunResultReason
 from .lifecycle_startup_status import LifecycleStartupStatus
 from .lifecycle_startup_status_state import LifecycleStartupStatusState
 from .lifecycle_status import LifecycleStatus
 from .list_isolated_sessions_response import ListIsolatedSessionsResponse
 from .make_dirs_body import MakeDirsBody
 from .metrics import Metrics
+from .periodic_lifecycle_hook import PeriodicLifecycleHook
 from .periodic_lifecycle_hook_status import PeriodicLifecycleHookStatus
 from .permission import Permission
 from .rename_file_item import RenameFileItem
@@ -139,13 +146,20 @@ __all__ = (
     "IsolatedUploadFileBody",
     "IsolatedWorkspaceSpec",
     "IsolatedWorkspaceSpecMode",
+    "LifecycleConfig",
+    "LifecycleHook",
     "LifecycleHookStatus",
+    "LifecycleRunRequest",
+    "LifecycleRunRequestEvent",
+    "LifecycleRunResult",
+    "LifecycleRunResultReason",
     "LifecycleStartupStatus",
     "LifecycleStartupStatusState",
     "LifecycleStatus",
     "ListIsolatedSessionsResponse",
     "MakeDirsBody",
     "Metrics",
+    "PeriodicLifecycleHook",
     "PeriodicLifecycleHookStatus",
     "Permission",
     "RenameFileItem",

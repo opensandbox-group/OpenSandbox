@@ -74,6 +74,62 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/lifecycle/run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run a transition hook
+         * @description Runs the hook that the sandbox's lifecycle config holds for `event` and
+         *     waits for it to finish. The lifecycle server calls this before a pause
+         *     (`prePause`) and after a resume (`postResume`). Only these two events
+         *     can be triggered: `preStart`, `preTerminate`, and `periodic` run without
+         *     a request.
+         *
+         *     The request names the event only. The command comes from the config
+         *     that execd validated for the current sandbox: the one delivered at
+         *     startup or by the latest `POST /v1/lifecycle/config`.
+         *
+         *     The hook's output also goes to the execd logs. `stdout` and `stderr`
+         *     hold at most the last 4 KiB of each.
+         */
+        post: operations["runLifecycleHook"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/lifecycle/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replace the lifecycle config
+         * @description Replaces the whole lifecycle config of the sandbox, so a hook that is
+         *     omitted is removed. `preStart` takes effect the next time the container
+         *     starts, and `periodic` hooks are rescheduled from the new config.
+         *
+         *     The config is saved before it takes effect, so it survives an execd
+         *     restart. Nothing changes when it cannot be saved.
+         */
+        post: operations["replaceLifecycleConfig"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/code/contexts": {
         parameters: {
             query?: never;
@@ -2045,6 +2101,102 @@ export interface components {
              */
             state: "pending" | "running" | "succeeded" | "failed";
         };
+        LifecycleRunRequest: {
+            /**
+             * @description Transition to run the hook for
+             * @example prePause
+             * @enum {string}
+             */
+            event: "prePause" | "postResume";
+        };
+        LifecycleRunResult: {
+            /**
+             * @description `false` only when there was no hook to run or the run timed out.
+             *     A hook that ran and failed is `true`.
+             * @example true
+             */
+            executed: boolean;
+            /**
+             * @description Why nothing ran; present only when `executed` is `false`
+             * @example not_configured
+             * @enum {string}
+             */
+            reason?: "not_configured" | "hook_timeout";
+            /**
+             * @description Exit code of the hook. Omitted when there is none because the command
+             *     could not be started or was killed.
+             * @example 0
+             */
+            exitCode?: number;
+            /** @description Why the command could not run to an exit code */
+            error?: string;
+            /** @description Last 4 KiB the hook wrote to stdout */
+            stdout?: string;
+            /** @description Last 4 KiB the hook wrote to stderr */
+            stderr?: string;
+            /**
+             * Format: int64
+             * @description Wall time of the run, including one that timed out
+             * @example 412
+             */
+            durationMs: number;
+        };
+        /** @description Lifecycle config of the sandbox; an omitted hook is not configured */
+        LifecycleConfig: {
+            /**
+             * @description Config version; the current version when omitted
+             * @example 1
+             */
+            version?: number;
+            /** @description Runs before the entrypoint on every container start */
+            preStart?: components["schemas"]["LifecycleHook"];
+            /** @description Runs when the lifecycle server triggers it before a pause */
+            prePause?: components["schemas"]["LifecycleHook"];
+            /** @description Runs when the lifecycle server triggers it after a resume */
+            postResume?: components["schemas"]["LifecycleHook"];
+            /** @description Termination hook. execd keeps it with the config and does not run it in this version */
+            preTerminate?: components["schemas"]["LifecycleHook"];
+            /** @description Hooks that run on a schedule while the sandbox runs */
+            periodic?: components["schemas"]["PeriodicLifecycleHook"][];
+        };
+        LifecycleHook: {
+            /**
+             * @description Command and arguments, run directly without a shell
+             * @example [
+             *       "/opt/hooks/pre-pause.sh"
+             *     ]
+             */
+            command: string[];
+            /**
+             * @description Maximum run time; 60 seconds when omitted
+             * @example 30
+             */
+            timeoutSeconds?: number;
+        };
+        PeriodicLifecycleHook: {
+            /**
+             * @description Unique name of the hook within the sandbox
+             * @example checkpoint
+             */
+            name: string;
+            /**
+             * @description 5-field cron expression or a descriptor such as `@every 30s`
+             * @example *\/5 * * * *
+             */
+            schedule: string;
+            /**
+             * @description Command and arguments, run directly without a shell
+             * @example [
+             *       "/opt/hooks/checkpoint.sh"
+             *     ]
+             */
+            command: string[];
+            /**
+             * @description Maximum run time per run; 60 seconds when omitted
+             * @example 60
+             */
+            timeoutSeconds?: number;
+        };
         /** @description Most recent finished run of a hook; omitted for `preStart` until it has finished */
         LifecycleHookStatus: {
             /**
@@ -2245,6 +2397,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LifecycleStatus"];
+                };
+            };
+        };
+    };
+    runLifecycleHook: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LifecycleRunRequest"];
+            };
+        };
+        responses: {
+            /**
+             * @description Outcome of the hook. `executed` is `false` with the reason
+             *     `not_configured` when the config has no hook for the event. A hook
+             *     that ran and failed is `executed` with a non-zero `exitCode`. A
+             *     hook that could not be started is `executed` without `exitCode` and
+             *     with `error`.
+             */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifecycleRunResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description The hook did not finish within its `timeoutSeconds` and was killed */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifecycleRunResult"];
+                };
+            };
+        };
+    };
+    replaceLifecycleConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LifecycleConfig"];
+            };
+        };
+        responses: {
+            /** @description The config is saved and in effect */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            /** @description The config could not be saved; the previous config stays in effect */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
   - "@peijianping"
 creation-date: 2026-08-17
-last-updated: 2026-12-22
+last-updated: 2026-12-25
 status: implementing
 ---
 
@@ -237,6 +237,7 @@ Design notes:
 - `preTerminate` has **no endpoint** — execd runs it in a SIGTERM handler (§6).
 - Periodic scheduling is a `robfig/cron/v3` ticker inside execd (5-field cron + descriptors, container-local timezone), started from the injected env and replaced live by `POST /v1/lifecycle/config`. One in-flight run per `name`; Docker pause freezes the ticker naturally; K8s resume reconstructs it from the provider-injected or persisted effective config.
 - `prePause` does not wait for in-flight periodic runs — the final flush is `prePause`'s own responsibility.
+- As implemented, `run` reports `executed: false` with the reason `not_configured` or `hook_timeout`, and a hook that ran and failed as `executed: true` with its `exitCode`. It resolves the event against the config that execd validated for the current allocation, so there is no state in which the config is unavailable and `config_unavailable` is not reported. The response also carries `error` for a hook that could not be started and the last 4 KiB of `stdout` and `stderr`. `config` saves the new config before it takes effect, and nothing changes when it cannot be saved.
 
 ### 5. Orchestrated Transitions
 
@@ -326,7 +327,7 @@ Properties:
 1. execd: config persistence plus execd-owned `preStart` and `periodic`; tests and execd image release.
 2. `specs/sandbox-lifecycle.yml`: additive `CreateSandboxRequest.lifecycle` with `preStart` and `periodic`; regenerate SDKs and add server create-time transport.
 3. execd: read-only `GET /v1/lifecycle/status` with the startup state and the `preStart`/`periodic` results.
-4. Future phase: `run`/`config` endpoints, PATCH, and the remaining transition hooks after their deferred persistence/failure semantics are resolved.
+4. In progress: `POST /v1/lifecycle/run` and `POST /v1/lifecycle/config` are implemented in execd. The signal-driven `preTerminate`, PATCH, and the orchestration of the transition hooks follow once their deferred persistence/failure semantics are resolved.
 5. Docker and K8s provider orchestration, grace-period wiring, and transition E2E coverage.
 6. Pool-mode parity via per-sandbox `spec.taskTemplate` injection (R11), with `preTerminate` gated on `execd_run_as_init` until another explicit TERM route exists (R13).
 

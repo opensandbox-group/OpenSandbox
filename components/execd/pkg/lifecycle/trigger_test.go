@@ -1,0 +1,188 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package lifecycle
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func transitionConfig() *Config {
+	return &Config{
+		Version:      1,
+		PrePause:     &Hook{Command: []string{"sh", "-c", "echo pausing; exit 3"}, TimeoutSeconds: 30},
+		PostResume:   &Hook{Command: []string{"sh", "-c", "echo resumed >&2"}, TimeoutSeconds: 45},
+		PreTerminate: &Hook{Command: []string{"/opt/hooks/pre-terminate.sh"}, TimeoutSeconds: 20},
+	}
+}
+
+func TestDecodeConfigReadsTransitionHooks(t *testing.T) {
+	cfg, err := decodeConfig([]byte(`version = 1
+
+[prePause]
+command = ["sh", "-c", "sync"]
+timeout_seconds = 30
+
+[postResume]
+command = ["sh", "-c", "restore"]
+
+[preTerminate]
+command = ["/opt/hooks/pre-terminate.sh"]
+`))
+
+	require.NoError(t, err)
+	require.NotNil(t, cfg.PrePause)
+	assert.Equal(t, 30, cfg.PrePause.TimeoutSeconds)
+	require.NotNil(t, cfg.PostResume)
+	assert.Equal(t, []string{"sh", "-c", "restore"}, cfg.PostResume.Command)
+	require.NotNil(t, cfg.PreTerminate)
+	assert.Equal(t, []string{"/opt/hooks/pre-terminate.sh"}, cfg.PreTerminate.Command)
+}
+
+func TestDecodeConfigRejectsInvalidTransitionHooks(t *testing.T) {
+	for name, raw := range map[string]string{
+		"empty prePause command":   `{"prePause":{"command":[]}}`,
+		"blank postResume command": `{"postResume":{"command":[" "]}}`,
+		"negative preTerminate":    `{"preTerminate":{"command":["true"],"timeoutSeconds":-1}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeConfig([]byte(raw))
+
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestPersistConfigRoundTripsThroughLoadConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "lifecycle.toml")
+	t.Setenv(ConfigPathEnv, path)
+	t.Setenv(ConfigEnv, "")
+
+	require.NoError(t, PersistConfig(transitionConfig()))
+
+	cfg, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, transitionConfig(), cfg)
+}
+
+func TestPersistConfigFailsWithoutAWritablePath(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(parent, []byte("file"), 0o600))
+	t.Setenv(ConfigPathEnv, filepath.Join(parent, "lifecycle.toml"))
+
+	err := PersistConfig(transitionConfig())
+
+	require.ErrorContains(t, err, "create lifecycle config directory")
+}
+
+func TestHookForServesOnlyTriggerableEvents(t *testing.T) {
+	cfg := transitionConfig()
+
+	hook, ok := cfg.HookFor(EventPrePause)
+	require.True(t, ok)
+	assert.Equal(t, cfg.PrePause.Command, hook.Command)
+
+	hook, ok = cfg.HookFor(EventPostResume)
+	require.True(t, ok)
+	assert.Equal(t, cfg.PostResume.Command, hook.Command)
+
+	for _, event := range []string{"preStart", "preTerminate", "periodic", "", "PrePause"} {
+		_, ok := cfg.HookFor(event)
+		assert.False(t, ok, "event %q must not be triggerable", event)
+		assert.False(t, Triggerable(event), "event %q must not be triggerable", event)
+	}
+}
+
+func TestHookForReportsUnconfiguredHooks(t *testing.T) {
+	cfg := transitionConfig()
+	cfg.PostResume = nil
+
+	_, ok := cfg.HookFor(EventPostResume)
+	assert.False(t, ok, "a removed hook is not configured")
+
+	var missing *Config
+	_, ok = missing.HookFor(EventPrePause)
+	assert.False(t, ok, "no config means no hook")
+
+	_, ok = (&Config{}).HookFor(EventPrePause)
+	assert.False(t, ok, "an empty config means no hook")
+}
+
+func TestRunHookReportedReturnsExitCodeAndOutputTail(t *testing.T) {
+	result := RunHookReported(context.Background(), Hook{
+		Command: []string{"sh", "-c", "echo out; echo err >&2; exit 3"},
+	})
+
+	assert.True(t, result.Executed)
+	assert.Empty(t, result.Reason)
+	require.NotNil(t, result.ExitCode)
+	assert.Equal(t, 3, *result.ExitCode)
+	assert.Equal(t, "out\n", result.Stdout)
+	assert.Equal(t, "err\n", result.Stderr)
+	assert.Greater(t, result.DurationMs, int64(0))
+}
+
+func TestRunHookReportedBoundsTheOutputItReturns(t *testing.T) {
+	big := strings.Repeat("x", maxReportedHookOutput) + "tail"
+
+	result := RunHookReported(context.Background(), Hook{Command: []string{"printf", "%s", big}})
+
+	assert.Len(t, result.Stdout, maxReportedHookOutput)
+	assert.True(t, strings.HasSuffix(result.Stdout, "tail"))
+}
+
+func TestRunHookReportedReportsTimeout(t *testing.T) {
+	started := time.Now()
+	result := RunHookReported(context.Background(), Hook{
+		Command:        []string{"sh", "-c", "echo before; sleep 30"},
+		TimeoutSeconds: 1,
+	})
+
+	assert.False(t, result.Executed)
+	assert.Equal(t, ReasonHookTimeout, result.Reason)
+	assert.Nil(t, result.ExitCode)
+	assert.Equal(t, "before\n", result.Stdout, "output written before the timeout is reported")
+	assert.Less(t, time.Since(started), 20*time.Second)
+}
+
+func TestRunHookReportedReportsACommandThatCannotStart(t *testing.T) {
+	result := RunHookReported(context.Background(), Hook{
+		Command: []string{filepath.Join(t.TempDir(), "missing")},
+	})
+
+	assert.True(t, result.Executed)
+	assert.Nil(t, result.ExitCode)
+	assert.NotEmpty(t, result.Error)
+}
+
+func TestRunHookReportedDoesNotWaitForABackgroundWriter(t *testing.T) {
+	started := time.Now()
+	result := RunHookReported(context.Background(), Hook{
+		Command: []string{"sh", "-c", `(sleep 30) & echo done`},
+	})
+
+	require.NotNil(t, result.ExitCode)
+	assert.Equal(t, 0, *result.ExitCode, "the hook is done when its own process exits")
+	assert.Equal(t, "done\n", result.Stdout)
+	assert.Less(t, time.Since(started), 20*time.Second)
+}

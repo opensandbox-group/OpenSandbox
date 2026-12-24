@@ -43,9 +43,12 @@ const (
 // bootstrap.sh and execd. JSON is used for environment transport while the
 // persisted in-sandbox representation is TOML.
 type Config struct {
-	Version  int            `json:"version" toml:"version"`
-	PreStart *Hook          `json:"preStart,omitempty" toml:"preStart,omitempty"`
-	Periodic []PeriodicHook `json:"periodic,omitempty" toml:"periodic,omitempty"`
+	Version      int            `json:"version" toml:"version"`
+	PreStart     *Hook          `json:"preStart,omitempty" toml:"preStart,omitempty"`
+	PrePause     *Hook          `json:"prePause,omitempty" toml:"prePause,omitempty"`
+	PostResume   *Hook          `json:"postResume,omitempty" toml:"postResume,omitempty"`
+	PreTerminate *Hook          `json:"preTerminate,omitempty" toml:"preTerminate,omitempty"`
+	Periodic     []PeriodicHook `json:"periodic,omitempty" toml:"periodic,omitempty"`
 }
 
 type Hook struct {
@@ -89,14 +92,7 @@ func LoadConfig() (*Config, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decode %s: %w", ConfigEnv, err)
 		}
-		path, err := resolveConfigPath()
-		if err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, fmt.Errorf("create lifecycle config directory: %w", err)
-		}
-		if err := persistConfig(path, cfg); err != nil {
+		if err := PersistConfig(cfg); err != nil {
 			return nil, err
 		}
 		return cfg, nil
@@ -165,6 +161,20 @@ func (c *Config) validate() error {
 			return err
 		}
 	}
+	for _, transition := range []struct {
+		name string
+		hook *Hook
+	}{
+		{"prePause", c.PrePause},
+		{"postResume", c.PostResume},
+		{"preTerminate", c.PreTerminate},
+	} {
+		if transition.hook != nil {
+			if err := validateHook(transition.name, *transition.hook); err != nil {
+				return err
+			}
+		}
+	}
 	seen := make(map[string]struct{}, len(c.Periodic))
 	for index := range c.Periodic {
 		periodic := &c.Periodic[index]
@@ -227,6 +237,19 @@ func resolveConfigPath() (string, error) {
 		return "", fmt.Errorf("resolve lifecycle config home directory: %w", err)
 	}
 	return filepath.Join(home, ".execd", "lifecycle.toml"), nil
+}
+
+// PersistConfig atomically writes cfg to the in-sandbox config path, creating
+// its directory when needed.
+func PersistConfig(cfg *Config) error {
+	path, err := resolveConfigPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create lifecycle config directory: %w", err)
+	}
+	return persistConfig(path, cfg)
 }
 
 func persistConfig(path string, cfg *Config) error {

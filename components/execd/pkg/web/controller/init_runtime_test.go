@@ -1008,3 +1008,72 @@ type staticError struct{}
 func (staticError) Error() string { return "static error" }
 
 var errFakeEntrypoint = staticError{}
+
+func TestLifecycleConfigFollowsAllocations(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+
+	template := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template})
+	t.Cleanup(manager.StopPeriodic)
+	require.Same(t, template, manager.LifecycleConfig())
+
+	// An allocation that carries a lifecycle replaces the template's.
+	allocated := &lifecycle.Config{PostResume: &lifecycle.Hook{Command: []string{"true"}}}
+	req := validInitRequest()
+	req.Lifecycle = allocated
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, allocated, manager.LifecycleConfig())
+
+	// A failed one leaves no hook of the previous allocation to trigger.
+	req = validInitRequest()
+	req.Lifecycle = &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"sh", "-c", "exit 1"}}}
+	_, _, _, err = manager.Apply(req)
+	require.Error(t, err)
+	require.Nil(t, manager.LifecycleConfig())
+
+	// An omitted one returns to the template's.
+	_, _, status, err = manager.Apply(validInitRequest())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, template, manager.LifecycleConfig())
+
+	// A binding-only update keeps the runtime and therefore its config.
+	req = validInitRequest()
+	req.PreserveRuntimeState = true
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, template, manager.LifecycleConfig())
+}
+
+func TestApplyLifecycleConfigBecomesTheAllocationDefault(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	t.Setenv(lifecycle.ConfigPathEnv, filepath.Join(t.TempDir(), "lifecycle.toml"))
+	template := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template})
+	t.Cleanup(manager.StopPeriodic)
+	updated := &lifecycle.Config{
+		Periodic: []lifecycle.PeriodicHook{{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}}},
+	}
+
+	code, status, err := manager.ApplyLifecycleConfig(updated)
+
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+	require.Same(t, updated, manager.LifecycleConfig())
+	require.Len(t, getLifecycleStatus(t).Periodic, 1)
+
+	// A later allocation that omits the lifecycle starts from the updated config.
+	_, _, status, err = manager.Apply(validInitRequest())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, updated, manager.LifecycleConfig())
+	require.Len(t, getLifecycleStatus(t).Periodic, 1, "the allocation restarted the updated periodic hooks")
+}

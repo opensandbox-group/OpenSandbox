@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"time"
@@ -35,6 +36,14 @@ type Result struct {
 }
 
 func RunHook(parent context.Context, hook Hook) Result {
+	return runHook(parent, hook, os.Stdout, os.Stderr)
+}
+
+// runHook runs the hook with the given output sinks. A sink that is not a file
+// is fed through a pipe, so the hook is not done until its process exits and
+// every writer of that pipe is gone; WaitDelay keeps a background writer that
+// the hook left behind from holding the hook open until its timeout.
+func runHook(parent context.Context, hook Hook, stdout, stderr io.Writer) Result {
 	if len(hook.Command) == 0 {
 		return Result{ExitCode: -1, Err: errors.New("hook command must not be empty")}
 	}
@@ -43,12 +52,20 @@ func RunHook(parent context.Context, hook Hook) Result {
 
 	cmd := exec.Command(hook.Command[0], hook.Command[1:]...)
 	cmd.Env = sanitizedHookEnvironment()
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	_, stdoutIsFile := stdout.(*os.File)
+	_, stderrIsFile := stderr.(*os.File)
+	if !stdoutIsFile || !stderrIsFile {
+		cmd.WaitDelay = hookPipeCloseGrace
+	}
 	prepareCommand(cmd)
 
 	started := time.Now()
 	exitCode, err := runtime.RunManagedCommand(ctx, cmd, func() { terminateCommand(cmd) })
+	if ctx.Err() == nil {
+		err = withoutWaitDelay(err)
+	}
 
 	result := Result{StartedAt: started, ExitCode: exitCode, Duration: time.Since(started), Err: err}
 	if err != nil && errors.Is(err, context.DeadlineExceeded) {
@@ -56,6 +73,19 @@ func RunHook(parent context.Context, hook Hook) Result {
 	}
 	result.Incomplete = errors.Is(err, runtime.ErrManagedCommandCancelTimeout)
 	return result
+}
+
+// withoutWaitDelay drops exec.ErrWaitDelay. It only reports that a descendant
+// kept the output pipes open after the hook's own process had exited.
+func withoutWaitDelay(err error) error {
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		return err
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr
+	}
+	return nil
 }
 
 func sanitizedHookEnvironment() []string {
