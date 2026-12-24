@@ -121,12 +121,11 @@ type fastSandboxPolicyServer struct {
 	policyCommitMu     sync.RWMutex
 	subjectCommitLocks [256]sync.RWMutex
 
-	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
-	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
-	// (startup or after a failed apply) and forces a full reconcile.
+	// gatewayDNSRefs owns the committed subject bindings. gatewayDNSCounts
+	// indexes them by normalized address, or is nil when kernel state is unknown.
 	gwMu             sync.Mutex
 	gatewayDNSRefs   map[subject.Subject]netip.Addr
-	appliedGateways  map[netip.Addr]struct{}
+	gatewayDNSCounts map[netip.Addr]int
 	dnsRedirectApply func(ctx context.Context, gateways []netip.Addr, port int) error
 
 	// Under mitmMu, track per-subject MITM entries; nil mitmInstall disables interception.
@@ -323,84 +322,81 @@ const fastSandboxDNSProxyPort = constants.DefaultDNSProxyPort
 // that runs under policyCommitMu (see applyPolicy).
 const policyApplyTimeout = 10 * time.Second
 
-// installGatewayDNSRedirect stages a subject's gateway and reconciles the
-// shared prerouting table when the desired unique gateway set changed (or
-// after a prior apply error left kernel state unknown). Fails closed: a
-// subject whose DNS cannot reach the proxy must not register as usable.
 func (s *fastSandboxPolicyServer) installGatewayDNSRedirect(ctx context.Context, subj subject.Subject, gateway netip.Addr) error {
-	s.gwMu.Lock()
-	defer s.gwMu.Unlock()
-	next := cloneGatewayDNSRefs(s.gatewayDNSRefs)
-	next[subj] = gateway.Unmap()
-	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, next); err != nil {
+	gateway = gateway.Unmap()
+	if err := s.updateGatewayDNSRedirect(ctx, subj, &gateway); err != nil {
 		return fmt.Errorf("gateway DNS redirect install: %w", err)
 	}
-	s.gatewayDNSRefs = next
 	return nil
 }
 
-// releaseGatewayDNSRedirect stages ownership removal and reconciles the shared
-// prerouting table when the desired unique gateway set changed (or after a
-// prior apply error left kernel state unknown, even when the subject is
-// absent). On failure, retain the old map for a retry.
 func (s *fastSandboxPolicyServer) releaseGatewayDNSRedirect(ctx context.Context, subj subject.Subject) error {
-	s.gwMu.Lock()
-	defer s.gwMu.Unlock()
-	next := cloneGatewayDNSRefs(s.gatewayDNSRefs)
-	delete(next, subj)
-	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, next); err != nil {
+	if err := s.updateGatewayDNSRedirect(ctx, subj, nil); err != nil {
 		return fmt.Errorf("gateway DNS redirect release: %w", err)
 	}
-	s.gatewayDNSRefs = next
 	return nil
 }
 
-// reconcileGatewayDNSRedirectsLocked derives a normalized gateway set from
-// the staged subject map. Callers hold gwMu; when the desired unique set
-// matches the last committed kernel set, the redundant nft rebuild is skipped.
-// Any apply failure clears appliedGateways so the next install/release always
-// reconciles ambiguous kernel state.
-func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, refs map[subject.Subject]netip.Addr) error {
+// A nil next releases the subject. Stage only the affected counts under gwMu
+// and publish the binding once the gateway set is confirmed.
+func (s *fastSandboxPolicyServer) updateGatewayDNSRedirect(ctx context.Context, subj subject.Subject, next *netip.Addr) error {
+	s.gwMu.Lock()
+	defer s.gwMu.Unlock()
+
+	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, subj, next); err != nil {
+		// The kernel may have applied the replacement. Discard the staged
+		// counts and rebuild from the untouched bindings on the next call.
+		s.gatewayDNSCounts = nil
+		return err
+	}
+	if next == nil {
+		delete(s.gatewayDNSRefs, subj)
+	} else {
+		s.gatewayDNSRefs[subj] = *next
+	}
+	return nil
+}
+
+func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, subj subject.Subject, next *netip.Addr) error {
 	if s.dnsRedirectApply == nil {
 		return nil
 	}
-	set := make(map[netip.Addr]struct{}, len(refs))
-	for _, gateway := range refs {
-		set[gateway.Unmap()] = struct{}{}
-	}
-	if s.appliedGateways != nil && sameAddrSet(s.appliedGateways, set) {
+	prev, bound := s.gatewayDNSRefs[subj]
+	counts := s.gatewayDNSCounts
+	replace := counts == nil
+	if replace {
+		// Even a duplicate install or absent release must restore the full
+		// desired set on startup or after an ambiguous apply.
+		counts = make(map[netip.Addr]int)
+		for _, gateway := range s.gatewayDNSRefs {
+			counts[gateway]++
+		}
+		s.gatewayDNSCounts = counts
+	} else if bound && next != nil && prev == *next {
 		return nil
 	}
-	gateways := make([]netip.Addr, 0, len(set))
-	for gateway := range set {
-		gateways = append(gateways, gateway)
-	}
-	if err := s.dnsRedirectApply(ctx, gateways, fastSandboxDNSProxyPort); err != nil {
-		s.appliedGateways = nil
-		return err
-	}
-	s.appliedGateways = set
-	return nil
-}
 
-func sameAddrSet(a, b map[netip.Addr]struct{}) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if _, ok := b[k]; !ok {
-			return false
+	if bound {
+		counts[prev]--
+		if counts[prev] == 0 {
+			delete(counts, prev)
+			replace = true
 		}
 	}
-	return true
-}
-
-func cloneGatewayDNSRefs(refs map[subject.Subject]netip.Addr) map[subject.Subject]netip.Addr {
-	clone := make(map[subject.Subject]netip.Addr, len(refs))
-	for subj, gateway := range refs {
-		clone[subj] = gateway
+	if next != nil {
+		counts[*next]++
+		if counts[*next] == 1 {
+			replace = true
+		}
 	}
-	return clone
+	if !replace {
+		return nil
+	}
+	gateways := make([]netip.Addr, 0, len(counts))
+	for gateway := range counts {
+		gateways = append(gateways, gateway)
+	}
+	return s.dnsRedirectApply(ctx, gateways, fastSandboxDNSProxyPort)
 }
 
 // Handler returns the fast-sandbox-profile HTTP mux: the Sandbox Actions

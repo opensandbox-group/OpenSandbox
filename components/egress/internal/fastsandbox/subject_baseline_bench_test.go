@@ -449,3 +449,50 @@ func TestSubjectBaselineQueueShape(t *testing.T) {
 		}
 	}
 }
+
+// Measure Go bookkeeping for one install/release pair with n existing subjects.
+// The applier counts full replacements but does not run nft.
+func BenchmarkSubjectGatewayDNSChurn(b *testing.B) {
+	for _, n := range subjectBenchSizes() {
+		for _, layout := range []string{"shared", "dedicated"} {
+			b.Run(fmt.Sprintf("N=%d/%s", n, layout), func(b *testing.B) {
+				ctx := b.Context()
+				s := newFastSandboxPolicyServer(ctx, nil, nil)
+				calls := 0
+				s.dnsRedirectApply = func(context.Context, []netip.Addr, int) error {
+					calls++
+					return nil
+				}
+				gateway := netip.MustParseAddr("10.0.0.1")
+				for i := range n {
+					s.gatewayDNSRefs[subject.Subject(subjectBenchTarget(i).SubjectKey)] = gateway
+					if layout == "dedicated" {
+						gateway = gateway.Next()
+					}
+				}
+				// Reconcile the seeded bindings once before timing warm updates.
+				const transient subject.Subject = "transient"
+				if err := s.releaseGatewayDNSRedirect(ctx, transient); err != nil {
+					b.Fatal(err)
+				}
+				calls = 0
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := s.installGatewayDNSRedirect(ctx, transient, gateway); err != nil {
+						b.Fatal(err)
+					}
+					if err := s.releaseGatewayDNSRedirect(ctx, transient); err != nil {
+						b.Fatal(err)
+					}
+				}
+				want := 0
+				if layout == "dedicated" {
+					want = 2 * b.N
+				}
+				if calls != want || len(s.gatewayDNSRefs) != n {
+					b.Fatalf("got %d replacements and %d owners, want %d and %d", calls, len(s.gatewayDNSRefs), want, n)
+				}
+			})
+		}
+	}
+}
