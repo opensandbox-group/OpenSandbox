@@ -165,6 +165,74 @@ public class WakeRetryTests
         handler.Requests.Should().HaveCount(1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Marked503IsRetriedOnlyWhenNoRedirectPrecededIt(bool redirected)
+    {
+        var handler = new ScriptedHandler();
+        if (redirected)
+        {
+            handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+            {
+                Headers = { Location = new Uri(request.RequestUri!, "/v1/wake-target") },
+            });
+        }
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        // The SDK pipeline follows redirects itself by retargeting the same request.
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(new ProtectedRedirectHandler(handler)), "http://localhost:8080/v1");
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        if (redirected)
+        {
+            // The marker only proves that the last hop was parked. The redirect target
+            // may have run the first delivery, so the request is not sent a third time.
+            var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+            thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        }
+        else
+        {
+            var result = await act();
+            result.GetProperty("id").GetString().Should().Be("sbx-1");
+        }
+        handler.Requests.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task CommandRunIsNotReplayedWhenAMarked503FollowsARedirect()
+    {
+        // A command whose first hop reached the sandbox could run twice if it were resent.
+        var sseHandler = new ScriptedHandler();
+        sseHandler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new Uri(request.RequestUri!, "/command/wake-target") },
+        });
+        sseHandler.EnqueueMarked();
+        sseHandler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"type\":\"execution_complete\",\"timestamp\":2,\"execution_time\":1}\n\n",
+                Encoding.UTF8,
+                "text/event-stream"),
+        });
+        var commands = new CommandsAdapter(
+            NewWrapper(new ScriptedHandler()),
+            new HttpClient(new ProtectedRedirectHandler(sseHandler)),
+            "http://localhost:8080",
+            new Dictionary<string, string>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+        var act = async () => await commands.RunAsync("echo once");
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        sseHandler.Requests.Should().HaveCount(2);
+        sseHandler.Bodies[1].Should().Be(sseHandler.Bodies[0]);
+    }
+
     [Fact]
     public async Task DisabledPolicyReturnsMarked503Untouched()
     {
