@@ -41,10 +41,31 @@ func (hp *httpProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy.ServeHTTP(w, r)
 }
 
+// An HTTP forward proxy uses the absolute request target, which net/http
+// builds from Request.Host. CONNECT and SOCKS tunnels dial URL.Host directly.
+func (hp *httpProxy) usesForwardProxy(req *http.Request) bool {
+	if req.URL.Scheme != httpScheme {
+		return false
+	}
+	transport := hp.transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	tr, ok := transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		return false
+	}
+	proxyURL, err := tr.Proxy(req)
+	return err == nil && proxyURL != nil && proxyURL.Scheme != "socks5" && proxyURL.Scheme != "socks5h"
+}
+
 func (hp *httpProxy) newReverseProxy(targetURL *url.URL) *httputil.ReverseProxy {
 	proxy := &httputil.ReverseProxy{
 		Director: func(req *http.Request) {
 			rewriteRequestURL(req, targetURL)
+			if req.Host != targetURL.Host && hp.usesForwardProxy(req) {
+				req.Host = targetURL.Host
+			}
 			req.Header.Del(SandboxIngress)
 			req.Header.Del(DeprecatedSandboxIngress)
 			req.Header.Del(AccessRenew)

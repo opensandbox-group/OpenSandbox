@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -271,4 +272,27 @@ func TestWildcardHostRewriteExceptions(t *testing.T) {
 			assert.False(t, host.preserveHost)
 		})
 	}
+}
+
+func TestWildcardHostThroughHTTPProxy(t *testing.T) {
+	// Echo the absolute request target received by a forward proxy.
+	forward := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.RequestURI)
+	}))
+	defer forward.Close()
+	proxyURL, err := url.Parse(forward.URL)
+	require.NoError(t, err)
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer transport.CloseIdleConnections()
+
+	provider := &mockProvider{endpoints: map[string]string{"demo": "192.0.2.71"}}
+	p := NewProxy(provider, ModeHeader, nil, nil, nil)
+	p.httpTransport = transport
+	req := httptest.NewRequest(http.MethodGet, "/reports/?page=2", nil)
+	req.Host = "demo-8000.sandbox.example.com"
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "http://192.0.2.71:8000/reports/?page=2", rec.Body.String())
 }
