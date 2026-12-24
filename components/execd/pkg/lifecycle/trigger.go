@@ -16,7 +16,8 @@ package lifecycle
 
 import (
 	"context"
-	"time"
+	"io"
+	"os"
 
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
@@ -33,13 +34,8 @@ const (
 	ReasonHookTimeout   = "hook_timeout"
 )
 
-const (
-	// maxReportedHookOutput bounds the stdout and the stderr a run reports.
-	maxReportedHookOutput = 4 * 1024
-	// hookPipeCloseGrace bounds the wait for an output pipe that a descendant of
-	// an exited hook keeps open.
-	hookPipeCloseGrace = time.Second
-)
+// maxReportedHookOutput bounds the stdout and the stderr a run reports.
+const maxReportedHookOutput = 4 * 1024
 
 // RunResult is the POST /v1/lifecycle/run response.
 type RunResult struct {
@@ -81,12 +77,63 @@ func (c *Config) HookFor(event string) (Hook, bool) {
 }
 
 // RunHookReported runs a hook that the server triggered and reports its
-// outcome with the tail of its output. The hook keeps writing to execd's own
-// stdout and stderr, like the hooks execd runs on its own.
+// outcome with the tail of its output. Like the hooks execd runs on its own,
+// it writes to execd's stdout and stderr.
 func RunHookReported(parent context.Context, hook Hook) RunResult {
-	stdout := &outputTail{limit: maxReportedHookOutput}
-	stderr := &outputTail{limit: maxReportedHookOutput}
+	return runHookReported(parent, hook, os.Stdout, os.Stderr)
+}
+
+// runHookReported captures the hook's output in files and, once the hook is
+// done, copies it to logOut and logErr. A pipe would need os/exec's copying
+// goroutine, which the init reaper's wait path never joins.
+func runHookReported(parent context.Context, hook Hook, logOut, logErr io.Writer) RunResult {
+	stdout, stderr, cleanup, err := captureHookOutput()
+	if err != nil {
+		// The hook has to run whether or not its output can be captured.
+		return reportHook(runHook(parent, hook, logOut, logErr), outputTail{}, outputTail{})
+	}
+	defer cleanup()
+
 	result := runHook(parent, hook, stdout, stderr)
+	return reportHook(result, drainHookOutput(stdout, logOut), drainHookOutput(stderr, logErr))
+}
+
+// captureHookOutput creates the files a hook's output is captured in. cleanup
+// removes them.
+func captureHookOutput() (stdout, stderr *os.File, cleanup func(), err error) {
+	dir, err := os.MkdirTemp("", "execd-hook-")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	stdout, err = os.CreateTemp(dir, "stdout-")
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, nil, nil, err
+	}
+	stderr, err = os.CreateTemp(dir, "stderr-")
+	if err != nil {
+		_ = stdout.Close()
+		_ = os.RemoveAll(dir)
+		return nil, nil, nil, err
+	}
+	return stdout, stderr, func() {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		_ = os.RemoveAll(dir)
+	}, nil
+}
+
+// drainHookOutput copies what the hook wrote to file into log, and returns the
+// tail it kept of it.
+func drainHookOutput(file *os.File, log io.Writer) outputTail {
+	tail := outputTail{limit: maxReportedHookOutput}
+	_, _ = file.Seek(0, io.SeekStart)
+	_, _ = io.Copy(io.MultiWriter(&tail, log), file)
+	return tail
+}
+
+// reportHook turns the outcome of a run into its response.
+func reportHook(result Result, stdout, stderr outputTail) RunResult {
 	reported := RunResult{
 		Executed:   true,
 		DurationMs: result.Duration.Milliseconds(),

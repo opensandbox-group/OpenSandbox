@@ -106,6 +106,38 @@ command = ["old"]
 	assert.Equal(t, []string{"new"}, reloaded.PreStart.Command)
 }
 
+// execd clears its configuration from the environment once the startup config
+// is loaded; a live replacement must still reach the configured file.
+func TestClearConfigEnvKeepsTheConfiguredPathForLaterWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "lifecycle.toml")
+	t.Setenv(ConfigPathEnv, path)
+	t.Setenv(ConfigEnv, `{"preStart":{"command":["true"]}}`)
+	t.Setenv("HOME", t.TempDir())
+	t.Cleanup(func() { retainedConfigPath = "" })
+	cfg, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+
+	ClearConfigEnv()
+
+	assert.Empty(t, os.Getenv(ConfigEnv))
+	assert.Empty(t, os.Getenv(ConfigPathEnv))
+	require.NoError(t, PersistConfig(transitionConfig()))
+
+	// Read the configured file itself: LoadConfig resolves the path the same
+	// way the write did.
+	persisted, err := decodeConfig(mustReadFile(t, path))
+	require.NoError(t, err)
+	assert.Equal(t, transitionConfig(), persisted)
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return raw
+}
+
 func TestDecodeConfigRejectsDuplicatePeriodicNames(t *testing.T) {
 	_, err := decodeConfig([]byte(`{
   "periodic": [
