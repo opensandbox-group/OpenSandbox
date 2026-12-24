@@ -33,4 +33,29 @@ class IsolatedCapabilitiesCompatibilityTest {
         assertEquals(true, setprivNetAvailable)
         assertEquals(false, usernsNetAvailable)
     }
+
+    @Test
+    fun `IsolatedCapabilities retains the pre-flag JVM constructors`() {
+        val cls = IsolatedCapabilities::class.java
+        val hardening = HardeningStatus(initMode = "pid1")
+
+        // Java callers cannot use default arguments, so they bind to this constructor.
+        val preFlagConstructor =
+            cls.getConstructor(
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Boolean::class.javaPrimitiveType,
+                HardeningStatus::class.java,
+            )
+        val capabilities =
+            preFlagConstructor.newInstance(true, "bwrap", "1.0", null, true, true, hardening)
+
+        assertSame(hardening, capabilities.hardening)
+        assertEquals(false, capabilities.setprivNetAvailable)
+        assertEquals(false, capabilities.usernsNetAvailable)
+        assertEquals(IsolatedCapabilities(), cls.getConstructor().newInstance())
+    }
 }

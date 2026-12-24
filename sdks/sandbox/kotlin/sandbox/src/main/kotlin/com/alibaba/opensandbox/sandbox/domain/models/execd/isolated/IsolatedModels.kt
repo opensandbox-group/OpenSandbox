@@ -183,7 +183,31 @@ data class IsolatedCapabilities(
     val setprivNetAvailable: Boolean = false,
     /** Same as [setprivNetAvailable], for user-namespace sessions. */
     val usernsNetAvailable: Boolean = false,
-)
+) {
+    /**
+     * Retains the constructor published before the net-availability flags existed.
+     * Java callers bind to it, since they cannot use default arguments.
+     */
+    constructor(
+        available: Boolean,
+        isolator: String?,
+        version: String?,
+        message: String?,
+        setprivAvailable: Boolean,
+        usernsAvailable: Boolean,
+        hardening: HardeningStatus?,
+    ) : this(
+        available = available,
+        isolator = isolator,
+        version = version,
+        message = message,
+        setprivAvailable = setprivAvailable,
+        usernsAvailable = usernsAvailable,
+        hardening = hardening,
+        setprivNetAvailable = false,
+        usernsNetAvailable = false,
+    )
+}
 
 /** execd init-mode and workload-hardening state (OSEP-0018). */
 data class HardeningStatus(
