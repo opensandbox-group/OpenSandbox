@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
@@ -43,6 +44,8 @@ import (
 
 const internalPauseSnapshotSuffix = "-pause"
 const supportedPauseReplicas int32 = 1
+
+var errNoActivePoolPodsForPause = stderrors.New("no allocated pods found for pooled BatchSandbox")
 
 const (
 	vmStateRestoreVolumeName = "opensandbox-vmstate-restore"
@@ -495,6 +498,17 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 	case sandboxv1alpha1.SandboxSnapshotPhaseSucceed:
 		log.Info("SandboxSnapshot Succeed, completing pause")
 		if err := r.completePause(ctx, bs); err != nil {
+			if stderrors.Is(err, errNoActivePoolPodsForPause) {
+				log.Info("No active pool pods left to complete pause; transitioning sandbox to Failed", "error", err.Error())
+				r.deleteTaskScheduler(ctx, bs)
+				if ackErr := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, ""); ackErr != nil {
+					return ctrl.Result{}, ackErr
+				}
+				if condErr := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, "PodNotFound", err.Error()); condErr != nil {
+					return ctrl.Result{}, condErr
+				}
+				return ctrl.Result{}, nil
+			}
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -577,7 +591,7 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 				activePods = append(activePods, pod)
 			}
 			if len(activePods) == 0 {
-				return fmt.Errorf("no allocated pods found for pooled BatchSandbox %s/%s", latestBS.Namespace, latestBS.Name)
+				return fmt.Errorf("%w %s/%s", errNoActivePoolPodsForPause, latestBS.Namespace, latestBS.Name)
 			}
 
 			templateSource := activePods[0]

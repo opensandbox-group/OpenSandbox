@@ -1321,3 +1321,95 @@ func TestCompletePause_PooledPodWithMissingAndAlivePodDetaches(t *testing.T) {
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pod-alive"}, updatedPod))
 	assert.Equal(t, "true", updatedPod.Labels[eviction.LabelEvict])
 }
+
+func TestSyncPauseOrClear_NoActivePoolPodTransitionsToFailed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	releasedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-released",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool-released",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "busybox:latest"},
+			},
+		},
+	}
+
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-released-only",
+			Namespace:  "default",
+			Generation: 2,
+			UID:        "uid-sbx-released-only",
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey:   `{"pods":["pool-pod-released"],"poolRef":"test-pool-released"}`,
+				annoAllocReleasedKey: `{"pods":["pool-pod-released"]}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			PoolRef:  "test-pool-released",
+			Replicas: ptr.To(int32(1)),
+			Pause:    ptr.To(true),
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+			PauseObservedGeneration: 2,
+		},
+	}
+
+	snap := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      internalPauseSnapshotName(bs.Name),
+			Namespace: "default",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase: sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}, &sandboxv1alpha1.SandboxSnapshot{}).
+		WithObjects(releasedPod, bs, snap).
+		Build()
+
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	res, err := r.syncPauseOrClear(context.Background(), bs)
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, res)
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-released-only"}, updatedBS))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updatedBS.Status.Phase)
+	assert.Equal(t, int64(2), updatedBS.Status.PauseObservedGeneration)
+	var cond *sandboxv1alpha1.BatchSandboxCondition
+	for i := range updatedBS.Status.Conditions {
+		if updatedBS.Status.Conditions[i].Type == sandboxv1alpha1.BatchSandboxConditionPauseFailed {
+			cond = &updatedBS.Status.Conditions[i]
+			break
+		}
+	}
+	require.NotNil(t, cond)
+	assert.Equal(t, sandboxv1alpha1.ConditionTrue, cond.Status)
+	assert.Equal(t, "PodNotFound", cond.Reason)
+
+	updatedPod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-released"}, updatedPod))
+	_, hasEvict := updatedPod.Labels[eviction.LabelEvict]
+	assert.False(t, hasEvict, "already-released pod should not be patched with evict label")
+}
