@@ -196,6 +196,8 @@ class SandboxesAdapterSync(SandboxesSync):
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
     ) -> SandboxCreateResponse:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import post_sandboxes
@@ -210,6 +212,8 @@ class SandboxesAdapterSync(SandboxesSync):
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                env=env,
+                volumes=volumes,
             )
             response_obj = post_sandboxes.sync_detailed(
                 client=self._get_client(), body=create_request

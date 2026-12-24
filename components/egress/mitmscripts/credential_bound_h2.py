@@ -417,12 +417,15 @@ class BoundH2Server(_UpstreamRetirementH2Server):
                     command.event, layers.RequestHeaders
                 ):
                     request = command.event.request
+                    end_stream = bool(event.stream_ended)
+                    if end_stream:
+                        request._opensandbox_h2_end_stream = True
                     identity = RequestIdentity(
                         event.stream_id,
                         tuple(
                             (bytes(name), bytes(value)) for name, value in event.headers
                         ),
-                        bool(event.stream_ended),
+                        end_stream,
                         request,
                     )
                     self._pending[id(request)] = identity
@@ -913,6 +916,19 @@ class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
     def handle_h2_event(self, event):
         if self._handle_retired_stream_event(event):
             return False
+        if isinstance(event, h2.events.RequestReceived) and event.stream_ended:
+            generator = super().handle_h2_event(event)
+            reply = None
+            while True:
+                try:
+                    command = generator.send(reply)
+                except StopIteration as stopped:
+                    return stopped.value
+                if isinstance(command, ReceiveHttp) and isinstance(
+                    command.event, layers.RequestHeaders
+                ):
+                    command.event.request._opensandbox_h2_end_stream = True
+                reply = yield command
         return (yield from super().handle_h2_event(event))
 
     def _handle_event(self, event):

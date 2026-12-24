@@ -938,6 +938,7 @@ class LiveSslInsecureStartupTest(unittest.TestCase):
             "--listen-host", "127.0.0.1",
             "--listen-port", str(free_port()),
             "--set", "confdir=" + str(self.root / "ca"),
+            "--set", "connection_strategy=lazy",
             "--set", "flow_detail=0",
             "-s", str(MITMSCRIPTS / "system.py"),
         ]

@@ -126,6 +126,10 @@ def sync_detailed(
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
 
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
+
     Args:
         path (str):
         depth (int | Unset):  Default: 1.
@@ -174,6 +178,10 @@ def sync(
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
 
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
+
     Args:
         path (str):
         depth (int | Unset):  Default: 1.
@@ -216,6 +224,10 @@ async def asyncio_detailed(
     directory. Descendants reported via `depth>1` follow their parent in
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
+
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
 
     Args:
         path (str):
@@ -262,6 +274,10 @@ async def asyncio(
     directory. Descendants reported via `depth>1` follow their parent in
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
+
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
 
     Args:
         path (str):

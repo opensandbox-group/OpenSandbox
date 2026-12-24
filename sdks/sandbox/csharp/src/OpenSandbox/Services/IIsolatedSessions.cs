@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using OpenSandbox.Models;
+using OpenSandbox.Core;
 
 namespace OpenSandbox.Services;
 
@@ -22,6 +23,12 @@ public interface IIsolationSession
     IsolatedSessionInfo Info { get; }
     ISandboxFiles Files { get; }
 
+    /// <summary>Runs <paramref name="code"/> in the session and collects the result.</summary>
+    /// <exception cref="SandboxException">
+    /// Thrown when the stream ends normally without a completion or execution error event.
+    /// The error code is <see cref="SandboxErrorCodes.CommandStreamIncomplete"/>.
+    /// Handlers may have received partial output.
+    /// </exception>
     Task<Execution> RunAsync(
         string code,
         IsolatedRunOpts? opts = null,

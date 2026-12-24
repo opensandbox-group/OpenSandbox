@@ -94,6 +94,7 @@ func (c *CodeInterpretingController) RunCommand() {
 	tracker := newExecutionTracker(ctx, "run_command")
 
 	runCodeRequest := c.buildExecuteCommandRequest(request)
+	runCodeRequest.RequestContext = c.ctx.Request.Context()
 	eventsHandler, stopSSE := c.setServerEventsHandler(ctx)
 
 	eventsHandler.OnExecuteComplete = func(executionTime time.Duration) {
@@ -203,35 +204,36 @@ func (c *CodeInterpretingController) GetBackgroundCommandOutput() {
 	}
 
 	c.ctx.Header("EXECD-COMMANDS-TAIL-CURSOR", strconv.FormatInt(lastCursor, 10))
-	c.ctx.Header("Content-Type", "text/plain; charset=utf-8")
-	c.ctx.String(http.StatusOK, "%s", output)
+	c.ctx.Data(http.StatusOK, "text/plain; charset=utf-8", output)
 }
 
 func (c *CodeInterpretingController) buildExecuteCommandRequest(request model.RunCommandRequest) *runtime.ExecuteCodeRequest {
 	timeout := time.Duration(request.TimeoutMs) * time.Millisecond
 	if request.Background {
 		return &runtime.ExecuteCodeRequest{
-			Language:  runtime.BackgroundCommand,
-			Code:      request.Command,
-			Argv:      request.Argv,
-			Cwd:       request.Cwd,
-			Timeout:   timeout,
-			Gid:       request.Gid,
-			Uid:       request.Uid,
-			Envs:      request.Envs,
-			RequestID: requestIDFromRequest(c.basicController),
+			Language:           runtime.BackgroundCommand,
+			Code:               request.Command,
+			Argv:               request.Argv,
+			Cwd:                request.Cwd,
+			Timeout:            timeout,
+			Gid:                request.Gid,
+			Uid:                request.Uid,
+			Envs:               request.Envs,
+			RequestID:          requestIDFromRequest(c.basicController),
+			CancelOnDisconnect: false,
 		}
 	} else {
 		return &runtime.ExecuteCodeRequest{
-			Language:  runtime.Command,
-			Code:      request.Command,
-			Argv:      request.Argv,
-			Cwd:       request.Cwd,
-			Timeout:   timeout,
-			Gid:       request.Gid,
-			Uid:       request.Uid,
-			Envs:      request.Envs,
-			RequestID: requestIDFromRequest(c.basicController),
+			Language:           runtime.Command,
+			Code:               request.Command,
+			Argv:               request.Argv,
+			Cwd:                request.Cwd,
+			Timeout:            timeout,
+			Gid:                request.Gid,
+			Uid:                request.Uid,
+			Envs:               request.Envs,
+			RequestID:          requestIDFromRequest(c.basicController),
+			CancelOnDisconnect: request.CancelOnDisconnect,
 		}
 	}
 }

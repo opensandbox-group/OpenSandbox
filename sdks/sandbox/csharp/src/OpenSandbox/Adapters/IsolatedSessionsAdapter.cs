@@ -278,6 +278,13 @@ internal sealed class IsolatedSessionsAdapter : IIsolatedSessions
             await dispatcher.DispatchAsync(ev).ConfigureAwait(false);
         }
 
+        if (execution.Complete == null && execution.Error == null)
+        {
+            throw new SandboxException(
+                "Foreground command stream ended without a terminal event",
+                error: new SandboxError(SandboxErrorCodes.CommandStreamIncomplete));
+        }
+
         execution.ExitCode = InferExitCode(execution);
         return execution;
     }

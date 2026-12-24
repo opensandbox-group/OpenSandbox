@@ -16,9 +16,11 @@ package controller
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -61,6 +63,18 @@ func TestBuildExecuteCommandRequestForwardsEnvsBackground(t *testing.T) {
 	require.True(t, reflect.DeepEqual(execReq.Envs, envs), "expected envs to be forwarded")
 }
 
+func TestBuildExecuteCommandRequestForwardsCancelOnDisconnect(t *testing.T) {
+	ctrl := &CodeInterpretingController{}
+	req := model.RunCommandRequest{Command: "echo hi", CancelOnDisconnect: true}
+
+	execReq := ctrl.buildExecuteCommandRequest(req)
+	require.True(t, execReq.CancelOnDisconnect)
+
+	req.Background = true
+	execReq = ctrl.buildExecuteCommandRequest(req)
+	require.False(t, execReq.CancelOnDisconnect, "background commands stay detached")
+}
+
 func setupCommandController(method, path string) (*CodeInterpretingController, *httptest.ResponseRecorder) {
 	ctx, w := newTestContext(method, path, nil)
 	ctrl := NewCodeInterpretingController(ctx)
@@ -78,6 +92,63 @@ func TestGetCommandStatus_MissingID(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
 	require.Equal(t, "missing command execution id", resp.Message)
+}
+
+type commandLogRunner struct {
+	fakeCodeRunner
+	output []byte
+}
+
+func (r *commandLogRunner) SeekBackgroundCommandOutput(_ string, cursor int64) ([]byte, int64, error) {
+	return r.output, cursor + int64(len(r.output)), nil
+}
+
+func TestGetBackgroundCommandOutput_PreservesLogPage(t *testing.T) {
+	previous := codeRunner
+	t.Cleanup(func() { codeRunner = previous })
+
+	for _, tc := range []struct {
+		name   string
+		output []byte
+	}{
+		{"empty", nil},
+		{"raw bytes", []byte("99%\r\n世界\x00\xff")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codeRunner = &commandLogRunner{output: tc.output}
+			ctrl, w := setupCommandController(http.MethodGet, "/command/cmd/logs?cursor=42")
+			ctrl.ctx.Params = gin.Params{{Key: "id", Value: "cmd"}}
+
+			ctrl.GetBackgroundCommandOutput()
+
+			require.Equal(t, http.StatusOK, w.Code)
+			require.Equal(t, "text/plain; charset=utf-8", w.Header().Get("Content-Type"))
+			require.Equal(t, strconv.Itoa(42+len(tc.output)), w.Header().Get("EXECD-COMMANDS-TAIL-CURSOR"))
+			require.Equal(t, string(tc.output), w.Body.String())
+		})
+	}
+}
+
+func BenchmarkGetBackgroundCommandOutput(b *testing.B) {
+	previous := codeRunner
+	b.Cleanup(func() { codeRunner = previous })
+
+	for _, size := range []int{1 << 20, 16 << 20} {
+		b.Run(fmt.Sprintf("%dMiB", size>>20), func(b *testing.B) {
+			codeRunner = &commandLogRunner{output: make([]byte, size)}
+			b.ReportAllocs()
+			for b.Loop() {
+				ctrl, w := setupCommandController(http.MethodGet, "/command/cmd/logs")
+				ctrl.ctx.Params = gin.Params{{Key: "id", Value: "cmd"}}
+				// Discard writes so the recorder does not copy the page itself.
+				w.Body = nil
+				ctrl.GetBackgroundCommandOutput()
+				if w.Code != http.StatusOK || ctrl.ctx.Writer.Size() != size {
+					b.Fatalf("got HTTP %d with %d bytes", w.Code, ctrl.ctx.Writer.Size())
+				}
+			}
+		})
+	}
 }
 
 func TestGetBackgroundCommandOutput_UnknownIDReturnsNotFound(t *testing.T) {

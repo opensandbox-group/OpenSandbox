@@ -156,6 +156,25 @@ func TestRunInIsolatedSessionBackground_Envs(t *testing.T) {
 	}
 }
 
+// Caller envs reach only the code, not the wrapper, whose own D and code
+// variables locate the run's log and hold its exit code.
+func TestRunInIsolatedSessionBackground_EnvsDoNotReachWrapper(t *testing.T) {
+	runner := newTestRunner(t)
+	id := newBackgroundTestSession(t, runner, "rw")
+	defer runner.DeleteIsolatedSession(id)
+
+	envs := map[string]string{"D": "/tmp/a b'c", "code": "7"}
+	runID, _, err := runner.RunInIsolatedSessionBackground(id, `echo "D=$D code=$code"`, envs)
+	require.NoError(t, err)
+
+	snapshot := waitForBackgroundRun(t, runner, id, runID)
+	require.NotNil(t, snapshot.ExitCode)
+	require.Equal(t, 0, *snapshot.ExitCode)
+	output, _, err := runner.SeekIsolatedBackgroundOutput(id, runID, 0)
+	require.NoError(t, err)
+	require.Equal(t, "D=/tmp/a b'c code=7\n", string(output))
+}
+
 // A background run must not leak output into the session stdout that the
 // next foreground run's end-marker scan consumes.
 func TestRunInIsolatedSessionBackground_DoesNotPolluteForegroundOutput(t *testing.T) {

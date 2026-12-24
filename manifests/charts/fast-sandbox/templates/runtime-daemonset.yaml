@@ -9,6 +9,32 @@
 {{-     fail (printf "runtime.overlaybd.recoveryMode must be off or auto (got %v)" $overlaybdRecoveryMode) }}
 {{-   end }}
 {{- end }}
+{{- include "fast-sandbox.validateVolumeStore" . }}
+{{- $volumeStoreEnabled := eq (include "fast-sandbox.volumeStoreEnabled" .) "true" }}
+{{- $volumeStore := dict }}
+{{- $volumeStoreMountPath := "" }}
+{{- $volumeStoreExistingClaim := "" }}
+{{- $volumeStoreDriver := "auto" }}
+{{- $volumeStoreDeliveryMode := "hostpath" }}
+{{- $volumeStoreSeedSizes := list }}
+{{- $nodeReadinessMinMemory := "2GiB" }}
+{{- if $volumeStoreEnabled }}
+{{-   $volumeStore = index (.Values.runtime | default dict) "volumeStore" }}
+{{-   $volumeStoreMountPath = trim (toString (default "" $volumeStore.mountPath)) }}
+{{-   if hasKey $volumeStore "existingClaim" }}
+{{-     $volumeStoreExistingClaim = trim (toString (default "" $volumeStore.existingClaim)) }}
+{{-   end }}
+{{-   if hasKey $volumeStore "driver" }}
+{{-     $volumeStoreDriver = trim (toString (default "" $volumeStore.driver)) }}
+{{-   end }}
+{{-   $volumeStoreDeliveryMode = include "fast-sandbox.volumeStoreDeliveryMode" . }}
+{{-   if and (hasKey $volumeStore "seedSizes") (kindIs "slice" $volumeStore.seedSizes) }}
+{{-     $volumeStoreSeedSizes = $volumeStore.seedSizes }}
+{{-   end }}
+{{-   if and (eq $volumeStoreDeliveryMode "hostpath") (eq $volumeStoreDriver "juicefs") }}
+{{-     $nodeReadinessMinMemory = "6GiB" }}
+{{-   end }}
+{{- end }}
 ---
 # Node-level firecracker runtime: serves the UDS management API (artifact
 # pull + lease state) the fastlet firecracker driver talks to, runs the
@@ -143,7 +169,16 @@ data:
       fcVersion: v1.16.1
       interval: 5m
       minFree: 10GiB
-      minMemory: 2GiB
+      minMemory: {{ $nodeReadinessMinMemory }}
+    {{- if $volumeStoreEnabled }}
+    volumeStore:
+      mountPath: {{ $volumeStoreMountPath }}
+      driver: {{ $volumeStoreDriver }}
+      {{- with $volumeStoreSeedSizes }}
+      seedSizes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
     {{- end }}
 ---
 apiVersion: apps/v1
@@ -273,6 +308,10 @@ spec:
         - name: OVERLAYBD_RECOVERY_MODE
           value: {{ $overlaybdRecoveryMode | quote }}
         {{- end }}
+        {{- if $volumeStoreEnabled }}
+        - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE
+          value: {{ $volumeStoreDeliveryMode | quote }}
+        {{- end }}
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
         # Node readiness: spec.nodeName enables the host-check loop (the
@@ -345,6 +384,13 @@ spec:
           readOnly: true
         - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
+        {{- end }}
+        {{- if $volumeStoreEnabled }}
+        - name: volume-store
+          mountPath: {{ $volumeStoreMountPath }}
+          {{- if eq $volumeStoreDeliveryMode "hostpath" }}
+          mountPropagation: HostToContainer
+          {{- end }}
         {{- end }}
       {{- if .Values.runtime.overlaybd.enabled }}
       # One shared ublkd per node: fsb-vm connects directly over the socket;
@@ -449,6 +495,11 @@ spec:
       {{- if .Values.runtime.overlaybd.enabled }}
       {{- $janitorArgs = append $janitorArgs (printf "--oci-state-root=%s" .Values.runtime.stateRoot) }}
       {{- end }}
+      {{- if $volumeStoreEnabled }}
+      {{- $janitorArgs = append $janitorArgs (printf "--volume-mount-path=%s" $volumeStoreMountPath) }}
+      {{- $janitorArgs = append $janitorArgs (printf "--volume-driver=%s" $volumeStoreDriver) }}
+      {{- $janitorArgs = append $janitorArgs (printf "--volume-delivery-mode=%s" $volumeStoreDeliveryMode) }}
+      {{- end }}
       - name: janitor
         image: {{ include "fast-sandbox.image" (dict "repository" .Values.janitor.image.repository "tag" .Values.janitor.image.tag "appVersion" .Chart.AppVersion) }}
         imagePullPolicy: {{ .Values.janitor.image.pullPolicy }}
@@ -497,6 +548,13 @@ spec:
           mountPath: /dev
         - name: agent-state
           mountPath: {{ .Values.runtime.stateRoot }}
+        {{- end }}
+        {{- if $volumeStoreEnabled }}
+        - name: volume-store
+          mountPath: {{ $volumeStoreMountPath }}
+          {{- if eq $volumeStoreDeliveryMode "hostpath" }}
+          mountPropagation: HostToContainer
+          {{- end }}
         {{- end }}
       volumes:
       - name: agent-socket
@@ -570,5 +628,16 @@ spec:
         hostPath:
           path: /dev
           type: Directory
+      {{- end }}
+      {{- if $volumeStoreEnabled }}
+      - name: volume-store
+        {{- if eq $volumeStoreDeliveryMode "csi-pvc" }}
+        persistentVolumeClaim:
+          claimName: {{ $volumeStoreExistingClaim | quote }}
+        {{- else }}
+        hostPath:
+          path: {{ $volumeStoreMountPath }}
+          type: DirectoryOrCreate
+        {{- end }}
       {{- end }}
 {{- end }}

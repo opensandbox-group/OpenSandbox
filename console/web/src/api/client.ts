@@ -249,6 +249,11 @@ export const adminApi = {
     });
     return apiRequest<SnapshotListResponse>(`/api/admin/snapshots?${params}`);
   },
+  getSnapshot: (id: string, tenant: string, signal: AbortSignal) =>
+    apiRequest<Snapshot>(
+      `/api/admin/snapshots/${encodeURIComponent(id)}?tenant=${encodeURIComponent(tenant)}`,
+      { signal },
+    ),
   deleteSnapshot: (snapshotId: string, tenant: string) =>
     apiRequest<void>(
       `/api/admin/snapshots/${encodeURIComponent(snapshotId)}?tenant=${encodeURIComponent(tenant)}`,
@@ -277,6 +282,8 @@ export const adminApi = {
 };
 
 export const snapshotApi = {
+  get: (id: string, signal: AbortSignal) =>
+    apiRequest<Snapshot>(`/api/snapshots/${encodeURIComponent(id)}`, { signal }),
   list: (query?: Record<string, string>) => {
     const params = new URLSearchParams(query);
     const qs = params.toString();

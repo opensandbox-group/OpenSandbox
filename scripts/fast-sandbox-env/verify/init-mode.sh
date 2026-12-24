@@ -73,6 +73,7 @@ init_mode_verify() { # [template-id]
 
 	log "verify (init-mode): creating a sandbox via the opensandbox CLI (templateId=$template_id)"
 	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
 		--metadata origin=fast-sandbox-env-init-mode -o json 2>/dev/null)" \
 		|| fail "osb sandbox create failed against $SERVER_URL"
 	VERIFY_ID="$(printf '%s' "$created" | jq -r '.id')"
@@ -138,7 +139,7 @@ init_mode_verify() { # [template-id]
 
 	# Check the command result before parsing the capabilities payload.
 	local hardening_line capabilities_out
-	capabilities_out="$(guest_out curl -fsS http://127.0.0.1:44772/v1/isolated/capabilities 2>/dev/null)" \
+	capabilities_out="$(execd_api /v1/isolated/capabilities "$(runtime_token)" --fail 2>"$LOGS_DIR/init-mode-cmd.err")" \
 		|| fail "init-mode: capabilities probe failed: $(head -c 300 "$LOGS_DIR/init-mode-cmd.err" 2>/dev/null)"
 	hardening_line="$(printf '%s' "$capabilities_out" | while IFS= read -r line || [[ -n "$line" ]]; do
 		printf '%s' "$line" | jq -ce '.hardening // empty' 2>/dev/null && break
