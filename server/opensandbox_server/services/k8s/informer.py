@@ -306,6 +306,8 @@ class WorkloadInformer:
         Never writes ``obj`` into ``_cache`` or advances ``_resource_version``.
         Only external writes recorded at or before ``read_write_sequence`` are
         promoted to the returned ``resourceVersion`` (or ``_DELETED`` on 404).
+        Tokens with a ``confirm`` predicate are only promoted when ``obj`` is
+        ``None`` or satisfies ``confirm(obj)``.
         """
         with self._lock:
             self._promote_external_writes_locked(name, obj, read_write_sequence)
@@ -362,7 +364,13 @@ class WorkloadInformer:
         satisfied = [
             (token, seq)
             for token, seq in tokens.items()
-            if isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence
+            if isinstance(token, _PendingExternalWrite)
+            and seq <= read_write_sequence
+            and (
+                obj is None
+                or token.confirm is None
+                or _is_confirmed_external_write(token, obj)
+            )
         ]
         if not satisfied:
             return

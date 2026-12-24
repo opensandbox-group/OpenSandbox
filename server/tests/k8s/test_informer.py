@@ -521,6 +521,97 @@ class TestWorkloadInformerPendingWrites:
         informer.observe_live_list([_obj("foo", "2"), other], read_seq, complete=True)
         assert informer.list_if_synced() is not None
 
+    def test_observe_live_get_does_not_promote_unconfirmed_external_write(self):
+        old = {
+            "metadata": {"name": "foo", "resourceVersion": "1", "generation": 1},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Paused"}},
+        }
+        other = _obj("other", "1")
+        informer = self._synced_informer(old, other)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: (cr.get("status") or {}).get("observedGeneration", 0) >= 2
+            and ((cr.get("status") or {}).get("runtime") or {}).get("state") == "Resuming",
+        )
+        read_seq = informer.write_sequence
+
+        spec_only = {
+            "metadata": {"name": "foo", "resourceVersion": "2-spec", "generation": 2},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Paused"}},
+        }
+        informer._handle_event({"type": "MODIFIED", "object": spec_only})
+        assert informer.get_if_synced("foo") is None
+
+        # Live GET observing the intermediate spec-only CR must keep the confirm barrier.
+        informer.observe_live_get("foo", spec_only, read_seq)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+
+        # Once a live GET observes a confirmed CR, promotion pins its resourceVersion.
+        confirmed = {
+            "metadata": {"name": "foo", "resourceVersion": "3-status", "generation": 2},
+            "status": {"observedGeneration": 2, "runtime": {"state": "Resuming"}},
+        }
+        informer.observe_live_get("foo", confirmed, read_seq)
+        assert informer.get_if_synced("foo") is None
+        assert informer._cache["foo"] == spec_only
+
+        informer._handle_event({"type": "MODIFIED", "object": confirmed})
+        assert informer.get_if_synced("foo") == confirmed
+        assert informer.list_if_synced() is not None
+
+    def test_observe_live_get_404_promotes_confirmed_external_write_to_deleted(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(other)
+        informer.track_external_write(
+            "gone",
+            confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+        )
+        assert informer.list_if_synced() is None
+
+        informer.observe_live_get("gone", None, informer.write_sequence)
+
+        assert informer.get_if_synced("gone") is None
+        assert informer.list_if_synced() == [other]
+
+    def test_observe_live_list_does_not_promote_unconfirmed_external_write(self):
+        old = {
+            "metadata": {"name": "foo", "resourceVersion": "1", "generation": 1},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Ready"}},
+        }
+        other = _obj("other", "1")
+        informer = self._synced_informer(old, other)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: (cr.get("status") or {}).get("observedGeneration", 0) >= 2,
+        )
+        read_seq = informer.write_sequence
+
+        spec_only = {
+            "metadata": {"name": "foo", "resourceVersion": "2-spec", "generation": 2},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Ready"}},
+        }
+        informer._handle_event({"type": "MODIFIED", "object": spec_only})
+
+        # Complete list carrying the unconfirmed spec-only CR must keep the confirm barrier.
+        informer.observe_live_list([spec_only, other], read_seq, complete=True)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+
+        # Confirmed item promotes to its rv; absent item on complete list promotes to _DELETED.
+        confirmed = {
+            "metadata": {"name": "foo", "resourceVersion": "3-status", "generation": 2},
+            "status": {"observedGeneration": 2, "runtime": {"state": "Pausing"}},
+        }
+        informer.observe_live_list([confirmed, other], read_seq, complete=True)
+        assert informer.get_if_synced("foo") is None
+        informer._handle_event({"type": "MODIFIED", "object": confirmed})
+        assert informer.get_if_synced("foo") == confirmed
+        assert informer.list_if_synced() is not None
+
     def test_external_write_during_list_does_not_abort_resync(self):
         list_started = threading.Event()
         release_list = threading.Event()

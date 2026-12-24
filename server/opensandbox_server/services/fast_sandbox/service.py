@@ -138,6 +138,7 @@ _POST_READY_RUNTIME_STATES = frozenset(
 _POST_PAUSE_RUNTIME_STATES = frozenset(
     ("Paused", "Publishing", "Resuming", "Stopping", "Stopped", "Failed")
 )
+_PAUSE_PROGRESS_RUNTIME_STATES = frozenset(("Pausing",)) | _POST_PAUSE_RUNTIME_STATES
 _POST_RESUME_RUNTIME_STATES = frozenset(
     ("Resuming", "Ready", "Stopping", "Stopped", "Failed", "Unavailable")
 )
@@ -225,28 +226,30 @@ def _confirm_cr_pause(response: Any) -> Optional[Callable[[dict], bool]]:
     identity = getattr(sandbox, "identity", None)
     uid = getattr(identity, "uid", "")
     target_gen = _positive_int(getattr(response, "generation", 0))
-    if not isinstance(uid, str) or not uid or target_gen <= 0:
+    matches_generation = _confirm_cr_generation(uid, target_gen)
+    if matches_generation is None:
         return None
     runtime = getattr(sandbox, "runtime", None)
     require_paused = getattr(runtime, "state", 0) in (
         pb2.RUNTIME_STATE_PAUSED,
         pb2.RUNTIME_STATE_PUBLISHING,
     )
+    accepted_states = (
+        _POST_PAUSE_RUNTIME_STATES if require_paused else _PAUSE_PROGRESS_RUNTIME_STATES
+    )
 
     def _matches(cr: dict) -> bool:
-        metadata = cr.get("metadata")
-        if not isinstance(metadata, dict) or metadata.get("uid") != uid:
+        if not matches_generation(cr):
             return False
-        generation = _positive_int(metadata.get("generation"))
-        if generation < target_gen:
-            return False
-        if not require_paused or generation > target_gen:
-            return True
+        # FastPath commits spec.state=Paused before the controller patches /status.
         status_obj = cr.get("status")
         if not isinstance(status_obj, dict):
             return False
+        observed = _positive_int(status_obj.get("observedGeneration"))
+        if observed < target_gen:
+            return False
         runtime_state = ((status_obj.get("runtime") or {}).get("state") or "")
-        return runtime_state in _POST_PAUSE_RUNTIME_STATES
+        return observed > target_gen or runtime_state in accepted_states
 
     return _matches
 
@@ -1086,20 +1089,24 @@ class FastSandboxService(SandboxService, ExtensionService):
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
         uid = metadata["uid"]
+        confirm: Optional[Callable[[dict], bool]] = None
+        pre_delete_resource_version: Optional[str] = None
         try:
             self._fastpath.delete_sandbox(
                 namespace,
                 sandbox_id,
                 expected_uid=uid,
             )
+            confirm = _confirm_cr_delete(uid)
+            pre_delete_resource_version = metadata.get("resourceVersion")
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.track_external_write(
                 namespace,
                 sandbox_id,
-                confirm=_confirm_cr_delete(uid),
-                pre_delete_resource_version=metadata.get("resourceVersion"),
+                confirm=confirm,
+                pre_delete_resource_version=pre_delete_resource_version,
             )
 
     def pause_sandbox(self, sandbox_id: str) -> None:
