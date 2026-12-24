@@ -502,6 +502,9 @@ func (d *fastSandboxSubjectDrain) markInstallFailedLocked(epoch *fastSandboxSubj
 	if d.current != epoch || d.registrations[intent.subj] != intent.registration {
 		return
 	}
+	// Check the registration before dropping queued work. A newer SET_BINDING
+	// can reuse this target while the failed command is in flight.
+	d.dropInstallsLocked(intent.target)
 	if d.installFailed == nil {
 		d.installFailed = make(map[subject.Subject]bool)
 	}
@@ -801,10 +804,7 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 		if !intent.unload && !intent.suspend && epoch.ctx.Err() == nil && ctx.Err() == nil {
 			if err != nil {
 				s.mu.Lock()
-				if d.current == epoch {
-					d.dropInstallsLocked(intent.target)
-					d.markInstallFailedLocked(epoch, intent)
-				}
+				d.markInstallFailedLocked(epoch, intent)
 				s.mu.Unlock()
 				if installer := installers[intent.target]; installer != nil {
 					installer.coordinator.Close()
@@ -826,7 +826,6 @@ func (d *fastSandboxSubjectDrain) run(ctx context.Context, s *fastSandboxPolicyS
 					s.mu.Lock()
 					if d.current == epoch && s.subjectIntentCurrentLocked(intent) {
 						d.degradeLocked("subject_installer_invalid")
-						d.dropInstallsLocked(intent.target)
 						d.markInstallFailedLocked(epoch, intent)
 					}
 					s.mu.Unlock()
@@ -987,7 +986,6 @@ func (d *fastSandboxSubjectDrain) install(ctx context.Context, s *fastSandboxPol
 				if d.acked[intent.subj].registration == intent.registration {
 					delete(d.acked, intent.subj)
 				}
-				d.dropInstallsLocked(intent.target)
 				d.markInstallFailedLocked(epoch, intent)
 			}
 		}
