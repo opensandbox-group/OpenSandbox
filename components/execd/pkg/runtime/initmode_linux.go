@@ -297,6 +297,9 @@ type managedProcess struct {
 	noHardening bool
 	noQoS       bool
 	entrypoint  bool
+	// terminating is set before SIGTERM is forwarded to the entrypoint; it is
+	// guarded by entrypoints.mu.
+	terminating bool
 	stripEnv    []string // nil = default blacklist; explicit list overrides
 	done        chan struct{}
 	once        sync.Once
@@ -670,6 +673,20 @@ func (s *entrypointSupervisor) isRetired(mp *managedProcess) bool {
 	return wasRetired
 }
 
+// markTerminating records that SIGTERM is shutting the sandbox down through
+// this entrypoint, so its own exit path leaves the rest to terminateInit.
+func (s *entrypointSupervisor) markTerminating(mp *managedProcess) {
+	s.mu.Lock()
+	mp.terminating = true
+	s.mu.Unlock()
+}
+
+func (s *entrypointSupervisor) isTerminating(mp *managedProcess) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return mp.terminating
+}
+
 // signalEntryGroup delivers sig to the entrypoint process group while the
 // reaper lock guarantees the PID/PGID is still owned (a recycled group can
 // never be signalled).
@@ -829,11 +846,16 @@ func launchEntrypoint(args []string) (*managedProcess, error) {
 // waitEntrypointExit owns the container lifecycle: when the active
 // entrypoint exits, the other children are stopped gracefully and execd
 // exits with the entrypoint's status so Docker/kubelet observe it. A retired
-// entrypoint (replaced by runtime init) must not tear the container down.
+// entrypoint (replaced by runtime init) must not tear the container down, and
+// one that exits because of SIGTERM leaves that to terminateInit, which also
+// waits for the terminate hook.
 func waitEntrypointExit(entry *managedProcess, exit func(int)) {
 	entryErr := entry.Wait()
 	if entrypoints.isRetired(entry) {
 		log.Info("init: previous entrypoint exited after runtime init: code=%d err=%v", initExitCode(entry), entryErr)
+		return
+	}
+	if entrypoints.isTerminating(entry) {
 		return
 	}
 	code := initExitCode(entry)
@@ -860,6 +882,8 @@ func initExitCode(mp *managedProcess) int {
 // tree, stop the other children, then exit once the entrypoint is reaped
 // (SIGKILL after a bounded grace).
 func terminateInit(entry *managedProcess, exit func(int)) {
+	// Before the TERM, so that the entrypoint's exit path cannot race ahead of it.
+	entrypoints.markTerminating(entry)
 	if err := killGroup(entry.pid(), syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 		log.Warn("init: SIGTERM entrypoint group: %v", err)
 	}

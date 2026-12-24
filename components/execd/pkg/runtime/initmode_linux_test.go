@@ -570,3 +570,47 @@ func TestTerminateInitWithoutAHookKeepsTheExitCode(t *testing.T) {
 		t.Fatal("terminateInit did not exit")
 	}
 }
+
+func TestTerminateInitOwnsTheShutdownWhenTheEntrypointExits(t *testing.T) {
+	startReaperForTest(t)
+	shortenInitShutdownGrace(t)
+
+	// A hook that needs longer than the entrypoint takes to exit on SIGTERM.
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	SetTerminateHook(func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cmd := exec.Command("sh", "-c", "sleep 0.8; touch \""+marker+"\"")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			mp, err := launchManaged(cmd)
+			if err != nil {
+				return
+			}
+			_ = mp.Wait()
+		}()
+		return done
+	})
+	t.Cleanup(func() { SetTerminateHook(nil) })
+
+	// The entrypoint's own exit path runs concurrently with the SIGTERM shutdown.
+	entry := launchTerminableEntry(t)
+	exitCodes := make(chan int, 2)
+	go waitEntrypointExit(entry, func(code int) { exitCodes <- code })
+	go terminateInit(entry, func(code int) { exitCodes <- code })
+
+	select {
+	case code := <-exitCodes:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want the entrypoint's 0", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not exit")
+	}
+	waitForFile(t, marker, 2*time.Second)
+	select {
+	case code := <-exitCodes:
+		t.Fatalf("shutdown exited a second time with %d", code)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
