@@ -1,0 +1,92 @@
+/*
+Copyright 2026 The OpenSandbox Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+.sandbox-create {
+  max-width: 880px;
+}
+
+.sandbox-create-source {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.create-resource-grid,
+.create-inline-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.create-inline-grid.two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.create-pair-row,
+.create-arg-row,
+.create-rule-row {
+  display: grid;
+  gap: 8px;
+  align-items: start;
+}
+
+.create-pair-row {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) 32px;
+}
+
+.create-arg-row {
+  grid-template-columns: minmax(0, 1fr) 32px;
+}
+
+.create-rule-row {
+  grid-template-columns: 120px minmax(0, 1fr) 32px;
+}
+
+.create-pair-row .ant-form-item,
+.create-arg-row .ant-form-item,
+.create-rule-row .ant-form-item {
+  margin-bottom: 8px;
+}
+
+.create-block {
+  margin-bottom: 16px;
+}
+
+.create-volume,
+.create-hook {
+  margin-bottom: 12px;
+  padding: 12px 12px 4px;
+  background: #fafafa;
+  border: 1px solid #f0f0f0;
+  border-radius: 8px;
+}
+
+.create-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+@media (max-width: 720px) {
+  .create-resource-grid,
+  .create-inline-grid,
+  .create-inline-grid.two,
+  .create-pair-row,
+  .create-rule-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
