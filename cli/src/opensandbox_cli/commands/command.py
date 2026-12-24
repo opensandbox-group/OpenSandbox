@@ -318,7 +318,7 @@ def command_logs(
             def _emit_chunk(chunk: str) -> None:
                 nonlocal last_chunk
                 last_chunk = chunk
-                click.echo(chunk, nl=False)
+                click.echo(chunk, nl=False, color=True)
 
             _drain_background_logs(
                 sandbox,

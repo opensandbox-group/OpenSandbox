@@ -1611,6 +1611,16 @@ class TestSandboxHealth:
 
 
 class TestFileCat:
+    def test_cat_preserves_escape_sequences_in_redirected_output(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        content = "\x1b[31mred\x1b[0m"
+        mock_sb.files.read_file.return_value = content
+        result = _invoke(
+            runner, ["file", "cat", "sb-1", "/tmp/output.log"], sandbox=mock_sb
+        )
+        assert result.exit_code == 0
+        assert result.stdout == content
+
     def test_cat_outputs_content(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.files.read_file.return_value = "hello world"
@@ -2512,6 +2522,20 @@ class TestCommandLogs:
         assert result.exit_code == 0
         assert "hello-from-exec" in result.output
         assert "424242" not in result.output
+
+    def test_raw_logs_preserve_escape_sequences_across_pages(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
+        mock_sb.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="\x1b[32mfirst", cursor=10),
+            CommandLogs(content="second\x1b[0m\n", cursor=21),
+            CommandLogs(content="", cursor=21),
+        ]
+        result = _invoke(
+            runner, ["command", "logs", "sb-1", "exec-1", "-o", "raw"], sandbox=mock_sb
+        )
+        assert result.exit_code == 0
+        assert result.stdout == "\x1b[32mfirstsecond\x1b[0m\n"
 
     def test_raw_drains_pages_until_cursor_stops(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()

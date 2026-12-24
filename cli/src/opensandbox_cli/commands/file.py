@@ -76,7 +76,7 @@ def file_cat(
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
         content = sandbox.files.read_file(path, encoding=encoding)
-        click.echo(content, nl=False)
+        click.echo(content, nl=False, color=True)
     finally:
         sandbox.close()
 
