@@ -2154,7 +2154,13 @@ export interface components {
             prePause?: components["schemas"]["LifecycleHook"];
             /** @description Runs when the lifecycle server triggers it after a resume */
             postResume?: components["schemas"]["LifecycleHook"];
-            /** @description Termination hook. execd keeps it with the config and does not run it in this version */
+            /**
+             * @description Runs when the sandbox is terminated and execd receives SIGTERM:
+             *     concurrently with the user entrypoint's own shutdown, and before
+             *     execd exits. It runs only after lifecycle startup succeeded, is
+             *     bounded by its `timeoutSeconds`, and is best effort: the outcome is
+             *     logged and never changes how the sandbox exits.
+             */
             preTerminate?: components["schemas"]["LifecycleHook"];
             /** @description Hooks that run on a schedule while the sandbox runs */
             periodic?: components["schemas"]["PeriodicLifecycleHook"][];

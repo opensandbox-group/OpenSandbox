@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -264,6 +265,21 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		},
 	})
 	defer initManager.StopPeriodic()
+	if flag.InitMode {
+		// In init mode SIGTERM belongs to the init lifecycle (forward + graceful
+		// shutdown with the entrypoint's exit status), so the hook runs there: it
+		// starts with the entrypoint's own shutdown and gates the exit.
+		runtime.SetTerminateHook(func() <-chan struct{} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				if hook := initManager.PreTerminateHook(); hook != nil {
+					lifecycle.RunPreTerminate(*hook)
+				}
+			}()
+			return done
+		})
+	}
 
 	engine := web.NewRouter(flag.ServerAccessToken)
 	if !flag.RuntimeInit {
@@ -318,10 +334,15 @@ func runHTTPServer(
 	if !flag.InitMode || len(flag.Args()) == 0 {
 		ctxSignals = append(ctxSignals, syscall.SIGTERM)
 	}
-	serverCtx, stopSignals := signal.NotifyContext(
-		context.Background(),
-		ctxSignals...,
-	)
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	// SIGTERM runs preTerminate before anything else happens (OSEP-0020 R3): main
+	// returns as soon as the server stops, so a hook started after that would
+	// race the exit of the process.
+	stopSignals := watchShutdownSignals(ctxSignals, cancelServer, func() {
+		if hook := initManager.PreTerminateHook(); hook != nil {
+			lifecycle.RunPreTerminate(*hook)
+		}
+	})
 	defer stopSignals()
 	// Watch streams never end on their own, so end them when shutdown starts.
 	stopWatchesOnShutdown := context.AfterFunc(serverCtx, controller.StopFileWatches)
@@ -361,6 +382,36 @@ func runHTTPServer(
 		return nil
 	}
 	return serveHTTPUntilShutdown(serverCtx, listener, engine, startup)
+}
+
+// watchShutdownSignals cancels the server context once one of signals arrives.
+// SIGTERM runs preTerminate to completion first (OSEP-0020 R3); the other
+// signals only cancel. The returned function stops watching and waits for a
+// signal that is already being handled.
+func watchShutdownSignals(signals []os.Signal, cancel context.CancelFunc, preTerminate func()) func() {
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, signals...)
+	watchDone := make(chan struct{})
+	handled := make(chan struct{})
+	go func() {
+		defer close(handled)
+		select {
+		case sig := <-sigCh:
+			if sig == syscall.SIGTERM {
+				preTerminate()
+			}
+		case <-watchDone:
+		}
+		cancel()
+	}()
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			signal.Stop(sigCh)
+			close(watchDone)
+			<-handled
+		})
+	}
 }
 
 func startLifecycle(

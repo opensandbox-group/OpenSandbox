@@ -327,7 +327,7 @@ Properties:
 1. execd: config persistence plus execd-owned `preStart` and `periodic`; tests and execd image release.
 2. `specs/sandbox-lifecycle.yml`: additive `CreateSandboxRequest.lifecycle` with `preStart` and `periodic`; regenerate SDKs and add server create-time transport.
 3. execd: read-only `GET /v1/lifecycle/status` with the startup state and the `preStart`/`periodic` results.
-4. In progress: `POST /v1/lifecycle/run` and `POST /v1/lifecycle/config` are implemented in execd. The signal-driven `preTerminate`, PATCH, and the orchestration of the transition hooks follow once their deferred persistence/failure semantics are resolved.
+4. In progress: `POST /v1/lifecycle/run`, `POST /v1/lifecycle/config`, and the signal-driven `preTerminate` are implemented in execd. `preTerminate` stays inert until the Lifecycle Server exposes it with the grace wiring (R10) and grace-0 pause deletions (R12); PATCH follows once its persistence semantics are resolved.
 5. Docker and K8s provider orchestration, grace-period wiring, and transition E2E coverage.
 6. Pool-mode parity via per-sandbox `spec.taskTemplate` injection (R11), with `preTerminate` gated on `execd_run_as_init` until another explicit TERM route exists (R13).
 

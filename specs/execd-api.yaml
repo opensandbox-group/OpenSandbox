@@ -3869,7 +3869,12 @@ components:
         preTerminate:
           allOf:
             - $ref: "#/components/schemas/LifecycleHook"
-          description: Termination hook. execd keeps it with the config and does not run it in this version
+          description: |
+            Runs when the sandbox is terminated and execd receives SIGTERM:
+            concurrently with the user entrypoint's own shutdown, and before
+            execd exits. It runs only after lifecycle startup succeeded, is
+            bounded by its `timeoutSeconds`, and is best effort: the outcome is
+            logged and never changes how the sandbox exits.
         periodic:
           type: array
           items:

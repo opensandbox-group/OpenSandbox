@@ -17,6 +17,8 @@ package lifecycle
 import (
 	"context"
 	"time"
+
+	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
 
 // Events that POST /v1/lifecycle/run serves.
@@ -121,4 +123,22 @@ func (t *outputTail) Write(p []byte) (int, error) {
 	}
 	t.buf = append(t.buf, p...)
 	return len(p), nil
+}
+
+// RunPreTerminate runs the preTerminate hook when the sandbox is terminated
+// (OSEP-0020 R3) and logs its outcome. Termination is best effort (R4): the
+// result never decides how the sandbox exits, so there is nothing to return.
+// The run is bounded by the hook's own timeout.
+func RunPreTerminate(hook Hook) {
+	log.Info("lifecycle: preTerminate hook started")
+	result := RunHook(context.Background(), hook)
+	switch {
+	case result.TimedOut:
+		log.Warn("lifecycle: preTerminate hook timed out after %s", hook.timeout())
+	case result.ExitCode == 0:
+		log.Info("lifecycle: preTerminate hook completed duration=%dms", result.Duration.Milliseconds())
+	default:
+		log.Warn("lifecycle: preTerminate hook failed exit_code=%d duration=%dms: %v",
+			result.ExitCode, result.Duration.Milliseconds(), result.Err)
+	}
 }

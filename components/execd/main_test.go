@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -348,5 +350,76 @@ func TestServeHTTPUntilShutdownServesDuringStartup(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("HTTP server did not stop after startup completed")
+	}
+}
+
+func TestWatchShutdownSignalsRunsPreTerminateBeforeCancelling(t *testing.T) {
+	var events []string
+	ctx, cancel := context.WithCancel(context.Background())
+	hookStarted := make(chan struct{})
+	releaseHook := make(chan struct{})
+	stop := watchShutdownSignals(
+		[]os.Signal{syscall.SIGTERM},
+		func() { events = append(events, "cancel"); cancel() },
+		func() {
+			events = append(events, "preTerminate")
+			close(hookStarted)
+			<-releaseHook
+			events = append(events, "preTerminate done")
+		},
+	)
+	defer stop()
+
+	// main returns as soon as the server stops, so the hook has to finish first.
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-hookStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SIGTERM did not reach the shutdown watcher")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("server context was cancelled while preTerminate was still running")
+	}
+	close(releaseHook)
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("server context was not cancelled after the hook finished")
+	}
+	stop()
+	if got := strings.Join(events, ","); got != "preTerminate,preTerminate done,cancel" {
+		t.Fatalf("shutdown order = %q", got)
+	}
+}
+
+func TestWatchShutdownSignalsLeavesOtherSignalsToTheServer(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		signal os.Signal
+	}{
+		{name: "SIGINT is not a container termination", signal: os.Interrupt},
+		{name: "a regular stop", signal: nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			stop := watchShutdownSignals([]os.Signal{os.Interrupt}, cancel, func() {
+				t.Error("preTerminate must not run")
+			})
+
+			if test.signal != nil {
+				if err := syscall.Kill(os.Getpid(), test.signal.(syscall.Signal)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stop()
+
+			select {
+			case <-ctx.Done():
+			default:
+				t.Fatal("server context was not cancelled")
+			}
+		})
 	}
 }

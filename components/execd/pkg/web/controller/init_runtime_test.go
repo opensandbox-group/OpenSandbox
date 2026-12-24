@@ -1077,3 +1077,28 @@ func TestApplyLifecycleConfigBecomesTheAllocationDefault(t *testing.T) {
 	require.Same(t, updated, manager.LifecycleConfig())
 	require.Len(t, getLifecycleStatus(t).Periodic, 1, "the allocation restarted the updated periodic hooks")
 }
+
+func TestPreTerminateHookRequiresAReadySandbox(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	t.Setenv(lifecycle.ConfigPathEnv, filepath.Join(t.TempDir(), "lifecycle.toml"))
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: &lifecycle.Config{
+		PreTerminate: &lifecycle.Hook{Command: []string{"true"}},
+	}})
+	t.Cleanup(manager.StopPeriodic)
+
+	// A sandbox whose lifecycle startup did not succeed has no state to flush (R6).
+	require.Nil(t, manager.PreTerminateHook())
+	manager.MarkReady()
+	require.NotNil(t, manager.PreTerminateHook())
+	require.Equal(t, []string{"true"}, manager.PreTerminateHook().Command)
+
+	// The hook is resolved from the effective config at signal time, not at startup.
+	_, status, err := manager.ApplyLifecycleConfig(&lifecycle.Config{
+		PreTerminate: &lifecycle.Hook{Command: []string{"false"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, []string{"false"}, manager.PreTerminateHook().Command)
+}

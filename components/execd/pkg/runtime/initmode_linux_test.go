@@ -451,3 +451,122 @@ func TestRunManagedCommandWithReaper(t *testing.T) {
 		t.Fatalf("RunManagedCommand exit code = %d, want 17", exitCode)
 	}
 }
+
+// launchTerminableEntry starts a workload that exits cleanly on SIGTERM, the
+// way a well-behaved user entrypoint does.
+func launchTerminableEntry(t *testing.T) *managedProcess {
+	t.Helper()
+	installed := filepath.Join(t.TempDir(), "installed")
+	cmd := exec.Command("sh", "-c",
+		"trap 'exit 0' TERM; touch \""+installed+"\"; while :; do sleep 0.05; done")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	mp, err := launchManaged(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = killGroup(mp.pid(), syscall.SIGKILL)
+		_ = mp.Wait()
+	})
+	waitForFile(t, installed, 3*time.Second)
+	return mp
+}
+
+func shortenInitShutdownGrace(t *testing.T) {
+	t.Helper()
+	oldGrace := initShutdownGrace
+	initShutdownGrace = 500 * time.Millisecond
+	t.Cleanup(func() { initShutdownGrace = oldGrace })
+}
+
+func TestTerminateInitWaitsForTheTerminateHook(t *testing.T) {
+	startReaperForTest(t)
+	shortenInitShutdownGrace(t)
+	entry := launchTerminableEntry(t)
+
+	hookStarted := make(chan struct{})
+	releaseHook := make(chan struct{})
+	SetTerminateHook(func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			close(hookStarted)
+			<-releaseHook
+		}()
+		return done
+	})
+	t.Cleanup(func() { SetTerminateHook(nil) })
+
+	exitCode := make(chan int, 1)
+	go terminateInit(entry, func(code int) { exitCode <- code })
+
+	select {
+	case <-hookStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SIGTERM shutdown did not start the terminate hook")
+	}
+	select {
+	case code := <-exitCode:
+		t.Fatalf("terminateInit exited with %d before the hook finished", code)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(releaseHook)
+	select {
+	case code := <-exitCode:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want the entrypoint's 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminateInit did not exit after the hook finished")
+	}
+}
+
+func TestTerminateInitHookProcessIsNotSweptWithTheOtherChildren(t *testing.T) {
+	startReaperForTest(t)
+	shortenInitShutdownGrace(t)
+
+	// The hook outlives the grace that other children get, as a real flush might.
+	marker := filepath.Join(t.TempDir(), "hook-ran")
+	SetTerminateHook(func() <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cmd := exec.Command("sh", "-c", "sleep 0.8; touch \""+marker+"\"")
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			mp, err := launchManaged(cmd)
+			if err != nil {
+				return
+			}
+			_ = mp.Wait()
+		}()
+		return done
+	})
+	t.Cleanup(func() { SetTerminateHook(nil) })
+
+	exitCode := make(chan int, 1)
+	go terminateInit(launchTerminableEntry(t), func(code int) { exitCode <- code })
+
+	select {
+	case <-exitCode:
+	case <-time.After(5 * time.Second):
+		t.Fatal("terminateInit did not exit")
+	}
+	waitForFile(t, marker, 2*time.Second)
+}
+
+func TestTerminateInitWithoutAHookKeepsTheExitCode(t *testing.T) {
+	startReaperForTest(t)
+	shortenInitShutdownGrace(t)
+
+	exitCode := make(chan int, 1)
+	go terminateInit(launchTerminableEntry(t), func(code int) { exitCode <- code })
+
+	select {
+	case code := <-exitCode:
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminateInit did not exit")
+	}
+}

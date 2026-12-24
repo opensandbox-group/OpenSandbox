@@ -186,3 +186,26 @@ func TestRunHookReportedDoesNotWaitForABackgroundWriter(t *testing.T) {
 	assert.Equal(t, "done\n", result.Stdout)
 	assert.Less(t, time.Since(started), 20*time.Second)
 }
+
+func TestRunPreTerminateRunsTheHookAndOutlivesFailures(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "flushed")
+
+	RunPreTerminate(Hook{Command: []string{"sh", "-c", "echo flushed > " + marker}})
+
+	raw, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Equal(t, "flushed\n", string(raw))
+
+	// Termination is best effort (OSEP-0020 R4): a failing hook changes nothing.
+	RunPreTerminate(Hook{Command: []string{"sh", "-c", "exit 3"}})
+	RunPreTerminate(Hook{Command: []string{filepath.Join(t.TempDir(), "missing-binary")}})
+}
+
+func TestRunPreTerminateIsBoundedByTheHookTimeout(t *testing.T) {
+	started := time.Now()
+
+	RunPreTerminate(Hook{Command: []string{"sh", "-c", "sleep 30"}, TimeoutSeconds: 1})
+
+	// The kill path has its own grace; the point is that a hung hook does not run for 30s.
+	require.LessOrEqual(t, time.Since(started), 10*time.Second)
+}

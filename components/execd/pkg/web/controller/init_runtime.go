@@ -156,6 +156,21 @@ func (m *RuntimeInitManager) LifecycleConfig() *lifecycle.Config {
 	return m.config.Load()
 }
 
+// PreTerminateHook returns the hook to run when the sandbox is terminated, or
+// nil when there is none. It is read when the signal arrives rather than kept
+// from startup, so a replaced config applies. Only a sandbox whose lifecycle
+// startup succeeded has state to flush (OSEP-0020 R6).
+func (m *RuntimeInitManager) PreTerminateHook() *lifecycle.Hook {
+	if !m.Ready() {
+		return nil
+	}
+	cfg := m.LifecycleConfig()
+	if cfg == nil {
+		return nil
+	}
+	return cfg.PreTerminate
+}
+
 // ApplyLifecycleConfig makes cfg the effective lifecycle config, replacing
 // every hook. The config is persisted first: a later /internal/init that
 // omits the lifecycle, and execd after a restart, must find the same hooks.

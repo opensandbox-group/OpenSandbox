@@ -864,6 +864,9 @@ func terminateInit(entry *managedProcess, exit func(int)) {
 		log.Warn("init: SIGTERM entrypoint group: %v", err)
 	}
 	stopChildrenExcept(entry)
+	// Started after the sweep above, which would otherwise TERM the hook as one
+	// more child, and waited for below because exit ends the process.
+	hookDone := startTerminateHook()
 	deadline := time.After(initShutdownGrace)
 	select {
 	case <-entry.done:
@@ -877,6 +880,7 @@ func terminateInit(entry *managedProcess, exit func(int)) {
 		}
 	}
 	log.Info("init: exiting after SIGTERM shutdown")
+	<-hookDone
 	exit(initExitCode(entry))
 }
 
