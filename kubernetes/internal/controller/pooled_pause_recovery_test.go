@@ -1184,3 +1184,139 @@ func TestSnapshotHandlePending_ReadsLiveBatchSandboxViaAPIReader(t *testing.T) {
 	require.NoError(t, cachedClient.List(context.Background(), jobs))
 	assert.Empty(t, jobs.Items)
 }
+
+func TestCompletePause_PooledPodTerminatingStillDetaches(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	now := metav1.Now()
+	termPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pool-pod-term-1",
+			Namespace:         "default",
+			DeletionTimestamp: &now,
+			Finalizers:        []string{"example.com/keep-terminating"},
+			Labels: map[string]string{
+				labelPoolName: "test-pool-term",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "busybox:latest"},
+			},
+		},
+	}
+
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-term-1",
+			Namespace:  "default",
+			UID:        "uid-sbx-term-1",
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-term-1"],"poolRef":"test-pool-term"}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			PoolRef: "test-pool-term",
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}).
+		WithObjects(termPod, bs).
+		Build()
+
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	err := r.completePause(context.Background(), bs)
+	require.NoError(t, err)
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-term-1"}, updatedBS))
+	assert.Empty(t, updatedBS.Spec.PoolRef)
+	require.NotNil(t, updatedBS.Spec.Template)
+	require.Len(t, updatedBS.Spec.Template.Spec.Containers, 1)
+	assert.Equal(t, "busybox:latest", updatedBS.Spec.Template.Spec.Containers[0].Image)
+	assert.NotContains(t, updatedBS.Finalizers, finalizerPoolAllocation)
+	assert.Empty(t, updatedBS.Annotations[annoAllocStatusKey])
+
+	updatedPod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-term-1"}, updatedPod))
+	_, hasEvict := updatedPod.Labels[eviction.LabelEvict]
+	assert.False(t, hasEvict, "terminating pod should not be patched with evict label")
+}
+
+func TestCompletePause_PooledPodWithMissingAndAlivePodDetaches(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	alivePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-alive",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool-mixed",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: "main", Image: "alpine:3.20"},
+			},
+		},
+	}
+
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-mixed-1",
+			Namespace:  "default",
+			UID:        "uid-sbx-mixed-1",
+			Finalizers: []string{finalizerPoolAllocation},
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pod-gone","pod-alive"],"poolRef":"test-pool-mixed"}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			PoolRef: "test-pool-mixed",
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}).
+		WithObjects(alivePod, bs).
+		Build()
+
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	err := r.completePause(context.Background(), bs)
+	require.NoError(t, err)
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-mixed-1"}, updatedBS))
+	assert.Empty(t, updatedBS.Spec.PoolRef)
+	require.NotNil(t, updatedBS.Spec.Template)
+	require.Len(t, updatedBS.Spec.Template.Spec.Containers, 1)
+	assert.Equal(t, "alpine:3.20", updatedBS.Spec.Template.Spec.Containers[0].Image)
+	assert.NotContains(t, updatedBS.Finalizers, finalizerPoolAllocation)
+	assert.Empty(t, updatedBS.Annotations[annoAllocStatusKey])
+
+	updatedPod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pod-alive"}, updatedPod))
+	assert.Equal(t, "true", updatedPod.Labels[eviction.LabelEvict])
+}

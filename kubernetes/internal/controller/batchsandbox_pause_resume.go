@@ -571,9 +571,6 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 					}
 					return err
 				}
-				if !pod.DeletionTimestamp.IsZero() {
-					continue
-				}
 				if podPool := pod.Labels[labelPoolName]; podPool != "" && podPool != latestBS.Spec.PoolRef {
 					return fmt.Errorf("pod %s/%s belongs to pool %q, expected %q", pod.Namespace, pod.Name, podPool, latestBS.Spec.PoolRef)
 				}
@@ -583,14 +580,18 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 				return fmt.Errorf("no allocated pods found for pooled BatchSandbox %s/%s", latestBS.Namespace, latestBS.Name)
 			}
 
-			pooledTemplate := sourcePodTemplateForPause(activePods[0])
+			templateSource := activePods[0]
+			for _, pod := range activePods {
+				if pod.DeletionTimestamp.IsZero() {
+					templateSource = pod
+					break
+				}
+			}
+			pooledTemplate := sourcePodTemplateForPause(templateSource)
 			if err := r.markPoolPodsForEviction(ctx, latestBS, activePods); err != nil {
 				return err
 			}
-			markedSet := make(sets.Set[string], len(activePods))
-			for _, pod := range activePods {
-				markedSet.Insert(pod.Name)
-			}
+			checkedSet := sets.New(activeNames...)
 
 			if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 				latest := &sandboxv1alpha1.BatchSandbox{}
@@ -614,7 +615,7 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 					return err
 				}
 				for _, name := range currentActive {
-					if !markedSet.Has(name) {
+					if !checkedSet.Has(name) {
 						return fmt.Errorf("BatchSandbox %s/%s gained unlabelled pool pod %s before detach", latestBS.Namespace, latestBS.Name, name)
 					}
 				}
@@ -631,7 +632,7 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 			bs.Spec.PoolRef = ""
 			controllerutil.RemoveFinalizer(bs, finalizerPoolAllocation)
 			clearPoolAllocationAnnotations(bs.Annotations)
-			log.Info("Detached pooled BatchSandbox after pause", "sourcePod", activePods[0].Name)
+			log.Info("Detached pooled BatchSandbox after pause", "sourcePod", templateSource.Name)
 		}
 	}
 
