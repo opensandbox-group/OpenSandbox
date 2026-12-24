@@ -15,9 +15,12 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os"
+	"sync"
+	"time"
 )
 
 // Events that POST /v1/lifecycle/run serves.
@@ -81,53 +84,91 @@ func RunHookReported(parent context.Context, hook Hook) RunResult {
 	return runHookReported(parent, hook, os.Stdout, os.Stderr)
 }
 
-// runHookReported captures the hook's output in files and, once the hook is
-// done, copies it to logOut and logErr. A pipe would need os/exec's copying
-// goroutine, which the init reaper's wait path never joins.
-func runHookReported(parent context.Context, hook Hook, logOut, logErr io.Writer) RunResult {
-	stdout, stderr, cleanup, err := captureHookOutput()
-	if err != nil {
-		// The hook has to run whether or not its output can be captured.
-		return reportHook(runHook(parent, hook, logOut, logErr), outputTail{}, outputTail{})
-	}
-	defer cleanup()
+// runHookReported streams what the hook writes to logOut and logErr and keeps
+// a tail of each for the response. The hook writes to the ends of a pipe,
+// which are files: os/exec starts no copying goroutine of its own, which the
+// init reaper would never join.
+func runHookReported(parent context.Context, hook Hook, logOut, logErr *os.File) RunResult {
+	stdout := newHookOutput(logOut)
+	stderr := newHookOutput(logErr)
 
-	result := runHook(parent, hook, stdout, stderr)
-	return reportHook(result, drainHookOutput(stdout, logOut), drainHookOutput(stderr, logErr))
+	result := runHook(parent, hook, stdout.sink(), stderr.sink())
+	return reportHook(result, stdout.finish(), stderr.finish())
 }
 
-// captureHookOutput creates the files a hook's output is captured in. cleanup
-// removes them.
-func captureHookOutput() (stdout, stderr *os.File, cleanup func(), err error) {
-	dir, err := os.MkdirTemp("", "execd-hook-")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	stdout, err = os.CreateTemp(dir, "stdout-")
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, nil, nil, err
-	}
-	stderr, err = os.CreateTemp(dir, "stderr-")
-	if err != nil {
-		_ = stdout.Close()
-		_ = os.RemoveAll(dir)
-		return nil, nil, nil, err
-	}
-	return stdout, stderr, func() {
-		_ = stdout.Close()
-		_ = stderr.Close()
-		_ = os.RemoveAll(dir)
-	}, nil
+// hookOutputDrainGrace bounds the wait for a hook's output once its process is
+// gone, for a descendant it started that keeps the pipe open.
+const hookOutputDrainGrace = time.Second
+
+// hookOutput is one output stream of a reported hook. A reader copies what the
+// hook writes to log and keeps a tail. It ends when the last writer closes the
+// pipe: what a process the hook left behind writes keeps going to the log
+// until that process exits, and is stored nowhere.
+type hookOutput struct {
+	log       *os.File
+	pipeWrite *os.File
+	pipeRead  *os.File
+	done      chan struct{}
+	mu        sync.Mutex
+	tail      outputTail
 }
 
-// drainHookOutput copies what the hook wrote to file into log, and returns the
-// tail it kept of it.
-func drainHookOutput(file *os.File, log io.Writer) outputTail {
-	tail := outputTail{limit: maxReportedHookOutput}
-	_, _ = file.Seek(0, io.SeekStart)
-	_, _ = io.Copy(io.MultiWriter(&tail, log), file)
-	return tail
+func newHookOutput(log *os.File) *hookOutput {
+	read, write, err := os.Pipe()
+	if err != nil {
+		// Without a pipe the stream goes straight to the log, uncaptured.
+		return &hookOutput{log: log, pipeWrite: log}
+	}
+	o := &hookOutput{
+		log:       log,
+		pipeWrite: write,
+		pipeRead:  read,
+		done:      make(chan struct{}),
+		tail:      outputTail{limit: maxReportedHookOutput},
+	}
+	go o.copy()
+	return o
+}
+
+// sink is the hook's end of the stream.
+func (o *hookOutput) sink() *os.File {
+	return o.pipeWrite
+}
+
+func (o *hookOutput) copy() {
+	defer close(o.done)
+	defer o.pipeRead.Close()
+	_, _ = io.Copy(funcWriter(o.write), o.pipeRead)
+}
+
+func (o *hookOutput) write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	_, _ = o.tail.Write(p)
+	return o.log.Write(p)
+}
+
+// finish returns the tail once the hook's process is gone. It gives up the
+// hook's end of the pipe: when every writer has closed it, the reader has
+// copied all of the output.
+func (o *hookOutput) finish() outputTail {
+	if o.pipeRead == nil {
+		return outputTail{}
+	}
+	_ = o.pipeWrite.Close()
+	select {
+	case <-o.done:
+	case <-time.After(hookOutputDrainGrace):
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return outputTail{limit: o.tail.limit, buf: bytes.Clone(o.tail.buf)}
+}
+
+type funcWriter func([]byte) (int, error)
+
+func (f funcWriter) Write(p []byte) (int, error) {
+	return f(p)
 }
 
 // reportHook turns the outcome of a run into its response.

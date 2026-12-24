@@ -15,7 +15,6 @@
 package lifecycle
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -144,48 +143,77 @@ func TestRunHookReportedReturnsExitCodeAndOutputTail(t *testing.T) {
 	assert.GreaterOrEqual(t, result.DurationMs, int64(20))
 }
 
+// logFile stands in for one of execd's log streams. The hook writes to it
+// through another descriptor, so it is read back by name.
+func logFile(t *testing.T) *os.File {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "execd-log")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	return file
+}
+
+func readLog(t *testing.T, file *os.File) string {
+	t.Helper()
+	raw, err := os.ReadFile(file.Name())
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func waitForLog(t *testing.T, file *os.File, want string) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		raw, err := os.ReadFile(file.Name())
+		require.NoError(t, err)
+		if string(raw) == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log = %q, want %q", raw, want)
+		}
+	}
+}
+
 func TestRunHookReportedBoundsTheOutputItReturns(t *testing.T) {
 	big := strings.Repeat("x", maxReportedHookOutput) + "tail"
-	var stdout, stderr bytes.Buffer
+	stdout, stderr := logFile(t), logFile(t)
 
-	result := runHookReported(context.Background(), Hook{Command: []string{"printf", "%s", big}}, &stdout, &stderr)
+	result := runHookReported(context.Background(), Hook{Command: []string{"printf", "%s", big}}, stdout, stderr)
 
 	assert.Len(t, result.Stdout, maxReportedHookOutput)
 	assert.True(t, strings.HasSuffix(result.Stdout, "tail"))
-	assert.Equal(t, big, stdout.String(), "the execd logs get all of it")
-	assert.Empty(t, stderr.String())
+	assert.Equal(t, big, readLog(t, stdout), "the execd logs get all of it")
+	assert.Empty(t, readLog(t, stderr))
 }
 
 func TestRunHookReportedWritesTheHookOutputToTheExecdLogs(t *testing.T) {
-	var stdout, stderr bytes.Buffer
+	stdout, stderr := logFile(t), logFile(t)
 
 	result := runHookReported(context.Background(), Hook{
 		Command: []string{"sh", "-c", "echo out; echo err >&2; exit 3"},
-	}, &stdout, &stderr)
+	}, stdout, stderr)
 
 	assert.Equal(t, 3, *result.ExitCode)
 	assert.Equal(t, "out\n", result.Stdout)
 	assert.Equal(t, "err\n", result.Stderr)
-	assert.Equal(t, "out\n", stdout.String())
-	assert.Equal(t, "err\n", stderr.String())
+	assert.Equal(t, "out\n", readLog(t, stdout))
+	assert.Equal(t, "err\n", readLog(t, stderr))
 }
 
-func TestRunHookReportedRunsTheHookWhenItsOutputCannotBeCaptured(t *testing.T) {
-	notADirectory := filepath.Join(t.TempDir(), "file")
-	require.NoError(t, os.WriteFile(notADirectory, nil, 0o600))
-	t.Setenv("TMPDIR", notADirectory)
-	var stdout, stderr bytes.Buffer
+// A process the hook left behind keeps the stream open. The run does not wait
+// for it, and what it writes afterwards still reaches the execd logs instead
+// of piling up in a file nobody reads.
+func TestRunHookReportedKeepsLoggingABackgroundWriter(t *testing.T) {
+	stdout, stderr := logFile(t), logFile(t)
 
 	result := runHookReported(context.Background(), Hook{
-		Command: []string{"sh", "-c", "echo out; echo err >&2; exit 3"},
-	}, &stdout, &stderr)
+		Command: []string{"sh", "-c", "(sleep 2; echo late) & echo done"},
+	}, stdout, stderr)
 
 	require.NotNil(t, result.ExitCode)
-	assert.Equal(t, 3, *result.ExitCode, "the hook runs uncaptured")
-	assert.Empty(t, result.Stdout)
-	assert.Empty(t, result.Stderr)
-	assert.Equal(t, "out\n", stdout.String())
-	assert.Equal(t, "err\n", stderr.String())
+	assert.Equal(t, "done\n", result.Stdout)
+	waitForLog(t, stdout, "done\nlate\n")
+	assert.Empty(t, readLog(t, stderr))
 }
 
 func TestRunHookReportedReportsTimeout(t *testing.T) {
