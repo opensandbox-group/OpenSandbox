@@ -694,6 +694,93 @@ async def test_pause_drops_a_handle_registered_while_it_was_in_flight(
     assert late.closed is True
 
 
+@pytest.mark.asyncio
+async def test_pause_fences_a_lazy_connect_that_started_before_it(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    created: list[_FakeSandbox] = []
+
+    class _MetricsSandbox(_FakeSandbox):
+        async def get_metrics(self):
+            return "metrics"
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            entered.set()
+            await release.wait()
+            sbx = _MetricsSandbox(sandbox_id)
+            created.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(
+        fake.tools["sandbox_get_metrics"]("sbx-pause-race", connect_if_missing=True)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    # Nothing is registered yet, so the pause goes through the manager and
+    # completes before the connect returns its handle.
+    response = await fake.tools["sandbox_pause"]("sbx-pause-race")
+
+    assert response.status == "paused"
+    release.set()
+    with pytest.raises(ToolError, match="paused while connection was in progress"):
+        await inflight
+
+    assert "sbx-pause-race" not in state.sandboxes
+    assert created[0].closed is True
+    # A connection that starts after the pause is not affected.
+    assert (
+        await fake.tools["sandbox_get_metrics"]("sbx-pause-race", connect_if_missing=True)
+        == "metrics"
+    )
+    assert state.sandboxes["sbx-pause-race"] is created[1]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_connect_paused_inflight_does_not_register(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    connected: list[_FakeSandbox] = []
+
+    class _InfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            raise AssertionError("get_info must not run when paused during connect")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            entered.set()
+            await release.wait()
+            sbx = _InfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(fake.tools["sandbox_connect"]("sbx-paused-race"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_pause"]("sbx-paused-race")
+    release.set()
+
+    with pytest.raises(ToolError, match="paused while connection was in progress"):
+        await inflight
+
+    assert "sbx-paused-race" not in state.sandboxes
+    assert connected[0].closed is True
+
+
 class _InfoSandbox(_FakeSandbox):
     def __init__(self, sandbox_id: str) -> None:
         super().__init__(sandbox_id)
