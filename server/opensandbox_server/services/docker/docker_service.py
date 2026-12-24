@@ -30,6 +30,7 @@ from weakref import WeakValueDictionary
 import docker
 from docker.errors import APIError, DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import RequestException
 
 from opensandbox_server.extensions import (
     ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY,
@@ -481,39 +482,55 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             mount_keys = []
 
+        managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
+        try:
+            parsed_managed_volumes = json.loads(managed_volumes_raw)
+            if isinstance(parsed_managed_volumes, list):
+                managed_volumes = [
+                    vol for vol in parsed_managed_volumes if isinstance(vol, str) and vol
+                ]
+            else:
+                managed_volumes = []
+        except (TypeError, json.JSONDecodeError):
+            managed_volumes = []
+
         try:
             state = container.attrs.get("State", {})
             if state.get("Running", False):
                 container.kill()
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             logger.warning(f"Failed to stop expired sandbox {sandbox_id}: {exc}")
 
         try:
             container.remove(force=True)
-        except DockerException as exc:
+        except DockerNotFound:
+            # Another owner may already have released this container's OSSFS
+            # references (e.g. concurrent delete or create rollback), so keep
+            # them while completing the remaining idempotent cleanup now.
+            self._cleanup_deleted_sandbox_resources(
+                sandbox_id,
+                labels=labels,
+                mount_keys=[],
+                managed_volumes=managed_volumes,
+            )
+            return
+        except (DockerException, RequestException) as exc:
             logger.warning(f"Failed to remove expired sandbox {sandbox_id}: {exc}")
             # Re-read ownership on retry: a concurrent DELETE may already
             # have released the mount references captured by this callback.
             self._schedule_expiration(
-                sandbox_id, datetime.now(timezone.utc) + timedelta(seconds=30),
+                sandbox_id,
+                datetime.now(timezone.utc) + timedelta(seconds=30),
                 update_expiration=False,
             )
             return
 
-        managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
-        try:
-            managed_volumes: list[str] = json.loads(managed_volumes_raw)
-        except (TypeError, json.JSONDecodeError):
-            managed_volumes = []
-
-        self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_egress_sidecar(sandbox_id)
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
-        self._metadata_store.delete(sandbox_id)
+        self._cleanup_deleted_sandbox_resources(
+            sandbox_id,
+            labels=labels,
+            mount_keys=mount_keys,
+            managed_volumes=managed_volumes,
+        )
 
     def _restore_existing_sandboxes(self) -> None:
         """Rebuild expiration timers and mount references from Docker list labels.

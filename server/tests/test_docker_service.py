@@ -17,6 +17,7 @@ import json
 import os
 import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, PropertyMock, call, patch
 
@@ -25,6 +26,7 @@ from docker.models.containers import ContainerCollection
 import pytest
 from fastapi import HTTPException, status
 from pydantic import SecretStr, ValidationError
+from requests.exceptions import ConnectionError as RequestsConnectionError, ReadTimeout
 
 from opensandbox_server.config import (
     AppConfig,
@@ -3202,21 +3204,18 @@ def test_pause_resume_sidecar_race_preserves_failure_and_rollback(operation, doc
         main.unpause.assert_called_once_with()
 
 
-@pytest.mark.parametrize("docker_status", [404, 409, 500])
+@pytest.mark.parametrize("docker_status", [409, 500])
 def test_expire_sandbox_removal_race_retries_without_releasing_stale_mounts(tmp_path, docker_status):
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
     service._metadata_store.set_expiration("sandbox-id", datetime.now(timezone.utc) - timedelta(seconds=1))
     main = _lifecycle_container("main-id", running=True, paused=False)
     main.attrs["Config"]["Labels"][SANDBOX_OSSFS_MOUNTS_LABEL] = '["shared-mount"]'
-    error_type = DockerNotFound if docker_status == 404 else APIError
-    error = error_type(
+    error = APIError(
         "removal raced", response=MagicMock(status_code=docker_status),
         explanation="removal of container main-id is already in progress",
     )
     main.remove.side_effect = error
-    if docker_status == 404:
-        main.kill.side_effect = error
     missing = HTTPException(status_code=404, detail={
         "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
         "message": "Sandbox sandbox-id not found.",
@@ -3242,6 +3241,131 @@ def test_expire_sandbox_removal_race_retries_without_releasing_stale_mounts(tmp_
         cleanup_sidecar.assert_called_once_with("sandbox-id")
         release_mounts.assert_not_called()
         assert service._metadata_store.get_expiration("sandbox-id") is None
+
+
+def _run_expire_scenario(tmp_path, *, kill_error=None, remove_error=None):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    expired_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    service._metadata_store.set_expiration("sandbox-id", expired_at)
+    timer = MagicMock()
+    service._expiration_timers["sandbox-id"] = timer
+    service._sandbox_expirations["sandbox-id"] = expired_at
+    service._expiration_fallback_mount_keys["sandbox-id"] = ["fallback-mount"]
+    jwks_invalidator = MagicMock()
+    service.set_jwks_invalidator(jwks_invalidator)
+
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    labels = main.attrs["Config"]["Labels"]
+    labels[SANDBOX_OSSFS_MOUNTS_LABEL] = '["shared-mount"]'
+    labels[SANDBOX_MANAGED_VOLUMES_LABEL] = '["managed-vol"]'
+    labels[SANDBOX_PLATFORM_OS_LABEL] = "windows"
+    if kill_error is not None:
+        main.kill.side_effect = kill_error
+    if remove_error is not None:
+        main.remove.side_effect = remove_error
+
+    before = datetime.now(timezone.utc)
+    with (
+        patch.object(docker_service.logger, "warning") as warning,
+        patch.object(service, "_get_container_by_sandbox_id", return_value=main),
+        patch.object(service, "_schedule_expiration") as schedule,
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_cleanup_windows_oem_volume") as cleanup_oem,
+        patch.object(service, "_release_ossfs_mounts") as release_mounts,
+        patch.object(service, "_cleanup_managed_volumes") as cleanup_volumes,
+    ):
+        service._expire_sandbox("sandbox-id")
+    after = datetime.now(timezone.utc)
+
+    return SimpleNamespace(
+        service=service, main=main, labels=labels, expired_at=expired_at,
+        before=before, after=after, timer=timer, jwks_invalidator=jwks_invalidator,
+        warning=warning, schedule=schedule, cleanup_sidecar=cleanup_sidecar,
+        cleanup_oem=cleanup_oem, release_mounts=release_mounts, cleanup_volumes=cleanup_volumes,
+    )
+
+
+@pytest.mark.parametrize(
+    "kill_error",
+    [ReadTimeout("daemon read timed out"), RequestsConnectionError("daemon disconnected")],
+)
+def test_expire_sandbox_kill_request_exception_continues_removal_and_cleanup(tmp_path, kill_error):
+    res = _run_expire_scenario(tmp_path, kill_error=kill_error)
+
+    res.main.kill.assert_called_once_with()
+    res.main.remove.assert_called_once_with(force=True)
+    res.schedule.assert_not_called()
+    res.timer.cancel.assert_called_once_with()
+    assert "sandbox-id" not in res.service._expiration_timers
+    assert "sandbox-id" not in res.service._sandbox_expirations
+    assert "sandbox-id" not in res.service._expiration_fallback_mount_keys
+    res.cleanup_sidecar.assert_called_once_with("sandbox-id")
+    res.jwks_invalidator.assert_called_once_with("sandbox-id")
+    res.cleanup_oem.assert_called_once_with("sandbox-id", res.labels)
+    res.release_mounts.assert_called_once_with(["shared-mount"])
+    res.cleanup_volumes.assert_called_once_with("sandbox-id", ["managed-vol"])
+    assert res.service._metadata_store.get_expiration("sandbox-id") is None
+    res.warning.assert_called_once()
+    assert "Failed to stop expired sandbox sandbox-id" in res.warning.call_args.args[0]
+    assert str(kill_error) in res.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "remove_error",
+    [ReadTimeout("daemon read timed out"), RequestsConnectionError("daemon disconnected")],
+)
+def test_expire_sandbox_remove_request_exception_schedules_retry_without_cleanup(
+    tmp_path, remove_error,
+):
+    res = _run_expire_scenario(tmp_path, remove_error=remove_error)
+
+    res.main.kill.assert_called_once_with()
+    res.main.remove.assert_called_once_with(force=True)
+    res.schedule.assert_called_once()
+    assert res.schedule.call_args.args[0] == "sandbox-id"
+    retry_at = res.schedule.call_args.args[1]
+    assert res.before + timedelta(seconds=30) <= retry_at <= res.after + timedelta(seconds=30)
+    assert res.schedule.call_args.kwargs == {"update_expiration": False}
+    res.cleanup_sidecar.assert_not_called()
+    res.jwks_invalidator.assert_not_called()
+    res.cleanup_oem.assert_not_called()
+    res.release_mounts.assert_not_called()
+    res.cleanup_volumes.assert_not_called()
+    assert res.service._metadata_store.get_expiration("sandbox-id") == res.expired_at.isoformat()
+    res.warning.assert_called_once()
+    assert "Failed to remove expired sandbox sandbox-id" in res.warning.call_args.args[0]
+    assert str(remove_error) in res.warning.call_args.args[0]
+
+
+@pytest.mark.parametrize("kill_raises_not_found", [False, True])
+def test_expire_sandbox_remove_not_found_cleans_up_immediately_without_releasing_ossfs_mounts(
+    tmp_path, kill_raises_not_found,
+):
+    not_found = DockerNotFound(
+        "No such container: main-id",
+        response=MagicMock(status_code=404),
+        explanation="No such container: main-id",
+    )
+    res = _run_expire_scenario(
+        tmp_path,
+        kill_error=not_found if kill_raises_not_found else None,
+        remove_error=not_found,
+    )
+
+    res.main.kill.assert_called_once_with()
+    res.main.remove.assert_called_once_with(force=True)
+    res.schedule.assert_not_called()
+    res.timer.cancel.assert_called_once_with()
+    assert "sandbox-id" not in res.service._expiration_timers
+    assert "sandbox-id" not in res.service._sandbox_expirations
+    assert "sandbox-id" not in res.service._expiration_fallback_mount_keys
+    res.cleanup_sidecar.assert_called_once_with("sandbox-id")
+    res.jwks_invalidator.assert_called_once_with("sandbox-id")
+    res.cleanup_oem.assert_called_once_with("sandbox-id", res.labels)
+    res.cleanup_volumes.assert_called_once_with("sandbox-id", ["managed-vol"])
+    res.release_mounts.assert_not_called()
+    assert res.service._metadata_store.get_expiration("sandbox-id") is None
 
 
 def test_pause_sandbox_pauses_main_before_egress_sidecar():
