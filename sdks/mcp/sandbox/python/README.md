@@ -4,6 +4,8 @@
 
 OpenSandbox MCP Server exposes the OpenSandbox Python SDK as MCP tools for Claude Code, Cursor, and other MCP-capable clients. It provides focused sandbox lifecycle management, command execution, and text file operations.
 
+<!-- mcp-name: io.github.opensandbox-group/opensandbox-mcp -->
+
 ## 2. Installation & Startup
 
 ### Source

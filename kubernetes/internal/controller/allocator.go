@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -490,7 +491,7 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes 
 	allRequest := make([]*algorithm.SandboxRequest, 0, len(sandboxes))
 	for _, sandbox := range sandboxes {
 		existingSandboxes[sandbox.Name] = struct{}{}
-		request, err := allocator.getSandboxRequest(ctx, sandbox)
+		request, err := allocator.getSandboxRequest(ctx, sandbox, podAllocation)
 		if err != nil {
 			return nil, err
 		}
@@ -513,7 +514,7 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes 
 	return allRequest, nil
 }
 
-func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*algorithm.SandboxRequest, error) {
+func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, podAllocation map[string]string) (*algorithm.SandboxRequest, error) {
 	allocated, err := allocator.GetSandboxAllocation(ctx, sandbox)
 	if err != nil {
 		return nil, err
@@ -523,6 +524,11 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 		return nil, err
 	}
 
+	request := &algorithm.SandboxRequest{
+		SandboxName:   sandbox.Name,
+		CurAllocation: allocated,
+		CurReleased:   released,
+	}
 	deleting := !sandbox.DeletionTimestamp.IsZero()
 	var release []string
 	if deleting && !controllerutil.ContainsFinalizer(sandbox, finalizerTaskCleanup) {
@@ -532,34 +538,40 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 		// While task cleanup owns the pods, only recycle explicit handoffs.
 		// The same annotation carries normal task completion and pause releases.
 		release, err = allocator.getSandboxRelease(ctx, sandbox)
-		if err != nil {
+	}
+
+	releasedSet := sets.New(released...)
+	if err != nil {
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &syntaxErr) && !errors.As(err, &typeErr) {
 			return nil, err
 		}
+		// Skip both allocation and release for this sandbox only if the
+		// store still excludes its outstanding Pods from the free list.
+		for _, pod := range allocated {
+			if !releasedSet.Has(pod) && podAllocation[pod] != sandbox.Name {
+				return nil, fmt.Errorf("cannot verify reservation for pod %s of sandbox %s: %w", pod, sandbox.Name, err)
+			}
+		}
+		logf.FromContext(ctx).Error(err, "Skipping sandbox with malformed alloc-release", "sandbox", client.ObjectKeyFromObject(sandbox))
+		return request, nil
 	}
-	releasedSet := sets.New(released...)
-	toRelease := make([]string, 0, len(release))
+
+	request.ToRelease = make([]string, 0, len(release))
 	for _, pod := range release {
 		if !releasedSet.Has(pod) {
-			toRelease = append(toRelease, pod)
+			request.ToRelease = append(request.ToRelease, pod)
 		}
 	}
 
-	var supplement int32
 	if !deleting && sandbox.Spec.Replicas != nil {
-		supplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
+		request.PodSupplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
 	}
-	var minAvailable int32
 	if sandbox.Spec.AllocationPolicy != nil && sandbox.Spec.AllocationPolicy.MinAvailable != nil {
-		minAvailable = *sandbox.Spec.AllocationPolicy.MinAvailable
+		request.MinAvailable = *sandbox.Spec.AllocationPolicy.MinAvailable
 	}
-	return &algorithm.SandboxRequest{
-		SandboxName:   sandbox.Name,
-		CurAllocation: allocated,
-		CurReleased:   released,
-		PodSupplement: supplement,
-		ToRelease:     toRelease,
-		MinAvailable:  minAvailable,
-	}, nil
+	return request, nil
 }
 
 func (allocator *defaultAllocator) GetSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error) {

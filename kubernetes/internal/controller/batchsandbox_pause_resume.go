@@ -306,6 +306,14 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 				result, err := r.handlePause(ctx, bs)
 				return result, true, err
 			}
+			if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed ||
+				bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePending {
+				// spec.pause stays false after a resume, so the resume's own template
+				// rewrite or a renew-only spec change also lands here. A live sandbox
+				// has nothing to resume; the normal flow ACKs the generation.
+				log.Info("Dispatch: sandbox is not paused, skipping resume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
+				return ctrl.Result{}, false, nil
+			}
 			log.Info("Dispatch: handleResume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 			result, err := r.handleResume(ctx, bs)
 			return result, true, err

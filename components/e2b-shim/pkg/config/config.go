@@ -73,6 +73,7 @@ type TemplateMapping struct {
 	NativeTemplateID    string   `json:"native_template_id"`
 	Revision            string   `json:"revision"`
 	ExpectedEnvdVersion string   `json:"expected_envd_version"`
+	DefaultUser         string   `json:"default_user"`
 	Ready               *bool    `json:"ready,omitempty"`
 	ProfileCompatible   *bool    `json:"profile_compatible,omitempty"`
 	TimeoutMaxSeconds   *int64   `json:"timeout_max_seconds,omitempty"`

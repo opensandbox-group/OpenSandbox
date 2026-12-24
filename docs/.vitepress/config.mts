@@ -230,6 +230,7 @@ export default withMermaid(defineConfig({
             { text: "OCI Templates", link: "/guides/oci-templates" },
             { text: "Lifecycle Hooks", link: "/guides/lifecycle-hooks" },
             { text: "Client Pool", link: "/guides/client-pool" },
+            { text: "Sandbox Extensions", link: "/guides/sandbox-extensions" },
           ],
         },
         {

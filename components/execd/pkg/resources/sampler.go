@@ -113,8 +113,35 @@ func (s *sampler) snapshotFor(revision *binding.Snapshot) *Snapshot {
 	return snapshot
 }
 
+// TriggerSample wakes the sampler immediately when the active allocation does
+// not have a completed snapshot yet, without blocking the caller.
+func TriggerSample() {
+	defaultSampler.triggerSample()
+}
+
+func (s *sampler) triggerSample() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wakeForAllocationLocked(binding.CurrentSnapshot())
+}
+
+// wakeForAllocationLocked cancels an in-flight round for a different binding
+// snapshot when the current allocation still lacks a completed sample.
+// Callers must hold s.mu.
+func (s *sampler) wakeForAllocationLocked(revision *binding.Snapshot) bool {
+	if s.snapshotFor(revision) != nil {
+		return true
+	}
+	// A new allocation needs a fresh baseline. Wake a sampler that is
+	// still waiting in the previous allocation's CPU window.
+	if s.cancelRound != nil && s.roundRevision != revision {
+		s.cancelRound()
+	}
+	return false
+}
+
 // WaitForSnapshot waits for a completed sample for the active allocation.
-// Runtime startup uses it before publishing readiness.
+// Runtime startup and on-demand metrics reads use it before serving cold data.
 func WaitForSnapshot(ctx context.Context) error {
 	return defaultSampler.waitForSnapshot(ctx)
 }
@@ -123,14 +150,9 @@ func (s *sampler) waitForSnapshot(ctx context.Context) error {
 	for {
 		s.mu.Lock()
 		revision := binding.CurrentSnapshot()
-		if s.snapshotFor(revision) != nil {
+		if s.wakeForAllocationLocked(revision) {
 			s.mu.Unlock()
 			return nil
-		}
-		// A new allocation needs a fresh baseline. Wake a sampler that is
-		// still waiting in the previous allocation's CPU window.
-		if s.cancelRound != nil && s.roundRevision != revision {
-			s.cancelRound()
 		}
 		if s.updated == nil {
 			s.updated = make(chan struct{})

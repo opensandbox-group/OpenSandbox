@@ -314,6 +314,10 @@ class RunCommandOpts(BaseModel):
     background: bool = Field(
         default=False, description="Whether to run in background (detached)"
     )
+    cancel_on_disconnect: bool = Field(
+        default=False,
+        description="Cancel the foreground command when the HTTP/SSE client disconnects. Ignored when background is true.",
+    )
     working_directory: str | None = Field(
         default=None,
         description="Directory to execute command in",
