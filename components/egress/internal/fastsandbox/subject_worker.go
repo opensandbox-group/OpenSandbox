@@ -200,7 +200,8 @@ func (s *fastSandboxPolicyServer) awaitSubjectReadyACK(ctx context.Context, subj
 		s.mu.Lock()
 		d := s.subjectDrain
 		if d == nil || d.readyWait <= 0 || !s.fenceMatchesLocked(subj, fence) || s.pendingPolicies[subj] == nil ||
-			!s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || s.subjectSnapshotAcknowledgedLocked(subj, fence) {
+			!s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || d.installFailed[subj] ||
+			s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 			s.mu.Unlock()
 			return
 		}
@@ -324,13 +325,14 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.acked, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
-			d.wakeACKWaitersLocked(subj)
 		}
 		delete(d.installFailed, subj)
 		d.fences[subj] = fence
 		d.nextRegistration++
 		registration = d.nextRegistration
 		d.registrations[subj] = registration
+		// Even a same-fence SET retires writes waiting on the old registration.
+		d.wakeACKWaitersLocked(subj)
 	}
 	intent := fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, unload: unload, epoch: d.current, registration: registration}
 	if !unload {
@@ -471,6 +473,7 @@ func (d *fastSandboxSubjectDrain) markSnapshotFailureLocked(subj subject.Subject
 		d.snapshotFailures = make(map[subject.Subject]bool)
 	}
 	d.snapshotFailures[subj] = true
+	d.wakeACKWaitersLocked(subj)
 	d.degradeLocked(reason)
 }
 
