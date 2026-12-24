@@ -593,30 +593,38 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 			}
 			checkedSet := sets.New(activeNames...)
 
+			firstAttempt := true
 			if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-				latest := &sandboxv1alpha1.BatchSandbox{}
-				if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: latestBS.Namespace, Name: latestBS.Name}, latest); err != nil {
-					return err
-				}
-				if latestBS.UID != "" && latest.UID != latestBS.UID {
-					return fmt.Errorf("BatchSandbox %s/%s UID changed before detach", latestBS.Namespace, latestBS.Name)
-				}
-				if !latest.DeletionTimestamp.IsZero() {
-					return fmt.Errorf("BatchSandbox %s/%s is terminating before detach", latestBS.Namespace, latestBS.Name)
-				}
-				if !strategy.NewPoolStrategy(latest).IsPooledMode() {
-					return nil
-				}
-				if latest.Spec.PoolRef != latestBS.Spec.PoolRef {
-					return fmt.Errorf("BatchSandbox %s/%s poolRef changed from %q to %q", latestBS.Namespace, latestBS.Name, latestBS.Spec.PoolRef, latest.Spec.PoolRef)
-				}
-				currentActive, err := activePoolPodNamesForPause(latest)
-				if err != nil {
-					return err
-				}
-				for _, name := range currentActive {
-					if !checkedSet.Has(name) {
-						return fmt.Errorf("BatchSandbox %s/%s gained unlabelled pool pod %s before detach", latestBS.Namespace, latestBS.Name, name)
+				var latest *sandboxv1alpha1.BatchSandbox
+				if firstAttempt && latestBS.ResourceVersion != "" {
+					firstAttempt = false
+					latest = latestBS.DeepCopy()
+				} else {
+					firstAttempt = false
+					latest = &sandboxv1alpha1.BatchSandbox{}
+					if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: latestBS.Namespace, Name: latestBS.Name}, latest); err != nil {
+						return err
+					}
+					if latestBS.UID != "" && latest.UID != latestBS.UID {
+						return fmt.Errorf("BatchSandbox %s/%s UID changed before detach", latestBS.Namespace, latestBS.Name)
+					}
+					if !latest.DeletionTimestamp.IsZero() {
+						return fmt.Errorf("BatchSandbox %s/%s is terminating before detach", latestBS.Namespace, latestBS.Name)
+					}
+					if !strategy.NewPoolStrategy(latest).IsPooledMode() {
+						return nil
+					}
+					if latest.Spec.PoolRef != latestBS.Spec.PoolRef {
+						return fmt.Errorf("BatchSandbox %s/%s poolRef changed from %q to %q", latestBS.Namespace, latestBS.Name, latestBS.Spec.PoolRef, latest.Spec.PoolRef)
+					}
+					currentActive, err := activePoolPodNamesForPause(latest)
+					if err != nil {
+						return err
+					}
+					for _, name := range currentActive {
+						if !checkedSet.Has(name) {
+							return fmt.Errorf("BatchSandbox %s/%s gained unlabelled pool pod %s before detach", latestBS.Namespace, latestBS.Name, name)
+						}
 					}
 				}
 				base := latest.DeepCopy()

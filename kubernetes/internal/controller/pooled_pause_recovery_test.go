@@ -1025,28 +1025,29 @@ func TestCompletePause_AbortsDetachWhenNewPodAllocatedAfterLabeling(t *testing.T
 	}
 
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pod1, pod2, bs).Build()
-	var bsReads atomic.Int32
-	apiReader := interceptor.NewClient(c, interceptor.Funcs{
-		Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && key.Name == "sbx-1" {
-				if bsReads.Add(1) == 3 {
-					live := &sandboxv1alpha1.BatchSandbox{}
-					if err := cli.Get(ctx, key, live); err != nil {
-						return err
-					}
-					live.Annotations[annoAllocStatusKey] = `{"pods":["pool-pod-1","pool-pod-2"],"poolRef":"test-pool-abort-detach"}`
-					if err := cli.Update(ctx, live); err != nil {
-						return err
-					}
+	var injected atomic.Bool
+	patchedClient := interceptor.NewClient(c, interceptor.Funcs{
+		Patch: func(ctx context.Context, cli client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := cli.Patch(ctx, obj, patch, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*corev1.Pod); ok && obj.GetName() == "pool-pod-1" && injected.CompareAndSwap(false, true) {
+				live := &sandboxv1alpha1.BatchSandbox{}
+				if err := cli.Get(ctx, types.NamespacedName{Namespace: "default", Name: "sbx-1"}, live); err != nil {
+					return err
+				}
+				live.Annotations[annoAllocStatusKey] = `{"pods":["pool-pod-1","pool-pod-2"],"poolRef":"test-pool-abort-detach"}`
+				if err := cli.Update(ctx, live); err != nil {
+					return err
 				}
 			}
-			return cli.Get(ctx, key, obj, opts...)
+			return nil
 		},
 	})
 
 	r := &BatchSandboxReconciler{
-		Client:              c,
-		APIReader:           apiReader,
+		Client:              patchedClient,
+		APIReader:           c,
 		Scheme:              scheme,
 		Recorder:            record.NewFakeRecorder(10),
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),

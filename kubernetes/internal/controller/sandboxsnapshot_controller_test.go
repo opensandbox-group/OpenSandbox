@@ -644,8 +644,10 @@ func TestSnapshotSourceLookup(t *testing.T) {
 			return c.List(ctx, list, opts...)
 		},
 	}
+	intercepted := interceptor.NewClient(live, faults)
 	r := &SandboxSnapshotReconciler{
-		Client:           interceptor.NewClient(live, faults),
+		Client:           intercepted,
+		APIReader:        intercepted,
 		Scheme:           scheme,
 		Recorder:         mgr.GetEventRecorderFor("snapshot-test"),
 		SnapshotRegistry: "registry.example.com",
