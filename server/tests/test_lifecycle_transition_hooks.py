@@ -263,6 +263,14 @@ class TestLifecycleMetadataStore:
         with pytest.raises(UnreadableLifecycleConfig):
             DockerMetadataStore(root=tmp_path).get_lifecycle(SANDBOX_ID)
 
+    def test_lifecycle_file_that_is_not_text_raises_instead_of_looking_hook_free(self, tmp_path):
+        """A file that does not decode says no more about a declared hook than a broken one."""
+        (tmp_path / "_lifecycle").mkdir()
+        (tmp_path / "_lifecycle" / f"{SANDBOX_ID}.json").write_bytes(b"\xff\xfe")
+
+        with pytest.raises(UnreadableLifecycleConfig):
+            DockerMetadataStore(root=tmp_path).get_lifecycle(SANDBOX_ID)
+
 
 class TestExecdLifecycleClient:
     def test_run_hook_posts_the_event_and_succeeds(self, monkeypatch):
@@ -711,13 +719,14 @@ class TestResumeRunsPostResumeHook:
         assert service._metadata_store.get_transition_time(SANDBOX_ID, "Running") is not None
 
 
+@pytest.mark.parametrize("content", [b"{truncated", b"\xff\xfe"])
 @pytest.mark.parametrize("paused", [False, True])
-def test_unreadable_lifecycle_config_aborts_the_transition(service, monkeypatch, paused):
+def test_unreadable_lifecycle_config_aborts_the_transition(service, monkeypatch, paused, content):
     """Whether a hook was declared is unknown, so no transition may guess and skip it."""
     service._metadata_store.set_lifecycle(
         SANDBOX_ID, SandboxLifecycle.model_validate({"prePause": _hook(), "postResume": _hook()})
     )
-    (service._metadata_store._root / "_lifecycle" / f"{SANDBOX_ID}.json").write_text("{truncated")
+    (service._metadata_store._root / "_lifecycle" / f"{SANDBOX_ID}.json").write_bytes(content)
     main, sidecar, _, enter = _patch_sandbox(service, paused=paused)
     execd = _fake_execd(monkeypatch, {})
 

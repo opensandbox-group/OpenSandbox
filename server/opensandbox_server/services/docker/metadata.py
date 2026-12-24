@@ -167,8 +167,9 @@ class DockerMetadataStore:
             raw = path.read_text()
         except FileNotFoundError:
             return None
-        except OSError as exc:
-            # An inaccessible path says nothing about whether a hook was declared.
+        except (OSError, UnicodeDecodeError) as exc:
+            # A file that cannot be read, or does not decode, says nothing about
+            # whether a hook was declared.
             raise UnreadableLifecycleConfig(
                 f"unreadable lifecycle config for sandbox {sandbox_id}: {exc}"
             ) from exc
