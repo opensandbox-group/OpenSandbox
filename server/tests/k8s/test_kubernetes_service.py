@@ -1404,30 +1404,45 @@ class TestWaitForSandboxReady:
         assert loop_thread not in status_threads + probe_threads
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_read_overruns_deadline", [False, True])
     async def test_wait_probes_unschedulable_at_a_limited_rate(
-        self, k8s_service, mock_workload, monkeypatch
+        self, k8s_service, mock_workload, monkeypatch, status_read_overruns_deadline
     ):
-        """The first probe also waits one interval, so 0.5s of polling with a
-        0.3s interval probes once."""
-        monkeypatch.setattr(kubernetes_service_module, "_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS", 0.3)
-        k8s_service.workload_provider.get_workload.return_value = mock_workload
-        k8s_service.workload_provider.get_status.return_value = {
+        """Probe only at the scheduled interval and before the readiness deadline."""
+        monkeypatch.setattr(kubernetes_service_module, "_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS", 0.25)
+        provider = k8s_service.workload_provider
+        provider.get_workload.return_value = mock_workload
+        pending = {
             "state": "Pending",
             "reason": "BATCHSANDBOX_PENDING",
             "message": "BatchSandbox is pending allocation",
             "last_transition_at": datetime.now(timezone.utc),
         }
+        probe_times = []
 
-        with pytest.raises(HTTPException) as exc_info:
-            await k8s_service._wait_for_sandbox_ready(
-                "test-sandbox-id", timeout_seconds=0.5, poll_interval_seconds=0.01
-            )
+        with _fake_wait_clock(k8s_service) as clock:
+            def get_status(_workload):
+                if status_read_overruns_deadline and clock.now >= 0.4375:
+                    # A status read started before the deadline may finish after it.
+                    clock.now = 0.625
+                return pending
+
+            def probe(_workload):
+                probe_times.append(clock.now)
+                return None
+
+            provider.get_status.side_effect = get_status
+            provider.get_unschedulable_status.side_effect = probe
+
+            with pytest.raises(HTTPException) as exc_info:
+                await k8s_service._wait_for_sandbox_ready(
+                    "test-sandbox-id", timeout_seconds=0.5, poll_interval_seconds=0.03125
+                )
 
         assert exc_info.value.status_code == 504
-        assert k8s_service.workload_provider.get_status.call_count > 10
-        k8s_service.workload_provider.get_unschedulable_status.assert_called_once_with(
-            mock_workload
-        )
+        assert provider.get_status.call_count > 10
+        provider.get_unschedulable_status.assert_called_once_with(mock_workload)
+        assert probe_times == [0.25]
 
     @pytest.mark.asyncio
     async def test_wait_for_pending_then_running_succeeds(self, k8s_service, mock_workload):

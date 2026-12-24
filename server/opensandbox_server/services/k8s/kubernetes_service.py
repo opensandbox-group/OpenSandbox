@@ -670,13 +670,14 @@ class KubernetesSandboxService(
                     status_info = _normalize_create_status(
                         await asyncio.to_thread(self.workload_provider.get_status, workload)
                     )
+                    now = time.monotonic()
                     if (
                         status_info["state"] == "Pending"
-                        and time.monotonic() >= next_unschedulable_probe_at
+                        and now >= next_unschedulable_probe_at
+                        # The status read may have crossed the readiness deadline.
+                        and now - start_time < timeout_seconds
                     ):
-                        next_unschedulable_probe_at = (
-                            time.monotonic() + _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS
-                        )
+                        next_unschedulable_probe_at = now + _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS
                         unschedulable_status = await asyncio.to_thread(
                             self.workload_provider.get_unschedulable_status, workload
                         )
