@@ -104,7 +104,7 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 
 ## Run Hooks Around Pause and Resume
 
-`prePause` and `postResume` let a sandbox flush state to disk before it freezes and warm up caches after it thaws. The Lifecycle Server triggers them through `execd` and waits for each one before completing the transition, so a pause or resume request returns only after the hook finishes or times out.
+`prePause` and `postResume` let a sandbox flush state to disk before it freezes and warm up caches after it thaws. The Lifecycle Server triggers them through `execd` and waits for each one before completing the transition, so a pause or resume request returns only after the hook finishes or times out. The commands below run as they are on the stock image; a real hook calls the application's own flush or warm-up script.
 
 ::: code-group
 
@@ -117,11 +117,11 @@ sandbox = await Sandbox.create(
     connection_config=config,
     lifecycle=SandboxLifecycle(
         pre_pause=TransitionLifecycleHook(
-            command=["sh", "-c", "sync && /opt/hooks/flush.sh"],
+            command=["sh", "-c", "sync"],
             timeout_seconds=30,
         ),
         post_resume=TransitionLifecycleHook(
-            command=["/opt/hooks/warmup.sh"],
+            command=["sh", "-c", "echo resumed > /tmp/resumed"],
             failure_policy="Continue",
         ),
     ),
@@ -141,11 +141,11 @@ const sandbox = await Sandbox.create({
   image: "ubuntu:24.04",
   lifecycle: {
     prePause: {
-      command: ["sh", "-c", "sync && /opt/hooks/flush.sh"],
+      command: ["sh", "-c", "sync"],
       timeoutSeconds: 30,
     },
     postResume: {
-      command: ["/opt/hooks/warmup.sh"],
+      command: ["sh", "-c", "echo resumed > /tmp/resumed"],
       failurePolicy: "Continue",
     },
   },
@@ -165,11 +165,11 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 	Image: "ubuntu:24.04",
 	Lifecycle: &opensandbox.SandboxLifecycle{
 		PrePause: &opensandbox.TransitionLifecycleHook{
-			Command:        []string{"sh", "-c", "sync && /opt/hooks/flush.sh"},
+			Command:        []string{"sh", "-c", "sync"},
 			TimeoutSeconds: &flushTimeout,
 		},
 		PostResume: &opensandbox.TransitionLifecycleHook{
-			Command:       []string{"/opt/hooks/warmup.sh"},
+			Command:       []string{"sh", "-c", "echo resumed > /tmp/resumed"},
 			FailurePolicy: opensandbox.FailurePolicyContinue,
 		},
 	},
@@ -193,11 +193,11 @@ cat > sandbox-request.json <<'EOF'
   "image": "ubuntu:24.04",
   "lifecycle": {
     "prePause": {
-      "command": ["sh", "-c", "sync && /opt/hooks/flush.sh"],
+      "command": ["sh", "-c", "sync"],
       "timeoutSeconds": 30
     },
     "postResume": {
-      "command": ["/opt/hooks/warmup.sh"],
+      "command": ["sh", "-c", "echo resumed > /tmp/resumed"],
       "failurePolicy": "Continue"
     }
   }
