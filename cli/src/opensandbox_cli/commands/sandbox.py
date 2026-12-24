@@ -754,6 +754,8 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
         if lifecycle_cfg is not None:
             for attr, wire_name in (
                 ("pre_start", "lifecycle.preStart"),
+                ("pre_pause", "lifecycle.prePause"),
+                ("post_resume", "lifecycle.postResume"),
                 ("periodic", "lifecycle.periodic"),
                 ("renewal_policy", "lifecycle.renewalPolicy"),
             ):

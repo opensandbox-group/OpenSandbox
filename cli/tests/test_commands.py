@@ -878,6 +878,8 @@ class TestSandboxCreate:
         ("credentialProxy", True),
         ("secureAccess", True),
         ("lifecycle", {"preStart": {"command": ["echo", "hi"]}}),
+        ("lifecycle", {"prePause": {"command": ["echo", "hi"]}}),
+        ("lifecycle", {"postResume": {"command": ["echo", "hi"]}}),
         ("image", "python:3.12"),
         ("snapshotId", "snap-1"),
     ])
@@ -892,7 +894,12 @@ class TestSandboxCreate:
             result = _invoke(runner, ["sandbox", "create", "-f", str(request_path)])
 
         assert result.exit_code != 0
-        assert f"'{field}'" in result.output or (field == "lifecycle" and "'lifecycle.preStart'" in result.output)
+        if field == "lifecycle":
+            assert isinstance(value, dict)
+            hook = next(iter(value))
+            assert f"'lifecycle.{hook}'" in result.output
+        else:
+            assert f"'{field}'" in result.output
         assert "cannot combine 'templateId'" in result.output or "must set only one" in result.output
         mock_create.assert_not_called()
 
