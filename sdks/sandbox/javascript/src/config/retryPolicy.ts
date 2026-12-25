@@ -228,6 +228,13 @@ function errorCode(err: unknown): string | undefined {
   return typeof code === "string" ? code : undefined;
 }
 
+// Node reports a connection closed during the TLS handshake as ECONNRESET;
+// only the message tells it apart from a reset after the request was sent.
+function closedDuringTlsHandshake(err: unknown): boolean {
+  const message = (err as { cause?: { message?: unknown } } | null)?.cause?.message;
+  return typeof message === "string" && message.includes("before secure TLS connection was established");
+}
+
 /**
  * Classify a fetch rejection. Returns `null` for errors that are not
  * transport failures (caller aborts, SDK exceptions such as the wake
@@ -238,7 +245,7 @@ export function classifyFetchError(err: unknown): RetryOutcome | null {
     return { transportError: true, preSend: false, statusCode: null, cause: "read_timeout" };
   }
   const code = errorCode(err);
-  if (code && isPreSendCode(code)) {
+  if (code && (isPreSendCode(code) || (code === "ECONNRESET" && closedDuringTlsHandshake(err)))) {
     return { transportError: true, preSend: true, statusCode: null, cause: "pre_send" };
   }
   if (code && EOF_CODES.has(code)) {

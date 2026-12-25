@@ -344,3 +344,26 @@ test("a POST whose TLS handshake fails is retried as pre-send", async (t) => {
   );
   assert.equal(connections, 3);
 });
+
+test("a POST whose connection closes during the TLS handshake is retried as pre-send", async (t) => {
+  // Node reports this as ECONNRESET, the same code as a reset after sending.
+  let connections = 0;
+  const server = createTcpServer((socket) => {
+    connections += 1;
+    socket.once("data", () => socket.end());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+
+  const f = createRetryFetch({ baseFetch: fetch, policy: new RetryPolicy({ ...FAST, maxRetries: 2 }) });
+  await assert.rejects(
+    f(`https://127.0.0.1:${server.address().port}/v1/sandboxes`, { method: "POST", body: "{}" }),
+    (err) => {
+      assert.equal(err.cause?.code, "ECONNRESET");
+      assert.match(err.cause.message, /before secure TLS connection was established/);
+      return true;
+    },
+  );
+  assert.equal(connections, 3);
+});
