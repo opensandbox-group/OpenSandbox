@@ -93,6 +93,14 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		DegradedPolicies:    s.degradedPolicyUIDs(),
 		DegradedVaults:      degraded,
 		TemplateStateExport: true,
+		ScopedStateTransfer: true,
+	}
+	if kw := s.vaultKeyringWatcher(); kw != nil {
+		kr := kw.Current()
+		resp.VaultSealed = true
+		resp.VaultActiveKid = kr.ActiveKid()
+		resp.VaultKeyIDs = kr.KeyIDs()
+		resp.VaultKeyringReloadError = kw.ReloadError()
 	}
 	if s.mitmGate != nil {
 		resp.MitmCaFingerprint = s.mitmGate.CAFingerprint()

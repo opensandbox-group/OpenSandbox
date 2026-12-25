@@ -101,6 +101,9 @@ type fastSandboxPolicyServer struct {
 	// vaultFiles owns the per-subject vault files; nil keeps the vault
 	// memory-only (the default, and the sidecar posture).
 	vaultFiles *vaultPersistence
+	// vaultKeyring holds the optional hot-reloading KEK keyring for OSEP-0040
+	// at-rest vault sealing; nil preserves Plaintext v1 behavior.
+	vaultKeyring *credentialvault.KeyringWatcher
 	// vaultRecovery is the sticky recovery latch: non-nil freezes vault
 	// writes until the process restarts (first reason wins; reads are
 	// lock-free so healthz never contends).
@@ -430,6 +433,9 @@ type healthzResponse struct {
 	// VaultHealthIssue is the non-empty vault-persistence reason (recovery
 	// latch; see fastsandbox_vault_persist.go). Status mirrors its class.
 	VaultHealthIssue string `json:"vaultHealthIssue,omitempty"`
+	// VaultKeyringReloadError surfaces a live keyring Secret hot-reload error
+	// while the last-known-good keyring remains active (OSEP-0040).
+	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`
 	// PolicyHealthIssue is the non-empty policy-persistence reason (recovery
 	// latch; see fastsandbox_policy_persist.go).
 	PolicyHealthIssue string `json:"policyHealthIssue,omitempty"`
@@ -441,54 +447,67 @@ type healthzResponse struct {
 // both; policy actions keep serving regardless. The vault recovery latch
 // reports 503 the same way.
 func (s *fastSandboxPolicyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	keyringReloadErr := s.vaultKeyringReloadError()
 	if s.mitmGate != nil {
 		if reason, down := s.mitmGate.DownReason(); down {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:      "mitm-addon-down",
-				MitmCaDown:  true,
-				MitmCaError: reason,
+				Status:                  "mitm-addon-down",
+				MitmCaDown:              true,
+				MitmCaError:             reason,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if issue := s.vaultHealthIssue(); issue != "" {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:           "vault-unhealthy",
-				VaultHealthIssue: issue,
+				Status:                  "vault-unhealthy",
+				VaultHealthIssue:        issue,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if issue := s.policyHealthIssue(); issue != "" {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:            "policy-unhealthy",
-				PolicyHealthIssue: issue,
+				Status:                  "policy-unhealthy",
+				PolicyHealthIssue:       issue,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if s.mitmGate.MitmPending() {
-			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{Status: "mitmproxy-not-ready"})
+			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
+				Status:                  "mitmproxy-not-ready",
+				VaultKeyringReloadError: keyringReloadErr,
+			})
 			return
 		}
 		shared.WriteJSON(w, http.StatusOK, healthzResponse{
-			Status:            "ok",
-			MitmCaFingerprint: s.mitmGate.CAFingerprint(),
+			Status:                  "ok",
+			MitmCaFingerprint:       s.mitmGate.CAFingerprint(),
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
 	if issue := s.vaultHealthIssue(); issue != "" {
 		shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-			Status:           "vault-unhealthy",
-			VaultHealthIssue: issue,
+			Status:                  "vault-unhealthy",
+			VaultHealthIssue:        issue,
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
 	if issue := s.policyHealthIssue(); issue != "" {
 		shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-			Status:            "policy-unhealthy",
-			PolicyHealthIssue: issue,
+			Status:                  "policy-unhealthy",
+			PolicyHealthIssue:       issue,
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
-	shared.WriteJSON(w, http.StatusOK, healthzResponse{Status: "ok"})
+	shared.WriteJSON(w, http.StatusOK, healthzResponse{
+		Status:                  "ok",
+		VaultKeyringReloadError: keyringReloadErr,
+	})
 }
 
 const activeVaultSubjectHeader = constants.ActiveVaultSubjectHeader
@@ -598,8 +617,9 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	}
 	s.mu.RLock()
 	vp := s.vaultFiles
+	kw := s.vaultKeyring
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, kw, subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -844,9 +864,10 @@ func (s *fastSandboxPolicyServer) vaultFor(subj subject.Subject) *credentialvaul
 		return nil
 	}
 	vp := s.vaultFiles
+	kw := s.vaultKeyring
 	s.mu.RUnlock()
 
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, kw, subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {

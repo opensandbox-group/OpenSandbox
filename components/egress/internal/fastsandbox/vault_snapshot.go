@@ -36,10 +36,10 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
-// maxVaultSnapshotBytes bounds a bundle read: the largest valid vault file
-// is a max relay body plus the encoded envelope — anything over this is not
-// a v1 vault file.
-const maxVaultSnapshotBytes = credentialvault.MaxEncodedVaultFileBytes
+// maxVaultSnapshotBytes bounds a bundle read: covers both legacy Plaintext v1
+// vault files and OSEP-0040 AEAD-sealed envelopes (base64 ciphertext expansion
+// plus outer JSON framing), kept strictly <= 4 MiB.
+const maxVaultSnapshotBytes = credentialvault.MaxSealedVaultBundleBytes
 
 var errVaultSnapshotTooLarge = fmt.Errorf("vault bundle file exceeds %d bytes", maxVaultSnapshotBytes)
 
@@ -83,9 +83,11 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 		return http.StatusOK, nil
 	}
 
+	exportScope := env.Snapshot.EffectiveExportScope()
+
 	// Phase 1: guards + consistent source image, serialized with vault commits.
 	unlockCommit := s.lockSubjectCommit(subj)
-	snap, status, err := s.exportSourceImage(subj, fence, regFence, registered)
+	snap, bundlePayload, status, err := s.exportSourceImage(subj, fence, regFence, registered, exportScope, true)
 	unlockCommit()
 	if err != nil {
 		return status, err
@@ -97,7 +99,7 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 		if err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("vault bundle target unavailable: %w", err)
 		}
-		state, err := bundle.SaveRaw(snap.Data())
+		state, err := bundle.SaveRaw(bundlePayload)
 		if err != nil || state != policy.FileCommitted {
 			return http.StatusInternalServerError, fmt.Errorf("vault bundle copy failed (state %v): %v", state, err)
 		}
@@ -116,7 +118,7 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	regFence, registered = s.reg.Fence(subj)
 	unlockCommit = s.lockSubjectCommit(subj)
 	defer unlockCommit()
-	live, status, err := s.exportSourceImage(subj, fence, regFence, registered)
+	live, _, status, err := s.exportSourceImage(subj, fence, regFence, registered, exportScope, false)
 	if err != nil {
 		return status, err
 	}
@@ -144,9 +146,10 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	existing, hasEntry := s.vaults[subj]
 	needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown)
 	vp := s.vaultFiles
+	kw := s.vaultKeyring
 	s.mu.RUnlock()
 	if needLazyProbe {
-		lazyProbe = probeLazyVaultDiskState(vp, subj)
+		lazyProbe = probeLazyVaultDiskState(vp, kw, subj)
 	}
 	s.mu.Lock()
 	if !s.fenceMatchesLocked(subj, fence) {
@@ -168,61 +171,75 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 
 // exportSourceImage runs the export guards under s.mu.RLock and reads the
 // subject's vault file outside s.mu while the caller holds lockSubjectCommit.
-func (s *fastSandboxPolicyServer) exportSourceImage(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool) (*policy.PolicyFileSnapshot, int, error) {
+// When buildBundle is true and a vault keyring is configured, the decoded
+// VaultFile is AEAD-sealed in memory under exportScope before returning.
+func (s *fastSandboxPolicyServer) exportSourceImage(subj subject.Subject, fence subject.Fencing, regFence subject.Fencing, registered bool, exportScope string, buildBundle bool) (*policy.PolicyFileSnapshot, []byte, int, error) {
 	s.mu.RLock()
 	if s.subjectRebindingLocked(subj) {
 		s.mu.RUnlock()
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
+		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("subject rebind in progress")
 	}
 	if !registered {
 		s.mu.RUnlock()
-		return nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
+		return nil, nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
 	}
 	if !regFence.Matches(fence) {
 		s.mu.RUnlock()
-		return nil, http.StatusConflict, fmt.Errorf("stale vault export (fence mismatch) for subject %s", subj)
+		return nil, nil, http.StatusConflict, fmt.Errorf("stale vault export (fence mismatch) for subject %s", subj)
 	}
 	if !s.fenceMatchesLocked(subj, fence) {
 		s.mu.RUnlock()
-		return nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
+		return nil, nil, http.StatusNotFound, fmt.Errorf("vault export for unknown subject %s", subj)
 	}
 	if recovery := s.vaultRecovery.Load(); recovery != nil {
 		s.mu.RUnlock()
-		return nil, http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
+		return nil, nil, http.StatusServiceUnavailable, fmt.Errorf("vault persistence recovery required: %s", recovery.reason)
 	}
 	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown {
 		s.mu.RUnlock()
-		return nil, http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot export")
+		return nil, nil, http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing snapshot export")
 	}
 	vp := s.vaultFiles
 	s.mu.RUnlock()
 
 	fs, err := vp.storeFor(subj)
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("vault file store unavailable: %w", err)
+		return nil, nil, http.StatusInternalServerError, fmt.Errorf("vault file store unavailable: %w", err)
 	}
 	snap, err := fs.Snapshot()
 	if err != nil {
-		return nil, http.StatusInternalServerError, fmt.Errorf("vault file snapshot: %w", err)
+		return nil, nil, http.StatusInternalServerError, fmt.Errorf("vault file snapshot: %w", err)
 	}
-	if snap.Exists() {
-		vf, _, decErr := credentialvault.DecodeVaultFile(snap.Data())
-		if errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
-			return nil, http.StatusConflict, fmt.Errorf("unsupported vault file schema cannot be exported")
-		}
-		// Carry only bytes attributable to the registered fence: a leftover
-		// from a previous incarnation (purge failed) or a corrupt v1 file is
-		// treated as absent, preserving the legacy behavior.
-		if decErr != nil || vf.Incarnation != regFence.RuntimeInstanceID || vf.AttachmentID != regFence.AttachmentID {
-			what := "unattributable fence"
-			if decErr != nil {
-				what = "unreadable"
-			}
-			log.Infof("subject %s: vault file not carried (%s)", subj, what)
-			return policy.NewFileSnapshot("", nil, false), 0, nil
-		}
+	if !snap.Exists() {
+		return snap, nil, 0, nil
 	}
-	return snap, 0, nil
+	uid := vaultFileUID(subj)
+	vf, body, _, decErr := s.openVaultData(snap.Data(), credentialvault.VaultScopeLocal, uid)
+	if decErr != nil && isPreservedVaultFileError(decErr) {
+		return nil, nil, http.StatusConflict, fmt.Errorf("vault file cannot be exported: %v", decErr)
+	}
+	// Carry only bytes attributable to the registered fence: a leftover
+	// from a previous incarnation (purge failed) or a corrupt v1 file is
+	// treated as absent, preserving the legacy behavior.
+	if decErr != nil || vf.Incarnation != regFence.RuntimeInstanceID || vf.AttachmentID != regFence.AttachmentID {
+		what := "unattributable fence"
+		if decErr != nil {
+			what = "unreadable"
+		}
+		log.Infof("subject %s: vault file not carried (%s)", subj, what)
+		return policy.NewFileSnapshot("", nil, false), nil, 0, nil
+	}
+	if !buildBundle {
+		return snap, nil, 0, nil
+	}
+	if kr := s.currentVaultKeyring(); kr != nil {
+		sealed, sealErr := credentialvault.SealVaultFile(vf.Incarnation, vf.AttachmentID, vf.Revision, body, kr, exportScope, uid)
+		if sealErr != nil {
+			return nil, nil, http.StatusInternalServerError, fmt.Errorf("seal vault bundle: %w", sealErr)
+		}
+		return snap, sealed, 0, nil
+	}
+	return snap, snap.Data(), 0, nil
 }
 
 // applyVaultImport lands the bundle file as the subject's vault file,
@@ -261,12 +278,16 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault bundle read failed: %w", err)
 	}
-	vf, body, err := credentialvault.DecodeVaultFile(data)
+	vf, body, openMeta, err := s.openVaultData(data, env.Snapshot.Scope, env.Sandbox.UID)
 	if err != nil {
+		if errors.Is(err, credentialvault.ErrVaultKeyringUnconfigured) || errors.Is(err, credentialvault.ErrUnknownVaultKeyID) {
+			return http.StatusConflict, fmt.Errorf("vault bundle decryption unavailable: %v", err)
+		}
 		return http.StatusBadRequest, fmt.Errorf("invalid vault bundle file: %v", err)
 	}
-	// The authorized incarnation transfer.
-	payload, err := credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, vf.Revision, body)
+	// The authorized incarnation transfer (re-sealed locally under activeKid
+	// when a keyring is configured).
+	payload, err := s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
 	if err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault bundle re-stamp failed: %w", err)
 	}
@@ -321,9 +342,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		return http.StatusInternalServerError, fmt.Errorf("vault file snapshot: %w", snapErr)
 	}
 	if current.Exists() {
-		curVF, _, decErr := credentialvault.DecodeVaultFile(current.Data())
-		if decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion) {
-			return http.StatusConflict, errors.New("local vault file uses an unsupported schema; refusing to overwrite it")
+		curVF, _, _, decErr := s.openVaultData(current.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
+		if decErr != nil && isPreservedVaultFileError(decErr) {
+			return http.StatusConflict, fmt.Errorf("local vault file cannot be read (%v); refusing to overwrite it", decErr)
 		}
 		if decErr == nil && curVF.Incarnation == fence.RuntimeInstanceID && curVF.AttachmentID == fence.AttachmentID && curVF.Revision > vf.Revision {
 			log.Infof("subject %s: vault import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curVF.Revision, vf.Revision)
@@ -360,11 +381,21 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		return status, errors.New("vault import persistence failure")
 	}
 	if registered {
-		log.Infof("subject %s: vault imported from snapshot bundle (revision %d, re-stamped to %s/%s)",
-			subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
+		if openMeta.Sealed {
+			log.Infof("subject %s: vault imported from sealed snapshot bundle (kid=%s, scope=%s, revision %d, re-stamped to %s/%s)",
+				subj, openMeta.Kid, openMeta.Scope, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
+		} else {
+			log.Infof("subject %s: vault imported from snapshot bundle (revision %d, re-stamped to %s/%s)",
+				subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
+		}
 	} else {
-		log.Infof("subject %s: vault bundle landed for the next registration (revision %d, re-stamped to %s/%s)",
-			subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
+		if openMeta.Sealed {
+			log.Infof("subject %s: sealed vault bundle landed for the next registration (kid=%s, scope=%s, revision %d, re-stamped to %s/%s)",
+				subj, openMeta.Kid, openMeta.Scope, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
+		} else {
+			log.Infof("subject %s: vault bundle landed for the next registration (revision %d, re-stamped to %s/%s)",
+				subj, vf.Revision, fence.RuntimeInstanceID, fence.AttachmentID)
+		}
 	}
 	return http.StatusOK, nil
 }

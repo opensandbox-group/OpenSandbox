@@ -153,9 +153,10 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		existing, hasEntry := s.vaults[subj]
 		needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown)
 		vp := s.vaultFiles
+		kw := s.vaultKeyring
 		s.mu.RUnlock()
 		if needLazyProbe {
-			lazyProbe = probeLazyVaultDiskState(vp, subj)
+			lazyProbe = probeLazyVaultDiskState(vp, kw, subj)
 		}
 		s.mu.Lock()
 		if s.subjectRebindingLocked(subj) {
@@ -278,7 +279,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 				log.Errorf("subject %s: vault candidate read failed: %v", subj, fullErr)
 				return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
 			}
-			payload, err = credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, full.Revision, credentialvault.VaultFileBody{
+			payload, err = s.encodeLocalVaultPayload(subj, fence, full.Revision, credentialvault.VaultFileBody{
 				Credentials: full.Credentials,
 				Bindings:    full.Bindings,
 			})
@@ -524,8 +525,9 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 	}
 	s.mu.RLock()
 	vp := s.vaultFiles
+	kw := s.vaultKeyring
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, kw, subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
