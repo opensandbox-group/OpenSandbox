@@ -242,3 +242,34 @@ func TestKeyringWatcherOnActiveKeyChangeHook(t *testing.T) {
 	watcher.RefreshIfChanged()
 	assert.Equal(t, []string{"k2"}, seen)
 }
+
+func TestKeyringWatcherTransientReadErrorRetriesWithoutSigChange(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses chmod 0000 permission checks")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keyring.json")
+	k1 := testKeyBytes(0x41)
+	k2 := testKeyBytes(0x42)
+
+	writeKeyringJSON(t, path, "k1", map[string][]byte{"k1": k1})
+	watcher, err := NewKeyringWatcher(path)
+	require.NoError(t, err)
+	assert.Equal(t, "k1", watcher.Current().ActiveKid())
+
+	// Write a new version and temporarily make it unreadable (EACCES).
+	writeKeyringJSON(t, path, "k2", map[string][]byte{"k1": k1, "k2": k2})
+	require.NoError(t, os.Chmod(path, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	watcher.RefreshIfChanged()
+	assert.Equal(t, "k1", watcher.Current().ActiveKid(), "last-known-good keyring must remain active on transient I/O error")
+	assert.NotEmpty(t, watcher.CachedReloadError())
+
+	// Restore permissions without altering mtime, size, or inode; the next
+	// RefreshIfChanged must retry automatically instead of caching the failed sig.
+	require.NoError(t, os.Chmod(path, 0o600))
+	watcher.RefreshIfChanged()
+	assert.Empty(t, watcher.CachedReloadError())
+	assert.Equal(t, "k2", watcher.Current().ActiveKid())
+}

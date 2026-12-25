@@ -86,6 +86,10 @@ type fastSandboxPolicyServer struct {
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
 	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
 	vaults          map[subject.Subject]vaultEntry
+	// vaultExportsInFlight tracks active VAULT_EXPORT executions per subject
+	// under s.mu so background key-rotation re-sealing never mutates a local
+	// vault file between VAULT_EXPORT Phase 1 and Phase 3.
+	vaultExportsInFlight map[subject.Subject]int
 	// subjAtt records the latest validated registration attempt, including
 	// failed enforcement, for same-fence comparison and old-IP cleanup.
 	subjAtt map[subject.Subject]actionhandler.NetworkAttachment
@@ -842,13 +846,14 @@ type vaultEntry struct {
 	degraded          string
 	sealed            bool
 	vaultStateUnknown bool
-	// unknownKeyID is true when vaultStateUnknown was caused solely by
-	// ErrUnknownVaultKeyID (retired/missing decrypt key). Reads, writes, and
-	// active interception still fail closed (503) and the file stays preserved
-	// across restarts, while explicit DELETE /vault and lifecycle purges
-	// (REMOVE_BINDING, changed-fence rebind, stale-IP takeover) are permitted
-	// so retired keys never wedge sandbox teardown or IP-slot reuse.
-	unknownKeyID bool
+	// allowLifecyclePurge is true when vaultStateUnknown was caused by a
+	// sealed-envelope decode failure (unknown kid, AEAD decrypt failure, or
+	// scope mismatch). Reads, writes, VAULT_EXPORT, and active interception
+	// still fail closed and the file stays preserved across restarts, while
+	// explicit DELETE /vault and lifecycle purges (REMOVE_BINDING,
+	// changed-fence rebind, stale-IP takeover) are permitted so broken or
+	// retired sealed files never wedge sandbox teardown or IP-slot reuse.
+	allowLifecyclePurge bool
 	// lazyVaultProbe limits retry-on-read to entries first created without a
 	// binding reload; ordinary reload failures still require SET_BINDING replay.
 	lazyVaultProbe bool

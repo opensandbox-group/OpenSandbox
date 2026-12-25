@@ -85,6 +85,24 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 
 	exportScope := env.Snapshot.EffectiveExportScope()
 
+	// Track in-flight export so background key-rotation re-sealing never
+	// mutates this subject's local file between Phase 1 and Phase 3.
+	s.mu.Lock()
+	if s.vaultExportsInFlight == nil {
+		s.vaultExportsInFlight = make(map[subject.Subject]int)
+	}
+	s.vaultExportsInFlight[subj]++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if n := s.vaultExportsInFlight[subj]; n <= 1 {
+			delete(s.vaultExportsInFlight, subj)
+		} else {
+			s.vaultExportsInFlight[subj] = n - 1
+		}
+		s.mu.Unlock()
+	}()
+
 	// Phase 1: guards + consistent source image, serialized with vault commits.
 	unlockCommit := s.lockSubjectCommit(subj)
 	snap, bundlePayload, status, err := s.exportSourceImage(subj, fence, regFence, registered, exportScope, true)
