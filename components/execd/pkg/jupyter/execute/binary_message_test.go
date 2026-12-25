@@ -107,6 +107,21 @@ func TestDecodeBinaryMessage(t *testing.T) {
 		require.Equal(t, [][]byte{[]byte("first"), {}, []byte("third")}, got.Buffers)
 	})
 
+	t.Run("message without buffers", func(t *testing.T) {
+		var got Message
+		require.NoError(t, decodeBinaryMessage(encodeBinaryMessage(t, sent), &got))
+
+		require.Equal(t, sent.Header, got.Header)
+		require.Empty(t, got.Buffers)
+	})
+
+	// The first part starts inside the header, on bytes of the last offset
+	// that happen to read as an empty JSON object.
+	jsonInHeader := make([]byte, 0x7b7d)
+	for index, word := range []uint32{3, 14, 16, 0x7b7d} {
+		binary.BigEndian.PutUint32(jsonInHeader[4*index:], word)
+	}
+
 	frame := encodeBinaryMessage(t, sent, []byte("buffer"))
 	withWord := func(index int, value uint32) []byte {
 		malformed := append([]byte(nil), frame...)
@@ -119,6 +134,7 @@ func TestDecodeBinaryMessage(t *testing.T) {
 		"no parts":                  withWord(0, 0),
 		"count larger than frame":   withWord(0, 1<<31),
 		"offset inside the header":  withWord(1, 8),
+		"JSON inside the header":    jsonInHeader,
 		"offset past the end":       withWord(2, uint32(len(frame)+1)),
 		"offsets out of order":      withWord(1, uint32(len(frame))),
 		"message part is not JSON":  withWord(1, binary.BigEndian.Uint32(frame[4:])+1),

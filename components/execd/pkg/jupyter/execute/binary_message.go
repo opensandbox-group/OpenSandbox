@@ -52,7 +52,8 @@ func decodeBinaryMessage(frame []byte, msg *Message) error {
 		return errMalformedBinaryMessage
 	}
 	partCount := uint64(binary.BigEndian.Uint32(frame))
-	if partCount == 0 || wordSize*(partCount+1) > uint64(len(frame)) {
+	headerSize := wordSize * (partCount + 1)
+	if partCount == 0 || headerSize > uint64(len(frame)) {
 		return errMalformedBinaryMessage
 	}
 
@@ -60,7 +61,7 @@ func decodeBinaryMessage(frame []byte, msg *Message) error {
 	end := uint64(len(frame))
 	for i := len(parts) - 1; i >= 0; i-- {
 		start := uint64(binary.BigEndian.Uint32(frame[wordSize*(i+1):]))
-		if start > end {
+		if start < headerSize || start > end {
 			return errMalformedBinaryMessage
 		}
 		parts[i] = frame[start:end]
