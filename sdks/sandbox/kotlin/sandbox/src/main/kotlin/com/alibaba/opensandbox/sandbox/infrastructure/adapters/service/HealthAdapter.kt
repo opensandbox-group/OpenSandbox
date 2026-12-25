@@ -20,6 +20,8 @@ import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.domain.services.Health
+import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxException
+import com.alibaba.opensandbox.sandbox.isAuthRejection
 import com.alibaba.opensandbox.sandbox.transport.RequestDeadline
 import okhttp3.Interceptor
 import okhttp3.Response
@@ -66,6 +68,8 @@ internal class HealthAdapter(
             throw e
         } catch (e: Exception) {
             logger.debug("Health check failed for sandbox: {}", sandboxId, e)
+            val error = e.toSandboxException()
+            if (error.isAuthRejection()) throw error
             false
         }
     }
