@@ -305,6 +305,18 @@ Use `SandboxPool` (with in-memory storage or `@alibaba-group/opensandbox/pool-re
 | `debug` | `false` | — | Log outgoing HTTP calls (redacting auth tokens) |
 | `enableTracing` | `false` | — | Emit OpenTelemetry spans during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disableMetrics` | `false` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
+| `retryPolicy` | `new RetryPolicy()` | — | Automatic retry policy for non-streaming requests (separate from the wake-on-access retry, which `wakeRetryEnabled` controls) |
+
+By default, `new RetryPolicy()` retries idempotent requests (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) up to 3 times with decorrelated-jitter backoff on `429`, `502`, `503`, and transport errors. `POST` and `PATCH` retry only pre-send connection failures, before any bytes are written. Each attempt gets its own `requestTimeoutSeconds`; set `overallDeadlineSeconds` to bound the attempts together. Opt out for fast-fail behavior with `RetryPolicy.disabled()`:
+
+```ts
+import { ConnectionConfig, RetryPolicy } from "@alibaba-group/opensandbox";
+
+const fastFailConfig = new ConnectionConfig({
+  domain: "localhost:8080",
+  retryPolicy: RetryPolicy.disabled(),
+});
+```
 
 ### `Sandbox.create()` Options
 

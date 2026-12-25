@@ -401,6 +401,7 @@ export class ConnectionConfig {
   readonly apiKey?: string;
   readonly headers: Record<string, string>;
   private _fetch: typeof fetch | null;
+  private _transportFetch: typeof fetch | null;
   private _sseFetch: typeof fetch | null;
   private _uploadFetch: typeof fetch | null;
   readonly requestTimeoutSeconds: number;
@@ -501,6 +502,7 @@ export class ConnectionConfig {
     }
     this.headers = headers;
     this._fetch = null;
+    this._transportFetch = null;
     this._sseFetch = null;
     this._uploadFetch = null;
     this._closeTransport = async () => {
@@ -511,6 +513,23 @@ export class ConnectionConfig {
 
   get fetch(): typeof fetch {
     return this._fetch ?? fetch;
+  }
+
+  /**
+   * @internal `fetch` without the general retry layer, for callers that put a
+   * redirect guard under the retry with {@link withRetry}.
+   */
+  get transportFetch(): typeof fetch {
+    return this._transportFetch ?? this.fetch;
+  }
+
+  /**
+   * @internal Wraps `f` in this config's {@link RetryPolicy}, as `fetch` is.
+   * Without an initialized transport `fetch` has no retry, so neither does this.
+   */
+  withRetry(f: typeof fetch): typeof fetch {
+    if (!this._transportInitialized) return f;
+    return createRetryFetch({ baseFetch: f, policy: this.retryPolicy, debug: this.debug });
   }
 
   get sseFetch(): typeof fetch {
@@ -565,8 +584,9 @@ export class ConnectionConfig {
       this.wakeRetry.enabled ? createWakeRetryFetch({ baseFetch: f, wakeRetry: this.wakeRetry }) : f;
     // General retry sits outside the wake retry, so a marked wake 503 is
     // handled by the wake layer and never counted against maxRetries.
+    this._transportFetch = wrapWake(timedFetch);
     this._fetch = createRetryFetch({
-      baseFetch: wrapWake(timedFetch),
+      baseFetch: this._transportFetch,
       policy: this.retryPolicy,
       debug: this.debug,
     });

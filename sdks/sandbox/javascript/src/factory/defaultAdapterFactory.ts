@@ -107,13 +107,24 @@ function withRedirectGuard(
   });
 }
 
+/**
+ * The general retry goes outside the redirect guard, so each attempt follows
+ * its own redirect chain under `requestTimeoutSeconds`, and
+ * `RetryPolicy.overallDeadlineSeconds` bounds the attempts together.
+ */
+function guardedFetch(config: ConnectionConfig, baseUrl: string): typeof fetch {
+  return config.withRetry(
+    withRedirectGuard(config.transportFetch, baseUrl, config.requestTimeoutSeconds),
+  );
+}
+
 export class DefaultAdapterFactory implements AdapterFactory {
   private buildLifecycleClient(config: ConnectionConfig, baseUrl: string) {
     return createLifecycleClient({
       baseUrl,
       apiKey: config.apiKey,
       headers: config.headers,
-      fetch: withRedirectGuard(config.fetch, baseUrl, config.requestTimeoutSeconds),
+      fetch: guardedFetch(config, baseUrl),
     });
   }
 
@@ -131,11 +142,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
       baseUrl: opts.lifecycleBaseUrl,
       apiKey: opts.connectionConfig.apiKey,
       headers: opts.connectionConfig.headers,
-      fetch: withRedirectGuard(
-        opts.connectionConfig.fetch,
-        opts.lifecycleBaseUrl,
-        opts.connectionConfig.requestTimeoutSeconds,
-      ),
+      fetch: guardedFetch(opts.connectionConfig, opts.lifecycleBaseUrl),
     }));
     return { sandboxes, diagnostics };
   }
@@ -147,11 +154,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
       opts.connectionConfig.useServerProxy,
       opts.connectionConfig.apiKey,
     );
-    const execdFetch = withRedirectGuard(
-      opts.connectionConfig.fetch,
-      opts.execdBaseUrl,
-      opts.connectionConfig.requestTimeoutSeconds,
-    );
+    const execdFetch = guardedFetch(opts.connectionConfig, opts.execdBaseUrl);
     const execdSseFetch = withRedirectGuard(
       opts.connectionConfig.sseFetch,
       opts.execdBaseUrl,
@@ -209,11 +212,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
       opts.connectionConfig.useServerProxy,
       opts.connectionConfig.apiKey,
     );
-    const egressFetch = withRedirectGuard(
-      opts.connectionConfig.fetch,
-      opts.egressBaseUrl,
-      opts.connectionConfig.requestTimeoutSeconds,
-    );
+    const egressFetch = guardedFetch(opts.connectionConfig, opts.egressBaseUrl);
     const egressClient = createEgressClient({
       baseUrl: opts.egressBaseUrl,
       headers,

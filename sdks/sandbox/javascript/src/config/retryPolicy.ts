@@ -305,6 +305,10 @@ export function computeBackoffMs(
   return Math.max(0, sleep);
 }
 
+function isLockedStream(body: BodyInit | null | undefined): boolean {
+  return typeof ReadableStream !== "undefined" && body instanceof ReadableStream && body.locked;
+}
+
 function describeRequest(input: RequestInfo | URL, init?: RequestInit): { method: string; url: string } {
   const isRequest = typeof Request !== "undefined" && input instanceof Request;
   const method = (init?.method ?? (isRequest ? input.method : "GET")).toUpperCase();
@@ -314,7 +318,8 @@ function describeRequest(input: RequestInfo | URL, init?: RequestInit): { method
 
 /**
  * Wrap `baseFetch` with OSEP-0017 retry. Streaming request bodies are not
- * replayable: they get one extra attempt on a pre-send failure and none
+ * replayable: they get one extra attempt on a pre-send failure, unless the
+ * transport already locked the stream (Node and WHATWG fetch do), and none
  * otherwise. SSE and upload transports must not be wrapped.
  */
 export function createRetryFetch(opts: {
@@ -402,8 +407,12 @@ export function createRetryFetch(opts: {
         if (outcome == null) throw error;
 
         const elapsedMs = performance.now() - startedAt;
+        // Fetch locks a ReadableStream body while it builds the request, before
+        // it connects, so a second send would only fail with "disturbed or
+        // locked" and hide the first error.
         const retry =
           !deadline.signal.aborted &&
+          !(replay == null && isLockedStream(init?.body)) &&
           shouldRetry({ method, outcome, retriesUsed, policy, elapsedMs, bodyReplayable });
         if (!retry) {
           if (response) return response;
