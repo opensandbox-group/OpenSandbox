@@ -501,11 +501,28 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 			if stderrors.Is(err, errNoActivePoolPodsForPause) {
 				log.Info("No active pool pods left to complete pause; transitioning sandbox to Failed", "error", err.Error())
 				r.deleteTaskScheduler(ctx, bs)
-				if ackErr := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, ""); ackErr != nil {
-					return ctrl.Result{}, ackErr
+				var latest *sandboxv1alpha1.BatchSandbox
+				if statusErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+					latest = &sandboxv1alpha1.BatchSandbox{}
+					if getErr := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); getErr != nil {
+						return getErr
+					}
+					latest.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseFailed
+					// Only acknowledge the generation while pause is still requested, so a
+					// queued resume (spec.pause=false) remains unobserved for the next reconcile.
+					if latest.Spec.Pause != nil && *latest.Spec.Pause {
+						latest.Status.PauseObservedGeneration = latest.Generation
+					}
+					applyBatchSandboxPhaseConditions(&latest.Status)
+					setConditionInStatus(&latest.Status, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, "PodNotFound", err.Error())
+					return r.Status().Update(ctx, latest)
+				}); statusErr != nil {
+					return ctrl.Result{}, statusErr
 				}
-				if condErr := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, "PodNotFound", err.Error()); condErr != nil {
-					return ctrl.Result{}, condErr
+				r.StatusRVExpectation.Expect(latest)
+				bs.Status = latest.Status
+				if latest.Spec.Pause != nil && !*latest.Spec.Pause {
+					return ctrl.Result{RequeueAfter: time.Second}, nil
 				}
 				return ctrl.Result{}, nil
 			}
