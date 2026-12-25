@@ -15,8 +15,9 @@ Secure Access enforces **inbound** authentication on sandbox endpoints (HTTP and
 | Backend / Mode | `secureAccess: true` | Notes |
 |---|---|---|
 | **Kubernetes Pod (`BatchSandbox` / `agent-sandbox`, on-demand)** | Supported | Requires `[ingress] mode = "gateway"` (signed URLs also require `[ingress.secure_access]` keys). |
+| **Fast Sandbox (`fsb-`, image / template / snapshot)** | Supported | Requires `[ingress] mode = "gateway"` with `[ingress.secure_access]` keys shared with Ingress Gateway; Header/URI modes use expiring `f2.` signed scopes, Wildcard uses OSEP-0011 signed labels. Guest `execd` token auth is layered automatically when `[execd].auth_signing_key_file` is configured. |
 | **Kubernetes `extensions.poolRef` (pre-warmed `Pool`)** | Rejected (`400`) | Pre-created pool Pods cannot receive per-sandbox `EXECD_ACCESS_TOKEN` at startup. |
-| **Docker / Fast Sandbox (`fsb-`)** | Rejected (`400`) | Not supported via per-sandbox `secureAccess: true`. |
+| **Docker** | Rejected (`400`) | Not supported via per-sandbox `secureAccess: true`. |
 
 ![Secure Access request flow](../public/images/secure-access.svg)
 
@@ -89,10 +90,10 @@ signed, err := sandbox.GetSignedEndpoint(ctx, 8080, time.Now().Add(time.Hour).Un
 The Ingress Gateway checks inbound requests in fixed order and strips authentication artifacts before forwarding to the sandbox:
 
 1. **`OpenSandbox-Secure-Access` header present**: Validated in constant time against the sandbox token. A mismatch returns `401 Unauthorized` immediately (no fallback to a signed URL).
-2. **Header absent**: Parses and verifies the signed route token (`{sandbox_id}-{port}-{expires_b36}-{signature}`) and checks `now <= expires`:
+2. **Header absent**: Parses and verifies the signed route token (`{sandbox_id}-{port}-{expires_b36}-{signature}` for Pod sandboxes and Fast Sandbox wildcard mode, or `f2.<ns>.<id>.<port>.<expires_b36>.<kid>.<mac>` for Fast Sandbox header/URI modes) and checks `now <= expires`:
    - `wildcard` route mode: `{token}.<gateway-domain>`
    - `header` route mode: value of the sandbox routing header
-   - `uri` route mode: `/{sandbox_id}/{port}/{expires_b36}/{signature}/...`
+   - `uri` route mode: `/{sandbox_id}/{port}/{expires_b36}/{signature}/...` (or `/{f2-scope}/...` for Fast Sandbox)
 
 ## Server and Gateway Configuration (Administrators)
 
@@ -123,5 +124,6 @@ key = "<raw-base64-encoded-secret>"
 
 | HTTP Status | Common Cause |
 |---|---|
-| `400 Bad Request` | `secureAccess: true` requested on Docker, Fast Sandbox, or with `extensions.poolRef`; or `expires` query parameter is malformed (must be Unix epoch **seconds**). |
+| `400 Bad Request` | `secureAccess: true` requested on Docker, with `extensions.poolRef`, or without gateway mode / `[ingress.secure_access]` keys; or `expires` query parameter is malformed (must be Unix epoch **seconds**). |
 | `401 Unauthorized` | Missing credential, mismatched `OpenSandbox-Secure-Access` header, expired signed URL, or gateway missing the `key_id` configured on the server. |
+| `503 Service Unavailable` | Fast Sandbox `opensandbox.io/secure-access` key ID missing from server/gateway signing keys, or FastPath backend predates annotation propagation support. |

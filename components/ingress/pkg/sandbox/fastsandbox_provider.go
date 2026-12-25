@@ -477,10 +477,27 @@ func (p *FastSandboxProvider) endpointInfo(response *fastpathv2.ResolveEndpointR
 	if response.ExpiresAtUnixSeconds <= 0 || !p.fresh(EndpointInfo{ExpiresAt: expiresAt}, p.now()) {
 		return nil, errors.New("FastPath returned an expired or near-expiry route credential")
 	}
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(response.GetAnnotations())
+	if parseErr != nil {
+		return nil, &fastPathResolutionError{
+			public: errors.New("FastPath returned invalid secure-access annotation"),
+			cause:  parseErr,
+		}
+	}
+	sandboxUID := strings.TrimSpace(response.GetSandboxUid())
+	if secureRequired && sandboxUID == "" {
+		return nil, &fastPathResolutionError{
+			public: errors.New("FastPath returned incomplete secure-access metadata"),
+			cause:  fmt.Errorf("FastPath %s set with empty sandbox_uid", AnnotationSecureAccess),
+		}
+	}
 	return &EndpointInfo{
-		UpstreamURL:     parsed.String(),
-		UpstreamHeaders: upstreamHeaders,
-		ExpiresAt:       expiresAt,
+		UpstreamURL:          parsed.String(),
+		UpstreamHeaders:      upstreamHeaders,
+		ExpiresAt:            expiresAt,
+		SecureAccessRequired: secureRequired,
+		SecureAccessKeyID:    secureKeyID,
+		SandboxUID:           sandboxUID,
 	}, nil
 }
 

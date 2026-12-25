@@ -211,18 +211,35 @@ func (denyAllPolicy) WakeAllowed(context.Context, string, string) bool { return 
 // ErrBudgetExhausted / ErrParkingLotFull -> 503 + Retry-After, else the
 // usual not-ready handling.
 func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err error) {
+	return w.WakeWithAuth(ctx, target, nil)
+}
+
+// WakeWithAuth probes the target sandbox, runs an optional authorization check
+// on the probe before waiting or resuming, and parks the caller when paused.
+func (w *Waker) WakeWithAuth(ctx context.Context, target sandbox.EndpointTarget, authorize func(sandbox.SandboxProbe) error) (err error) {
 	probe, joined, err := w.joinConverging(ctx, target)
 	if !joined {
 		probe, err = w.lifecycle.ProbeSandbox(ctx, target)
-		if err == nil && probe.Phase == sandbox.SandboxPhaseConverging {
-			probe, _, err = w.waitConverging(ctx, target, probe, false)
-		}
 	}
 	if err != nil {
 		if errors.Is(err, sandbox.ErrSandboxNotReady) {
 			return &notWakeableError{err: err}
 		}
 		return err
+	}
+	if authorize != nil {
+		if authErr := authorize(probe); authErr != nil {
+			return authErr
+		}
+	}
+	if !joined && probe.Phase == sandbox.SandboxPhaseConverging {
+		probe, _, err = w.waitConverging(ctx, target, probe, false)
+		if err != nil {
+			if errors.Is(err, sandbox.ErrSandboxNotReady) {
+				return &notWakeableError{err: err}
+			}
+			return err
+		}
 	}
 	switch probe.Phase {
 	case sandbox.SandboxPhaseReady:
