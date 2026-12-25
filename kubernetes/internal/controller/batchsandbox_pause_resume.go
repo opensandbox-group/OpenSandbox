@@ -585,8 +585,8 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 					}
 					return err
 				}
-				if podPool := pod.Labels[labelPoolName]; podPool != "" && podPool != latestBS.Spec.PoolRef {
-					return fmt.Errorf("pod %s/%s belongs to pool %q, expected %q", pod.Namespace, pod.Name, podPool, latestBS.Spec.PoolRef)
+				if podPool, ok := podMatchesPoolRef(pod, latestBS.Spec.PoolRef); !ok {
+					return fmt.Errorf("pod %s/%s belongs to pool %q (label %q), expected %q", pod.Namespace, pod.Name, podPool, pod.Labels[labelPoolName], latestBS.Spec.PoolRef)
 				}
 				activePods = append(activePods, pod)
 			}
@@ -1106,8 +1106,8 @@ func (r *BatchSandboxReconciler) markPoolPodsForEviction(ctx context.Context, bs
 			if !latest.DeletionTimestamp.IsZero() {
 				return nil
 			}
-			if podPool := latest.Labels[labelPoolName]; podPool != "" && podPool != currentBS.Spec.PoolRef {
-				return fmt.Errorf("pod %s/%s belongs to pool %q, expected %q", latest.Namespace, latest.Name, podPool, currentBS.Spec.PoolRef)
+			if podPool, ok := podMatchesPoolRef(latest, currentBS.Spec.PoolRef); !ok {
+				return fmt.Errorf("pod %s/%s belongs to pool %q (label %q), expected %q", latest.Namespace, latest.Name, podPool, latest.Labels[labelPoolName], currentBS.Spec.PoolRef)
 			}
 			if _, ok := latest.Labels[eviction.LabelEvict]; ok {
 				return nil
@@ -1182,4 +1182,12 @@ func (r *BatchSandboxReconciler) setCondition(
 	}
 	r.StatusRVExpectation.Expect(latest)
 	return nil
+}
+
+func podMatchesPoolRef(pod *corev1.Pod, expectedPoolRef string) (string, bool) {
+	if pod.Labels[labelPoolName] == "" {
+		return "", true
+	}
+	resolved := poolNameForPod(pod)
+	return resolved, resolved == expectedPoolRef
 }

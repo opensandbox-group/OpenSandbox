@@ -364,7 +364,7 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 			if pod, err := getRunningPod(name); err != nil {
 				return nil, err
 			} else if pod != nil {
-				if podPool := pod.Labels[labelPoolName]; podPool != "" && podPool != bs.Spec.PoolRef {
+				if _, ok := podMatchesPoolRef(pod, bs.Spec.PoolRef); !ok {
 					continue
 				}
 				return pod, nil
