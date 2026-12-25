@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
   - "@fengcone"
 creation-date: 2026-12-15
-last-updated: 2026-12-23
+last-updated: 2026-12-25
 status: draft
 ---
 
@@ -81,6 +81,7 @@ This OSEP introduces **egress-owned AEAD envelope encryption** for Credential Va
 
 - **Encrypting guest RAM (`memory.snap`), root filesystems (`rootfs.ext4`), or non-secret `policy.json`**: Broader guest memory and disk artifact boundaries are tracked separately in [`opensandbox-group/fast-sandbox#195`](https://github.com/opensandbox-group/fast-sandbox/issues/195); `policy.json` contains non-secret desired network rules and retains its existing degrade-to-CRD-binding posture.
 - **External Cloud KMS RPC integration in Phase 1**: Phase 1 ships self-contained Kubernetes `Secret` keyring custody; the two-tier DEK/KEK envelope (`alg` + `wrappedDek`) reserves a clean seam for external KMS `Wrap`/`Unwrap` providers without changing the on-disk format.
+- **Snapshot-deletion cache/store purging**: Active eviction of node-local image caches or remote S3/OCI objects upon `snapshot delete` (which affects retention of legacy unsealed v1 snapshots) is tracked separately from at-rest encryption; for sealed snapshots, node caches hold only ciphertext and key retirement provides cryptographic erasure independent of cache GC timing.
 
 ## Requirements
 
@@ -230,8 +231,8 @@ Operators opt in by mounting a Kubernetes `Secret` volume into the `egress` cont
 
 - **Keyring invariants**: `keys` must contain 1..32 entries; each `kid` must match `^[A-Za-z0-9._-]{1,64}$`; each decoded key must be exactly 32 bytes (256 bits); `activeKid` must exist in `keys`.
 - **Startup fail-closed**: If `OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE` is set to a non-empty path, Egress loads and validates the file during startup. A missing, unreadable, or malformed keyring fails Egress startup immediately (never silently falling back to plaintext when the operator explicitly configured a keyring path).
-- **Atomic hot-reload without Pod restart**: Kubernetes `Secret` volume updates atomically swap the `..data` symlink inside the mounted directory. Egress watches the parent directory (via `fsnotify` plus a lightweight mtime/inode check on cache read or 15s ticker), parses and validates the candidate keyring, and swaps an `atomic.Pointer[credentialvault.Keyring]`. If a live Secret edit introduces malformed JSON, Egress keeps the last-known-good keyring active, logs an error, and surfaces `vaultKeyringReloadError` on `/_fastlet/v1/actions/status` and `/healthz` so live sandboxes do not lose vault service mid-flight.
-- **Status observability**: `StatusResponse` (`GET /_fastlet/v1/actions/status`) exposes non-sensitive metadata `vaultSealed: true` and `vaultActiveKid: "<activeKid>"` so operators and automated rotation runbooks can confirm when every pool Pod has picked up a newly distributed key.
+- **Atomic hot-reload without Pod restart**: Kubernetes `Secret` volume updates atomically swap the `..data` symlink inside the mounted directory. Egress tracks the resolved path, `..data` symlink target, and file stat signature (on a 15s ticker, on status/vault access, and on unknown-`kid` decrypt misses), parses and validates the candidate keyring, and swaps an `atomic.Pointer[credentialvault.Keyring]`. When `activeKid` changes, Egress asynchronously re-seals healthy live subjects' local `<VAULT_DIR>/<uid>.json` files under the new `activeKid` (serialized per subject commit stripe) so long-lived sandboxes do not remain pinned to a retiring key; if a local file still holds a retired `kid` during live `VAULT_EXPORT`, Egress falls back to the healthy live in-memory `Store` matching the current fence. If an Egress restart encounters a local file whose `kid` was already retired (`ErrUnknownVaultKeyID`), reads/writes/active interception fail closed (`503`) and the file is preserved across restarts while explicit `DELETE /vault`, `REMOVE_BINDING`, changed-fence rebind, and stale-IP takeover remain permitted so retired keys never wedge teardown or IP-slot reuse. If a live Secret edit introduces malformed JSON, Egress keeps the last-known-good keyring active, logs an error, caches the failed file signature to avoid repeated re-parsing, and surfaces `vaultKeyringReloadError` on `/_fastlet/v1/actions/status` and lock-free `/healthz` so live sandboxes do not lose vault service mid-flight.
+- **Status observability**: `StatusResponse` (`GET /_fastlet/v1/actions/status`) exposes non-sensitive metadata `vaultSealed: true` (when both a keyring and `OPENSANDBOX_EGRESS_VAULT_DIR` are configured), `vaultActiveKid: "<activeKid>"`, sorted `vaultKeyIds: ["<kid>", ...]` (all loaded decrypt key IDs), and `vaultKeyringReloadError` so operators and automated rotation runbooks can confirm pool-wide key distribution before activating a new `activeKid`.
 
 ### 4. Wire-compatible Sandbox Actions protocol extension
 
@@ -241,9 +242,11 @@ To let Fastlet declare authoritative transfer scope on both export and import wi
    ```go
    type HandlerStatus struct {
        // ... existing fields ...
-       ScopedStateTransfer bool   `json:"scopedStateTransfer,omitempty"`
-       VaultSealed         bool   `json:"vaultSealed,omitempty"`
-       VaultActiveKid      string `json:"vaultActiveKid,omitempty"`
+       ScopedStateTransfer     bool     `json:"scopedStateTransfer,omitempty"`
+       VaultSealed             bool     `json:"vaultSealed,omitempty"`
+       VaultActiveKid          string   `json:"vaultActiveKid,omitempty"`
+       VaultKeyIDs             []string `json:"vaultKeyIds,omitempty"`
+       VaultKeyringReloadError string   `json:"vaultKeyringReloadError,omitempty"`
    }
    ```
    Egress sets `ScopedStateTransfer: true` unconditionally on new builds. Fastlet decodes `/_fastlet/v1/actions/status` with standard `json.Unmarshal`, so older Fastlets safely ignore the new keys.
@@ -332,8 +335,10 @@ To let Fastlet declare authoritative transfer scope on both export and import wi
 
 ### Zero-downtime key rotation procedure
 
-1. **Initial enablement**: Create a pool-scoped Kubernetes `Secret` containing `keyring.json` (`activeKid: "k1"`, `keys: {"k1": "<32B-base64>"}`), mount it read-only into the `egress` container in `SandboxPool.spec.fastletTemplate`, and set `OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE`. New Pods seal all exports and local files under `k1`; pre-existing Plaintext v1 paused sandboxes and templates continue to resume/clone and re-seal lazily under `k1` on their next pause.
-2. **Step 1 of rotation (Pre-distribute new decrypt key)**: Patch the `Secret` to add `"k2"` under `keys` while keeping `"activeKid": "k1"`. Wait until kubelet syncs the projected volume across all pool Pods (verifiable via logs/status without restarting any Pod or microVM). Every Pod can now decrypt `k2`, preventing cross-node resume failures once `k2` activates.
-3. **Step 2 of rotation (Activate new seal key)**: Patch the `Secret` to set `"activeKid": "k2"` (`keys` retains both `"k1"` and `"k2"`). All new `VAULT_EXPORT` and local writes immediately seal under `k2`, while paused checkpoints and templates sealed under `k1` continue opening seamlessly.
-4. **Step 3 of rotation (Retire old key)**: Remove `"k1"` from `keys` once `--max-paused-retention` has elapsed and any long-lived Vault-bearing template snapshots created under `k1` have been refreshed or retired.
+1. **Initial enablement (two-phase rollout)**:
+   - **Phase A — Upgrade all readers before enabling sealed writes**: Roll out sealing-capable Egress (and fail-closed Fastlet) across every Pod in the pool while keeping `OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE` unset. Until every Pod in the pool reports `scopedStateTransfer: true` on `/_fastlet/v1/actions/status`, all Pods continue writing Plaintext v1 so a newly upgraded Pod can never publish a sealed checkpoint that lands on an older Egress Pod whose `DecodeVaultFile` rejects sealed envelopes with HTTP `400` (which older Fastlets would degrade to `Running` and consume).
+   - **Phase B — Mount keyring and activate sealing**: Once the entire pool runs sealing-capable Egress, create a pool-scoped Kubernetes `Secret` containing `keyring.json` (`activeKid: "k1"`, `keys: {"k1": "<32B-base64>"}`), mount it read-only into the `egress` container in `SandboxPool.spec.fastletTemplate`, and set `OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE`. Pods now seal all exports and local files under `k1`; pre-existing Plaintext v1 paused sandboxes and templates continue to resume/clone and re-seal under `k1` on import, write, or pause.
+2. **Step 1 of rotation (Pre-distribute new decrypt key)**: Patch the `Secret` to add `"k2"` under `keys` while keeping `"activeKid": "k1"`. Wait until every pool Pod's `/_fastlet/v1/actions/status` reports `"k2"` in `vaultKeyIds` with empty `vaultKeyringReloadError` (no Pod or microVM restarts required). Using `vaultKeyIds` as the pool-wide activation barrier guarantees every Pod can decrypt `k2` before any Pod starts sealing with it.
+3. **Step 2 of rotation (Activate new seal key)**: Patch the `Secret` to set `"activeKid": "k2"` (`keys` retains both `"k1"` and `"k2"`). All new `VAULT_EXPORT` and local writes immediately seal under `k2`, Egress asynchronously re-seals live subjects' local `<VAULT_DIR>/<uid>.json` files under `k2`, and paused checkpoints/templates sealed under `k1` continue opening seamlessly.
+4. **Step 3 of rotation (Retire old key)**: Remove `"k1"` from `keys` only after (a) every pool Pod reports `vaultActiveKid == "k2"` with empty `vaultKeyringReloadError` and live local `<VAULT_DIR>/<uid>.json` files have completed re-sealing off `"k1"` (verified via re-seal logs or local vault inventory), (b) `--max-paused-retention` has elapsed for checkpoints sealed under `"k1"`, and (c) any long-lived Vault-bearing template snapshots created under `"k1"` have been refreshed or retired.
 5. **Disabling / emergency rollback**: Keep the keyring mounted while draining/resuming sealed checkpoints (do not remove `OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE` while active sealed checkpoints remain, as unconfigured Egress fails closed on sealed bundles rather than silently dropping credentials).
