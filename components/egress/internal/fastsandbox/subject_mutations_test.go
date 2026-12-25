@@ -1053,17 +1053,24 @@ func TestFastSandboxCredentialBoundLiveSetBindingACK(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 
-		// Verify actionGate and commit stripe are released while waiting for ACK:
-		// an unrelated subject's initial SET_BINDING must complete immediately.
+		var otherUID string
+		for i := 0; ; i++ {
+			otherUID = fmt.Sprintf("u-other-%d", i)
+			if s.subjectCommitStripe(subject.FromSandboxUID(otherUID)) == s.subjectCommitStripe(subject.FromSandboxUID(uid)) {
+				break
+			}
+		}
+		// A distinct subject on the same commit stripe must complete its initial
+		// SET_BINDING while ACK is pending, proving both locks are released.
 		otherDone := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
-			otherDone <- doAction(t, s, bindBody(t, "u-other", "10.0.0.99", "rt-other", "att-other", 1, vaultAllowPolicy()))
+			otherDone <- doAction(t, s, bindBody(t, otherUID, "10.0.0.99", "rt-other", "att-other", 1, vaultAllowPolicy()))
 		}()
 		select {
 		case rec := <-otherDone:
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		case <-time.After(1 * time.Second):
-			t.Fatal("unrelated SET_BINDING blocked while active SET_BINDING awaited proxy ACK")
+			t.Fatal("same-stripe SET_BINDING blocked while active SET_BINDING awaited proxy ACK")
 		}
 
 		release()
@@ -1172,6 +1179,46 @@ func TestFastSandboxCredentialBoundLiveSetBindingACK(t *testing.T) {
 		_, stillPending := s.subjectDrain.removalConfirmPending[subject.FromSandboxUID(uid)]
 		s.mu.Unlock()
 		require.False(t, stillPending)
+	})
+
+	t.Run("reactivation-clears-rejected-removal-pending", func(t *testing.T) {
+		s, _, _ := fastSandboxTestServer(t)
+		uid, runtimeID, attachmentID := testUID, testFenceR, testFenceA
+		subj := subject.FromSandboxUID(uid)
+		fence := subject.Fencing{RuntimeInstanceID: runtimeID, AttachmentID: attachmentID}
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusOK, doAction(t, s, hookBody(t, uid, runtimeID, attachmentID, constants.HookDataPlaneReady)).Code)
+		require.Equal(t, subject.StateActive, mustState(s.reg.Get(subj)))
+
+		h, _, release := attachTLSAdmissionFault(t, s, uid, runtimeID, attachmentID, "revision_rejected")
+		checkMutationInstalled(t, s, h, uid, runtimeID, attachmentID)
+		release()
+		rec := doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 2, nil))
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		require.Equal(t, bindingProxyInstallationNotConfirmed+"\n", rec.Body.String())
+		require.Equal(t, subject.StateDenying, mustState(s.reg.Get(subj)))
+		s.mu.Lock()
+		pendingFence := s.subjectDrain.removalConfirmPending[subj]
+		s.mu.Unlock()
+		require.Equal(t, fence, pendingFence)
+
+		require.Equal(t, http.StatusOK, doAction(t, s, bindBody(t, uid, testIP, runtimeID, attachmentID, 3, &altPolicy)).Code)
+		require.Equal(t, subject.StateDenying, mustState(s.reg.Get(subj)))
+		s.mu.Lock()
+		pendingFence = s.subjectDrain.removalConfirmPending[subj]
+		s.mu.Unlock()
+		require.Equal(t, fence, pendingFence, "Denying SET_BINDING must preserve the unconfirmed removal")
+
+		h2, _, release2 := publishReplacementTLSFault(t, s, uid, "")
+		release2()
+		checkMutationInstalled(t, s, h2, uid, runtimeID, attachmentID)
+		rec = doAction(t, s, hookBody(t, uid, runtimeID, attachmentID, constants.HookDataPlaneReady))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, subject.StateActive, mustState(s.reg.Get(subj)))
+		s.mu.Lock()
+		_, stillPending := s.subjectDrain.removalConfirmPending[subj]
+		s.mu.Unlock()
+		require.False(t, stillPending, "successful activation must clear the unconfirmed removal")
 	})
 
 	t.Run("denying-initial-and-null-set-stay-async", func(t *testing.T) {

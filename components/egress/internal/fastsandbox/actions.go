@@ -630,6 +630,7 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		s.mu.Lock()
 		if s.subjectDrain != nil {
 			delete(s.subjectDrain.revertPending, subj)
+			delete(s.subjectDrain.removalConfirmPending, subj)
 		}
 		s.mu.Unlock()
 		s.recordBindingSnapshot(subj, fence)
