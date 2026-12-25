@@ -131,4 +131,5 @@ def test_access_renew_records_new_deadline_in_lifecycle_history(monkeypatch):
 
     controller = AccessRenewController(Sandboxes(), Extensions())
     assert controller._try_renew_sync("sbx-renew", source="proxy") is True
+    history_module.drain_lifecycle_history_renewals()
     assert written == [("sbx-renew", new_deadline)]

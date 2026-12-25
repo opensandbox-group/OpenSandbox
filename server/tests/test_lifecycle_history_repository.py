@@ -338,6 +338,41 @@ def test_update_expiration_before_create_lands_is_kept(postgresql_dsn: str) -> N
         repo.close()
 
 
+def test_late_create_after_renew_and_delete_keeps_final_deadline(postgresql_dsn: str) -> None:
+    _truncate_history(postgresql_dsn)
+    repo = _repo(postgresql_dsn)
+    try:
+        created = datetime(2026, 4, 1, 10, 0, 0, tzinfo=timezone.utc)
+        renewed = datetime(2026, 4, 1, 12, 0, 0, tzinfo=timezone.utc)
+        repo.update_expiration("sbx-renew-end", renewed)
+        repo.mark_deleted(
+            "sbx-renew-end",
+            tenant_name="t1",
+            namespace="ns1",
+            final_state="Terminated",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=renewed,
+        )
+
+        # The create write was queued first but lands last, with the create-time deadline.
+        repo.upsert_created(
+            sandbox_id="sbx-renew-end",
+            tenant_name="t1",
+            namespace="ns1",
+            state="Running",
+            image_uri="img:1",
+            lifecycle_created_at=created,
+            expires_at=datetime(2026, 4, 1, 11, 0, 0, tzinfo=timezone.utc),
+        )
+        row = _fetch_row(postgresql_dsn, "sbx-renew-end")
+        assert row["expires_at"] == renewed
+        assert row["state"] == "Terminated"
+        assert row["deleted_at"] is not None
+    finally:
+        repo.close()
+
+
 def test_expiry_end_then_late_delete_keeps_first_end(postgresql_dsn: str) -> None:
     _truncate_history(postgresql_dsn)
     repo = _repo(postgresql_dsn)

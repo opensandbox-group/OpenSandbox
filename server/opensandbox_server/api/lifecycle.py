@@ -55,10 +55,10 @@ from opensandbox_server.services.factory import create_sandbox_service
 from opensandbox_server.services.helpers import run_create_with_disconnect_rollback
 from opensandbox_server.services.lifecycle_history import (
     load_sandbox_for_history_delete,
+    renew_with_lifecycle_history,
     schedule_lifecycle_history_create,
     schedule_lifecycle_history_delete,
     schedule_lifecycle_history_metadata,
-    record_lifecycle_history_renew,
 )
 from opensandbox_server.services.snapshot_restore import (
     resolve_sandbox_image_from_request,
@@ -377,11 +377,9 @@ def renew_sandbox_expiration(
     This may shorten, preserve, or extend the current expiration.
     The creation-time limit server.max_sandbox_timeout_seconds does not apply.
     """
-    result = sandbox_service.renew_expiration(sandbox_id, request)
-    # Written before responding, so renewals a client makes one after another
-    # are recorded in that order.
-    record_lifecycle_history_renew(sandbox_id, result.expires_at)
-    return result
+    return renew_with_lifecycle_history(
+        sandbox_id, lambda: sandbox_service.renew_expiration(sandbox_id, request)
+    )
 
 
 

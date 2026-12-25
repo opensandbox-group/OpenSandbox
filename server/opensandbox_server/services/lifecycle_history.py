@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +30,7 @@ from fastapi import BackgroundTasks, HTTPException
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
     CreateSandboxResponse,
+    RenewSandboxExpirationResponse,
     ResourceLimits,
     Sandbox,
 )
@@ -369,11 +372,51 @@ def schedule_lifecycle_history_delete(
         )
 
 
-def record_lifecycle_history_renew(sandbox_id: str, expires_at: datetime) -> None:
-    """Record a renewed deadline (OSEP-0029 R10), synchronously so renewals stay in order."""
+# Renewal writes go through one thread, in the order the renewals were applied,
+# so the HTTP route never waits on PostgreSQL (OSEP-0029 Goal 4).
+_renew_writer: ThreadPoolExecutor | None = None
+_renew_writer_guard = threading.Lock()
+# Striped so the lock table stays a fixed size however many sandboxes renew.
+_renew_order_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _submit_renew_write(sandbox_id: str, expires_at: datetime) -> None:
+    global _renew_writer
+    with _renew_writer_guard:
+        if _renew_writer is None:
+            _renew_writer = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lifecycle-history-renew"
+            )
+        _renew_writer.submit(_record_expiration, sandbox_id=sandbox_id, expires_at=expires_at)
+
+
+def renew_with_lifecycle_history(
+    sandbox_id: str,
+    renew: Callable[[], RenewSandboxExpirationResponse],
+) -> RenewSandboxExpirationResponse:
+    """Run ``renew`` and queue its deadline for lifecycle history (OSEP-0029 R10).
+
+    Renewals of one sandbox in this process, from the route or the renew-intent
+    worker, run and queue under the same lock, so the writer records them in
+    the order they were applied. Queueing never waits on PostgreSQL.
+    """
     if not lifecycle_history_enabled():
-        return
-    _record_expiration(sandbox_id=sandbox_id, expires_at=_ensure_utc(expires_at))
+        return renew()
+    with _renew_order_locks[hash(sandbox_id) % len(_renew_order_locks)]:
+        result = renew()
+        expires_at = _ensure_utc(result.expires_at)
+        if expires_at is not None:
+            _submit_renew_write(sandbox_id, expires_at)
+    return result
+
+
+def drain_lifecycle_history_renewals() -> None:
+    """Wait for queued renewal writes and stop the writer; the next renewal starts a new one."""
+    global _renew_writer
+    with _renew_writer_guard:
+        writer, _renew_writer = _renew_writer, None
+    if writer is not None:
+        writer.shutdown(wait=True)
 
 
 def record_lifecycle_history_expired(sandbox_id: str, final_sandbox: Sandbox | None) -> None:

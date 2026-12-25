@@ -161,14 +161,10 @@ class PostgreSQLLifecycleHistoryRepository:
                             EXCLUDED.lifecycle_created_at, {t}.lifecycle_created_at
                         )
                     END,
-                    expires_at = CASE
-                        -- A renewal recorded before the create write landed
-                        -- is newer than the create-time deadline.
-                        WHEN {t}.lifecycle_created_at IS NULL
-                            AND {t}.expires_at IS NOT NULL
-                        THEN {t}.expires_at
-                        ELSE COALESCE(EXCLUDED.expires_at, {t}.expires_at)
-                    END,
+                    -- This write carries the create-time deadline. A deadline
+                    -- already on the row came from a renewal or an end
+                    -- observation that landed first, and is newer.
+                    expires_at = COALESCE({t}.expires_at, EXCLUDED.expires_at),
                     cpu_limit = COALESCE(EXCLUDED.cpu_limit, {t}.cpu_limit),
                     memory_limit = COALESCE(
                         EXCLUDED.memory_limit, {t}.memory_limit

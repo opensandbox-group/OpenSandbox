@@ -155,6 +155,9 @@ from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa:
     close_lifecycle_history_repository,
 )
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
+from opensandbox_server.services.lifecycle_history import (  # noqa: E402
+    drain_lifecycle_history_renewals,
+)
 from opensandbox_server.services.constants import (  # noqa: E402
     OPEN_SANDBOX_ORIGIN_HEADER,
     SandboxErrorCodes,
@@ -202,6 +205,7 @@ async def _shutdown_lifespan_resources(app: FastAPI) -> None:
         await _run_step("sandbox_service.close", sandbox_service.close)
     await _run_step("snapshot_service.close", snapshot_service.close)
     await _run_step("close_snapshot_repository", close_snapshot_repository)
+    await _run_step("drain_lifecycle_history_renewals", drain_lifecycle_history_renewals)
     await _run_step("close_lifecycle_history_repository", close_lifecycle_history_repository)
     await _run_step("close_template_service", close_template_service)
     if tenant_provider is not None:
