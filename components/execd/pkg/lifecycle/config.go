@@ -156,24 +156,8 @@ func (c *Config) validate() error {
 	if c.Version != configVersion {
 		return fmt.Errorf("unsupported lifecycle config version %d", c.Version)
 	}
-	if c.PreStart != nil {
-		if err := validateHook("preStart", *c.PreStart); err != nil {
-			return err
-		}
-	}
-	for _, transition := range []struct {
-		name string
-		hook *Hook
-	}{
-		{"prePause", c.PrePause},
-		{"postResume", c.PostResume},
-		{"preTerminate", c.PreTerminate},
-	} {
-		if transition.hook != nil {
-			if err := validateHook(transition.name, *transition.hook); err != nil {
-				return err
-			}
-		}
+	if err := c.validateSingleHooks(); err != nil {
+		return err
 	}
 	seen := make(map[string]struct{}, len(c.Periodic))
 	for index := range c.Periodic {
@@ -210,6 +194,26 @@ func (c *Config) validate() error {
 		}
 		if err := validateHook("periodic "+periodic.Name, periodic.hook()); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// validateSingleHooks checks the hooks a config holds at most one of.
+func (c *Config) validateSingleHooks() error {
+	for _, hook := range []struct {
+		name string
+		hook *Hook
+	}{
+		{"preStart", c.PreStart},
+		{"prePause", c.PrePause},
+		{"postResume", c.PostResume},
+		{"preTerminate", c.PreTerminate},
+	} {
+		if hook.hook != nil {
+			if err := validateHook(hook.name, *hook.hook); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
