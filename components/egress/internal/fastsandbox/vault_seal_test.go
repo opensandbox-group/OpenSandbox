@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -357,4 +358,142 @@ func TestVaultSnapshotMaxSizeMatchesOSEP0040(t *testing.T) {
 	assert.Equal(t, credentialvault.MaxSealedVaultBundleBytes, maxVaultSnapshotBytes)
 	assert.Greater(t, maxVaultSnapshotBytes, credentialvault.MaxEncodedVaultFileBytes)
 	assert.LessOrEqual(t, maxVaultSnapshotBytes, 4<<20)
+}
+
+func TestVaultSealedLiveSandboxKeyRetirementResealExportAndPurge(t *testing.T) {
+	k1 := testSealKey(0x61)
+	k2 := testSealKey(0x62)
+
+	t.Run("activeKid rotation proactively reseals live local files before k1 retirement", func(t *testing.T) {
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+
+		// Initially sealed under k1.
+		require.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal))
+
+		// Step 1: pre-distribute k2 (activeKid stays k1).
+		swap("..v2", "k1", map[string][]byte{"k1": k1, "k2": k2}, "")
+		st := mustStatus(t, h.srv)
+		assert.Equal(t, "k1", st.VaultActiveKid)
+
+		// Step 2: activate k2 -> background re-seal rotates the live local file to k2.
+		swap("..v3", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		st = mustStatus(t, h.srv)
+		assert.Equal(t, "k2", st.VaultActiveKid)
+		require.Eventually(t, func() bool {
+			unlock := h.srv.rlockSubjectCommit(subject.FromSandboxUID(snapshotTestUID))
+			defer unlock()
+			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal)
+		}, 2*time.Second, 10*time.Millisecond, "live local vault file must be re-sealed under activeKid=k2")
+
+		// Step 3: retire k1 -> live VAULT_EXPORT and post-restart reload both succeed cleanly.
+		swap("..v4", "k2", map[string][]byte{"k2": k2}, "")
+		bundlePath := filepath.Join(t.TempDir(), "post-retire", "vault.json")
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, credentialvault.IsSealedWith(h.fakeForPath(bundlePath).data, "k2", credentialvault.VaultScopeCheckpoint))
+
+		// Restart egress with k2-only keyring: reloads seamlessly without degradation.
+		srv2, _, _ := fastSandboxTestServer(t)
+		vp2, err := newVaultPersistence(h.dir)
+		require.NoError(t, err)
+		vp2.newFile = h.vp.newFile
+		srv2.SetVaultFiles(vp2)
+		srv2.SetVaultKeyring(kw)
+		require.Equal(t, http.StatusOK, doAction(t, srv2, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		assert.Empty(t, mustStatus(t, srv2).DegradedVaults)
+	})
+
+	t.Run("live VAULT_EXPORT falls back to healthy in-memory Store if local file still holds retired kid", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		k2Watcher, _, _ := newTestKeyringWatcher(t, "k2", map[string][]byte{"k2": k2})
+
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(k2Watcher)
+		h.snapshotSubject(t)
+
+		// Overwrite the on-disk file with a k1-sealed copy of the same vault
+		// to simulate k1 retirement racing ahead of background re-seal.
+		staleK1, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 1, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, err)
+		f := h.fileFor(snapshotTestUID)
+		f.data = staleK1
+		f.exists = true
+
+		bundlePath := filepath.Join(t.TempDir(), "mem-fallback", "vault.json")
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.True(t, credentialvault.IsSealedWith(h.fakeForPath(bundlePath).data, "k2", credentialvault.VaultScopeCheckpoint))
+	})
+
+	t.Run("post-restart retired-kid file stays fail-closed on reads/writes without wedging DELETE, REMOVE_BINDING, or IP reuse", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		k1Local, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 3, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, err)
+
+		setupRestartedWithRetiredK1 := func(t *testing.T) *vaultPersistHarness {
+			t.Helper()
+			h := newVaultPersistHarness(t)
+			kw, _, _ := newTestKeyringWatcher(t, "k2", map[string][]byte{"k2": k2})
+			h.srv.SetVaultKeyring(kw)
+			f := h.fileFor(snapshotTestUID)
+			f.data = append([]byte(nil), k1Local...)
+			f.exists = true
+
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, snapshotTestUID, testFenceR, testFenceA, constants.HookRuntimeReady)).Code)
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, snapshotTestUID, testFenceR, testFenceA, constants.HookDataPlaneReady)).Code)
+
+			// File preserved on disk; GET and PUT stay fail-closed (503).
+			assert.True(t, f.exists, "retired-kid local file must be preserved across restart")
+			assert.Equal(t, []string{snapshotTestUID}, mustStatus(t, h.srv).DegradedVaults)
+			assert.Equal(t, http.StatusServiceUnavailable, doVault(t, h.srv, http.MethodGet, snapshotTestUID, "", "").Code)
+			assert.Equal(t, http.StatusServiceUnavailable, doVault(t, h.srv, http.MethodPut, snapshotTestUID, vaultFullBody(), "").Code)
+			return h
+		}
+
+		// 1) Explicit DELETE /vault heals the subject to empty and unlinks the retired-kid file.
+		hDel := setupRestartedWithRetiredK1(t)
+		rec := doVault(t, hDel.srv, http.MethodDelete, snapshotTestUID, "", "")
+		require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+		assert.False(t, hDel.fileFor(snapshotTestUID).exists)
+		assert.Empty(t, mustStatus(t, hDel.srv).DegradedVaults)
+		assert.Equal(t, http.StatusNotFound, doVault(t, hDel.srv, http.MethodGet, snapshotTestUID, "", "").Code)
+		assert.Equal(t, http.StatusCreated, doVault(t, hDel.srv, http.MethodPost, snapshotTestUID, vaultCredential(), "").Code)
+		assert.True(t, credentialvault.IsSealedWith(hDel.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal))
+
+		// 2) REMOVE_BINDING succeeds (200) and purges the retired-kid file.
+		hRem := setupRestartedWithRetiredK1(t)
+		rec = doAction(t, hRem.srv, removeBody(t, snapshotTestUID, testFenceR, testFenceA))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.False(t, hRem.fileFor(snapshotTestUID).exists)
+
+		// 3) Successor sandbox claiming the same IP succeeds (200) without 503 deadlock.
+		hSucc := setupRestartedWithRetiredK1(t)
+		rec = doAction(t, hSucc.srv, bindBody(t, "successor-u", snapshotTestIP, "rt-succ", "att-succ", 1, vaultAllowPolicy()))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.False(t, hSucc.fileFor(snapshotTestUID).exists)
+
+		// 4) Changed-fence rebind succeeds (200) and purges the retired-kid file.
+		hRebind := setupRestartedWithRetiredK1(t)
+		rec = doAction(t, hRebind.srv, bindBody(t, snapshotTestUID, snapshotTestIP, snapshotResumeR, snapshotResumeA, 2, vaultAllowPolicy()))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.False(t, hRebind.fileFor(snapshotTestUID).exists)
+	})
+}
+
+func TestVaultSealedStatusFalseWithoutVaultDir(t *testing.T) {
+	srv, _, _ := fastSandboxTestServer(t)
+	kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": testSealKey(0x71)})
+	srv.SetVaultKeyring(kw)
+
+	st := mustStatus(t, srv)
+	assert.False(t, st.VaultTransfer)
+	assert.False(t, st.VaultSealed, "vaultSealed must stay false when OPENSANDBOX_EGRESS_VAULT_DIR is unset")
+	assert.Equal(t, "k1", st.VaultActiveKid)
+	assert.Equal(t, []string{"k1"}, st.VaultKeyIDs)
 }

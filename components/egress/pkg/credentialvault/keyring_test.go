@@ -173,9 +173,17 @@ func TestKeyringWatcherAtomicSymlinkRotationAndMalformedPreservation(t *testing.
 	swapDataDir("..v4-bad", func(path string) {
 		require.NoError(t, os.WriteFile(path, []byte(`{"activeKid":"k2","keys":`), 0o600))
 	})
-	assert.Equal(t, "k2", watcher.Current().ActiveKid(), "last-known-good keyring must remain active")
-	assert.Equal(t, []string{"k1", "k2"}, watcher.Current().KeyIDs())
-	assert.NotEmpty(t, watcher.ReloadError())
+	krSnap, errSnap := watcher.Snapshot()
+	assert.Equal(t, "k2", krSnap.ActiveKid(), "last-known-good keyring must remain active")
+	assert.Equal(t, []string{"k1", "k2"}, krSnap.KeyIDs())
+	assert.NotEmpty(t, errSnap)
+	assert.Equal(t, errSnap, watcher.CachedReloadError())
+
+	// Subsequent Snapshot/RefreshIfChanged calls on an unchanged malformed file
+	// skip re-parsing and keep serving the cached error cleanly.
+	krSnap2, errSnap2 := watcher.Snapshot()
+	assert.Equal(t, krSnap, krSnap2)
+	assert.Equal(t, errSnap, errSnap2)
 
 	// Recovery + Step 3 (retire k1): ReloadError clears and k1 is retired.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -186,9 +194,51 @@ func TestKeyringWatcherAtomicSymlinkRotationAndMalformedPreservation(t *testing.
 		writeKeyringJSON(t, path, "k2", map[string][]byte{"k2": k2})
 	})
 	require.Eventually(t, func() bool {
-		return watcher.ReloadError() == "" && len(watcher.Current().KeyIDs()) == 1
+		return watcher.CachedReloadError() == "" && len(watcher.Current().KeyIDs()) == 1
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, "k2", watcher.Current().ActiveKid())
 	_, ok = watcher.Current().Key("k1")
 	assert.False(t, ok)
+}
+
+func TestKeyringWatcherOnActiveKeyChangeHook(t *testing.T) {
+	mountDir := t.TempDir()
+	k1 := testKeyBytes(0x11)
+	k2 := testKeyBytes(0x22)
+	swap := func(name, active string, keys map[string][]byte) {
+		t.Helper()
+		verDir := filepath.Join(mountDir, name)
+		require.NoError(t, os.MkdirAll(verDir, 0o700))
+		writeKeyringJSON(t, filepath.Join(verDir, "keyring.json"), active, keys)
+		tmpLink := filepath.Join(mountDir, "..data_tmp")
+		_ = os.Remove(tmpLink)
+		require.NoError(t, os.Symlink(name, tmpLink))
+		require.NoError(t, os.Rename(tmpLink, filepath.Join(mountDir, "..data")))
+	}
+	swap("..v1", "k1", map[string][]byte{"k1": k1})
+	keyringPath := filepath.Join(mountDir, "keyring.json")
+	require.NoError(t, os.Symlink(filepath.Join("..data", "keyring.json"), keyringPath))
+
+	watcher, err := NewKeyringWatcher(keyringPath)
+	require.NoError(t, err)
+
+	var seen []string
+	watcher.SetOnActiveKeyChange(func(kr *Keyring) {
+		seen = append(seen, kr.ActiveKid())
+	})
+
+	// Step 1 (pre-distribute k2): activeKid unchanged -> hook does not fire.
+	swap("..v2", "k1", map[string][]byte{"k1": k1, "k2": k2})
+	watcher.RefreshIfChanged()
+	assert.Empty(t, seen)
+
+	// Step 2 (activate k2): activeKid changed -> hook fires once with k2.
+	swap("..v3", "k2", map[string][]byte{"k1": k1, "k2": k2})
+	watcher.RefreshIfChanged()
+	assert.Equal(t, []string{"k2"}, seen)
+
+	// Step 3 (retire k1): activeKid still k2 -> hook does not fire again.
+	swap("..v4", "k2", map[string][]byte{"k2": k2})
+	watcher.RefreshIfChanged()
+	assert.Equal(t, []string{"k2"}, seen)
 }
