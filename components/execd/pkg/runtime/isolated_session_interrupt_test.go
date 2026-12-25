@@ -134,6 +134,41 @@ func TestRunInIsolatedSession_InterruptedRunDoesNotLeakIntoNext(t *testing.T) {
 	}
 }
 
+// TestRunInIsolatedSession_ExpiredWhileQueuedDoesNotRun verifies that a run
+// whose context ends while it waits behind another run returns without
+// running its code.
+func TestRunInIsolatedSession_ExpiredWhileQueuedDoesNotRun(t *testing.T) {
+	runner, id := newInterruptTestSession(t)
+	s := runner.lookup(id)
+
+	// Holding runMu stands in for a long run ahead of the queued one.
+	s.runMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		result <- runner.RunInIsolatedSession(ctx, id, "export QUEUED=ran", nil, nil)
+	}()
+	cancel()
+	s.runMu.Unlock()
+
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("queued run error = %v, want context.Canceled", err)
+	}
+
+	var lines []string
+	runCtx, runCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer runCancel()
+	err := runner.RunInIsolatedSession(runCtx, id, `echo "${QUEUED:-unset}"`, nil, func(line string) {
+		lines = append(lines, line)
+	})
+	if err != nil {
+		t.Fatalf("follow-up run: %v", err)
+	}
+	if len(lines) != 1 || lines[0] != "unset" {
+		t.Fatalf("follow-up output = %v, want [unset]: the queued run's code ran", lines)
+	}
+}
+
 // TestRunInIsolatedSession_CancelledScriptTailDoesNotKillSession verifies
 // that repeated SIGINTs drain a cancelled no-envs script tail without
 // tripping the SIGKILL escalation, so the session survives follow-up runs.

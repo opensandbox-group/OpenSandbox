@@ -25,10 +25,10 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0017](0017-resilient-sdk-transport.md)                   |      Resilient SDK Transport                                              |  implemented  |  2026-07-22  |
 | [OSEP-0018](0018-execd-as-sandbox-init.md)                     |      execd as Sandbox Init                                                | implementing  |  2026-11-13  |
 | [OSEP-0019](0019-node-agent-sandbox-collection.md)             |      Node Agent for Node-Level Sandbox Collection                         | implementing  |  2026-08-27  |
-| [OSEP-0020](0020-sandbox-lifecycle-hooks.md)                   |      Sandbox Lifecycle Hooks                                             | implementing  |  2026-08-26  |
+| [OSEP-0020](0020-sandbox-lifecycle-hooks.md)                   |      Sandbox Lifecycle Hooks                                             | implementing  |  2026-12-22  |
 | [OSEP-0021](0021-scalable-asynchronous-client-side-pool-warmup.md) |      Scalable Asynchronous Client-Side Pool Warmup                      |  implemented  |  2026-08-19  |
 | [OSEP-0022](0022-multi-sandbox-egress-control-plane.md)        |      Multi-Sandbox Egress Control Plane                                  | implementing  |  2026-12-18  |
-| [OSEP-0023](0023-credential-bound-tls-interception.md)          |      Credential-Bound TLS Interception                                    | implementing  |  2026-12-18  |
+| [OSEP-0023](0023-credential-bound-tls-interception.md)          |      Credential-Bound TLS Interception                                    | implementing  |  2026-12-23  |
 | [OSEP-0024](0024-auto-pause-and-wake-on-access-for-fast-sandbox.md) |      Auto-Pause and Wake-on-Access for Fast Sandbox                  |  implemented  |  2026-10-13  |
 | [OSEP-0025](0025-credential-vault-provider-spi.md)             |      Credential Vault Exchange and Delegated Header Resolution           | implementing  |  2026-12-16  |
 | [OSEP-0026](0026-resource-oversubscription-accounting-for-fast-sandbox.md) |      Resource Oversubscription Accounting for Fast Sandbox       |  implemented  |  2026-11-09  |

@@ -331,6 +331,9 @@ export class SandboxesAdapter implements Sandboxes {
   async pauseSandbox(sandboxId: SandboxId): Promise<void> {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/pause", {
       params: { path: { sandboxId } },
+      // Pause and resume return bodyless 202s. Without Content-Length,
+      // openapi-fetch would otherwise try to parse the empty body as JSON.
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
   }
@@ -342,6 +345,8 @@ export class SandboxesAdapter implements Sandboxes {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/resume", {
       params: { path: { sandboxId } },
       ...(timeoutSeconds === undefined ? {} : { body: { timeout: timeoutSeconds } }),
+      // Like pause, resume has no success payload to decode.
+      parseAs: "text",
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Resume sandbox failed");

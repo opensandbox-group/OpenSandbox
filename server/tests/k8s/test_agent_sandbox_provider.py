@@ -1208,6 +1208,18 @@ spec:
         with pytest.raises(ValueError, match="not found"):
             provider.pause_sandbox("test-id", "test-ns")
 
+    def test_resume_sandbox_rejects_sandbox_being_deleted(self, mock_k8s_client):
+        provider = AgentSandboxProvider(mock_k8s_client)
+        sandbox = self._paused_sandbox()
+        sandbox["metadata"]["deletionTimestamp"] = "2026-12-10T10:33:47Z"
+        mock_k8s_client.get_custom_object.return_value = sandbox
+
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.resume_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+        mock_k8s_client.create_secret.assert_not_called()
+
     def test_resume_sandbox_paused_allows(self, mock_k8s_client):
         """Resume allowed when the sandbox is paused; patches spec.operatingMode=Running."""
         provider = AgentSandboxProvider(mock_k8s_client)

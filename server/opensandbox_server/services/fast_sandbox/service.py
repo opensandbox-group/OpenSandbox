@@ -80,6 +80,7 @@ from opensandbox_server.services.fast_sandbox.create_mapping import (
     map_template_create_request,
     resolve_pool_ref,
     resolve_runtime_init_enabled,
+    validate_metadata_key,
 )
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     ERROR_DOMAIN_FASTPATH,
@@ -1036,13 +1037,25 @@ class FastSandboxService(SandboxService, ExtensionService):
         if not patch:
             return sandbox_from_cr(current)
         self._validate_metadata_patch(patch)
+        upsert = {key: value for key, value in patch.items() if value is not None}
+        try:
+            for key in upsert:
+                validate_metadata_key(key)
+        except UnsupportedFieldError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_METADATA_LABEL,
+                    "message": exc.reason,
+                },
+            ) from exc
         metadata = current["metadata"]
         namespace = metadata["namespace"]
         try:
             self._fastpath.update_metadata(
                 namespace,
                 sandbox_id,
-                upsert={key: value for key, value in patch.items() if value is not None},
+                upsert=upsert,
                 delete_keys=[key for key, value in patch.items() if value is None],
                 expected_uid=metadata["uid"],
                 expected_generation=metadata["generation"],

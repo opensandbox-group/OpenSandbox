@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import functools
 import logging
@@ -101,6 +102,12 @@ def _discard_connecting(
     # must not evict a newer connect).
     if state.connecting.get(sandbox_id) is task:
         state.connecting.pop(sandbox_id)
+
+
+def _killed_while_connecting_error(sandbox_id: str) -> ToolError:
+    return ToolError(
+        f"Sandbox {sandbox_id} was killed while connection was in progress"
+    )
 
 
 class StatusResponse(BaseModel):
@@ -385,36 +392,45 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        old: Sandbox | None = None
-        killed_while_connecting = False
+        # Kill check 1 (before validation): a connect killed while
+        # Sandbox.connect() was in flight must not issue get_info() through the
+        # handle or touch the registry.
         async with state.lock:
-            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
-                killed_while_connecting = True
-            else:
-                old = state.sandboxes.get(sandbox.id)
-                state.sandboxes[sandbox.id] = sandbox
-        if killed_while_connecting:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
             with contextlib.suppress(Exception):
                 await sandbox.close()
-            raise ToolError(
-                f"Sandbox {sandbox_id} was killed while connection was in progress"
-            )
+            raise _killed_while_connecting_error(sandbox_id)
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            # Kill check 2: a kill can make get_info() itself fail; it still
+            # deserves the killed error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _killed_while_connecting_error(sandbox_id) from exc
+            raise
+        # Kill check 3: a kill between validation and registration. A kill
+        # after registration is covered by sandbox_kill popping the entry.
+        old: Sandbox | None = None
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _killed_while_connecting_error(sandbox_id)
         if old is not None and old is not sandbox:
             with contextlib.suppress(Exception):
                 await old.close()
-        try:
-            info = await sandbox.get_info()
-        except BaseException:
-            async with state.lock:
-                if state.sandboxes.get(sandbox.id) is sandbox:
-                    state.sandboxes.pop(sandbox.id, None)
-                    should_close = True
-                else:
-                    should_close = False
-            if should_close:
-                with contextlib.suppress(Exception):
-                    await sandbox.close()
-            raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
@@ -738,6 +754,19 @@ def register_tools(
             {"path": "...", "content": "..."}.
 
         """
+        # Match what the SDK does with this value: it decodes the response
+        # body with bytes.decode(encoding) (see
+        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
+        # which raises LookupError both for an unknown codec and for non-text
+        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
+        # The tool wrapper does not map LookupError to ToolError, so reject
+        # unsupported encodings here, before contacting the sandbox.
+        try:
+            codec = codecs.lookup(encoding)
+        except LookupError as exc:
+            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+        if not getattr(codec, "_is_text_encoding", True):
+            raise ToolError(f"Unsupported text encoding: {encoding!r}")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,

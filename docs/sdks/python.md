@@ -186,6 +186,8 @@ while True:
     await asyncio.sleep(0.5)
 ```
 
+Pass `RunCommandOpts(cancel_on_disconnect=True)` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations
@@ -375,6 +377,8 @@ Reuse a single `ConnectionConfig` across sandboxes to share TLS certificate load
 | `retry_policy` | `RetryPolicy()` | — | Automatic transient-error retry policy |
 | `enable_tracing` | `False` | — | Emit OpenTelemetry spans during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disable_metrics` | `False` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
+
+The tenant API key is never sent to a sandbox that the client connects to directly: requests to a sandbox's own services (commands, files, metrics, network policy) drop `OPEN-SANDBOX-API-KEY`, including a key supplied through `headers`. Only the deprecated server-proxy mode attaches the key to those requests, and there a key supplied through `headers` or by the endpoint still wins over `api_key`, whatever its casing.
 
 ### `Sandbox.create()` Options
 

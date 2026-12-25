@@ -426,8 +426,8 @@ internal class IsolatedSessionsAdapter(
                 ensureSuccess(response, "run in isolated session")
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, null)
-                    ExecdEventSupport.eventLines(reader).forEach { line ->
-                        decodeEventLine(line)?.let(dispatcher::dispatch)
+                    ExecdEventSupport.eventPayloads(reader).forEach { payload ->
+                        decodeEvent(payload)?.let(dispatcher::dispatch)
                     }
                 }
             }
@@ -664,11 +664,11 @@ internal class IsolatedSessionsAdapter(
         }
     }
 
-    // Delegates to the shared helpers so all execd consumers parse SSE lines
+    // Delegates to the shared helpers so all execd consumers parse SSE events
     // and infer exit codes identically.
-    private fun decodeEventLine(line: String): EventNode? =
-        ExecdEventSupport.decodeEventLine(line) { failingLine, error ->
-            logger.error("Failed to parse SSE line: {}", failingLine, error)
+    private fun decodeEvent(payload: String): EventNode? =
+        ExecdEventSupport.decodeEvent(payload) { failingPayload, error ->
+            logger.error("Failed to parse SSE event: {}", failingPayload, error)
         }
 
     private fun inferExitCode(execution: Execution): Int? = ExecdEventSupport.inferForegroundExitCode(execution)

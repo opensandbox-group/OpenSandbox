@@ -514,15 +514,20 @@ _LABEL_VALUE_PATTERN = r"^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$"
 _MAX_LABEL_LENGTH = 63
 
 
+def validate_metadata_key(key: str) -> None:
+    """Reject a metadata key fast-sandbox cannot persist as a label."""
+    if len(key) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, key):
+        raise UnsupportedFieldError(
+            "metadata",
+            f"metadata key {key!r} must be a DNS label (lowercase alphanumeric "
+            "and hyphens, max 63 chars): fast-sandbox persists metadata as labels",
+        )
+
+
 def _validate_metadata(metadata: dict) -> None:
     """Reject metadata entries fast-sandbox cannot persist as labels."""
     for key, value in metadata.items():
-        if len(key) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, key):
-            raise UnsupportedFieldError(
-                "metadata",
-                f"metadata key {key!r} must be a DNS label (lowercase alphanumeric "
-                "and hyphens, max 63 chars): fast-sandbox persists metadata as labels",
-            )
+        validate_metadata_key(key)
         if len(value) > _MAX_LABEL_LENGTH or not re.fullmatch(_LABEL_VALUE_PATTERN, value):
             raise UnsupportedFieldError(
                 "metadata",
