@@ -85,7 +85,10 @@ class ServerState:
             return self.sandboxes.get(sandbox_id)
 
     async def remove(self, sandbox_id: str) -> Sandbox | None:
+        """Unregister a sandbox about to be killed, failing in-flight connects to it."""
         async with self.lock:
+            self.kill_epochs[sandbox_id] = self.kill_epochs.get(sandbox_id, 0) + 1
+            self.connecting.pop(sandbox_id, None)
             return self.sandboxes.pop(sandbox_id, None)
 
     async def aclose(self) -> None:
@@ -451,10 +454,7 @@ def register_tools(
         Returns:
             {"status": "killed"} when successful.
         """
-        async with state.lock:
-            state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
-            state.connecting.pop(sandbox_id, None)
-            sandbox = state.sandboxes.pop(sandbox_id, None)
+        sandbox = await state.remove(sandbox_id)
         if sandbox is None:
             manager = await SandboxManager.create(
                 connection_config=_borrowed_config(state)

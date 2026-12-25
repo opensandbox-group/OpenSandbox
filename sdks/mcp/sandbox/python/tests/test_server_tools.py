@@ -751,3 +751,47 @@ async def test_sandbox_connect_closes_handle_when_cancelled_by_anyio_scope(
 
     assert sandbox.closed is True
     assert state.sandboxes == {}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_create_rollback_rejects_inflight_connect(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    entered_get_info = asyncio.Event()
+    release_get_info = asyncio.Event()
+
+    class _FailingInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            await entered_get_info.wait()
+            raise RuntimeError("get_info failed")
+
+    class _SlowInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            entered_get_info.set()
+            await release_get_info.wait()
+
+    connected = _SlowInfoSandbox("sbx-race")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def create(*args, **kwargs):
+            return _FailingInfoSandbox("sbx-race")
+
+        @staticmethod
+        async def connect(*args, **kwargs):
+            return connected
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    connect_task = asyncio.create_task(fake.tools["sandbox_connect"]("sbx-race"))
+    with pytest.raises(RuntimeError, match="get_info failed"):
+        await fake.tools["sandbox_create"]("python:3.11")
+    release_get_info.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await connect_task
+    assert connected.closed is True
+    assert state.sandboxes == {}
