@@ -533,6 +533,10 @@ func writePreConnectDialError(sw *statusCapturingResponseWriter, r *http.Request
 // Rewriting must be idempotent for stale-route replay.
 func (p *Proxy) applyUpstreamRequest(r *http.Request, host *sandboxHost, targetURL *url.URL) {
 	rewriteRequestURL(r, targetURL)
+	// Wildcard web apps use the public Host to build redirects and absolute links.
+	if !host.preserveHost {
+		r.Host = targetURL.Host
+	}
 	r.Header.Del(SandboxIngress)
 	r.Header.Del(DeprecatedSandboxIngress)
 	r.Header.Del(AccessRenew)

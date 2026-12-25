@@ -18,13 +18,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type mockProvider struct {
@@ -207,4 +210,89 @@ func realBackendHTTPHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("hello world"))
+}
+
+func TestHTTPProxyPreservesWildcardHost(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+r.Host+r.URL.Path+"/", http.StatusTemporaryRedirect)
+	}))
+	defer backend.Close()
+
+	upstream := backend.Listener.Addr().String()
+	_, port, err := net.SplitHostPort(upstream)
+	require.NoError(t, err)
+	route := "demo-" + port
+	publicHost := route + ".sandbox.example.com:8080"
+	for _, tc := range []struct {
+		name     string
+		mode     Mode
+		header   string
+		path     string
+		wantHost string
+	}{
+		{"wildcard", ModeHeader, "", "/reports", publicHost},
+		{"explicit header", ModeHeader, SandboxIngress, "/reports", upstream},
+		{"deprecated header", ModeHeader, DeprecatedSandboxIngress, "/reports", upstream},
+		{"URI", ModeURI, "", "/demo/" + port + "/reports", upstream},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewProxy(stubNoSecureProvider{}, tc.mode, nil, nil, nil)
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Host = publicHost
+			if tc.header != "" {
+				req.Header.Set(tc.header, route)
+			}
+			rec := httptest.NewRecorder()
+			p.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusTemporaryRedirect, rec.Code)
+			assert.Equal(t, "http://"+tc.wantHost+"/reports/", rec.Header().Get("Location"))
+		})
+	}
+}
+
+func TestWildcardHostRewriteExceptions(t *testing.T) {
+	p := NewProxy(stubNoSecureProvider{}, ModeHeader, nil, nil, nil, WithFastSandboxNamespace("default"))
+	const target = "http://demo-8000.example.com/"
+	ws := httptest.NewRequest(http.MethodGet, target, nil)
+	ws.Header.Set("Connection", "Upgrade")
+	ws.Header.Set("Upgrade", "websocket")
+	grpc := httptest.NewRequest(http.MethodPost, target, nil)
+	grpc.ProtoMajor = 2
+	grpc.Header.Set("Content-Type", "application/grpc")
+
+	for name, req := range map[string]*http.Request{
+		"Fast Sandbox": httptest.NewRequest(http.MethodGet, "http://fsb-demo-8000.example.com/", nil),
+		"single label": httptest.NewRequest(http.MethodGet, "http://demo-8000/", nil),
+		"WebSocket":    ws,
+		"gRPC":         grpc,
+	} {
+		t.Run(name, func(t *testing.T) {
+			host, _, err := p.getSandboxHostDefinition(req)
+			require.NoError(t, err)
+			assert.False(t, host.preserveHost)
+		})
+	}
+}
+
+func TestWildcardHostThroughHTTPProxy(t *testing.T) {
+	// Echo the absolute request target received by a forward proxy.
+	forward := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.RequestURI)
+	}))
+	defer forward.Close()
+	proxyURL, err := url.Parse(forward.URL)
+	require.NoError(t, err)
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	defer transport.CloseIdleConnections()
+
+	provider := &mockProvider{endpoints: map[string]string{"demo": "192.0.2.71"}}
+	p := NewProxy(provider, ModeHeader, nil, nil, nil)
+	p.httpTransport = transport
+	req := httptest.NewRequest(http.MethodGet, "/reports/?page=2", nil)
+	req.Host = "demo-8000.sandbox.example.com"
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "http://192.0.2.71:8000/reports/?page=2", rec.Body.String())
 }

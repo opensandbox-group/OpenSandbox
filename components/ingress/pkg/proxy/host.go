@@ -128,6 +128,8 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 	}
 
 	return &sandboxHost{
+		preserveHost: pr.routeKind == sandbox.RouteKindLegacy && pr.signature == "" &&
+			p.routesByHost(r) && strings.Contains(r.Host, ".") && !p.isWebSocketRequest(r) && !isGRPCRequest(r),
 		routeKind:      pr.routeKind,
 		namespace:      pr.namespace,
 		ingressKey:     pr.sandboxID,
@@ -159,7 +161,7 @@ func (p *Proxy) parseRequestedHeaderRoute(r *http.Request) (parsedRoute, int, er
 		pr, err := p.parseFastSandboxScope(targetHost, "")
 		return pr, 0, err
 	}
-	if r.Header.Get(SandboxIngress) == "" && r.Header.Get(DeprecatedSandboxIngress) == "" {
+	if p.routesByHost(r) {
 		targetHost = strings.ToLower(targetHost)
 	}
 	pr, err := parseHostRoute(targetHost)
@@ -242,6 +244,10 @@ func (p *Proxy) parseFastSandboxScope(token, requestURI string) (parsedRoute, er
 	}, nil
 }
 
+func (p *Proxy) routesByHost(r *http.Request) bool {
+	return p.mode == ModeHeader && r.Header.Get(SandboxIngress) == "" && r.Header.Get(DeprecatedSandboxIngress) == ""
+}
+
 func (p *Proxy) parseTargetHostByHeader(r *http.Request) string {
 	targetHost := r.Header.Get(SandboxIngress)
 	if targetHost != "" {
@@ -256,6 +262,7 @@ func (p *Proxy) parseTargetHostByHeader(r *http.Request) string {
 }
 
 type sandboxHost struct {
+	preserveHost   bool
 	routeKind      sandbox.RouteKind
 	namespace      string
 	ingressKey     string
