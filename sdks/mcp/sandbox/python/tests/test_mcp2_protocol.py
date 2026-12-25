@@ -353,6 +353,7 @@ async def test_mcp2_sandbox_create_cancellation_kills_and_cleans_up_sandbox(
             with anyio.fail_after(5):
                 await entered_get_info.wait()
             call_group.cancel_scope.cancel()
+        assert call_group.cancel_scope.cancelled_caught
 
         with anyio.fail_after(5):
             await rollback_done.wait()

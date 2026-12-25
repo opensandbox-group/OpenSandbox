@@ -17,6 +17,7 @@ import asyncio
 import json
 from datetime import timedelta
 
+import anyio
 import httpx
 import pytest
 
@@ -503,3 +504,71 @@ async def test_cancelled_create_rollback_releases_only_owned_transport(monkeypat
         await asyncio.gather(task, return_exceptions=True)
         if not transport.close_calls:
             await transport.aclose()
+
+
+async def _cancel_create_while_waiting_for_endpoints(monkeypatch, delete_response):
+    """Cancel Sandbox.create() through an anyio scope, as MCP does for a tool call.
+
+    Returns whether the SDK-owned transport was closed.
+    """
+    waiting = asyncio.Event()
+    closed = asyncio.Event()
+
+    class SlowCloseTransport(httpx.MockTransport):
+        async def aclose(self):
+            await asyncio.sleep(0)
+            closed.set()
+
+    async def respond(request):
+        await asyncio.sleep(0)
+        if request.method == "POST":
+            return httpx.Response(202, json=CREATE_RESPONSE)
+        if request.method == "DELETE":
+            assert request.url.path == "/v1/sandboxes/sbx-created"
+            return await delete_response()
+        waiting.set()
+        return await asyncio.Future()
+
+    monkeypatch.setattr(
+        ConnectionConfig,
+        "new_owned_transport",
+        lambda _self, **_kwargs: SlowCloseTransport(respond),
+    )
+    config = ConnectionConfig(disable_metrics=True)
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as group:
+
+            async def create():
+                await Sandbox.create("python:3.11", connection_config=config)
+
+            group.start_soon(create)
+            await waiting.wait()
+            group.cancel_scope.cancel()
+    return closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_create_cancelled_by_anyio_scope_kills_sandbox(monkeypatch):
+    deleted = []
+
+    async def delete_response():
+        deleted.append(True)
+        return httpx.Response(204)
+
+    closed = await _cancel_create_while_waiting_for_endpoints(monkeypatch, delete_response)
+
+    assert deleted == [True]
+    assert closed
+
+
+@pytest.mark.asyncio
+async def test_create_rollback_gives_up_on_stuck_kill(monkeypatch, caplog):
+    monkeypatch.setattr("opensandbox.sandbox._ROLLBACK_TIMEOUT_SECONDS", 0.05)
+
+    async def delete_response():
+        return await asyncio.Future()
+
+    closed = await _cancel_create_while_waiting_for_endpoints(monkeypatch, delete_response)
+
+    assert closed
+    assert "Failed to clean up sandbox sbx-created" in caplog.text

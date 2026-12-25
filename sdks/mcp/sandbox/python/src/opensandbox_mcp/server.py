@@ -59,6 +59,9 @@ from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
+# Bounds each shielded rollback call, which the client can no longer cancel.
+_ROLLBACK_TIMEOUT_SECONDS = 30
+
 
 @dataclass
 class ServerState:
@@ -325,8 +328,8 @@ def register_tools(
             skip_health_check=skip_health_check,
             connection_config=_borrowed_config(state),
         )
-        await state.add(sandbox)
         try:
+            await state.add(sandbox)
             if ctx:
                 await ctx.report_progress(
                     progress=0.8, total=1.0, message="Fetching sandbox info"
@@ -341,7 +344,8 @@ def register_tools(
                 removed = await state.remove(sandbox.id)
                 target = removed or sandbox
                 try:
-                    await target.kill()
+                    with anyio.fail_after(_ROLLBACK_TIMEOUT_SECONDS):
+                        await target.kill()
                 except Exception:
                     logger.warning(
                         "Failed to kill sandbox %s during create rollback",
@@ -350,7 +354,8 @@ def register_tools(
                     )
                 finally:
                     with contextlib.suppress(Exception):
-                        await target.close()
+                        with anyio.move_on_after(_ROLLBACK_TIMEOUT_SECONDS):
+                            await target.close()
             raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
@@ -408,7 +413,8 @@ def register_tools(
             info = await sandbox.get_info()
         except BaseException as exc:
             with contextlib.suppress(Exception):
-                await sandbox.close()
+                with anyio.move_on_after(_ROLLBACK_TIMEOUT_SECONDS, shield=True):
+                    await sandbox.close()
             # Kill check 2: a kill can make get_info() itself fail; it still
             # deserves the killed error rather than the API failure.
             async with state.lock:

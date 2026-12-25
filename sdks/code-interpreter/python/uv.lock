@@ -258,6 +258,7 @@ wheels = [
 name = "opensandbox"
 source = { editable = "../../sandbox/python" }
 dependencies = [
+    { name = "anyio" },
     { name = "attrs" },
     { name = "httpcore" },
     { name = "httpx" },
@@ -269,6 +270,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4.0.0,<5.0" },
     { name = "attrs", specifier = ">=21.3.0" },
     { name = "cryptography", marker = "extra == 'resolver-auth'", specifier = ">=43.0.0" },
     { name = "httpcore", specifier = ">=1.0.0,<2.0" },

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 
+import anyio
 import httpx
 import pytest
 from opensandbox.config import ConnectionConfig
@@ -660,3 +661,93 @@ async def test_sandbox_create_rollback_kill_error_preserves_original_error(
     assert created[0].kill_calls == 1
     assert created[0].closed is True
     assert "sbx-rollback-err" not in state.sandboxes
+
+
+@pytest.mark.asyncio
+async def test_sandbox_create_kills_sandbox_when_registration_is_cancelled(
+    server, monkeypatch
+) -> None:
+    fake, state = server
+    sandbox = _FakeSandbox("sbx-unregistered")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def create(*args, **kwargs):
+            return sandbox
+
+    async def cancelled_add(_sandbox) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+    monkeypatch.setattr(state, "add", cancelled_add)
+
+    with pytest.raises(asyncio.CancelledError):
+        await fake.tools["sandbox_create"]("python:3.11")
+
+    assert sandbox.killed is True
+    assert sandbox.closed is True
+
+
+@pytest.mark.asyncio
+async def test_sandbox_create_rollback_gives_up_on_stuck_calls(
+    server, monkeypatch, caplog
+) -> None:
+    fake, state = server
+
+    class _StuckSandbox(_FakeSandbox):
+        async def get_info(self):
+            raise RuntimeError("get_info failed")
+
+        async def kill(self) -> None:
+            await asyncio.Future()
+
+        async def close(self) -> None:
+            await asyncio.Future()
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def create(*args, **kwargs):
+            return _StuckSandbox("sbx-stuck")
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+    monkeypatch.setattr("opensandbox_mcp.server._ROLLBACK_TIMEOUT_SECONDS", 0.05)
+
+    with pytest.raises(RuntimeError, match="get_info failed"):
+        await asyncio.wait_for(fake.tools["sandbox_create"]("python:3.11"), timeout=5)
+
+    assert "Failed to kill sandbox sbx-stuck" in caplog.text
+    assert state.sandboxes == {}
+
+
+@pytest.mark.asyncio
+async def test_sandbox_connect_closes_handle_when_cancelled_by_anyio_scope(
+    server, monkeypatch
+) -> None:
+    fake, state = server
+    entered_get_info = asyncio.Event()
+
+    class _SlowInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            entered_get_info.set()
+            await asyncio.Future()
+
+        async def close(self) -> None:
+            await asyncio.sleep(0)
+            self.closed = True
+
+    sandbox = _SlowInfoSandbox("sbx-connect")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(*args, **kwargs):
+            return sandbox
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(fake.tools["sandbox_connect"], "sbx-connect")
+        await entered_get_info.wait()
+        group.cancel_scope.cancel()
+
+    assert sandbox.closed is True
+    assert state.sandboxes == {}
