@@ -497,3 +497,248 @@ func TestVaultSealedStatusFalseWithoutVaultDir(t *testing.T) {
 	assert.Equal(t, "k1", st.VaultActiveKid)
 	assert.Equal(t, []string{"k1"}, st.VaultKeyIDs)
 }
+
+func tamperSealedCiphertext(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var env map[string]any
+	require.NoError(t, json.Unmarshal(raw, &env))
+	ctB64, ok := env["ciphertext"].(string)
+	require.True(t, ok, "expected sealed envelope ciphertext field")
+	ct, err := base64.RawStdEncoding.DecodeString(ctB64)
+	require.NoError(t, err)
+	require.NotEmpty(t, ct)
+	ct[len(ct)-1] ^= 0xff
+	env["ciphertext"] = base64.RawStdEncoding.EncodeToString(ct)
+	out, err := json.Marshal(env)
+	require.NoError(t, err)
+	return out
+}
+
+func TestVaultSealedDecryptFailedAndScopeMismatchPreservedAndFailClosed(t *testing.T) {
+	k1A := testSealKey(0x81)
+	k1B := testSealKey(0x82)
+
+	t.Run("tampered local ciphertext fails VAULT_EXPORT closed instead of dropping vault", func(t *testing.T) {
+		kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1A})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+
+		f := h.fileFor(snapshotTestUID)
+		f.data = tamperSealedCiphertext(t, f.data)
+
+		bundlePath := filepath.Join(t.TempDir(), "tampered-export", "vault.json")
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.False(t, h.fakeForPath(bundlePath).exists, "tampered local file must never produce an empty/absent 200 export")
+	})
+
+	t.Run("wrong key under same kid is preserved across restart without quarantine, fails closed, recovers when key fixed, and allows lifecycle purge", func(t *testing.T) {
+		k1ARing, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1A})
+		require.NoError(t, err)
+		sealedOriginal, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 3, bundleVaultBody(t), k1ARing, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, err)
+
+		setupWrongKey := func(t *testing.T) *vaultPersistHarness {
+			t.Helper()
+			h := newVaultPersistHarness(t)
+			wrongKW, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1B})
+			h.srv.SetVaultKeyring(wrongKW)
+			f := h.fileFor(snapshotTestUID)
+			f.data = append([]byte(nil), sealedOriginal...)
+			f.exists = true
+
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, snapshotTestUID, testFenceR, testFenceA, constants.HookRuntimeReady)).Code)
+			require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, snapshotTestUID, testFenceR, testFenceA, constants.HookDataPlaneReady)).Code)
+
+			assert.True(t, f.exists, "ErrVaultDecryptFailed must preserve the local file instead of quarantining it")
+			assert.Equal(t, sealedOriginal, f.data)
+			assert.Equal(t, []string{snapshotTestUID}, mustStatus(t, h.srv).DegradedVaults)
+			assert.Equal(t, http.StatusServiceUnavailable, doVault(t, h.srv, http.MethodGet, snapshotTestUID, "", "").Code)
+			assert.Equal(t, http.StatusServiceUnavailable, doVault(t, h.srv, http.MethodPut, snapshotTestUID, vaultFullBody(), "").Code)
+			bundlePath := filepath.Join(t.TempDir(), "wrong-key-export", "vault.json")
+			expRec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+			assert.Equal(t, http.StatusServiceUnavailable, expRec.Code)
+			assert.False(t, h.fakeForPath(bundlePath).exists)
+			return h
+		}
+
+		// 1) Restarting with the right key material recovers the preserved file intact.
+		hRecover := setupWrongKey(t)
+		srv2, _, _ := fastSandboxTestServer(t)
+		vp2, err := newVaultPersistence(hRecover.dir)
+		require.NoError(t, err)
+		vp2.newFile = hRecover.vp.newFile
+		srv2.SetVaultFiles(vp2)
+		goodKW, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1A})
+		srv2.SetVaultKeyring(goodKW)
+		require.Equal(t, http.StatusOK, doAction(t, srv2, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		assert.Empty(t, mustStatus(t, srv2).DegradedVaults)
+		assert.Equal(t, http.StatusOK, doVault(t, srv2, http.MethodGet, snapshotTestUID, "", "").Code)
+
+		// 2) Explicit DELETE /vault and REMOVE_BINDING remain unblocked.
+		hDel := setupWrongKey(t)
+		assert.Equal(t, http.StatusNoContent, doVault(t, hDel.srv, http.MethodDelete, snapshotTestUID, "", "").Code)
+		assert.False(t, hDel.fileFor(snapshotTestUID).exists)
+
+		hRem := setupWrongKey(t)
+		assert.Equal(t, http.StatusOK, doAction(t, hRem.srv, removeBody(t, snapshotTestUID, testFenceR, testFenceA)).Code)
+		assert.False(t, hRem.fileFor(snapshotTestUID).exists)
+	})
+
+	t.Run("scope mismatch on local file is preserved and fails VAULT_EXPORT closed", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1A})
+		require.NoError(t, err)
+		wrongScope, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 1, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeCheckpoint, snapshotTestUID)
+		require.NoError(t, err)
+
+		kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1A})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+
+		f := h.fileFor(snapshotTestUID)
+		f.data = append([]byte(nil), wrongScope...)
+
+		bundlePath := filepath.Join(t.TempDir(), "wrong-scope-export", "vault.json")
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.False(t, h.fakeForPath(bundlePath).exists)
+
+		// Restart keeps the mismatched-scope file preserved and fails closed, while REMOVE_BINDING cleans up.
+		srv2, _, _ := fastSandboxTestServer(t)
+		vp2, err := newVaultPersistence(h.dir)
+		require.NoError(t, err)
+		vp2.newFile = h.vp.newFile
+		srv2.SetVaultFiles(vp2)
+		srv2.SetVaultKeyring(kw)
+		require.Equal(t, http.StatusOK, doAction(t, srv2, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		assert.True(t, f.exists, "scope-mismatched local file must be preserved across restart")
+		assert.Equal(t, http.StatusServiceUnavailable, doVault(t, srv2, http.MethodGet, snapshotTestUID, "", "").Code)
+		assert.Equal(t, http.StatusOK, doAction(t, srv2, removeBody(t, snapshotTestUID, testFenceR, testFenceA)).Code)
+		assert.False(t, f.exists)
+	})
+}
+
+func TestVaultSealedResealConcurrencySafety(t *testing.T) {
+	k1 := testSealKey(0x91)
+	k2 := testSealKey(0x92)
+	k3 := testSealKey(0x93)
+
+	t.Run("rapid k1->k2->k3 rotation never downgrades file back to k2", func(t *testing.T) {
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+		require.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal))
+
+		// Block background re-seal goroutines while rotating k1 -> k2 -> k3.
+		h.srv.vaultResealMu.Lock()
+		swap("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+		swap("..v3", "k3", map[string][]byte{"k1": k1, "k2": k2, "k3": k3}, "")
+		kw.RefreshIfChanged()
+		h.srv.vaultResealMu.Unlock()
+
+		require.Eventually(t, func() bool {
+			unlock := h.srv.rlockSubjectCommit(subject.FromSandboxUID(snapshotTestUID))
+			defer unlock()
+			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k3", credentialvault.VaultScopeLocal)
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// Running another re-seal pass stays on k3 and never downgrades.
+		h.srv.resealLiveVaults()
+		assert.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k3", credentialvault.VaultScopeLocal))
+	})
+
+	t.Run("reseal skips sealed subjects and subjects with in-flight VAULT_EXPORT", func(t *testing.T) {
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1, "k2": k2})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+		subj := subject.FromSandboxUID(snapshotTestUID)
+
+		// Simulate an in-flight VAULT_EXPORT Phase 2 (no commit lock held).
+		beforeExport := append([]byte(nil), h.fileFor(snapshotTestUID).data...)
+		h.srv.mu.Lock()
+		h.srv.vaultExportsInFlight = map[subject.Subject]int{subj: 1}
+		h.srv.mu.Unlock()
+
+		swap("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+		h.srv.resealLiveVaults()
+		assert.Equal(t, beforeExport, h.fileFor(snapshotTestUID).data, "in-flight VAULT_EXPORT must not have its local file rewritten during Phase 2")
+
+		// Clear in-flight guard and complete a sealed checkpoint export under k2.
+		h.srv.mu.Lock()
+		delete(h.srv.vaultExportsInFlight, subj)
+		h.srv.mu.Unlock()
+		bundlePath := filepath.Join(t.TempDir(), "sealed-skip", "vault.json")
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		// Once sealed, rotating k2 -> k3 must not mutate the sealed subject's file.
+		beforeSealed := append([]byte(nil), h.fileFor(snapshotTestUID).data...)
+		swap("..v3", "k3", map[string][]byte{"k1": k1, "k2": k2, "k3": k3}, "")
+		kw.RefreshIfChanged()
+		h.srv.resealLiveVaults()
+		assert.Equal(t, beforeSealed, h.fileFor(snapshotTestUID).data, "sealed subject's local vault file must not be mutated by background re-seal")
+	})
+}
+
+func TestVaultSealedPreRegistrationImportAndRestartResealUnderActiveKid(t *testing.T) {
+	k1 := testSealKey(0xa1)
+	k2 := testSealKey(0xa2)
+
+	t.Run("pre-registration VAULT_IMPORT followed by key rotation re-seals on SET_BINDING", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		bundleBytes, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 2, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeCheckpoint, snapshotTestUID)
+		require.NoError(t, err)
+
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1, "k2": k2})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+
+		// 1) Pre-registration VAULT_IMPORT lands disk file sealed under k1.
+		bundleDir := filepath.Join(t.TempDir(), "pre-reg")
+		require.NoError(t, os.MkdirAll(bundleDir, 0o700))
+		bundlePath := filepath.Join(bundleDir, "vault.json")
+		require.NoError(t, os.WriteFile(bundlePath, bundleBytes, 0o600))
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, snapshotResumeR, snapshotResumeA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal))
+
+		// 2) activeKid rotates to k2 before SET_BINDING arrives.
+		swap("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+
+		// 3) SET_BINDING reloads the k1 file and asynchronously re-seals it under activeKid=k2.
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, snapshotResumeR, snapshotResumeA, 1, vaultAllowPolicy())).Code)
+		require.Eventually(t, func() bool {
+			unlock := h.srv.rlockSubjectCommit(subject.FromSandboxUID(snapshotTestUID))
+			defer unlock()
+			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal)
+		}, 2*time.Second, 10*time.Millisecond, "rehydrated pre-registration vault must be re-sealed under activeKid=k2")
+	})
+
+	t.Run("restart with legacy Plaintext v1 file re-seals under activeKid", func(t *testing.T) {
+		plainV1, err := credentialvault.EncodeVaultFile(testFenceR, testFenceA, 1, bundleVaultBody(t))
+		require.NoError(t, err)
+
+		kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		f := h.fileFor(snapshotTestUID)
+		f.data = plainV1
+		f.exists = true
+
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		require.Eventually(t, func() bool {
+			unlock := h.srv.rlockSubjectCommit(subject.FromSandboxUID(snapshotTestUID))
+			defer unlock()
+			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal)
+		}, 2*time.Second, 10*time.Millisecond, "legacy Plaintext v1 file reloaded under active keyring must be re-sealed under activeKid=k1")
+	})
+}

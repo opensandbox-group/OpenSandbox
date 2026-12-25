@@ -199,7 +199,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 		degraded := false
 		if entry, ok := s.vaults[subj]; ok {
-			if entry.vaultStateUnknown && !(r.Method == http.MethodDelete && entry.unknownKeyID) {
+			if entry.vaultStateUnknown && !(r.Method == http.MethodDelete && entry.allowLifecyclePurge) {
 				s.mu.Unlock()
 				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
 			}

@@ -269,6 +269,10 @@ func NewKeyringWatcher(path string) (*KeyringWatcher, error) {
 	if path == "" {
 		return nil, fmt.Errorf("vault keyring file path is empty")
 	}
+	// Capture the file/symlink signature before reading so a concurrent
+	// kubelet ..data swap during startup leaves lastAttemptSig older than
+	// the new revision rather than caching the new signature with old bytes.
+	sig := captureKeyringFileSig(path)
 	raw, err := readKeyringFile(path)
 	if err != nil {
 		return nil, err
@@ -277,7 +281,6 @@ func NewKeyringWatcher(path string) (*KeyringWatcher, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse vault keyring file %q: %w", path, err)
 	}
-	sig := captureKeyringFileSig(path)
 	w := &KeyringWatcher{
 		path:           path,
 		lastSig:        sig,
@@ -418,7 +421,10 @@ func (w *KeyringWatcher) ReloadNow() (*Keyring, error) {
 func (w *KeyringWatcher) reloadLocked(sig keyringFileSig) (kr *Keyring, activeChanged *Keyring, hook func(*Keyring), err error) {
 	raw, readErr := readKeyringFile(w.path)
 	if readErr != nil {
-		w.lastAttemptSig = sig
+		// Clear lastAttemptSig on I/O errors so transient failures (e.g.,
+		// EACCES or ENOENT during an atomic symlink swap) are retried on the
+		// next RefreshIfChanged instead of caching the failed signature.
+		w.lastAttemptSig = keyringFileSig{}
 		w.recordReloadErrorLocked(readErr)
 		return w.current.Load(), nil, nil, readErr
 	}
