@@ -52,6 +52,7 @@ import (
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
 	mock_scheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler/mock"
+	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
@@ -851,6 +852,44 @@ func TestBatchSandboxPodName(t *testing.T) {
 
 	bs.UID = "uid-2"
 	require.NotEqual(t, first, batchSandboxPodName(bs, 0))
+}
+
+func TestScaleBatchSandboxCreatesPodFromShardPatchResultOnly(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "shard-patch", Namespace: "default", UID: "shard-patch-uid"},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Replicas: ptr.To(int32(1)),
+			Template: &corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"tier": "gold", "app": "sandbox"}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{Name: "sidecar", Image: "sidecar:1", Command: []string{"/sidecar"}, Env: []corev1.EnvVar{{Name: "TOKEN", Value: "sidecar-only"}}},
+						{Name: "main", Image: "main:1"},
+					},
+					Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+				},
+			},
+			ShardPatches: []runtime.RawExtension{{Raw: []byte(`{
+				"metadata": {"labels": {"tier": null}},
+				"spec": {
+					"containers": [{"name": "sidecar", "$patch": "delete"}],
+					"volumes": [{"name": "data", "emptyDir": null, "hostPath": {"path": "/mnt/data"}}]
+				}
+			}`)}},
+		},
+	}
+	t.Cleanup(func() {
+		batchSandboxScaleExpectations.DeleteExpectations(controllerutils.GetControllerKey(bs))
+	})
+	r := newTestReconciler(bs)
+	require.NoError(t, r.scaleBatchSandbox(context.Background(), bs, bs.Spec.Template, nil))
+
+	pod := &corev1.Pod{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "shard-patch-0"}, pod))
+	require.Equal(t, []corev1.Container{{Name: "main", Image: "main:1"}}, pod.Spec.Containers)
+	require.Equal(t, corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/mnt/data"}}, pod.Spec.Volumes[0].VolumeSource)
+	require.NotContains(t, pod.Labels, "tier")
+	require.Equal(t, "sandbox", pod.Labels["app"])
 }
 
 func Test_parseIndex(t *testing.T) {
