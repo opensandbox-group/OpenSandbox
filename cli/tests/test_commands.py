@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import websockets
 import yaml
@@ -60,6 +61,7 @@ from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import (
     _connect_and_stream,
+    _delete_pty_session,
     _raw_mode,
     _TerminalHeartbeatTimeout,
     stream_pty,
@@ -3011,6 +3013,33 @@ def _invoke_terminal(
 
 
 class TestTerminal:
+    @pytest.mark.parametrize(
+        ("request_timeout", "cleanup_timeout"), [(30.0, 2.0), (1.5, 1.5)]
+    )
+    def test_finished_session_cleanup_uses_short_timeout(
+        self, request_timeout: float, cleanup_timeout: float
+    ) -> None:
+        with patch("opensandbox_cli.commands.terminal.httpx.delete") as delete:
+            _delete_pty_session(
+                "http://localhost",
+                {},
+                "sess-1",
+                timeout=timedelta(seconds=request_timeout),
+            )
+        delete.assert_called_once_with(
+            "http://localhost/pty/sess-1", headers={}, timeout=cleanup_timeout
+        )
+
+    def test_finished_session_cleanup_ignores_timeout(self) -> None:
+        with patch(
+            "opensandbox_cli.commands.terminal.httpx.delete",
+            side_effect=httpx.ReadTimeout("cleanup timed out"),
+        ) as delete:
+            _delete_pty_session(
+                "http://localhost", {}, "sess-1", timeout=timedelta(seconds=30)
+            )
+        delete.assert_called_once()
+
     def test_renders_output_sends_stdin_and_exits_with_remote_code(
         self, runner: CliRunner
     ) -> None:

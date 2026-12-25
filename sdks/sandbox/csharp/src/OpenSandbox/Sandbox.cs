@@ -1078,6 +1078,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Waits until the sandbox is ready.
     /// </summary>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public async Task WaitUntilReadyAsync(
@@ -1103,6 +1104,11 @@ public sealed class Sandbox : IAsyncDisposable
             }
             catch (Exception error)
             {
+                // Custom checks retry until the deadline because application auth may still be starting up.
+                if (healthCheck == null && ReadinessBudget.IsReadinessAuthError(error))
+                {
+                    throw;
+                }
                 budget.Remaining();
                 budget.Record(error);
             }

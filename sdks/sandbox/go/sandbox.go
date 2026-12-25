@@ -626,6 +626,15 @@ func readinessDurations(opts ReadyOptions) (time.Duration, time.Duration) {
 	return timeout, interval
 }
 
+// isReadinessAuthError reports whether err is the built-in readiness probe's
+// 401/403 verdict. It does not unwrap: a custom HealthCheck that keeps failing
+// until the deadline surfaces a *SandboxReadyTimeoutError wrapping its last
+// error, and that must stay a retryable condition.
+func isReadinessAuthError(err error) bool {
+	apiErr, ok := err.(*APIError)
+	return ok && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403)
+}
+
 func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadline time.Time, timeout time.Duration) error {
 	_, interval := readinessDurations(opts)
 	waitCtx, cancel := context.WithDeadline(ctx, deadline)
@@ -647,6 +656,12 @@ func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadlin
 			return ctx.Err()
 		}
 		if err != nil {
+			// Fast-fail on 401/403 applies only to the built-in /ping probe: a custom
+			// HealthCheck may poll an app whose authorization is still starting up, so
+			// it keeps the retry-until-deadline behavior.
+			if opts.HealthCheck == nil && isReadinessAuthError(err) {
+				return err
+			}
 			lastErr = err
 		}
 		if healthy && time.Now().Before(deadline) {
