@@ -199,7 +199,7 @@ Add a route on the sidecar HTTP policy server:
 
 ```text
 PUT /claim
-OPENSANDBOX-EGRESS-AUTH: <bootstrap token before first claim; per-claim token for idempotent retries>
+OPENSANDBOX-EGRESS-AUTH: <bootstrap token for the first claim and same-claimId retries>
 Content-Type: application/json
 ```
 
@@ -290,7 +290,7 @@ Sidecar behavior:
   - A delayed `/claim` (including across a controller restart) blocks initial task dispatch as well as the `Running` transition: no task is dispatched before confirmation, while deletion-time task cleanup still runs.
   - Sidecar failure (500/timeout) keeps the BatchSandbox Pending, retries with backoff, and after the retry budget releases the Pod and reports `ClaimEgressFailed`; the first-failure/attempt annotations make the budget survive a controller restart between exhaustion and release.
   - The failure path sets the existing `Ready` condition reason `ClaimEgressFailed`, and the server maps that reason to the caller-visible error message.
-  - Controller restart mid-claim retries idempotently using the per-claim token and completes without reapplying.
+  - Controller restart mid-claim retries idempotently using the bootstrap token and completes without reapplying.
   - `Delete` recycle produces a fresh Pod with bootstrap state; `Restart`/`Noop` opted-in Pools are rejected.
   - Auto-assigned `poolRef: "*"` without `networkPolicy`: when the controller selects an opted-in Pool that passes the R8 template constraints, it mints and patches the per-claim token/claim-id annotations before `/claim`; a misconfigured opted-in Pool fails the claim with an event and releases the Pod; a non-opted-in Pool creates no claim binding.
   - Retry after a pre-commit failure and retry after a committed claim both succeed using the bootstrap credential for `/claim`; protected calls with the bootstrap credential still return `401`.
