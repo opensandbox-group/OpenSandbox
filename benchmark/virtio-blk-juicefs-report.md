@@ -24,12 +24,12 @@ All latencies are in `ms`. Create scenarios measure elapsed time from `POST /v1/
 | Cross-node Resume (no-volume) | 10 | 207.16 | 212.58 | 212.98 | 206.45 | — | Peer-node restore |
 | Cross-node Pause (`fsb-blk`, `50 MiB` dirty) | 10 | **355.57** | 400.95 | 420.03 | 358.44 | — | `+240.04 ms` P50 vs. no-volume Pause |
 | Cross-node Resume (`fsb-blk`, `50 MiB` dirty) | 10 | **338.77** | 425.53 | 438.91 | 359.93 | — | `+131.61 ms` P50 vs. no-volume Resume |
-| Cross-node Pause (`fsb-blk-sync`, `50 MiB` dirty) | 10 | **509.04** | 562.47 | 564.33 | 516.65 | — | `+393.51 ms` P50 (`O_SYNC` dirty flush) |
+| Cross-node Pause (`fsb-blk-sync`, `50 MiB` dirty) | 10 | **509.04** | 562.47 | 564.33 | 516.65 | — | `+393.51 ms` P50 (host `fsync` flush) |
 | Cross-node Resume (`fsb-blk-sync`, `50 MiB` dirty) | 10 | **354.31** | 399.00 | 425.87 | 358.40 | — | `+147.15 ms` P50 vs. no-volume Resume |
 
 - **Seed-copy provisioning:** Pre-formatted `ext4` seeds (`1 / 10 / 20 / 50 GiB`) keep new-claim cold attachment within `321–342 ms` P50 without running `mkfs.ext4` on the critical path.
 - **Tight tail distribution:** Cold and warm create P99 stayed within `260–374 ms`, and cross-node `50 MiB` dirty Pause/Resume P99 stayed below `565 ms` across both StorageClasses.
-- **Fastlet OTel span profile (`100%` sampling):** Across the Suite 2A window, `fastlet.create.ready_wait` measured `1.52 ms` P50 (`3.45 ms` P99, `n=161`), `action.handler.invoke` measured `0.37 ms` P50 (`2.10 ms` P99, `n=603`), and `fastlet.delete.reaper` measured `119.42 ms` P50 (`151.46 ms` P99, `n=30`).
+- **Fastlet OTel span profile (`100%` sampling):** Across the lifecycle and cross-node latency runs, `fastlet.create.ready_wait` measured `1.52 ms` P50 (`3.45 ms` P99, `n=161`), `action.handler.invoke` measured `0.37 ms` P50 (`2.10 ms` P99, `n=603`), and `fastlet.delete.reaper` measured `119.42 ms` P50 (`151.46 ms` P99, `n=30`).
 
 ![Lifecycle and Cross-Node Latency](../docs/public/images/virtio-blk-juicefs-20261225-lifecycle.png)
 
@@ -37,13 +37,13 @@ All latencies are in `ms`. Create scenarios measure elapsed time from `POST /v1/
 
 Because each volume is an `ext4` loopback image file stored on JuiceFS and exposed to the guest kernel as a block device (`/dev/vd*`), guest page-cache and JuiceFS block-cache hits deliver near-local-NVMe read and metadata burst throughput, whereas synchronous random writes translate into JuiceFS `4 MiB` slice flushes to object storage. Offline `e2fsck -fn` returned `exit=0` on both volumes after completion.
 
-| Workload | `fsb-blk` (Default, `Unsafe` cache) | `fsb-blk-sync` (`Writeback` / `O_SYNC`) | Backend / Amplification Profile |
+| Workload | `fsb-blk` (Default, `Unsafe` cache) | `fsb-blk-sync` (`Writeback` / `VIRTIO_BLK_F_FLUSH`) | Backend / Amplification Profile |
 | --- | --- | --- | --- |
 | `5,000 × 4 KiB` small files | **32,188.3 files/s** (`0.155 s` write, `0.154 s` sync) | **32,373.3 files/s** (`0.154 s` write, `0.204 s` sync) | Coalesced inside guest `ext4` journal: `10–42` Redis meta ops, `10–43` object PUTs |
 | `fio` 4K random read | **78,037.1 IOPS** (`304.83 MiB/s`, P99 `0.618 ms`) | **75,815.7 IOPS** (`296.16 MiB/s`, P99 `0.602 ms`) | Served from guest/JuiceFS cache (`63–65` object GETs) |
 | `fio` 1M sequential read | **1,699.97 MiB/s** (`1,700.0 IOPS`, P99 `25.04 ms`) | **2,102.59 MiB/s** (`2,102.6 IOPS`, P99 `23.46 ms`) | High sequential prefetch throughput (`107–131` object GETs) |
 | `fio` 4K random write | 346.5 IOPS (`1.35 MiB/s`, P99 `61.08 ms`) | 347.8 IOPS (`1.36 MiB/s`, P99 `60.56 ms`) | Object-PUT bounded (`7,831–7,847` PUTs, `836–837` GETs) |
-| `fio` 4K random write + `fsync` | **303.4 IOPS** (`1.18 MiB/s`) | **20.0 IOPS** (`0.08 MiB/s`) | `fsb-blk-sync` forces host `O_SYNC` per guest flush (`1,490` vs. `7,146` PUTs) |
+| `fio` 4K random write + `fsync` | **303.4 IOPS** (`1.18 MiB/s`) | **20.0 IOPS** (`0.08 MiB/s`) | `fsb-blk-sync` passes guest flushes to host `fsync` (`7,146` PUTs on `fsb-blk` vs. `1,490` PUTs on `fsb-blk-sync`, capped by `20.0 IOPS`) |
 | `fio` 4K mixed randrw (`70/30`) | R `31.7` / W `14.6 IOPS` (P99 `3,003.1 ms`) | R `38.8` / W `17.7 IOPS` (P99 `429.9 ms`) | Read-modify-write across dirty slices (`1,980–2,195` PUTs, `1,665–1,835` GETs) |
 | `fio` 1M sequential write | `2.43 MiB/s` (`2.4 IOPS`, P99 `4,395.6 ms`) | `2.68 MiB/s` (`2.7 IOPS`, P99 `4,244.6 ms`) | Direct `O_DIRECT` slice upload ceiling (`7,688–7,689` PUTs) |
 | SQLite WAL (`1,000` txns) | **6,039.2 TPS** (P50 `0.11 ms`, P99 `0.301 ms`) | **31.6 TPS** (P50 `25.00 ms`, P99 `80.11 ms`) | `24` object PUTs (`fsb-blk`) vs. `2,053` object PUTs (`fsb-blk-sync`, ~2 PUTs/txn) |
@@ -78,7 +78,7 @@ A single `10 GiB` volume seeded with `512 MiB` (`128 × 4 MiB` SHA-verified bloc
 
 Live volume-backed sandboxes were ramped in batches of `50` across the two Fastlets (`maxSandboxesPerPod=1000`) and held for `45 s` at each plateau while probing `/ping` and volume I/O across `20` sampled sandboxes. Full teardown of all `1,000` sandboxes completed in **`88.37 s`** with `0` residual claims or processes.
 
-| Plateau | Live Sandboxes | Step Ramp Time | Step Ready P50 / P99 | Health `/ping` P50 / P99 | Vol I/O Probe P50 | JuiceFS RSS (Node A / B) | FUSE Open Handlers (Node A / B) | Host Open FDs (Node A / B) | Object Errors |
+| Plateau | Live Sandboxes | Step Ramp Time | Step Ready P50 / P99 | Health `/ping` P50 / P99 | Vol I/O Probe P50 | JuiceFS RSS (Node A / B) | FUSE Open Handlers (Node A / B) | JuiceFS Open FDs (Node A / B) | Object Errors |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `200` | 200/200 | 4.38 s | 851.20 / 1,209.54 ms | 4.04 / 9.94 ms | 209.69 ms | 1,465.9 / 977.1 MiB | 188 / 212 | 100 / 95 | 0 |
 | `600` | 600/600 | 8.48 s | 841.39 / 1,095.89 ms | 2.77 / 7.51 ms | 209.70 ms | 1,469.8 / 1,037.4 MiB | 602 / 598 | 96 / 88 | 0 |
@@ -91,12 +91,12 @@ Four concurrent workload streams ran continuously for `2.0 hours` (`~62` active 
 | Stream | Workload Profile | Completed Operations | Latency P50 / P95 / P99 | Integrity & Fencing Outcome |
 | --- | --- | ---: | ---: | --- |
 | Stream 1 (Lifecycle churn) | 4 workers: `50%` fresh `1 GiB` `autoDelete` + `50%` 120-claim back-to-back Delete→Create | `15,107` autoDelete + `15,105` pool (`3,736` immediate B2B) | Auto Ready: `341.57 / 407.34 / 470.91 ms` · Pool Ready: `272.50 / 843.76 / 903.02 ms` | **`0` false `409`**, `0` `.deleting-*` accumulation |
-| Stream 2 (Persistent workspaces) | 24 claims: SHA chain + `2 MiB` append + open-fd Pause/Resume + `rootfsOnly` snapshot restore | `318` Pause/Resume + `72` `rootfsOnly` restores | Pause: `320.62 / 779.65 / 808.94 ms` · Resume: `319.69 / 374.64 / 466.83 ms` · Snap: `207.30 / 248.95 / 291.75 ms` | `100%` SHA chain and open-fd continuity |
+| Stream 2 (Persistent workspaces) | 24 claims: SHA chain + `2 MiB` append + open-fd Pause/Resume + `rootfsOnly` snapshot restore | `318` Pause/Resume cycles (incl. `72` `rootfsOnly` restores) | Pause: `320.62 / 779.65 / 808.94 ms` · Resume: `319.69 / 374.64 / 466.83 ms` · Snap: `207.30 / 248.95 / 291.75 ms` | `100%` SHA chain and open-fd continuity |
 | Stream 3 (Shared ROX dataset) | `10 GiB` ROX (`24` rotating readers) + RWO version bumps every `40 min` (`v1→v2→v3`) | `1,848` ROX reads + `2` RWO version bumps | ROX Ready: `620.79 / 820.90 / 939.06 ms` · Read: `38.02 / 74.32 / 120.71 ms` | `2/2` bumps `e2fsck=0` (`1–2 s`), **`0` stale reads** |
 | Stream 4 (Heavy write & WAL) | `5 × fsb-blk` + `5 × fsb-blk-sync` (`10 GiB`): random 4K overwrite + SQLite WAL + hourly `e2fsck` | `2,344` `fsb-blk` + `2,179` `fsb-blk-sync` | Cycle: `123.09 / 1,309.02 / 1,380.10 ms` | **`10/10` hourly `e2fsck=0`**, `100%` SQLite `integrity_check` |
 
 - **Backend traffic & resource envelope (2 hours):** `26,635,979` FUSE operations, `5,237,480` Redis metadata operations, `1,100,069` object PUTs (`119.87 GiB`), `234,591` object GETs (`117.05 GiB`), and `1,092,407` object DELETEs. Eight transient object-store HTTP errors (`+2` on Node A, `+6` on Node B during one 5-minute window) were retried transparently by JuiceFS with `0` guest I/O errors.
-- **Bounded memory and disk:** JuiceFS daemon RSS stayed within `1,034–1,844 MiB` (median `1,550 MiB`) on Node A and `828–2,056 MiB` (median `1,874 MiB`) on Node B (`max open_fds = 126 / 136`). With `FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES` capped at `16 GiB`, host `/var` usage grew by only `+6%` on Node A (`27% → 33%`, `126 GiB` free) and `+10%` on Node B (`12% → 22%`, `147 GiB` free) with `0` Pod restarts.
+- **Bounded memory and disk:** JuiceFS daemon RSS stayed within `1,034–1,844 MiB` (median `1,550 MiB`) on Node A and `828–2,056 MiB` (median `1,874 MiB`) on Node B (`max open_fds = 126 / 136`). With `FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES=17179869184` (`16 GiB`), host `/var` usage grew by only `+6%` on Node A (`27% → 33%`, `126 GiB` free) and `+10%` on Node B (`12% → 22%`, `147 GiB` free) with `0` Pod restarts.
 
 ![2-Hour Mixed Soak and 1,000-Sandbox Density Ramp](../docs/public/images/virtio-blk-juicefs-20261225-soak.png)
 
@@ -109,7 +109,7 @@ Four concurrent workload streams ran continuously for `2.0 hours` (`~62` active 
 | Fastlet force-kill & controller restart | `kill -9` / `--force` delete Node B Fastlet + rolling restart `fast-sandbox-controller` across Running RWO, `autoDelete`, shared ROX, and `Paused` RWO claims | Deleted Running RWO (`4/4`), dead ROX sibling (`1/1`), and `autoDelete` (`3/3`) claims reclaimed immediately (`0 s` janitor wait); dirty RWO blocked ROX (`409 VOLUME::IN_USE`) until RWO auto-heal; `Paused` RWO (`4/4`) preserved `409` fencing and resumed cleanly | `4/4` Node A survivors uninterrupted; **`100%` `e2fsck -fn` `exit=0`** |
 | Busy-detached RWO isolation | Open+unlinked file held across abrupt RWO detach alongside clean sibling RWO and busy ROX | Busy RWO marked `needsRecovery=true` (`e2fsck=4` pre-heal), fenced ROX (`409`), and self-healed on next RWO mount (`e2fsck=0`); sibling clean RWO and busy ROX stayed `needsRecovery=false` | Per-volume isolation verified (`4/4` cases) |
 | `NodeJanitor` periodic `5m` sweep | Inject `25 min` stale vs. `2 min` fresh foreign dead `rw.json` leases and `.deleting-*` directories | Stale foreign lease and `.deleting-*` swept in `6.0 s` on scheduled tick (`needsRecovery=true` set and healed via RWO); both `2 min` fresh controls preserved | `NodeJanitor` CPU **`6.6%` / `7.4%` of 1 core** (`68.7 / 72.2 MiB` RSS) over 3 hours |
-| JuiceFS `SIGKILL` & prolonged outage | `kill -9` JuiceFS daemon on Node B, followed by `systemctl stop` outage and `systemctl start` recovery | `systemd` auto-restart recovered in `16 s`; prolonged stop withdrew `volume-store-ready` in `11 s` (`firecracker-node=true` kept), routing `4/4` volume creates to Node A; `start` restored `volume-store-ready=true` in `19 s` | **`0` runtime / Fastlet Pod restarts** via parent-dir `HostToContainer` |
+| JuiceFS `SIGKILL` & prolonged outage | `kill -9` JuiceFS daemon on Node B, followed by `systemctl stop` outage and `systemctl start` recovery | `systemd` auto-restart recovered in `16 s`; prolonged stop withdrew `volume-store-ready` in `11 s` (`fast-sandbox.io/firecracker-node=true` kept), routing `4/4` volume creates to Node A; `start` restored `volume-store-ready=true` in `19 s` | **`0` runtime / Fastlet Pod restarts** via parent-dir `HostToContainer` |
 | Online `juicefs gc --delete` & `--compact` | `32` live VMs (`16` per node) running `100 ms` `fdatasync + SHA-256` during online `--delete` and `--compact --threads=8` (`6.87 s`, `224` chunks / `703.7 MB` compacted) | `16,763` I/O ops, **`0` errors**; pre / during / post P50 **`0.27 / 0.27 / 0.27 ms`** (`+0.00 ms` P50 impact), during P99 `0.35 ms`, max `0.40 ms` | **`32/32` `e2fsck -fn` `exit=0`** |
 
 ## Test Configuration and Limits
@@ -118,7 +118,7 @@ Four concurrent workload streams ran continuously for `2.0 hours` (`~62` active 
 | --- | --- |
 | Cluster topology | 2 ACK bare-metal KVM nodes (`ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, ContainerOS, Kubernetes `v1.36.6`), 2 Fastlet Pods (`ResourceAware`, `maxSandboxesPerPod=1000`) |
 | Software versions | OpenSandbox `main` [`c98834d1f`](https://github.com/opensandbox-group/OpenSandbox/commit/c98834d1fa8b065a96ddc425466b7f5544576c57); `fast-sandbox` `main` [`60ddd4a2`](https://github.com/opensandbox-group/fast-sandbox/commit/60ddd4a2); Firecracker `v1.16.1`; JuiceFS CE `v1.4.2` |
-| Template & pool | VirtIO-PCI OverlayBD `python:3.12-bookworm`, `2 vCPU / 2048 MiB / 20 GiB` (`pids=256`, `overcommitRatio: cpu=12, memory=6`), `EXECD_INIT=1`, `FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES=16 GiB` |
+| Template & pool | VirtIO-PCI OverlayBD `python:3.12-bookworm`, `2 vCPU / 2048 MiB / 20 GiB` (`pids=256`, `overcommitRatio: cpu=12, memory=6`), `EXECD_INIT=1`, `FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES=17179869184` (`16 GiB`) |
 | JuiceFS mount flags | `GOMEMLIMIT=9GiB`, `MemoryMax=12G`, `--cache-size=10240`, `--free-space-ratio=0.20`, `--buffer-size=512`, `--max-uploads=32`, `--prefetch=1`, `--open-cache=0`, `--attr-cache=1`, `--entry-cache=1`, `--heartbeat=12`, `-o allow_other` |
 | Storage backends | In-region VPC object storage (data) + managed Redis 7.0 (`noeviction`, metadata); parent directory `/var/lib/fast-sandbox-volumes` mounted with `mountPropagation: HostToContainer` |
 
@@ -130,4 +130,4 @@ Four concurrent workload streams ran continuously for `2.0 hours` (`~62` active 
 
 ## Operating Envelope
 
-**Use `fsb-blk` (default) for general workspaces, package caches, agent scratch disks, and SQLite WAL workloads (`6,039 TPS`, `+251 ms` cold Ready P50), and reserve `fsb-blk-sync` for workloads requiring host `O_SYNC` durability across sudden host power/FUSE loss (`31.6 TPS`, `~2` object PUTs per SQLite transaction).** For shared datasets (`ReadOnlyMany`), JuiceFS local block caching absorbs `99.96%` of read bandwidth up to `c=256` concurrent MicroVMs once warmed; pair high-churn deployments with periodic online `juicefs gc --compact` / `--delete` and bound `FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES` to available host `/var` headroom.
+**Use `fsb-blk` (default) for general workspaces, package caches, agent scratch disks, and SQLite WAL workloads (`6,039 TPS`, `+251 ms` cold Ready P50), and reserve `fsb-blk-sync` for workloads requiring per-flush host `fsync` pass-through (`VIRTIO_BLK_F_FLUSH`) across sudden host power or FUSE loss (`31.6 TPS`, `~2` object PUTs per SQLite transaction).** For shared datasets (`ReadOnlyMany`), JuiceFS local block caching absorbs `99.96%` of read bandwidth up to `c=256` concurrent MicroVMs once warmed; pair high-churn deployments with periodic online `juicefs gc --compact` / `--delete` and bound `FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES` to available host `/var` headroom.
