@@ -253,7 +253,9 @@ MATCH:
 				// No run fits here; let an earlier `*` or `**` consume more.
 				patIdx = negateIdx
 			case '{':
-				startOfSegment = false //nolint:ineffassign
+				// Each alternative is matched from here with the segment state
+				// at the brace, so a `**` inside it only spans directories when
+				// the brace itself begins a segment.
 				beforeIdx := patIdx
 				patIdx++
 				closingIdx := findMatchedClosingAltIndex(pattern[patIdx:], separator != '\\')
@@ -270,14 +272,14 @@ MATCH:
 					}
 					commaIdx += patIdx
 
-					result, err := s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:commaIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx, true)
+					result, err := s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:commaIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx, startOfSegment)
 					if result || err != nil {
 						return result, err
 					}
 
 					patIdx = commaIdx + 1
 				}
-				return s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx, true)
+				return s.doMatchWithSeparator(pattern[:beforeIdx]+pattern[patIdx:closingIdx]+pattern[closingIdx+1:], name, separator, validate, doublestarPatternBacktrack, doublestarNameBacktrack, starPatternBacktrack, starNameBacktrack, beforeIdx, nameIdx, startOfSegment)
 
 			case '\\':
 				if separator != '\\' {

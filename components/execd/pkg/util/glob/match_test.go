@@ -244,6 +244,16 @@ var matchTests = []MatchTest{
 	{"x!(a)*", "xb", true, false, nil, false, false, false, true, 0, 0},
 	{"x!(a)**/z", "xb/z", true, false, nil, false, false, false, true, 0, 0},
 	{"x/!(a)/**/z", "x/b/y/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}/z", "xb/y/z", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}", "xb", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}", "xz", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}/z", "xb/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x{**,z}", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"x{,}**", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"{**,z}/z", "a/b/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x/{**,z}/z", "x/a/b/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x/!(a)/{**,z}/z", "x/b/c/d/z", true, false, nil, false, false, false, true, 0, 0},
 }
 
 func TestValidatePattern(t *testing.T) {
