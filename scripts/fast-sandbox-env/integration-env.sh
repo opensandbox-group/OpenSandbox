@@ -4307,8 +4307,10 @@ vault_lifecycle_verify() {
 	osb_api sandbox resume "$VERIFY_ID" --skip-health-check >/dev/null 2>&1 || fail "vault verify: resume failed"
 	wait_for "vault sandbox Running (restored)" 240 sandbox_running
 	# The pause's REMOVE_BINDING purges the subject, so the restore import
-	# lands through the unregistered branch and the file reloads at the
-	# SET_BINDING replay (the reload line carries the sealed kid + revision).
+	# lands through the unregistered branch with explicit scope=checkpoint
+	# and the file reloads at the SET_BINDING replay.
+	wait_for "checkpoint sealed vault bundle imported with scope=checkpoint (kid=$initial_kid)" 120 \
+		vault_log_contains "subject s-$sandbox_uid: sealed vault bundle landed for the next registration (kid=$initial_kid, scope=checkpoint,"
 	wait_for "vault bundle reloaded from sealed file at re-registration (kid=$initial_kid)" 120 \
 		vault_log_contains "subject s-$sandbox_uid: vault reloaded from file (sealed, kid=$initial_kid,"
 	wait_for "vault revision preserved across pause/resume" 120 vault_revision_is "$rev"
@@ -4404,6 +4406,8 @@ vault_lifecycle_verify() {
 	clone_uid="$(kubectl -n "$RESOURCE_NS" get sandbox "$clone_id" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
 	[[ -n "$clone_uid" && "$clone_uid" != "$sandbox_uid" ]] \
 		|| fail "vault verify: clone UID invalid or reused source UID ($clone_uid vs $sandbox_uid)"
+	wait_for "clone imported sealed template bundle with scope=template (kid=$next_kid)" 120 \
+		vault_log_contains "subject s-$clone_uid: sealed vault bundle landed for the next registration (kid=$next_kid, scope=template,"
 	wait_for "clone loaded sealed vault from template bundle (kid=$next_kid)" 120 \
 		vault_log_contains "subject s-$clone_uid: vault reloaded from file (sealed, kid=$next_kid,"
 	wait_for "clone inherited vault revision $rev" 120 vault_revision_is "$rev"
