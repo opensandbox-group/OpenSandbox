@@ -141,10 +141,13 @@ func (o *hookOutput) copy() {
 	_, _ = io.Copy(funcWriter(o.write), o.pipeRead)
 }
 
+// write keeps the tail of the stream, then copies to the log. The log is
+// written without the lock: a stream that stops draining blocks here, and
+// finish must still be able to read the tail.
 func (o *hookOutput) write(p []byte) (int, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	_, _ = o.tail.Write(p)
+	o.mu.Unlock()
 	return o.log.Write(p)
 }
 
