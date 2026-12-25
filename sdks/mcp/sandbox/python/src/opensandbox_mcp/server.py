@@ -231,9 +231,11 @@ def register_tools(
 
     @tool()
     async def sandbox_create(
-        image: str,
+        image: str | None = None,
         ctx: Context[None, None] | None = None,
         *,
+        template_id: str | None = None,
+        snapshot_id: str | None = None,
         auth_username: str | None = None,
         auth_password: str | None = None,
         timeout_seconds: float = 600,
@@ -249,28 +251,33 @@ def register_tools(
     ) -> SandboxInfoResponse:
         """Create a sandbox and store it in the MCP server session.
 
-        This allocates a new sandbox instance using the OpenSandbox API and
-        tracks it locally so subsequent tool calls can reuse it.
+        Provide exactly one of image, template_id, or snapshot_id. The MCP
+        server tracks the new sandbox locally for subsequent tool calls.
 
         Parameters:
             image: Container image reference (e.g., "python:3.11").
             ctx: MCP context for progress reporting (optional).
-            auth_username: Registry username for private images.
-            auth_password: Registry password/token for private images.
+            template_id: Existing Fast Sandbox template ID in Succeeded state.
+            snapshot_id: Existing snapshot ID to restore.
+            auth_username: Registry username. Requires image and auth_password.
+            auth_password: Registry password/token. Requires image and auth_username.
             timeout_seconds: Sandbox lifetime in seconds (absolute TTL).
             ready_timeout_seconds: Max time to wait for readiness checks.
             health_check_polling_interval_ms: Interval between health checks in ms.
             skip_health_check: If True, return before readiness checks complete.
             env: Environment variables for the sandbox.
             metadata: Custom metadata for the sandbox (string map).
-            resource: Resource limits (cpu/memory/etc.) as string map.
+            resource: Resource limits (cpu/memory/etc.) as string map. Templates
+                define their own limits. For snapshot restores, provide limits if
+                the backend requires them. Omitting limits allows supported
+                restores to inherit the snapshot's recorded limits.
             network_policy: Optional egress network policy (NetworkPolicy model).
                 Example: NetworkPolicy(
                     default_action="deny",
                     egress=[{"action": "allow", "target": "pypi.org"}],
                 )
             extensions: Opaque extension parameters passed through to the server.
-            entrypoint: Entrypoint command list.
+            entrypoint: Entrypoint command list for image-based creation.
 
         Returns:
             SandboxInfoResponse with:
@@ -278,7 +285,7 @@ def register_tools(
                 info: Sandbox info payload from the SDK.
 
         Raises:
-            ValueError: If auth_username/auth_password are incomplete.
+            ToolError: If the source or its options are invalid.
             Exception: If sandbox creation fails.
 
         Example:
@@ -290,6 +297,19 @@ def register_tools(
         """
         if ctx:
             await ctx.report_progress(progress=0.1, total=1.0, message="Validating input")
+        if sum(source is not None for source in (image, template_id, snapshot_id)) != 1:
+            raise ToolError("Provide exactly one of image, template_id, or snapshot_id")
+        if template_id is not None and not template_id.strip():
+            raise ToolError("template_id cannot be blank")
+        if snapshot_id is not None and not snapshot_id.strip():
+            raise ToolError("snapshot_id cannot be blank")
+        if image is None:
+            if auth_username is not None or auth_password is not None:
+                raise ToolError("auth_username and auth_password require image")
+            if entrypoint is not None:
+                raise ToolError("entrypoint requires image")
+        if template_id is not None and resource is not None:
+            raise ToolError("resource cannot be provided with template_id")
         image_auth = None
         if auth_username or auth_password:
             if not auth_username or not auth_password:
@@ -300,27 +320,47 @@ def register_tools(
                 username=auth_username,
                 password=auth_password,
             )
-        image_spec = SandboxImageSpec(image=image, auth=image_auth)
+        image_spec = (
+            SandboxImageSpec(image=image, auth=image_auth) if image is not None else None
+        )
         if ctx:
             await ctx.report_progress(
                 progress=0.3, total=1.0, message="Creating sandbox"
             )
-        sandbox = await Sandbox.create(
-            image_spec,
-            timeout=timedelta(seconds=timeout_seconds),
-            ready_timeout=timedelta(seconds=ready_timeout_seconds),
-            env=env,
-            metadata=metadata,
-            resource=resource,
-            network_policy=network_policy,
-            extensions=extensions,
-            entrypoint=entrypoint,
-            health_check_polling_interval=timedelta(
-                milliseconds=health_check_polling_interval_ms
-            ),
-            skip_health_check=skip_health_check,
-            connection_config=_borrowed_config(state),
-        )
+        timeout = timedelta(seconds=timeout_seconds)
+        ready_timeout = timedelta(seconds=ready_timeout_seconds)
+        polling_interval = timedelta(milliseconds=health_check_polling_interval_ms)
+        connection_config = _borrowed_config(state)
+        if template_id is not None:
+            sandbox = await Sandbox.create_from_template(
+                template_id,
+                timeout=timeout,
+                ready_timeout=ready_timeout,
+                env=env,
+                metadata=metadata,
+                network_policy=network_policy,
+                extensions=extensions,
+                health_check_polling_interval=polling_interval,
+                skip_health_check=skip_health_check,
+                connection_config=connection_config,
+            )
+        else:
+            sandbox = await Sandbox.create(
+                image_spec,
+                snapshot_id=snapshot_id,
+                inherit_snapshot_resources=snapshot_id is not None and resource is None,
+                timeout=timeout,
+                ready_timeout=ready_timeout,
+                env=env,
+                metadata=metadata,
+                resource=resource,
+                network_policy=network_policy,
+                extensions=extensions,
+                entrypoint=entrypoint,
+                health_check_polling_interval=polling_interval,
+                skip_health_check=skip_health_check,
+                connection_config=connection_config,
+            )
         await state.add(sandbox)
         try:
             if ctx:

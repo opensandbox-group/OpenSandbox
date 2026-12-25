@@ -78,13 +78,13 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 
 ## Available MCP Tools
 
-Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_create` or `sandbox_connect` (`sandbox_list` queries the server directly). Advanced workflows such as [Client Pool](/guides/client-pool), snapshots, templates, and [Credential Vault](/guides/credential-vault) are managed through the [SDKs](/sdks/) or [CLI](/cli/).
+Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_create` or `sandbox_connect` (`sandbox_list` queries the server directly). Use the [SDKs](/sdks/) or [CLI](/cli/) to manage snapshots and templates, work with [Client Pool](/guides/client-pool), or configure [Credential Vault](/guides/credential-vault).
 
 ### Sandbox Lifecycle
 
 | Tool | Description |
 |------|-------------|
-| `sandbox_create` | Create a new sandbox and register its `sandbox_id` in the MCP session |
+| `sandbox_create` | Create and register a sandbox from exactly one of `image`, `template_id`, or `snapshot_id` |
 | `sandbox_connect` | Attach to an existing running sandbox by ID |
 | `sandbox_list` | List sandboxes on the server with optional state/metadata filters |
 | `sandbox_get_info` | Inspect sandbox state, status reason, and expiration |
@@ -93,6 +93,8 @@ Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_crea
 | `sandbox_get_metrics` | Read current sandbox CPU and memory utilization |
 | `sandbox_get_endpoint` | Resolve the external endpoint URL and headers for a sandbox port |
 | `sandbox_kill` | Terminate a sandbox |
+
+When creating from a template, supply the ID of a `Succeeded` Fast Sandbox template. The template defines its own resource limits. With `snapshot_id`, pass `resource` for snapshots that require explicit CPU and memory limits. Fast Sandbox rootfs-only snapshots inherit their recorded limits when `resource` is omitted. Registry credentials and `entrypoint` apply to image-based creation.
 
 ### Command Execution
 

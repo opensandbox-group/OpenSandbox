@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from unittest.mock import ANY, AsyncMock
 
 import anyio
 import pytest
@@ -25,8 +27,10 @@ from mcp import types
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERSION
+from opensandbox import Sandbox
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import CommandLogs, CommandStatus
+from opensandbox.models.sandboxes import SandboxImageAuth, SandboxImageSpec, SandboxInfo
 
 from opensandbox_mcp.server import create_server
 
@@ -74,6 +78,14 @@ class _FakeSandbox:
 
     async def close(self) -> None:
         return None
+
+    async def get_info(self) -> SandboxInfo:
+        return SandboxInfo(
+            id=self.id,
+            status={"state": "Running"},
+            entrypoint=[],
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
 
 
 class _FakeSandboxModule:
@@ -144,6 +156,150 @@ async def test_mcp2_tool_call_round_trips_structured_output(
     assert isinstance(result, types.CallToolResult)
     assert result.is_error is False
     assert result.structured_content == {"status": "killed"}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected_source", "expected_options"),
+    [
+        (
+            {
+                "image": "python:3.12",
+                "auth_username": "example-user",
+                "auth_password": "example-password",
+                "entrypoint": ["python", "app.py"],
+            },
+            SandboxImageSpec(
+                image="python:3.12",
+                auth=SandboxImageAuth(
+                    username="example-user", password="example-password"
+                ),
+            ),
+            {
+                "snapshot_id": None,
+                "inherit_snapshot_resources": False,
+                "resource": None,
+                "entrypoint": ["python", "app.py"],
+            },
+        ),
+        ({"template_id": "tpl-1"}, "tpl-1", {}),
+        (
+            {"snapshot_id": "snap-1"},
+            None,
+            {
+                "snapshot_id": "snap-1",
+                "inherit_snapshot_resources": True,
+                "resource": None,
+                "entrypoint": None,
+            },
+        ),
+        (
+            {"snapshot_id": "snap-1", "resource": {"cpu": "2", "memory": "4Gi"}},
+            None,
+            {
+                "snapshot_id": "snap-1",
+                "inherit_snapshot_resources": False,
+                "resource": {"cpu": "2", "memory": "4Gi"},
+                "entrypoint": None,
+            },
+        ),
+    ],
+    ids=["image", "template", "snapshot-inherited", "snapshot-explicit"],
+)
+async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
+    monkeypatch: pytest.MonkeyPatch, arguments, expected_source, expected_options
+) -> None:
+    sandbox = _FakeSandbox("sbx-created")
+    create = AsyncMock(return_value=sandbox)
+    create_from_template = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(Sandbox, "create", create)
+    monkeypatch.setattr(Sandbox, "create_from_template", create_from_template)
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _FakeManager)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        created = await mcp_session.call_tool(
+            "sandbox_create",
+            {**arguments, "timeout_seconds": 90, "metadata": {"purpose": "test"}},
+        )
+        assert created.is_error is False
+        assert created.structured_content is not None
+        assert created.structured_content["sandbox_id"] == sandbox.id
+        info = await mcp_session.call_tool("sandbox_get_info", {"sandbox_id": sandbox.id})
+        assert info.is_error is False
+        assert info.structured_content == created.structured_content["info"]
+
+    if "template_id" in arguments:
+        called, unused = create_from_template, create
+    else:
+        called, unused = create, create_from_template
+    called.assert_awaited_once_with(
+        expected_source,
+        timeout=timedelta(seconds=90),
+        ready_timeout=timedelta(seconds=30),
+        env=None,
+        metadata={"purpose": "test"},
+        network_policy=None,
+        extensions=None,
+        health_check_polling_interval=timedelta(milliseconds=200),
+        skip_health_check=False,
+        connection_config=ANY,
+        **expected_options,
+    )
+    unused.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ({}, "Provide exactly one of image, template_id, or snapshot_id"),
+        (
+            {"image": "alpine", "template_id": "tpl-1"},
+            "Provide exactly one of image, template_id, or snapshot_id",
+        ),
+        (
+            {"image": "alpine", "snapshot_id": "snap-1"},
+            "Provide exactly one of image, template_id, or snapshot_id",
+        ),
+        (
+            {"template_id": "tpl-1", "snapshot_id": "snap-1"},
+            "Provide exactly one of image, template_id, or snapshot_id",
+        ),
+        ({"template_id": " "}, "template_id cannot be blank"),
+        ({"snapshot_id": " "}, "snapshot_id cannot be blank"),
+        (
+            {"template_id": "tpl-1", "resource": {"cpu": "2"}},
+            "resource cannot be provided with template_id",
+        ),
+        (
+            {"template_id": "tpl-1", "entrypoint": ["sh"]},
+            "entrypoint requires image",
+        ),
+        (
+            {"snapshot_id": "snap-1", "entrypoint": ["sh"]},
+            "entrypoint requires image",
+        ),
+        (
+            {"snapshot_id": "snap-1", "auth_username": "example-user"},
+            "auth_username and auth_password require image",
+        ),
+    ],
+)
+async def test_mcp2_sandbox_create_rejects_invalid_source_options(
+    monkeypatch: pytest.MonkeyPatch, arguments, message: str
+) -> None:
+    create = AsyncMock()
+    create_from_template = AsyncMock()
+    monkeypatch.setattr(Sandbox, "create", create)
+    monkeypatch.setattr(Sandbox, "create_from_template", create_from_template)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        result = await mcp_session.call_tool("sandbox_create", arguments)
+
+    assert result.is_error is True
+    assert message in _text_content(result)
+    create.assert_not_awaited()
+    create_from_template.assert_not_awaited()
 
 
 async def test_mcp2_expected_tool_errors_keep_actionable_message() -> None:
