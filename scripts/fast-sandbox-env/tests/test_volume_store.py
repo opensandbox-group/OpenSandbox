@@ -110,7 +110,7 @@ class VolumeStoreRenderTest(unittest.TestCase):
             VOLUME_STORE="0",
         ).stdout
         self.assertNotIn("@VOLUME_STORE_MOUNT@", kind_out)
-        self.assertNotIn("/var/lib/fast-sandbox/volumes", kind_out)
+        self.assertNotIn("/var/lib/fast-sandbox-volumes", kind_out)
 
         self._run_sourced("render_server_config", VOLUME_STORE="0", OCI_STACK="0")
         with open(os.path.join(self.work, "gen", "osb-server-config.toml"), encoding="utf-8") as fh:
@@ -124,14 +124,14 @@ class VolumeStoreRenderTest(unittest.TestCase):
                 POOL_MODE=_pool_mode(profile),
                 VOLUME_STORE="1",
                 VOLUME_STORE_DRIVER="posix",
-                VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox/volumes",
+                VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox-volumes/store",
             ).stdout
             doc = yaml.safe_load(rendered)
             pod_spec = doc["spec"]["fastletTemplate"]["spec"]
             containers = {c["name"]: c for c in pod_spec["containers"]}
             fastlet_env = {e["name"]: e["value"] for e in containers["fastlet"]["env"]}
             self.assertEqual(
-                fastlet_env["FAST_SANDBOX_VOLUME_MOUNT_PATH"], "/var/lib/fast-sandbox/volumes"
+                fastlet_env["FAST_SANDBOX_VOLUME_MOUNT_PATH"], "/var/lib/fast-sandbox-volumes/store"
             )
             self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DRIVER"], "posix")
             self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DELIVERY_MODE"], "hostpath")
@@ -139,12 +139,12 @@ class VolumeStoreRenderTest(unittest.TestCase):
             self.assertNotIn("FAST_SANDBOX_VOLUME_IO_ENGINE", fastlet_env)
 
             mounts = {m["name"]: m for m in containers["fastlet"]["volumeMounts"]}
-            self.assertEqual(mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox/volumes")
+            self.assertEqual(mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes")
             self.assertEqual(mounts["volume-store"]["mountPropagation"], "HostToContainer")
 
             volumes = {v["name"]: v for v in pod_spec["volumes"]}
             self.assertEqual(
-                volumes["volume-store"]["hostPath"]["path"], "/var/lib/fast-sandbox/volumes"
+                volumes["volume-store"]["hostPath"]["path"], "/var/lib/fast-sandbox-volumes"
             )
             self.assertEqual(pod_spec["nodeSelector"]["fast-sandbox.io/volume-store-ready"], "true")
 
@@ -158,19 +158,23 @@ class VolumeStoreRenderTest(unittest.TestCase):
         default_kind_doc = yaml.safe_load(default_kind_rendered)
         for node in default_kind_doc["nodes"]:
             mounts = {(m["hostPath"], m["containerPath"]) for m in node["extraMounts"]}
-            self.assertIn(("/var/lib/fast-sandbox-volumes", "/var/lib/fast-sandbox/volumes"), mounts)
+            self.assertIn(
+                ("/var/lib/fast-sandbox-volumes", "/var/lib/fast-sandbox-volumes/store"), mounts
+            )
 
         kind_rendered = self._run_sourced(
             'render_kind_config; cat "$GEN_DIR/kind-cluster.yaml"',
             VOLUME_STORE="1",
             VOLUME_STORE_DRIVER="cephfs",
             VOLUME_STORE_HOST_PATH="/mnt/cephfs/fsb-volumes",
-            VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox/volumes",
+            VOLUME_STORE_MOUNT_PATH="/var/lib/fast-sandbox-volumes/store",
         ).stdout
         kind_doc = yaml.safe_load(kind_rendered)
         for node in kind_doc["nodes"]:
             mounts = {(m["hostPath"], m["containerPath"]) for m in node["extraMounts"]}
-            self.assertIn(("/mnt/cephfs/fsb-volumes", "/var/lib/fast-sandbox/volumes"), mounts)
+            self.assertIn(
+                ("/mnt/cephfs/fsb-volumes", "/var/lib/fast-sandbox-volumes/store"), mounts
+            )
 
         self._run_sourced("render_server_config", VOLUME_STORE="1", OCI_STACK="0")
         with open(os.path.join(self.work, "gen", "osb-server-config.toml"), encoding="utf-8") as fh:
@@ -260,12 +264,12 @@ class VolumeStoreRenderTest(unittest.TestCase):
             self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DELIVERY_MODE"], "hostpath")
             mounts = {m["name"]: m for m in containers["fastlet"]["volumeMounts"]}
             self.assertEqual(
-                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes/store"
+                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes"
             )
             self.assertEqual(mounts["volume-store"]["mountPropagation"], "HostToContainer")
             volumes = {v["name"]: v for v in pod_spec["volumes"]}
             self.assertEqual(
-                volumes["volume-store"]["hostPath"]["path"], "/var/lib/fast-sandbox-volumes/store"
+                volumes["volume-store"]["hostPath"]["path"], "/var/lib/fast-sandbox-volumes"
             )
 
     def test_nfs4_mount_options_and_exports_generation(self):
@@ -353,7 +357,7 @@ class VolumeStoreRenderTest(unittest.TestCase):
             self.assertEqual(fastlet_env["FAST_SANDBOX_VOLUME_DELIVERY_MODE"], "hostpath")
             mounts = {m["name"]: m for m in containers["fastlet"]["volumeMounts"]}
             self.assertEqual(
-                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes/store"
+                mounts["volume-store"]["mountPath"], "/var/lib/fast-sandbox-volumes"
             )
             self.assertEqual(mounts["volume-store"]["mountPropagation"], "HostToContainer")
 
