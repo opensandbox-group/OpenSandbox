@@ -93,7 +93,14 @@ def sync_detailed(
     starts, and `periodic` hooks are rescheduled from the new config.
 
     The config is saved before it takes effect, so it survives an execd
-    restart. Nothing changes when it cannot be saved.
+    restart, where it is loaded in place of the config delivered at
+    startup. Nothing changes when it cannot be saved.
+
+    The replacement is remembered for this sandbox alone: a later
+    initialization of execd for the same sandbox that omits the lifecycle
+    starts from it, while another sandbox starts from its own config. The
+    request is refused with `503` until startup has finished, and with
+    `401` when execd was initialized for another allocation on the way.
 
     Args:
         body (LifecycleConfig): Lifecycle config of the sandbox; an omitted hook is not configured
@@ -129,7 +136,14 @@ def sync(
     starts, and `periodic` hooks are rescheduled from the new config.
 
     The config is saved before it takes effect, so it survives an execd
-    restart. Nothing changes when it cannot be saved.
+    restart, where it is loaded in place of the config delivered at
+    startup. Nothing changes when it cannot be saved.
+
+    The replacement is remembered for this sandbox alone: a later
+    initialization of execd for the same sandbox that omits the lifecycle
+    starts from it, while another sandbox starts from its own config. The
+    request is refused with `503` until startup has finished, and with
+    `401` when execd was initialized for another allocation on the way.
 
     Args:
         body (LifecycleConfig): Lifecycle config of the sandbox; an omitted hook is not configured
@@ -160,7 +174,14 @@ async def asyncio_detailed(
     starts, and `periodic` hooks are rescheduled from the new config.
 
     The config is saved before it takes effect, so it survives an execd
-    restart. Nothing changes when it cannot be saved.
+    restart, where it is loaded in place of the config delivered at
+    startup. Nothing changes when it cannot be saved.
+
+    The replacement is remembered for this sandbox alone: a later
+    initialization of execd for the same sandbox that omits the lifecycle
+    starts from it, while another sandbox starts from its own config. The
+    request is refused with `503` until startup has finished, and with
+    `401` when execd was initialized for another allocation on the way.
 
     Args:
         body (LifecycleConfig): Lifecycle config of the sandbox; an omitted hook is not configured
@@ -194,7 +215,14 @@ async def asyncio(
     starts, and `periodic` hooks are rescheduled from the new config.
 
     The config is saved before it takes effect, so it survives an execd
-    restart. Nothing changes when it cannot be saved.
+    restart, where it is loaded in place of the config delivered at
+    startup. Nothing changes when it cannot be saved.
+
+    The replacement is remembered for this sandbox alone: a later
+    initialization of execd for the same sandbox that omits the lifecycle
+    starts from it, while another sandbox starts from its own config. The
+    request is refused with `503` until startup has finished, and with
+    `401` when execd was initialized for another allocation on the way.
 
     Args:
         body (LifecycleConfig): Lifecycle config of the sandbox; an omitted hook is not configured

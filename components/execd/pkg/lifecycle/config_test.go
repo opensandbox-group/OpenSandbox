@@ -85,6 +85,51 @@ func TestLoadConfigRejectsUnwritableExplicitPath(t *testing.T) {
 	require.ErrorContains(t, err, "create lifecycle config directory")
 }
 
+// The transport is still set when a sandbox restarts. A replacement made on
+// the running sandbox outranks it, or the hooks that were replaced would come
+// back on every restart.
+func TestLoadConfigKeepsAReplacementOverTheTransport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(ConfigPathEnv, path)
+	t.Setenv(ConfigEnv, `{"preStart":{"command":["sh","-c","echo original"]}}`)
+	startup, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, startup)
+	assert.Equal(t, []string{"sh", "-c", "echo original"}, startup.PreStart.Command)
+
+	replacement := &Config{PreStart: &Hook{Command: []string{"sh", "-c", "echo replaced"}}}
+	require.NoError(t, PersistReplacement(replacement, "sandbox-a"))
+
+	reloaded, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, []string{"sh", "-c", "echo replaced"}, reloaded.PreStart.Command)
+	assert.Equal(t, "sandbox-a", reloaded.ReplacedFor)
+}
+
+func TestTransportConfigIsDecodedWithoutBeingPersisted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(ConfigPathEnv, path)
+	t.Setenv(ConfigEnv, `{"preStart":{"command":["true"]}}`)
+
+	cfg, err := TransportConfig()
+
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.Equal(t, []string{"true"}, cfg.PreStart.Command)
+	_, err = os.Stat(path)
+	require.True(t, os.IsNotExist(err), "reading the transport must not write the file")
+}
+
+func TestTransportConfigIsNilWithoutTheTransport(t *testing.T) {
+	t.Setenv(ConfigEnv, "")
+
+	cfg, err := TransportConfig()
+
+	require.NoError(t, err)
+	assert.Nil(t, cfg)
+}
+
 func TestLoadConfigEnvironmentOverridesPersistedConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lifecycle.toml")
 	require.NoError(t, os.WriteFile(path, []byte(`version = 1
@@ -122,13 +167,14 @@ func TestClearConfigEnvKeepsTheConfiguredPathForLaterWrites(t *testing.T) {
 
 	assert.Empty(t, os.Getenv(ConfigEnv))
 	assert.Empty(t, os.Getenv(ConfigPathEnv))
-	require.NoError(t, PersistConfig(transitionConfig()))
+	replacement := transitionConfig()
+	require.NoError(t, PersistReplacement(replacement, "sandbox-a"))
 
 	// Read the configured file itself: LoadConfig resolves the path the same
 	// way the write did.
 	persisted, err := decodeConfig(mustReadFile(t, path))
 	require.NoError(t, err)
-	assert.Equal(t, transitionConfig(), persisted)
+	assert.Equal(t, replacement, persisted)
 }
 
 func mustReadFile(t *testing.T, path string) []byte {

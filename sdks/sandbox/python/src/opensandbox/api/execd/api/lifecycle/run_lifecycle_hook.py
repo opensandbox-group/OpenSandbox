@@ -102,7 +102,8 @@ def sync_detailed(
     startup or by the latest `POST /v1/lifecycle/config`.
 
     The hook's output also goes to the execd logs. `stdout` and `stderr`
-    hold at most the last 4 KiB of each.
+    hold at most the last 4 KiB of each. A run that is still going when
+    execd is initialized for another allocation is cancelled.
 
     Args:
         body (LifecycleRunRequest):
@@ -144,7 +145,8 @@ def sync(
     startup or by the latest `POST /v1/lifecycle/config`.
 
     The hook's output also goes to the execd logs. `stdout` and `stderr`
-    hold at most the last 4 KiB of each.
+    hold at most the last 4 KiB of each. A run that is still going when
+    execd is initialized for another allocation is cancelled.
 
     Args:
         body (LifecycleRunRequest):
@@ -181,7 +183,8 @@ async def asyncio_detailed(
     startup or by the latest `POST /v1/lifecycle/config`.
 
     The hook's output also goes to the execd logs. `stdout` and `stderr`
-    hold at most the last 4 KiB of each.
+    hold at most the last 4 KiB of each. A run that is still going when
+    execd is initialized for another allocation is cancelled.
 
     Args:
         body (LifecycleRunRequest):
@@ -221,7 +224,8 @@ async def asyncio(
     startup or by the latest `POST /v1/lifecycle/config`.
 
     The hook's output also goes to the execd logs. `stdout` and `stderr`
-    hold at most the last 4 KiB of each.
+    hold at most the last 4 KiB of each. A run that is still going when
+    execd is initialized for another allocation is cancelled.
 
     Args:
         body (LifecycleRunRequest):

@@ -15,7 +15,6 @@
 package controller
 
 import (
-	"context"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -64,7 +63,7 @@ func LifecycleRunHandler(ctx *gin.Context) {
 	}
 
 	log.Info("lifecycle: %s hook started", req.Event)
-	result := lifecycle.RunHookReported(context.Background(), hook)
+	result := lifecycle.RunHookReported(manager.HookRunContext(), hook)
 	switch {
 	case result.Reason == lifecycle.ReasonHookTimeout:
 		log.Warn("lifecycle: %s hook timed out duration=%dms", req.Event, result.DurationMs)

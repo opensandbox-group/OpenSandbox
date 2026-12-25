@@ -96,7 +96,8 @@ export interface paths {
          *     startup or by the latest `POST /v1/lifecycle/config`.
          *
          *     The hook's output also goes to the execd logs. `stdout` and `stderr`
-         *     hold at most the last 4 KiB of each.
+         *     hold at most the last 4 KiB of each. A run that is still going when
+         *     execd is initialized for another allocation is cancelled.
          */
         post: operations["runLifecycleHook"];
         delete?: never;
@@ -121,7 +122,14 @@ export interface paths {
          *     starts, and `periodic` hooks are rescheduled from the new config.
          *
          *     The config is saved before it takes effect, so it survives an execd
-         *     restart. Nothing changes when it cannot be saved.
+         *     restart, where it is loaded in place of the config delivered at
+         *     startup. Nothing changes when it cannot be saved.
+         *
+         *     The replacement is remembered for this sandbox alone: a later
+         *     initialization of execd for the same sandbox that omits the lifecycle
+         *     starts from it, while another sandbox starts from its own config. The
+         *     request is refused with `503` until startup has finished, and with
+         *     `401` when execd was initialized for another allocation on the way.
          */
         post: operations["replaceLifecycleConfig"];
         delete?: never;
@@ -2424,8 +2432,8 @@ export interface operations {
              * @description Outcome of the hook. `executed` is `false` with the reason
              *     `not_configured` when the config has no hook for the event. A hook
              *     that ran and failed is `executed` with a non-zero `exitCode`. A
-             *     hook that could not be started is `executed` without `exitCode` and
-             *     with `error`.
+             *     hook that could not be started, or was cancelled, is `executed`
+             *     without `exitCode` and with `error`.
              */
             200: {
                 headers: {
