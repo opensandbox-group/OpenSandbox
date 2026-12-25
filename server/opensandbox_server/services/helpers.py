@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 from contextvars import copy_context
 from datetime import datetime, timezone
-from decimal import ROUND_CEILING, Decimal, localcontext
+from decimal import ROUND_CEILING, Decimal, DecimalException, localcontext
 from functools import partial
 import inspect
 import logging
@@ -127,11 +127,13 @@ def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
     if not value:
         return None
     cpu_str = value.strip().lower()
+    is_millicpu = cpu_str.endswith("m")
+    amount = cpu_str[:-1] if is_millicpu else cpu_str
     try:
-        if cpu_str.endswith("m"):
-            cpus = float(cpu_str[:-1]) / 1000
-        else:
-            cpus = float(cpu_str)
+        # Retain the accepted input grammar and positivity checks of float.
+        cpus = float(amount)
+        if is_millicpu:
+            cpus /= 1000
     except ValueError:
         logger.warning(f"Invalid CPU limit format '{value}'; ignoring.")
         return None
@@ -141,15 +143,21 @@ def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
     if cpus <= 0:
         logger.warning(f"CPU limit must be positive. Got '{value}'. Ignoring.")
         return None
-    nano_cpus = cpus * 1_000_000_000
-    if not math.isfinite(nano_cpus):
-        logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
+    try:
+        quantity = Decimal(amount)
+        sign, digits, exponent = quantity.as_tuple()
+        if not isinstance(exponent, int):
+            return None
+        # Scaling the exponent directly is exact, even with a small Decimal
+        # context precision. Check the bound before converting to an int.
+        nano_cpus = Decimal((sign, digits, exponent + (6 if is_millicpu else 9)))
+        if nano_cpus >= (1 << 63):
+            logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
+            return None
+        return int(nano_cpus)
+    except (DecimalException, ValueError):
+        logger.warning(f"Invalid CPU limit format '{value}'; ignoring.")
         return None
-    nano_cpus = int(nano_cpus)
-    if nano_cpus > (1 << 63) - 1:
-        logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
-        return None
-    return nano_cpus
 
 
 def parse_gpu_request(value: Optional[str]) -> Optional[int]:
