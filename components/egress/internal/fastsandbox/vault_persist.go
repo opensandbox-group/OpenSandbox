@@ -585,7 +585,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
 			} else if openMeta.Sealed {
-				log.Infof("subject %s: vault reloaded from sealed file (kid=%s, version %d, revision %d, incarnation %s)", subj, openMeta.Kid, vf.Version, vf.Revision, vf.Incarnation)
+				log.Infof("subject %s: vault reloaded from file (sealed, kid=%s, version %d, revision %d, incarnation %s)", subj, openMeta.Kid, vf.Version, vf.Revision, vf.Incarnation)
 			} else {
 				log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
 			}
