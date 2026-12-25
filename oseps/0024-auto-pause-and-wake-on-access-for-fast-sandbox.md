@@ -127,7 +127,7 @@ sequenceDiagram
         IG-->>S: probe response
         alt active = true
             S--)R: SET activity:{id} = now_ms (a busy answer IS activity)
-            Note over S: candidate dropped for this sweep;<br/>clock reset → probed again at next idle window
+            Note over S: candidate dropped for this sweep#59;<br/>clock reset → probed again at next idle window
         else active = false or probe failed
             Note over S: failed/timeout → no record, drop for this sweep
         end

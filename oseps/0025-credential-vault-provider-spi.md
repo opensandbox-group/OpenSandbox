@@ -464,7 +464,7 @@ sequenceDiagram
 
     Note over Srv,Egr: Create/resume time only — no runtime server↔egress channel.<br/>Egress loads signing.key and kid from read-only 0400 files (never env).
 
-    Note over Egr: Lazy-mint ES512 JWT per (subject, aud) on first TCP resolve;<br/>refresh in background at 12m (80% of 15m TTL); evict on subject teardown.
+    Note over Egr: Lazy-mint ES512 JWT per (subject, aud) on first TCP resolve#59;<br/>refresh in background at 12m (80% of 15m TTL)#59; evict on subject teardown.
 
     Egr->>Res: POST /resolve<br/>OpenSandbox-Egress-Credential: ES512 JWT
     Res->>SDK: check header (alg=ES512, valid kid, no extra params)
@@ -479,7 +479,7 @@ sequenceDiagram
 
     alt invalid / expired / scope-mismatched credential
         Res--xEgr: 401
-        Note over Egr: log caller_auth_rejected; fail closed (407 or kill)
+        Note over Egr: log caller_auth_rejected#59; fail closed (407 or kill)
     end
 ```
 
