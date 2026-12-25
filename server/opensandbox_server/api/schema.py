@@ -1219,7 +1219,7 @@ class CreateSandboxRequest(BaseModel):
             "Optional outbound network policy. Shape matches the egress sidecar /policy endpoint. "
             "Empty/omitted means allow-all until updated. Not supported together with "
             "extensions.poolRef because pooled pods are pre-created. On fsb, not "
-            "supported with a full snapshot restore, which keeps the recorded policy; "
+            "supported with a snapshot restore, which keeps the recorded policy; "
             "credentialProxy.enabled requires this field, so it is rejected there too."
         ),
     )

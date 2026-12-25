@@ -1936,7 +1936,7 @@ export interface components {
              *     Not supported together with `extensions.poolRef`; pooled pods are
              *     pre-created, so the server rejects this combination instead of
              *     silently ignoring the requested policy.
-             *     On Fsb, a full snapshot restore keeps the policy recorded in the
+             *     On Fsb, a snapshot restore keeps the policy recorded in the
              *     snapshot, so the server rejects this field together with that
              *     restore; use the networkpolicy endpoints afterwards.
              *     `credentialProxy.enabled` requires `networkPolicy`, so it cannot be

@@ -249,11 +249,11 @@ def map_create_request(
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
 
     if request.snapshot_id:
-        # A full restore keeps the policy recorded in the snapshot, so a
-        # requested one would be dropped without the caller knowing.
-        if request.network_policy is not None and not request._resolved_rootfs_only:
+        # Full and rootfsOnly snapshots both carry the recorded policy, which
+        # wins over a requested one without the caller knowing.
+        if request.network_policy is not None:
             reason = (
-                "is not supported with a full snapshot restore on fsb; the restored sandbox "
+                "is not supported with a snapshot restore on fsb; the restored sandbox "
                 "keeps the recorded policy, change it through the networkpolicy endpoints"
             )
             if request.credential_proxy and request.credential_proxy.enabled:
