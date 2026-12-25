@@ -111,6 +111,13 @@ type Hook struct {
 	Sequence uint64 `json:"sequence"`
 }
 
+// SnapshotTransfer scopes (OSEP-0040): distinguish pause checkpoints
+// (bound to sandbox.uid) from reusable templates (pool-keyring scoped).
+const (
+	SnapshotScopeCheckpoint = "checkpoint"
+	SnapshotScopeTemplate   = "template"
+)
+
 // SnapshotTransfer names the driver-provided staging file for one subject's
 // state snapshot (vault / recorded policy): the export target, or the bundle
 // source at restore.
@@ -123,12 +130,51 @@ type SnapshotTransfer struct {
 	// (the template flow: the source stays live and the clone adopts the
 	// carried state at its first registration).
 	Seal *bool `json:"seal,omitempty"`
+	// Scope explicitly declares the transfer security domain ("checkpoint"
+	// or "template") when the Fastlet observes ScopedStateTransfer=true.
+	Scope string `json:"scope,omitempty"`
 }
 
 // Sealed reports the export semantics: nil means the checkpoint default
 // (sealed).
 func (t *SnapshotTransfer) Sealed() bool {
 	return t.Seal == nil || *t.Seal
+}
+
+// EffectiveExportScope returns the authoritative export scope: the explicit
+// wire Scope when provided, or inferred from Sealed() for legacy Fastlet
+// compatibility (sealed -> checkpoint, seal-free -> template).
+func (t *SnapshotTransfer) EffectiveExportScope() string {
+	if t == nil {
+		return SnapshotScopeCheckpoint
+	}
+	if t.Scope != "" {
+		return t.Scope
+	}
+	if t.Sealed() {
+		return SnapshotScopeCheckpoint
+	}
+	return SnapshotScopeTemplate
+}
+
+func (t *SnapshotTransfer) validateScope(op Operation) error {
+	if t.Scope == "" {
+		return nil
+	}
+	switch t.Scope {
+	case SnapshotScopeCheckpoint, SnapshotScopeTemplate:
+	default:
+		return fmt.Errorf("unsupported snapshot scope %q (want %q or %q)", t.Scope, SnapshotScopeCheckpoint, SnapshotScopeTemplate)
+	}
+	if op == OperationVaultExport || op == OperationPolicyExport {
+		if t.Scope == SnapshotScopeTemplate && t.Sealed() {
+			return fmt.Errorf("snapshot scope %q on %s requires seal=false", t.Scope, op)
+		}
+		if t.Scope == SnapshotScopeCheckpoint && !t.Sealed() {
+			return fmt.Errorf("snapshot scope %q on %s requires sealed export", t.Scope, op)
+		}
+	}
+	return nil
 }
 
 // validatePath enforces the Pod-local absolute-path contract at parse time,
@@ -242,6 +288,9 @@ func (e *Envelope) Validate() error {
 		if err := e.Snapshot.validatePath(); err != nil {
 			return err
 		}
+		if err := e.Snapshot.validateScope(e.Operation); err != nil {
+			return err
+		}
 	default:
 		return fmt.Errorf("unknown operation %q", e.Operation)
 	}
@@ -324,4 +373,20 @@ type StatusResponse struct {
 	// snapshots then export nothing (handlers that always seal are never
 	// asked) — rolling upgrades are safe in both directions.
 	TemplateStateExport bool `json:"templateStateExport,omitempty"`
+	// ScopedStateTransfer reports that this Handler understands
+	// SnapshotTransfer.Scope ("checkpoint" | "template") on state transfer
+	// envelopes (OSEP-0040).
+	ScopedStateTransfer bool `json:"scopedStateTransfer,omitempty"`
+	// VaultSealed reports that a vault encryption keyring is configured and
+	// local/exported vault files are AEAD-sealed (OSEP-0040).
+	VaultSealed bool `json:"vaultSealed,omitempty"`
+	// VaultActiveKid is the non-sensitive active key ID used for new vault
+	// seals (empty when VaultSealed is false).
+	VaultActiveKid string `json:"vaultActiveKid,omitempty"`
+	// VaultKeyIDs lists all loaded non-sensitive decrypt key IDs in sorted
+	// order so rotation runbooks can verify pool-wide key distribution.
+	VaultKeyIDs []string `json:"vaultKeyIds,omitempty"`
+	// VaultKeyringReloadError surfaces the latest hot-reload error when a live
+	// Secret update failed validation (last-known-good keyring stays active).
+	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`
 }
