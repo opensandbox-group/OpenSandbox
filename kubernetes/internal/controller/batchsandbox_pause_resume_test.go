@@ -855,6 +855,9 @@ func TestHandlePause_PoolModeDoesNotRequirePoolCR(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "pool",
+			},
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}},
@@ -1757,6 +1760,9 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "pool",
+			},
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}},
@@ -3371,6 +3377,9 @@ func TestCompletePause_PooledSandboxDoesNotDeleteSourcePod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod-1",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
@@ -3435,6 +3444,9 @@ func TestCompletePause_PooledSandboxAcknowledgesSpecPatchGeneration(t *testing.T
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod-1",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
@@ -3510,6 +3522,9 @@ func TestCompletePause_DoesNotAcknowledgeQueuedResumeGeneration(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod-1",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),

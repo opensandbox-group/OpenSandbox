@@ -167,7 +167,7 @@ func TestFindPodForSandbox_PooledSkipsReleasedAndTerminatingPods(t *testing.T) {
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 		},
 		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "pod-active", Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: "pod-active", Namespace: "default", Labels: map[string]string{labelPoolName: "test-pool"}},
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 		},
 	}
@@ -1469,6 +1469,12 @@ func TestPooledLongPoolNameMatchingAcrossPauseEvictAndSnapshot(t *testing.T) {
 			labelVal:  poolNameLabelValue(pool64, ownerUID),
 			wantMatch: false,
 		},
+		{
+			name:      "missing pool-name label (unrelated same-name pod)",
+			poolRef:   "test-pool",
+			labelVal:  "",
+			wantMatch: false,
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1479,15 +1485,15 @@ func TestPooledLongPoolNameMatchingAcrossPauseEvictAndSnapshot(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "pool-pod-1",
 					Namespace: "default",
-					Labels: map[string]string{
-						labelPoolName: tc.labelVal,
-					},
 				},
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}}},
 				Status: corev1.PodStatus{
 					Phase:      corev1.PodRunning,
 					Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
 				},
+			}
+			if tc.labelVal != "" {
+				basePod.Labels = map[string]string{labelPoolName: tc.labelVal}
 			}
 			if tc.ownerRef != nil {
 				basePod.OwnerReferences = []metav1.OwnerReference{*tc.ownerRef}
@@ -1575,7 +1581,7 @@ func TestPooledLongPoolNameMatchingAcrossPauseEvictAndSnapshot(t *testing.T) {
 					assert.Empty(t, updatedBS.Spec.PoolRef)
 					assert.NotContains(t, updatedBS.Annotations, annoAllocStatusKey)
 				} else {
-					require.Error(t, err)
+					require.ErrorIs(t, err, errNoActivePoolPodsForPause)
 					assert.Equal(t, tc.poolRef, updatedBS.Spec.PoolRef)
 				}
 			})
@@ -1658,4 +1664,79 @@ func TestSyncPauseOrClear_NoActivePoolPodPreservesQueuedResume(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Equal(t, sandboxv1alpha1.ConditionTrue, cond.Status)
 	assert.Equal(t, "PodNotFound", cond.Reason)
+}
+
+func TestSyncPauseOrClear_UnlabelledSameNamePodTransitionsToFailed(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+	unrelatedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-1",
+			Namespace: "default",
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "unrelated:latest"}}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "sbx-unlabelled-pod",
+			Namespace:  "default",
+			Generation: 2,
+			UID:        "sbx-unlabelled-uid",
+			Annotations: map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-1"],"poolRef":"test-pool","generation":2}`,
+			},
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(true),
+			PoolRef:  "test-pool",
+			Replicas: ptr.To(int32(1)),
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+			PauseObservedGeneration: 2,
+		},
+	}
+	snap := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      internalPauseSnapshotName(bs.Name),
+			Namespace: "default",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase: sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+		},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}, &sandboxv1alpha1.SandboxSnapshot{}).
+		WithObjects(unrelatedPod, bs, snap).
+		Build()
+
+	r := &BatchSandboxReconciler{
+		Client:              c,
+		APIReader:           c,
+		Scheme:              scheme,
+		Recorder:            record.NewFakeRecorder(10),
+		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+	}
+
+	res, err := r.syncPauseOrClear(context.Background(), bs)
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, res)
+
+	updatedBS := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: bs.Name}, updatedBS))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updatedBS.Status.Phase)
+	assert.Equal(t, "test-pool", updatedBS.Spec.PoolRef)
+
+	updatedPod := &corev1.Pod{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, updatedPod))
+	_, hasEvict := updatedPod.Labels[eviction.LabelEvict]
+	assert.False(t, hasEvict, "unrelated pod without pool-name label must not be marked for eviction")
 }

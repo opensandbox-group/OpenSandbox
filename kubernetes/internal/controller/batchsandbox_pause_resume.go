@@ -602,8 +602,8 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 					}
 					return err
 				}
-				if podPool, ok := podMatchesPoolRef(pod, latestBS.Spec.PoolRef); !ok {
-					return fmt.Errorf("pod %s/%s belongs to pool %q (label %q), expected %q", pod.Namespace, pod.Name, podPool, pod.Labels[labelPoolName], latestBS.Spec.PoolRef)
+				if _, ok := podMatchesPoolRef(pod, latestBS.Spec.PoolRef); !ok {
+					continue
 				}
 				activePods = append(activePods, pod)
 			}
@@ -1202,9 +1202,9 @@ func (r *BatchSandboxReconciler) setCondition(
 }
 
 func podMatchesPoolRef(pod *corev1.Pod, expectedPoolRef string) (string, bool) {
-	if pod.Labels[labelPoolName] == "" {
-		return "", true
+	if expectedPoolRef == "" {
+		return "", false
 	}
 	resolved := poolNameForPod(pod)
-	return resolved, resolved == expectedPoolRef
+	return resolved, resolved != "" && resolved == expectedPoolRef
 }

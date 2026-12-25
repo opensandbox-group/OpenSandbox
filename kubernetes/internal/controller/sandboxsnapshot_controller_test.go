@@ -601,6 +601,9 @@ func TestSnapshotSourceLookup(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace},
 				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
 			}
+			if tc.name == "allocated" {
+				pod.Labels = map[string]string{labelPoolName: "pool"}
+			}
 			require.NoError(t, live.Create(ctx, pod))
 			pod.Status.Phase = corev1.PodRunning
 			require.NoError(t, live.Status().Update(ctx, pod))
@@ -917,6 +920,9 @@ func TestSandboxSnapshotHandlePending_UsesSourcePodContainersWhenTemplateMissing
 			Name:      "pool-pod",
 			Namespace: "default",
 			UID:       types.UID("pool-pod-uid"),
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "node-a",
