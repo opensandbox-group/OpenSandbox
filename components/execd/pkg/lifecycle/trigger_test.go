@@ -217,6 +217,27 @@ func TestRunHookReportedKeepsLoggingABackgroundWriter(t *testing.T) {
 	assert.Empty(t, readLog(t, stderr))
 }
 
+// A log stream that stops draining must not hold the response back once the
+// hook is gone: the reader blocks on the log, the tail stays available.
+func TestRunHookReportedReturnsWhenTheLogStreamStalls(t *testing.T) {
+	stalledRead, stalledWrite, err := os.Pipe()
+	require.NoError(t, err)
+	// Closing the read end releases the reader that is blocked on the log.
+	t.Cleanup(func() { _ = stalledRead.Close(); _ = stalledWrite.Close() })
+	stderr := logFile(t)
+	started := time.Now()
+
+	result := runHookReported(context.Background(), Hook{
+		// More than the two pipes hold, so the reader ends up blocked on the log.
+		Command:        []string{"sh", "-c", "yes | head -c 262144; sleep 30"},
+		TimeoutSeconds: 1,
+	}, stalledWrite, stderr)
+
+	assert.False(t, result.Executed)
+	assert.Equal(t, ReasonHookTimeout, result.Reason)
+	assert.Less(t, time.Since(started), 20*time.Second, "the response waited for the log stream")
+}
+
 func TestRunHookReportedReportsTimeout(t *testing.T) {
 	started := time.Now()
 	result := RunHookReported(context.Background(), Hook{

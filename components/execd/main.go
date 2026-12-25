@@ -149,6 +149,10 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		log.Error("lifecycle: config: %v", err)
 		return 1
 	}
+	// The environment is cleared below. What it delivered stays known for a
+	// sandbox that is initialized later while the loaded config is a
+	// replacement for another one.
+	transportLifecycle, _ := lifecycle.TransportConfig()
 	lifecycle.ClearConfigEnv()
 
 	// Start the eBPF observation layer ([ebpf] enabled, OSEP-0018 §5).
@@ -256,6 +260,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		LaunchEntrypoint:        entryLauncher(startInitEntrypoint),
 		EntrypointArgs:          flag.Args(),
 		TemplateLifecycle:       lifecycleConfig,
+		TransportLifecycle:      transportLifecycle,
 		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
 		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
 		TriggerResourceSnapshot: resources.TriggerSample,

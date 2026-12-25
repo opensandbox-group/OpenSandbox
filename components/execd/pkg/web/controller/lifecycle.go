@@ -56,14 +56,14 @@ func LifecycleRunHandler(ctx *gin.Context) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "event must be prePause or postResume")
 		return
 	}
-	hook, ok := manager.LifecycleConfig().HookFor(req.Event)
+	hook, runCtx, ok := manager.TriggerHook(req.Event)
 	if !ok {
 		c.RespondSuccess(lifecycle.RunResult{Reason: lifecycle.ReasonNotConfigured})
 		return
 	}
 
 	log.Info("lifecycle: %s hook started", req.Event)
-	result := lifecycle.RunHookReported(manager.HookRunContext(), hook)
+	result := lifecycle.RunHookReported(runCtx, hook)
 	switch {
 	case result.Reason == lifecycle.ReasonHookTimeout:
 		log.Warn("lifecycle: %s hook timed out duration=%dms", req.Event, result.DurationMs)
