@@ -265,7 +265,8 @@ def register_tools(
             ready_timeout_seconds: Max time to wait for readiness checks.
             health_check_polling_interval_ms: Interval between health checks in ms.
             skip_health_check: If True, return before readiness checks complete.
-            env: Environment variables for image or snapshot creation.
+            env: Environment variables for image or snapshot creation. The
+                minimum supported Python SDK lacks template env overrides.
             metadata: Custom metadata for the sandbox (string map).
             resource: Resource limits (cpu/memory/etc.) as string map. Templates
                 define their own limits. For snapshot restores, provide limits if
@@ -299,21 +300,29 @@ def register_tools(
             await ctx.report_progress(progress=0.1, total=1.0, message="Validating input")
         if sum(source is not None for source in (image, template_id, snapshot_id)) != 1:
             raise ToolError("Provide exactly one of image, template_id, or snapshot_id")
-        if template_id is not None and not template_id.strip():
-            raise ToolError("template_id cannot be blank")
-        if snapshot_id is not None and not snapshot_id.strip():
-            raise ToolError("snapshot_id cannot be blank")
+        if image is not None and not image.strip():
+            raise ToolError("image cannot be blank")
         if image is None:
-            if auth_username is not None or auth_password is not None:
+            if auth_username or auth_password:
                 raise ToolError("auth_username and auth_password require image")
-            if entrypoint is not None:
+            if entrypoint:
                 raise ToolError("entrypoint requires image")
         if template_id is not None:
-            if resource is not None:
+            template_id = template_id.strip()
+            if not template_id:
+                raise ToolError("template_id cannot be blank")
+            if resource:
                 raise ToolError("resource cannot be provided with template_id")
-            if env is not None:
-                raise ToolError("env cannot be provided with template_id")
+            if env:
+                raise ToolError(
+                    "env cannot be provided with template_id in MCP because Python SDK "
+                    "1.3.1 lacks template env support. Use a Python SDK with template env "
+                    "support and enable runtime-init to set template environment variables."
+                )
         elif snapshot_id is not None:
+            snapshot_id = snapshot_id.strip()
+            if not snapshot_id:
+                raise ToolError("snapshot_id cannot be blank")
             resource = resource or None
         image_auth = None
         if auth_username or auth_password:
@@ -360,7 +369,7 @@ def register_tools(
                 resource=resource,
                 network_policy=network_policy,
                 extensions=extensions,
-                entrypoint=entrypoint,
+                entrypoint=entrypoint if image is not None else None,
                 health_check_polling_interval=polling_interval,
                 skip_health_check=skip_health_check,
                 connection_config=connection_config,

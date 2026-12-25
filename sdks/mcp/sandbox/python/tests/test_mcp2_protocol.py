@@ -184,8 +184,20 @@ async def test_mcp2_tool_call_round_trips_structured_output(
             },
         ),
         ({"template_id": "tpl-1"}, "tpl-1", {}),
+        ({"template_id": "tpl-1", "env": {}}, "tpl-1", {}),
+        ({"template_id": "tpl-1", "resource": {}}, "tpl-1", {}),
         (
-            {"snapshot_id": "snap-1"},
+            {
+                "template_id": " tpl-1 ",
+                "auth_username": "",
+                "auth_password": "",
+                "entrypoint": [],
+            },
+            "tpl-1",
+            {},
+        ),
+        (
+            {"snapshot_id": " snap-1 ", "entrypoint": []},
             None,
             {
                 "snapshot_id": "snap-1",
@@ -218,7 +230,16 @@ async def test_mcp2_tool_call_round_trips_structured_output(
             },
         ),
     ],
-    ids=["image", "template", "snapshot-inherited", "snapshot-empty", "snapshot-explicit"],
+    ids=[
+        "image",
+        "template",
+        "template-empty-env",
+        "template-empty-resource",
+        "template-empty-image-options",
+        "snapshot-inherited",
+        "snapshot-empty",
+        "snapshot-explicit",
+    ],
 )
 async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
     monkeypatch: pytest.MonkeyPatch,
@@ -281,6 +302,7 @@ async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
             {"template_id": "tpl-1", "snapshot_id": "snap-1"},
             "Provide exactly one of image, template_id, or snapshot_id",
         ),
+        ({"image": " "}, "image cannot be blank"),
         ({"template_id": " "}, "template_id cannot be blank"),
         ({"snapshot_id": " "}, "snapshot_id cannot be blank"),
         (
