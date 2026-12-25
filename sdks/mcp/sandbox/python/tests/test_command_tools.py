@@ -238,8 +238,8 @@ async def test_run_forwards_timeout_seconds(server) -> None:
     assert sandbox.commands.run_opts[1].timeout is None
 
 
-@pytest.mark.parametrize("timeout_seconds", [0, -5])
-async def test_run_rejects_non_positive_timeout(server, timeout_seconds) -> None:
+@pytest.mark.parametrize("timeout_seconds", [0, -5, 1e-7, 0.0005])
+async def test_run_rejects_sub_millisecond_timeout(server, timeout_seconds) -> None:
     fake, _, sandbox = server
 
     with pytest.raises(ToolError, match="timeout_seconds"):

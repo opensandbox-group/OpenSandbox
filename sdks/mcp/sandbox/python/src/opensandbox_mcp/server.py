@@ -599,8 +599,8 @@ def register_tools(
             command: Shell command to execute (supports pipes/redirects).
             background: If True, run asynchronously and return immediately.
             working_directory: Working directory for the command.
-            timeout_seconds: Maximum run time; the server terminates the command
-                when it is reached. Omit for no limit.
+            timeout_seconds: Maximum run time in seconds (at least 0.001); the
+                server terminates the command when it is reached. Omit for no limit.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
@@ -610,8 +610,9 @@ def register_tools(
         Example:
             result = await command_run("sbx_123", "ls -la", working_directory="/")
         """
-        if timeout_seconds is not None and not timeout_seconds > 0:
-            raise ToolError("timeout_seconds must be greater than 0")
+        # execd counts the timeout in whole milliseconds and treats 0 as no limit.
+        if timeout_seconds is not None and not timeout_seconds >= 0.001:
+            raise ToolError("timeout_seconds must be at least 0.001")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
