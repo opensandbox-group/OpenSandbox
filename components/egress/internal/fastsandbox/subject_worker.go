@@ -256,32 +256,44 @@ func (s *fastSandboxPolicyServer) publishSubjectProcess(client *revision.Subject
 	d.installFailed = make(map[subject.Subject]bool)
 	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner
 	d.degraded = make(map[string]bool)
-	subjects := make([]subject.Subject, 0, len(d.fences))
-	for subj := range d.fences {
-		subjects = append(subjects, subj)
+	type replaySubject struct {
+		subj     subject.Subject
+		mirrored bool
+		install  bool
 	}
-	// The registry can outgrow the snapshot mirror. On overflow, replay
-	// mirrored subjects first so a registration without a snapshot cannot
-	// take a serving subject's slot in the replacement child.
+	subjects := make([]replaySubject, 0, len(d.fences))
+	for subj := range d.fences {
+		mirrored := d.snapshots[subj] != nil
+		subjects = append(subjects, replaySubject{
+			subj:     subj,
+			mirrored: mirrored,
+			install:  mirrored && s.subjectVaultAuthoritativeLocked(subj),
+		})
+	}
+	// Give scarce slots to subjects we can install now. A retained snapshot
+	// can be installed after Vault recovery, so keep it ahead of bare registrations.
 	oversubscribed := len(subjects) > handoff.MaxSubjects
 	sort.Slice(subjects, func(i, j int) bool {
 		a, b := subjects[i], subjects[j]
 		if oversubscribed {
-			hasA, hasB := d.snapshots[a] != nil, d.snapshots[b] != nil
-			if hasA != hasB {
-				return hasA
+			if a.install != b.install {
+				return a.install
+			}
+			if a.mirrored != b.mirrored {
+				return a.mirrored
 			}
 		}
-		return a < b
+		return a.subj < b.subj
 	})
-	for _, subj := range subjects {
+	for _, item := range subjects {
+		subj := item.subj
 		prior := d.queue.fifo.Back()
 		s.recordSubjectIntentLocked(subj, d.fences[subj], false)
 		if entry := d.queue.fifo.Back(); entry != nil && entry != prior {
 			entry.Value.(*fastSandboxSubjectIntent).replay = true
 		}
-		if snapshot := d.snapshots[subj]; snapshot != nil && s.subjectVaultAuthoritativeLocked(subj) {
-			d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: d.fences[subj], target: mustSubjectTarget(subj, d.fences[subj]), epoch: d.current, snapshot: snapshot, registration: d.registrations[subj], replay: true})
+		if item.install {
+			d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: d.fences[subj], target: mustSubjectTarget(subj, d.fences[subj]), epoch: d.current, snapshot: d.snapshots[subj], registration: d.registrations[subj], replay: true})
 		}
 	}
 	d.signal()

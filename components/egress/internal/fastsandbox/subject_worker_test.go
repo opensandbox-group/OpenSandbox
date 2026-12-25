@@ -1650,6 +1650,41 @@ func TestFastSandboxSubjectReplayAtCapacity(t *testing.T) {
 	waitReadiness(t, s, "overflow", "r2", "a2")
 }
 
+func TestFastSandboxSubjectReplayAtCapacityWithRetainedSnapshot(t *testing.T) {
+	s, _, _, _, configs := snapshotDrainHarness(t)
+	first := (*configs)[0].SubjectRevisionIPC
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	snap := latestSubjectSnapshot(t, s, testUID)
+
+	// The earlier UID keeps its last snapshot when its Vault loses authority.
+	const uid = "suspended"
+	require.Equal(t, 200, doAction(t, s, bindBody(t, uid, "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
+	require.Equal(t, 201, doVault(t, s, http.MethodPost, uid, vaultCredential(), "").Code)
+	target := lifecycleTarget(t, uid, "r2", "a2")
+	retained := latestSubjectSnapshot(t, s, uid)
+	waitSubjectInstalled(t, first, target, retained)
+	subj := subject.FromSandboxUID(uid)
+	s.mu.Lock()
+	entry := s.vaults[subj]
+	entry.vaultStateUnknown = true
+	s.setSubjectVaultEntryLocked(subj, entry)
+	s.mu.Unlock()
+	waitLifecycleIdle(t, s, first, 3)
+	require.Same(t, retained, latestSubjectSnapshot(t, s, uid))
+
+	// Only the authoritative snapshot can use the replacement child's one slot.
+	o := subjectTestOwner(t)
+	child, second := launchSingleSlotSubjectAddon(t, o)
+	s.publishSubjectClient(o.sessions[child].client, o.sessions[child].handoff)
+	waitLifecycleIdle(t, s, second, 2)
+	active := waitSubjectInstalled(t, second, lifecycleTarget(t, testUID, testFenceR, testFenceA), snap)
+	require.Equal(t, second.ControlGeneration, active.ControlGeneration)
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	waitSubjectKnown(t, second, target, false)
+	requireReadinessBlocked(t, s, uid, "r2", "a2")
+}
+
 func TestFastSandboxSubjectSnapshotQueuedCapacityRecovery(t *testing.T) {
 	s, _, _ := fastSandboxTestServer(t)
 	_, h := launchSingleSlotSubjectAddon(t, subjectTestOwner(t))
