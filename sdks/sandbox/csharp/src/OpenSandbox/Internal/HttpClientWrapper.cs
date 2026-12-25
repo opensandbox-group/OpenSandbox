@@ -588,8 +588,9 @@ internal sealed class HttpClientWrapper
     /// exhaustion throws <see cref="SandboxWakeTimeoutException"/> while the
     /// server-side resume continues in the background. Every other response —
     /// including a bare 503 — is returned untouched. That also holds for a
-    /// marked answer received after a redirect: the marker only covers the
-    /// last hop, and an earlier one may already have run the request.
+    /// marked answer received after a redirect, for every method including
+    /// GET and HEAD: the marker only covers the last hop, and an earlier one
+    /// may already have run the request.
     /// <paramref name="sender"/>
     /// selects the transport per attempt: the shared client by default, or
     /// <see cref="SendTransferAsync"/> so downloads are not capped by the
@@ -613,12 +614,11 @@ internal sealed class HttpClientWrapper
         while (true)
         {
             using var request = requestFactory();
-            var requestUri = request.RequestUri;
             var response = await sender(request, cancellationToken).ConfigureAwait(false);
-            // ProtectedRedirectHandler follows a redirect by retargeting the same request,
-            // so a final URI other than the one the request was built with means a redirect.
-            var finalUri = response.RequestMessage?.RequestUri ?? request.RequestUri;
-            if (!IsWakeTimeoutResponse(response) || finalUri != requestUri)
+            // ProtectedRedirectHandler follows a redirect by retargeting the same request and
+            // marks it. Comparing URIs would miss a redirect that ends on a URI equal to the
+            // one the request was built with.
+            if (!IsWakeTimeoutResponse(response) || ProtectedRedirectHandler.WasRedirected(request))
             {
                 return response;
             }

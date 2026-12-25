@@ -234,6 +234,52 @@ public class WakeRetryTests
     }
 
     [Fact]
+    public async Task Marked503IsNotRetriedWhenARedirectEndsOnAnEqualUri()
+    {
+        // The redirect only changes the case of the host, so the final URI equals the one the
+        // request was built with although another hop received the request.
+        var handler = new ScriptedHandler();
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new UriBuilder(request.RequestUri!) { Host = "LOCALHOST" }.Uri },
+        });
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(new ProtectedRedirectHandler(handler)), "http://localhost:8080/v1");
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        handler.Requests.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Marked503IsNotRetriedWhenARedirectChainReturnsToTheRequestUri()
+    {
+        var handler = new ScriptedHandler();
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new Uri(request.RequestUri!, "/v1/wake-target") },
+        });
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new Uri(request.RequestUri!, "/v1/sandboxes") },
+        });
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(new ProtectedRedirectHandler(handler)), "http://localhost:8080/v1");
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        handler.Requests.Should().HaveCount(3);
+    }
+
+    [Fact]
     public async Task DisabledPolicyReturnsMarked503Untouched()
     {
         var handler = new ScriptedHandler();
