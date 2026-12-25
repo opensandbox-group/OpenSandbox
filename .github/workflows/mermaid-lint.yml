@@ -1,0 +1,26 @@
+name: Mermaid Lint
+
+on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '**/*.md'
+      - '.github/workflows/mermaid-lint.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mermaid-lint:
+    name: Verify Mermaid diagrams parse
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Lint Mermaid diagrams
+        uses: jasonworden/mermaid-lint-action@2d000e1499185fc65d0f3cda77fd94b391367beb # v1.5.0
