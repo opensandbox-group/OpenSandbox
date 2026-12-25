@@ -36,7 +36,7 @@ import type {
   WriteEntry,
 } from "../models/filesystem.js";
 import { replaceItemsByPath } from "./replaceItems.js";
-import { toUploadBytes } from "./uploadChunk.js";
+import { encodeUtf8, toUploadBytes } from "./uploadChunk.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 import { readFilesystemEvents } from "./filesystemWatch.js";
@@ -139,10 +139,6 @@ function toReadableStream(
 function basename(p: string): string {
   const parts = p.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "file";
-}
-
-function encodeUtf8(s: string): Uint8Array {
-  return new TextEncoder().encode(s);
 }
 
 // `filename` is a quoted-string header parameter, so a backslash, a quote or a

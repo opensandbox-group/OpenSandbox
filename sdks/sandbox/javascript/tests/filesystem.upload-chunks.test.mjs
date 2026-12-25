@@ -90,6 +90,24 @@ async function* reusedArrayBuffer() {
   yield view.fill(66).buffer;
 }
 
+function reusedArrayBufferStream() {
+  const chunks = reusedArrayBuffer();
+  return new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await chunks.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+  }, { highWaterMark: 0 });
+}
+
+async function* otherViews() {
+  const { buffer } = new Uint8Array([0, 65, 65, 66, 66, 0]);
+  yield new DataView(buffer, 1, 1);
+  yield new Uint8ClampedArray(buffer, 2, 1);
+  yield new Uint16Array(buffer.slice(3, 5));
+}
+
 async function* textChunks() {
   yield "héllo ";
   yield "w0rld\n";
@@ -114,6 +132,7 @@ for (const kind of ["browser", "isolated", "node"]) {
     ["Buffer subview", () => reuseBuffer(Buffer.alloc(4).subarray(1, 3))],
     ["ReadableStream", reusedReadableStream],
     ["ArrayBuffer", reusedArrayBuffer],
+    ["ArrayBuffer in a ReadableStream", reusedArrayBufferStream],
   ]) {
     test(`${kind} upload snapshots a reused ${name}`, async () => {
       const { upload, uploads } = await createUploader(kind);
@@ -137,12 +156,33 @@ for (const kind of ["browser", "isolated", "node"]) {
     });
   }
 
-  test(`${kind} upload copies a file opened with createReadStream(file, "utf8")`, async () => {
+  // This file has multibyte characters. With 1 byte at a time, they are split.
+  for (const highWaterMark of [undefined, 1]) {
+    test(`${kind} upload copies a file read as UTF-8 text (highWaterMark ${highWaterMark})`, async () => {
+      const { upload, uploads } = await createUploader(kind);
+      const file = new URL(import.meta.url);
+      await upload(createReadStream(file, { encoding: "utf8", highWaterMark }));
+      assert.ok(Buffer.from(uploads[0].bytes).equals(await readFile(file)));
+    });
+  }
+
+  test(`${kind} upload takes the bytes of other views`, async () => {
     const { upload, uploads } = await createUploader(kind);
-    const file = new URL(import.meta.url);
-    await upload(createReadStream(file, "utf8"));
-    assert.ok(Buffer.from(uploads[0].bytes).equals(await readFile(file)));
+    await upload(otherViews());
+    assert.deepEqual(uploads[0].bytes, new Uint8Array([65, 65, 66, 66]));
   });
+
+  for (const [type, chunk] of [["Blob", new Blob(["abc"])], ["Array", [65, 66]], ["Object", {}]]) {
+    test(`${kind} upload rejects a chunk of type ${type}`, async () => {
+      const { upload, uploads } = await createUploader(kind);
+      async function* source() {
+        yield new Uint8Array([65]);
+        yield chunk;
+      }
+      await assert.rejects(() => upload(source()), new RegExp(`stream chunk of type ${type}`));
+      assert.deepEqual(uploads, []);
+    });
+  }
 
   test(`${kind} upload preserves independent binary chunks and empty input`, async () => {
     const { upload, uploads } = await createUploader(kind);
