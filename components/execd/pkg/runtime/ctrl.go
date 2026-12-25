@@ -107,6 +107,8 @@ type commandKernel struct {
 	groupTracker *commandGroupTracker
 }
 
+// NewController captures the command output directory once, so execd must
+// parse its startup flags before constructing the controller.
 func NewController(baseURL, token string) *Controller {
 	return &Controller{
 		baseURL:   baseURL,

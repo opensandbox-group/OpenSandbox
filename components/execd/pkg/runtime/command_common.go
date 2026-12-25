@@ -245,14 +245,15 @@ func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
 func (c *Controller) cleanupOrphanedCommandOutputs(now time.Time) {
 	cutoff := now.Add(-commandOutputRetention)
 	protected := c.protectedCommandOutputPaths()
-	if err := ensurePrivateCommandOutputDir(c.commandOutputDir()); err != nil {
+	dir := c.commandOutputDir()
+	if err := ensurePrivateCommandOutputDir(dir); err != nil {
 		log.Warn("command output: skip private cleanup: %v", err)
 	} else {
-		cleanupStaleCommandOutputFiles(c.commandOutputDir(), cutoff, legacyCommandOutputPattern.MatchString, protected)
+		cleanupStaleCommandOutputFiles(dir, cutoff, legacyCommandOutputPattern.MatchString, protected)
 	}
-	// Only the default layout owns legacy output files in the workload's temp directory.
-	if c.outputDir == "" {
-		cleanupStaleCommandOutputFiles(os.TempDir(), cutoff, legacyCommandOutputPattern.MatchString, nil)
+	// An explicit default path still uses the layout that owns legacy files in the temp root.
+	if tmp := os.TempDir(); dir == filepath.Join(tmp, commandOutputDirName) {
+		cleanupStaleCommandOutputFiles(tmp, cutoff, legacyCommandOutputPattern.MatchString, nil)
 	}
 }
 

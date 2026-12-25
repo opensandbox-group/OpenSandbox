@@ -61,7 +61,9 @@ For every key, type, default, and validation rule, see the complete [server conf
 
 By default, `execd` captures foreground and background command output in `opensandbox-execd` under the system temporary directory. If a workload can fill or change permissions under `/tmp`, mount a separate writable filesystem at `/execd-output` inside each sandbox and set `EXECD_COMMAND_OUTPUT_DIR=/execd-output/private` in the sandbox environment before `execd` starts. This leaves the workload's `TMPDIR` unchanged. A different directory on the same filesystem still shares its free space and inodes.
 
-The `execd` flag `--command-output-dir` overrides the environment variable. Use an absolute path dedicated to one `execd` instance. On Unix, `execd` creates the directory with mode `0700` or requires an existing directory owned by its effective user with no group or other permissions. With this option set, expired output cleanup stays in the configured directory.
+The `execd` flag `--command-output-dir` overrides the environment variable. Use a writable absolute path dedicated to one `execd` instance. On Unix, `execd` creates missing parent directories with mode `0755` and the output directory with mode `0700`, subject to the process umask. An existing output directory must belong to the effective user of `execd` and grant no permissions to the group or others.
+
+With the default path, whether implicit or set explicitly, `execd` also cleans up expired logs that older versions wrote directly in the system temporary directory. If you choose a different path, cleanup stays in that directory.
 
 ## Sandbox Expiration
 
