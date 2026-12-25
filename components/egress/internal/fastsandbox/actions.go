@@ -96,11 +96,11 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		ScopedStateTransfer: true,
 	}
 	if kw := s.vaultKeyringWatcher(); kw != nil {
-		kr := kw.Current()
-		resp.VaultSealed = true
+		kr, reloadErr := kw.Snapshot()
+		resp.VaultSealed = s.vaultFiles != nil
 		resp.VaultActiveKid = kr.ActiveKid()
 		resp.VaultKeyIDs = kr.KeyIDs()
-		resp.VaultKeyringReloadError = kw.ReloadError()
+		resp.VaultKeyringReloadError = reloadErr
 	}
 	if s.mitmGate != nil {
 		resp.MitmCaFingerprint = s.mitmGate.CAFingerprint()

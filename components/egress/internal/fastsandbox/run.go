@@ -143,8 +143,13 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 		fastSandboxSrv.SetVaultKeyring(keyringWatcher)
 		keyringWatcher.Start(ctx, credentialvault.DefaultVaultKeyringReloadInterval)
 		kr := keyringWatcher.Current()
-		log.Infof("fast-sandbox vault at-rest encryption enabled from %s (activeKid=%s, keys=%d)",
-			cfg.FastSandbox.VaultKeyringFile, kr.ActiveKid(), len(kr.KeyIDs()))
+		if vaultDir == "" {
+			log.Warnf("fast-sandbox vault keyring loaded from %s (activeKid=%s, keys=%d), but %s is unset; vault persistence is disabled so at-rest sealing is inactive",
+				cfg.FastSandbox.VaultKeyringFile, kr.ActiveKid(), len(kr.KeyIDs()), constants.EnvEgressVaultDir)
+		} else {
+			log.Infof("fast-sandbox vault at-rest encryption enabled from %s (activeKid=%s, keys=%d)",
+				cfg.FastSandbox.VaultKeyringFile, kr.ActiveKid(), len(kr.KeyIDs()))
+		}
 	}
 
 	// A configured but unusable vault directory must fail startup rather than silently break acknowledged durability.

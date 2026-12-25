@@ -102,8 +102,11 @@ type fastSandboxPolicyServer struct {
 	// memory-only (the default, and the sidecar posture).
 	vaultFiles *vaultPersistence
 	// vaultKeyring holds the optional hot-reloading KEK keyring for OSEP-0040
-	// at-rest vault sealing; nil preserves Plaintext v1 behavior.
-	vaultKeyring *credentialvault.KeyringWatcher
+	// at-rest vault sealing; stored atomically so /healthz stays lock-free.
+	vaultKeyring atomic.Pointer[credentialvault.KeyringWatcher]
+	// vaultResealMu serializes background re-sealing of live local vault files
+	// when activeKid rotates. Never acquired inside s.mu or policyCommitMu.
+	vaultResealMu sync.Mutex
 	// vaultRecovery is the sticky recovery latch: non-nil freezes vault
 	// writes until the process restarts (first reason wins; reads are
 	// lock-free so healthz never contends).
@@ -447,7 +450,7 @@ type healthzResponse struct {
 // both; policy actions keep serving regardless. The vault recovery latch
 // reports 503 the same way.
 func (s *fastSandboxPolicyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	keyringReloadErr := s.vaultKeyringReloadError()
+	keyringReloadErr := s.vaultKeyringCachedReloadError()
 	if s.mitmGate != nil {
 		if reason, down := s.mitmGate.DownReason(); down {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
@@ -617,9 +620,8 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	}
 	s.mu.RLock()
 	vp := s.vaultFiles
-	kw := s.vaultKeyring
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, kw, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -840,6 +842,13 @@ type vaultEntry struct {
 	degraded          string
 	sealed            bool
 	vaultStateUnknown bool
+	// unknownKeyID is true when vaultStateUnknown was caused solely by
+	// ErrUnknownVaultKeyID (retired/missing decrypt key). Reads, writes, and
+	// active interception still fail closed (503) and the file stays preserved
+	// across restarts, while explicit DELETE /vault and lifecycle purges
+	// (REMOVE_BINDING, changed-fence rebind, stale-IP takeover) are permitted
+	// so retired keys never wedge sandbox teardown or IP-slot reuse.
+	unknownKeyID bool
 	// lazyVaultProbe limits retry-on-read to entries first created without a
 	// binding reload; ordinary reload failures still require SET_BINDING replay.
 	lazyVaultProbe bool
@@ -864,10 +873,9 @@ func (s *fastSandboxPolicyServer) vaultFor(subj subject.Subject) *credentialvaul
 		return nil
 	}
 	vp := s.vaultFiles
-	kw := s.vaultKeyring
 	s.mu.RUnlock()
 
-	probe := probeLazyVaultDiskState(vp, kw, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {

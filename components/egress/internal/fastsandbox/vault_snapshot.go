@@ -146,10 +146,9 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	existing, hasEntry := s.vaults[subj]
 	needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown)
 	vp := s.vaultFiles
-	kw := s.vaultKeyring
 	s.mu.RUnlock()
 	if needLazyProbe {
-		lazyProbe = probeLazyVaultDiskState(vp, kw, subj)
+		lazyProbe = probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 	}
 	s.mu.Lock()
 	if !s.fenceMatchesLocked(subj, fence) {
@@ -215,6 +214,24 @@ func (s *fastSandboxPolicyServer) exportSourceImage(subj subject.Subject, fence 
 	}
 	uid := vaultFileUID(subj)
 	vf, body, _, decErr := s.openVaultData(snap.Data(), credentialvault.VaultScopeLocal, uid)
+	if decErr != nil && errors.Is(decErr, credentialvault.ErrUnknownVaultKeyID) {
+		// If a long-lived sandbox's local file is still encrypted under a
+		// retired kid while its live in-memory Store is healthy for this exact
+		// fence, export from memory and seal under the active key.
+		if full, ok := s.liveVaultFullForExport(subj, fence); ok {
+			vf = credentialvault.VaultFile{
+				Version:      credentialvault.VaultFileVersion,
+				Incarnation:  fence.RuntimeInstanceID,
+				AttachmentID: fence.AttachmentID,
+				Revision:     full.Revision,
+			}
+			body = credentialvault.VaultFileBody{
+				Credentials: full.Credentials,
+				Bindings:    full.Bindings,
+			}
+			decErr = nil
+		}
+	}
 	if decErr != nil && isPreservedVaultFileError(decErr) {
 		return nil, nil, http.StatusConflict, fmt.Errorf("vault file cannot be exported: %v", decErr)
 	}
@@ -428,6 +445,23 @@ func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fen
 	s.recordSubjectSnapshotLocked(subj, fence)
 	s.mu.Unlock()
 	return nil
+}
+
+// liveVaultFullForExport returns the authoritative live vault revision from
+// memory when the subject has a healthy, non-degraded Store matching fence.
+func (s *fastSandboxPolicyServer) liveVaultFullForExport(subj subject.Subject, fence subject.Fencing) (credentialvault.FullRevision, bool) {
+	s.mu.RLock()
+	entry, ok := s.vaults[subj]
+	if !ok || entry.fence != fence || entry.store == nil || entry.degraded != "" || entry.vaultStateUnknown {
+		s.mu.RUnlock()
+		return credentialvault.FullRevision{}, false
+	}
+	full, err := entry.store.Full()
+	s.mu.RUnlock()
+	if err != nil {
+		return credentialvault.FullRevision{}, false
+	}
+	return full, true
 }
 
 // validateImportedVault runs the imported revision through the exact Reload

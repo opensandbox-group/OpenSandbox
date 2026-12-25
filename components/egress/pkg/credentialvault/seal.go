@@ -93,6 +93,21 @@ type OpenVaultMeta struct {
 	Scope  string
 }
 
+// IsSealedWith reports whether data is an opensandbox.vault.sealed.v1 envelope
+// claiming the given kid and scope without decrypting it (used to avoid
+// redundant local re-seals during live key rotation).
+func IsSealedWith(data []byte, kid, scope string) bool {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return false
+	}
+	var env SealedVaultEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return false
+	}
+	return env.Format == SealedVaultFormat && env.Alg == SealedVaultAlg && env.Kid == kid && env.Scope == scope
+}
+
 // SealVaultFile encodes a VaultFile v1 payload and seals it in memory using
 // AES-256-GCM envelope encryption under the keyring's active key.
 func SealVaultFile(incarnation, attachmentID string, revision int64, body VaultFileBody, keyring *Keyring, scope, sandboxUID string) ([]byte, error) {

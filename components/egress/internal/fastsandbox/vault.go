@@ -153,10 +153,9 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		existing, hasEntry := s.vaults[subj]
 		needLazyProbe := !hasEntry || existing.fence != fence || (existing.lazyVaultProbe && existing.vaultStateUnknown)
 		vp := s.vaultFiles
-		kw := s.vaultKeyring
 		s.mu.RUnlock()
 		if needLazyProbe {
-			lazyProbe = probeLazyVaultDiskState(vp, kw, subj)
+			lazyProbe = probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 		}
 		s.mu.Lock()
 		if s.subjectRebindingLocked(subj) {
@@ -200,7 +199,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 		degraded := false
 		if entry, ok := s.vaults[subj]; ok {
-			if entry.vaultStateUnknown {
+			if entry.vaultStateUnknown && !(r.Method == http.MethodDelete && entry.unknownKeyID) {
 				s.mu.Unlock()
 				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
 			}
@@ -525,9 +524,8 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 	}
 	s.mu.RLock()
 	vp := s.vaultFiles
-	kw := s.vaultKeyring
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, kw, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
