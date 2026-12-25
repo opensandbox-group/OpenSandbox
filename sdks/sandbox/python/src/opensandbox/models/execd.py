@@ -25,6 +25,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+# Matches maxScanLineBytes in components/execd/pkg/runtime/output_limits.go.
+_MAX_COMMAND_LINE_BYTES = 16 * 1024 * 1024
+
 
 class OutputMessage(BaseModel):
     """
@@ -117,25 +120,42 @@ class ExecutionLogs(BaseModel):
         self.stderr.append(message)
 
 
+def _is_command_line_split(previous: str, next_char: str) -> bool:
+    """Check whether the boundary matches execd's UTF-8 line splitting rule."""
+    limit = _MAX_COMMAND_LINE_BYTES
+    # Each UTF-8 character takes at most four bytes. Skip encoding short lines.
+    if not limit // 4 <= len(previous) <= limit:
+        return False
+    if "\n" in previous or "\r" in previous:
+        return False
+    # execd emits the longest prefix that fits without splitting a character.
+    try:
+        size = len(previous) if previous.isascii() else len(previous.encode("utf-8"))
+        return size <= limit < size + len(next_char.encode("utf-8"))
+    except UnicodeEncodeError:
+        return False
+
+
 def _format_output_messages(
     messages: list[OutputMessage], *, preserve_fragments: bool = False
 ) -> str:
     """Format command lines or code fragments, normalizing line endings for display."""
     parts: list[str] = []
-    last_char = ""
+    previous = ""
     for message in messages:
         text = message.text
         if (
             not preserve_fragments
             and text
-            and last_char
-            and last_char not in "\r\n"
+            and previous
+            and previous[-1] not in "\r\n"
             and text[0] not in "\r\n"
+            and not _is_command_line_split(previous, text[0])
         ):
             parts.append("\n")
         parts.append(text)
         if text:
-            last_char = text[-1]
+            previous = text
     return "".join(parts).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
