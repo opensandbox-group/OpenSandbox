@@ -46,6 +46,7 @@ BIN_REPLAY = 0x03
 PTY_HEARTBEAT_INTERVAL = 10.0
 PTY_HEARTBEAT_TIMEOUT = 20.0
 PTY_CLOSE_TIMEOUT = 2.0
+PTY_TEARDOWN_TIMEOUT = 2.0
 
 ReadFn = Callable[[], Awaitable[bytes]]
 WriteFn = Callable[[bytes], None]
@@ -127,7 +128,7 @@ def _delete_pty_session(
         httpx.delete(
             f"{base_url}/pty/{session_id}",
             headers=headers,
-            timeout=timeout.total_seconds(),
+            timeout=min(timeout.total_seconds(), PTY_TEARDOWN_TIMEOUT),
         )
     except httpx.HTTPError:
         pass

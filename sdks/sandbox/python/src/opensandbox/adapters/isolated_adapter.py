@@ -32,6 +32,7 @@ from opensandbox._httpx import (
 from opensandbox.adapters.converter.command_execution import (
     decode_sse_event_data,
     infer_foreground_exit_code,
+    require_command_terminal,
 )
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.execution_event_dispatcher import (
@@ -374,6 +375,7 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
                         continue
                     await dispatcher.dispatch(event_node)
 
+            require_command_terminal(execution)
             execution.exit_code = infer_foreground_exit_code(execution)
             return execution
         except Exception as e:

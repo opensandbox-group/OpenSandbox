@@ -137,6 +137,18 @@ err := exec.RunCommand(ctx, opensandbox.RunCommandRequest{
 })
 ```
 
+Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground command when the HTTP/SSE client disconnects; background commands stay detached. Only foreground `/command` and `/code` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open). Canceling `ctx` alone only closes the local SSE stream; the remote execution keeps running unless `CancelOnDisconnect` is set.
+
+`CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call the embedded sandbox helper:
+
+```go
+exec, err := ci.ExecuteCode(ctx, opensandbox.RunCodeRequest{
+    Code:               "print('hello')",
+    Context:            &opensandbox.CodeContext{Language: "python"},
+    CancelOnDisconnect: true,
+}, nil)
+```
+
 ### Create and restore snapshots
 
 ```go
@@ -257,6 +269,8 @@ updated, err := egress.PatchPolicy(ctx, []opensandbox.NetworkRule{
     {Action: "allow", Target: "api.example.com"},
 })
 ```
+
+For incremental updates, pass `opensandbox.PolicyMutationOptions{DropEstablished: true}` to `sandbox.PatchEgressRulesWithOptions` or `sandbox.DeleteEgressRulesWithOptions` to ask a `dns+nft` sidecar to close connections to newly forbidden destinations. Template-backed Fast Sandbox sandboxes ignore this option. The response reports the best-effort count in `DroppedEstablished`.
 
 ### Use Credential Vault
 
@@ -501,7 +515,9 @@ Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
 | `DeleteTemplate(ctx, id)` | Delete a template |
 | `GetNetworkPolicy(ctx, sandboxID)` | Get the network policy of a sandbox |
 | `PatchNetworkPolicy(ctx, sandboxID, rules)` | Merge rules into a sandbox's network policy |
+| `PatchNetworkPolicyWithOptions(ctx, sandboxID, rules, opts)` | Merge rules with options such as `DropEstablished` |
 | `DeleteNetworkPolicyRules(ctx, sandboxID, targets)` | Remove rules from a sandbox's network policy |
+| `DeleteNetworkPolicyRulesWithOptions(ctx, sandboxID, targets, opts)` | Remove rules with options such as `DropEstablished` |
 
 ### SandboxManager
 
@@ -605,6 +621,9 @@ Created with `NewEgressClient(baseURL, authToken string, opts ...Option)`.
 |--------|-------------|
 | `GetPolicy(ctx)` | Get current egress policy |
 | `PatchPolicy(ctx, rules)` | Merge rules into current policy |
+| `PatchPolicyWithOptions(ctx, rules, opts)` | Merge rules into current policy with options such as `DropEstablished` |
+| `DeletePolicy(ctx, targets)` | Remove rules by target from current policy |
+| `DeletePolicyWithOptions(ctx, targets, opts)` | Remove rules by target with options such as `DropEstablished` |
 | `CreateCredentialVault(ctx, req)` | Create sandbox-local Credential Vault state |
 | `GetCredentialVault(ctx)` | Get sanitized Credential Vault state |
 | `PatchCredentialVault(ctx, req)` | Atomically mutate credentials and bindings |

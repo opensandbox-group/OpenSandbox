@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
 	"net/http"
@@ -379,7 +380,7 @@ func TestApplyLifecycleOverrideAndTemplateFallback(t *testing.T) {
 	_, _, status, err := manager.Apply(validInitRequest())
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
-	require.NotNil(t, manager.periodic, "template periodic hooks must keep running")
+	require.NotNil(t, manager.periodic.Load(), "template periodic hooks must keep running")
 	manager.StopPeriodic()
 
 	// A fresh execd (new manager) with an explicit (empty) lifecycle
@@ -395,7 +396,107 @@ func TestApplyLifecycleOverrideAndTemplateFallback(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, status)
-	require.Nil(t, manager2.periodic, "explicit empty lifecycle stops periodic hooks")
+	require.Nil(t, manager2.periodic.Load(), "explicit empty lifecycle stops periodic hooks")
+}
+
+func TestLifecycleStatusDuringAndAfterApply(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+	t.Cleanup(manager.StopPeriodic)
+
+	release := filepath.Join(t.TempDir(), "release")
+	req := validInitRequest()
+	req.Lifecycle = &lifecycle.Config{
+		PreStart: &lifecycle.Hook{
+			Command:        []string{"sh", "-c", `while [ ! -e "$1" ]; do sleep 0.01; done`, "_", release},
+			TimeoutSeconds: 10,
+		},
+		Periodic: []lifecycle.PeriodicHook{{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}}},
+	}
+	applied := make(chan error, 1)
+	go func() {
+		_, _, _, err := manager.Apply(req)
+		applied <- err
+	}()
+
+	// Apply holds the manager lock here, so this also proves that the status
+	// does not wait for it.
+	require.Eventually(t, func() bool {
+		return manager.LifecycleStatus().Startup.State == lifecycle.StartupRunning
+	}, 5*time.Second, 5*time.Millisecond)
+	require.False(t, manager.Ready())
+
+	require.NoError(t, os.WriteFile(release, nil, 0o600))
+	require.NoError(t, <-applied)
+	status := getLifecycleStatus(t)
+	require.Equal(t, lifecycle.StartupSucceeded, status.Startup.State)
+	require.NotNil(t, status.PreStart)
+	require.Len(t, status.Periodic, 1)
+
+	// A binding-only update keeps the runtime and therefore its status.
+	req.PreserveRuntimeState = true
+	_, _, _, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, status, getLifecycleStatus(t))
+
+	// A new allocation must not see the previous one's hooks.
+	req = validInitRequest()
+	req.Lifecycle = &lifecycle.Config{}
+	_, _, _, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, lifecycle.Status{
+		Startup: lifecycle.StartupStatus{State: lifecycle.StartupSucceeded},
+	}, getLifecycleStatus(t))
+}
+
+func TestLifecycleStatusAfterFailedApply(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+
+	req := validInitRequest()
+	req.Lifecycle = &lifecycle.Config{
+		Periodic: []lifecycle.PeriodicHook{{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}}},
+	}
+	_, _, _, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Len(t, getLifecycleStatus(t).Periodic, 1)
+
+	req.Lifecycle = &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"sh", "-c", "exit 4"}}}
+	_, _, _, err = manager.Apply(req)
+	require.Error(t, err)
+
+	status := getLifecycleStatus(t)
+	require.Empty(t, status.Periodic, "stopped hooks of the previous allocation")
+	require.Equal(t, lifecycle.StartupFailed, status.Startup.State)
+	require.Equal(t, 4, *status.PreStart.LastExitCode)
+}
+
+func TestLifecycleStatusAfterAdoptingRestoredRuntime(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+
+	req := validInitRequest()
+	req.PreserveRuntimeState = true
+	_, _, _, err := manager.Apply(req)
+	require.NoError(t, err)
+
+	require.Equal(t, lifecycle.StartupSucceeded, getLifecycleStatus(t).Startup.State)
+}
+
+func getLifecycleStatus(t *testing.T) lifecycle.Status {
+	t.Helper()
+	ctx, w := newTestContext(http.MethodGet, "/v1/lifecycle/status", nil)
+	LifecycleStatusHandler(ctx)
+	require.Equal(t, http.StatusOK, w.Code)
+	var status lifecycle.Status
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &status))
+	return status
 }
 
 func TestReadyHandlerStates(t *testing.T) {

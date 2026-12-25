@@ -99,7 +99,10 @@ type RuntimeInitManager struct {
 	mu    sync.Mutex
 	ready atomic.Bool
 
-	periodic *lifecycle.PeriodicManager
+	// startup and periodic are readable without mu, which is held for as long
+	// as preStart runs, so the lifecycle status stays available meanwhile.
+	startup  *lifecycle.Startup
+	periodic atomic.Pointer[lifecycle.PeriodicManager]
 }
 
 var runtimeInitManager atomic.Pointer[RuntimeInitManager]
@@ -107,7 +110,7 @@ var runtimeInitManager atomic.Pointer[RuntimeInitManager]
 // InitRuntimeInitManager installs the process-wide manager. Call once from
 // main after the runtime collaborators are constructed.
 func InitRuntimeInitManager(cfg *RuntimeInitConfig) *RuntimeInitManager {
-	manager := &RuntimeInitManager{cfg: *cfg}
+	manager := &RuntimeInitManager{cfg: *cfg, startup: lifecycle.NewStartup()}
 	runtimeInitManager.Store(manager)
 	return manager
 }
@@ -126,7 +129,20 @@ func (m *RuntimeInitManager) SetPeriodic(manager *lifecycle.PeriodicManager) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopPeriodicLocked()
-	m.periodic = manager
+	m.periodic.Store(manager)
+}
+
+// Startup returns the lifecycle startup tracker shared with the legacy startup
+// path.
+func (m *RuntimeInitManager) Startup() *lifecycle.Startup {
+	return m.startup
+}
+
+// LifecycleStatus reports lifecycle startup and hook results.
+func (m *RuntimeInitManager) LifecycleStatus() lifecycle.Status {
+	status := m.startup.Status()
+	status.Periodic = m.periodic.Load().Status()
+	return status
 }
 
 // StopPeriodic stops the active periodic manager (process shutdown).
@@ -140,9 +156,8 @@ func (m *RuntimeInitManager) StopPeriodic() {
 }
 
 func (m *RuntimeInitManager) stopPeriodicLocked() {
-	if m.periodic != nil {
-		m.periodic.Stop()
-		m.periodic = nil
+	if manager := m.periodic.Swap(nil); manager != nil {
+		manager.Stop()
 	}
 }
 
@@ -289,6 +304,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		return warnings, "", http.StatusOK, nil
 	}
 	m.ready.Store(false)
+	m.startup.Reset()
 
 	// 1. Stop any workloads started before init (legacy fallback path may
 	// have run the template-driven startup already). With keep the
@@ -325,7 +341,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		log.Error("runtime init: periodic hooks disabled: %v", err)
 		warnings = append(warnings, "periodic hooks failed to start")
 	}
-	m.periodic = periodicManager
+	m.periodic.Store(periodicManager)
 
 	// 4. Entrypoint policy. Default keep: never start or restart the user
 	// entrypoint (a running one is adopted as-is). restart — init mode only
@@ -395,6 +411,7 @@ func (m *RuntimeInitManager) applyPreservingRuntimeLocked(
 		m.ready.Store(false)
 	}
 	m.applyBinding(req, tokenHash, hasToken, caRes)
+	m.startup.AdoptRuntime()
 	m.markBindingReady()
 	log.Info("runtime init: binding replaced with runtime state preserved sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
 	return caRes.Warnings, nil
@@ -542,10 +559,10 @@ func (m *RuntimeInitManager) applyBinding(req *model.RuntimeInitRequest, tokenHa
 func (m *RuntimeInitManager) runPreStart(cfg *lifecycle.Config) error {
 	if cfg != nil && cfg.PreStart != nil {
 		m.appendStartupStatus(fmt.Sprintf("running %d", int64(cfg.PreStartTimeout()/time.Second)))
-		if err := lifecycle.RunPreStart(context.Background(), cfg); err != nil {
-			m.appendStartupStatus("done 1")
-			return err
-		}
+	}
+	if err := m.startup.RunPreStart(context.Background(), cfg); err != nil {
+		m.appendStartupStatus("done 1")
+		return err
 	}
 	m.appendStartupStatus("done 0")
 	return nil
