@@ -94,7 +94,7 @@ Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_crea
 | `sandbox_get_endpoint` | Resolve the external endpoint URL and headers for a sandbox port |
 | `sandbox_kill` | Terminate a sandbox |
 
-When creating from a template, supply the ID of a `Succeeded` Fast Sandbox template. The template defines its own resource limits. With `snapshot_id`, pass `resource` for snapshots that require explicit CPU and memory limits. Fast Sandbox rootfs-only snapshots inherit their recorded limits when `resource` is omitted. Registry credentials and `entrypoint` apply to image-based creation.
+When creating from a template, supply the ID of a `Succeeded` Fast Sandbox template and omit `env` and `resource`. With `snapshot_id`, pass `resource` for snapshots that require explicit CPU and memory limits. Fast Sandbox rootfs-only snapshots inherit their recorded limits when `resource` is omitted or empty. Registry credentials and `entrypoint` apply to image-based creation.
 
 ### Command Execution
 

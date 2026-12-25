@@ -265,12 +265,12 @@ def register_tools(
             ready_timeout_seconds: Max time to wait for readiness checks.
             health_check_polling_interval_ms: Interval between health checks in ms.
             skip_health_check: If True, return before readiness checks complete.
-            env: Environment variables for the sandbox.
+            env: Environment variables for image or snapshot creation.
             metadata: Custom metadata for the sandbox (string map).
             resource: Resource limits (cpu/memory/etc.) as string map. Templates
                 define their own limits. For snapshot restores, provide limits if
-                the backend requires them. Omitting limits allows supported
-                restores to inherit the snapshot's recorded limits.
+                the backend requires them. Omit resource or pass an empty map
+                to inherit the recorded limits on supported restores.
             network_policy: Optional egress network policy (NetworkPolicy model).
                 Example: NetworkPolicy(
                     default_action="deny",
@@ -308,8 +308,13 @@ def register_tools(
                 raise ToolError("auth_username and auth_password require image")
             if entrypoint is not None:
                 raise ToolError("entrypoint requires image")
-        if template_id is not None and resource is not None:
-            raise ToolError("resource cannot be provided with template_id")
+        if template_id is not None:
+            if resource is not None:
+                raise ToolError("resource cannot be provided with template_id")
+            if env is not None:
+                raise ToolError("env cannot be provided with template_id")
+        elif snapshot_id is not None:
+            resource = resource or None
         image_auth = None
         if auth_username or auth_password:
             if not auth_username or not auth_password:
@@ -336,7 +341,6 @@ def register_tools(
                 template_id,
                 timeout=timeout,
                 ready_timeout=ready_timeout,
-                env=env,
                 metadata=metadata,
                 network_policy=network_policy,
                 extensions=extensions,

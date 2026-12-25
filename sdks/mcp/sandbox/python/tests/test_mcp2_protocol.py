@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import ANY, AsyncMock, create_autospec
 
 import anyio
 import pytest
@@ -167,6 +167,7 @@ async def test_mcp2_tool_call_round_trips_structured_output(
                 "auth_username": "example-user",
                 "auth_password": "example-password",
                 "entrypoint": ["python", "app.py"],
+                "env": {"MODE": "test"},
             },
             SandboxImageSpec(
                 image="python:3.12",
@@ -179,6 +180,7 @@ async def test_mcp2_tool_call_round_trips_structured_output(
                 "inherit_snapshot_resources": False,
                 "resource": None,
                 "entrypoint": ["python", "app.py"],
+                "env": {"MODE": "test"},
             },
         ),
         ({"template_id": "tpl-1"}, "tpl-1", {}),
@@ -190,6 +192,18 @@ async def test_mcp2_tool_call_round_trips_structured_output(
                 "inherit_snapshot_resources": True,
                 "resource": None,
                 "entrypoint": None,
+                "env": None,
+            },
+        ),
+        (
+            {"snapshot_id": "snap-1", "resource": {}},
+            None,
+            {
+                "snapshot_id": "snap-1",
+                "inherit_snapshot_resources": True,
+                "resource": None,
+                "entrypoint": None,
+                "env": None,
             },
         ),
         (
@@ -200,17 +214,21 @@ async def test_mcp2_tool_call_round_trips_structured_output(
                 "inherit_snapshot_resources": False,
                 "resource": {"cpu": "2", "memory": "4Gi"},
                 "entrypoint": None,
+                "env": None,
             },
         ),
     ],
-    ids=["image", "template", "snapshot-inherited", "snapshot-explicit"],
+    ids=["image", "template", "snapshot-inherited", "snapshot-empty", "snapshot-explicit"],
 )
 async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
-    monkeypatch: pytest.MonkeyPatch, arguments, expected_source, expected_options
+    monkeypatch: pytest.MonkeyPatch,
+    arguments: dict[str, object],
+    expected_source: SandboxImageSpec | str | None,
+    expected_options: dict[str, object],
 ) -> None:
     sandbox = _FakeSandbox("sbx-created")
-    create = AsyncMock(return_value=sandbox)
-    create_from_template = AsyncMock(return_value=sandbox)
+    create = create_autospec(Sandbox.create, return_value=sandbox)
+    create_from_template = create_autospec(Sandbox.create_from_template, return_value=sandbox)
     monkeypatch.setattr(Sandbox, "create", create)
     monkeypatch.setattr(Sandbox, "create_from_template", create_from_template)
     monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _FakeManager)
@@ -236,7 +254,6 @@ async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
         expected_source,
         timeout=timedelta(seconds=90),
         ready_timeout=timedelta(seconds=30),
-        env=None,
         metadata={"purpose": "test"},
         network_policy=None,
         extensions=None,
@@ -267,6 +284,10 @@ async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
         ({"template_id": " "}, "template_id cannot be blank"),
         ({"snapshot_id": " "}, "snapshot_id cannot be blank"),
         (
+            {"template_id": "tpl-1", "env": {"MODE": "test"}},
+            "env cannot be provided with template_id",
+        ),
+        (
             {"template_id": "tpl-1", "resource": {"cpu": "2"}},
             "resource cannot be provided with template_id",
         ),
@@ -285,7 +306,7 @@ async def test_mcp2_sandbox_create_registers_sandbox_for_each_source(
     ],
 )
 async def test_mcp2_sandbox_create_rejects_invalid_source_options(
-    monkeypatch: pytest.MonkeyPatch, arguments, message: str
+    monkeypatch: pytest.MonkeyPatch, arguments: dict[str, object], message: str
 ) -> None:
     create = AsyncMock()
     create_from_template = AsyncMock()
