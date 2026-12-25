@@ -163,7 +163,8 @@ class CodesAdapterTest {
     fun `run should preserve MIME representations in extraProperties`() {
         val rich =
             """{"type":"result","timestamp":1,"results":{"text":"<Image>","text/plain":"alternate",""" +
-                """"text/html":"<b>chart</b>","image/png":"iVBORw0KGgo=","application/json":{"weekly":[2,null]}}}"""
+                """"text/html":"<b>chart</b>","image/png":"iVBORw0KGgo=","application/json":{"weekly":[2,null]},""" +
+                """"application/vnd.count+json":2,"application/vnd.none+json":null}}"""
         val imageOnly = """{"type":"result","timestamp":2,"results":{"image/png":"AAAA"}}"""
         val empty = """{"type":"result","timestamp":3}"""
         val complete = """{"type":"execution_complete","execution_time":1,"timestamp":4}"""
@@ -182,13 +183,16 @@ class CodesAdapterTest {
                     "text/html" to "<b>chart</b>",
                     "image/png" to "iVBORw0KGgo=",
                     "application/json" to """{"weekly":[2,null]}""",
+                    "application/vnd.count+json" to "2",
+                    "application/vnd.none+json" to "null",
                 ),
                 mapOf("image/png" to "AAAA"),
                 emptyMap(),
             ),
             execution.result.map { it.extraProperties },
         )
-        assertEquals(execution.result, received)
+        assertEquals(execution.result.size, received.size)
+        execution.result.zip(received).forEach { (stored, handled) -> assertSame(stored, handled) }
     }
 
     @Test
