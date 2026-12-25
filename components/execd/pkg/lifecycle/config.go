@@ -49,6 +49,12 @@ type Config struct {
 	PostResume   *Hook          `json:"postResume,omitempty" toml:"postResume,omitempty"`
 	PreTerminate *Hook          `json:"preTerminate,omitempty" toml:"preTerminate,omitempty"`
 	Periodic     []PeriodicHook `json:"periodic,omitempty" toml:"periodic,omitempty"`
+
+	// Replaced and ReplacedFor mark a config installed by POST /v1/lifecycle/config
+	// and name the sandbox it was made for. They are persisted and never
+	// transported: the transport cannot declare itself a replacement.
+	Replaced    bool   `json:"-" toml:"replaced,omitempty"`
+	ReplacedFor string `json:"-" toml:"replacedFor,omitempty"`
 }
 
 type Hook struct {
@@ -83,36 +89,83 @@ func (h PeriodicHook) hook() Hook {
 	return Hook{Command: h.Command, TimeoutSeconds: h.TimeoutSeconds}
 }
 
-// LoadConfig prefers and atomically persists the injected environment config.
-// When the transport is absent, it reads the persisted config instead.
-func LoadConfig() (*Config, error) {
+// TransportConfig decodes the config the environment delivers, without
+// persisting it. It is nil when there is none.
+func TransportConfig() (*Config, error) {
 	raw := strings.TrimSpace(os.Getenv(ConfigEnv))
-	if raw != "" {
-		cfg, err := decodeConfig([]byte(raw))
-		if err != nil {
-			return nil, fmt.Errorf("decode %s: %w", ConfigEnv, err)
+	if raw == "" {
+		return nil, nil //nolint:nilnil // no transport means no config
+	}
+	cfg, err := decodeConfig([]byte(raw))
+	if err != nil {
+		return nil, fmt.Errorf("decode %s: %w", ConfigEnv, err)
+	}
+	return cfg, nil
+}
+
+// LoadConfig returns the config execd starts from. The transport in the
+// environment is materialized to the config path and wins over what the file
+// holds, unless the file is a replacement: the transport is still set when a
+// sandbox restarts, and it must not bring back the hooks that were replaced
+// on the running sandbox. Without the transport the file is read.
+func LoadConfig() (*Config, error) {
+	transport, err := TransportConfig()
+	if err != nil {
+		return nil, err
+	}
+	if transport != nil {
+		// A file that cannot be read is no replacement: the transport overwrites it.
+		if saved, _ := readConfigReplacement(); saved != nil {
+			return saved, nil
 		}
-		if err := PersistConfig(cfg); err != nil {
+		if err := writeConfig(transport); err != nil {
 			return nil, err
 		}
-		return cfg, nil
+		return transport, nil
 	}
 
 	path, err := resolveConfigPath()
 	if err != nil {
 		return nil, nil //nolint:nilerr,nilnil // no transport and no home means hooks are optional
 	}
-	if raw, err := os.ReadFile(path); err == nil {
-		cfg, decodeErr := decodeConfig(raw)
-		if decodeErr != nil {
-			return nil, fmt.Errorf("invalid persisted lifecycle config %s: %w", path, decodeErr)
+	cfg, err := readConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil //nolint:nilnil // lifecycle hooks are optional
+}
+
+// readConfigReplacement returns the persisted config when it is a replacement
+// that POST /v1/lifecycle/config installed.
+func readConfigReplacement() (*Config, error) {
+	path, err := resolveConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := readConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	if cfg == nil || !cfg.Replaced {
+		return nil, nil //nolint:nilnil // an ordinary config is no replacement
+	}
+	return cfg, nil
+}
+
+// readConfig reads the config file. An absent file is no config, not an error.
+func readConfig(path string) (*Config, error) {
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		cfg, err := decodeConfig(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid persisted lifecycle config %s: %w", path, err)
 		}
 		return cfg, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read lifecycle config %s: %w", path, err)
 	}
-
-	return nil, nil //nolint:nilnil // lifecycle hooks are optional
+	return nil, nil //nolint:nilnil // an absent file means no config
 }
 
 func decodeConfig(raw []byte) (*Config, error) {
@@ -260,9 +313,11 @@ func resolveConfigPath() (string, error) {
 	return filepath.Join(home, ".execd", "lifecycle.toml"), nil
 }
 
-// PersistConfig atomically writes cfg to the in-sandbox config path, creating
-// its directory when needed.
-func PersistConfig(cfg *Config) error {
+// PersistReplacement saves cfg as the config POST /v1/lifecycle/config
+// installed, made for sandboxID. It is written atomically to the in-sandbox
+// config path, creating its directory when needed.
+func PersistReplacement(cfg *Config, sandboxID string) error {
+	cfg.Replaced, cfg.ReplacedFor = true, sandboxID
 	path, err := resolveConfigPath()
 	if err != nil {
 		return err
@@ -311,4 +366,17 @@ func persistConfig(path string, cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+// writeConfig writes cfg to the in-sandbox config path, creating its directory
+// when needed.
+func writeConfig(cfg *Config) error {
+	path, err := resolveConfigPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create lifecycle config directory: %w", err)
+	}
+	return persistConfig(path, cfg)
 }

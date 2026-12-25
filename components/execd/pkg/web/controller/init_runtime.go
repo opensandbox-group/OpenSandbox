@@ -108,6 +108,29 @@ type RuntimeInitManager struct {
 	// for the current allocation, or the latest POST /v1/lifecycle/config.
 	// Triggered hooks are resolved from it without taking mu.
 	config atomic.Pointer[lifecycle.Config]
+
+	// replacement is the config POST /v1/lifecycle/config installed. It is the
+	// default for the sandbox it was made for alone. Guarded by mu.
+	replacement *lifecycle.Config
+
+	// hookRuns is the context the hooks the server triggers run under. It is
+	// replaced when the allocation is, which cancels the runs of the previous one.
+	hookRuns atomic.Pointer[hookRun]
+}
+
+type hookRun struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// rearmHookRuns cancels the runs of the previous allocation and gives the next
+// one a context of its own.
+func (m *RuntimeInitManager) rearmHookRuns() {
+	if run := m.hookRuns.Load(); run != nil {
+		run.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.hookRuns.Store(&hookRun{ctx: ctx, cancel: cancel})
 }
 
 var runtimeInitManager atomic.Pointer[RuntimeInitManager]
@@ -117,6 +140,7 @@ var runtimeInitManager atomic.Pointer[RuntimeInitManager]
 func InitRuntimeInitManager(cfg *RuntimeInitConfig) *RuntimeInitManager {
 	manager := &RuntimeInitManager{cfg: *cfg, startup: lifecycle.NewStartup()}
 	manager.config.Store(cfg.TemplateLifecycle)
+	manager.rearmHookRuns()
 	runtimeInitManager.Store(manager)
 	return manager
 }
@@ -157,8 +181,9 @@ func (m *RuntimeInitManager) LifecycleConfig() *lifecycle.Config {
 }
 
 // ApplyLifecycleConfig makes cfg the effective lifecycle config, replacing
-// every hook. The config is persisted first: a later /internal/init that
-// omits the lifecycle, and execd after a restart, must find the same hooks.
+// every hook. The config is persisted first: execd after a restart must find
+// the same hooks. It is remembered for the current sandbox, whose later
+// /internal/init calls that omit the lifecycle start from it.
 //
 // admitted is the runtime binding the request was authorized under, if any.
 // /internal/init can install another allocation while the request waits for
@@ -175,11 +200,14 @@ func (m *RuntimeInitManager) ApplyLifecycleConfig(cfg *lifecycle.Config, admitte
 	if admitted != nil && !admitted.SameAllocation(binding.CurrentSnapshot()) {
 		return model.ErrorCodeRuntimeError, http.StatusUnauthorized, errors.New("Unauthorized: runtime binding changed concurrently during /v1/lifecycle/config")
 	}
-	if err := lifecycle.PersistConfig(cfg); err != nil {
+	if current := binding.Current(); current != nil {
+		cfg.ReplacedFor = current.SandboxID
+	}
+	if err := lifecycle.PersistReplacement(cfg, cfg.ReplacedFor); err != nil {
 		return model.ErrorCodeRuntimeError, http.StatusInternalServerError, fmt.Errorf("persist lifecycle config: %w", err)
 	}
 	m.stopPeriodicLocked()
-	m.cfg.TemplateLifecycle = cfg
+	m.replacement = cfg
 	m.config.Store(cfg)
 	periodicManager, err := lifecycle.StartPeriodic(cfg)
 	if err != nil {
@@ -371,9 +399,9 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 	log.Info("runtime init: binding applied sandbox_id=%s generation=%d", req.SandboxID, req.Generation)
 
 	// 3. Run preStart, then start periodic hooks. An omitted lifecycle keeps
-	// the template-level config (migration compatibility); a present one
-	// (even empty) replaces it.
-	lifecycleCfg := m.cfg.TemplateLifecycle
+	// the template-level config (migration compatibility), or the replacement
+	// made for this sandbox; a present one (even empty) replaces both.
+	lifecycleCfg := m.defaultLifecycleLocked(req.SandboxID)
 	if req.Lifecycle != nil {
 		lifecycleCfg = req.Lifecycle
 	}
@@ -466,8 +494,10 @@ func (m *RuntimeInitManager) applyPreservingRuntimeLocked(
 func (m *RuntimeInitManager) resetGenerationWorkloadsLocked(policy string) []string {
 	var warnings []string
 	m.stopPeriodicLocked()
-	// The previous allocation's hooks must not be triggerable while the next
-	// one starts.
+	// A hook the server triggered for the previous allocation must not run on
+	// into the next one, and the previous allocation's config must not be
+	// triggerable while the next one starts.
+	m.rearmHookRuns()
 	m.config.Store(nil)
 	if m.cfg.Ctrl != nil {
 		m.cfg.Ctrl.Reset()
@@ -719,4 +749,34 @@ func validateInitTelemetry(telemetry *model.RuntimeInitTelemetry) ([]string, err
 		}
 	}
 	return warnings, nil
+}
+
+// HookRunContext returns the context a triggered hook of the current
+// allocation runs under. /internal/init for the next allocation cancels it.
+func (m *RuntimeInitManager) HookRunContext() context.Context {
+	if run := m.hookRuns.Load(); run != nil {
+		return run.ctx
+	}
+	return context.Background()
+}
+
+// defaultLifecycleLocked returns what an /internal/init that omits the
+// lifecycle starts from: the replacement made for the same sandbox, or else
+// the template-level config. The caller must hold mu.
+func (m *RuntimeInitManager) defaultLifecycleLocked(sandboxID string) *lifecycle.Config {
+	if m.replacement != nil && m.replacement.ReplacedFor == sandboxID {
+		return m.replacement
+	}
+	template := m.cfg.TemplateLifecycle
+	if template != nil && template.Replaced && template.ReplacedFor != sandboxID {
+		// execd restarted into a replacement, which is the default for its own
+		// sandbox only: another sandbox starts from what the transport delivered.
+		transport, err := lifecycle.TransportConfig()
+		if err != nil {
+			log.Error("runtime init: lifecycle transport: %v", err)
+			return nil
+		}
+		return transport
+	}
+	return template
 }

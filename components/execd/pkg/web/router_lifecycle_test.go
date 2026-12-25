@@ -205,10 +205,12 @@ func TestLifecycleConfigReplacesHooksAndRestartsPeriodic(t *testing.T) {
 
 	persisted, err := lifecycle.LoadConfig()
 	require.NoError(t, err)
+	// What was persisted is the replacement, marked as the one made here.
 	require.Equal(t, &lifecycle.Config{
 		Version:    1,
 		PostResume: &lifecycle.Hook{Command: []string{"sh", "-c", "echo restored"}},
 		Periodic:   []lifecycle.PeriodicHook{{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}}},
+		Replaced:   true,
 	}, persisted)
 }
 
