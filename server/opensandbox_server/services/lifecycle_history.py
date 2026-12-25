@@ -373,21 +373,35 @@ def schedule_lifecycle_history_delete(
 
 
 # Renewal writes go through one thread, in the order the renewals were applied,
-# so the HTTP route never waits on PostgreSQL (OSEP-0029 Goal 4).
+# so the HTTP route never waits on PostgreSQL (OSEP-0029 Goal 4). The expiry
+# update is last-write-wins, so only the newest pending deadline per sandbox is
+# kept: the backlog is bounded by the number of sandboxes, not renewals.
 _renew_writer: ThreadPoolExecutor | None = None
 _renew_writer_guard = threading.Lock()
+_pending_renewals: dict[str, datetime] = {}
 # Striped so the lock table stays a fixed size however many sandboxes renew.
 _renew_order_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _write_pending_renewal(sandbox_id: str) -> None:
+    with _renew_writer_guard:
+        expires_at = _pending_renewals.pop(sandbox_id, None)
+    if expires_at is not None:
+        _record_expiration(sandbox_id=sandbox_id, expires_at=expires_at)
 
 
 def _submit_renew_write(sandbox_id: str, expires_at: datetime) -> None:
     global _renew_writer
     with _renew_writer_guard:
+        already_queued = sandbox_id in _pending_renewals
+        _pending_renewals[sandbox_id] = expires_at
+        if already_queued:
+            return
         if _renew_writer is None:
             _renew_writer = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="lifecycle-history-renew"
             )
-        _renew_writer.submit(_record_expiration, sandbox_id=sandbox_id, expires_at=expires_at)
+        _renew_writer.submit(_write_pending_renewal, sandbox_id)
 
 
 def renew_with_lifecycle_history(
@@ -399,6 +413,9 @@ def renew_with_lifecycle_history(
     Renewals of one sandbox in this process, from the route or the renew-intent
     worker, run and queue under the same lock, so the writer records them in
     the order they were applied. Queueing never waits on PostgreSQL.
+
+    The lock is striped and held across ``renew()``, so a slow renewal can delay
+    renewals of other sandboxes that hash to the same stripe.
     """
     if not lifecycle_history_enabled():
         return renew()

@@ -61,7 +61,39 @@ def test_concurrent_renewals_are_recorded_in_the_order_they_were_applied(monkeyp
     b.join(timeout=10)
     history_module.drain_lifecycle_history_renewals()
 
-    assert written == [first, second]
+    # The first deadline may be coalesced away, but never written after the second.
+    assert written in ([first, second], [second])
+
+
+def test_renewals_queued_behind_a_slow_write_collapse_to_the_newest(monkeypatch) -> None:
+    """With PostgreSQL slow or down, the backlog must not grow with each renewal."""
+    base = datetime.now(timezone.utc) + timedelta(hours=1)
+    deadlines = [base + timedelta(minutes=i) for i in range(10)]
+    written: list[datetime] = []
+    first_write_started = threading.Event()
+    release_first_write = threading.Event()
+
+    class Repo:
+        def update_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+            if not written:
+                first_write_started.set()
+                assert release_first_write.wait(timeout=10)
+            written.append(expires_at)
+
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    def renewal(expires_at: datetime):
+        return lambda: RenewSandboxExpirationResponse(expiresAt=expires_at)
+
+    history_module.renew_with_lifecycle_history("sbx-slow", renewal(deadlines[0]))
+    assert first_write_started.wait(timeout=10)
+    for deadline in deadlines[1:]:
+        history_module.renew_with_lifecycle_history("sbx-slow", renewal(deadline))
+    release_first_write.set()
+    history_module.drain_lifecycle_history_renewals()
+
+    assert written == [deadlines[0], deadlines[-1]]
 
 
 def test_failed_renewal_queues_no_history_write(monkeypatch) -> None:
