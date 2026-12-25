@@ -1203,9 +1203,12 @@ class FastSandboxService(SandboxService, ExtensionService):
     def get_cached_endpoint(
         self, sandbox_id: str, port: int, expires: Optional[int] = None
     ) -> Optional[Endpoint]:
-        """``get_endpoint`` from memory only, or None when it takes an API server read.
+        """``get_endpoint`` without the API server, or None when it takes a read from there.
 
-        Never blocks, so callers can invoke it directly on an asyncio event loop.
+        Callers can invoke it directly on an asyncio event loop: apart from memory, it only
+        reads the local file with the signing keys when that is due for a reload.
+        ``resolve_internal`` and ``use_proxy_host`` are left out because ``get_endpoint``
+        ignores them.
         """
         namespace = self._resolve_namespace()
         # Only execd needs the Sandbox CR, for its access token.
