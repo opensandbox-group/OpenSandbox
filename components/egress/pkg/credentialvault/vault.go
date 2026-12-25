@@ -1468,7 +1468,10 @@ func compiledIgnoreHosts(path string) []*regexp.Regexp {
 	if ignoreHostsCache.path == path && sameFileSnapshot(ignoreHostsCache.info, info) {
 		return ignoreHostsCache.compiled
 	}
-	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	patterns, err := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	if err != nil {
+		log.Warnf("credential vault: cannot decode mitmproxy config %s as YAML (%v); reading ignore_hosts line by line instead", path, err)
+	}
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, part := range patterns {
 		part = strings.TrimSpace(part)
@@ -1507,34 +1510,122 @@ func bindingHostMatchesIgnoreHosts(host string) bool {
 func readMitmproxyConfig(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("credential vault: cannot read mitmproxy config %s (%v); ignore_hosts check skipped", path, err)
+		}
 		return ""
 	}
 	return string(data)
 }
 
+// yamlVersionDirective matches a %YAML 1.x directive. yaml.v3 only accepts
+// "%YAML 1.1" and rejects others such as "%YAML 1.2", so it is rewritten.
+var yamlVersionDirective = regexp.MustCompile(`(?m)^%YAML[ \t]+1\.[0-9]+[ \t]*$`)
+
 // parseMitmproxyIgnoreHosts reads ignore_hosts with a YAML decoder, as
 // mitmproxy does, so quoting, escapes and trailing comments match what
-// mitmproxy itself sees.
-func parseMitmproxyIgnoreHosts(config string) []string {
+// mitmproxy itself sees. If the document cannot be decoded (for example a
+// duplicate key, which yaml.v3 rejects), it returns the decode error together
+// with the entries found by a line scan, so the ignore_hosts check does not
+// silently turn off.
+func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 	var options struct {
 		IgnoreHosts any `yaml:"ignore_hosts"`
 	}
-	if err := yaml.Unmarshal([]byte(config), &options); err != nil {
-		return nil
+	doc := yamlVersionDirective.ReplaceAllString(config, "%YAML 1.1")
+	if err := yaml.Unmarshal([]byte(doc), &options); err != nil {
+		return scanMitmproxyIgnoreHosts(config), err
 	}
 	switch hosts := options.IgnoreHosts.(type) {
 	case string:
-		return []string{hosts}
+		return []string{hosts}, nil
 	case []any:
 		var out []string
 		for _, item := range hosts {
-			if s, ok := item.(string); ok && s != "" {
+			s, ok := item.(string)
+			if !ok {
+				log.Debugf("credential vault: skipping non-string mitmproxy ignore_hosts entry %v", item)
+				continue
+			}
+			if s != "" {
 				out = append(out, s)
 			}
 		}
-		return out
+		return out, nil
 	}
-	return nil
+	return nil, nil
+}
+
+// scanMitmproxyIgnoreHosts is the line-based fallback for configs the YAML
+// decoder rejects. It collects entries from every ignore_hosts key, so a
+// duplicated key errs towards rejecting more bindings, not fewer.
+func scanMitmproxyIgnoreHosts(config string) []string {
+	lines := strings.Split(config, "\n")
+	var out []string
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(trimmed, ":")
+		if !ok || strings.TrimSpace(key) != "ignore_hosts" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value != "" {
+			out = append(out, scanMitmproxyInlineList(value)...)
+			continue
+		}
+		for _, itemLine := range lines[i+1:] {
+			itemTrimmed := strings.TrimSpace(itemLine)
+			if itemTrimmed == "" || strings.HasPrefix(itemTrimmed, "#") {
+				continue
+			}
+			if !strings.HasPrefix(itemLine, " ") && !strings.HasPrefix(itemLine, "\t") {
+				break
+			}
+			if !strings.HasPrefix(itemTrimmed, "-") {
+				continue
+			}
+			item := strings.TrimSpace(strings.TrimPrefix(itemTrimmed, "-"))
+			if item != "" {
+				out = append(out, trimYAMLScalar(item))
+			}
+		}
+	}
+	return out
+}
+
+func scanMitmproxyInlineList(value string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" || value == "[]" {
+		return nil
+	}
+	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
+		return []string{trimYAMLScalar(value)}
+	}
+	value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
+	if value == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(value, ",") {
+		part = strings.TrimSpace(part)
+		if part != "" {
+			out = append(out, trimYAMLScalar(part))
+		}
+	}
+	return out
+}
+
+func trimYAMLScalar(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) >= 2 {
+		if (value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"') {
+			return value[1 : len(value)-1]
+		}
+	}
+	return value
 }
 
 func validateBindingAmbiguity(bindings map[string]Binding) error {
