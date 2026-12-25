@@ -1191,16 +1191,18 @@ func TestApplyLifecycleConfigIsTheDefaultForItsOwnSandboxOnly(t *testing.T) {
 // the transport delivered.
 func TestAfterARestartAnotherSandboxStartsFromTheTransport(t *testing.T) {
 	clearInitManager(t)
-	t.Setenv(lifecycle.ConfigEnv, `{"preStart":{"command":["sh","-c","echo transport"]}}`)
+	// execd clears the environment right after loading the startup config, so
+	// what it delivered is only what main kept.
 	prev := binding.Apply(nil)
 	t.Cleanup(func() { binding.Apply(prev) })
+	transport := &lifecycle.Config{Version: 1, PreStart: &lifecycle.Hook{Command: []string{"sh", "-c", "echo transport"}}}
 	loaded := &lifecycle.Config{
 		Version:     1,
 		Replaced:    true,
 		ReplacedFor: "sandbox-a",
 		PreStart:    &lifecycle.Hook{Command: []string{"sh", "-c", "echo replaced"}},
 	}
-	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: loaded})
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: loaded, TransportLifecycle: transport})
 	t.Cleanup(manager.StopPeriodic)
 
 	req := validInitRequest()
@@ -1232,9 +1234,9 @@ func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
 
 	done := make(chan lifecycle.RunResult, 1)
 	go func() {
-		hook, ok := manager.LifecycleConfig().HookFor(lifecycle.EventPrePause)
+		hook, runCtx, ok := manager.TriggerHook(lifecycle.EventPrePause)
 		require.True(t, ok)
-		done <- lifecycle.RunHookReported(manager.HookRunContext(), hook)
+		done <- lifecycle.RunHookReported(runCtx, hook)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -1257,4 +1259,59 @@ func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the hook of the previous allocation kept running")
 	}
+}
+
+// A hook is resolved together with the context of its allocation. When the
+// next allocation is installed after that, the hook cannot start under it.
+func TestTriggeredHookCannotStartUnderTheNextAllocation(t *testing.T) {
+	clearInitManager(t)
+	started := filepath.Join(t.TempDir(), "started")
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: &lifecycle.Config{
+		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + started}},
+	}})
+	t.Cleanup(manager.StopPeriodic)
+	hook, runCtx, ok := manager.TriggerHook(lifecycle.EventPrePause)
+	require.True(t, ok)
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-next"
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+
+	// The request that resolved the hook is served after the rebind.
+	result := lifecycle.RunHookReported(runCtx, hook)
+	assert.Contains(t, result.Error, "context canceled")
+	_, err = os.Stat(started)
+	require.True(t, os.IsNotExist(err), "the hook of the previous allocation did not start")
+}
+
+// A legacy sandbox has no runtime binding until its first /internal/init.
+// Its replacement is stamped with the sandbox execd started for, so that this
+// init finds the replacement for the same sandbox.
+func TestLegacyReplacementIsTheDefaultForTheSandboxExecdStartedFor(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	t.Setenv(lifecycle.ConfigPathEnv, filepath.Join(t.TempDir(), "lifecycle.toml"))
+	template := &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template, InitialSandboxID: "sandbox-legacy"})
+	t.Cleanup(manager.StopPeriodic)
+	updated := &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"true"}}}
+
+	code, status, err := manager.ApplyLifecycleConfig(updated, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+	persisted, err := lifecycle.LoadConfig()
+	require.NoError(t, err)
+	require.Equal(t, "sandbox-legacy", persisted.ReplacedFor)
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-legacy"
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, updated, manager.LifecycleConfig())
 }
