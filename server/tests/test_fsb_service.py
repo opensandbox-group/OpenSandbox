@@ -2174,11 +2174,21 @@ def _gateway_config(mode="header"):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("composite", [False, True], ids=["direct", "composite"])
 async def test_fsb_endpoint_does_not_wait_for_a_worker(http_fsb, monkeypatch, composite):
-    client, _, fsb = http_fsb
+    client, fake, fsb = http_fsb
+    fake.crs[("ns-1", "fsb-123")] = {
+        "metadata": {"namespace": "ns-1", "name": "fsb-123"},
+        "spec": {},
+    }
     fsb._app_config.ingress = _gateway_config("header")
     if composite:
         service = CompositeSandboxService(Mock(spec=KubernetesSandboxService), fsb)
         monkeypatch.setattr(lifecycle, "sandbox_service", service)
+
+    # The execd port needs the Sandbox CR. In steady state it is in the informer's cache.
+    informer = fsb._kubernetes_client()._get_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
 
     # Reserve the only token. Neither the lookup nor FastAPI response validation
     # should need a worker. The timeout only bounds a regression.
@@ -2198,6 +2208,49 @@ async def test_fsb_endpoint_does_not_wait_for_a_worker(http_fsb, monkeypatch, co
     assert response.status_code == 200
     assert response.headers["OPEN-SANDBOX-ORIGIN"] == "template"
     assert response.json() == fsb.get_endpoint("fsb-123", 44772).model_dump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composite", [False, True], ids=["direct", "composite"])
+async def test_fsb_execd_endpoint_reads_the_api_server_off_the_event_loop(
+    http_fsb, monkeypatch, composite
+):
+    """Without a cached Sandbox CR, a slow API server must not hold up other requests."""
+    client, fake, fsb = http_fsb
+    fsb._app_config.ingress = _gateway_config("header")
+    if composite:
+        service = CompositeSandboxService(Mock(spec=KubernetesSandboxService), fsb)
+        monkeypatch.setattr(lifecycle, "sandbox_service", service)
+    fake.crs[("tenant-a", "fsb-123")] = {
+        "metadata": {"namespace": "tenant-a", "name": "fsb-123"}, "spec": {},
+    }
+    api = _annotation_api(fsb)
+    get_cr = api.get_namespaced_custom_object.side_effect
+    readers = []
+
+    def read(**kwargs):
+        readers.append(threading.get_ident())
+        return get_cr(**kwargs)
+
+    api.get_namespaced_custom_object.side_effect = read
+    previous = get_current_tenant()
+    set_current_tenant(TenantEntry(name="tenant-a", namespace="tenant-a"))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as session:
+            found = await session.get("/v1/sandboxes/fsb-123/endpoints/44772")
+            missing = await session.get("/v1/sandboxes/fsb-456/endpoints/44772")
+            assert len(readers) == 2
+            assert threading.get_ident() not in readers
+            # Any other port only needs the ID, not the Sandbox CR.
+            user_port = await session.get("/v1/sandboxes/fsb-456/endpoints/8080")
+            assert len(readers) == 2
+        assert found.json() == fsb.get_endpoint("fsb-123", 44772).model_dump()
+    finally:
+        set_current_tenant(previous)
+
+    assert [r.status_code for r in (found, missing, user_port)] == [200, 404, 200]
 
 
 @pytest.mark.asyncio

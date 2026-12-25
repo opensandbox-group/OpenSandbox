@@ -1198,7 +1198,27 @@ class FastSandboxService(SandboxService, ExtensionService):
         )
         if port != DEFAULT_EXECD_PORT:
             return endpoint
-        cr = self._cr_reader.get(namespace, sandbox_id)
+        return self._with_execd_token(endpoint, self._cr_reader.get(namespace, sandbox_id))
+
+    def get_cached_endpoint(
+        self, sandbox_id: str, port: int, expires: Optional[int] = None
+    ) -> Optional[Endpoint]:
+        """``get_endpoint`` from memory only, or None when it takes an API server read.
+
+        Never blocks, so callers can invoke it directly on an asyncio event loop.
+        """
+        namespace = self._resolve_namespace()
+        # Only execd needs the Sandbox CR, for its access token.
+        cr = self._cr_reader.get_cached(namespace, sandbox_id) if port == DEFAULT_EXECD_PORT else {}
+        if cr is None:
+            return None
+        endpoint = build_endpoint(
+            self._app_config.ingress, namespace, sandbox_id, port, expires
+        )
+        return self._with_execd_token(endpoint, cr)
+
+    def _with_execd_token(self, endpoint: Endpoint, cr: dict) -> Endpoint:
+        """Add the execd access token that the sandbox's runtime-init binding asks for."""
         for action in cr.get("spec", {}).get("actionBindings", []):
             if action["handler"] != "runtime-init":
                 continue
