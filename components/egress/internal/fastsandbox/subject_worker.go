@@ -260,7 +260,20 @@ func (s *fastSandboxPolicyServer) publishSubjectProcess(client *revision.Subject
 	for subj := range d.fences {
 		subjects = append(subjects, subj)
 	}
-	sort.Slice(subjects, func(i, j int) bool { return subjects[i] < subjects[j] })
+	// The registry can outgrow the snapshot mirror. On overflow, replay
+	// mirrored subjects first so a registration without a snapshot cannot
+	// take a serving subject's slot in the replacement child.
+	oversubscribed := len(subjects) > handoff.MaxSubjects
+	sort.Slice(subjects, func(i, j int) bool {
+		a, b := subjects[i], subjects[j]
+		if oversubscribed {
+			hasA, hasB := d.snapshots[a] != nil, d.snapshots[b] != nil
+			if hasA != hasB {
+				return hasA
+			}
+		}
+		return a < b
+	})
 	for _, subj := range subjects {
 		prior := d.queue.fifo.Back()
 		s.recordSubjectIntentLocked(subj, d.fences[subj], false)
