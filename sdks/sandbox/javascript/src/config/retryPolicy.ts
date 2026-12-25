@@ -201,6 +201,19 @@ export function sdkTimeoutError(message: string): Error {
   return Object.assign(new Error(message), { [SDK_TIMEOUT]: true });
 }
 
+/**
+ * Marks a transport error from a redirect hop. The original request already
+ * reached a server, so a connect failure on the redirect target is not pre-send.
+ */
+export const AFTER_REDIRECT: unique symbol = Symbol("opensandbox.afterRedirect");
+
+export function markAfterRedirect(err: unknown): unknown {
+  if (err !== null && typeof err === "object") {
+    (err as Record<PropertyKey, unknown>)[AFTER_REDIRECT] = true;
+  }
+  return err;
+}
+
 // undici surfaces the socket error as `err.cause.code`. TLS handshake and
 // certificate failures also happen before any HTTP byte is sent; httpx
 // reports them as ConnectError, so they are pre-send here too.
@@ -246,6 +259,9 @@ export function classifyFetchError(err: unknown): RetryOutcome | null {
   }
   const code = errorCode(err);
   if (code && (isPreSendCode(code) || (code === "ECONNRESET" && closedDuringTlsHandshake(err)))) {
+    if ((err as Record<PropertyKey, unknown>)[AFTER_REDIRECT] === true) {
+      return { transportError: true, preSend: false, statusCode: null, cause: "opaque_transport" };
+    }
     return { transportError: true, preSend: true, statusCode: null, cause: "pre_send" };
   }
   if (code && EOF_CODES.has(code)) {

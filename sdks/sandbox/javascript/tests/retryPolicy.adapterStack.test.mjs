@@ -20,7 +20,7 @@ import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import test from "node:test";
 
-import { ConnectionConfig, RetryPolicy, SandboxManager } from "../dist/index.js";
+import { ConnectionConfig, RetryPolicy, Sandbox, SandboxManager } from "../dist/index.js";
 
 const FAST = { initialBackoffSeconds: 0.01, maxBackoffSeconds: 0.02, jitter: "none" };
 const EMPTY_LIST = JSON.stringify({
@@ -90,13 +90,36 @@ test("attempts that together outlast requestTimeoutSeconds each get their own bu
   assert.equal(server.hits(), 3);
 });
 
-test("a stream body that fetch locked is not resent, and the connect error survives", { timeout: 5000 }, async (t) => {
+async function closedPort() {
   const probe = createTcpServer();
   probe.listen(0, "127.0.0.1");
   await once(probe, "listening");
   const { port } = probe.address();
   probe.close();
   await once(probe, "close");
+  return port;
+}
+
+test("a POST redirected to a closed port is sent only once", { timeout: 5000 }, async (t) => {
+  const deadPort = await closedPort();
+  const server = await serve(t, (_hit, res) => {
+    res.writeHead(303, { location: `http://127.0.0.1:${deadPort}/sandboxes` });
+    res.end();
+  });
+  const err = await Sandbox.create({
+    connectionConfig: { domain: server.url, retryPolicy: new RetryPolicy({ ...FAST, maxRetries: 2 }) },
+    image: "python:3.12",
+    skipHealthCheck: true,
+  }).then(
+    () => assert.fail("create should fail"),
+    (e) => e,
+  );
+  assert.ok(err);
+  assert.equal(server.hits(), 1);
+});
+
+test("a stream body that fetch locked is not resent, and the connect error survives", { timeout: 5000 }, async (t) => {
+  const port = await closedPort();
 
   const config = new ConnectionConfig({
     domain: `http://127.0.0.1:${port}`,
