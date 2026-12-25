@@ -282,6 +282,44 @@ class H2UpstreamRetirementHarnessTests(unittest.TestCase):
         self.assertEqual(len(h.runtime.finished), 2)
         self.assertTrue(h.adapter.goaway_sent and not h.adapter.failed)
 
+    def test_client_disconnect_emits_close_connection_across_idle_active_and_retiring_states(self):
+        for mode in ("bound", "stock"):
+            for upstream in ("h1", "h2"):
+                with self.subTest(mode=mode, upstream=upstream, phase="idle_after_ok"):
+                    h = _make_harness(mode, upstream=upstream)
+                    h.headers(1, end=True)
+                    h.response(ours=1, body=b"ok")
+                    self.assertEqual(_statuses(h, 1), [b"200"])
+                    self.assertEqual(_client_closes(h), [])
+                    h.close_event(h.client)
+                    self.assertEqual(len(_client_closes(h)), 1)
+                    self.assertTrue(h.adapter.client_closed)
+                    if mode == "stock":
+                        # Trailing ConnectionClosed after close must not emit a duplicate CloseConnection.
+                        h.close_event(h.client)
+                        self.assertEqual(len(_client_closes(h)), 1)
+
+                with self.subTest(mode=mode, upstream=upstream, phase="active_stream"):
+                    h = _make_harness(mode, upstream=upstream)
+                    h.headers(1, end=False)
+                    if upstream == "h2":
+                        h.from_origin()
+                    h.close_event(h.client)
+                    self.assertEqual(len(_client_closes(h)), 1)
+                    self.assertFalse(h.adapter.streams)
+                    self.assertFalse(h.root.streams)
+
+                with self.subTest(mode=mode, upstream=upstream, phase="mid_retirement_drain"):
+                    h = _make_harness(mode, upstream=upstream, downstream_window=0)
+                    h.headers(1, end=True)
+                    h.close_event(h.upstream_conn)
+                    self.assertTrue(h.adapter.retirement_notice_sent and not h.adapter.goaway_sent)
+                    self.assertEqual(_client_closes(h), [])
+                    h.close_event(h.client)
+                    self.assertEqual(len(_client_closes(h)), 1)
+                    self.assertFalse(h.adapter.streams)
+                    self.assertFalse(h.adapter._retired_refused_streams)
+
 
 class StockNextLayerTests(unittest.TestCase):
     def setUp(self):
@@ -587,6 +625,70 @@ class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
         )
         self.assertEqual((status2, body2), (200, b"upstream-ok"))
         self.assertEqual((receipts.get("first-post-key"), receipts.get("second-post-key")), (1, 1))
+
+    def test_real_mitmdump_h2_client_disconnect_closes_client_and_h2_upstream_sockets(self):
+        target = _free_port()
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(str(FIXTURE_CERT), str(FIXTURE_KEY))
+        sctx.set_alpn_protocols(["h2"])
+        disconnect_events: list[threading.Event] = []
+        lock = threading.Lock()
+
+        def handle_h2_upstream(raw):
+            eof_seen = threading.Event()
+            with lock:
+                disconnect_events.append(eof_seen)
+            tls = None
+            try:
+                raw.settimeout(10)
+                tls = sctx.wrap_socket(raw, server_side=True)
+                if tls.selected_alpn_protocol() != "h2":
+                    return
+                conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+                conn.initiate_connection()
+                tls.sendall(conn.data_to_send())
+                while True:
+                    chunk = tls.recv(65535)
+                    if not chunk:
+                        eof_seen.set()
+                        return
+                    for ev in conn.receive_data(chunk):
+                        if isinstance(ev, h2.events.DataReceived) and ev.flow_controlled_length:
+                            conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                        elif isinstance(ev, h2.events.StreamEnded):
+                            body = b"h2-upstream-ok"
+                            conn.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-length", str(len(body)))],
+                                end_stream=False,
+                            )
+                            conn.send_data(ev.stream_id, body, end_stream=True)
+                    out = conn.data_to_send()
+                    if out:
+                        tls.sendall(out)
+            except OSError:
+                eof_seen.set()
+            finally:
+                for s in (tls, raw):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+
+        srv = _TinyServer(socket.AF_INET, ("127.0.0.1", target), handle_h2_upstream)
+        self.addCleanup(srv.stop)
+
+        for i in range(4):
+            status, body, _, _ = _h2_request(self._proxy_port, target, path=f"/ok/{i}")
+            self.assertEqual((status, body), (200, b"h2-upstream-ok"))
+            with lock:
+                self.assertEqual(len(disconnect_events), i + 1)
+                latest_eof = disconnect_events[-1]
+            self.assertTrue(
+                latest_eof.wait(timeout=5.0),
+                f"mitmdump leaked H2 upstream connection #{i + 1} after normal client disconnect",
+            )
 
 
 if __name__ == "__main__":
