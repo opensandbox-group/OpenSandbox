@@ -783,6 +783,11 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 		if err := ctrl.SetControllerReference(pod, batchSandbox, r.Scheme); err != nil {
 			return err
 		}
+		// A Pod decoded from a shard patch has no label map when the result
+		// carries no labels.
+		if pod.Labels == nil {
+			pod.Labels = make(map[string]string)
+		}
 		pod.Labels[labelBatchSandboxPodIndexKey] = strconv.Itoa(idx)
 		pod.Labels[labelBatchSandboxNameKey] = batchSandbox.Name
 		pod.Namespace = batchSandbox.Namespace
