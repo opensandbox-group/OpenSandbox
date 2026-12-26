@@ -23,10 +23,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
@@ -56,6 +59,8 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if err != nil {
 		return fmt.Errorf("resolve cwd: %w", err)
 	}
+	scriptPath := c.useBatchScript(cmd, session, request)
+	defer removeCommandOutputFilesWithID(session, scriptPath)
 
 	var timedOut bool
 	cmd.Cancel = func() error {
@@ -96,6 +101,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 		process:      cmd.Process,
 		stdoutPath:   stdoutPath,
 		stderrPath:   stderrPath,
+		scriptPath:   scriptPath,
 		startedAt:    startAt,
 		content:      request.commandContent(),
 		running:      true,
@@ -166,6 +172,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		pipe.Close() // best-effort
 		return fmt.Errorf("resolve cwd: %w", err)
 	}
+	scriptPath := c.useBatchScript(cmd, session, request)
 
 	cmd.Stdout = pipe
 	cmd.Stderr = pipe
@@ -184,6 +191,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	if err != nil {
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
 		pipe.Close() // best-effort
+		removeCommandOutputFilesWithID(session, scriptPath)
 		cancel()
 		return fmt.Errorf("failed to start commands: %w", err)
 	}
@@ -194,6 +202,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		content:      request.commandContent(),
 		stdoutPath:   stdoutPath,
 		stderrPath:   stderrPath,
+		scriptPath:   scriptPath,
 		startedAt:    startAt,
 		running:      true,
 		isBackground: true,
@@ -205,6 +214,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		cancel()
 		pipe.Close()    // best-effort
 		devNull.Close() // best-effort
+		removeCommandOutputFilesWithID(session, scriptPath)
 
 		if err != nil {
 			log.ErrorWithCommandID(session, "command: run failed: %v", err)
@@ -227,8 +237,43 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 // command line instead of using CommandLineToArgvW rules, so the backslash
 // escaping that os/exec adds to quotes would reach the command as literal
 // text. With /S, cmd.exe removes only the outer pair of quotes.
+// Line breaks around the command are dropped: cmd.exe stops at the first one.
 func newShellCommand(ctx context.Context, code string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "cmd")
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /S /C "` + code + `"`}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `cmd /S /C "` + strings.Trim(code, "\r\n") + `"`}
 	return cmd
+}
+
+// useBatchScript makes cmd run a shell command of several lines from a batch
+// file and returns the file's path, or "" for any other command. cmd.exe /C
+// runs only the first line and drops the rest without an error. The file must
+// stay until cmd.exe exits, because cmd.exe reads it line by line.
+func (c *Controller) useBatchScript(cmd *exec.Cmd, session string, request *ExecuteCodeRequest) string {
+	code := strings.Trim(request.Code, "\r\n")
+	if request.Argv != nil || !strings.Contains(code, "\n") {
+		return ""
+	}
+	// cmd.exe decodes batch files with the console code page, and loses its
+	// place in UTF-8 files, so it could run parts of a line.
+	if strings.IndexFunc(code, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		cmd.Err = errors.New("a multi-line command must be ASCII on Windows; upload a script and run it, or send one line")
+		return ""
+	}
+
+	path := filepath.Join(c.commandOutputDir(), session+".cmd")
+	file, err := openNewCommandOutput(path)
+	if err != nil {
+		cmd.Err = err
+		return ""
+	}
+	lines := strings.ReplaceAll(code, "\r\n", "\n")
+	_, err = file.WriteString(strings.ReplaceAll(lines, "\n", "\r\n") + "\r\n")
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		cmd.Err = fmt.Errorf("write command script %s: %w", path, err)
+	}
+	cmd.SysProcAttr.CmdLine = `cmd /Q /S /C ""` + path + `""`
+	return path
 }
