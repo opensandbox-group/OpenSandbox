@@ -38,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
@@ -854,6 +855,9 @@ func TestHandlePause_PoolModeDoesNotRequirePoolCR(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "pool",
+			},
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}},
@@ -1756,6 +1760,9 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "pool",
+			},
 		},
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{Name: "main", Image: "pool-image:latest"}},
@@ -1799,7 +1806,11 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 	ctx := context.Background()
 
 	poolPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "pool-pod-0", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-0",
+			Namespace: "default",
+			Labels:    map[string]string{labelPoolName: "pool-a"},
+		},
 		Spec: corev1.PodSpec{
 			NodeName:   "test-node",
 			Containers: []corev1.Container{{Name: "sandbox", Image: "img"}},
@@ -3336,8 +3347,14 @@ func TestCompletePause_PooledSandboxDetachesForPoolGC(t *testing.T) {
 	assert.NotContains(t, updated.Spec.Template.Labels, labelPoolName)
 	assert.NotContains(t, updated.Spec.Template.Labels, labelPoolRevision)
 	assert.Equal(t, "", updated.Spec.Template.Spec.NodeName)
+	assert.NotContains(t, updated.Annotations, annoAllocStatusKey)
 	assert.NotContains(t, updated.Annotations, annoAllocReleaseKey)
+	assert.NotContains(t, updated.Annotations, annoAllocReleasedKey)
 	assert.NotContains(t, updated.Finalizers, finalizerPoolAllocation)
+
+	updatedPod := &corev1.Pod{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, updatedPod))
+	assert.Equal(t, "true", updatedPod.Labels[eviction.LabelEvict])
 }
 
 func TestCompletePause_PooledSandboxDoesNotDeleteSourcePod(t *testing.T) {
@@ -3364,6 +3381,9 @@ func TestCompletePause_PooledSandboxDoesNotDeleteSourcePod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod-1",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
@@ -3428,6 +3448,9 @@ func TestCompletePause_PooledSandboxAcknowledgesSpecPatchGeneration(t *testing.T
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod-1",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
@@ -3503,6 +3526,9 @@ func TestCompletePause_DoesNotAcknowledgeQueuedResumeGeneration(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "pool-pod-1",
 			Namespace: "default",
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 			OwnerReferences: []metav1.OwnerReference{
 				{
 					APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),

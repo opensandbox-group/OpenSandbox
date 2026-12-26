@@ -41,6 +41,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	snapshotcontract "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshot"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
 )
@@ -69,7 +70,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	}
 
 	bs := &sandboxv1alpha1.BatchSandbox{}
-	if err := r.Get(ctx, types.NamespacedName{
+	if err := r.liveReader().Get(ctx, types.NamespacedName{
 		Name:      snapshot.Spec.SandboxName,
 		Namespace: snapshot.Namespace,
 	}, bs); err != nil {
@@ -312,26 +313,64 @@ func (r *SandboxSnapshotReconciler) handleDeletion(ctx context.Context, snapshot
 	return ctrl.Result{}, nil
 }
 
+func (r *SandboxSnapshotReconciler) liveReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 // findPodForSandbox returns (nil, nil) only when the lookups found no running Pod.
 // Read errors must reach the reconciler so a temporary failure cannot fail the snapshot.
 func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, namespace string) (*corev1.Pod, error) {
 	getRunningPod := func(name string) (*corev1.Pod, error) {
 		pod := &corev1.Pod{}
-		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
+		if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
-		if pod.Status.Phase != corev1.PodRunning {
+		if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 			return nil, nil
 		}
 		return pod, nil
 	}
 
-	if alloc, err := parseSandboxAllocation(bs); err == nil {
+	if strategy.NewPoolStrategy(bs).IsPooledMode() {
+		alloc, err := parseSandboxAllocation(bs)
+		if err != nil {
+			return nil, err
+		}
+		if alloc.PoolRef != "" && alloc.PoolRef != bs.Spec.PoolRef {
+			return nil, nil
+		}
+		excluded := make(map[string]struct{})
+		release, err := parseSandboxReleased(bs)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range release.Pods {
+			excluded[name] = struct{}{}
+		}
+		released, err := parseSandboxAllocationReleased(bs)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range released.Pods {
+			excluded[name] = struct{}{}
+		}
 		for _, name := range alloc.Pods {
-			if pod, err := getRunningPod(name); err != nil || pod != nil {
-				return pod, err
+			if _, skip := excluded[name]; skip {
+				continue
+			}
+			if pod, err := getRunningPod(name); err != nil {
+				return nil, err
+			} else if pod != nil {
+				if _, ok := podMatchesPoolRef(pod, bs.Spec.PoolRef); !ok {
+					continue
+				}
+				return pod, nil
 			}
 		}
+		return nil, nil
 	}
 
 	podList := &corev1.PodList{}
@@ -342,7 +381,7 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		return nil, fmt.Errorf("failed to list pods: %w", err)
 	}
 	for i := range podList.Items {
-		if podList.Items[i].Status.Phase == corev1.PodRunning {
+		if podList.Items[i].DeletionTimestamp.IsZero() && podList.Items[i].Status.Phase == corev1.PodRunning {
 			return &podList.Items[i], nil
 		}
 	}

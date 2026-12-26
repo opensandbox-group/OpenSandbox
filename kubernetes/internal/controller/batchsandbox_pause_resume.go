@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -33,6 +35,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/eviction"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	snapshotcontract "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshot"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils"
@@ -41,6 +44,9 @@ import (
 
 const internalPauseSnapshotSuffix = "-pause"
 const supportedPauseReplicas int32 = 1
+
+var errNoActivePoolPodsForPause = stderrors.New("no allocated pods found for pooled BatchSandbox")
+var errMissingTemplateForResume = stderrors.New("pooled BatchSandbox has no concrete pod template")
 
 const (
 	vmStateRestoreVolumeName = "opensandbox-vmstate-restore"
@@ -107,6 +113,7 @@ func sourcePodTemplateForPause(pod *corev1.Pod) *corev1.PodTemplateSpec {
 	delete(labels, labelPoolRevision)
 	delete(labels, labelBatchSandboxNameKey)
 	delete(labels, labelBatchSandboxPodIndexKey)
+	delete(labels, eviction.LabelEvict)
 
 	spec := *pod.Spec.DeepCopy()
 	spec.NodeName = ""
@@ -314,6 +321,25 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 				log.Info("Dispatch: sandbox is not paused, skipping resume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 				return ctrl.Result{}, false, nil
 			}
+			if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed &&
+				(bs.Spec.Template == nil ||
+					(hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed) &&
+						!hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))) {
+				reason := "SandboxFailed"
+				msg := "Cannot resume: sandbox is in Failed state"
+				if bs.Spec.Template == nil {
+					reason = "NoTemplate"
+					msg = "Cannot resume: sandbox failed without a concrete pod template"
+				}
+				log.Info("Dispatch: refusing resume on Failed sandbox", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "reason", reason)
+				if err := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, ""); err != nil {
+					return ctrl.Result{}, true, err
+				}
+				if err := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, reason, msg); err != nil {
+					return ctrl.Result{}, true, err
+				}
+				return ctrl.Result{}, true, nil
+			}
 			log.Info("Dispatch: handleResume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 			result, err := r.handleResume(ctx, bs)
 			return result, true, err
@@ -492,6 +518,17 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 	case sandboxv1alpha1.SandboxSnapshotPhaseSucceed:
 		log.Info("SandboxSnapshot Succeed, completing pause")
 		if err := r.completePause(ctx, bs); err != nil {
+			if stderrors.Is(err, errNoActivePoolPodsForPause) {
+				log.Info("No active pool pods left to complete pause; transitioning sandbox to Failed", "error", err.Error())
+				r.deleteTaskScheduler(ctx, bs)
+				if ackErr := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, ""); ackErr != nil {
+					return ctrl.Result{}, ackErr
+				}
+				if condErr := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, "PodNotFound", err.Error()); condErr != nil {
+					return ctrl.Result{}, condErr
+				}
+				return ctrl.Result{}, nil
+			}
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -539,40 +576,106 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 	poolStrategy := strategy.NewPoolStrategy(bs)
 	wasPooled := poolStrategy.IsPooledMode()
 
-	pods, err := r.listPods(ctx, poolStrategy, bs)
-	if err != nil {
-		return err
-	}
-
-	var pooledTemplate *corev1.PodTemplateSpec
 	if wasPooled {
-		if len(pods) == 0 {
-			return fmt.Errorf("no allocated pods found for pooled BatchSandbox %s/%s", bs.Namespace, bs.Name)
-		}
-		pooledTemplate = sourcePodTemplateForPause(pods[0])
-		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-			latest := &sandboxv1alpha1.BatchSandbox{}
-			if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); err != nil {
-				return err
-			}
-			patch := client.MergeFrom(latest.DeepCopy())
-			latest.Spec.Template = pooledTemplate.DeepCopy()
-			latest.Spec.PoolRef = ""
-			controllerutil.RemoveFinalizer(latest, finalizerPoolAllocation)
-			if latest.Annotations != nil {
-				delete(latest.Annotations, annoAllocReleaseKey)
-			}
-			return r.Patch(ctx, latest, patch)
-		}); err != nil {
+		latestBS := &sandboxv1alpha1.BatchSandbox{}
+		if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latestBS); err != nil {
 			return err
 		}
-		bs.Spec.Template = pooledTemplate.DeepCopy()
-		bs.Spec.PoolRef = ""
-		controllerutil.RemoveFinalizer(bs, finalizerPoolAllocation)
-		if bs.Annotations != nil {
-			delete(bs.Annotations, annoAllocReleaseKey)
+		if bs.UID != "" && latestBS.UID != bs.UID {
+			return fmt.Errorf("BatchSandbox %s/%s UID changed during pause", bs.Namespace, bs.Name)
 		}
-		log.Info("Detached pooled BatchSandbox after pause", "sourcePod", pods[0].Name)
+		if !latestBS.DeletionTimestamp.IsZero() {
+			return fmt.Errorf("BatchSandbox %s/%s is terminating during pause", bs.Namespace, bs.Name)
+		}
+
+		if !strategy.NewPoolStrategy(latestBS).IsPooledMode() {
+			bs.ObjectMeta = latestBS.ObjectMeta
+			bs.Spec = latestBS.Spec
+		} else {
+			activeNames, err := activePoolPodNamesForPause(latestBS)
+			if err != nil {
+				return err
+			}
+			activePods := make([]*corev1.Pod, 0, len(activeNames))
+			for _, name := range activeNames {
+				pod := &corev1.Pod{}
+				if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: latestBS.Namespace, Name: name}, pod); err != nil {
+					if errors.IsNotFound(err) {
+						continue
+					}
+					return err
+				}
+				if _, ok := podMatchesPoolRef(pod, latestBS.Spec.PoolRef); !ok {
+					continue
+				}
+				activePods = append(activePods, pod)
+			}
+			if len(activePods) == 0 {
+				return fmt.Errorf("%w %s/%s", errNoActivePoolPodsForPause, latestBS.Namespace, latestBS.Name)
+			}
+
+			templateSource := activePods[0]
+			for _, pod := range activePods {
+				if pod.DeletionTimestamp.IsZero() {
+					templateSource = pod
+					break
+				}
+			}
+			pooledTemplate := sourcePodTemplateForPause(templateSource)
+			if err := r.markPoolPodsForEviction(ctx, latestBS, activePods); err != nil {
+				return err
+			}
+			checkedSet := sets.New(activeNames...)
+
+			firstAttempt := true
+			if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+				var latest *sandboxv1alpha1.BatchSandbox
+				if firstAttempt && latestBS.ResourceVersion != "" {
+					firstAttempt = false
+					latest = latestBS.DeepCopy()
+				} else {
+					firstAttempt = false
+					latest = &sandboxv1alpha1.BatchSandbox{}
+					if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: latestBS.Namespace, Name: latestBS.Name}, latest); err != nil {
+						return err
+					}
+					if latestBS.UID != "" && latest.UID != latestBS.UID {
+						return fmt.Errorf("BatchSandbox %s/%s UID changed before detach", latestBS.Namespace, latestBS.Name)
+					}
+					if !latest.DeletionTimestamp.IsZero() {
+						return fmt.Errorf("BatchSandbox %s/%s is terminating before detach", latestBS.Namespace, latestBS.Name)
+					}
+					if !strategy.NewPoolStrategy(latest).IsPooledMode() {
+						return nil
+					}
+					if latest.Spec.PoolRef != latestBS.Spec.PoolRef {
+						return fmt.Errorf("BatchSandbox %s/%s poolRef changed from %q to %q", latestBS.Namespace, latestBS.Name, latestBS.Spec.PoolRef, latest.Spec.PoolRef)
+					}
+					currentActive, err := activePoolPodNamesForPause(latest)
+					if err != nil {
+						return err
+					}
+					for _, name := range currentActive {
+						if !checkedSet.Has(name) {
+							return fmt.Errorf("BatchSandbox %s/%s gained unlabelled pool pod %s before detach", latestBS.Namespace, latestBS.Name, name)
+						}
+					}
+				}
+				base := latest.DeepCopy()
+				latest.Spec.Template = pooledTemplate.DeepCopy()
+				latest.Spec.PoolRef = ""
+				controllerutil.RemoveFinalizer(latest, finalizerPoolAllocation)
+				clearPoolAllocationAnnotations(latest.Annotations)
+				return r.Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+			}); err != nil {
+				return err
+			}
+			bs.Spec.Template = pooledTemplate.DeepCopy()
+			bs.Spec.PoolRef = ""
+			controllerutil.RemoveFinalizer(bs, finalizerPoolAllocation)
+			clearPoolAllocationAnnotations(bs.Annotations)
+			log.Info("Detached pooled BatchSandbox after pause", "sourcePod", templateSource.Name)
+		}
 	}
 
 	controllerKey := controllerutils.GetControllerKey(bs)
@@ -580,6 +683,10 @@ func (r *BatchSandboxReconciler) completePause(ctx context.Context, bs *sandboxv
 	log.Info("Cleared scale expectations before pod deletion", "controllerKey", controllerKey)
 
 	if !wasPooled {
+		pods, err := r.listPods(ctx, poolStrategy, bs)
+		if err != nil {
+			return err
+		}
 		for _, pod := range pods {
 			if err := r.Delete(ctx, pod); err != nil && !errors.IsNotFound(err) {
 				log.Error(err, "Failed to delete pod during pause", "pod", pod.Name)
@@ -670,6 +777,12 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 		}
 		imageMap[c.ContainerName] = immutableImage
 	}
+	if bs.Spec.Template == nil && strategy.NewPoolStrategy(bs).IsPooledMode() {
+		const msg = "Cannot resume: pooled sandbox has no concrete pod template"
+		_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, "")
+		_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "NoTemplate", msg)
+		return ctrl.Result{}, nil
+	}
 	if snapshot.Status.Format == sandboxv1alpha1.SandboxSnapshotFormatQEMUV1 {
 		if bs.Spec.Template == nil {
 			msg := "qemu-v1 restore requires a concrete pod template"
@@ -705,9 +818,13 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 			ensureImagePullSecret(latest.Spec.Template, r.ResumePullSecret)
 		}
 
+		if latest.Spec.Template == nil && latest.Spec.PoolRef != "" {
+			return errMissingTemplateForResume
+		}
 		if latest.Spec.PoolRef != "" {
 			latest.Spec.PoolRef = ""
 			controllerutil.RemoveFinalizer(latest, finalizerPoolAllocation)
+			clearPoolAllocationAnnotations(latest.Annotations)
 		}
 
 		if err := r.Patch(ctx, latest, patch); err != nil {
@@ -716,6 +833,12 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 		patched = latest.DeepCopy()
 		return nil
 	}); err != nil {
+		if stderrors.Is(err, errMissingTemplateForResume) {
+			const msg = "Cannot resume: pooled sandbox has no concrete pod template"
+			_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, "")
+			_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "NoTemplate", msg)
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -928,17 +1051,151 @@ func (r *BatchSandboxReconciler) ackPauseWithPhase(ctx context.Context, bs *sand
 	return nil
 }
 
-// findPodForSandbox finds the Pod associated with a BatchSandbox.
+// findPodForSandbox finds an active Pod associated with a BatchSandbox.
 func (r *BatchSandboxReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) (*corev1.Pod, error) {
 	poolStrategy := strategy.NewPoolStrategy(bs)
+	if poolStrategy.IsPooledMode() {
+		latestBS := &sandboxv1alpha1.BatchSandbox{}
+		if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latestBS); err != nil {
+			return nil, err
+		}
+		activeNames, err := activePoolPodNamesForPause(latestBS)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range activeNames {
+			pod := &corev1.Pod{}
+			if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: latestBS.Namespace, Name: name}, pod); err != nil {
+				if errors.IsNotFound(err) {
+					continue
+				}
+				return nil, err
+			}
+			if !pod.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if _, ok := podMatchesPoolRef(pod, latestBS.Spec.PoolRef); !ok {
+				continue
+			}
+			return pod, nil
+		}
+		return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
+	}
 	pods, err := r.listPods(ctx, poolStrategy, bs)
 	if err != nil {
 		return nil, err
 	}
-	if len(pods) == 0 {
-		return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
+	for _, pod := range pods {
+		if pod != nil && pod.DeletionTimestamp.IsZero() {
+			return pod, nil
+		}
 	}
-	return pods[0], nil
+	return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
+}
+
+func (r *BatchSandboxReconciler) liveReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// activePoolPodNamesForPause returns the ordered, deduplicated Pod names still
+// owned by bs, excluding Pods currently being released (annoAllocReleaseKey) or
+// already returned to the pool (annoAllocReleasedKey), and verifies poolRef.
+func activePoolPodNamesForPause(bs *sandboxv1alpha1.BatchSandbox) ([]string, error) {
+	alloc, err := parseSandboxAllocation(bs)
+	if err != nil {
+		return nil, err
+	}
+	if alloc.PoolRef != "" && alloc.PoolRef != bs.Spec.PoolRef {
+		return nil, fmt.Errorf("allocation poolRef %q does not match BatchSandbox %s/%s poolRef %q", alloc.PoolRef, bs.Namespace, bs.Name, bs.Spec.PoolRef)
+	}
+	release, err := parseSandboxReleased(bs)
+	if err != nil {
+		return nil, err
+	}
+	released, err := parseSandboxAllocationReleased(bs)
+	if err != nil {
+		return nil, err
+	}
+	excluded := sets.New(release.Pods...)
+	excluded.Insert(released.Pods...)
+	seen := make(sets.Set[string], len(alloc.Pods))
+	active := make([]string, 0, len(alloc.Pods))
+	for _, name := range alloc.Pods {
+		if name == "" || excluded.Has(name) || seen.Has(name) {
+			continue
+		}
+		seen.Insert(name)
+		active = append(active, name)
+	}
+	return active, nil
+}
+
+// markPoolPodsForEviction labels detached pool Pods for eviction before clearing
+// poolRef so a controller restart cannot return dirty/frozen Pods to the pool.
+// Before patching each Pod, it revalidates live BatchSandbox ownership via APIReader.
+func (r *BatchSandboxReconciler) markPoolPodsForEviction(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) error {
+	for _, pod := range pods {
+		if pod == nil || !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+			currentBS := &sandboxv1alpha1.BatchSandbox{}
+			if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, currentBS); err != nil {
+				return err
+			}
+			if bs.UID != "" && currentBS.UID != bs.UID {
+				return fmt.Errorf("BatchSandbox %s/%s UID changed before labeling pod %s", bs.Namespace, bs.Name, pod.Name)
+			}
+			if !currentBS.DeletionTimestamp.IsZero() {
+				return fmt.Errorf("BatchSandbox %s/%s is terminating before labeling pod %s", bs.Namespace, bs.Name, pod.Name)
+			}
+			if !strategy.NewPoolStrategy(currentBS).IsPooledMode() || currentBS.Spec.PoolRef != bs.Spec.PoolRef {
+				return fmt.Errorf("BatchSandbox %s/%s poolRef changed before labeling pod %s", bs.Namespace, bs.Name, pod.Name)
+			}
+			currentActive, err := activePoolPodNamesForPause(currentBS)
+			if err != nil {
+				return err
+			}
+			if !sets.New(currentActive...).Has(pod.Name) {
+				return fmt.Errorf("pod %s is no longer actively allocated to BatchSandbox %s/%s", pod.Name, bs.Namespace, bs.Name)
+			}
+
+			latest := &corev1.Pod{}
+			if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: pod.Name}, latest); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if !latest.DeletionTimestamp.IsZero() {
+				return nil
+			}
+			if podPool, ok := podMatchesPoolRef(latest, currentBS.Spec.PoolRef); !ok {
+				return fmt.Errorf("pod %s/%s belongs to pool %q (label %q), expected %q", latest.Namespace, latest.Name, podPool, latest.Labels[labelPoolName], currentBS.Spec.PoolRef)
+			}
+			if _, ok := latest.Labels[eviction.LabelEvict]; ok {
+				return nil
+			}
+			base := latest.DeepCopy()
+			if latest.Labels == nil {
+				latest.Labels = make(map[string]string)
+			}
+			latest.Labels[eviction.LabelEvict] = "true"
+			return r.Patch(ctx, latest, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clearPoolAllocationAnnotations(annotations map[string]string) {
+	if annotations == nil {
+		return
+	}
+	delete(annotations, annoAllocStatusKey)
+	delete(annotations, annoAllocReleaseKey)
+	delete(annotations, annoAllocReleasedKey)
 }
 
 func (r *BatchSandboxReconciler) setCondition(
@@ -989,4 +1246,12 @@ func (r *BatchSandboxReconciler) setCondition(
 	}
 	r.StatusRVExpectation.Expect(latest)
 	return nil
+}
+
+func podMatchesPoolRef(pod *corev1.Pod, expectedPoolRef string) (string, bool) {
+	if expectedPoolRef == "" {
+		return "", false
+	}
+	resolved := poolNameForPod(pod)
+	return resolved, resolved != "" && resolved == expectedPoolRef
 }
