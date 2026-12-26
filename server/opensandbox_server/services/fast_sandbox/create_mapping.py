@@ -249,6 +249,18 @@ def map_create_request(
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
 
     if request.snapshot_id:
+        # Full and rootfsOnly snapshots both carry the recorded policy, which
+        # wins over a requested one without the caller knowing.
+        if request.network_policy is not None:
+            reason = (
+                "is not supported with a snapshot restore on fsb; the restored sandbox "
+                "keeps the recorded policy, change it through the networkpolicy endpoints"
+            )
+            if request.credential_proxy and request.credential_proxy.enabled:
+                # The request model requires networkPolicy with the proxy, so
+                # say that the proxy flag has to go too.
+                reason += "; omit credentialProxy as well, because it requires networkPolicy"
+            raise UnsupportedFieldError("networkPolicy", reason)
         if runtime_init_enabled:
             if request._resolved_snapshot_runtime_envs is None:
                 raise UnsupportedFieldError(

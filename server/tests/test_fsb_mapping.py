@@ -1051,3 +1051,29 @@ def test_map_create_snapshot_without_caller_limits_is_valid():
         pool_is_resource_aware=True,
     )
     assert create.resources.limits.cpu == "2"
+
+
+@pytest.mark.parametrize("rootfs_only", [False, True])
+def test_snapshot_restore_rejects_network_policy(rootfs_only):
+    request = _base_request(network_policy=NetworkPolicy(default_action="deny", egress=[]))
+    request.snapshot_id = "snap-1"
+    request._resolved_rootfs_only = rootfs_only
+
+    with pytest.raises(UnsupportedFieldError) as exc:
+        map_create_request(request, "sbx-1", "ns-1", now=NOW)
+
+    assert exc.value.field == "networkPolicy"
+    assert exc.value.status_code == 400
+
+
+def test_snapshot_restore_rejects_credential_proxy_with_hint():
+    request = _base_request(
+        network_policy=NetworkPolicy(default_action="deny", egress=[]),
+        credential_proxy={"enabled": True},
+    )
+    request.snapshot_id = "snap-1"
+
+    with pytest.raises(UnsupportedFieldError, match="omit credentialProxy") as exc:
+        map_create_request(request, "sbx-1", "ns-1", now=NOW)
+
+    assert exc.value.field == "networkPolicy"
