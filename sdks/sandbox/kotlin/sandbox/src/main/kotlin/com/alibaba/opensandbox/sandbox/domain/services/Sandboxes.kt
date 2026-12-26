@@ -251,11 +251,11 @@ interface Sandboxes {
     fun createSandboxFromTemplate(
         templateId: String,
         timeout: Duration,
-        metadata: Map<String, String>,
-        networkPolicy: NetworkPolicy?,
-        extensions: Map<String, String>,
-        idlePolicy: IdlePolicy?,
-        env: Map<String, String>,
+        metadata: Map<String, String> = emptyMap(),
+        networkPolicy: NetworkPolicy? = null,
+        extensions: Map<String, String> = emptyMap(),
+        idlePolicy: IdlePolicy? = null,
+        env: Map<String, String> = emptyMap(),
     ): SandboxCreateResponse {
         if (env.isEmpty()) {
             return createSandboxFromTemplate(
@@ -281,7 +281,7 @@ interface Sandboxes {
         extensions: Map<String, String> = emptyMap(),
         idlePolicy: IdlePolicy? = null,
         env: Map<String, String> = emptyMap(),
-        secureAccess: Boolean = false,
+        secureAccess: Boolean,
     ): SandboxCreateResponse {
         if (!secureAccess) {
             return createSandboxFromTemplate(
