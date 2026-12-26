@@ -19,6 +19,7 @@ package com.alibaba.opensandbox.sandbox.api.models.execd
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -50,6 +51,15 @@ value class ResultData(val raw: JsonObject) {
     }
 
     fun getStringResult(key: String): String? = raw[key]?.jsonPrimitive?.contentOrNull
+
+    /**
+     * Every entry except `text`, unfiltered: `results` in `specs/execd-api.yaml` holds only MIME types,
+     * and execd sends `text/plain` as `text`.
+     */
+    fun getMimeProperties(): Map<String, String> =
+        raw.filterKeys { it != "text" }.mapValues { (_, value) ->
+            if (value is JsonPrimitive && value.isString) value.content else value.toString()
+        }
 }
 
 @Serializable
