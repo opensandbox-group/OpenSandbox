@@ -323,6 +323,10 @@ export interface SandboxCreateFromTemplateOptions {
    */
   idlePolicy?: IdlePolicy;
   /**
+   * Whether to enable secured access for sandbox endpoints.
+   */
+  secureAccess?: boolean;
+  /**
    * Optional signal used to cancel creation and readiness requests.
    */
   signal?: AbortSignal;
@@ -845,6 +849,7 @@ export class Sandbox {
         : undefined,
       extensions: opts.extensions ?? {},
       ...(opts.idlePolicy == null ? {} : { idlePolicy: opts.idlePolicy }),
+      ...(opts.secureAccess === undefined ? {} : { secureAccess: opts.secureAccess }),
     };
 
     let sandboxId: SandboxId | undefined;

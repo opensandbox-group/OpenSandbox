@@ -487,6 +487,11 @@ func (ps *poolState) compactQueueIfNeeded() {
 // rebuildQueue rebuilds the idleQueue to only include IDs that exist in idleMap,
 // preserving FIFO order. Must be called with ps.mu held.
 func (ps *poolState) rebuildQueue() {
+	// Every live ID has a queue slot, so equal lengths rule out stale slots.
+	if len(ps.idleQueue) == len(ps.idleMap) {
+		return
+	}
+
 	newQueue := make([]string, 0, len(ps.idleMap))
 	for _, id := range ps.idleQueue {
 		if _, exists := ps.idleMap[id]; exists {

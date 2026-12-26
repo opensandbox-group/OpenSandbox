@@ -651,7 +651,6 @@ class TestSandboxCreate:
         ("--resource", "cpu=1"),
         ("--entrypoint", "sh"),
         ("--credential-proxy", None),
-        ("--secure-access", None),
         ("--snapshot-id", "snap-1"),
     ])
     def test_create_from_template_rejects_workload_flags_with_env(
@@ -674,13 +673,71 @@ class TestSandboxCreate:
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
 
-    def test_create_from_template_rejects_secure_access(self, runner: CliRunner) -> None:
-        result = _invoke(
-            runner,
-            ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
-        )
+    def test_create_from_template_forwards_secure_access_flag_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-sec"
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
+        request_path = tmp_path / "template-secure-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 1800,
+            "secureAccess": True,
+        }))
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
+    def test_create_from_template_secure_access_errors_clearly_on_older_sdk(
+        self, runner: CliRunner
+    ) -> None:
+        def _legacy_create_from_template(
+            template_id, *, timeout, connection_config=None, skip_health_check=False
+        ):
+            raise AssertionError("should not be called")
+
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch(
+                 "opensandbox.sync.sandbox.SandboxSync.create_from_template",
+                 new=_legacy_create_from_template,
+             ):
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+            )
+
         assert result.exit_code != 0
-        assert "--secure-access cannot be combined with --template" in result.output
+        assert "does not support template 'secure_access'" in result.output
+        assert "Upgrade 'opensandbox'" in result.output
 
     @pytest.mark.parametrize(
         ("flags", "expected_resource_kwargs"),
@@ -878,7 +935,6 @@ class TestSandboxCreate:
         ("entrypoint", ["sh"]),
         ("platform", {"os": "linux", "arch": "amd64"}),
         ("credentialProxy", True),
-        ("secureAccess", True),
         ("lifecycle", {"preStart": {"command": ["echo", "hi"]}}),
         ("image", "python:3.12"),
         ("snapshotId", "snap-1"),
@@ -1614,18 +1670,68 @@ class TestSandboxHealth:
 
 
 class TestFileCat:
-    def test_cat_outputs_content(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("args", "offset", "limit", "encoding", "content"),
+        [
+            ([], None, None, "utf-8", "hello world\n"),
+            (["--limit", "1"], None, 1, "utf-8", "first"),
+            (["--offset", "9"], 9, None, "utf-8", ""),
+            (
+                ["--offset", str(2**63 - 1), "--limit", str(2**63 - 1)],
+                2**63 - 1, 2**63 - 1, "utf-8", "",
+            ),
+            (
+                ["--offset", "2", "--limit", "2", "--encoding", "latin-1"],
+                2, 2, "latin-1", "café\nlast",
+            ),
+        ],
+    )
+    def test_cat_outputs_content(
+        self,
+        runner: CliRunner,
+        args: list[str],
+        offset: int | None,
+        limit: int | None,
+        encoding: str,
+        content: str,
+    ) -> None:
         mock_sb = MagicMock()
-        mock_sb.files.read_file.return_value = "hello world"
+        mock_sb.files.read_file.return_value = content
         result = _invoke(
             runner,
-            ["file", "cat", "sb-1", "/etc/hostname"],
+            ["file", "cat", "sb-1", "/tmp/log", *args],
             sandbox=mock_sb,
             output_format="table",
         )
         assert result.exit_code == 0
-        assert "hello world" in result.output
-        mock_sb.files.read_file.assert_called_once_with("/etc/hostname", encoding="utf-8")
+        assert result.output == content
+        mock_sb.files.read_file.assert_called_once_with(
+            "/tmp/log", encoding=encoding, offset=offset, limit=limit
+        )
+
+    @pytest.mark.parametrize("option", ["--offset", "--limit"])
+    @pytest.mark.parametrize("value", ["0", "-1", "1.5", str(2**63)])
+    def test_invalid_line_range_fails_before_connecting(
+        self, runner: CliRunner, option: str, value: str
+    ) -> None:
+        with (
+            patch("opensandbox_cli.main.resolve_config", return_value={}),
+            patch("opensandbox_cli.main.ClientContext.connect_sandbox") as connect,
+        ):
+            result = runner.invoke(cli, ["file", "cat", "sb-1", "/tmp/log", option, value])
+        assert result.exit_code == 2
+        assert f"Invalid value for '{option}'" in result.output
+        connect.assert_not_called()
+
+    def test_cat_closes_on_read_error(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.files.read_file.side_effect = OSError("read failed")
+        result = _invoke(
+            runner, ["file", "cat", "sb-1", "/tmp/log", "--limit", "2"], sandbox=sandbox
+        )
+        assert result.exit_code == 1
+        assert "read failed" in result.output
+        sandbox.close.assert_called_once()
 
 
 @pytest.mark.parametrize("command", ["write", "mkdir", "chmod"])

@@ -77,9 +77,8 @@ func (c *Controller) storeCommandKernel(sessionID string, kernel *commandKernel)
 	c.commandClientMap.Store(sessionID, kernel)
 }
 
-// stdLogDescriptor creates temporary files for capturing command output.
-// It ensures the temp directory exists before opening files, so that commands
-// continue to work even after the /tmp directory has been removed and recreated.
+// Recheck the output directory on each command because a workload can remove
+// or replace it after execd starts.
 func (c *Controller) stdLogDescriptor(session string) (io.WriteCloser, io.WriteCloser, error) {
 	logDir := c.commandOutputDir()
 	if err := ensurePrivateCommandOutputDir(logDir); err != nil {
@@ -109,6 +108,9 @@ func (c *Controller) combinedOutputDescriptor(session string) (io.WriteCloser, e
 }
 
 func (c *Controller) commandOutputDir() string {
+	if c.outputDir != "" {
+		return c.outputDir
+	}
 	return filepath.Join(os.TempDir(), commandOutputDirName)
 }
 
@@ -243,16 +245,19 @@ func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
 func (c *Controller) cleanupOrphanedCommandOutputs(now time.Time) {
 	cutoff := now.Add(-commandOutputRetention)
 	protected := c.protectedCommandOutputPaths()
-	if err := ensurePrivateCommandOutputDir(c.commandOutputDir()); err != nil {
+	dir := c.commandOutputDir()
+	if err := ensurePrivateCommandOutputDir(dir); err != nil {
 		log.Warn("command output: skip private cleanup: %v", err)
 	} else {
-		cleanupStaleCommandOutputFiles(c.commandOutputDir(), cutoff, legacyCommandOutputPattern.MatchString, protected)
+		cleanupStaleCommandOutputFiles(dir, cutoff, legacyCommandOutputPattern.MatchString, protected)
 	}
-	cleanupStaleCommandOutputFiles(os.TempDir(), cutoff, legacyCommandOutputPattern.MatchString, nil)
+	// An explicit default path still uses the layout that owns legacy files in the temp root.
+	if tmp := os.TempDir(); dir == filepath.Join(tmp, commandOutputDirName) {
+		cleanupStaleCommandOutputFiles(tmp, cutoff, legacyCommandOutputPattern.MatchString, nil)
+	}
 }
 
-// StartCommandOutputJanitor bounds command metadata and output retention and
-// removes legacy files that older execd versions placed directly in /tmp.
+// StartCommandOutputJanitor bounds command metadata and output retention.
 func (c *Controller) StartCommandOutputJanitor(ctx context.Context) error {
 	// Create and validate the private directory synchronously, before init mode
 	// launches the sandbox workload. A workload may otherwise pre-create the

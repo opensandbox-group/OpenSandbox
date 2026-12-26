@@ -1260,7 +1260,7 @@ class CreateSandboxRequest(BaseModel):
         default=False,
         description=(
             "Opts the sandbox into secured access for endpoint access. "
-            "Currently supported only for Kubernetes sandboxes exposed through ingress gateway mode. "
+            "Supported for Kubernetes pod sandboxes and fast-sandbox (fsb-) sandboxes exposed through ingress gateway mode. "
             "When enabled, the server provisions the required request headers and returns them with endpoint responses."
         ),
     )
@@ -1285,7 +1285,7 @@ class CreateSandboxRequest(BaseModel):
             "exclusive with image and snapshotId; in template mode the workload "
             "shape is fixed by the template's golden image, so entrypoint, "
             "resourceLimits, resourceRequests, platform, "
-            "secureAccess and lifecycle hooks are rejected. volumes is accepted "
+            "and lifecycle hooks are rejected. secureAccess and volumes are accepted "
             "when supported by the target pool (Volume.pvc on volume-enabled "
             "Firecracker pools using templates built with VirtIO-PCI support, "
             "provided mountPath does not overlap an active process working "
@@ -1322,7 +1322,6 @@ class CreateSandboxRequest(BaseModel):
                 "resourceLimits": self.resource_limits is not None,
                 "resourceRequests": self.resource_requests is not None,
                 "platform": self.platform is not None,
-                "secureAccess": self.secure_access,
                 "lifecycle": self.lifecycle is not None and self.lifecycle.has_hooks,
             }
             present = [name for name, is_set in conflicts.items() if is_set]

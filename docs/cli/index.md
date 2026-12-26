@@ -88,7 +88,7 @@ osb sandbox create --image python:3.12 --timeout none \
   --volumes-file volumes.json \
   --credential-proxy
 
-# Enable secured endpoint access (on-demand Kubernetes gateway mode only; unsupported on Fast Sandbox, Docker, or poolRef)
+# Enable secured endpoint access (gateway mode; supported on on-demand Kubernetes and Fast Sandbox; unsupported on Docker or poolRef)
 osb sandbox create --image python:3.12 --secure-access -o json
 
 # From a published Fast Sandbox template (--timeout is required) or snapshot
@@ -107,7 +107,7 @@ osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, and `--network-policy-file` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--secure-access` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
 
 Create from a snapshot:
 
@@ -165,6 +165,12 @@ osb terminal <sandbox-id> -w /workspace
 ```
 
 ### Files
+
+To read part of a text file, use `--offset` for the first line (1-based) and `--limit` for the maximum number of lines. Both accept positive signed 64-bit integers. With only `--limit`, reading starts at line 1. With only `--offset`, reading continues to the end. In line mode, execd joins the selected lines with LF and does not append a final newline. Omit both flags to read the whole file as usual.
+
+```bash
+osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw
+```
 
 Regular-file downloads stage atomically into the target directory and replace the destination only after transfer succeeds (streaming directly when targeting `/dev/stdout`):
 
