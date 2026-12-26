@@ -28,8 +28,9 @@ import (
 )
 
 const (
-	fastSandboxStaticTokenTag   = "opensandbox-fsb-secure-v1"
-	fastSandboxStaticTokenBytes = 24
+	fastSandboxStaticTokenTag    = "opensandbox-fsb-secure-v1"
+	kubernetesStaticTokenTag     = "opensandbox-k8s-secure-v1"
+	staticSecureAccessTokenBytes = 24
 )
 
 var (
@@ -250,13 +251,25 @@ func (v *Verifier) VerifySignature(signature, sandboxID string, port int, expire
 // OpenSandbox-Secure-Access token for a Fast Sandbox instance from the shared
 // secure-access key ring and immutable sandbox identity.
 func (v *Verifier) DeriveFastSandboxStaticToken(keyID, namespace, sandboxID, sandboxUID string) (string, error) {
+	return v.deriveStaticToken(fastSandboxStaticTokenTag, keyID, namespace, sandboxID, sandboxUID)
+}
+
+// DeriveKubernetesStaticToken deterministically derives the per-sandbox static
+// OpenSandbox-Secure-Access token for a Kubernetes BatchSandbox or AgentSandbox
+// CR from the shared secure-access key ring and immutable CR identity
+// (metadata.namespace, metadata.name, metadata.uid).
+func (v *Verifier) DeriveKubernetesStaticToken(keyID, namespace, resourceName, sandboxUID string) (string, error) {
+	return v.deriveStaticToken(kubernetesStaticTokenTag, keyID, namespace, resourceName, sandboxUID)
+}
+
+func (v *Verifier) deriveStaticToken(tag, keyID, namespace, resourceName, sandboxUID string) (string, error) {
 	if !v.Enabled() {
 		return "", ErrVerifierNotConfigured
 	}
 	if len(keyID) != 1 || !((keyID[0] >= '0' && keyID[0] <= '9') || (keyID[0] >= 'a' && keyID[0] <= 'z')) {
 		return "", fmt.Errorf("%w: invalid access control key_id", ErrVerifierNotConfigured)
 	}
-	if namespace == "" || sandboxID == "" || sandboxUID == "" {
+	if namespace == "" || resourceName == "" || sandboxUID == "" {
 		return "", fmt.Errorf("%w: incomplete sandbox identity for secure access", ErrVerifierNotConfigured)
 	}
 	secret, ok := v.Keys[keyID]
@@ -264,6 +277,6 @@ func (v *Verifier) DeriveFastSandboxStaticToken(keyID, namespace, sandboxID, san
 		return "", fmt.Errorf("%w: unknown access control key_id %q", ErrVerifierNotConfigured, keyID)
 	}
 	h := hmac.New(sha256.New, secret)
-	_, _ = h.Write([]byte(fmt.Sprintf("%s\n%s\n%s\n%s\n", fastSandboxStaticTokenTag, namespace, sandboxID, sandboxUID)))
-	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:fastSandboxStaticTokenBytes]), nil
+	_, _ = h.Write([]byte(fmt.Sprintf("%s\n%s\n%s\n%s\n", tag, namespace, resourceName, sandboxUID)))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:staticSecureAccessTokenBytes]), nil
 }

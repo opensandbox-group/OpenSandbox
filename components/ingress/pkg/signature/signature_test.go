@@ -249,3 +249,50 @@ func TestParsePortSegment_RejectsSign(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, 8080, p)
 }
+
+func TestDeriveKubernetesStaticToken_CrossLanguageVectorAndErrors(t *testing.T) {
+	v := &Verifier{
+		Keys: map[string][]byte{
+			"a": []byte("cross-lang-k8s-secret"),
+		},
+	}
+
+	// Cross-language vectors shared with server/tests/k8s/test_kubernetes_service.py.
+	k8sTok, err := v.DeriveKubernetesStaticToken(
+		"a",
+		"tenant-a",
+		"sandbox-12345",
+		"550e8400-e29b-41d4-a716-446655440000",
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, "6I-872xcL0eg4MB5lcXuHRwyOWrBt_-W", k8sTok)
+
+	fsbTok, err := v.DeriveFastSandboxStaticToken(
+		"a",
+		"tenant-a",
+		"sandbox-12345",
+		"550e8400-e29b-41d4-a716-446655440000",
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, "_WxhcHk6g84vL4KhAEpCDAJUmp7QgGS6", fsbTok)
+	assert.NotEqual(t, k8sTok, fsbTok, "domain tags must separate K8s and Fast Sandbox tokens")
+
+	var nilVerifier *Verifier
+	_, err = nilVerifier.DeriveKubernetesStaticToken("a", "tenant-a", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("z", "tenant-a", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("A", "tenant-a", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("a", "", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("a", "tenant-a", "", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("a", "tenant-a", "sandbox-12345", "")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+}

@@ -4067,3 +4067,41 @@ spec:
         assert exc_info.value.status_code == 400
         assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
         assert "pooled pods are pre-created" in exc_info.value.detail["message"]
+
+    def test_create_workload_keeps_secure_access_annotation_on_cr_only(
+        self, mock_k8s_client
+    ):
+        from opensandbox_server.api.schema import ImageSpec
+        from opensandbox_server.services.constants import (
+            SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+            SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
+        )
+
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "sbx-sec", "uid": "uid-sec"}
+        }
+        provider = BatchSandboxProvider(mock_k8s_client)
+        provider.create_workload(
+            sandbox_id="sbx-sec",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11"),
+            entrypoint=["sleep", "infinity"],
+            env={"EXECD_ACCESS_TOKEN": "fallback-tok"},
+            resource_limits={"cpu": "500m", "memory": "512Mi"},
+            labels={"opensandbox.io/id": "sbx-sec"},
+            annotations={
+                SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "legacy-tok",
+                "custom.example.com/keep": "yes",
+            },
+            expires_at=None,
+            execd_image="ghcr.io/opensandbox/execd:test",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        cr_annotations = body["metadata"]["annotations"]
+        pod_annotations = body["spec"]["template"]["metadata"]["annotations"]
+        assert cr_annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] == "v1:a"
+        assert SANDBOX_SECURE_ACCESS_ANNOTATION_KEY not in pod_annotations
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in pod_annotations
+        assert pod_annotations["custom.example.com/keep"] == "yes"
