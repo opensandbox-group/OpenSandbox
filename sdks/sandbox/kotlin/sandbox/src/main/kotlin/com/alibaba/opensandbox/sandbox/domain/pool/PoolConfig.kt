@@ -82,6 +82,7 @@ class PoolConfig private constructor(
     val connectionConfig: ConnectionConfig,
     val creationSpec: PoolCreationSpec,
     val sandboxCreator: PooledSandboxCreator?,
+    val sandboxDestroyer: PooledSandboxDestroyer?,
     val degradedThreshold: Int,
     val acquireReadyTimeout: Duration,
     val acquireHealthCheckPollingInterval: Duration,
@@ -179,6 +180,7 @@ class PoolConfig private constructor(
             connectionConfig = connectionConfig,
             creationSpec = creationSpec,
             sandboxCreator = sandboxCreator,
+            sandboxDestroyer = sandboxDestroyer,
             degradedThreshold = degradedThreshold,
             acquireReadyTimeout = acquireReadyTimeout,
             acquireHealthCheckPollingInterval = acquireHealthCheckPollingInterval,
@@ -210,6 +212,7 @@ class PoolConfig private constructor(
         private var connectionConfig: ConnectionConfig? = null
         private var creationSpec: PoolCreationSpec? = null
         private var sandboxCreator: PooledSandboxCreator? = null
+        private var sandboxDestroyer: PooledSandboxDestroyer? = null
         private var degradedThreshold: Int = DEFAULT_DEGRADED_THRESHOLD
         private var acquireReadyTimeout: Duration = DEFAULT_ACQUIRE_READY_TIMEOUT
         private var acquireHealthCheckPollingInterval: Duration = DEFAULT_ACQUIRE_HEALTH_CHECK_POLLING_INTERVAL
@@ -271,6 +274,11 @@ class PoolConfig private constructor(
 
         fun creationSpec(creationSpec: PoolCreationSpec): Builder {
             this.creationSpec = creationSpec
+            return this
+        }
+
+        fun sandboxDestroyer(sandboxDestroyer: PooledSandboxDestroyer): Builder {
+            this.sandboxDestroyer = sandboxDestroyer
             return this
         }
 
@@ -408,6 +416,7 @@ class PoolConfig private constructor(
                 connectionConfig = conn,
                 creationSpec = spec,
                 sandboxCreator = sandboxCreator,
+                sandboxDestroyer = sandboxDestroyer,
                 degradedThreshold = degradedThreshold,
                 acquireReadyTimeout = acquireReadyTimeout,
                 acquireHealthCheckPollingInterval = acquireHealthCheckPollingInterval,

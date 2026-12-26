@@ -22,6 +22,8 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolAcquireFailedException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolEmptyException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolNotRunningException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxNotFoundException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Host
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
@@ -38,6 +40,10 @@ import com.alibaba.opensandbox.sandbox.domain.pool.PoolSnapshot
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolState
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolStateStore
 import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxCreator
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyContext
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyReason
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyer
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxKillOutcome
 import com.alibaba.opensandbox.sandbox.domain.pool.SandboxPreparer
 import com.alibaba.opensandbox.sandbox.domain.pool.StoreCounters
 import com.alibaba.opensandbox.sandbox.domain.pool.TakeIdleResult
@@ -60,6 +66,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -880,6 +887,7 @@ class SandboxPoolTest {
 
     @Test
     fun `shutdown graceful waits for asynchronous discarded sandbox cleanup`() {
+        val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
         val store = DiscardingPoolStateStore()
         val manager = mockk<SandboxManager>(relaxed = true)
         val directSandbox = mockk<Sandbox>(relaxed = true)
@@ -900,6 +908,7 @@ class SandboxPoolTest {
         val pool =
             buildDiscardedCleanupPool(
                 store = store,
+                destroyer = PooledSandboxDestroyer { events.add(it) },
                 manager = manager,
                 directSandbox = directSandbox,
                 drainTimeout = Duration.ofSeconds(2),
@@ -931,6 +940,9 @@ class SandboxPoolTest {
             releaseCleanup.countDown()
             assertTrue(shutdownCompleted.await(5, TimeUnit.SECONDS))
 
+            val event = requireNotNull(events.poll(5, TimeUnit.SECONDS))
+            assertEquals(PooledSandboxDestroyReason.ACQUIRE_STALE, event.reason)
+            assertEquals("near-expiry-id", event.sandboxId)
             assertEquals(null, shutdownFailure.get())
             assertEquals(false, cleanupInterrupted.get())
             assertEquals(0, pool.snapshot().inFlightOperations)
@@ -1055,6 +1067,7 @@ class SandboxPoolTest {
 
     @Test
     fun `stale acquire cleanup triggers replenish before periodic reconcile`() {
+        val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
         val store = CountingPoolStateStore()
         val manager = mockk<SandboxManager>(relaxed = true)
         val created = AtomicInteger(0)
@@ -1070,6 +1083,7 @@ class SandboxPoolTest {
                 .stateStore(store)
                 .connectionConfig(ConnectionConfig.builder().build())
                 .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                .sandboxDestroyer { events.add(it) }
                 .sandboxCreator(
                     PooledSandboxCreator {
                         val index = created.incrementAndGet()
@@ -1099,6 +1113,9 @@ class SandboxPoolTest {
             }
 
             assertTrue(killed.await(5, TimeUnit.SECONDS))
+            val event = requireNotNull(events.poll(5, TimeUnit.SECONDS))
+            assertEquals(PooledSandboxDestroyReason.ACQUIRE_UNHEALTHY, event.reason)
+            assertEquals("warmup-1", event.sandboxId)
             awaitCondition {
                 created.get() == 2 && store.snapshotCounters("cleanup-reconcile-pool").idleCount == 1
             }
@@ -1487,6 +1504,7 @@ class SandboxPoolTest {
 
     @Test
     fun `warmup Error cleans sandbox and releases rolling slot without immediate replacement`() {
+        val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
         val store = InMemoryPoolStateStore()
         val manager = mockk<SandboxManager>(relaxed = true)
         val firstSandbox = mockk<Sandbox>(relaxed = true)
@@ -1502,6 +1520,7 @@ class SandboxPoolTest {
                 .stateStore(store)
                 .connectionConfig(ConnectionConfig.builder().build())
                 .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                .sandboxDestroyer { events.add(it) }
                 .sandboxCreator(
                     PooledSandboxCreator {
                         created.incrementAndGet()
@@ -1529,6 +1548,9 @@ class SandboxPoolTest {
             assertEquals(1, created.get(), "failed warmup must not be retried before the periodic tick")
             assertEquals(0, store.snapshotCounters("warmup-error-pool").idleCount)
             verify(exactly = 1) { firstSandbox.kill() }
+            val event = requireNotNull(events.poll(5, TimeUnit.SECONDS))
+            assertEquals(PooledSandboxDestroyReason.WARMUP_ROLLBACK, event.reason)
+            assertSame(firstSandbox, event.sandbox)
             verify(exactly = 1) { firstSandbox.close() }
         } finally {
             pool.releaseAllIdle()
@@ -1713,6 +1735,53 @@ class SandboxPoolTest {
         val pool = buildPool()
         assertThrows(PoolNotRunningException::class.java) {
             pool.acquire(policy = AcquirePolicy.DIRECT_CREATE)
+        }
+    }
+
+    @Test
+    fun `serial and concurrent release report each kill outcome and isolate callback failures`() {
+        for (concurrency in listOf(1, 2)) {
+            val store = InMemoryPoolStateStore()
+            val manager = mockk<SandboxManager>(relaxed = true)
+            every { manager.killSandbox("gone") } throws SandboxNotFoundException()
+            every { manager.killSandbox("unknown") } throws SandboxApiException(statusCode = 404)
+            val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
+            val resumeCallback = CountDownLatch(1)
+            val config =
+                PoolConfig.builder()
+                    .poolName("release")
+                    .ownerId("owner")
+                    .maxIdle(0)
+                    .stateStore(store)
+                    .connectionConfig(ConnectionConfig.builder().build())
+                    .creationSpec(PoolCreationSpec.builder().image("ubuntu").build())
+                    .sandboxDestroyer {
+                        events.add(it)
+                        if (it.sandboxId == "gone") resumeCallback.await(10, TimeUnit.SECONDS)
+                        error("callback failure")
+                    }
+                    .build()
+            val pool = SandboxPool(config) { manager }
+            val outcomes =
+                mapOf(
+                    "ok" to PooledSandboxKillOutcome.KILLED,
+                    "gone" to PooledSandboxKillOutcome.NOT_FOUND,
+                    "unknown" to PooledSandboxKillOutcome.FAILED,
+                )
+            outcomes.keys.forEach { store.putIdle("release", it) }
+            val caller = Executors.newSingleThreadExecutor()
+            try {
+                val release = caller.submit<Int> { if (concurrency == 1) pool.releaseAllIdle() else pool.releaseAllIdle(concurrency) }
+                assertEquals(3, release.get(5, TimeUnit.SECONDS))
+                resumeCallback.countDown()
+                val received = List(3) { requireNotNull(events.poll(5, TimeUnit.SECONDS)) }
+                assertEquals(outcomes, received.associate { it.sandboxId to it.killOutcome })
+                assertTrue(received.all { it.poolName == "release" && it.ownerId == "owner" && it.sandbox == null })
+                assertTrue(received.all { it.reason == PooledSandboxDestroyReason.RELEASE_ALL_IDLE })
+            } finally {
+                resumeCallback.countDown()
+                caller.shutdownNow()
+            }
         }
     }
 
@@ -2177,7 +2246,9 @@ class SandboxPoolTest {
 
     @Test
     fun `custom direct create kills and closes when renew fails`() {
+        val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
         val sandbox = mockk<Sandbox>()
+        every { sandbox.id } returns "rollback"
         every { sandbox.renew(Duration.ofMinutes(5)) } throws RuntimeException("renew failed")
         every { sandbox.kill() } just runs
         every { sandbox.close() } just runs
@@ -2190,6 +2261,7 @@ class SandboxPoolTest {
                 .stateStore(InMemoryPoolStateStore())
                 .connectionConfig(ConnectionConfig.builder().build())
                 .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                .sandboxDestroyer { events.add(it) }
                 .sandboxCreator(PooledSandboxCreator { sandbox })
                 .drainTimeout(Duration.ofMillis(50))
                 .build()
@@ -2201,6 +2273,9 @@ class SandboxPoolTest {
             }
 
             verify(exactly = 1) { sandbox.kill() }
+            val event = requireNotNull(events.poll(5, TimeUnit.SECONDS))
+            assertEquals(PooledSandboxDestroyReason.ACQUIRE_ROLLBACK, event.reason)
+            assertSame(sandbox, event.sandbox)
             verify(exactly = 1) { sandbox.close() }
         } finally {
             pool.shutdown(graceful = false)
@@ -2229,6 +2304,7 @@ class SandboxPoolTest {
         manager: SandboxManager,
         directSandbox: Sandbox,
         drainTimeout: Duration,
+        destroyer: PooledSandboxDestroyer? = null,
     ): SandboxPool =
         SandboxPool(
             config =
@@ -2243,6 +2319,7 @@ class SandboxPoolTest {
                     .sandboxCreator(PooledSandboxCreator { directSandbox })
                     .acquireMinRemainingTtl(Duration.ofMinutes(1))
                     .idleTimeout(Duration.ofMinutes(10))
+                    .apply { destroyer?.let { sandboxDestroyer(it) } }
                     .drainTimeout(drainTimeout)
                     .build(),
             sandboxManagerFactory = { manager },

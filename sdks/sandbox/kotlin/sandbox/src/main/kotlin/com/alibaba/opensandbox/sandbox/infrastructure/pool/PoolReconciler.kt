@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.pool
 
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolConfig
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolStateStore
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyReason
 import org.slf4j.LoggerFactory
 
 /**
@@ -40,7 +41,7 @@ internal object PoolReconciler {
     fun runReconcileTick(
         config: PoolConfig,
         stateStore: PoolStateStore,
-        onDiscardSandbox: (String) -> Unit = {},
+        onDiscardSandbox: (String, PooledSandboxDestroyReason) -> Unit = { _, _ -> },
         onPrimaryAcquired: () -> Unit = {},
         warmingCount: Int,
         submitWarmups: (Int) -> Unit,
@@ -68,7 +69,7 @@ internal object PoolReconciler {
     private fun runPrimaryReplenishOnce(
         config: PoolConfig,
         stateStore: PoolStateStore,
-        onDiscardSandbox: (String) -> Unit,
+        onDiscardSandbox: (String, PooledSandboxDestroyReason) -> Unit,
         warmingCount: Int,
         submitWarmups: (Int) -> Unit,
     ) {
@@ -80,7 +81,7 @@ internal object PoolReconciler {
         for (sandboxId in discardedAlive) {
             // Reaped near-expiry but server-side TTL has not yet elapsed; kill so the live sandbox
             // does not linger past its pool membership and consume quota.
-            onDiscardSandbox(sandboxId)
+            onDiscardSandbox(sandboxId, PooledSandboxDestroyReason.RECONCILE_EXPIRED)
         }
         val counters = stateStore.snapshotCounters(poolName)
         val excess = (counters.idleCount - config.maxIdle).coerceAtLeast(0)
@@ -127,7 +128,7 @@ internal object PoolReconciler {
     private fun shrinkExcessIdle(
         config: PoolConfig,
         stateStore: PoolStateStore,
-        onDiscardSandbox: (String) -> Unit,
+        onDiscardSandbox: (String, PooledSandboxDestroyReason) -> Unit,
         toRemove: Int,
     ) {
         val poolName = config.poolName
@@ -146,7 +147,7 @@ internal object PoolReconciler {
             }
             val sandboxId = stateStore.tryTakeIdle(poolName) ?: return
             try {
-                onDiscardSandbox(sandboxId)
+                onDiscardSandbox(sandboxId, PooledSandboxDestroyReason.RECONCILE_EXCESS)
             } catch (e: Exception) {
                 logger.warn(
                     "Reconcile shrink sandbox cleanup failed: pool_name={} sandbox_id={} error={}",
