@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
@@ -202,6 +203,14 @@ func (m *MultiMergedView) WriteFileReader(path string, r io.Reader, perm os.File
 		return 0, err
 	}
 	return rt.fs.WriteFileReader(p, r, perm)
+}
+
+func (m *MultiMergedView) SetModifiedTime(path string, mtime time.Time) error {
+	rt, p, err := m.route(path)
+	if err != nil {
+		return err
+	}
+	return rt.fs.SetModifiedTime(p, mtime)
 }
 
 func (m *MultiMergedView) Remove(path string) error {

@@ -152,7 +152,8 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
                 Path = entry.Path,
                 Mode = entry.Mode,
                 Owner = entry.Owner,
-                Group = entry.Group
+                Group = entry.Group,
+                ModifiedAt = entry.ModifiedAt
             };
 
             var metadataJson = JsonSerializer.Serialize(metadata, JsonOptions);

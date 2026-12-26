@@ -1705,6 +1705,12 @@ export interface components {
              * @example 755
              */
             mode?: number;
+            /**
+             * Format: date-time
+             * @description Optional last modification time to apply after the content, ownership and mode have been written. Use RFC 3339 with an explicit timezone and up to nanosecond precision (for example, 2020-09-13T12:26:40.123456789Z). The access time is left unchanged. Omit the field to keep the upload's own write time.
+             * @example 2020-09-13T12:26:40.123456789Z
+             */
+            modified_at?: string;
         };
         /** @description File rename/move operation. Both src and dest must be non-empty. On ordinary filesystem routes, including execution-identity routes, paths must also remain non-empty after environment-variable and home-directory expansion; isolated-session paths are literal. Missing or empty paths, or empty expansions on ordinary routes, return 400 INVALID_REQUEST_BODY before any rename in the batch. Other path-expansion and filesystem errors retain their existing handling and can leave earlier renames applied. */
         RenameFileItem: {
@@ -2896,7 +2902,7 @@ export interface operations {
                 "multipart/form-data": {
                     /**
                      * @description JSON-encoded file metadata (FileMetadata object)
-                     * @example {"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755}
+                     * @example {"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755,"modified_at":"2020-09-13T12:26:40.123456789Z"}
                      */
                     metadata?: string;
                     /**
@@ -3555,7 +3561,7 @@ export interface operations {
                 "multipart/form-data": {
                     /**
                      * @description JSON-encoded file metadata (FileMetadata object)
-                     * @example {"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755}
+                     * @example {"path":"/workspace/file.txt","owner":"admin","group":"admin","mode":755,"modified_at":"2020-09-13T12:26:40.123456789Z"}
                      */
                     metadata?: string;
                     /**

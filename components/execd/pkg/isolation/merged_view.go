@@ -24,7 +24,9 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/filetime"
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
@@ -414,6 +416,29 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 	}
 
 	return writeReaderStaged(upperPath, r, perm, false, newFileOwner(m.Uid, m.Gid))
+}
+
+// SetModifiedTime restores the mtime of a file the view wrote to its upper
+// directory. Lower-only files stay untouched: changing their shared lower copy
+// would leak across sessions.
+func (m *MergedView) SetModifiedTime(path string, mtime time.Time) error {
+	if m.Mode == WorkspaceRO {
+		return fmt.Errorf("write denied: workspace is read-only")
+	}
+	if m.UpperDir == "" {
+		return fmt.Errorf("no upper directory")
+	}
+
+	rel, err := m.safePath(path)
+	if err != nil {
+		return err
+	}
+
+	upperPath := m.resolveUpper(rel)
+	if err := m.rejectSymlink(upperPath); err != nil {
+		return err
+	}
+	return filetime.SetModifiedTime(upperPath, mtime)
 }
 
 // Remove deletes a file. For overlay mode, creates a whiteout to hide

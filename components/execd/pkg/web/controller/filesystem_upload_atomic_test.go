@@ -65,7 +65,7 @@ func TestWriteUploadStreamFailureKeepsTheReplacedFile(t *testing.T) {
 	original := []byte("previous content\n")
 	require.NoError(t, os.WriteFile(target, original, 0o640))
 
-	uerr := writeUploadStream(target, iotest.ErrReader(errors.New("source failed mid-copy")))
+	uerr := writeUploadStream(target, iotest.ErrReader(errors.New("source failed mid-copy")), nil)
 
 	require.NotNil(t, uerr)
 	got, err := os.ReadFile(target)
@@ -84,7 +84,7 @@ func TestWriteUploadStreamFailureLeavesNoNewFile(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "absent.txt")
 
-	uerr := writeUploadStream(target, iotest.ErrReader(errors.New("source failed mid-copy")))
+	uerr := writeUploadStream(target, iotest.ErrReader(errors.New("source failed mid-copy")), nil)
 
 	require.NotNil(t, uerr)
 	_, err := os.Stat(target)
@@ -97,7 +97,7 @@ func TestWriteUploadStreamReplacesContent(t *testing.T) {
 	target := filepath.Join(dir, "notes.md")
 	require.NoError(t, os.WriteFile(target, []byte("old"), 0o644))
 
-	uerr := writeUploadStream(target, bytes.NewReader([]byte("new content")))
+	uerr := writeUploadStream(target, bytes.NewReader([]byte("new content")), nil)
 
 	require.Nil(t, uerr)
 	got, err := os.ReadFile(target)
@@ -117,7 +117,7 @@ func TestWriteUploadStreamPreservesDestinationMode(t *testing.T) {
 	target := filepath.Join(dir, "secret.txt")
 	require.NoError(t, os.WriteFile(target, []byte("old"), 0o640))
 
-	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")))
+	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")), nil)
 
 	require.Nil(t, uerr)
 	info, err := os.Stat(target)
@@ -151,7 +151,7 @@ func TestWriteUploadStreamStagesRestrictiveDestinationPrivately(t *testing.T) {
 			break
 		}
 		return copy(p, []byte("new")), io.EOF
-	}))
+	}), nil)
 
 	require.Nil(t, uerr)
 	require.True(t, found, "upload did not create a staging file before reading content")
@@ -174,7 +174,7 @@ func TestWriteUploadStreamRejectsReadOnlyDestination(t *testing.T) {
 		t.Skip("process bypasses file permissions")
 	}
 
-	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")))
+	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")), nil)
 
 	require.NotNil(t, uerr)
 	got, err := os.ReadFile(target)
@@ -187,7 +187,7 @@ func TestWriteUploadStreamRejectsNonRegularDestination(t *testing.T) {
 	subdir := filepath.Join(dir, "a-directory")
 	require.NoError(t, os.Mkdir(subdir, 0o755))
 
-	uerr := writeUploadStream(subdir, bytes.NewReader([]byte("new")))
+	uerr := writeUploadStream(subdir, bytes.NewReader([]byte("new")), nil)
 
 	require.NotNil(t, uerr)
 	// The metadata path is wrong, not the server: a client error.
@@ -210,7 +210,7 @@ func TestWriteUploadStreamFollowsSymlinkTarget(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	uerr := writeUploadStream(link, bytes.NewReader([]byte("through the link")))
+	uerr := writeUploadStream(link, bytes.NewReader([]byte("through the link")), nil)
 
 	require.Nil(t, uerr)
 	info, err := os.Lstat(link)
@@ -249,7 +249,7 @@ func TestWriteUploadStreamCreatesDanglingSymlinkTarget(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
-	uerr := writeUploadStream(link, bytes.NewReader([]byte("through the link")))
+	uerr := writeUploadStream(link, bytes.NewReader([]byte("through the link")), nil)
 
 	require.Nil(t, uerr)
 	info, err := os.Lstat(link)
@@ -356,7 +356,7 @@ func TestWriteUploadStreamPreservesSpecialModeBits(t *testing.T) {
 		t.Skip("filesystem does not keep setuid bits")
 	}
 
-	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")))
+	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")), nil)
 
 	require.Nil(t, uerr)
 	info, err := os.Stat(target)
@@ -387,7 +387,7 @@ func TestWriteUploadStreamFallsBackWithoutDirectoryWrite(t *testing.T) {
 		t.Skip("directory stays writable for this process")
 	}
 
-	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")))
+	uerr := writeUploadStream(target, bytes.NewReader([]byte("new")), nil)
 
 	require.Nil(t, uerr)
 	got, err := os.ReadFile(target)

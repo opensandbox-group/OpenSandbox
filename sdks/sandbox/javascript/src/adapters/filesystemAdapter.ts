@@ -709,6 +709,9 @@ export class FilesystemAdapter implements SandboxFiles {
         group: e.group,
         mode: e.mode,
       };
+      if (e.modifiedAt) {
+        meta.modified_at = e.modifiedAt.toISOString();
+      }
       await this.uploadFile(meta, e.data ?? "");
     }
   }

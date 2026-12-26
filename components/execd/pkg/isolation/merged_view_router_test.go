@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -203,6 +204,7 @@ func (s *stubFS) WriteFile(string, []byte, os.FileMode) error { return nil }
 func (s *stubFS) WriteFileReader(string, io.Reader, os.FileMode) (int64, error) {
 	return 0, nil
 }
+func (s *stubFS) SetModifiedTime(string, time.Time) error     { return nil }
 func (s *stubFS) Remove(string) error                         { return nil }
 func (s *stubFS) RemoveAll(string) error                      { return nil }
 func (s *stubFS) MkdirAll(string, os.FileMode) error          { return nil }

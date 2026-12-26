@@ -201,6 +201,7 @@ internal class IsolatedFilesystemAdapter(
                         put("owner", entry.owner)
                         put("group", entry.group)
                         put("mode", entry.mode)
+                        entry.modifiedAt?.let { put("modified_at", formatUploadTimestamp(it)) }
                     }.toString()
 
                 builder.addFormDataPart(
