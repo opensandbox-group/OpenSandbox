@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import sqlite3
 import threading
@@ -2403,12 +2403,56 @@ class _FakeDockerContainersAPI:
         return matched
 
 
+class _LifecycleLockProbe:
+    """Thin probe around ``DockerSandboxService._sandbox_lifecycle_lock``.
+
+    Preserves the real ``threading.Lock`` mutual exclusion while letting tests
+    deterministically observe when a contender hits an already-held lock.
+    """
+
+    def __init__(self, docker_service: DockerSandboxService) -> None:
+        self._docker_service = docker_service
+        self._orig_lifecycle_lock = docker_service._sandbox_lifecycle_lock
+        self._cond = threading.Condition()
+        self._contended_ids: set[str] = set()
+        self._acquired_counts: dict[str, int] = {}
+
+    @contextmanager
+    def __call__(self, sandbox_id: str):
+        with self._docker_service._lifecycle_locks_guard:
+            lock = self._docker_service._lifecycle_locks.get(sandbox_id)
+        if lock is not None and lock.locked():
+            with self._cond:
+                self._contended_ids.add(sandbox_id)
+                self._cond.notify_all()
+        with self._orig_lifecycle_lock(sandbox_id):
+            with self._cond:
+                self._acquired_counts[sandbox_id] = self._acquired_counts.get(sandbox_id, 0) + 1
+                self._cond.notify_all()
+            yield
+
+    def wait_contended(self, sandbox_id: str, *, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while sandbox_id not in self._contended_ids:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return True
+
+    def acquired_count(self, sandbox_id: str) -> int:
+        with self._cond:
+            return self._acquired_counts.get(sandbox_id, 0)
+
+
 def _make_docker_snapshot_stack(tmp_path, monkeypatch, containers: dict[str, _FakeDockerContainer]):
     config = AppConfig(
         server=ServerConfig(),
         runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"),
         ingress=IngressConfig(mode="direct"),
     )
+
     def _missing_volume(name: str):
         raise DockerNotFound(f"No such volume: {name}")
 
@@ -2420,15 +2464,19 @@ def _make_docker_snapshot_stack(tmp_path, monkeypatch, containers: dict[str, _Fa
     docker_service = DockerSandboxService(config=config)
     docker_service.docker_client = fake_client
     docker_service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    lock_probe = _LifecycleLockProbe(docker_service)
+    monkeypatch.setattr(docker_service, "_sandbox_lifecycle_lock", lock_probe)
 
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     monkeypatch.setattr(snapshot_service_module, "get_config", lambda: config)
     monkeypatch.setattr(snapshot_service_module, "get_snapshot_repository", lambda: repo)
     snapshot_service = create_snapshot_service(docker_service)
-    return docker_service, snapshot_service, repo
+    return docker_service, snapshot_service, repo, lock_probe
 
 
-def _wait_snapshot_terminal(snapshot_service: SnapshotService, snapshot_id: str, timeout: float = 5.0):
+def _wait_snapshot_terminal(
+    snapshot_service: SnapshotService, snapshot_id: str, timeout: float = 5.0
+):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         snap = snapshot_service.get_snapshot(snapshot_id)
@@ -2448,7 +2496,7 @@ def test_docker_snapshot_commit_serializes_concurrent_pause(tmp_path, monkeypatc
         client_containers=containers,
     )
     containers["sbx-pause"] = container
-    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+    docker_service, snapshot_service, repo, lock_probe = _make_docker_snapshot_stack(
         tmp_path, monkeypatch, containers
     )
 
@@ -2456,11 +2504,9 @@ def test_docker_snapshot_commit_serializes_concurrent_pause(tmp_path, monkeypatc
         created = snapshot_service.create_snapshot("sbx-pause", CreateSnapshotRequest())
         assert commit_entered.wait(5), "snapshot worker did not enter commit"
 
-        contender_started = threading.Event()
         contender_error: list[BaseException] = []
 
         def run_pause() -> None:
-            contender_started.set()
             try:
                 docker_service.pause_sandbox("sbx-pause")
             except BaseException as exc:  # noqa: BLE001
@@ -2468,15 +2514,17 @@ def test_docker_snapshot_commit_serializes_concurrent_pause(tmp_path, monkeypatc
 
         thread = threading.Thread(target=run_pause)
         thread.start()
-        assert contender_started.wait(5)
-        # While commit holds the per-sandbox lock, pause must stay blocked.
-        thread.join(timeout=0.08)
-        assert thread.is_alive(), "pause_sandbox did not block while snapshot commit held the lock"
+        assert lock_probe.wait_contended("sbx-pause", timeout=2.0), (
+            "pause_sandbox did not block on the per-sandbox lifecycle lock"
+        )
+        assert lock_probe.acquired_count("sbx-pause") == 1
+        assert thread.is_alive()
         assert container.pause_calls == 0
 
         commit_release.set()
         thread.join(timeout=5)
         assert not thread.is_alive()
+        assert lock_probe.acquired_count("sbx-pause") == 2
         assert contender_error == []
         assert container.pause_calls == 1
         assert container.attrs["State"]["Paused"] is True
@@ -2502,7 +2550,7 @@ def test_docker_snapshot_commit_serializes_concurrent_resume_on_running_sandbox(
         client_containers=containers,
     )
     containers["sbx-resume-running"] = container
-    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+    docker_service, snapshot_service, repo, lock_probe = _make_docker_snapshot_stack(
         tmp_path, monkeypatch, containers
     )
 
@@ -2510,11 +2558,9 @@ def test_docker_snapshot_commit_serializes_concurrent_resume_on_running_sandbox(
         created = snapshot_service.create_snapshot("sbx-resume-running", CreateSnapshotRequest())
         assert commit_entered.wait(5)
 
-        contender_started = threading.Event()
         contender_error: list[BaseException] = []
 
         def run_resume() -> None:
-            contender_started.set()
             try:
                 docker_service.resume_sandbox("sbx-resume-running")
             except BaseException as exc:  # noqa: BLE001
@@ -2522,14 +2568,17 @@ def test_docker_snapshot_commit_serializes_concurrent_resume_on_running_sandbox(
 
         thread = threading.Thread(target=run_resume)
         thread.start()
-        assert contender_started.wait(5)
-        thread.join(timeout=0.08)
-        assert thread.is_alive(), "resume_sandbox did not block while snapshot commit held the lock"
+        assert lock_probe.wait_contended("sbx-resume-running", timeout=2.0), (
+            "resume_sandbox did not block on the per-sandbox lifecycle lock"
+        )
+        assert lock_probe.acquired_count("sbx-resume-running") == 1
+        assert thread.is_alive()
         assert container.unpause_calls == 0
 
         commit_release.set()
         thread.join(timeout=5)
         assert not thread.is_alive()
+        assert lock_probe.acquired_count("sbx-resume-running") == 2
         assert len(contender_error) == 1
         exc = contender_error[0]
         assert isinstance(exc, HTTPException)
@@ -2556,7 +2605,7 @@ def test_docker_snapshot_commit_serializes_concurrent_delete(tmp_path, monkeypat
         client_containers=containers,
     )
     containers["sbx-delete"] = container
-    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+    docker_service, snapshot_service, repo, lock_probe = _make_docker_snapshot_stack(
         tmp_path, monkeypatch, containers
     )
 
@@ -2564,11 +2613,9 @@ def test_docker_snapshot_commit_serializes_concurrent_delete(tmp_path, monkeypat
         created = snapshot_service.create_snapshot("sbx-delete", CreateSnapshotRequest())
         assert commit_entered.wait(5)
 
-        contender_started = threading.Event()
         contender_error: list[BaseException] = []
 
         def run_delete() -> None:
-            contender_started.set()
             try:
                 docker_service.delete_sandbox("sbx-delete")
             except BaseException as exc:  # noqa: BLE001
@@ -2576,15 +2623,18 @@ def test_docker_snapshot_commit_serializes_concurrent_delete(tmp_path, monkeypat
 
         thread = threading.Thread(target=run_delete)
         thread.start()
-        assert contender_started.wait(5)
-        thread.join(timeout=0.08)
-        assert thread.is_alive(), "delete_sandbox did not block while snapshot commit held the lock"
+        assert lock_probe.wait_contended("sbx-delete", timeout=2.0), (
+            "delete_sandbox did not block on the per-sandbox lifecycle lock"
+        )
+        assert lock_probe.acquired_count("sbx-delete") == 1
+        assert thread.is_alive()
         assert container.kill_calls == 0
         assert container.remove_calls == 0
 
         commit_release.set()
         thread.join(timeout=5)
         assert not thread.is_alive()
+        assert lock_probe.acquired_count("sbx-delete") == 2
         assert contender_error == []
         assert container.kill_calls == 1
         assert container.remove_calls == 1
@@ -2619,7 +2669,7 @@ def test_docker_snapshot_commit_serializes_concurrent_renew_and_expiry(
     )
     sandbox_id = f"sbx-{operation}"
     containers[sandbox_id] = container
-    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+    docker_service, snapshot_service, repo, lock_probe = _make_docker_snapshot_stack(
         tmp_path, monkeypatch, containers
     )
 
@@ -2628,11 +2678,9 @@ def test_docker_snapshot_commit_serializes_concurrent_renew_and_expiry(
         created = snapshot_service.create_snapshot(sandbox_id, CreateSnapshotRequest())
         assert commit_entered.wait(5)
 
-        contender_started = threading.Event()
         contender_error: list[BaseException] = []
 
         def run_contender() -> None:
-            contender_started.set()
             try:
                 if operation == "renew":
                     docker_service.renew_expiration(
@@ -2645,9 +2693,11 @@ def test_docker_snapshot_commit_serializes_concurrent_renew_and_expiry(
 
         thread = threading.Thread(target=run_contender)
         thread.start()
-        assert contender_started.wait(5)
-        thread.join(timeout=0.08)
-        assert thread.is_alive(), f"{operation} did not block while snapshot commit held the lock"
+        assert lock_probe.wait_contended(sandbox_id, timeout=2.0), (
+            f"{operation} did not block on the per-sandbox lifecycle lock"
+        )
+        assert lock_probe.acquired_count(sandbox_id) == 1
+        assert thread.is_alive()
         if operation == "expire":
             assert container.remove_calls == 0
         else:
@@ -2656,13 +2706,17 @@ def test_docker_snapshot_commit_serializes_concurrent_renew_and_expiry(
         commit_release.set()
         thread.join(timeout=5)
         assert not thread.is_alive()
+        assert lock_probe.acquired_count(sandbox_id) == 2
         assert contender_error == []
 
         final = _wait_snapshot_terminal(snapshot_service, created.id)
         assert final.status.state == SnapshotState.READY.value
 
         if operation == "renew":
-            assert docker_service._metadata_store.get_expiration(sandbox_id) == renewed_expiry.isoformat()
+            assert (
+                docker_service._metadata_store.get_expiration(sandbox_id)
+                == renewed_expiry.isoformat()
+            )
         else:
             assert container.remove_calls == 1
             assert sandbox_id not in containers
@@ -2686,7 +2740,7 @@ def test_docker_snapshot_commit_lock_is_isolated_per_sandbox(tmp_path, monkeypat
         "sbx-b",
         client_containers=containers,
     )
-    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+    docker_service, snapshot_service, repo, _lock_probe = _make_docker_snapshot_stack(
         tmp_path, monkeypatch, containers
     )
 
@@ -2723,7 +2777,7 @@ def test_docker_snapshot_commit_on_paused_sandbox_serializes_concurrent_resume(
         client_containers=containers,
     )
     containers["sbx-paused"] = container
-    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+    docker_service, snapshot_service, repo, lock_probe = _make_docker_snapshot_stack(
         tmp_path, monkeypatch, containers
     )
 
@@ -2731,11 +2785,9 @@ def test_docker_snapshot_commit_on_paused_sandbox_serializes_concurrent_resume(
         created = snapshot_service.create_snapshot("sbx-paused", CreateSnapshotRequest())
         assert commit_entered.wait(5)
 
-        contender_started = threading.Event()
         contender_error: list[BaseException] = []
 
         def run_resume() -> None:
-            contender_started.set()
             try:
                 docker_service.resume_sandbox("sbx-paused")
             except BaseException as exc:  # noqa: BLE001
@@ -2743,14 +2795,17 @@ def test_docker_snapshot_commit_on_paused_sandbox_serializes_concurrent_resume(
 
         thread = threading.Thread(target=run_resume)
         thread.start()
-        assert contender_started.wait(5)
-        thread.join(timeout=0.08)
-        assert thread.is_alive(), "resume_sandbox did not block while paused sandbox commit held the lock"
+        assert lock_probe.wait_contended("sbx-paused", timeout=2.0), (
+            "resume_sandbox did not block on the per-sandbox lifecycle lock"
+        )
+        assert lock_probe.acquired_count("sbx-paused") == 1
+        assert thread.is_alive()
         assert container.unpause_calls == 0
 
         commit_release.set()
         thread.join(timeout=5)
         assert not thread.is_alive()
+        assert lock_probe.acquired_count("sbx-paused") == 2
         assert contender_error == []
         assert container.unpause_calls == 1
         assert container.attrs["State"]["Paused"] is False
