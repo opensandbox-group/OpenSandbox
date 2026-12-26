@@ -254,14 +254,15 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                 if entry.data is None:
                     raise InvalidArgumentException("File data cannot be null")
 
-                metadata = {
-                    "path": entry.path,
-                    "owner": entry.owner,
-                    "group": entry.group,
-                    "mode": entry.mode,
-                }
                 multipart_parts.append(
-                    ("metadata", ("metadata", json.dumps(metadata), "application/json"))
+                    (
+                        "metadata",
+                        (
+                            "metadata",
+                            json.dumps(entry.upload_metadata()),
+                            "application/json",
+                        ),
+                    )
                 )
 
                 if isinstance(entry.data, bytes):
@@ -303,13 +304,18 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         data: str | bytes | IOBase,
         *,
         encoding: str = "utf-8",
-        mode: int = 755,
+        mode: int | None = None,
         owner: str | None = None,
         group: str | None = None,
     ) -> None:
-        entry = WriteEntry(
-            path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
-        )
+        if mode is None:
+            entry = WriteEntry(
+                path=path, data=data, owner=owner, group=group, encoding=encoding
+            )
+        else:
+            entry = WriteEntry(
+                path=path, data=data, mode=mode, owner=owner, group=group, encoding=encoding
+            )
         self.write_files([entry])
 
     def create_directories(self, entries: list[WriteEntry]) -> None:

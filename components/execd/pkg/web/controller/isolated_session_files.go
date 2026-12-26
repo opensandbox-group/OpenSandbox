@@ -317,7 +317,11 @@ func (c *IsolatedSessionController) UploadFile() {
 			}
 		}
 
-		perm := os.FileMode(0o644)
+		// An omitted mode follows creat: 0666 masked by the process umask, the
+		// same default as the non-isolated upload route. An existing
+		// destination keeps its mode inside the view; an explicit metadata
+		// mode overrides the create mode.
+		perm := os.FileMode(0o666)
 		if meta.Permission.Mode != 0 {
 			mode, convErr := strconv.ParseUint(strconv.Itoa(meta.Permission.Mode), 8, 32)
 			if convErr == nil {

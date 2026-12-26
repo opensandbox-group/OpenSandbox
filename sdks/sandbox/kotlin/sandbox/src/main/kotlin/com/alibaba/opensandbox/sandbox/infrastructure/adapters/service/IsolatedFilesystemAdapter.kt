@@ -200,7 +200,7 @@ internal class IsolatedFilesystemAdapter(
                         put("path", path)
                         put("owner", entry.owner)
                         put("group", entry.group)
-                        put("mode", entry.mode)
+                        if (entry.modeExplicit) put("mode", entry.mode)
                     }.toString()
 
                 builder.addFormDataPart(

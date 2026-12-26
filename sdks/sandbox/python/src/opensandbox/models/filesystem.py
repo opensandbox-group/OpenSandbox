@@ -209,7 +209,14 @@ class WriteEntry(BaseModel):
     data: str | bytes | IOBase | None = Field(
         default=None, description="Content to write - can be str or bytes"
     )
-    mode: int = Field(default=755, description="Unix file permissions as integer")
+    mode: int = Field(
+        default=755,
+        description=(
+            "Unix permissions as octal digits, for example 644 or 755. "
+            "When omitted, upload metadata leaves the field out so a new "
+            "file uses 0666 masked by umask and an existing file keeps its mode."
+        ),
+    )
     owner: str | None = Field(
         default=None, description="Owner name or decimal UID string on ordinary Unix routes"
     )
@@ -241,6 +248,27 @@ class WriteEntry(BaseModel):
         if not v.strip():
             raise ValueError("Encoding cannot be blank")
         return v
+
+    def upload_metadata(self) -> dict[str, object]:
+        """Metadata sent with a file upload.
+
+        ``mode`` is omitted when unset so the sandbox can apply creat semantics.
+        """
+        metadata: dict[str, object] = {
+            "path": self.path,
+            "owner": self.owner,
+            "group": self.group,
+        }
+        if "mode" in self.model_fields_set:
+            metadata["mode"] = self.mode
+        return metadata
+
+    def directory_mode(self) -> int:
+        """Mode used when this entry creates a directory.
+
+        Directory creation keeps 755 when the caller does not set a mode.
+        """
+        return self.mode
 
 
 class DirectoryListEntry(BaseModel):
