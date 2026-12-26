@@ -1,0 +1,31 @@
+name: Release Script Test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-script-test.yml'
+      - 'manifests/release/create-umbrella-release.sh'
+      - 'manifests/release/test-umbrella-build-commit.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-commit-guard:
+    name: Umbrella release build-commit guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Run the build-commit guard checks
+        run: manifests/release/test-umbrella-build-commit.sh
