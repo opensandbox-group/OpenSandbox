@@ -367,15 +367,24 @@ func ptyViewerWebSocket(ctx *gin.Context, session runtime.PTYSession, id string)
 	// output broadcasters finish. This prevents a short-lived pipe-mode shell
 	// from closing doneCh while stdout or stderr is still being appended to replay.
 	viewerOutputDrained := make(chan struct{})
-	outputDoneCh := ptyOutputDone(session)
-	workerWg.Add(3)
+	outputEnded := make(chan struct{})
+	// Read both channels now: a viewer holds no lock, so a new holder can restart
+	// the shell and replace them.
+	doneCh, outputDoneCh := session.Done(), ptyOutputDone(session)
+	workerWg.Add(4)
+	safego.Go(func() {
+		defer workerWg.Done()
+		if waitPTYOutputEnd(doneCh, outputDoneCh, cancelCh) {
+			close(outputEnded)
+		}
+	})
 	safego.Go(func() {
 		defer workerWg.Done()
 		ptyPingLoop(conn, &connMu, cancelCh, cancelOnce)
 	})
 	safego.Go(func() {
 		defer workerWg.Done()
-		ptyViewerStreamPump(session, nextOffset, changed, outputDoneCh, viewerOutputDrained, id, conn, &connMu, cancelCh, cancelOnce)
+		ptyViewerStreamPump(session, nextOffset, changed, outputEnded, viewerOutputDrained, id, conn, &connMu, cancelCh, cancelOnce)
 	})
 	safego.Go(func() {
 		defer workerWg.Done()
@@ -396,11 +405,32 @@ func ptyOutputDone(session runtime.PTYSession) <-chan struct{} {
 	return session.Done()
 }
 
-// ptyHolderOutputDrainTimeout bounds how long the holder waits, after the process
+// ptyOutputDrainTimeout bounds how long a connection waits, after the process
 // exits, for the runtime to finish fanning out output. A background child that
 // inherited stdout can keep the pipe open indefinitely, so the exit frame must not
 // wait for it forever.
-const ptyHolderOutputDrainTimeout = 2 * time.Second
+const ptyOutputDrainTimeout = 2 * time.Second
+
+// waitPTYOutputEnd waits for the process to exit and then for its output to
+// finish, at most ptyOutputDrainTimeout. Pipe mode closes Done right after the
+// process is reaped, while the broadcasters may still be fanning out the final
+// chunk. It returns false if the connection is canceled first.
+func waitPTYOutputEnd(doneCh, outputDoneCh, cancelCh <-chan struct{}) bool {
+	select {
+	case <-doneCh:
+	case <-cancelCh:
+		return false
+	}
+	timer := time.NewTimer(ptyOutputDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-outputDoneCh:
+	case <-timer.C:
+	case <-cancelCh:
+		return false
+	}
+	return true
+}
 
 // startPTYHolderOutputDrainer runs ptyHolderDrainOutput in a goroutine tracked
 // by drainWg and returns the channel it closes once the holder's output drained.
@@ -415,27 +445,11 @@ func startPTYHolderOutputDrainer(session runtime.PTYSession, detach func(), pump
 }
 
 // ptyHolderDrainOutput closes drained once the process has exited and the holder's
-// pumps have forwarded all output fanned out to them. Pipe mode closes Done right
-// after the process is reaped, while the broadcasters may still be fanning out the
-// final chunk, so it first waits for the runtime's output to finish. It then
+// pumps have forwarded all output fanned out to them. After the output ends it
 // detaches the live pipes, which lets each pump write the chunk it already read
 // and return on EOF.
 func ptyHolderDrainOutput(session runtime.PTYSession, detach func(), pumpWg *sync.WaitGroup, drained chan<- struct{}, cancelCh <-chan struct{}) {
-	doneCh := session.Done()
-	if doneCh == nil {
-		return
-	}
-	select {
-	case <-doneCh:
-	case <-cancelCh:
-		return
-	}
-	timer := time.NewTimer(ptyHolderOutputDrainTimeout)
-	defer timer.Stop()
-	select {
-	case <-ptyOutputDone(session):
-	case <-timer.C:
-	case <-cancelCh:
+	if !waitPTYOutputEnd(session.Done(), ptyOutputDone(session), cancelCh) {
 		return
 	}
 	detach()
@@ -450,7 +464,7 @@ func ptyViewerStreamPump(
 	session runtime.PTYSession,
 	nextOffset int64,
 	changed <-chan struct{},
-	outputDoneCh <-chan struct{},
+	outputEnded <-chan struct{},
 	outputDrained chan<- struct{},
 	id string,
 	conn *websocket.Conn,
@@ -486,7 +500,7 @@ func ptyViewerStreamPump(
 			if !drain() {
 				return
 			}
-		case <-outputDoneCh:
+		case <-outputEnded:
 			if !drain() {
 				return
 			}
