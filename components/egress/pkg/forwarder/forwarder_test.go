@@ -23,8 +23,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strconv"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -390,6 +393,9 @@ func TestProbeGateway(t *testing.T) {
 	for _, useTLS := range []bool{false, true} {
 		srv, gw := newGateway(t, http.StatusOK, useTLS)
 		f := newTestForwarder(t, srv, useTLS, Identity{SandboxID: "sbx-1"})
+		f.SetResolveHost(func(context.Context, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr(f.cfg.Host), netip.IPv6Loopback()}, nil
+		})
 		require.NoError(t, f.ProbeGateway(context.Background()))
 		select {
 		case <-gw.requests:
@@ -406,6 +412,34 @@ func TestProbeGateway(t *testing.T) {
 
 	srv.Close()
 	require.Error(t, f.ProbeGateway(context.Background()))
+}
+
+func TestProbeGatewaySingleStackReturnsFirstTLSError(t *testing.T) {
+	srv, _ := newGateway(t, http.StatusOK, true)
+	f := newTestForwarder(t, srv, true, Identity{SandboxID: "sbx-1"})
+	f.cfg.RootCAs = x509.NewCertPool()
+	f.handshakeTimeout = 500 * time.Millisecond
+
+	backup := netip.MustParseAddr("127.0.0.2")
+	// The listen backlog allows TCP to connect while leaving TLS unanswered.
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: backup.AsSlice(), Port: f.cfg.Port})
+	if errors.Is(err, syscall.EADDRNOTAVAIL) {
+		t.Skipf("second IPv4 loopback address unavailable: %v", err)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	f.SetResolveHost(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr(f.cfg.Host), backup}, nil
+	})
+
+	var certErr x509.UnknownAuthorityError
+	require.ErrorAs(t, f.ProbeGateway(t.Context()), &certErr)
+	require.NoError(t, ln.SetDeadline(time.Now().Add(50*time.Millisecond)))
+	conn, err := ln.AcceptTCP()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded, "probe must stop dialing after the first TCP success")
 }
 
 func TestDialGatewayUsesCustomResolveHost(t *testing.T) {
@@ -442,6 +476,18 @@ func TestDialGatewayUsesCustomResolveHost(t *testing.T) {
 	_ = sandbox.Close()
 }
 
+func dialTestAddrs(ctx context.Context, timeout time.Duration, ips []netip.Addr, port int,
+	dial func(context.Context, string) (net.Conn, error),
+) (net.Conn, error) {
+	deadline := time.Now().Add(timeout)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	return dialResolvedAddrs(ctx, deadline, ips, port, dial, func(_ context.Context, conn net.Conn) (net.Conn, error) {
+		return conn, nil
+	})
+}
+
 func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	c1, c2 := net.Pipe()
 	t.Cleanup(func() {
@@ -453,7 +499,7 @@ func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	defer cancel()
 
 	var attempted []string
-	conn, err := dialResolvedAddrs(
+	conn, err := dialTestAddrs(
 		ctx,
 		5*time.Second,
 		[]netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")},
@@ -477,7 +523,7 @@ func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	parentCtx, parentCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer parentCancel()
 	start := time.Now()
-	_, err = dialResolvedAddrs(
+	_, err = dialTestAddrs(
 		parentCtx,
 		120*time.Millisecond,
 		[]netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")},
@@ -489,6 +535,261 @@ func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(start), time.Second, "all attempts must stay within dialTimeout")
+}
+
+func TestDialResolvedAddrsStaggersFamilies(t *testing.T) {
+	const (
+		primary = "198.51.100.1:3128"
+		next4   = "198.51.100.2:3128"
+		backup  = "[2001:db8::1]:3128"
+		next6   = "[2001:db8::2]:3128"
+	)
+	dialErr := errors.New("dial failed")
+	for _, tc := range []struct {
+		name         string
+		candidates   []string
+		blackholes   []string
+		winner       string
+		budget       time.Duration
+		winnerDelay  time.Duration
+		holdPrimary  bool
+		wantOrder    []string
+		quickRefusal bool
+		wantErr      error
+	}{
+		{
+			name: "primary succeeds", candidates: []string{primary, backup}, winner: primary,
+			budget: time.Second, wantOrder: []string{primary},
+		},
+		{
+			name: "fast refusal opens both slots", candidates: []string{primary, next4, backup}, winner: next4,
+			budget: 1400 * time.Millisecond, blackholes: []string{backup}, wantOrder: []string{primary, backup, next4}, quickRefusal: true,
+		},
+		{
+			name: "last available candidate keeps shared budget", candidates: []string{primary, next4, backup}, winner: backup,
+			budget: 1400 * time.Millisecond, winnerDelay: 900 * time.Millisecond, wantOrder: []string{primary, backup, next4}, quickRefusal: true,
+		},
+		{
+			name: "starting the last candidate releases earlier slices", candidates: []string{primary, next4, backup, next6}, winner: backup,
+			budget: 1400 * time.Millisecond, winnerDelay: 900 * time.Millisecond, wantOrder: []string{primary, backup, next4, next6}, quickRefusal: true,
+		},
+		{
+			name: "short parent deadline", candidates: []string{primary, backup}, winner: backup,
+			budget: 180 * time.Millisecond, holdPrimary: true, wantOrder: []string{primary, backup},
+		},
+		{
+			name: "third candidate gets time", candidates: []string{primary, next4, backup}, winner: next4,
+			budget: 1200 * time.Millisecond, blackholes: []string{primary, backup}, wantOrder: []string{primary, backup, next4},
+		},
+		{
+			name: "all attempts time out", candidates: []string{primary, backup},
+			budget: 900 * time.Millisecond, blackholes: []string{primary, backup}, wantOrder: []string{primary, backup},
+			wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "IPv6 first preserves the remaining order", candidates: []string{backup, next6, primary, next4}, winner: next4,
+			budget: 1600 * time.Millisecond, blackholes: []string{backup}, wantOrder: []string{backup, primary, next6, next4},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ips := make([]netip.Addr, 0, len(tc.candidates))
+			for _, addr := range tc.candidates {
+				ip := netip.MustParseAddrPort(addr).Addr()
+				if ip.Is4() {
+					ip = netip.AddrFrom16(ip.As16())
+				}
+				ips = append(ips, ip)
+			}
+			snapshot := append([]netip.Addr(nil), ips...)
+			winner, peer := net.Pipe()
+			t.Cleanup(func() { _ = winner.Close(); _ = peer.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			var mu sync.Mutex
+			var order []string
+			started := make(map[string]time.Time)
+			var active, peak int
+			backupStarted := make(chan struct{}, 1)
+			conn, err := dialTestAddrs(ctx, 5*time.Second, ips, 3128, func(attemptCtx context.Context, addr string) (net.Conn, error) {
+				mu.Lock()
+				active++
+				peak = max(peak, active)
+				order = append(order, addr)
+				started[addr] = time.Now()
+				mu.Unlock()
+				defer func() {
+					mu.Lock()
+					active--
+					mu.Unlock()
+				}()
+				if tc.holdPrimary && addr == primary {
+					// Suppress the failure result until the fallback timer starts the other family.
+					select {
+					case <-backupStarted:
+					case <-ctx.Done():
+					}
+					return nil, dialErr
+				}
+				if tc.quickRefusal && addr == backup {
+					backupStarted <- struct{}{}
+				}
+				if addr == tc.winner {
+					if tc.holdPrimary {
+						backupStarted <- struct{}{}
+					}
+					if tc.quickRefusal && addr == next4 {
+						select {
+						case <-backupStarted:
+						case <-attemptCtx.Done():
+							return nil, attemptCtx.Err()
+						}
+					}
+					if tc.winnerDelay > 0 {
+						select {
+						case <-time.After(tc.winnerDelay):
+						case <-attemptCtx.Done():
+							return nil, attemptCtx.Err()
+						}
+					}
+					return winner, nil
+				}
+				for _, blackhole := range tc.blackholes {
+					if addr == blackhole {
+						<-attemptCtx.Done()
+						return nil, attemptCtx.Err()
+					}
+				}
+				return nil, dialErr
+			})
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Nil(t, conn)
+			} else {
+				require.NoError(t, err)
+				require.Same(t, winner, conn)
+			}
+			require.Eventually(t, func() bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return active == 0
+			}, time.Second, time.Millisecond)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, snapshot, ips)
+			if tc.quickRefusal {
+				// Once the slots open, their workers can enter the dialer in either order.
+				require.ElementsMatch(t, tc.wantOrder, order)
+				require.Equal(t, tc.wantOrder[0], order[0])
+			} else {
+				require.Equal(t, tc.wantOrder, order)
+			}
+			require.LessOrEqual(t, peak, 2)
+			for addr, start := range started {
+				require.True(t, start.Before(deadline), "attempt to %s started after the total deadline", addr)
+			}
+			if tc.quickRefusal {
+				require.Less(t, started[backup].Sub(started[primary]), gatewayFallbackDelay)
+				require.Less(t, started[next4].Sub(started[primary]), gatewayFallbackDelay)
+			}
+			if tc.holdPrimary {
+				require.Equal(t, 2, peak)
+				require.GreaterOrEqual(t, started[backup].Sub(started[primary]), tc.budget/2-15*time.Millisecond)
+			}
+			if len(tc.blackholes) > 0 && !tc.quickRefusal {
+				require.Equal(t, 2, peak)
+				require.GreaterOrEqual(t, started[tc.wantOrder[1]].Sub(started[tc.wantOrder[0]]), gatewayFallbackDelay-15*time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestDialResolvedAddrsConnectionOwnership(t *testing.T) {
+	for _, name := range []string{"simultaneous successes", "late loser", "parent canceled"} {
+		t.Run(name, func(t *testing.T) {
+			ips := []netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")}
+			primary, primaryPeer := net.Pipe()
+			backup, backupPeer := net.Pipe()
+			for _, c := range []net.Conn{primary, primaryPeer, backup, backupPeer} {
+				t.Cleanup(func() { _ = c.Close() })
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			started := make(chan context.Context, len(ips))
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			finish := func() { releaseOnce.Do(func() { close(release) }) }
+			defer finish()
+			type dialResult struct {
+				net.Conn
+				err error
+			}
+			done := make(chan dialResult, 1)
+			go func() {
+				conn, err := dialTestAddrs(ctx, 3*time.Second, ips, 3128, func(attemptCtx context.Context, addr string) (net.Conn, error) {
+					started <- attemptCtx
+					<-release
+					if addr == "198.51.100.1:3128" {
+						if name == "late loser" {
+							<-attemptCtx.Done()
+						}
+						return primary, nil
+					}
+					return backup, nil
+				})
+				done <- dialResult{conn, err}
+			}()
+			await := func() context.Context {
+				t.Helper()
+				select {
+				case attempt := <-started:
+					return attempt
+				case <-time.After(time.Second):
+					t.Fatal("expected two staggered dials")
+					return nil
+				}
+			}
+			first, second := await(), await()
+			if name == "parent canceled" {
+				cancel()
+			} else {
+				finish()
+			}
+			var got dialResult
+			select {
+			case got = <-done:
+			case <-time.After(time.Second):
+				t.Fatal("dial did not return a result")
+			}
+			require.ErrorIs(t, first.Err(), context.Canceled)
+			require.ErrorIs(t, second.Err(), context.Canceled)
+			require.Empty(t, started)
+			if name == "parent canceled" {
+				require.ErrorIs(t, got.err, context.Canceled)
+				require.Nil(t, got.Conn)
+				finish()
+				requireClosed(t, primaryPeer)
+				requireClosed(t, backupPeer)
+				return
+			}
+			require.NoError(t, got.err)
+			winnerPeer, loserPeer := backupPeer, primaryPeer
+			if name == "simultaneous successes" && got.Conn == primary {
+				winnerPeer, loserPeer = primaryPeer, backupPeer
+			} else {
+				require.Same(t, backup, got.Conn)
+			}
+			requireClosed(t, loserPeer)
+			require.NoError(t, winnerPeer.SetDeadline(time.Now().Add(time.Second)))
+			written := make(chan error, 1)
+			go func() { _, err := got.Write([]byte{'x'}); written <- err }()
+			var data [1]byte
+			_, err := io.ReadFull(winnerPeer, data[:])
+			require.NoError(t, err)
+			require.Equal(t, byte('x'), data[0])
+			require.NoError(t, <-written)
+		})
+	}
 }
 
 func TestDialGatewayIncludesResolutionInDialTimeout(t *testing.T) {

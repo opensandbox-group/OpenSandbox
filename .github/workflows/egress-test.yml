@@ -133,7 +133,10 @@ jobs:
             TestRevisionNftEffectsRealFileAndKernel
           bash scripts/ci-nft-go-test.sh ./internal/fastsandbox \
             TestTransitionRealNftChangedIPKernelRules
-          bash scripts/ci-nft-go-test.sh ./internal/forward TestForwardGatewayDialKernelPrivateNS
+          bash scripts/ci-nft-go-test.sh ./internal/forward \
+            TestForwardGatewayDialKernelPrivateNS \
+            TestForwardGatewayStaggeredDialKernelPrivateNS \
+            TestForwardGatewayTLSFallbackKernelPrivateNS
 
       - name: Run privileged drop telemetry regressions
         working-directory: components/egress

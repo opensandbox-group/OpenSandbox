@@ -50,6 +50,7 @@ const (
 const (
 	defaultDialTimeout      = 10 * time.Second
 	defaultHandshakeTimeout = 10 * time.Second
+	gatewayFallbackDelay    = 250 * time.Millisecond
 	maxConnectResponseBytes = 64 * 1024
 )
 
@@ -288,31 +289,29 @@ func (f *Forwarder) ProbeGateway(ctx context.Context) error {
 
 func (f *Forwarder) dialGatewayConn(ctx context.Context) (net.Conn, error) {
 	d := &net.Dialer{Timeout: f.dialTimeout, Control: MarkControl(f.cfg.Mark)}
-	var (
-		conn net.Conn
-		err  error
-	)
-	if f.resolveHost != nil {
-		dialCtx, cancel := context.WithTimeout(ctx, f.dialTimeout)
-		ips, resolveErr := f.resolveHost(dialCtx, f.cfg.Host)
-		if resolveErr != nil {
-			cancel()
-			return nil, resolveErr
+	if f.resolveHost == nil {
+		conn, err := d.DialContext(ctx, "tcp", f.gatewayAddr)
+		if err != nil {
+			return nil, err
 		}
-		if len(ips) == 0 {
-			cancel()
-			return nil, fmt.Errorf("resolve %q: no addresses found", f.cfg.Host)
-		}
-		conn, err = dialResolvedAddrs(dialCtx, f.dialTimeout, ips, f.cfg.Port, func(attemptCtx context.Context, addr string) (net.Conn, error) {
-			return d.DialContext(attemptCtx, "tcp", addr)
-		})
-		cancel()
-	} else {
-		conn, err = d.DialContext(ctx, "tcp", f.gatewayAddr)
+		return f.readyGatewayConn(ctx, conn)
 	}
+	dialCtx, cancel := context.WithTimeout(ctx, f.dialTimeout)
+	ips, err := f.resolveHost(dialCtx, f.cfg.Host)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("resolve %q: no addresses found", f.cfg.Host)
+	}
+	deadline, _ := dialCtx.Deadline()
+	return dialResolvedAddrs(ctx, deadline, ips, f.cfg.Port, func(attemptCtx context.Context, addr string) (net.Conn, error) {
+		return d.DialContext(attemptCtx, "tcp", addr)
+	}, f.readyGatewayConn)
+}
+
+func (f *Forwarder) readyGatewayConn(ctx context.Context, conn net.Conn) (net.Conn, error) {
 	if f.cfg.Scheme != "https" {
 		return conn, nil
 	}
@@ -330,44 +329,174 @@ func (f *Forwarder) dialGatewayConn(ctx context.Context) (net.Conn, error) {
 	return tlsConn, nil
 }
 
-// dialResolvedAddrs tries each literal IP in order while apportioning the
-// remaining deadline across attempts so a single blackholed address cannot
-// consume the entire probe/dial budget before later addresses are tried.
+// dialResolvedAddrs dials only the authorized literal IPs, sharing the remaining
+// budget across candidates and staggering the two families when both are present.
 func dialResolvedAddrs(
 	ctx context.Context,
-	dialTimeout time.Duration,
+	deadline time.Time,
 	ips []netip.Addr,
 	port int,
 	dial func(ctx context.Context, addr string) (net.Conn, error),
+	ready func(ctx context.Context, conn net.Conn) (net.Conn, error),
 ) (net.Conn, error) {
-	deadline := time.Now().Add(dialTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	dialCtx, cancelDial := context.WithDeadline(ctx, deadline)
+	defer cancelDial()
 	portStr := strconv.Itoa(port)
+	attemptTCP := func(attemptCtx context.Context, ip netip.Addr) (net.Conn, error) {
+		if err := context.Cause(attemptCtx); err != nil {
+			return nil, err
+		}
+		attemptDeadline, _ := attemptCtx.Deadline()
+		if !time.Now().Before(attemptDeadline) {
+			return nil, context.DeadlineExceeded
+		}
+		conn, err := dial(attemptCtx, net.JoinHostPort(ip.Unmap().String(), portStr))
+		if cause := context.Cause(attemptCtx); cause != nil {
+			err = cause
+		}
+		if err == nil && !time.Now().Before(attemptDeadline) {
+			err = context.DeadlineExceeded
+		}
+		if err != nil {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return nil, err
+		}
+		return conn, nil
+	}
+
+	if len(ips) == 0 {
+		return nil, errors.New("no gateway addresses to dial")
+	}
+	primaryIPv4 := ips[0].Unmap().Is4()
+	for i, ip := range ips[1:] {
+		if ip.Unmap().Is4() == primaryIPv4 {
+			continue
+		}
+		if i > 0 {
+			// Resolvers can share the snapshot across dials. Preserve it and the
+			// relative order of every candidate after the first two.
+			ordered := make([]netip.Addr, 0, len(ips))
+			ordered = append(ordered, ips[0], ip)
+			ordered = append(ordered, ips[1:i+1]...)
+			ips = append(ordered, ips[i+2:]...)
+		}
+		return dialStaggered(ctx, dialCtx, ips, func(attemptCtx context.Context, ip netip.Addr) (net.Conn, error) {
+			conn, err := attemptTCP(attemptCtx, ip)
+			if err != nil {
+				return nil, err
+			}
+			// TLS has its own deadline and ends early if another candidate wins.
+			return ready(ctx, conn)
+		})
+	}
+
 	var lastErr error
 	for i, ip := range ips {
 		now := time.Now()
-		remaining := deadline.Sub(now)
-		if remaining <= 0 {
-			if lastErr == nil {
-				lastErr = context.DeadlineExceeded
-			}
-			break
-		}
-		attemptDeadline := deadline
-		if i < len(ips)-1 {
-			attemptDeadline = now.Add(remaining / time.Duration(len(ips)-i))
-		}
-		attemptCtx, cancel := context.WithDeadline(ctx, attemptDeadline)
-		conn, err := dial(attemptCtx, net.JoinHostPort(ip.Unmap().String(), portStr))
+		attemptCtx, cancel := context.WithDeadline(dialCtx, now.Add(deadline.Sub(now)/time.Duration(len(ips)-i)))
+		conn, err := attemptTCP(attemptCtx, ip)
 		cancel()
 		if err == nil {
-			return conn, nil
+			return ready(ctx, conn)
 		}
 		lastErr = err
-		if ctx.Err() != nil {
+		if dialCtx.Err() != nil {
 			break
+		}
+	}
+	return nil, lastErr
+}
+
+func dialStaggered(
+	ctx, dialCtx context.Context,
+	ips []netip.Addr,
+	attempt func(context.Context, netip.Addr) (net.Conn, error),
+) (net.Conn, error) {
+	type result struct {
+		index int
+		conn  net.Conn
+		err   error
+	}
+	results := make(chan result)
+	deadline, _ := dialCtx.Deadline()
+	// A TCP slice reserves time for queued candidates. Stop enforcing slices
+	// as soon as every candidate has started so in-flight dials can run until
+	// the shared deadline. A slice does not expire an ongoing TLS handshake.
+	sliceTimers := make(map[int]*time.Timer, 2)
+	stopSlices := func() {
+		for index, timer := range sliceTimers {
+			timer.Stop()
+			delete(sliceTimers, index)
+		}
+	}
+	defer stopSlices()
+	next, inFlight := 0, 0
+	start := func() {
+		index, candidates := next, len(ips)-next
+		next++
+		inFlight++
+		attemptCtx, cancel := context.WithCancelCause(dialCtx)
+		if len(ips) > 2 && candidates > 1 {
+			sliceTimers[index] = time.AfterFunc(time.Until(deadline)/time.Duration(candidates), func() {
+				cancel(context.DeadlineExceeded)
+			})
+		}
+		if next == len(ips) {
+			stopSlices()
+		}
+		go func() {
+			defer cancel(nil)
+			conn, err := attempt(attemptCtx, ips[index])
+			// The worker owns the connection until the scheduler receives it.
+			// Cancellation releases workers even after the winner is returned.
+			select {
+			case results <- result{index, conn, err}:
+			case <-ctx.Done():
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+	start()
+	timer := time.NewTimer(min(gatewayFallbackDelay, time.Until(deadline)/2))
+	defer timer.Stop()
+	fallback := timer.C
+	var lastErr error
+	for inFlight > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fallback:
+			fallback = nil
+			if dialCtx.Err() == nil {
+				start()
+			}
+		case done := <-results:
+			inFlight--
+			if timer := sliceTimers[done.index]; timer != nil {
+				timer.Stop()
+				delete(sliceTimers, done.index)
+			}
+			if done.err == nil {
+				if err := ctx.Err(); err != nil {
+					_ = done.conn.Close()
+					return nil, err
+				}
+				return done.conn, nil
+			}
+			lastErr = done.err
+			if next < len(ips) && dialCtx.Err() == nil {
+				// A failure opens the next slot immediately, including before the stagger.
+				fallback = nil
+				for inFlight < 2 && next < len(ips) {
+					start()
+				}
+			}
 		}
 	}
 	return nil, lastErr
