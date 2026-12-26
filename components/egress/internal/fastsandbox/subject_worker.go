@@ -54,21 +54,22 @@ type fastSandboxSubjectDrain struct {
 	// Unbounded: action intents are recorded only inside the serial actionGate,
 	// so growth is limited by action rate; stale intents are dropped before send.
 	// Child publication replaces the queue with the current replay set.
-	queue                subjectIntentQueue
-	degraded             map[string]bool
-	snapshotFailures     map[subject.Subject]bool // current committed inputs could not produce a replayable snapshot
-	revertPending        map[subject.Subject]bool // failed readiness rollback; retry before the next ACK gate
-	deadline             time.Duration
-	snapshots            map[subject.Subject]*fastSandboxSubjectSnapshot // immutable latest committed inputs, retained across child restart
-	fences               map[subject.Subject]subject.Fencing             // successful registrations minus actual retirements; observation only
-	acked                map[subject.Subject]fastSandboxSubjectACK       // confirmed intent, never the mirror at confirmation time
-	registrations        map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
-	authorityGenerations map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
-	installFailed        map[subject.Subject]bool                        // current registration cannot install in the active child
-	nextRegistration     uint64                                          // drain-wide monotonic sequence; never reset on Unload or child replacement
-	nextSnapshotSeq      uint64                                          // drain-wide monotonic snapshot sequence; never reset on Unload or child replacement
-	ackWaiters           map[subject.Subject]chan struct{}               // closed when the subject gains an ACK or retires; waiters re-check
-	readyWait            time.Duration                                   // data-plane-ready pre-gate wait bound; immutable after start
+	queue                 subjectIntentQueue
+	degraded              map[string]bool
+	snapshotFailures      map[subject.Subject]bool            // current committed inputs could not produce a replayable snapshot
+	revertPending         map[subject.Subject]bool            // failed readiness rollback; retry before the next ACK gate
+	removalConfirmPending map[subject.Subject]subject.Fencing // live binding removal awaiting proxy ACK; retry must still confirm
+	deadline              time.Duration
+	snapshots             map[subject.Subject]*fastSandboxSubjectSnapshot // immutable latest committed inputs, retained across child restart
+	fences                map[subject.Subject]subject.Fencing             // successful registrations minus actual retirements; observation only
+	acked                 map[subject.Subject]fastSandboxSubjectACK       // confirmed intent, never the mirror at confirmation time
+	registrations         map[subject.Subject]uint64                      // current registration instance, even when the fence is reused
+	authorityGenerations  map[subject.Subject]uint64                      // suspend fence within each registration, guarded by s.mu
+	installFailed         map[subject.Subject]bool                        // current registration cannot install in the active child
+	nextRegistration      uint64                                          // drain-wide monotonic sequence; never reset on Unload or child replacement
+	nextSnapshotSeq       uint64                                          // drain-wide monotonic snapshot sequence; never reset on Unload or child replacement
+	ackWaiters            map[subject.Subject]chan struct{}               // closed when the subject gains an ACK or retires; waiters re-check
+	readyWait             time.Duration                                   // data-plane-ready pre-gate wait bound; immutable after start
 
 	// Optional test observer, called under s.mu after acknowledged Unload.
 	epochCountForTest func(int)
@@ -315,6 +316,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.acked, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
+			delete(d.removalConfirmPending, subj)
 			d.wakeACKWaitersLocked(subj)
 		}
 	} else {
@@ -325,6 +327,7 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.acked, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
+			delete(d.removalConfirmPending, subj)
 		}
 		delete(d.installFailed, subj)
 		d.fences[subj] = fence
@@ -464,6 +467,34 @@ func (s *fastSandboxPolicyServer) awaitVaultWriteACK(ctx context.Context, intent
 			return false
 		}
 	}
+}
+
+// currentSnapshotIntentLocked inspects the subject's latest committed snapshot
+// under s.mu for idempotent or superseded callers that must not report success
+// while an already-committed revision is still unconfirmed at the proxy.
+// When TLS admission is disabled or the current snapshot is already confirmed,
+// confirmed is true and no wait is needed. Otherwise the caller waits on intent
+// after releasing all locks. An empty intent means confirmation cannot succeed.
+func (s *fastSandboxPolicyServer) currentSnapshotIntentLocked(subj subject.Subject, fence subject.Fencing) (fastSandboxSubjectIntent, bool) {
+	d := s.subjectDrain
+	if d == nil || !d.tlsAdmission {
+		return fastSandboxSubjectIntent{}, true
+	}
+	if d.current == nil || d.snapshots[subj] == nil || !s.subjectVaultAuthoritativeLocked(subj) ||
+		d.snapshotFailures[subj] || d.installFailed[subj] || !d.fences[subj].Matches(fence) {
+		return fastSandboxSubjectIntent{}, false
+	}
+	if s.subjectSnapshotAcknowledgedLocked(subj, fence) && d.acked[subj].snapshotSeq >= d.snapshots[subj].seq {
+		return fastSandboxSubjectIntent{}, true
+	}
+	return fastSandboxSubjectIntent{
+		subj:                subj,
+		fence:               fence,
+		epoch:               d.current,
+		snapshot:            d.snapshots[subj],
+		registration:        d.registrations[subj],
+		authorityGeneration: d.authorityGenerations[subj],
+	}, false
 }
 
 // Called under s.mu. Keep the old replay payload, but never let its ACK stand
