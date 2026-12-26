@@ -147,6 +147,29 @@ def test_parse_nano_cpus():
 
 
 @pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1001m", 1_001_000_000),
+        ("1025m", 1_025_000_000),
+        ("+1001M", 1_001_000_000),
+        ("1_001m", 1_001_000_000),
+        ("1.001", 1_001_000_000),
+        ("1.000000001", 1_000_000_001),
+        ("1.0010000009", 1_001_000_000),
+        ("0.0000000005", 0),
+        ("9223372036.854775807", (1 << 63) - 1),
+    ],
+)
+def test_parse_nano_cpus_exact_conversion(value, expected):
+    assert parse_nano_cpus(value) == expected
+
+
+@pytest.mark.parametrize("value", ["1__2m", "_1m", "1_m", "1e999999m", "1e999999", "9223372036.854775808"])
+def test_parse_nano_cpus_rejects_invalid_decimal(value):
+    assert parse_nano_cpus(value) is None
+
+
+@pytest.mark.parametrize(
     "value", ["nan", "inf", "-inf", "1e10", "1e308", "1e309", "-1e309"]
 )
 def test_parse_nano_cpus_rejects_non_finite_and_overflow_values(value: str):
@@ -493,6 +516,7 @@ async def test_create_sandbox_applies_config_sandbox_env_and_binds(mock_docker):
         ({"gpu": "2"}, None, None, 2, None),
         ({"memory": "512Mi", "cpu": "500m", "gpu": "all"}, 512 * 1024**2, 500_000_000, -1, None),
         ({"memory": "1G", "cpu": "1.5"}, 1_000_000_000, 1_500_000_000, None, None),
+        ({"cpu": "1001m"}, None, 1_001_000_000, None, None),
         ({}, None, None, None, None),
         ({"disk": "10G"}, None, None, None, 10_000_000_000),
         ({"ephemeral-storage": "512M"}, None, None, None, 512_000_000),
@@ -560,7 +584,7 @@ async def test_create_sandbox_applies_resource_limits(mock_docker, limits, memor
     "key, value",
     [(key, value) for key in ("memory", "cpu", "gpu", "disk") for value in ("", " ", "0", "-1", "invalid")]
     + [("memory", "0Mi"), ("memory", "0.0Gi"), ("memory", "1."), ("memory", "9" * 5000)]
-    + [("cpu", value) for value in ("nan", "inf", "-inf", "1e10", "1e308", "1e309", "0.0000000001")]
+    + [("cpu", value) for value in ("nan", "inf", "-inf", "1e10", "1e308", "1e309", "0.0000000001", "1e999999", "1e999999m")]
     + [("gpu", "1.5")]
     + [("disk", "10GBx")]
     + [(key, "x" * 5000) for key in ("cpu", "gpu", "disk")],
