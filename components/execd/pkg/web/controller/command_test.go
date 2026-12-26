@@ -23,12 +23,64 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
-	"github.com/alibaba/opensandbox/execd/pkg/runtime"
-	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
+	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
+	"github.com/alibaba/opensandbox/execd/pkg/runtime"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
+
+func TestRunCommandStreamCompletion(t *testing.T) {
+	previousRunner, previousTimeout := codeRunner, flag.ApiGracefulShutdownTimeout
+	const grace = 200 * time.Millisecond
+	flag.ApiGracefulShutdownTimeout = grace
+	t.Cleanup(func() {
+		codeRunner, flag.ApiGracefulShutdownTimeout = previousRunner, previousTimeout
+	})
+
+	for _, tc := range []struct {
+		name       string
+		background bool
+		terminal   string
+		wait       time.Duration
+	}{
+		{"success", false, "execution_complete", 0},
+		{"error", false, "error", 0},
+		{"no terminal event", false, "", grace},
+		{"background startup", true, "execution_complete", grace},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				codeRunner = &fakeCodeRunner{execute: func(req *runtime.ExecuteCodeRequest) error {
+					req.Hooks.OnExecuteInit("cmd")
+					req.Hooks.OnExecuteStdout("last output")
+					switch tc.terminal {
+					case "execution_complete":
+						req.Hooks.OnExecuteComplete(time.Millisecond)
+					case "error":
+						req.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "CommandExecError", EValue: "7"})
+					}
+					return nil
+				}}
+				body := fmt.Sprintf(`{"command":"echo test","background":%t}`, tc.background)
+				ctx, w := newTestContext(http.MethodPost, "/command", []byte(body))
+				start := time.Now()
+				NewCodeInterpretingController(ctx).RunCommand()
+
+				require.Equal(t, tc.wait, time.Since(start))
+				require.Contains(t, w.Body.String(), "last output")
+				if tc.terminal != "" {
+					require.Contains(t, w.Body.String(), `"type":"`+tc.terminal+`"`)
+				}
+			})
+		})
+	}
+}
 
 func TestBuildExecuteCommandRequestForwardsEnvs(t *testing.T) {
 	ctrl := &CodeInterpretingController{}
