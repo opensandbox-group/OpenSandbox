@@ -26,7 +26,7 @@ import (
 // For download metadata or watching, use the optional DownloadFilesystem
 // or WatchFilesystem capability.
 type IdentityFilesystem interface {
-	GetFileInfo(context.Context, string) (map[string]FileInfo, error)
+	GetFileInfo(context.Context, string, ...GetFileInfoOptions) (map[string]FileInfo, error)
 	DeleteFiles(context.Context, []string) error
 	SetPermissions(context.Context, PermissionsRequest) error
 	MoveFiles(context.Context, MoveRequest) error
