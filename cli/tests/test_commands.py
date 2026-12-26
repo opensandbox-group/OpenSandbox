@@ -1216,6 +1216,72 @@ class TestTemplateCommands:
         data = json.loads(result.output)
         assert data["request_file"] == str(request_path)
 
+    @pytest.mark.parametrize(
+        ("readiness", "field"),
+        [
+            ({"warmupSecond": 90}, "readiness.warmupSecond"),
+            ({"probe": "cmd://true", "proeb": "cmd://false"}, "readiness.proeb"),
+            ({"warmupSeconds": True}, "readiness.warmupSeconds"),
+            ({"warmupSeconds": -1}, "readiness.warmupSeconds"),
+            ({"warmupSeconds": 1.5}, "readiness.warmupSeconds"),
+            ({"warmupSeconds": "1.5"}, "readiness.warmupSeconds"),
+            ({"warmup_seconds": "-1"}, "readiness.warmup_seconds"),
+            ({"warmup_seconds": False}, "readiness.warmup_seconds"),
+            ({"warmupSeconds": True, "warmup_seconds": 30}, "readiness.warmupSeconds"),
+        ],
+    )
+    def test_create_from_file_rejects_invalid_readiness(
+        self, runner: CliRunner, tmp_path: Path, readiness: dict, field: str
+    ) -> None:
+        manager = MagicMock()
+        path = tmp_path / "template.json"
+        path.write_text(json.dumps({
+            "image": "python:3.12",
+            "publish": "oci://registry.example.com/team/templates",
+            "readiness": readiness,
+        }))
+
+        result = _invoke(runner, ["template", "create", "-f", str(path)], manager=manager)
+
+        assert result.exit_code == 1
+        assert str(path) in result.output
+        assert field in result.output
+        manager.create_template.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("readiness", "seconds"),
+        [
+            ({}, None),
+            ({"warmupSeconds": None}, None),
+            ({"warmupSeconds": 0}, 0),
+            ({"warmup_seconds": 30}, 30),
+            ({"warmupSeconds": 60.0}, 60),
+            ({"warmupSeconds": "90"}, 90),
+            ({"warmupSeconds": "90.0"}, 90),
+            ({"warmup_seconds": "0"}, 0),
+            ({"warmup_seconds": False, "warmupSeconds": "30"}, 30),
+            ({"warmupSeconds": None, "warmup_seconds": 30}, None),
+            ({"warmupSeconds": 0, "warmup_seconds": -1}, 0),
+            ({"warmupSeconds": 30, "warmup_seconds": "abc"}, 30),
+        ],
+    )
+    def test_create_from_file_preserves_readiness(
+        self, runner: CliRunner, tmp_path: Path, readiness: dict, seconds: int | None
+    ) -> None:
+        manager = MagicMock()
+        manager.create_template.return_value = _make_template_info()
+        path = tmp_path / "template.json"
+        path.write_text(json.dumps({
+            "image": "python:3.12",
+            "publish": "oci://registry.example.com/team/templates",
+            "readiness": readiness,
+        }))
+
+        result = _invoke(runner, ["template", "create", "-f", str(path)], manager=manager)
+
+        assert result.exit_code == 0
+        assert manager.create_template.call_args.args[0].readiness.warmup_seconds == seconds
+
     def test_get_list_delete_use_manager(self, runner: CliRunner) -> None:
         mock_mgr = MagicMock()
         mock_mgr.get_template.return_value = _make_template_info()
