@@ -177,9 +177,10 @@ class TestK8sClient:
         created = {"metadata": {"name": "foo-1", "resourceVersion": "11"}}
         c._custom_objects_api.create_namespaced_custom_object.return_value = created
         fake_informer = self._attach_informer(c, MagicMock())
+        fake_informer.write_sequence = 7
         result = c.create_custom_object("g", "v1", "ns", "foos", {"metadata": {"name": "foo-1"}})
         assert result == created
-        fake_informer.track_write.assert_called_once_with(created)
+        fake_informer.track_write.assert_called_once_with(created, start_sequence=7)
         fake_informer.invalidate.assert_not_called()
 
     def test_patch_custom_object_tracks_write_in_informer(self, k8s_runtime_config):
@@ -402,6 +403,39 @@ class TestK8sClient:
             assert c.list_custom_objects(*args) == [versions[-1]]
         api.get_namespaced_custom_object.assert_not_called()
         api.list_namespaced_custom_object.assert_not_called()
+
+    @pytest.mark.parametrize("reply_after_event", [True, False])
+    def test_create_reply_after_anonymous_delete_cannot_publish_deleted_object(
+        self, k8s_runtime_config, reply_after_event
+    ):
+        c = self._make_client(k8s_runtime_config)
+        api = c._custom_objects_api
+        args = ("g", "v1", "ns", "foos")
+        old = {"metadata": {"name": "foo", "uid": "old", "resourceVersion": "a"}}
+        new = {"metadata": {"name": "foo", "uid": "new", "resourceVersion": "c"}}
+        informer = self._attach_real_informer(c, [old])
+        removed = {"type": "DELETED", "object": {"metadata": {**old["metadata"], "resourceVersion": "b"}}}
+        api.delete_namespaced_custom_object.return_value = {"kind": "Status", "status": "Success"}
+
+        def delayed_create(**kwargs):
+            # The server has persisted new. Its deletion completes before the
+            # create response reaches this client.
+            c.delete_custom_object(*args, "foo")
+            if reply_after_event:
+                informer._handle_event(removed)
+            return new
+
+        api.create_namespaced_custom_object.side_effect = delayed_create
+        c.create_custom_object(*args, {"metadata": {"name": "foo"}})
+        if not reply_after_event:
+            informer._handle_event(removed)
+        informer._handle_event({"type": "ADDED", "object": new})
+        api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        api.list_namespaced_custom_object.return_value = {"items": []}
+        assert c.get_custom_object(*args, "foo") is None
+        assert c.list_custom_objects(*args) == []
+        api.get_namespaced_custom_object.assert_called_once()
+        api.list_namespaced_custom_object.assert_called_once()
 
     def test_delete_then_late_patch_response_waits_for_watch(self, k8s_runtime_config):
         """A delayed patch response after delete cannot become cache state."""

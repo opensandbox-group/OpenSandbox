@@ -44,7 +44,7 @@ def stub_workload_informer(monkeypatch):
         def invalidate(self):
             return None
 
-        def track_write(self, response):
+        def track_write(self, response, *, start_sequence=None):
             return None
 
         def track_delete(self, name, response):

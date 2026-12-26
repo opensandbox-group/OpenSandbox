@@ -239,12 +239,14 @@ class TestWorkloadInformerPendingWrites:
         assert informer.list_if_synced() == [_obj("other", "1")]
         assert informer._pending_writes == {}
 
-    def test_delayed_delete_does_not_confirm_same_name_recreation(self):
+    @pytest.mark.parametrize("known_start", [False, True])
+    def test_delayed_delete_does_not_confirm_same_name_recreation(self, known_start):
         other = _obj("other", "1")
         informer = self._synced_informer(_obj("foo", "old"), other)
         informer.track_delete("foo", {"kind": "Status", "status": "Success"})
         replacement = _obj("foo", "new")
-        informer.track_write(replacement)
+        start_sequence = informer.write_sequence if known_start else None
+        informer.track_write(replacement, start_sequence=start_sequence)
 
         # Both API calls returned before the watch caught up with the delete.
         informer._handle_event({"type": "DELETED", "object": _obj("foo", "deleted")})
@@ -252,8 +254,93 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("other") is other
 
         informer._handle_event({"type": "ADDED", "object": replacement})
+        if not known_start:
+            # The anonymous delete could have targeted the replacement
+            # if the create reply lagged. Only a fresh read can resolve it.
+            assert informer.get_if_synced("foo") is None
+            assert informer.list_if_synced() is None
+            informer.observe_live_get("foo", replacement, informer.write_sequence)
         assert informer.get_if_synced("foo") is replacement
         assert informer.list_if_synced() == [other, replacement]
+
+    @pytest.mark.parametrize("absence", ["delete", "get", "list"])
+    @pytest.mark.parametrize("reply", ["before_old_deleted", "after_old_deleted"])
+    @pytest.mark.parametrize("event", ["ADDED", "MODIFIED"])
+    def test_late_write_response_cannot_supersede_anonymous_absence(self, absence, reply, event):
+        other = _obj("other", "unrelated")
+        informer = self._synced_informer(_obj("foo", "a", uid="old"), other)
+        new = _obj("foo", "c", uid="new")
+        early_read = informer.write_sequence
+
+        # A different writer deleted old. The API applied the write to new
+        # before deleting it, but its reply arrived after the deletion.
+        if absence == "delete":
+            informer.track_delete("foo", {"kind": "Status", "status": "Success"})
+        else:
+            informer.track_external_write("foo")
+            early_read = informer.write_sequence
+            if absence == "get":
+                informer.observe_live_get("foo", None, informer.write_sequence)
+            else:
+                informer.observe_live_list([other], informer.write_sequence, complete=True)
+
+        if reply == "before_old_deleted":
+            informer.track_write(new)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        if reply == "after_old_deleted":
+            informer.track_write(new)
+        informer._handle_event({"type": event, "object": new})
+        informer.observe_live_get("foo", new, early_read)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+        assert informer._invalidation_generation == 0
+
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == [other]
+        assert informer._pending_writes == {}
+
+    def test_empty_relist_started_before_live_absence_cannot_publish_a_late_add(self):
+        informer = self._synced_informer()
+        informer.track_external_write("foo")
+        new = _obj("foo", "created", uid="new")
+
+        def list_fn():
+            # The LIST snapshot predates both the creation and its deletion.
+            informer.observe_live_get("foo", None, informer.write_sequence)
+            return {"items": [], "metadata": {"resourceVersion": "snapshot"}}
+
+        informer.list_fn = list_fn
+        assert informer._full_resync()
+        assert informer.list_if_synced() == []
+        informer.track_write(new)
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+
+    @pytest.mark.parametrize("confirmation", ["create", "get", "list"])
+    def test_only_fresh_confirmation_can_clear_latest_anonymous_delete(self, confirmation):
+        informer = self._synced_informer()
+        new = _obj("foo", "c", uid="new")
+        informer.track_delete("foo", None)
+        earlier = informer.write_sequence
+        informer.track_delete("foo", None)
+        informer._handle_event({"type": "ADDED", "object": new})
+
+        def confirm(seq):
+            if confirmation == "create":
+                informer.track_write(new, start_sequence=seq)
+            elif confirmation == "get":
+                informer.observe_live_get("foo", new, seq)
+            else:
+                informer.observe_live_list([new], seq, complete=True)
+
+        confirm(earlier)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        confirm(informer.write_sequence)
+        assert informer.get_if_synced("foo") is new
+        assert informer.list_if_synced() == [new]
 
     @pytest.mark.parametrize("old_delete", ["status", "version", "external", "untracked"])
     def test_delayed_delete_cannot_release_a_later_delete(self, old_delete):

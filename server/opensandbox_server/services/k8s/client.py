@@ -222,6 +222,8 @@ class K8sClient:
         if self._write_limiter:
             self._write_limiter.acquire()
         api = self.get_custom_objects_api() if retry else self._custom_objects_api_without_retries
+        before = self._lookup_informer(group, version, plural, namespace)
+        start_sequence = before.write_sequence if before else None
         obj = api.create_namespaced_custom_object(
             group=group,
             version=version,
@@ -231,7 +233,7 @@ class K8sClient:
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
-            informer.track_write(obj)
+            informer.track_write(obj, start_sequence=start_sequence if informer is before else None)
         return obj
 
     def get_custom_object(
