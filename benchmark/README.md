@@ -232,7 +232,7 @@ opensandbox-bench trace ./traces-dump --trace-id <trace_id> --json
 
 ## Reference ACK Environment
 
-Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`):
+Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`, kubelet `podPidsLimit >= 65536` or `-1`):
 
 ```mermaid
 flowchart TB
@@ -270,5 +270,6 @@ flowchart TB
     Fastlet --> FCAgent -->|"Plain HTTP OCI"| Reg
 ```
 
+- **Kubelet `podPidsLimit` (`>= 65536` or `-1`)**: All Firecracker MicroVM sub-cgroups (`<pod-slice>/fast-sandbox/fsb-*`) and Fastlet sidecars (`fastlet`, `fastlet-proxy`, `egress`) share the parent Fastlet Pod slice's cgroup v2 `pids.max`. ACK bare-metal nodes default to `podPidsLimit: 16384` (`/var/lib/kubelet/ack-managed-config.yaml`), which exhausts the Pod PID ceiling at `500–1,000` MicroVMs per Fastlet (`cgroup: fork rejected by pids controller`, `EAGAIN` / `fatal error: newosproc`, and stalled burst teardown). Raise `podPidsLimit` to `>= 65536` (or `-1` / unlimited) and verify `<pod-slice>/pids.max` on each runtime node — see [ACK Deployment](../docs/deployment/ack.md#2-sandbox-workload-node-pools). `opensandbox-bench preflight` records each candidate node's `pod_pids_max` and emits a warning when `pids.max <= 16384` while `maxSandboxesPerPod >= 500`.
 - **Guest network CIDR**: `FAST_SANDBOX_NETWORK_CIDR` uses a `/20` block (4,094 IPs) propagated by `fast-sandbox-controller` to remove the default `/24` ceiling; each Fastlet `fsb0` bridge remains bounded by Linux `BR_MAX_PORTS=1024` (max 1,023 sandboxes/pod).
 - **Local registry & warm caches**: In-cluster `registry:2` (`plainHTTP: true`) keeps template/snapshot pulls on the cluster network, paired with pre-warmed `overlaybd-ublkd` device pools, OCI blob caches, and `WarmupRuns=2` before timed measurements. See each report's methodology card and [`tools/Makefile`](./tools/Makefile) for exact parameters and build targets.
