@@ -255,6 +255,152 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") is replacement
         assert informer.list_if_synced() == [other, replacement]
 
+    @pytest.mark.parametrize("old_delete", ["status", "version", "external", "untracked"])
+    def test_delayed_delete_cannot_release_a_later_delete(self, old_delete):
+        other = _obj("other", "unrelated")
+        informer = self._synced_informer(_obj("foo", "a", uid="old"), other)
+        new = _obj("foo", "c", uid="new")
+        status = {"kind": "Status", "status": "Success"}
+        gone = _obj("foo", "b", uid="old")
+        if old_delete == "status":
+            informer.track_delete("foo", status)
+        elif old_delete == "version":
+            informer.track_delete("foo", gone)
+        elif old_delete == "external":
+            informer.track_external_write("foo", expected_uid="old", confirm=lambda cr: False)
+        informer.track_write(new)
+        read_seq = informer.write_sequence
+        informer.track_delete("foo", status)
+
+        if old_delete != "status":
+            # A delayed GET cannot confirm a later delete, nor can a filtered LIST miss.
+            informer.observe_live_get("foo", new, read_seq)
+            informer.observe_live_list([], informer.write_sequence, complete=False)
+        informer._handle_event({"type": "DELETED", "object": gone})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == [other]
+        assert informer._pending_writes == {}
+        assert informer._invalidation_generation == 0
+
+    @pytest.mark.parametrize("absence", ["get", "list"])
+    def test_live_absence_preserves_each_same_name_delete(self, absence):
+        informer = self._synced_informer(_obj("foo", "a", uid="old"))
+        new = _obj("foo", "c", uid="new")
+        informer.track_external_write("foo")
+        informer.track_write(new)
+        informer.track_external_write("foo")
+        if absence == "get":
+            informer.observe_live_get("foo", None, informer.write_sequence)
+        else:
+            informer.observe_live_list([], informer.write_sequence, complete=True)
+
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("earlier_read", ["get", "resync"])
+    def test_live_absence_cannot_be_reversed_by_an_earlier_read(self, earlier_read):
+        old = _obj("foo", "a")
+        informer = self._synced_informer(old)
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+
+        def list_fn():
+            informer.observe_live_get("foo", None, read_seq)
+            return {"items": [old], "metadata": {"resourceVersion": "snapshot"}}
+
+        if earlier_read == "resync":
+            informer.list_fn = list_fn
+            assert informer._full_resync()
+        else:
+            informer.observe_live_get("foo", None, read_seq)
+            informer.observe_live_get("foo", old, read_seq)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b")})
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("snapshot", ["old", "new", "absent"])
+    def test_delete_resync_only_clears_writes_covered_by_the_snapshot(self, snapshot):
+        old = _obj("foo", "a", uid="old")
+        new = _obj("foo", "c", uid="new")
+        informer = self._synced_informer(old)
+
+        def recreate():
+            informer.track_delete("foo", None)
+            informer.track_write(new)
+
+        if snapshot != "old":
+            recreate()
+        if snapshot == "absent":
+            informer.track_delete("foo", None)
+
+        def list_fn():
+            if snapshot == "old":
+                recreate()
+            if snapshot != "absent":
+                informer.track_delete("foo", None)
+            items = {"old": [old], "new": [new], "absent": []}[snapshot]
+            return {"items": items, "metadata": {"resourceVersion": "snapshot"}}
+
+        informer.list_fn = list_fn
+        assert informer._full_resync()
+        if snapshot == "old":
+            informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+            informer._handle_event({"type": "ADDED", "object": new})
+        if snapshot != "absent":
+            assert informer.get_if_synced("foo") is None
+            assert informer.list_if_synced() is None
+            informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer._pending_writes == {}
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("identity", ["metadata", "details"])
+    def test_repeated_delete_with_uid_only_matches_that_uid(self, identity):
+        informer = self._synced_informer(_obj("foo", "a", uid="old"))
+        response = {identity: {"name": "foo", "uid": "new"}}
+        informer.track_delete("foo", response)
+        informer.track_delete("foo", response)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        assert informer.list_if_synced() == []
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "c", uid="new")})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer._pending_writes == {}
+        informer.track_delete("foo", response)  # RPC returned after its WATCH event.
+        assert informer._pending_writes == {}
+
+    @pytest.mark.parametrize("recovery", ["get", "list", "resync"])
+    def test_ambiguous_duplicate_delete_recovers_on_authoritative_read(self, recovery):
+        informer = self._synced_informer(_obj("foo", "a"))
+        informer.track_delete("foo", None)
+        informer.track_delete("foo", None)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b")})
+        assert informer.list_if_synced() == []
+        new = _obj("foo", "c")
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        if recovery == "get":
+            informer.observe_live_get("foo", new, informer.write_sequence)
+        elif recovery == "list":
+            informer.observe_live_list([new], informer.write_sequence, complete=True)
+        else:
+            informer.list_fn = lambda: {"items": [new], "metadata": {"resourceVersion": "d"}}
+            assert informer._full_resync()
+        assert informer.get_if_synced("foo") is new
+        assert informer.list_if_synced() == [new]
+        assert informer._pending_writes == {}
+
     def test_pending_delete_of_absent_object_does_not_block_list(self):
         informer = self._synced_informer(_obj("other", "1"))
         informer._handle_event({"type": "ADDED", "object": _obj("foo", "2")})
@@ -270,9 +416,23 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") is None
         assert informer.list_if_synced() is None
 
-    def test_delete_returning_object_is_confirmed_by_resource_version(self):
+    def test_anonymous_delete_with_untracked_recreation_needs_live_confirmation(self):
+        informer = self._synced_informer(_obj("foo", "a", uid="old"))
+        # A different writer removed old and created new. Only delete(new) is local.
+        informer.track_delete("foo", None)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        assert informer.list_if_synced() == []
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "c", uid="new")})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == []
+        assert informer._pending_writes == {}
+
+    @pytest.mark.parametrize("uid", ["", "foo-uid"])
+    def test_delete_returning_object_is_confirmed_by_resource_version(self, uid):
         informer = self._synced_informer(_obj("foo", "1"))
-        terminating = _obj("foo", "2")
+        terminating = _obj("foo", "2", uid=uid)
         terminating["metadata"]["deletionTimestamp"] = "2026-10-09T07:00:00Z"
 
         informer.track_delete("foo", terminating)
@@ -661,7 +821,7 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") == _obj("foo", "2")
         assert informer.list_if_synced() is None
 
-        # Complete list promotes absent items to _DELETED, unblocking list_if_synced().
+        # A complete list proves absence, unblocking list_if_synced().
         informer.observe_live_list([_obj("foo", "2"), other], read_seq, complete=True)
         assert informer.list_if_synced() is not None
 
@@ -745,7 +905,7 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") is None
         assert informer.list_if_synced() is None
 
-        # Confirmed item promotes to its rv; absent item on complete list promotes to _DELETED.
+        # A confirmed item promotes to its resourceVersion.
         confirmed = {
             "metadata": {"name": "foo", "resourceVersion": "3-status", "generation": 2},
             "status": {"observedGeneration": 2, "runtime": {"state": "Pausing"}},

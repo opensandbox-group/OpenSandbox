@@ -66,6 +66,7 @@ from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.fast_sandbox import create_mapping
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
+    FastPathNotFound,
     FastPathResourceExhausted,
     FastPathUnavailable,
 )
@@ -1811,7 +1812,7 @@ def test_intermediate_live_reads_do_not_drop_confirm_barrier_on_create_and_resum
 
 
 def test_failed_delete_recovers_cache_on_subsequent_live_read(persisted_fsb, monkeypatch):
-    """An uncertain/failed FastPath delete must resolve on live GET/LIST instead of pinning _DELETED."""
+    """A live GET/LIST can resolve an uncertain or failed FastPath delete."""
     client, fake, service, sbx_a = persisted_fsb
     k8s = service._cr_reader._client
     api = k8s._custom_objects_api
@@ -1864,7 +1865,7 @@ def test_failed_delete_recovers_cache_on_subsequent_live_read(persisted_fsb, mon
 
 
 def test_uncertain_failed_delete_that_persisted_resolves_to_deleted(persisted_fsb, monkeypatch):
-    """A timed-out delete that actually removed the CR promotes to _DELETED on live 404."""
+    """A live 404 marks the target UID absent after a timed-out delete."""
     client, fake, service, sbx_a = persisted_fsb
     k8s = service._cr_reader._client
     monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
@@ -1900,6 +1901,37 @@ def test_uncertain_failed_delete_that_persisted_resolves_to_deleted(persisted_fs
     informer._handle_event({"type": "DELETED", "object": deleted_cr})
     assert informer._pending_writes == {}
     assert informer.list_if_synced() is not None
+
+
+def test_missing_rollback_does_not_release_recreated_sandbox_delete(persisted_fsb, monkeypatch):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    assert client.get(f"/v1/sandboxes/{sandbox_id}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    old = fake.crs[("ns-1", sandbox_id)]
+
+    async def not_found(namespace, name, *, expected_uid):
+        assert not expected_uid
+        raise FastPathNotFound("NOT_FOUND", "already deleted")
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox_async", not_found)
+    asyncio.run(service._rollback_create_intent("ns-1", sandbox_id))
+    new = deepcopy(old)
+    new["metadata"].update(uid="replacement", resourceVersion="created")
+    service.cr_reader.track_external_write(
+        "ns-1", sandbox_id, expected_uid="replacement", confirm=lambda cr: True
+    )
+    asyncio.run(service._rollback_create_intent("ns-1", sandbox_id))
+
+    informer._handle_event({"type": "DELETED", "object": old})
+    assert informer.list_if_synced() is None
+    informer._handle_event({"type": "ADDED", "object": new})
+    assert informer.get_if_synced(sandbox_id) is None
+    assert informer.list_if_synced() is None
+    informer._handle_event({"type": "DELETED", "object": new})
+    assert informer.list_if_synced() == []
+    assert informer._pending_writes == {}
 
 
 @pytest.mark.parametrize("delete_failed", [True, False])

@@ -357,6 +357,52 @@ class TestK8sClient:
         api.get_namespaced_custom_object.assert_called_once()
         api.list_namespaced_custom_object.assert_called_once()
 
+    @pytest.mark.parametrize("with_uid", [True, False])
+    @pytest.mark.parametrize("delete_last", [True, False])
+    def test_repeated_recreation_waits_for_last_delete(
+        self, k8s_runtime_config, with_uid, delete_last
+    ):
+        c = self._make_client(k8s_runtime_config)
+        api = c._custom_objects_api
+        args = ("g", "v1", "ns", "foos")
+        versions = [
+            {"metadata": {"name": "foo", "uid": uid, "resourceVersion": f"create-{uid}"}}
+            for uid in ("first", "second", "third", "last")
+        ]
+        informer = self._attach_real_informer(c, [versions[0]])
+        for index, obj in enumerate(versions):
+            if index:
+                api.create_namespaced_custom_object.return_value = obj
+                c.create_custom_object(*args, {"metadata": {"name": "foo"}})
+            if delete_last or obj is not versions[-1]:
+                details = {"name": "foo"}
+                if with_uid:
+                    details["uid"] = obj["metadata"]["uid"]
+                api.delete_namespaced_custom_object.return_value = {
+                    "kind": "Status",
+                    "status": "Success",
+                    "details": details,
+                }
+                c.delete_custom_object(*args, "foo")
+
+        for old, new in zip(versions, versions[1:]):
+            deleted = {**old["metadata"], "resourceVersion": "delete-" + old["metadata"]["uid"]}
+            informer._handle_event({"type": "DELETED", "object": {"metadata": deleted}})
+            assert informer.list_if_synced() is None
+            informer._handle_event({"type": "ADDED", "object": new})
+            if delete_last or new is not versions[-1]:
+                assert informer.get_if_synced("foo") is None
+                assert informer.list_if_synced() is None
+        if delete_last:
+            deleted = {**versions[-1]["metadata"], "resourceVersion": "delete-last"}
+            informer._handle_event({"type": "DELETED", "object": {"metadata": deleted}})
+            assert c.list_custom_objects(*args) == []
+        else:
+            assert c.get_custom_object(*args, "foo") is versions[-1]
+            assert c.list_custom_objects(*args) == [versions[-1]]
+        api.get_namespaced_custom_object.assert_not_called()
+        api.list_namespaced_custom_object.assert_not_called()
+
     def test_delete_then_late_patch_response_waits_for_watch(self, k8s_runtime_config):
         """A delayed patch response after delete cannot become cache state."""
         c = self._make_client(k8s_runtime_config)
