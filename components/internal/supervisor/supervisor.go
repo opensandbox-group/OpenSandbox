@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,14 +33,34 @@ import (
 // and Spec.OnBurstExit is true.
 var ErrBurstExceeded = errors.New("supervisor: crashloop budget exceeded")
 
-// Run supervises the worker described by spec until ctx is cancelled or the
-// crashloop budget is exhausted. It returns ctx.Err() on graceful shutdown,
-// ErrBurstExceeded on burst exit, or a setup error if Spec is invalid.
+// ErrNoRetryExit matches any *NoRetryExitError via errors.Is.
+var ErrNoRetryExit = errors.New("supervisor: non-retryable worker exit")
+
+// NoRetryExitError is returned by Run when the worker exits normally with an
+// exit code listed in Spec.NoRetryExitCodes.
+type NoRetryExitError struct {
+	ExitCode int
+}
+
+func (e *NoRetryExitError) Error() string {
+	return fmt.Sprintf("supervisor: worker exited with non-retryable code %d", e.ExitCode)
+}
+
+func (e *NoRetryExitError) Is(target error) bool {
+	return target == ErrNoRetryExit
+}
+
+// Run supervises the worker described by spec until ctx is cancelled, the
+// worker exits with a configured non-retryable code, or the crashloop budget is
+// exhausted.
 func Run(ctx context.Context, spec Spec) error {
 	if spec.Cmd == "" {
 		return errors.New("supervisor: Spec.Cmd is required")
 	}
 	spec.applyDefaults()
+	if spec.FailureMarker != "" {
+		_ = RemoveFailureMarker(spec.FailureMarker)
+	}
 
 	ew := newEventWriter(spec.EventLog, spec.Name, spec.Clock.Now)
 	starts := newBurstTracker(spec.BurstMax, spec.BurstWindow, spec.Clock.Now)
@@ -71,7 +92,11 @@ func Run(ctx context.Context, spec Spec) error {
 			starts.record()
 			if exitOnBurst(starts, spec, ew, attempt) {
 				WriteTerminationSummary(spec.TerminationLog, fmt.Sprintf("%s; %s", ErrBurstExceeded.Error(), lastFailure))
+				recordBurstFailureMarker(spec, starts, fmt.Sprintf("pre-start hook failed: %v", hookErr))
 				return ErrBurstExceeded
+			}
+			if spec.FailureMarker != "" {
+				_ = RemoveFailureMarker(spec.FailureMarker)
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
 			if backoff < 0 {
@@ -110,7 +135,11 @@ func Run(ctx context.Context, spec Spec) error {
 			})
 			if exitOnBurst(starts, spec, ew, attempt) {
 				writeBurstTerminationLog(spec.TerminationLog, lastFailure)
+				recordBurstFailureMarker(spec, starts, fmt.Sprintf("launch failed: %v", err))
 				return ErrBurstExceeded
+			}
+			if spec.FailureMarker != "" {
+				_ = RemoveFailureMarker(spec.FailureMarker)
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
 			if backoff < 0 {
@@ -188,11 +217,42 @@ func Run(ctx context.Context, spec Spec) error {
 			return shutdown()
 		}
 
+		if sigName == "" && exitCode >= 0 && slices.Contains(spec.NoRetryExitCodes, exitCode) {
+			_ = ew.emit(Event{
+				Event:    EventNoRetryExit,
+				PID:      pid,
+				Gen:      curGen,
+				Attempt:  attempt,
+				ExitCode: intPtr(exitCode),
+				Reason:   "non-retryable exit code",
+			})
+			workerTermMsg := logger.ReadTerminationLog(spec.TerminationLog)
+			if spec.TerminationLog != "" && workerTermMsg == "" {
+				logger.WriteTerminationLog(spec.TerminationLog, fmt.Sprintf("supervisor: worker exited with non-retryable code %d", exitCode))
+			}
+			if spec.FailureMarker != "" {
+				fallbackReason := workerTermMsg
+				if fallbackReason == "" {
+					fallbackReason = fmt.Sprintf("%s: worker exited with non-retryable code %d", spec.Name, exitCode)
+				}
+				_ = WriteFailureMarkerIfEmpty(spec.FailureMarker, fallbackReason)
+			}
+			return &NoRetryExitError{ExitCode: exitCode}
+		}
+
 		if exitOnBurst(starts, spec, ew, attempt) {
 			writeBurstTerminationLog(spec.TerminationLog, lastFailure)
+			lastDetail := fmt.Sprintf("last exit code %d", exitCode)
+			if sigName != "" {
+				lastDetail = fmt.Sprintf("last signal %s", sigName)
+			}
+			recordBurstFailureMarker(spec, starts, lastDetail)
 			return ErrBurstExceeded
 		}
 
+		if spec.FailureMarker != "" {
+			_ = RemoveFailureMarker(spec.FailureMarker)
+		}
 		backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
 		if backoff < 0 {
 			return shutdown()
@@ -211,6 +271,16 @@ func sleepBackoff(ctx context.Context, spec Spec, ew *eventWriter, prev time.Dur
 	case <-spec.Clock.After(d):
 	}
 	return d
+}
+
+func recordBurstFailureMarker(spec Spec, b *burstTracker, detail string) {
+	if spec.FailureMarker == "" {
+		return
+	}
+	_ = WriteFailureMarkerIfEmpty(
+		spec.FailureMarker,
+		fmt.Sprintf("%s: crashloop budget exceeded (%d attempts in %s; %s)", spec.Name, b.count(), spec.BurstWindow, detail),
+	)
 }
 
 // exitOnBurst checks the burst tracker. Returns true if Run should bail out.

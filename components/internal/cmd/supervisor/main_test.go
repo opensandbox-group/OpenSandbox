@@ -163,8 +163,9 @@ func TestMain_WritesTerminationLogOnBurstAndFatalSetup(t *testing.T) {
 		t.Fatalf("unexpected setup termination log: %q", string(got))
 	}
 
-	// Crashloop burst via CLI flags writes termination log and exits 1.
+	// Crashloop burst via CLI flags writes termination log and failure marker and exits 1.
 	burstTermLog := filepath.Join(dir, "burst-termination-log")
+	burstMarker := filepath.Join(dir, "state", "egress.failed")
 	script := filepath.Join(dir, "worker.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'fatal policy load failure' > "+burstTermLog+"\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -173,7 +174,9 @@ func TestMain_WritesTerminationLogOnBurstAndFatalSetup(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"SUPERVISOR_MAIN_TEST_CHILD=1",
 		"SUPERVISOR_MAIN_TEST_ARGS="+strings.Join([]string{
+			"--name=egress",
 			"--termination-log=" + burstTermLog,
+			"--failure-marker=" + burstMarker,
 			"--burst-max=2",
 			"--backoff-min=10ms",
 			"--backoff-max=10ms",
@@ -192,5 +195,30 @@ func TestMain_WritesTerminationLogOnBurstAndFatalSetup(t *testing.T) {
 	want := "supervisor: crashloop budget exceeded; last error: fatal policy load failure"
 	if string(got) != want {
 		t.Fatalf("burst termination log = %q, want %q", string(got), want)
+	}
+	markerGot, readErr := os.ReadFile(burstMarker)
+	if readErr != nil {
+		t.Fatalf("expected failure marker at %s: %v", burstMarker, readErr)
+	}
+	if !strings.Contains(string(markerGot), "crashloop budget exceeded") {
+		t.Fatalf("unexpected failure marker content: %q", string(markerGot))
+	}
+}
+
+func TestIntListFlag(t *testing.T) {
+	var f intListFlag
+	if err := f.Set("78, 64"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := f.Set("78"); err != nil {
+		t.Fatalf("unexpected duplicate error: %v", err)
+	}
+	if want := []int{78, 64}; !reflect.DeepEqual([]int(f), want) {
+		t.Fatalf("got %v, want %v", f, want)
+	}
+	for _, bad := range []string{"-1", "256", "abc"} {
+		if err := f.Set(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }
