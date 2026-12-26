@@ -19,6 +19,7 @@ import (
 	"fmt"
 	stdlog "log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ const (
 	jupyterReplyFinalizeEnv    = "EXECD_JUPYTER_REPLY_FINALIZE_TIMEOUT"
 	jupyterExecuteAckEnv       = "EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT"
 	isolationConfigEnv         = "EXECD_ISOLATION_CONFIG"
+	commandOutputDirEnv        = "EXECD_COMMAND_OUTPUT_DIR"
 	runtimeInitEnv             = "EXECD_RUNTIME_INIT"
 	initAuthEnv                = "EXECD_INIT_AUTH"
 	sseLegacyCompatEnv         = "EXECD_SSE_LEGACY_COMPAT"
@@ -130,6 +132,7 @@ func InitFlags() {
 		IsolationConfigPath = v
 	}
 	flag.StringVar(&IsolationConfigPath, "isolation-config", IsolationConfigPath, "Path to isolation TOML config file (default: built-in defaults)")
+	flag.StringVar(&CommandOutputDir, "command-output-dir", os.Getenv(commandOutputDirEnv), "Absolute path to a private command output directory (default: opensandbox-execd under the system temp directory)")
 
 	// Init mode must be enabled explicitly; bootstrap.sh passes it together
 	// with EXECD_INIT so the shell's exec/background decision stays in lockstep.
@@ -156,6 +159,12 @@ func InitFlags() {
 	intFlag(&WatchQueueSize, "watch-queue-size", watchQueueSizeEnv, 1, "Events a filesystem watch stream holds for a slow client before reporting an overflow")
 
 	flag.Parse()
+	if CommandOutputDir != "" {
+		if !filepath.IsAbs(CommandOutputDir) {
+			stdlog.Panicf("Invalid --command-output-dir or %s: expected an absolute path", commandOutputDirEnv)
+		}
+		CommandOutputDir = filepath.Clean(CommandOutputDir)
+	}
 	if JupyterIdlePollInterval <= 0 {
 		stdlog.Printf("Invalid --jupyter-idle-poll-interval=%s; fallback to default %s", JupyterIdlePollInterval, 100*time.Millisecond)
 		JupyterIdlePollInterval = 100 * time.Millisecond
