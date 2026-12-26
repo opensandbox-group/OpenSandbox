@@ -381,9 +381,8 @@ func TestResolveHandlerRecheckRejectsAfterMutationCommit(t *testing.T) {
 }
 
 func TestResolveHandlerDoesNotStallBehindMutation(t *testing.T) {
-	const resolverBudget = 50 * time.Millisecond
+	const maxElapsed = 50 * time.Millisecond
 
-	t.Setenv(constants.EnvCredentialResolverTimeout, resolverBudget.String())
 	s, m, transport, coord, _ := contentionTestFixture(t, 0)
 	confirmed, err := coord.Confirmed()
 	require.NoError(t, err)
@@ -420,8 +419,8 @@ func TestResolveHandlerDoesNotStallBehindMutation(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	elapsed := time.Since(start)
 
-	t.Logf("[no_stall] elapsed=%s resolver_budget=%s req_ctx_err=%v status=%d", elapsed, resolverBudget, ctx.Err(), rec.Code)
-	require.Less(t, elapsed, resolverBudget)
+	t.Logf("[no_stall] elapsed=%s max_elapsed=%s req_ctx_err=%v status=%d", elapsed, maxElapsed, ctx.Err(), rec.Code)
+	require.Less(t, elapsed, maxElapsed)
 	require.NoError(t, ctx.Err())
 	require.Equal(t, http.StatusOK, rec.Code)
 }

@@ -113,7 +113,7 @@ func (c *Coordinator) syncAdmittedLocked() {
 		c.admitted.Store(nil)
 		return
 	}
-	c.admitted.Store(copyIdentity(c.confirmed))
+	c.admitted.Store(c.confirmed)
 }
 
 // AdmittedIdentity returns the last confirmed identity that is not fenced by a
