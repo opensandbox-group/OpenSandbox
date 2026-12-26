@@ -674,20 +674,12 @@ func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxD
 }
 
 func buildIsolatedFileInfo(path string, info os.FileInfo) model.FileInfo {
-	ft := "file"
-	mode := info.Mode()
-	if mode&os.ModeSymlink != 0 {
-		ft = "symlink"
-	} else if info.IsDir() {
-		ft = "directory"
-	}
-
-	modeStr := strconv.FormatInt(int64(mode.Perm()), 8)
+	modeStr := strconv.FormatInt(int64(info.Mode().Perm()), 8)
 	modeInt, _ := strconv.Atoi(modeStr)
 
 	return model.FileInfo{
 		Path:       path,
-		Type:       ft,
+		Type:       fileType(info),
 		Size:       info.Size(),
 		ModifiedAt: info.ModTime(),
 		Permission: model.Permission{

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import functools
 from collections.abc import AsyncIterator
@@ -97,6 +98,12 @@ def _discard_connecting(
     # must not evict a newer connect).
     if state.connecting.get(sandbox_id) is task:
         state.connecting.pop(sandbox_id)
+
+
+def _killed_while_connecting_error(sandbox_id: str) -> ToolError:
+    return ToolError(
+        f"Sandbox {sandbox_id} was killed while connection was in progress"
+    )
 
 
 class StatusResponse(BaseModel):
@@ -224,9 +231,11 @@ def register_tools(
 
     @tool()
     async def sandbox_create(
-        image: str,
+        image: str | None = None,
         ctx: Context[None, None] | None = None,
         *,
+        template_id: str | None = None,
+        snapshot_id: str | None = None,
         auth_username: str | None = None,
         auth_password: str | None = None,
         timeout_seconds: float = 600,
@@ -242,28 +251,34 @@ def register_tools(
     ) -> SandboxInfoResponse:
         """Create a sandbox and store it in the MCP server session.
 
-        This allocates a new sandbox instance using the OpenSandbox API and
-        tracks it locally so subsequent tool calls can reuse it.
+        Provide exactly one of image, template_id, or snapshot_id. The MCP
+        server tracks the new sandbox locally for subsequent tool calls.
 
         Parameters:
             image: Container image reference (e.g., "python:3.11").
             ctx: MCP context for progress reporting (optional).
-            auth_username: Registry username for private images.
-            auth_password: Registry password/token for private images.
+            template_id: Existing Fast Sandbox template ID in Succeeded state.
+            snapshot_id: Existing snapshot ID to restore.
+            auth_username: Registry username. Requires image and auth_password.
+            auth_password: Registry password/token. Requires image and auth_username.
             timeout_seconds: Sandbox lifetime in seconds (absolute TTL).
             ready_timeout_seconds: Max time to wait for readiness checks.
             health_check_polling_interval_ms: Interval between health checks in ms.
             skip_health_check: If True, return before readiness checks complete.
-            env: Environment variables for the sandbox.
+            env: Environment variables for image or snapshot creation. The
+                minimum supported Python SDK lacks template env overrides.
             metadata: Custom metadata for the sandbox (string map).
-            resource: Resource limits (cpu/memory/etc.) as string map.
+            resource: Resource limits (cpu/memory/etc.) as string map. Templates
+                define their own limits. For snapshot restores, provide limits if
+                the backend requires them. Omit resource or pass an empty map
+                to inherit the recorded limits on supported restores.
             network_policy: Optional egress network policy (NetworkPolicy model).
                 Example: NetworkPolicy(
                     default_action="deny",
                     egress=[{"action": "allow", "target": "pypi.org"}],
                 )
             extensions: Opaque extension parameters passed through to the server.
-            entrypoint: Entrypoint command list.
+            entrypoint: Entrypoint command list for image-based creation.
 
         Returns:
             SandboxInfoResponse with:
@@ -271,7 +286,7 @@ def register_tools(
                 info: Sandbox info payload from the SDK.
 
         Raises:
-            ValueError: If auth_username/auth_password are incomplete.
+            ToolError: If the source or its options are invalid.
             Exception: If sandbox creation fails.
 
         Example:
@@ -283,6 +298,32 @@ def register_tools(
         """
         if ctx:
             await ctx.report_progress(progress=0.1, total=1.0, message="Validating input")
+        if sum(source is not None for source in (image, template_id, snapshot_id)) != 1:
+            raise ToolError("Provide exactly one of image, template_id, or snapshot_id")
+        if image is not None and not image.strip():
+            raise ToolError("image cannot be blank")
+        if image is None:
+            if auth_username or auth_password:
+                raise ToolError("auth_username and auth_password require image")
+            if entrypoint:
+                raise ToolError("entrypoint requires image")
+        if template_id is not None:
+            template_id = template_id.strip()
+            if not template_id:
+                raise ToolError("template_id cannot be blank")
+            if resource:
+                raise ToolError("resource cannot be provided with template_id")
+            if env:
+                raise ToolError(
+                    "env cannot be provided with template_id in MCP because Python SDK "
+                    "1.3.1 lacks template env support. Use a Python SDK with template env "
+                    "support and enable runtime-init to set template environment variables."
+                )
+        elif snapshot_id is not None:
+            snapshot_id = snapshot_id.strip()
+            if not snapshot_id:
+                raise ToolError("snapshot_id cannot be blank")
+            resource = resource or None
         image_auth = None
         if auth_username or auth_password:
             if not auth_username or not auth_password:
@@ -293,27 +334,46 @@ def register_tools(
                 username=auth_username,
                 password=auth_password,
             )
-        image_spec = SandboxImageSpec(image=image, auth=image_auth)
+        image_spec = (
+            SandboxImageSpec(image=image, auth=image_auth) if image is not None else None
+        )
         if ctx:
             await ctx.report_progress(
                 progress=0.3, total=1.0, message="Creating sandbox"
             )
-        sandbox = await Sandbox.create(
-            image_spec,
-            timeout=timedelta(seconds=timeout_seconds),
-            ready_timeout=timedelta(seconds=ready_timeout_seconds),
-            env=env,
-            metadata=metadata,
-            resource=resource,
-            network_policy=network_policy,
-            extensions=extensions,
-            entrypoint=entrypoint,
-            health_check_polling_interval=timedelta(
-                milliseconds=health_check_polling_interval_ms
-            ),
-            skip_health_check=skip_health_check,
-            connection_config=_borrowed_config(state),
-        )
+        timeout = timedelta(seconds=timeout_seconds)
+        ready_timeout = timedelta(seconds=ready_timeout_seconds)
+        polling_interval = timedelta(milliseconds=health_check_polling_interval_ms)
+        connection_config = _borrowed_config(state)
+        if template_id is not None:
+            sandbox = await Sandbox.create_from_template(
+                template_id,
+                timeout=timeout,
+                ready_timeout=ready_timeout,
+                metadata=metadata,
+                network_policy=network_policy,
+                extensions=extensions,
+                health_check_polling_interval=polling_interval,
+                skip_health_check=skip_health_check,
+                connection_config=connection_config,
+            )
+        else:
+            sandbox = await Sandbox.create(
+                image_spec,
+                snapshot_id=snapshot_id,
+                inherit_snapshot_resources=snapshot_id is not None and resource is None,
+                timeout=timeout,
+                ready_timeout=ready_timeout,
+                env=env,
+                metadata=metadata,
+                resource=resource,
+                network_policy=network_policy,
+                extensions=extensions,
+                entrypoint=entrypoint if image is not None else None,
+                health_check_polling_interval=polling_interval,
+                skip_health_check=skip_health_check,
+                connection_config=connection_config,
+            )
         await state.add(sandbox)
         try:
             if ctx:
@@ -372,36 +432,45 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        old: Sandbox | None = None
-        killed_while_connecting = False
+        # Kill check 1 (before validation): a connect killed while
+        # Sandbox.connect() was in flight must not issue get_info() through the
+        # handle or touch the registry.
         async with state.lock:
-            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
-                killed_while_connecting = True
-            else:
-                old = state.sandboxes.get(sandbox.id)
-                state.sandboxes[sandbox.id] = sandbox
-        if killed_while_connecting:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
             with contextlib.suppress(Exception):
                 await sandbox.close()
-            raise ToolError(
-                f"Sandbox {sandbox_id} was killed while connection was in progress"
-            )
+            raise _killed_while_connecting_error(sandbox_id)
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            # Kill check 2: a kill can make get_info() itself fail; it still
+            # deserves the killed error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _killed_while_connecting_error(sandbox_id) from exc
+            raise
+        # Kill check 3: a kill between validation and registration. A kill
+        # after registration is covered by sandbox_kill popping the entry.
+        old: Sandbox | None = None
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _killed_while_connecting_error(sandbox_id)
         if old is not None and old is not sandbox:
             with contextlib.suppress(Exception):
                 await old.close()
-        try:
-            info = await sandbox.get_info()
-        except BaseException:
-            async with state.lock:
-                if state.sandboxes.get(sandbox.id) is sandbox:
-                    state.sandboxes.pop(sandbox.id, None)
-                    should_close = True
-                else:
-                    should_close = False
-            if should_close:
-                with contextlib.suppress(Exception):
-                    await sandbox.close()
-            raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
@@ -725,6 +794,19 @@ def register_tools(
             {"path": "...", "content": "..."}.
 
         """
+        # Match what the SDK does with this value: it decodes the response
+        # body with bytes.decode(encoding) (see
+        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
+        # which raises LookupError both for an unknown codec and for non-text
+        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
+        # The tool wrapper does not map LookupError to ToolError, so reject
+        # unsupported encodings here, before contacting the sandbox.
+        try:
+            codec = codecs.lookup(encoding)
+        except LookupError as exc:
+            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+        if not getattr(codec, "_is_text_encoding", True):
+            raise ToolError(f"Unsupported text encoding: {encoding!r}")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,

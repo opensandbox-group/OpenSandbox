@@ -17,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 import websockets
 import yaml
@@ -59,6 +61,7 @@ from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import (
     _connect_and_stream,
+    _delete_pty_session,
     _raw_mode,
     _TerminalHeartbeatTimeout,
     stream_pty,
@@ -222,13 +225,16 @@ class TestSandboxList:
 
         result = _invoke(
             runner,
-            ["sandbox", "list", "-o", "json", "--state", "running", "--state", "PAUSED"],
+            [
+                "sandbox", "list", "-o", "json",
+                "--state", "running", "--state", "PAUSED", "--state", "resuming",
+            ],
             manager=mock_mgr,
         )
 
         assert result.exit_code == 0
         filt = mock_mgr.list_sandbox_infos.call_args.args[0]
-        assert filt.states == ["Running", "Paused"]
+        assert filt.states == ["Running", "Paused", "Resuming"]
 
     def test_list_rejects_unknown_state_filter(self, runner: CliRunner) -> None:
         mock_mgr = MagicMock()
@@ -270,6 +276,22 @@ class TestSandboxList:
 
 
 class TestSandboxCreate:
+    def test_request_timeout_overflow_names_field_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "request.json"
+        path.write_text(json.dumps({"image": "alpine", "timeout": 10**20}))
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(path)])
+
+        assert result.exit_code == 1
+        assert "timeout" in result.output
+        assert str(path) in result.output
+        assert "out of range" in result.output
+        assert "OverflowError" not in result.output
+        create.assert_not_called()
+
     def test_create_uses_config_defaults(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
@@ -2432,6 +2454,34 @@ class TestCommandRun:
 
 
 class TestCommandLogs:
+    @pytest.mark.parametrize("cursor", [-1, 2**63])
+    def test_rejects_invalid_cursor_before_connecting(
+        self, runner: CliRunner, cursor: int
+    ) -> None:
+        ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.ClientContext", return_value=ctx):
+            result = runner.invoke(
+                cli, ["command", "logs", "sb-1", "exec-1", "--cursor", str(cursor), "-o", "json"]
+            )
+
+        assert result.exit_code == 2
+        assert "--cursor" in result.output
+        ctx.connect_sandbox.assert_not_called()
+
+    @pytest.mark.parametrize("cursor", [0, 2**63 - 1])
+    def test_passes_cursor_bounds_to_sdk(self, runner: CliRunner, cursor: int) -> None:
+        sandbox = MagicMock()
+        read = sandbox.commands.get_background_command_logs
+        read.return_value = CommandLogs(content="", cursor=cursor)
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "--cursor", str(cursor), "-o", "json"],
+            sandbox=sandbox,
+        )
+
+        assert result.exit_code == 0
+        read.assert_called_once_with("exec-1", cursor=cursor)
+
     def test_table_includes_next_cursor(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.commands.get_command_status.return_value = CommandStatus(running=False)
@@ -2465,6 +2515,41 @@ class TestCommandLogs:
         assert result.exit_code == 0
         assert "hello-from-exec" in result.output
         assert "424242" not in result.output
+
+    @pytest.mark.parametrize("fmt", ["raw", "table"])
+    def test_logs_keep_page_without_tail_cursor(self, runner: CliRunner, fmt: str) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False)
+        read = sandbox.commands.get_background_command_logs
+        read.side_effect = [
+            CommandLogs(content="first-", cursor=106),
+            CommandLogs(content="last", cursor=None),
+        ]
+
+        result = _invoke(
+            runner,
+            ["command", "logs", "sb-1", "exec-1", "--cursor", "100", "-o", fmt],
+            sandbox=sandbox,
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout.count("first-last") == 1
+        assert "106" not in result.stdout.split()
+        assert [call.kwargs["cursor"] for call in read.call_args_list] == [100, 106]
+
+    def test_logs_stop_on_repeated_cursor(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False)
+        read = sandbox.commands.get_background_command_logs
+        read.side_effect = [CommandLogs(content="tail", cursor=4)] * 2
+
+        result = _invoke(
+            runner, ["command", "logs", "sb-1", "exec-1", "-o", "raw"], sandbox=sandbox
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == "tail\n"
+        assert read.call_count == 2
 
     def test_raw_drains_pages_until_cursor_stops(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -2928,6 +3013,33 @@ def _invoke_terminal(
 
 
 class TestTerminal:
+    @pytest.mark.parametrize(
+        ("request_timeout", "cleanup_timeout"), [(30.0, 2.0), (1.5, 1.5)]
+    )
+    def test_finished_session_cleanup_uses_short_timeout(
+        self, request_timeout: float, cleanup_timeout: float
+    ) -> None:
+        with patch("opensandbox_cli.commands.terminal.httpx.delete") as delete:
+            _delete_pty_session(
+                "http://localhost",
+                {},
+                "sess-1",
+                timeout=timedelta(seconds=request_timeout),
+            )
+        delete.assert_called_once_with(
+            "http://localhost/pty/sess-1", headers={}, timeout=cleanup_timeout
+        )
+
+    def test_finished_session_cleanup_ignores_timeout(self) -> None:
+        with patch(
+            "opensandbox_cli.commands.terminal.httpx.delete",
+            side_effect=httpx.ReadTimeout("cleanup timed out"),
+        ) as delete:
+            _delete_pty_session(
+                "http://localhost", {}, "sess-1", timeout=timedelta(seconds=30)
+            )
+        delete.assert_called_once()
+
     def test_renders_output_sends_stdin_and_exits_with_remote_code(
         self, runner: CliRunner
     ) -> None:
@@ -3108,7 +3220,13 @@ class TestTerminal:
                             timeout=3,
                         )
                     assert probe_seen.is_set()
-                    assert termios.tcgetattr(slave) == previous
+                    restored = termios.tcgetattr(slave)
+                    if sys.platform == "darwin":
+                        # macOS can set PENDIN when canonical mode is restored.
+                        # Compare the terminal settings independently of pending input.
+                        restored[3] &= ~termios.PENDIN
+                        previous[3] &= ~termios.PENDIN
+                    assert restored == previous
                 finally:
                     os.close(master)
                     os.close(slave)

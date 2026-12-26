@@ -254,8 +254,9 @@ class WorkloadInformer:
         if tokens is None:
             return
         if deleted:
-            self._pending_writes.pop(name, None)
-            return
+            # A same-name create can return before the old DELETED arrives.
+            # Keep unmatched versions pending until their watch event or a LIST.
+            tokens.pop(_DELETED, None)
         if resource_version:
             tokens.pop(resource_version, None)
         if not tokens:

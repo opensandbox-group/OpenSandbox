@@ -556,13 +556,23 @@ class OSSFSMixin:
     def _unmount_ossfs_path(mount_key: str) -> None:
         errors: list[str] = []
         for cmd in (["fusermount", "-u", mount_key], ["umount", mount_key]):
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
+            try:
+                result = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                # run() killed and reaped the helper, but it may already have detached the mount.
+                if not os.path.ismount(mount_key):
+                    return
+                errors.append(f"{cmd[0]} timed out after {exc.timeout}s")
+                continue
+            except OSError as exc:
+                errors.append(f"{cmd[0]}: {exc}")
+                continue
             if result.returncode == 0:
                 return
             errors.append(result.stderr.strip() or "unknown error")

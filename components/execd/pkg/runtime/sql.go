@@ -184,8 +184,59 @@ var rowReturningStatements = map[string]bool{
 // returnsRows reports whether query's first keyword starts a statement that
 // returns rows, so its result set is read instead of discarded.
 func returnsRows(query string) bool {
-	fields := strings.Fields(query)
-	return len(fields) > 0 && rowReturningStatements[strings.ToUpper(fields[0])]
+	// Preserve the routing of WITH statements whether or not they contain
+	// comments; distinguishing CTE queries from CTE updates is separate.
+	return rowReturningStatements[firstSQLKeyword(query)]
+}
+
+const sqlWhitespace = " \t\n\r\v\f"
+
+func firstSQLKeyword(query string) string {
+	for {
+		query = strings.TrimLeft(query, sqlWhitespace)
+		switch {
+		case strings.HasPrefix(query, "#"), startsSQLDashComment(query):
+			end := strings.IndexByte(query, '\n')
+			if end < 0 {
+				return ""
+			}
+			query = query[end+1:]
+		case strings.HasPrefix(query, "/*"):
+			// Executable comments may depend on the server version. A leading
+			// optimizer hint, on the other hand, is an ordinary comment.
+			if strings.HasPrefix(query, "/*!") {
+				return ""
+			}
+			end := strings.Index(query[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			query = query[end+4:]
+		case strings.HasPrefix(query, "("):
+			// Only a query can be wrapped in parentheses.
+			query = query[1:]
+		default:
+			end := 0
+			for end < len(query) && isSQLIdentifierByte(query[end]) {
+				end++
+			}
+			return strings.ToUpper(query[:end])
+		}
+	}
+}
+
+// isSQLIdentifierByte reports whether b can be part of an unquoted MySQL
+// identifier, which includes every non-ASCII character. Any other byte ends a
+// keyword, with or without a space.
+func isSQLIdentifierByte(b byte) bool {
+	return b == '_' || b == '$' || b >= 0x80 ||
+		'0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// MySQL recognizes -- as a line comment only when followed by whitespace or a control character.
+func startsSQLDashComment(query string) bool {
+	return strings.HasPrefix(query, "--") && len(query) > 2 &&
+		(query[2] <= ' ' || query[2] == 0x7f)
 }
 
 // sandboxMySQLDSN is the local sandbox database. Tests point it at a closed

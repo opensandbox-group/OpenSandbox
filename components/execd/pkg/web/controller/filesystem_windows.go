@@ -163,32 +163,6 @@ func (c *FilesystemController) RenameFiles() {
 	c.RespondSuccess(nil)
 }
 
-func (c *FilesystemController) MakeDirs() {
-	var request map[string]model.Permission
-	if err := c.bindJSON(&request); err != nil {
-		c.RespondError(
-			http.StatusBadRequest,
-			model.ErrorCodeInvalidRequest,
-			fmt.Sprintf("error parsing request, MAYBE invalid body format. %v", err),
-		)
-		return
-	}
-
-	if err := validateModes(request); err != nil {
-		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
-		return
-	}
-
-	for dir, perm := range request {
-		if err := MakeDir(dir, perm); err != nil {
-			c.handleFileError(err)
-			return
-		}
-	}
-
-	c.RespondSuccess(nil)
-}
-
 func (c *FilesystemController) RemoveDirs() {
 	paths := c.ctx.QueryArray("path")
 	for _, dir := range paths {

@@ -669,3 +669,40 @@ func TestSandbox_GetEndpoint(t *testing.T) {
 		assert.Fail(t, fmt.Sprintf("Endpoint = %q, want %q", got.Endpoint, want.Endpoint))
 	}
 }
+
+func TestSandboxEntryPointsRejectMultipleReadyOptions(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	config := ConnectionConfig{
+		Domain: "unused.invalid",
+		HTTPClient: &http.Client{Transport: readinessRoundTripper(func(r *http.Request) (*http.Response, error) {
+			return nil, r.Context().Err()
+		})},
+	}
+	sb := &Sandbox{id: "example", config: &config}
+	for _, tt := range []struct {
+		name string
+		call func(...ReadyOptions) (*Sandbox, error)
+	}{
+		{"resume", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return ResumeSandbox(ctx, config, sb.id, opts...)
+		}},
+		{"resume with timeout", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return ResumeSandboxWithTimeout(ctx, config, sb.id, 60, opts...)
+		}},
+		{"instance resume", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return sb.Resume(ctx, opts...)
+		}},
+		{"instance resume with timeout", func(opts ...ReadyOptions) (*Sandbox, error) {
+			return sb.ResumeWithTimeout(ctx, 60, opts...)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tt.call(ReadyOptions{}, ReadyOptions{})
+			var invalid *InvalidArgumentError
+			if result != nil || !errors.As(err, &invalid) || invalid.Field != "opts" {
+				t.Fatalf("got sandbox %v and error %v; want no sandbox and InvalidArgumentError for opts", result, err)
+			}
+		})
+	}
+}

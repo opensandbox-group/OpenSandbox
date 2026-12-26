@@ -186,6 +186,23 @@ controller:
 | `containerdSocketPath` | `--containerd-socket-path` | `""` (`/var/run/containerd/containerd.sock`) | Host containerd socket mounted into commit Jobs. |
 | `imageCommitterPodTemplate` | `--image-committer-pod-template-file` | `{}` / `""` | `PodTemplateSpec` overlay for commit Job Pods (for example, extra `env`, resources, or `serviceAccountName`). |
 | `imageURITemplate` | `--snapshot-image-uri-template` | `""` | Optional Go `text/template` overriding the default image naming rule. |
+| `excludeContainers` | `--snapshot-exclude-containers` | `[]` | Container names to skip during `SandboxSnapshot` commits, for example `["egress"]`. The flag takes a comma-separated list. An empty list excludes nothing. |
+
+### Excluding sidecars
+
+Set `--snapshot-exclude-containers` to a comma-separated list of sidecar names or use `controller.snapshot.excludeContainers` in Helm. The controller skips freezing and committing these sidecars, and resume keeps their current template images.
+
+```yaml
+controller:
+  snapshot:
+    excludeContainers: ["egress"]
+```
+
+For QEMU snapshots, the VM container cannot be excluded. For container snapshots, the controller protects the container named `sandbox` when present, or otherwise the first container in the snapshot source list. Because exclusions match container names globally across the cluster, avoid listing names used as workload containers in custom templates or pools. Wait for in-flight snapshots or pauses to complete before enabling or changing `excludeContainers`.
+
+::: warning Excluding `egress`
+Policy updates stored only in the `egress` writable layer are lost on resume. Persist them elsewhere or reapply them on restore.
+:::
 
 ### Custom image names
 

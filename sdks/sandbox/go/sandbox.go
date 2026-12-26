@@ -413,11 +413,8 @@ func ConnectSandbox(ctx context.Context, config ConnectionConfig, sandboxID stri
 	if sandboxID == "" {
 		return nil, &InvalidArgumentError{Field: "sandboxID", Message: "sandbox ID is required"}
 	}
-	if len(opts) > 1 {
-		return nil, &InvalidArgumentError{
-			Field:   "opts",
-			Message: "at most one ReadyOptions is supported",
-		}
+	if err := validateReadyOptions(opts); err != nil {
+		return nil, err
 	}
 
 	lc := config.lifecycleClient()
@@ -485,6 +482,10 @@ func (s *Sandbox) waitForExecd(ctx context.Context, deadline time.Time, timeout,
 
 // ResumeSandbox resumes a paused sandbox and reconnects to it.
 func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID string, opts ...ReadyOptions) (*Sandbox, error) {
+	// Validate before the resume call, which changes sandbox state.
+	if err := validateReadyOptions(opts); err != nil {
+		return nil, err
+	}
 	lc := config.lifecycleClient()
 	if err := lc.ResumeSandbox(ctx, sandboxID); err != nil {
 		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
@@ -495,6 +496,10 @@ func ResumeSandbox(ctx context.Context, config ConnectionConfig, sandboxID strin
 // ResumeSandboxWithTimeout resumes a Fast Sandbox with a new lifetime in seconds.
 // The lifetime is independent of the readiness budget in opts.
 func ResumeSandboxWithTimeout(ctx context.Context, config ConnectionConfig, sandboxID string, timeoutSeconds int, opts ...ReadyOptions) (*Sandbox, error) {
+	// Validate before the resume call, which changes sandbox state.
+	if err := validateReadyOptions(opts); err != nil {
+		return nil, err
+	}
 	if err := config.lifecycleClient().ResumeSandboxWithTimeout(ctx, sandboxID, timeoutSeconds); err != nil {
 		return nil, fmt.Errorf("opensandbox: resume sandbox: %w", err)
 	}
@@ -593,6 +598,16 @@ type ReadyOptions struct {
 	HealthCheck     func(ctx context.Context, sb *Sandbox) (bool, error)
 }
 
+func validateReadyOptions(opts []ReadyOptions) error {
+	if len(opts) > 1 {
+		return &InvalidArgumentError{
+			Field:   "opts",
+			Message: "at most one ReadyOptions is supported",
+		}
+	}
+	return nil
+}
+
 // WaitUntilReady polls until the sandbox is ready or the timeout expires.
 // By default it checks execd /ping; if HealthCheck is provided, it uses that instead.
 func (s *Sandbox) WaitUntilReady(ctx context.Context, opts ReadyOptions) error {
@@ -609,6 +624,15 @@ func readinessDurations(opts ReadyOptions) (time.Duration, time.Duration) {
 		interval = DefaultHealthCheckPollingInterval
 	}
 	return timeout, interval
+}
+
+// isReadinessAuthError reports whether err is the built-in readiness probe's
+// 401/403 verdict. It does not unwrap: a custom HealthCheck that keeps failing
+// until the deadline surfaces a *SandboxReadyTimeoutError wrapping its last
+// error, and that must stay a retryable condition.
+func isReadinessAuthError(err error) bool {
+	apiErr, ok := err.(*APIError)
+	return ok && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403)
 }
 
 func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadline time.Time, timeout time.Duration) error {
@@ -632,6 +656,12 @@ func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadlin
 			return ctx.Err()
 		}
 		if err != nil {
+			// Fast-fail on 401/403 applies only to the built-in /ping probe: a custom
+			// HealthCheck may poll an app whose authorization is still starting up, so
+			// it keeps the retry-until-deadline behavior.
+			if opts.HealthCheck == nil && isReadinessAuthError(err) {
+				return err
+			}
 			lastErr = err
 		}
 		if healthy && time.Now().Before(deadline) {
@@ -685,9 +715,16 @@ func (s *Sandbox) waitForRunning(ctx context.Context, timeout time.Duration) err
 		if info.Status.State == StateRunning {
 			return nil
 		}
-		if info.Status.State == StateFailed || info.Status.State == StateTerminated {
-			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s (%s)",
-				s.id, info.Status.State, info.Status.Reason)
+		if status := info.Status; status.State == StateFailed || status.State == StateTerminated {
+			detail := string(status.State)
+			message := strings.TrimSpace(status.Message)
+			if status.Reason != "" || message == "" {
+				detail += " (" + status.Reason + ")"
+			}
+			if message != "" {
+				detail += ": " + message
+			}
+			return fmt.Errorf("opensandbox: sandbox %s entered terminal state: %s", s.id, detail)
 		}
 		timer := time.NewTimer(2 * time.Second)
 		select {

@@ -35,29 +35,52 @@ class PVC:
 
     - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
     - Docker: maps to a Docker named volume (created via `docker volume create`).
+    - Fast Sandbox (experimental — configuration and API semantics may change):
+      maps to a shared-filesystem sparse `ext4` disk image attached over
+      Firecracker `virtio-blk` (VirtIO-PCI) in the sandbox's namespace on
+      volume-enabled Firecracker pools.
 
         Attributes:
             claim_name (str): Name of the volume on the target platform.
                 In Kubernetes this is the PVC name; in Docker this is the named
-                volume name. Must be a valid DNS subdomain (dots allowed).
+                volume name; in fast-sandbox this is the namespace-scoped volume
+                claim name. Must be a valid DNS subdomain (dots allowed), except on
+                fast-sandbox where `claimName` must be a single DNS label (no dots,
+                max 63 chars).
             create_if_not_exists (bool | Unset): When true (the default), the volume is automatically created if
                 it does not exist. When false, referencing a non-existent volume
-                fails with an error.
+                fails with an error (`404 VOLUME::PVC_NOT_FOUND` on fast-sandbox).
                  Default: True.
             delete_on_sandbox_termination (bool | Unset): When true, the volume is removed when the sandbox
                 is deleted. Only applies to volumes that were created by the
                 server on this request; pre-existing volumes are never removed.
                 For Kubernetes, the resulting PVC delete triggers the bound PV's
-                StorageClass reclaim policy (`Retain`/`Delete`).
+                StorageClass reclaim policy (`Retain`/`Delete`). For fast-sandbox,
+                the volume image is deleted on termination when no active
+                `ReadOnlyMany` readers remain.
                  Default: False.
-            storage_class (None | str | Unset): Kubernetes StorageClass name for auto-created PVCs. Null means
-                use the cluster default. Ignored for Docker volumes.
-            storage (None | str | Unset): Storage capacity request for auto-created PVCs (e.g. "1Gi",
+            storage_class (None | str | Unset): Storage class or durability tier hint for platform-managed volumes.
+                For Kubernetes auto-created PVCs, specifies the Kubernetes
+                StorageClass name (`null` uses the cluster default). For
+                fast-sandbox volumes, `null`, `""`, or `"fsb-blk"` selects the
+                default page-cache tier (with explicit `FIFREEZE`/`syncfs` and host
+                `fdatasync` durability at `Pause` and termination boundaries) and
+                `"fsb-blk-sync"` selects per-flush `Writeback` mode; other values
+                return 400. Ignored for Docker volumes.
+            storage (None | str | Unset): Storage capacity request for auto-created volumes (e.g. "1Gi",
                 "10Gi"). Defaults to the server-configured `volume_default_size`
-                when omitted. Ignored for Docker volumes.
-            access_modes (list[str] | None | Unset): Access modes for auto-created PVCs (e.g. ["ReadWriteOnce"]).
-                Defaults to ["ReadWriteOnce"] when omitted. Ignored for Docker
+                when omitted. On fast-sandbox, must be between `"64Mi"` and
+                `"1024Gi"` in whole MiB increments; capacity is immutable once
+                provisioned, and requesting a larger size than an existing volume
+                returns 400 (`VOLUME::CAPACITY_MISMATCH`). Ignored for Docker
                 volumes.
+            access_modes (list[str] | None | Unset): Access modes for the volume (e.g. ["ReadWriteOnce"]).
+                Defaults to ["ReadWriteOnce"] when omitted. On fast-sandbox,
+                `"ReadWriteOnce"` (exclusive writer) and `"ReadOnlyMany"`
+                (concurrent read-only mounts; requires `Volume.readOnly: true`) are
+                supported, `"ReadWriteMany"` is rejected with 400, and conflicting
+                active or paused claims return 409 (`VOLUME::IN_USE`). Ignored for
+                Docker volumes.
     """
 
     claim_name: str

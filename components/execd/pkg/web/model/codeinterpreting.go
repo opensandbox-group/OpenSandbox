@@ -27,8 +27,9 @@ import (
 )
 
 type RunCodeRequest struct {
-	Context CodeContext `json:"context,omitempty"`
-	Code    string      `json:"code" validate:"required"`
+	Context            CodeContext `json:"context,omitempty"`
+	Code               string      `json:"code" validate:"required"`
+	CancelOnDisconnect bool        `json:"cancel_on_disconnect,omitempty"`
 }
 
 func (r *RunCodeRequest) Validate() error {
@@ -48,10 +49,11 @@ type CodeContextRequest struct {
 
 // RunCommandRequest selects shell text or native executable arguments.
 type RunCommandRequest struct {
-	Command    string   `json:"command,omitempty"`
-	Argv       []string `json:"argv,omitempty"`
-	Cwd        string   `json:"cwd,omitempty"`
-	Background bool     `json:"background,omitempty"`
+	Command            string   `json:"command,omitempty"`
+	Argv               []string `json:"argv,omitempty"`
+	Cwd                string   `json:"cwd,omitempty"`
+	Background         bool     `json:"background,omitempty"`
+	CancelOnDisconnect bool     `json:"cancel_on_disconnect,omitempty"`
 	// TimeoutMs caps execution duration; 0 uses server default. The upper
 	// bound is the largest millisecond count a time.Duration can hold.
 	TimeoutMs int64 `json:"timeout,omitempty" validate:"omitempty,gte=1,lte=9223372036854"`
