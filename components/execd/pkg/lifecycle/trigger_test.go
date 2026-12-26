@@ -72,6 +72,30 @@ func TestDecodeConfigRejectsInvalidTransitionHooks(t *testing.T) {
 	}
 }
 
+func TestPersistReplacementRoundTripsThroughLoadConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state", "lifecycle.toml")
+	t.Setenv(ConfigPathEnv, path)
+	t.Setenv(ConfigEnv, "")
+
+	cfg := transitionConfig()
+	require.NoError(t, PersistReplacement(cfg, "sandbox-a"))
+
+	reloaded, err := LoadConfig()
+	require.NoError(t, err)
+	require.NotNil(t, reloaded)
+	assert.Equal(t, cfg, reloaded)
+}
+
+func TestPersistReplacementFailsWithoutAWritablePath(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "not-a-directory")
+	require.NoError(t, os.WriteFile(parent, []byte("file"), 0o600))
+	t.Setenv(ConfigPathEnv, filepath.Join(parent, "lifecycle.toml"))
+
+	err := PersistReplacement(transitionConfig(), "sandbox-a")
+
+	require.ErrorContains(t, err, "create lifecycle config directory")
+}
+
 func TestHookForServesOnlyTriggerableEvents(t *testing.T) {
 	cfg := transitionConfig()
 

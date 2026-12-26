@@ -1051,6 +1051,179 @@ func TestLifecycleConfigFollowsAllocations(t *testing.T) {
 	require.Same(t, template, manager.LifecycleConfig())
 }
 
+func TestApplyLifecycleConfigBecomesTheAllocationDefault(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox-123", Generation: 7})
+	t.Setenv(lifecycle.ConfigPathEnv, filepath.Join(t.TempDir(), "lifecycle.toml"))
+	template := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template})
+	t.Cleanup(manager.StopPeriodic)
+	updated := &lifecycle.Config{
+		Periodic: []lifecycle.PeriodicHook{{Name: "sync", Schedule: "@every 1h", Command: []string{"true"}}},
+	}
+
+	code, status, err := manager.ApplyLifecycleConfig(updated, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+	require.Same(t, updated, manager.LifecycleConfig())
+	require.Len(t, getLifecycleStatus(t).Periodic, 1)
+
+	// A later allocation that omits the lifecycle starts from the updated config.
+	_, _, status, err = manager.Apply(validInitRequest())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, updated, manager.LifecycleConfig())
+	require.Len(t, getLifecycleStatus(t).Periodic, 1, "the allocation restarted the updated periodic hooks")
+}
+
+// Two overlapping replacements must not leave a file that differs from the
+// effective config: persistence belongs to the same critical section as the
+// update. Holding the manager lock stands in for the other request.
+func TestApplyLifecycleConfigPersistsUnderTheManagerLock(t *testing.T) {
+	clearInitManager(t)
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(lifecycle.ConfigPathEnv, path)
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+	t.Cleanup(manager.StopPeriodic)
+	updated := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+
+	manager.mu.Lock()
+	done := make(chan struct{})
+	var applyErr error
+	go func() {
+		defer close(done)
+		_, _, applyErr = manager.ApplyLifecycleConfig(updated, nil)
+	}()
+	var returnedEarly bool
+	select {
+	case <-done:
+		returnedEarly = true
+	case <-time.After(200 * time.Millisecond):
+	}
+	_, statErr := os.Stat(path)
+	persistedEarly := !os.IsNotExist(statErr)
+	manager.mu.Unlock()
+
+	require.False(t, returnedEarly, "ApplyLifecycleConfig returned while the manager lock was held")
+	require.False(t, persistedEarly, "the config was persisted outside the manager lock")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ApplyLifecycleConfig did not return once the lock was released")
+	}
+	require.NoError(t, applyErr)
+	require.Same(t, updated, manager.LifecycleConfig())
+	persisted, err := lifecycle.LoadConfig()
+	require.NoError(t, err)
+	require.Equal(t, updated, persisted)
+}
+
+// A replacement is admitted under one allocation. When /internal/init has
+// installed another by the time the request gets the lock, it must not write
+// that allocation's hooks. The same allocation, published again, is still fine.
+func TestApplyLifecycleConfigIsFencedToTheAdmittedAllocation(t *testing.T) {
+	clearInitManager(t)
+	path := filepath.Join(t.TempDir(), "lifecycle.toml")
+	t.Setenv(lifecycle.ConfigPathEnv, path)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	original := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: original})
+	t.Cleanup(manager.StopPeriodic)
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox-a", Generation: 1})
+	admitted := binding.CurrentSnapshot()
+	updated := &lifecycle.Config{PostResume: &lifecycle.Hook{Command: []string{"true"}}}
+
+	binding.ApplyPreservingRuntime(&binding.RuntimeBinding{SandboxID: "sandbox-a", Generation: 2})
+	code, status, err := manager.ApplyLifecycleConfig(updated, admitted)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox-b", Generation: 1})
+	_, status, err = manager.ApplyLifecycleConfig(original, admitted)
+	require.Equal(t, http.StatusUnauthorized, status)
+	require.Error(t, err)
+	require.Same(t, updated, manager.LifecycleConfig())
+	persisted, err := lifecycle.LoadConfig()
+	require.NoError(t, err)
+	require.Equal(t, updated, persisted, "the refused request changed nothing")
+}
+
+// A replacement is the default for the sandbox it was made for. Another
+// sandbox that /internal/init initializes without a lifecycle starts from the
+// template-level config, as it would have without the replacement.
+func TestApplyLifecycleConfigIsTheDefaultForItsOwnSandboxOnly(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	t.Setenv(lifecycle.ConfigPathEnv, filepath.Join(t.TempDir(), "lifecycle.toml"))
+	template := &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template})
+	t.Cleanup(manager.StopPeriodic)
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "sandbox-a", Generation: 1})
+	updated := &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"true"}}}
+	code, status, err := manager.ApplyLifecycleConfig(updated, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-a"
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, updated, manager.LifecycleConfig(), "the same sandbox starts from the replacement")
+
+	req.SandboxID = "sandbox-b"
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, template, manager.LifecycleConfig(), "another sandbox does not inherit it")
+}
+
+// After a restart the replacement is what execd loaded as its config. It is
+// still the default for its own sandbox only: another sandbox starts from what
+// the transport delivered.
+func TestAfterARestartAnotherSandboxStartsFromTheTransport(t *testing.T) {
+	clearInitManager(t)
+	// execd clears the environment right after loading the startup config, so
+	// what it delivered is only what main kept.
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	transport := &lifecycle.Config{Version: 1, PreStart: &lifecycle.Hook{Command: []string{"sh", "-c", "echo transport"}}}
+	loaded := &lifecycle.Config{
+		Version:     1,
+		Replaced:    true,
+		ReplacedFor: "sandbox-a",
+		PreStart:    &lifecycle.Hook{Command: []string{"sh", "-c", "echo replaced"}},
+	}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: loaded, TransportLifecycle: transport})
+	t.Cleanup(manager.StopPeriodic)
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-a"
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, loaded, manager.LifecycleConfig())
+
+	req.SandboxID = "sandbox-b"
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	effective := manager.LifecycleConfig()
+	require.NotNil(t, effective)
+	assert.Equal(t, []string{"sh", "-c", "echo transport"}, effective.PreStart.Command)
+}
+
+// A hook the server triggered belongs to the allocation it was resolved for.
+// /internal/init for the next allocation cancels it, as it cancels periodic
+// hooks, instead of letting it run on in the new sandbox.
 func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
 	clearInitManager(t)
 	started := filepath.Join(t.TempDir(), "started")
@@ -1125,7 +1298,6 @@ func TestTriggeredHookRunEndsWhenExecdShutsDown(t *testing.T) {
 
 // A hook is resolved together with the context of its allocation. When the
 // next allocation is installed after that, the hook cannot start under it.
-
 func TestTriggeredHookCannotStartUnderTheNextAllocation(t *testing.T) {
 	clearInitManager(t)
 	started := filepath.Join(t.TempDir(), "started")
@@ -1236,3 +1408,29 @@ func TestTriggeredHookIsNotLeftBehindByAFailedEntrypointStart(t *testing.T) {
 // A legacy sandbox has no runtime binding until its first /internal/init.
 // Its replacement is stamped with the sandbox execd started for, so that this
 // init finds the replacement for the same sandbox.
+func TestLegacyReplacementIsTheDefaultForTheSandboxExecdStartedFor(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	t.Setenv(lifecycle.ConfigPathEnv, filepath.Join(t.TempDir(), "lifecycle.toml"))
+	template := &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template, InitialSandboxID: "sandbox-legacy"})
+	t.Cleanup(manager.StopPeriodic)
+	updated := &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"true"}}}
+
+	code, status, err := manager.ApplyLifecycleConfig(updated, nil)
+
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, code)
+	persisted, err := lifecycle.LoadConfig()
+	require.NoError(t, err)
+	require.Equal(t, "sandbox-legacy", persisted.ReplacedFor)
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-legacy"
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, updated, manager.LifecycleConfig())
+}
