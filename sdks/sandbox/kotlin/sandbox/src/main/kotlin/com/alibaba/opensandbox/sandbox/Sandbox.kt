@@ -473,6 +473,9 @@ class Sandbox internal constructor(
          * @param metadata Metadata for the sandbox
          * @param networkPolicy Optional outbound network policy (egress)
          * @param extensions Optional extension parameters for server-side customized behaviors
+         * @param idlePolicy Optional idle behavior (OSEP-0024, fast-sandbox only)
+         * @param env Runtime environment overrides for new commands/sessions
+         * @param secureAccess Whether to enable secured access for sandbox endpoints
          * @param connectionConfig Connection configuration
          * @param healthCheck Custom health check function (optional)
          * @param healthCheckPollingInterval Polling interval for readiness/health check

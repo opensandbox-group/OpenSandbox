@@ -133,6 +133,8 @@ class Sandboxes(Protocol):
             extensions: Opaque extension parameters passed through to the server as-is
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only)
             env: Runtime environment overrides for new commands/sessions
+            volumes: Optional persistent ``Volume.pvc`` mounts
+            secure_access: Whether to enable secured access for sandbox endpoints
 
         Returns:
             Sandbox create response

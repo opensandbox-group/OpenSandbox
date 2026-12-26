@@ -690,6 +690,7 @@ class Sandbox:
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
             volumes: Optional persistent ``Volume.pvc`` mounts (experimental,
                 requires a volume-enabled Firecracker pool and VirtIO-PCI template).
+            secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom async health check function
             health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
