@@ -18,7 +18,8 @@ Factory for creating snapshot runtime implementations.
 
 from __future__ import annotations
 
-from typing import Callable, Iterable, Optional
+from contextlib import AbstractContextManager
+from typing import Any, Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
 from opensandbox_server.services.snapshot_models import (
@@ -199,6 +200,7 @@ def create_snapshot_runtime(
     *,
     docker_client=None,
     k8s_client=None,
+    docker_lifecycle_lock: Optional[Callable[[str], AbstractContextManager[Any]]] = None,
 ) -> SnapshotRuntime:
     active_config = config or get_config()
     runtime_type = active_config.runtime.type.lower()
@@ -208,7 +210,10 @@ def create_snapshot_runtime(
             raise ValueError("docker_client is required when runtime.type = 'docker'.")
         from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 
-        return DockerSnapshotRuntime(docker_client)
+        return DockerSnapshotRuntime(
+            docker_client,
+            lifecycle_lock=docker_lifecycle_lock,
+        )
 
     if runtime_type == "kubernetes":
 

@@ -1321,6 +1321,7 @@ def create_snapshot_service(sandbox_service) -> SnapshotService:
         active_config,
         docker_client=getattr(default_svc, "docker_client", None),
         k8s_client=getattr(default_svc, "k8s_client", None),
+        docker_lifecycle_lock=getattr(default_svc, "_sandbox_lifecycle_lock", None),
     )
 
     if (
