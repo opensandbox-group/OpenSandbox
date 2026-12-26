@@ -1407,8 +1407,8 @@ class TestWaitForSandboxReady:
     async def test_wait_probes_unschedulable_at_a_limited_rate(
         self, k8s_service, mock_workload, monkeypatch
     ):
-        """The first probe also waits one interval, so 0.5s of polling with a
-        0.3s interval probes once."""
+        """The first probe also waits one probe interval, so 0.5s of polling with a
+        probe interval of 0.3s probes once."""
         monkeypatch.setattr(kubernetes_service_module, "_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS", 0.3)
         k8s_service.workload_provider.get_workload.return_value = mock_workload
         k8s_service.workload_provider.get_status.return_value = {
