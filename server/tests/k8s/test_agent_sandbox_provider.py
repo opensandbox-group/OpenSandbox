@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 from fastapi import HTTPException
 from kubernetes.client import ApiException
 
@@ -142,6 +143,76 @@ class TestAgentSandboxProvider:
         assert "initContainers" in body["spec"]["podTemplate"]["spec"]
         assert "containers" in body["spec"]["podTemplate"]["spec"]
         assert "volumes" in body["spec"]["podTemplate"]["spec"]
+
+    @pytest.mark.parametrize(
+        "target, action, expected",
+        [
+            (
+                "sandbox",
+                {"httpGet": {"path": "/ping", "port": 8080}},
+                {"httpGet": {"path": "/ping", "port": 8080}},
+            ),
+            (
+                "sandbox",
+                {"httpGet": {"path": "/ping", "port": "execd"}},
+                {"httpGet": {"path": "/ping", "port": 44772}},
+            ),
+            ("sandbox", {"tcpSocket": {"port": "execd"}}, {"tcpSocket": {"port": 44772}}),
+            ("sandbox", {"tcpSocket": {"port": "metrics"}}, {"tcpSocket": {"port": "metrics"}}),
+            ("sandbox", {"exec": {"command": ["true"]}}, {"exec": {"command": ["true"]}}),
+            ("sandbox", None, None),
+            ("other", {"tcpSocket": {"port": 8080}}, None),
+        ],
+        ids=["numeric", "named-http", "named-tcp", "sidecar-port", "exec", "absent", "other"],
+    )
+    def test_create_workload_template_readiness_probe(
+        self, mock_k8s_client, tmp_path, target, action, expected
+    ):
+        containers = [
+            {
+                "name": "sidecar",
+                "ports": [{"name": "metrics", "containerPort": 9000}],
+                "readinessProbe": {"tcpSocket": {"port": 9000}},
+            },
+            {
+                "name": target,
+                "image": "template:test",
+                "ports": [{"name": "execd", "containerPort": 44772}],
+            },
+        ]
+        if action:
+            containers[1]["readinessProbe"] = {**action, "periodSeconds": 3}
+        template = {"spec": {"podTemplate": {"spec": {"containers": containers}}}}
+        path = tmp_path / "agent_template.yaml"
+        path.write_text(yaml.safe_dump(template))
+        config = _app_config()
+        assert config.agent_sandbox is not None
+        config.agent_sandbox.template_file = str(path)
+        provider = AgentSandboxProvider(mock_k8s_client, config)
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "test-id", "uid": "test-uid"}
+        }
+
+        provider.create_workload(
+            sandbox_id="test-id",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11", auth=None),
+            entrypoint=["/bin/bash"],
+            env={},
+            resource_limits={},
+            labels={},
+            expires_at=None,
+            execd_image="execd:latest",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        (container,) = body["spec"]["podTemplate"]["spec"]["containers"]
+        assert container["image"] == "python:3.11"
+        assert provider.template_manager.get_base_template() == template
+        if expected is None:
+            assert "readinessProbe" not in container
+        else:
+            assert container["readinessProbe"] == {**expected, "periodSeconds": 3}
 
     @pytest.mark.parametrize("expires_at", [None, datetime(2026, 12, 31, tzinfo=timezone.utc)])
     def test_create_workload_overrides_template_lifecycle(self, mock_k8s_client, expires_at):

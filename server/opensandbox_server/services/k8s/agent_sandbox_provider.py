@@ -448,6 +448,9 @@ class AgentSandboxProvider(WorkloadProvider):
         )
         
         containers = [_container_to_dict(main_container)]
+        readiness_probe = self.template_manager.get_readiness_probe()
+        if readiness_probe is not None:
+            containers[0].setdefault("readinessProbe", readiness_probe)
         volumes: list[Dict[str, Any]] = [
             {
                 "name": "opensandbox-bin",
