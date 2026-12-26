@@ -103,6 +103,44 @@ type RuntimeInitManager struct {
 	// as preStart runs, so the lifecycle status stays available meanwhile.
 	startup  *lifecycle.Startup
 	periodic atomic.Pointer[lifecycle.PeriodicManager]
+
+	// lifecycle is the state of the current allocation: the config its
+	// triggered hooks are resolved from, and the context they run under. It
+	// is published as a whole, so that a hook always runs under the
+	// allocation it was resolved for.
+	lifecycle atomic.Pointer[allocationLifecycle]
+}
+
+// allocationLifecycle is the lifecycle state of one allocation.
+type allocationLifecycle struct {
+	config  *lifecycle.Config
+	hookRun *hookRun
+}
+
+type hookRun struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// publishLifecycleLocked makes cfg the config of the current allocation,
+// keeping the context its hooks run under. The caller must hold mu.
+func (m *RuntimeInitManager) publishLifecycleLocked(cfg *lifecycle.Config) {
+	state := m.lifecycle.Load()
+	var run *hookRun
+	if state != nil {
+		run = state.hookRun
+	}
+	m.lifecycle.Store(&allocationLifecycle{config: cfg, hookRun: run})
+}
+
+// rearmHookRuns cancels the runs of the previous allocation and gives the next
+// one a context of its own. Nothing is triggerable until its config is set.
+func (m *RuntimeInitManager) rearmHookRuns() {
+	if state := m.lifecycle.Load(); state != nil && state.hookRun != nil {
+		state.hookRun.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.lifecycle.Store(&allocationLifecycle{hookRun: &hookRun{ctx: ctx, cancel: cancel}})
 }
 
 var runtimeInitManager atomic.Pointer[RuntimeInitManager]
@@ -111,6 +149,8 @@ var runtimeInitManager atomic.Pointer[RuntimeInitManager]
 // main after the runtime collaborators are constructed.
 func InitRuntimeInitManager(cfg *RuntimeInitConfig) *RuntimeInitManager {
 	manager := &RuntimeInitManager{cfg: *cfg, startup: lifecycle.NewStartup()}
+	manager.rearmHookRuns()
+	manager.publishLifecycleLocked(cfg.TemplateLifecycle)
 	runtimeInitManager.Store(manager)
 	return manager
 }
@@ -143,6 +183,14 @@ func (m *RuntimeInitManager) LifecycleStatus() lifecycle.Status {
 	status := m.startup.Status()
 	status.Periodic = m.periodic.Load().Status()
 	return status
+}
+
+// LifecycleConfig returns the config that a triggered hook is resolved from.
+func (m *RuntimeInitManager) LifecycleConfig() *lifecycle.Config {
+	if state := m.lifecycle.Load(); state != nil {
+		return state.config
+	}
+	return nil
 }
 
 // StopPeriodic stops the active periodic manager (process shutdown).
@@ -342,6 +390,7 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		warnings = append(warnings, "periodic hooks failed to start")
 	}
 	m.periodic.Store(periodicManager)
+	m.publishLifecycleLocked(lifecycleCfg)
 
 	// 4. Entrypoint policy. Default keep: never start or restart the user
 	// entrypoint (a running one is adopted as-is). restart — init mode only
@@ -420,6 +469,10 @@ func (m *RuntimeInitManager) applyPreservingRuntimeLocked(
 func (m *RuntimeInitManager) resetGenerationWorkloadsLocked(policy string) []string {
 	var warnings []string
 	m.stopPeriodicLocked()
+	// A hook the server triggered for the previous allocation must not run on
+	// into the next one, and the previous allocation's config must not be
+	// triggerable while the next one starts.
+	m.rearmHookRuns()
 	if m.cfg.Ctrl != nil {
 		m.cfg.Ctrl.Reset()
 	}
@@ -670,4 +723,21 @@ func validateInitTelemetry(telemetry *model.RuntimeInitTelemetry) ([]string, err
 		}
 	}
 	return warnings, nil
+}
+
+// TriggerHook returns the hook the current allocation holds for event,
+// together with the context it runs under. Both come from one reading of the
+// allocation, so that the hook cannot be launched under the next one. The
+// caller passes that context to the run, which is cancelled with the
+// allocation.
+func (m *RuntimeInitManager) TriggerHook(event string) (lifecycle.Hook, context.Context, bool) {
+	state := m.lifecycle.Load()
+	if state == nil || state.config == nil || state.hookRun == nil {
+		return lifecycle.Hook{}, context.Background(), false
+	}
+	hook, ok := state.config.HookFor(event)
+	if !ok {
+		return lifecycle.Hook{}, context.Background(), false
+	}
+	return hook, state.hookRun.ctx, true
 }

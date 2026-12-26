@@ -35,6 +35,13 @@ type Result struct {
 }
 
 func RunHook(parent context.Context, hook Hook) Result {
+	return runHook(parent, hook, os.Stdout, os.Stderr)
+}
+
+// runHook runs the hook with its output going to stdout and stderr. They are
+// files on purpose: any other writer makes os/exec copy through a pipe of its
+// own, which nothing joins when the init reaper reports the hook's exit.
+func runHook(parent context.Context, hook Hook, stdout, stderr *os.File) Result {
 	if len(hook.Command) == 0 {
 		return Result{ExitCode: -1, Err: errors.New("hook command must not be empty")}
 	}
@@ -43,8 +50,8 @@ func RunHook(parent context.Context, hook Hook) Result {
 
 	cmd := exec.Command(hook.Command[0], hook.Command[1:]...)
 	cmd.Env = sanitizedHookEnvironment()
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	prepareCommand(cmd)
 
 	started := time.Now()

@@ -30,6 +30,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
@@ -1008,3 +1009,111 @@ type staticError struct{}
 func (staticError) Error() string { return "static error" }
 
 var errFakeEntrypoint = staticError{}
+
+func TestLifecycleConfigFollowsAllocations(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+
+	template := &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}}
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: template})
+	t.Cleanup(manager.StopPeriodic)
+	require.Same(t, template, manager.LifecycleConfig())
+
+	// An allocation that carries a lifecycle replaces the template's.
+	allocated := &lifecycle.Config{PostResume: &lifecycle.Hook{Command: []string{"true"}}}
+	req := validInitRequest()
+	req.Lifecycle = allocated
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, allocated, manager.LifecycleConfig())
+
+	// A failed one leaves no hook of the previous allocation to trigger.
+	req = validInitRequest()
+	req.Lifecycle = &lifecycle.Config{PreStart: &lifecycle.Hook{Command: []string{"sh", "-c", "exit 1"}}}
+	_, _, _, err = manager.Apply(req)
+	require.Error(t, err)
+	require.Nil(t, manager.LifecycleConfig())
+
+	// An omitted one returns to the template's.
+	_, _, status, err = manager.Apply(validInitRequest())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, template, manager.LifecycleConfig())
+
+	// A binding-only update keeps the runtime and therefore its config.
+	req = validInitRequest()
+	req.PreserveRuntimeState = true
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	require.Same(t, template, manager.LifecycleConfig())
+}
+
+func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
+	clearInitManager(t)
+	started := filepath.Join(t.TempDir(), "started")
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: &lifecycle.Config{
+		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + started + "; sleep 30"}},
+	}})
+	t.Cleanup(manager.StopPeriodic)
+
+	done := make(chan lifecycle.RunResult, 1)
+	go func() {
+		hook, runCtx, ok := manager.TriggerHook(lifecycle.EventPrePause)
+		require.True(t, ok)
+		done <- lifecycle.RunHookReported(runCtx, hook)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(started); err == nil {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "the hook did not start")
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-next"
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+
+	select {
+	case result := <-done:
+		assert.Contains(t, result.Error, "context canceled")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the hook of the previous allocation kept running")
+	}
+}
+
+// A hook is resolved together with the context of its allocation. When the
+// next allocation is installed after that, the hook cannot start under it.
+
+func TestTriggeredHookCannotStartUnderTheNextAllocation(t *testing.T) {
+	clearInitManager(t)
+	started := filepath.Join(t.TempDir(), "started")
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: &lifecycle.Config{
+		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + started}},
+	}})
+	t.Cleanup(manager.StopPeriodic)
+	hook, runCtx, ok := manager.TriggerHook(lifecycle.EventPrePause)
+	require.True(t, ok)
+
+	req := validInitRequest()
+	req.SandboxID = "sandbox-next"
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+
+	// The request that resolved the hook is served after the rebind.
+	result := lifecycle.RunHookReported(runCtx, hook)
+	assert.Contains(t, result.Error, "context canceled")
+	_, err = os.Stat(started)
+	require.True(t, os.IsNotExist(err), "the hook of the previous allocation did not start")
+}
+
+// A legacy sandbox has no runtime binding until its first /internal/init.
+// Its replacement is stamped with the sandbox execd started for, so that this
+// init finds the replacement for the same sandbox.
