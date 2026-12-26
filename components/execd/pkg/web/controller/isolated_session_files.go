@@ -198,23 +198,8 @@ func (c *IsolatedSessionController) DownloadFile() {
 	if rangeHeader != "" {
 		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
 		if err != nil {
-			switch rangeErrorStatus(request, fileInfo.ModTime(), err) {
-			case http.StatusNotModified:
-				if modtime := fileInfo.ModTime(); !modtime.IsZero() {
-					c.ctx.Header("Last-Modified", modtime.UTC().Format(http.TimeFormat))
-				}
-				c.ctx.Status(http.StatusNotModified)
-				c.ctx.Writer.WriteHeaderNow()
-				return
-			case http.StatusPreconditionFailed:
-				c.ctx.Status(http.StatusPreconditionFailed)
-				c.ctx.Writer.WriteHeaderNow()
-				return
-			case http.StatusOK:
-				request = request.Clone(request.Context())
-				request.Header.Del("Range")
-			default:
-				c.respondRangeError(rangeHeader, fileInfo.Size(), err)
+			request = c.handleDownloadRangeError(request, rangeHeader, fileInfo.Size(), fileInfo.ModTime(), err)
+			if request == nil {
 				return
 			}
 		} else if len(ranges) == 0 {

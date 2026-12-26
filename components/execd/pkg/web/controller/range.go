@@ -186,6 +186,30 @@ func rangeErrorStatus(request *http.Request, modtime time.Time, rangeErr error) 
 	return http.StatusRequestedRangeNotSatisfiable
 }
 
+// handleDownloadRangeError either completes the response or returns a cloned
+// request with the Range header removed so the caller can serve the full file.
+// A nil result means the response has already been written.
+func (c *basicController) handleDownloadRangeError(request *http.Request, rangeHeader string, size int64, modtime time.Time, err error) *http.Request {
+	switch rangeErrorStatus(request, modtime, err) {
+	case http.StatusNotModified:
+		if !modtime.IsZero() {
+			c.ctx.Header("Last-Modified", modtime.UTC().Format(http.TimeFormat))
+		}
+		c.ctx.Status(http.StatusNotModified)
+		c.ctx.Writer.WriteHeaderNow()
+	case http.StatusPreconditionFailed:
+		c.ctx.Status(http.StatusPreconditionFailed)
+		c.ctx.Writer.WriteHeaderNow()
+	case http.StatusOK:
+		request = request.Clone(request.Context())
+		request.Header.Del("Range")
+		return request
+	default:
+		c.respondRangeError(rangeHeader, size, err)
+	}
+	return nil
+}
+
 // respondRangeError writes the reply for a Range header the download handlers
 // cannot serve. A malformed header keeps the message callers have always seen;
 // a well-formed header that selects no byte also reports the real length in
