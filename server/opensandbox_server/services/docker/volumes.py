@@ -21,6 +21,7 @@ import posixpath
 from typing import TYPE_CHECKING, Any, Optional
 
 from docker.errors import DockerException, NotFound as DockerNotFound
+from docker.utils import version_gte
 from fastapi import HTTPException, status
 
 from opensandbox_server.extensions.keys import (
@@ -44,7 +45,7 @@ from opensandbox_server.services.validators import (
 from opensandbox_server.services.windows_common import is_windows_platform
 
 if TYPE_CHECKING:
-    from opensandbox_server.api.schema import CreateSandboxRequest
+    from opensandbox_server.api.schema import CreateSandboxRequest, Volume
 
 logger = logging.getLogger(__name__)
 
@@ -362,6 +363,12 @@ class DockerVolumesMixin:
                     },
                 )
 
+            # For bind-backed volumes the inspected directory need not contain
+            # the backing data until the daemon mounts it. Docker resolves and
+            # confines the relative subpath inside that mount.
+            if self._use_volume_subpath(vol_info):
+                return vol_info, auto_created
+
             # strict=True prevents inaccessible mountpoints from silently bypassing symlink resolution.
             try:
                 canonical_mountpoint = os.path.realpath(
@@ -407,6 +414,42 @@ class DockerVolumesMixin:
             # exist, Docker will report the error at container creation time.
 
         return vol_info, auto_created
+
+    def _use_volume_subpath(self, info: dict[str, Any]) -> bool:
+        """Use Docker's subpath support for local volumes backed by a bind mount."""
+        options = info.get("Options") or {}
+        flags = (options.get("o") or "").split(",")
+        return ("bind" in flags or "rbind" in flags) and version_gte(
+            self.docker_client.api.api_version, "1.45"
+        )
+
+    def _build_volume_mounts(
+        self,
+        volumes: list[Volume] | None,
+        pvc_inspect_cache: dict[str, dict] | None,
+    ) -> tuple[list[str], list[dict[str, Any]]]:
+        """Separate native Docker subpath mounts from legacy bind specifications."""
+        cache = pvc_inspect_cache or {}
+        bind_volumes: list[Volume] = []
+        mounts: list[dict[str, Any]] = []
+        for volume in volumes or []:
+            if (
+                volume.pvc is None
+                or not volume.sub_path
+                or not self._use_volume_subpath(cache.get(volume.pvc.claim_name, {}))
+            ):
+                bind_volumes.append(volume)
+                continue
+            mounts.append(
+                {
+                    "Type": "volume",
+                    "Source": volume.pvc.claim_name,
+                    "Target": volume.mount_path,
+                    "ReadOnly": volume.read_only,
+                    "VolumeOptions": {"Subpath": volume.sub_path, "NoCopy": True},
+                }
+            )
+        return self._build_volume_binds(bind_volumes, cache), mounts
 
     def _build_volume_binds(
         self,
