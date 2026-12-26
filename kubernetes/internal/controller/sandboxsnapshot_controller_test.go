@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -38,6 +39,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -66,6 +68,13 @@ func newTestSnapshotReconciler(objs ...client.Object) *SandboxSnapshotReconciler
 		Scheme:    scheme,
 		Recorder:  record.NewFakeRecorder(10),
 	}
+}
+
+func controlledByCommitJob(job *batchv1.Job, pod *corev1.Pod) *corev1.Pod {
+	pod.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(job, batchv1.SchemeGroupVersion.WithKind("Job")),
+	}
+	return pod
 }
 
 func TestSandboxSnapshotHandleCommitting_SetsSucceedReadyCondition(t *testing.T) {
@@ -162,7 +171,7 @@ func TestSandboxSnapshotHandleCommitting_PersistsImageDigestsFromTerminationMess
 		},
 	}
 
-	r := newTestSnapshotReconciler(snapshot, job, commitPod)
+	r := newTestSnapshotReconciler(snapshot, job, controlledByCommitJob(job, commitPod))
 
 	result, err := r.handleCommitting(context.Background(), snapshot)
 	require.NoError(t, err)
@@ -264,7 +273,7 @@ func TestSandboxSnapshotHandleCommitting_RootfsCommitWithIncompleteResultFails(t
 		},
 	}
 
-	r := newTestSnapshotReconciler(snapshot, job, commitPod)
+	r := newTestSnapshotReconciler(snapshot, job, controlledByCommitJob(job, commitPod))
 
 	result, err := r.handleCommitting(context.Background(), snapshot)
 	require.NoError(t, err)
@@ -327,7 +336,7 @@ func TestSandboxSnapshotHandleCommitting_RootfsCommitWithAllDigestsSucceeds(t *t
 		},
 	}
 
-	r := newTestSnapshotReconciler(snapshot, job, commitPod)
+	r := newTestSnapshotReconciler(snapshot, job, controlledByCommitJob(job, commitPod))
 
 	result, err := r.handleCommitting(context.Background(), snapshot)
 	require.NoError(t, err)
@@ -386,7 +395,7 @@ func TestSandboxSnapshotHandleCommitting_StaleCacheReadsResultFromAPIServer(t *t
 		},
 	}
 
-	r := newTestSnapshotReconciler(snapshot, job, commitPod)
+	r := newTestSnapshotReconciler(snapshot, job, controlledByCommitJob(job, commitPod))
 	live := r.Client.(client.WithWatch)
 	// The informer cache has not observed the commit Pod yet, while the API
 	// server already holds its termination message.
@@ -403,6 +412,88 @@ func TestSandboxSnapshotHandleCommitting_StaleCacheReadsResultFromAPIServer(t *t
 	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseSucceed, updated.Status.Phase)
 	require.Len(t, updated.Status.Containers, 1)
 	assert.Equal(t, "sha256:main", updated.Status.Containers[0].ImageDigest)
+}
+
+func TestSandboxSnapshotHandleCommitting_IgnoresPreviousJobPod(t *testing.T) {
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot",
+			Namespace: "default",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase:  sandboxv1alpha1.SandboxSnapshotPhaseCommitting,
+			Format: sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "main", ImageURI: "registry/test-main:tag"},
+			},
+		},
+	}
+	oldJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-commit",
+			Namespace: "default",
+			UID:       types.UID("old-job-uid"),
+		},
+	}
+	currentJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-commit",
+			Namespace: "default",
+			UID:       types.UID("current-job-uid"),
+		},
+		Status: batchv1.JobStatus{Succeeded: 1},
+	}
+	oldPod := controlledByCommitJob(oldJob, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-commit-old",
+			Namespace: "default",
+			Labels:    map[string]string{"job-name": "test-snapshot-commit"},
+		},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: commitJobContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 0,
+				Message:  `{"containers":[{"name":"main","image":"registry/test-main:tag","digest":"sha256:old"}]}`,
+			}},
+		}}},
+	})
+	currentPod := controlledByCommitJob(currentJob, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-commit-current",
+			Namespace: "default",
+			Labels:    map[string]string{"job-name": "test-snapshot-commit"},
+		},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: commitJobContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 0,
+				Message:  `{"containers":[{"name":"main","image":"registry/test-main:tag","digest":"sha256:current"}]}`,
+			}},
+		}}},
+	})
+
+	r := newTestSnapshotReconciler(snapshot, currentJob, oldPod, currentPod)
+	live := r.Client.(client.WithWatch)
+	// Simulate a cache that still lists the previous same-name Job's Pod while
+	// the API server already holds the current Job's Pod.
+	r.Client = interceptor.NewClient(live, interceptor.Funcs{
+		List: func(ctx context.Context, base client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			pods, ok := list.(*corev1.PodList)
+			if !ok {
+				return base.List(ctx, list, opts...)
+			}
+			*pods = corev1.PodList{Items: []corev1.Pod{*oldPod.DeepCopy()}}
+			return nil
+		},
+	})
+
+	_, err := r.handleCommitting(context.Background(), snapshot)
+	require.NoError(t, err)
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "test-snapshot", Namespace: "default"}, updated))
+	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseSucceed, updated.Status.Phase)
+	require.Len(t, updated.Status.Containers, 1)
+	assert.Equal(t, "sha256:current", updated.Status.Containers[0].ImageDigest)
 }
 
 func findSnapshotCondition(conditions []sandboxv1alpha1.SandboxSnapshotCondition, conditionType sandboxv1alpha1.SandboxSnapshotConditionType) *sandboxv1alpha1.SandboxSnapshotCondition {
@@ -559,7 +650,8 @@ func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t 
 
 // Exercise the controller's work queue with real status writes and a one-shot
 // failure at each source lookup. No test code requeues the snapshots.
-func TestSnapshotSourceLookup(t *testing.T) {
+func newSnapshotEnvtest(t *testing.T, cacheOptions cache.Options) (client.WithWatch, ctrl.Manager) {
+	t.Helper()
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
@@ -567,15 +659,106 @@ func TestSnapshotSourceLookup(t *testing.T) {
 	}
 	cfg, err := env.Start()
 	require.NoError(t, err)
-	defer func() { require.NoError(t, env.Stop()) }()
+	t.Cleanup(func() { require.NoError(t, env.Stop()) })
 	scheme := k8sruntime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, batchv1.AddToScheme(scheme))
 	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
 	live, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"}})
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Cache: cacheOptions, Metrics: metricsserver.Options{BindAddress: "0"}})
 	require.NoError(t, err)
+	return live, mgr
+}
+
+func TestSandboxSnapshotHandleCommitting_ReusedJobName(t *testing.T) {
+	// Model an informer that has seen the new Job succeed but still only
+	// knows about the previous Job's Pod.
+	live, mgr := newSnapshotEnvtest(t, cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Field: fields.OneTermEqualSelector("metadata.name", "old-commit")},
+	}})
+	ctx := t.Context()
+	r := &SandboxSnapshotReconciler{
+		Client:    mgr.GetClient(),
+		APIReader: mgr.GetAPIReader(),
+		Scheme:    mgr.GetScheme(),
+		Recorder:  record.NewFakeRecorder(10),
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-pause", Namespace: "default"},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: "sandbox"},
+	}
+	require.NoError(t, live.Create(ctx, snapshot))
+	snapshot.Status = sandboxv1alpha1.SandboxSnapshotStatus{
+		Phase:      sandboxv1alpha1.SandboxSnapshotPhaseCommitting,
+		Format:     sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
+		Containers: []sandboxv1alpha1.ContainerSnapshot{{ContainerName: "main", ImageURI: "registry/test:tag"}},
+	}
+	require.NoError(t, live.Status().Update(ctx, snapshot))
+
+	// Envtest has no Job controller or kubelet. Use the API server's Job
+	// labels and UID, then publish the result through the status subresources.
+	commit := func(podName, digest string) *batchv1.Job {
+		t.Helper()
+		job, err := r.buildCommitJob(snapshot, "source-uid", "")
+		require.NoError(t, err)
+		require.NoError(t, live.Create(ctx, job))
+		podLabels := make(map[string]string, len(job.Spec.Template.Labels)+4)
+		for k, v := range job.Spec.Template.Labels {
+			podLabels[k] = v
+		}
+		// Mirror the labels the Job controller adds to Pods it creates.
+		podLabels["job-name"] = job.Name
+		podLabels["batch.kubernetes.io/job-name"] = job.Name
+		podLabels["controller-uid"] = string(job.UID)
+		podLabels["batch.kubernetes.io/controller-uid"] = string(job.UID)
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: job.Namespace, Labels: podLabels},
+			Spec:       job.Spec.Template.Spec,
+		}
+		require.NoError(t, ctrl.SetControllerReference(job, pod, r.Scheme))
+		require.NoError(t, live.Create(ctx, pod))
+		pod.Status.Phase = corev1.PodSucceeded
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name: commitJobContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				Message: fmt.Sprintf(`{"containers":[{"name":"main","digest":"%s"}]}`, digest),
+			}},
+		}}
+		require.NoError(t, live.Status().Update(ctx, pod))
+		job.Status.Succeeded = 1
+		require.NoError(t, live.Status().Update(ctx, job))
+		return job
+	}
+	old := commit("old-commit", "sha256:old")
+	require.NoError(t, live.Delete(ctx, old, client.PropagationPolicy(metav1.DeletePropagationBackground)))
+	current := commit("current-commit", "sha256:current")
+	require.Equal(t, old.Name, current.Name)
+	require.NotEqual(t, old.UID, current.UID)
+
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+	require.True(t, mgr.GetCache().WaitForCacheSync(ctx))
+	var cached corev1.PodList
+	require.NoError(t, r.List(ctx, &cached, client.InNamespace(snapshot.Namespace)))
+	require.Len(t, cached.Items, 1)
+	require.True(t, metav1.IsControlledBy(&cached.Items[0], old))
+
+	_, err := r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseSucceed, snapshot.Status.Phase)
+	require.Len(t, snapshot.Status.Containers, 1)
+	require.Equal(t, "sha256:current", snapshot.Status.Containers[0].ImageDigest)
+}
+
+func TestSnapshotSourceLookup(t *testing.T) {
+	live, mgr := newSnapshotEnvtest(t, cache.Options{})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -646,7 +829,7 @@ func TestSnapshotSourceLookup(t *testing.T) {
 	}
 	r := &SandboxSnapshotReconciler{
 		Client:           interceptor.NewClient(live, faults),
-		Scheme:           scheme,
+		Scheme:           mgr.GetScheme(),
 		Recorder:         mgr.GetEventRecorderFor("snapshot-test"),
 		SnapshotRegistry: "registry.example.com",
 	}
@@ -1501,7 +1684,7 @@ func commitFilteredSnapshot(t *testing.T, bs *sandboxv1alpha1.BatchSandbox, pod 
 	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: r.getJobName(snapshot)}, job))
 	job.Status.Succeeded = 1
 	require.NoError(t, r.Status().Update(ctx, job))
-	require.NoError(t, r.Create(ctx, &corev1.Pod{
+	require.NoError(t, r.Create(ctx, controlledByCommitJob(job, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: job.Name + "-pod", Namespace: bs.Namespace, Labels: map[string]string{"job-name": job.Name}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
 			Name: commitJobContainerName,
@@ -1509,7 +1692,7 @@ func commitFilteredSnapshot(t *testing.T, bs *sandboxv1alpha1.BatchSandbox, pod 
 				Message: fmt.Sprintf(`{"containers":[{"name":"sandbox","digest":%q}]}`, digest),
 			}},
 		}}},
-	}))
+	})))
 	_, err = r.handleCommitting(ctx, snapshot)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, key, snapshot))
