@@ -141,7 +141,7 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 // the request was sent. Ambiguous write failures are returned without replaying
 // the code; runJupyterCode disconnects so the next call dials a fresh socket.
 // Creating the kernel and dialing can take long enough for ctx to end, so it is
-// checked right before the code is sent.
+// checked again before the execution request is submitted.
 func (c *Controller) startJupyterExecution(ctx context.Context, kernel *jupyterKernel, code string) (chan *execute.ExecutionResult, error) {
 	reused := kernel.client.IsConnected()
 	if !reused {
