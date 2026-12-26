@@ -65,6 +65,8 @@ type mockOSSServer struct {
 	bucket  string
 	objects map[string]mockStoredObject
 
+	lifecyclePrefix *string // nil means the bucket has no lifecycle rule
+
 	appendMD5Checked int
 	putMD5Checked    int
 
@@ -168,6 +170,12 @@ func (m *mockOSSServer) serveBucket(w http.ResponseWriter, _ *http.Request, rawQ
 	case strings.Contains(rawQuery, "worm"):
 		writeOSSErrorXML(w, http.StatusNotFound, "NoSuchWORMConfiguration", "no worm configuration")
 	case strings.Contains(rawQuery, "lifecycle"):
+		if m.lifecyclePrefix != nil {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<LifecycleConfiguration><Rule><ID>rule</ID><Prefix>`+xmlEscape(*m.lifecyclePrefix)+
+				`</Prefix><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>`)
+			return
+		}
 		writeOSSErrorXML(w, http.StatusNotFound, "NoSuchLifecycle", "no lifecycle configuration")
 	default:
 		writeOSSErrorXML(w, http.StatusNotImplemented, "NotImplemented", "unsupported bucket query")
@@ -381,6 +389,42 @@ func newMockedOSSSink(t *testing.T, srv *httptest.Server, bucket, prefix, cluste
 		t.Fatal(err)
 	}
 	return sink, db, targetID
+}
+
+func TestPreflightRejectsOverlappingLifecyclePrefix(t *testing.T) {
+	mock, srv := newMockOSSServer(t, "test-bucket")
+	sink, _, _ := newMockedOSSSink(t, srv, "test-bucket", "logs", "prod", 64)
+
+	for _, test := range []struct {
+		prefix   string
+		overlaps bool
+	}{
+		{"", true},
+		{"log", true},
+		{"logs", true},
+		{"logs/", true},
+		{"logs/pr", true},
+		{"logs/prod", true},
+		{"logs/prod/", true},
+		{"logs/prod/default", true},
+		{"logs/prod-b", false},
+		{"logs/staging/", false},
+		{"logs-archive/", false},
+		{"other/", false},
+	} {
+		t.Run(test.prefix, func(t *testing.T) {
+			mock.mu.Lock()
+			mock.lifecyclePrefix = &test.prefix
+			mock.mu.Unlock()
+			err := sink.preflight(context.Background())
+			if test.overlaps && (err == nil || api.IsRetryableError(err)) {
+				t.Fatalf("preflight error = %v, want a permanent error", err)
+			}
+			if !test.overlaps && err != nil {
+				t.Fatalf("preflight error = %v, want nil", err)
+			}
+		})
+	}
 }
 
 func TestMockOSSChecksContentMD5OnAppendsAndMarkers(t *testing.T) {
