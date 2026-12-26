@@ -7,6 +7,7 @@ import random
 import threading
 import types
 import unittest
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
 from unittest.mock import patch
 
@@ -403,38 +404,57 @@ class ComplexityTest(unittest.TestCase):
     def test_subject_operations_have_constant_entry_and_publication_counts(self):
         for n in (1, 256, 2048, 4096):
             with self.subTest(subjects=n):
-                owner = f.make_owner(max_subjects=n + 1, retained_payload_budget=4096 * (n + 1),
-                                     tls_capacity=1, process_tls_capacity=n + 1, static_passthrough=())
+                owner = f.make_owner(max_subjects=n, retained_payload_budget=4096 * n,
+                                     tls_capacity=1, process_tls_capacity=n, static_passthrough=())
                 sequence = 0
 
                 def command(operation, target, address=None):
                     nonlocal sequence
                     sequence += 1
                     kwargs = {} if address is None else {"sourceAddresses": [address]}
-                    return owner.lifecycle(operation, f.command(sequence, target, **kwargs))
+                    result = owner.lifecycle(operation, f.command(sequence, target, **kwargs))["result"]
+                    return result["httpStatus"], result["outcome"]
+
+                @contextmanager
+                def counted(operation):
+                    owner._entries.visits = owner._source_index.visits = 0
+                    with patch.object(SubjectRegistry, "publish_dispatch", autospec=True,
+                                      side_effect=SubjectRegistry.publish_dispatch) as publish:
+                        yield
+                    self.assertLessEqual(publish.call_count, 1, (n, operation))
+                    self.assertLessEqual(owner._entries.visits, 8, (n, operation))
+                    self.assertLessEqual(owner._source_index.visits, 4, (n, operation))
 
                 try:
-                    for i in range(n):
-                        target = f.A if i == 0 else s.Target(f"s-{i}", f"g-{i}")
-                        command("register", target, f"10.20.{i // 256}.{i % 256}")
+                    for i in range(1, n):
+                        target = s.Target(f"s-{i}", f"g-{i}")
+                        address = f"10.20.{i // 256}.{i % 256}"
+                        self.assertEqual(command("register", target, address), (200, "registered"), i)
                     owner._entries = AccessMap(owner._entries)
                     owner._source_index = AccessMap(owner._source_index)
+
+                    with counted("register"):
+                        self.assertEqual(command("register", f.A, "192.0.2.1"), (200, "registered"))
+                    item = f.snapshot()
+                    owner.prepare(f.A, item.revision, item.payload)
+                    with counted("commit"):
+                        self.assertEqual(owner.commit(f.A, item.revision), item.revision)
+                    self.assertEqual(owner.lookup_source("192.0.2.1").snapshot, item)
+
                     extra = s.Target("extra", "generation-extra")
-                    for operation in ("register", "commit", "suspend", "unload"):
-                        item = f.snapshot()
-                        if operation == "commit":
-                            owner.prepare(f.A, item.revision, item.payload)
-                        owner._entries.visits = owner._source_index.visits = 0
-                        with patch.object(SubjectRegistry, "publish_dispatch", autospec=True,
-                                          side_effect=SubjectRegistry.publish_dispatch) as publish:
-                            if operation == "commit":
-                                owner.commit(f.A, item.revision)
-                            else:
-                                command(operation, extra if operation == "register" else f.A,
-                                        "192.0.2.100" if operation == "register" else None)
-                        self.assertLessEqual(publish.call_count, 1, (n, operation))
-                        self.assertLessEqual(owner._entries.visits, 8, (n, operation))
-                        self.assertLessEqual(owner._source_index.visits, 4, (n, operation))
+                    address = "192.0.2.100"
+                    exhausted = (503, "subject_capacity_exhausted")
+                    self.assertEqual(command("register", extra, address), exhausted)
+                    self.assertIsNone(owner.lookup_source(address))
+
+                    with counted("suspend"):
+                        self.assertEqual(command("suspend", f.A), (200, "suspended"))
+                    self.assertEqual(command("register", extra, address), exhausted)
+                    self.assertIsNone(owner.lookup_source(address))
+                    with counted("unload"):
+                        self.assertEqual(command("unload", f.A), (200, "unloaded"))
+                    self.assertEqual(command("register", extra, address), (200, "registered"))
+                    self.assertEqual(owner.lookup_source(address).target, extra)
                 finally:
                     owner.close()
 
