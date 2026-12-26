@@ -127,11 +127,11 @@ func (c *CodeInterpretingController) RunCommand() {
 
 	waitForExecutionComplete(ctx, tracker.done)
 
-	// Keep the SSE connection alive briefly so clients can read all
-	// buffered events and downstream components (e.g. egress sidecar)
-	// have time to synchronise state changes that were triggered
-	// during command execution.
-	time.Sleep(flag.ApiGracefulShutdownTimeout)
+	if request.Background {
+		// Background completion acknowledges startup. Foreground completion
+		// already follows the last output write and flushes the terminal event.
+		time.Sleep(flag.ApiGracefulShutdownTimeout)
+	}
 }
 
 func (c *CodeInterpretingController) InterruptCommand() {
