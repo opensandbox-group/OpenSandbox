@@ -66,12 +66,14 @@ from opensandbox_server.services.helpers import (
     format_ingress_endpoint,
     is_egress_forward_mode,
 )
+from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
     _build_quota_exceeded_error,
     _build_sandbox_not_found_error,
     _is_not_found_error,
+    _is_retryable_api_error,
     _quota_rejection_message,
 )
 from opensandbox_server.services.k8s.k8s_diagnostics import (
@@ -150,6 +152,9 @@ _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
+# Waits between attempts of one API call during managed-PVC cleanup.
+_PVC_CLEANUP_RETRY_DELAYS_SECONDS = (0.5, 1.0)
+
 
 def _is_namespace_not_found(exc: Exception) -> bool:
     """True when a K8s ApiException indicates the target namespace does not exist."""
@@ -159,6 +164,30 @@ def _is_namespace_not_found(exc: Exception) -> bool:
         return exc.status == 404 and "namespace" in str(exc).lower()
     except Exception:
         return False
+
+
+_PvcResult = TypeVar("_PvcResult")
+
+
+def _call_pvc_cleanup_api(
+    action: str, call: Callable[..., _PvcResult], *args: Any, **kwargs: Any
+) -> _PvcResult:
+    """Call the Kubernetes API, retrying transient errors.
+
+    After a failed create the caller has no sandbox ID to repeat the cleanup
+    with, so one failed request would leave the claim behind. The waits are
+    short because the caller blocks on them: they cover a brief error,
+    not an API server outage.
+    """
+    for delay in _PVC_CLEANUP_RETRY_DELAYS_SECONDS:
+        try:
+            return call(*args, **kwargs)
+        except ApiException as exc:
+            if not _is_retryable_api_error(exc):
+                raise
+            logger.info(f"Failed to {action} (HTTP {exc.status}), retrying in {delay}s")
+        time.sleep(delay)
+    return call(*args, **kwargs)
 
 
 def _pvc_uid(pvc: Any) -> Optional[str]:
@@ -635,6 +664,25 @@ class KubernetesSandboxService(
                         logger.debug(f"Workload not found yet for sandbox {sandbox_id}")
                         await wait_for_change()
                         continue
+                    if isinstance(self.workload_provider, AgentSandboxProvider) and last_workload:
+                        # A delayed LIST can follow a newer direct GET. The older
+                        # object's Ready condition may match its own generation.
+                        # LIST preserves the UID. A name can be reused, so only
+                        # compare generations when both UIDs identify the same object.
+                        previous = last_workload.get("metadata") or {}
+                        current = workload.get("metadata") or {}
+                        previous_generation = previous.get("generation")
+                        generation = current.get("generation")
+                        if (
+                            current.get("uid")
+                            and current["uid"] == previous.get("uid")
+                            and not current.get("deletionTimestamp")
+                            and previous_generation is not None
+                            and generation is not None
+                            and generation < previous_generation
+                        ):
+                            await wait_for_change()
+                            continue
                     last_workload = workload
                     workload_seen = True
 
@@ -679,10 +727,16 @@ class KubernetesSandboxService(
                             },
                         )
                     if current_state == "Failed":
+                        error_code = SandboxErrorCodes.K8S_POD_FAILED
+                        if (
+                            isinstance(self.workload_provider, AgentSandboxProvider)
+                            and current_reason == AgentSandboxProvider.INVALID_CONFIGURATION_REASON
+                        ):
+                            error_code = SandboxErrorCodes.K8S_INVALID_CONFIGURATION
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
-                                "code": SandboxErrorCodes.K8S_POD_FAILED,
+                                "code": error_code,
                                 "message": (
                                     f"Sandbox {sandbox_id} failed: "
                                     f"{current_message or current_reason or 'no failure details'}"
@@ -1683,7 +1737,12 @@ class KubernetesSandboxService(
             f"{SANDBOX_ID_LABEL}={sandbox_id}"
         )
         try:
-            pvcs = self.k8s_client.list_pvcs(self._resolve_namespace(), label_selector=selector)
+            pvcs = _call_pvc_cleanup_api(
+                f"list managed PVCs for sandbox {sandbox_id}",
+                self.k8s_client.list_pvcs,
+                self._resolve_namespace(),
+                label_selector=selector,
+            )
         except ApiException as e:
             if e.status == 403:
                 logger.debug(
@@ -1713,7 +1772,9 @@ class KubernetesSandboxService(
         namespace = self._resolve_namespace()
         for known in known_pvcs:
             try:
-                pvc = self.k8s_client.get_pvc(namespace, known.name)
+                pvc = _call_pvc_cleanup_api(
+                    f"read managed PVC '{known.name}'", self.k8s_client.get_pvc, namespace, known.name
+                )
             except ApiException as e:
                 if e.status == 403:
                     logger.warning(
@@ -1751,7 +1812,10 @@ class KubernetesSandboxService(
         """Delete one managed claim. Return False when the remaining claims must be skipped."""
         namespace = self._resolve_namespace()
         try:
-            if self.k8s_client.delete_pvc(namespace, name, uid=uid):
+            deleted = _call_pvc_cleanup_api(
+                f"delete managed PVC '{name}'", self.k8s_client.delete_pvc, namespace, name, uid=uid
+            )
+            if deleted:
                 logger.info(
                     f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
                 )

@@ -167,6 +167,10 @@ type SandboxSnapshotStatus struct {
 	// +optional
 	SourcePodName string `json:"sourcePodName,omitempty"`
 
+	// SourceRecoveryPodUID is the original Pod identity used for source recovery after a failed commit.
+	// +optional
+	SourceRecoveryPodUID string `json:"sourceRecoveryPodUID,omitempty"`
+
 	// SourceNodeName is the node where the source Pod runs (for Job scheduling).
 	// +optional
 	SourceNodeName string `json:"sourceNodeName,omitempty"`

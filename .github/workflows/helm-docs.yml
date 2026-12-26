@@ -87,18 +87,22 @@ jobs:
           helm template fast-sandbox manifests/charts/fast-sandbox \
             --set runtime.volumeStore=null >/dev/null
 
-          # hostPath mode (driver=auto and driver=juicefs).
+          # hostPath mode (driver=auto and driver=juicefs): mounts dedicated parent directory
+          # (/var/lib/fast-sandbox-volumes) with HostToContainer while agent/janitor target
+          # the child mountpoint (/var/lib/fast-sandbox-volumes/store).
           hostpath_auto="$(helm template fast-sandbox manifests/charts/fast-sandbox \
             --set runtime.volumeStore.enabled=true \
             --set runtime.volumeStore.driver=auto)"
           for expected in \
             "volumeStore:" \
-            "mountPath: /var/lib/fast-sandbox/volumes" \
+            "mountPath: /var/lib/fast-sandbox-volumes/store" \
+            "mountPath: /var/lib/fast-sandbox-volumes" \
+            "path: /var/lib/fast-sandbox-volumes" \
             "driver: auto" \
             "minMemory: 2GiB" \
             "name: FAST_SANDBOX_VOLUME_DELIVERY_MODE" \
             'value: "hostpath"' \
-            "--volume-mount-path=/var/lib/fast-sandbox/volumes" \
+            "--volume-mount-path=/var/lib/fast-sandbox-volumes/store" \
             "--volume-driver=auto" \
             "--volume-delivery-mode=hostpath" \
             "mountPropagation: HostToContainer"; do
@@ -108,6 +112,10 @@ jobs:
             echo "::error::Expected HostToContainer on both firecracker-agent and janitor"
             exit 1
           fi
+          if grep -Fq -- "path: /var/lib/fast-sandbox-volumes/store" <<<"$hostpath_auto"; then
+            echo "::error::hostPath volume must mount parent directory, not the leaf FUSE mountpoint"
+            exit 1
+          fi
 
           hostpath_juicefs="$(helm template fast-sandbox manifests/charts/fast-sandbox \
             --set runtime.volumeStore.enabled=true \
@@ -115,7 +123,7 @@ jobs:
           grep -Fq -- "driver: juicefs" <<<"$hostpath_juicefs"
           grep -Fq -- "minMemory: 6GiB" <<<"$hostpath_juicefs"
 
-          # Kernel-CSI PVC mode (existingClaim + driver=nfs4).
+          # Kernel-CSI PVC mode (existingClaim + driver=nfs4) mounts the PVC directly at mountPath.
           csi_pvc="$(helm template fast-sandbox manifests/charts/fast-sandbox \
             --set runtime.volumeStore.enabled=true \
             --set runtime.volumeStore.existingClaim=fsb-nas-rwx \
@@ -124,7 +132,8 @@ jobs:
             "driver: nfs4" \
             "minMemory: 2GiB" \
             'value: "csi-pvc"' \
-            "--volume-mount-path=/var/lib/fast-sandbox/volumes" \
+            "mountPath: /var/lib/fast-sandbox-volumes/store" \
+            "--volume-mount-path=/var/lib/fast-sandbox-volumes/store" \
             "--volume-driver=nfs4" \
             "--volume-delivery-mode=csi-pvc" \
             'claimName: "fsb-nas-rwx"'; do
@@ -135,11 +144,13 @@ jobs:
             exit 1
           fi
 
-          # Invalid configurations fail template rendering cleanly.
+          # Invalid configurations fail template rendering cleanly (including hostPath parent
+          # directories that are '/' or overlap runtime.stateRoot).
           for invalid_args in \
             "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.mountPath=" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.mountPath=/volumes" \
+            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.mountPath=/var/lib/fast-sandbox/volumes" \
             "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=s3fs" \
-            "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=nfs4 --set runtime.volumeStore.allowRootDevice=true" \
             "--set runtime.volumeStore.enabled=true --set runtime.volumeStore.driver=juicefs --set runtime.volumeStore.existingClaim=fsb-jfs-rwx"; do
             # shellcheck disable=SC2086
             if helm template fast-sandbox manifests/charts/fast-sandbox $invalid_args >/dev/null 2>&1; then

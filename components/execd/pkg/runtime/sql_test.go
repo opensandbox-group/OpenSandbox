@@ -220,6 +220,32 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		wantColumns []string
 	}{
 		{code: "SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "-- report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/*+ report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nWITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "WITH/* report */ u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "\v/* report */ \f-- daily\r\n# report\nshow tables", wantColumns: []string{"name"}},
+		{code: "SELECT/* report */ name FROM users", wantColumns: []string{"name"}},
+		{code: "SHOW/* report */ TABLES", wantColumns: []string{"name"}},
+		{code: "\vSELECT\f name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH/* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "SELECT*FROM users", wantColumns: []string{"name"}},
+		{code: "SELECT(name)FROM users", wantColumns: []string{"name"}},
+		{code: "select`name` from users", wantColumns: []string{"name"}},
+		{code: "SELECT'alice'", wantColumns: []string{"name"}},
+		{code: "SELECT@@version", wantColumns: []string{"name"}},
+		{code: "SELECT-1", wantColumns: []string{"name"}},
+		{code: "/* report */SELECT*FROM users", wantColumns: []string{"name"}},
+		{code: "(SELECT name FROM users)", wantColumns: []string{"name"}},
+		{code: "( /* report */ (SELECT name FROM users) UNION (TABLE users))", wantColumns: []string{"name"}},
+		{code: "UPDATE`users` SET name = 'bob'", wantColumns: []string{"affected_rows"}},
 		{code: "SHOW TABLES", wantColumns: []string{"name"}},
 		{code: "describe users", wantColumns: []string{"name"}},
 		{code: "DESC users", wantColumns: []string{"name"}},
@@ -258,6 +284,25 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 			var qr QueryResult
 			require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
 			require.Equal(t, tt.wantColumns, qr.Columns)
+			if tt.wantColumns[0] == "name" {
+				require.Equal(t, [][]any{{"alice"}}, qr.Rows)
+			} else {
+				require.Equal(t, [][]any{{float64(1)}}, qr.Rows)
+			}
 		})
+	}
+}
+
+func TestReturnsRowsMySQLWhitespaceAndExecutableComments(t *testing.T) {
+	// The dispatcher does not evaluate version-dependent executable comments.
+	require.False(t, returnsRows("/*!40101 SELECT name FROM users */"))
+	require.False(t, returnsRows("\u00a0SELECT name FROM users"))
+	require.False(t, returnsRows("SELECT\u2028name FROM users"))
+}
+
+func TestReturnsRowsKeywordEndsWithTheIdentifier(t *testing.T) {
+	// These are identifiers that only start like a keyword.
+	for _, query := range []string{"SELECT1", "SELECT_name FROM users", "SELECT$x", "SELECTé", "SHOWS TABLES"} {
+		require.False(t, returnsRows(query), query)
 	}
 }

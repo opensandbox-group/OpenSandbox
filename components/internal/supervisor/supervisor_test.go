@@ -23,12 +23,16 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/alibaba/opensandbox/internal/logger"
 )
 
 // The test binary re-execs itself to act as a fake child process. The mode
@@ -43,6 +47,11 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "exit1":
 		os.Exit(1)
+	case "exit78":
+		if marker := os.Getenv("CHILD_WRITE_MARKER"); marker != "" {
+			_ = WriteFailureMarker(marker, os.Getenv("CHILD_MARKER_MSG"))
+		}
+		os.Exit(78)
 	case "crash-after-100ms":
 		time.Sleep(100 * time.Millisecond)
 		os.Exit(2)
@@ -62,6 +71,31 @@ func TestMain(m *testing.M) {
 	case "write-stdout":
 		fmt.Println("hello from child")
 		os.Exit(0)
+	case "write-termlog-exit1":
+		msg := os.Getenv("CHILD_TERMLOG_MSG")
+		if os.Getenv("CHILD_TERMLOG_OVERSIZED") == "1" {
+			msg = "fatal policy: " + strings.Repeat("x", logger.MaxTerminationLogBytes)
+		}
+		logger.WriteTerminationLog(os.Getenv("CHILD_TERMLOG_PATH"), msg)
+		os.Exit(1)
+	case "write-termlog-once-then-hang":
+		marker := os.Getenv("CHILD_MARKER_PATH")
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
+			_ = os.WriteFile(marker, []byte("1"), 0o644)
+			logger.WriteTerminationLog(os.Getenv("CHILD_TERMLOG_PATH"), "transient attempt 1 error")
+			os.Exit(1)
+		}
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGTERM)
+		if ready := os.Getenv("CHILD_READY_PATH"); ready != "" {
+			_ = os.WriteFile(ready, []byte("1"), 0o644)
+		}
+		<-c
+		os.Exit(0)
+	case "self-sigkill":
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		time.Sleep(time.Second)
+		os.Exit(1)
 	default:
 		os.Exit(99)
 	}
@@ -381,5 +415,361 @@ func TestSanity(t *testing.T) {
 	_, err := strconv.Atoi("1")
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRun_BurstExitPreservesWorkerTerminationLog(t *testing.T) {
+	var buf bytes.Buffer
+	termLog := filepath.Join(t.TempDir(), "termination-log")
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-exit1",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_TERMLOG_MSG=failed to load initial egress policy: invalid CIDR",
+	)
+	spec.TerminationLog = termLog
+	spec.BurstMax = 3
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(ctx, spec)
+	if !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	got := logger.ReadTerminationLog(termLog)
+	want := "supervisor: crashloop budget exceeded; last error: failed to load initial egress policy: invalid CIDR"
+	if got != want {
+		t.Fatalf("termination log = %q, want %q", got, want)
+	}
+}
+
+func TestRun_BurstExitIncludesPreStartFailureAlongsidePriorWorkerError(t *testing.T) {
+	var buf bytes.Buffer
+	dir := t.TempDir()
+	termLog := filepath.Join(dir, "termination-log")
+	hookOnceMarker := filepath.Join(dir, "prestart.once")
+	hookScript := filepath.Join(dir, "prestart.sh")
+	script := fmt.Sprintf("#!/bin/sh\nif [ ! -f %q ]; then\n  touch %q\n  exit 0\nfi\nexit 1\n", hookOnceMarker, hookOnceMarker)
+	if err := os.WriteFile(hookScript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-exit1",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_TERMLOG_MSG=failed to load initial egress policy: invalid CIDR",
+	)
+	spec.PreStart = []Hook{{Argv: []string{hookScript}}}
+	spec.TerminationLog = termLog
+	spec.BurstMax = 2
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Run(ctx, spec); !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	got := logger.ReadTerminationLog(termLog)
+	for _, sub := range []string{
+		"supervisor: crashloop budget exceeded; prestart hook",
+		hookScript,
+		"last error: failed to load initial egress policy: invalid CIDR",
+	} {
+		if !strings.Contains(got, sub) {
+			t.Fatalf("termination log %q missing %q", got, sub)
+		}
+	}
+}
+
+func TestRun_BurstExitCapsWrappedWorkerTerminationLogTo4096(t *testing.T) {
+	var buf bytes.Buffer
+	termLog := filepath.Join(t.TempDir(), "termination-log")
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-exit1",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_TERMLOG_OVERSIZED=1",
+	)
+	spec.TerminationLog = termLog
+	spec.BurstMax = 2
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Run(ctx, spec); !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	raw, err := os.ReadFile(termLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > logger.MaxTerminationLogBytes {
+		t.Fatalf("len(raw) = %d, want <= %d", len(raw), logger.MaxTerminationLogBytes)
+	}
+	if !utf8.Valid(raw) {
+		t.Fatal("termination log is not valid UTF-8")
+	}
+	if !strings.HasPrefix(string(raw), "supervisor: crashloop budget exceeded; last error: fatal policy: xxx") {
+		t.Fatalf("unexpected prefix: %q", string(raw[:80]))
+	}
+	if !strings.HasSuffix(string(raw), "...") {
+		t.Fatalf("expected ellipsis suffix, got %q", string(raw[len(raw)-10:]))
+	}
+}
+
+func TestRun_BurstExitPopulatesSummaryWhenTerminationLogEmpty(t *testing.T) {
+	cases := []struct {
+		name       string
+		configure  func(s *Spec)
+		wantSubstr []string
+	}{
+		{
+			name: "worker exit code without termination message",
+			configure: func(s *Spec) {
+				s.Cmd, s.Args, s.Env = childCmd("exit1")
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", "exit_code=1", "reason=crashed"},
+		},
+		{
+			name: "worker killed by signal",
+			configure: func(s *Spec) {
+				s.Cmd, s.Args, s.Env = childCmd("self-sigkill")
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", "signal=killed", "reason=signaled"},
+		},
+		{
+			name: "worker launch failed",
+			configure: func(s *Spec) {
+				s.Cmd = filepath.Join(t.TempDir(), "does-not-exist-binary")
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", "reason=launch_failed"},
+		},
+		{
+			name: "pre-start hook failed",
+			configure: func(s *Spec) {
+				s.Cmd, s.Args, s.Env = childCmd("exit0")
+				s.PreStart = []Hook{{Argv: []string{"/bin/false"}}}
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", `prestart hook "/bin/false"`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			termLog := filepath.Join(t.TempDir(), "termination-log")
+			spec := baseSpec(&buf, newFakeClock())
+			tc.configure(&spec)
+			spec.TerminationLog = termLog
+			spec.BurstMax = 2
+			spec.BurstWindow = 5 * time.Second
+			true_ := true
+			spec.OnBurstExit = &true_
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := Run(ctx, spec); !errors.Is(err, ErrBurstExceeded) {
+				t.Fatalf("want ErrBurstExceeded, got %v", err)
+			}
+
+			got := logger.ReadTerminationLog(termLog)
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(got, sub) {
+					t.Errorf("termination log %q missing %q", got, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_ClearsStaleWorkerTerminationLogOnNextLaunch(t *testing.T) {
+	var buf bytes.Buffer
+	dir := t.TempDir()
+	termLog := filepath.Join(dir, "termination-log")
+	marker := filepath.Join(dir, "attempt1.done")
+	ready := filepath.Join(dir, "attempt2.ready")
+
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-once-then-hang",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_MARKER_PATH="+marker,
+		"CHILD_READY_PATH="+ready,
+	)
+	spec.TerminationLog = termLog
+	spec.GracePeriod = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(ready); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	if err := Run(ctx, spec); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if got := logger.ReadTerminationLog(termLog); got != "" {
+		t.Fatalf("expected stale termination log to be cleared on healthy restart, got %q", got)
+	}
+}
+
+func TestRun_MissingOrUnwritableTerminationLogDoesNotFail(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(dir, "missing-parent", "termination-log"),
+		dir,
+	} {
+		var buf bytes.Buffer
+		spec := baseSpec(&buf, newFakeClock())
+		spec.Cmd, spec.Args, spec.Env = childCmd("exit1")
+		spec.TerminationLog = path
+		spec.BurstMax = 2
+		spec.BurstWindow = 5 * time.Second
+		true_ := true
+		spec.OnBurstExit = &true_
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := Run(ctx, spec)
+		cancel()
+		if !errors.Is(err, ErrBurstExceeded) {
+			t.Fatalf("path=%q: want ErrBurstExceeded, got %v", path, err)
+		}
+	}
+}
+
+func TestRun_NoRetryExitCodeStopsImmediatelyAndPreservesWorkerMarker(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, "state", "egress.failed")
+	termLog := filepath.Join(dir, "termination-log")
+	if err := WriteFailureMarker(markerPath, "stale marker from previous container"); err != nil {
+		t.Fatalf("seed stale marker: %v", err)
+	}
+
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"exit78",
+		"CHILD_WRITE_MARKER="+markerPath,
+		"CHILD_MARKER_MSG=failed to load initial egress policy: invalid target",
+	)
+	spec.NoRetryExitCodes = []int{78}
+	spec.FailureMarker = markerPath
+	spec.TerminationLog = termLog
+
+	err := Run(context.Background(), spec)
+	if !errors.Is(err, ErrNoRetryExit) {
+		t.Fatalf("want ErrNoRetryExit, got %v", err)
+	}
+	var nre *NoRetryExitError
+	if !errors.As(err, &nre) || nre.ExitCode != 78 {
+		t.Fatalf("want NoRetryExitError{78}, got %#v", err)
+	}
+
+	events := parseEvents(t, &buf)
+	if got := len(filterEvents(events, EventStart)); got != 1 {
+		t.Fatalf("expected exactly 1 launch attempt, got %d", got)
+	}
+	if got := len(filterEvents(events, EventBackoff)); got != 0 {
+		t.Fatalf("expected 0 backoff sleeps, got %d", got)
+	}
+	noRetry := filterEvents(events, EventNoRetryExit)
+	if len(noRetry) != 1 || noRetry[0].ExitCode == nil || *noRetry[0].ExitCode != 78 {
+		t.Fatalf("expected 1 no_retry_exit event with code 78, got %+v", noRetry)
+	}
+
+	data, readErr := os.ReadFile(markerPath)
+	if readErr != nil {
+		t.Fatalf("read failure marker: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(data)); got != "failed to load initial egress policy: invalid target" {
+		t.Fatalf("marker content = %q, want worker message preserved", got)
+	}
+	if got := logger.ReadTerminationLog(termLog); !strings.Contains(got, "non-retryable code 78") {
+		t.Fatalf("termination log = %q, want fallback summary when worker did not write termination log", got)
+	}
+}
+
+func TestRun_NoRetryExitCodeWritesFallbackMarkerWhenWorkerDidNot(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	markerPath := filepath.Join(t.TempDir(), "state", "egress.failed")
+	if err := WriteFailureMarker(markerPath, "stale marker"); err != nil {
+		t.Fatalf("seed stale marker: %v", err)
+	}
+
+	spec.Cmd, spec.Args, spec.Env = childCmd("exit78")
+	spec.NoRetryExitCodes = []int{78}
+	spec.FailureMarker = markerPath
+
+	err := Run(context.Background(), spec)
+	if !errors.Is(err, ErrNoRetryExit) {
+		t.Fatalf("want ErrNoRetryExit, got %v", err)
+	}
+
+	data, readErr := os.ReadFile(markerPath)
+	if readErr != nil {
+		t.Fatalf("read failure marker: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(data)); !strings.Contains(got, "non-retryable code 78") {
+		t.Fatalf("marker content = %q, want supervisor fallback reason", got)
+	}
+}
+
+func TestRun_BurstExitWritesFailureMarker(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	onBurst := true
+	spec.OnBurstExit = &onBurst
+	spec.BurstMax = 3
+	spec.BurstWindow = time.Minute
+	markerPath := filepath.Join(t.TempDir(), "state", "egress.failed")
+	spec.FailureMarker = markerPath
+	spec.Cmd, spec.Args, spec.Env = childCmd("exit1")
+
+	err := Run(context.Background(), spec)
+	if !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	data, readErr := os.ReadFile(markerPath)
+	if readErr != nil {
+		t.Fatalf("read failure marker: %v", readErr)
+	}
+	got := strings.TrimSpace(string(data))
+	if !strings.Contains(got, "crashloop budget exceeded") || !strings.Contains(got, "last exit code 1") {
+		t.Fatalf("unexpected burst marker content: %q", got)
+	}
+}
+
+func TestFailureMarker_RejectsSymlinkDirectoryEscape(t *testing.T) {
+	vol := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(vol, "state")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	markerPath := filepath.Join(vol, "state", "egress.failed")
+	if err := WriteFailureMarker(markerPath, "must not escape"); err == nil {
+		t.Fatal("expected symlink directory escape to fail")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "egress.failed")); !os.IsNotExist(err) {
+		t.Fatalf("marker leaked outside volume root: err=%v", err)
 	}
 }

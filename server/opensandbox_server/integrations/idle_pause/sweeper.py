@@ -758,6 +758,10 @@ async def start_idle_pause_sweeper(
     return sweeper
 
 
+# Short TTL for signed activeProbe endpoints; must exceed PROBE_TIMEOUT_MAX_SECONDS (10s).
+_ACTIVITY_PROBE_ENDPOINT_TTL_SECONDS = 60
+
+
 def _build_activity_prober(app_config: AppConfig) -> Optional[ActivityProber]:
     """Build the probe client, or None when probes cannot be routed."""
     ingress = app_config.ingress
@@ -771,6 +775,14 @@ def _build_activity_prober(app_config: AppConfig) -> Optional[ActivityProber]:
         return None
 
     def build(namespace: str, sandbox_id: str, port: int) -> Endpoint:
-        return build_endpoint(ingress, namespace, sandbox_id, port)
+        now = int(time.time())
+        return build_endpoint(
+            ingress,
+            namespace,
+            sandbox_id,
+            port,
+            expires=now + _ACTIVITY_PROBE_ENDPOINT_TTL_SECONDS,
+            now_unix=now,
+        )
 
     return ActivityProber(endpoint_builder=build)

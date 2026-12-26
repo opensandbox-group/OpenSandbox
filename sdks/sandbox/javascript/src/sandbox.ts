@@ -55,7 +55,7 @@ import type {
   Volume,
 } from "./models/sandboxes.js";
 import { SandboxOrigin } from "./models/sandboxes.js";
-import { ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
+import { isReadinessAuthError, ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
 import { validateIdlePolicy } from "./internal/idlePolicy.js";
 import { validateRenewalPolicy } from "./internal/renewalPolicy.js";
 
@@ -322,6 +322,10 @@ export interface SandboxCreateFromTemplateOptions {
    * state, not workload shape, so template mode accepts it.
    */
   idlePolicy?: IdlePolicy;
+  /**
+   * Whether to enable secured access for sandbox endpoints.
+   */
+  secureAccess?: boolean;
   /**
    * Optional signal used to cancel creation and readiness requests.
    */
@@ -845,6 +849,7 @@ export class Sandbox {
         : undefined,
       extensions: opts.extensions ?? {},
       ...(opts.idlePolicy == null ? {} : { idlePolicy: opts.idlePolicy }),
+      ...(opts.secureAccess === undefined ? {} : { secureAccess: opts.secureAccess }),
     };
 
     let sandboxId: SandboxId | undefined;
@@ -1274,6 +1279,8 @@ export class Sandbox {
         if (healthy) return;
         budget.record("Health check returned false continuously.");
       } catch (error) {
+        // Custom checks retry until the deadline because application auth may still be starting up.
+        if (!healthCheck && isReadinessAuthError(error)) throw error;
         budget.remaining();
         budget.record(error);
       }

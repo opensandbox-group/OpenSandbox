@@ -1170,12 +1170,16 @@ def test_template_mode_request_validation():
         ("entrypoint", ["x"]),
         ("resourceLimits", {"cpu": "1"}),
         ("snapshotId", "snap-1"),
-        ("secureAccess", True),
     ]:
         with pytest.raises(Exception):
             CreateSandboxRequest.model_validate(
                 {"templateId": "tpl-x", "timeout": 3600, field: value}  # type: ignore[misc]
             )
+
+    secure_req = CreateSandboxRequest.model_validate(
+        {"templateId": "tpl-x", "timeout": 3600, "secureAccess": True}
+    )
+    assert secure_req.secure_access is True
 
     with pytest.raises(Exception):
         CreateSandboxRequest.model_validate({"templateId": "tpl-x"})

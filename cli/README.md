@@ -160,7 +160,7 @@ Create with Credential Vault proxy enabled:
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
 ```
 
-Create with secured endpoint access (on-demand Kubernetes gateway mode only; not supported for Fast Sandbox, Docker, or `extensions.poolRef`):
+Create with secured endpoint access (gateway mode; supported for on-demand Kubernetes and Fast Sandbox; not supported for Docker or `extensions.poolRef`):
 
 ```bash
 osb sandbox create --image python:3.12 --secure-access -o json
@@ -172,7 +172,7 @@ Create from a template (golden image):
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, `--credential-proxy`, and `--secure-access` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, and `--network-policy-file` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
 
 Create from a snapshot:
 
@@ -321,6 +321,8 @@ osb command session delete <sandbox-id> <session-id> -o json
 ### Open an interactive terminal
 
 `osb terminal` attaches your current terminal to a real PTY inside the sandbox (colors, `stty`, and resize all behave like a local shell). Exit the remote shell (or press Ctrl-D) to leave; the remote exit code becomes the command's exit code.
+
+If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
 
 ```bash
 osb terminal <sandbox-id>
@@ -531,6 +533,8 @@ For scripts or agents, use structured output:
 ```bash
 osb skills install sandbox-lifecycle --target codex --scope project -o json
 ```
+
+If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged` and exits with status 1. Skills installed by a CLI release that did not write the marker are reported the same way; run the install once with `--force` to replace them.
 
 ## Configuration Model
 

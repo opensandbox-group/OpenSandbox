@@ -35,7 +35,13 @@ from typing import Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_RUNTIME_INIT_KEY
-from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.constants import (
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+    SandboxErrorCodes,
+)
+from opensandbox_server.services.fast_sandbox.endpoint import (
+    format_secure_access_annotation,
+)
 from opensandbox_server.services.fast_sandbox.network_policy import normalized_policy
 from opensandbox_server.services.fast_sandbox.generated import (
     fastpath_pb2 as pb2,
@@ -133,6 +139,7 @@ def map_create_request(
     snapshot_limits: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
     execd_access_token_verifier: Optional[str] = None,
+    secure_access_key_id: Optional[str] = None,
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
@@ -210,6 +217,11 @@ def map_create_request(
 
     if request.env and not request.snapshot_id:
         for key, value in request.env.items():
+            if key.strip().upper() == "EXECD_ACCESS_TOKEN":
+                raise UnsupportedFieldError(
+                    "env",
+                    f"environment variable {key!r} is reserved by execd",
+                )
             if value is None:
                 raise UnsupportedFieldError(
                     "env",
@@ -217,6 +229,19 @@ def map_create_request(
                     "(FastPath v2 uses map<string,string>)",
                 )
             create.envs[key] = value
+
+    if not request.snapshot_id and execd_access_token_verifier:
+        create.envs["EXECD_ACCESS_TOKEN"] = execd_access_token_verifier
+
+    if request.secure_access:
+        if not secure_access_key_id:
+            raise UnsupportedFieldError(
+                "secureAccess",
+                "secureAccess requires ingress gateway mode with ingress.secure_access signing keys configured",
+            )
+        create.annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] = (
+            format_secure_access_annotation(secure_access_key_id)
+        )
 
     if request.metadata:
         create.metadata.update(request.metadata)
@@ -305,9 +330,11 @@ def map_template_create_request(
     template_machine: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
     execd_access_token_verifier: Optional[str] = None,
+    secure_access_key_id: Optional[str] = None,
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
+    template_pci_enabled: Optional[bool] = None,
 ) -> pb2.CreateSandboxRequest:
     """Map a template-mode CreateSandboxRequest to FastPath v2.
 
@@ -342,6 +369,16 @@ def map_template_create_request(
 
     if request.metadata:
         create.metadata.update(request.metadata)
+
+    if request.secure_access:
+        if not secure_access_key_id:
+            raise UnsupportedFieldError(
+                "secureAccess",
+                "secureAccess requires ingress gateway mode with ingress.secure_access signing keys configured",
+            )
+        create.annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] = (
+            format_secure_access_annotation(secure_access_key_id)
+        )
 
     # Same registration rule as map_create_request: every fast-sandbox sandbox gets
     # an egress subject at create.
@@ -381,6 +418,7 @@ def map_template_create_request(
             pool_volumes_enabled=pool_volumes_enabled,
             volume_default_size=volume_default_size,
             is_full_snapshot_restore=False,
+            template_pci_enabled=template_pci_enabled,
         )
         create.volumes.extend(volumes)
 
@@ -512,15 +550,20 @@ _LABEL_VALUE_PATTERN = r"^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$"
 _MAX_LABEL_LENGTH = 63
 
 
+def validate_metadata_key(key: str) -> None:
+    """Reject a metadata key fast-sandbox cannot persist as a label."""
+    if len(key) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, key):
+        raise UnsupportedFieldError(
+            "metadata",
+            f"metadata key {key!r} must be a DNS label (lowercase alphanumeric "
+            "and hyphens, max 63 chars): fast-sandbox persists metadata as labels",
+        )
+
+
 def _validate_metadata(metadata: dict) -> None:
     """Reject metadata entries fast-sandbox cannot persist as labels."""
     for key, value in metadata.items():
-        if len(key) > _MAX_LABEL_LENGTH or not re.fullmatch(_DNS_LABEL_PATTERN, key):
-            raise UnsupportedFieldError(
-                "metadata",
-                f"metadata key {key!r} must be a DNS label (lowercase alphanumeric "
-                "and hyphens, max 63 chars): fast-sandbox persists metadata as labels",
-            )
+        validate_metadata_key(key)
         if len(value) > _MAX_LABEL_LENGTH or not re.fullmatch(_LABEL_VALUE_PATTERN, value):
             raise UnsupportedFieldError(
                 "metadata",
@@ -579,8 +622,7 @@ class _GroupedVolume:
     create_if_not_exists: bool
     delete_on_sandbox_termination: bool
     cache_mode: int
-    size_bytes: int
-    explicit_size: bool
+    size_bytes: Optional[int]
     requires_read_only_drive: bool
     mounts: list[pb2.SandboxVolumeMount] = field(default_factory=list)
 
@@ -672,6 +714,7 @@ def _map_volumes(
     pool_volumes_enabled: bool,
     volume_default_size: str,
     is_full_snapshot_restore: bool,
+    template_pci_enabled: Optional[bool] = None,
 ) -> list[pb2.SandboxVolume]:
     if pool_runtime != "firecracker" or not pool_volumes_enabled:
         raise UnsupportedFieldError(
@@ -686,11 +729,18 @@ def _map_volumes(
             "volumes are not supported on Full snapshot restores",
             code=SandboxErrorCodes.FSB_UNSUPPORTED,
         )
+    if template_pci_enabled is False:
+        raise UnsupportedFieldError(
+            "volumes",
+            "Template was built without VirtIO-PCI support "
+            "(sandbox.fast.io/pci-enabled=true); rebuild the template with "
+            "kubernetes.template_pci_enabled=true to attach persistent volumes.",
+            code=SandboxErrorCodes.FSB_UNSUPPORTED,
+        )
 
     seen_volume_names: set[str] = set()
     seen_mount_paths: set[str] = set()
     grouped: dict[str, _GroupedVolume] = {}
-    default_size_bytes: Optional[int] = None
 
     for entry in request.volumes or ():
         if entry.host is not None or entry.ossfs is not None:
@@ -730,13 +780,7 @@ def _map_volumes(
         seen_mount_paths.add(mount_path)
         sub_path = _normalize_sub_path(entry.sub_path)
 
-        explicit_size = pvc.storage is not None
-        if pvc.storage is not None:
-            size_bytes = _parse_volume_size_bytes(pvc.storage)
-        else:
-            if default_size_bytes is None:
-                default_size_bytes = _parse_volume_size_bytes(volume_default_size)
-            size_bytes = default_size_bytes
+        size_bytes = _parse_volume_size_bytes(pvc.storage) if pvc.storage is not None else None
 
         cache_mode = _map_storage_class_cache_mode(pvc.storage_class)
 
@@ -770,7 +814,6 @@ def _map_volumes(
                 delete_on_sandbox_termination=bool(pvc.delete_on_sandbox_termination),
                 cache_mode=cache_mode,
                 size_bytes=size_bytes,
-                explicit_size=explicit_size,
                 requires_read_only_drive=has_rox,
                 mounts=[mount],
             )
@@ -790,15 +833,14 @@ def _map_volumes(
                     "volumes",
                     f"conflicting storageClass values for claim {claim_name!r}",
                 )
-            if explicit_size and existing.explicit_size and size_bytes != existing.size_bytes:
+            if existing.size_bytes is None:
+                existing.size_bytes = size_bytes
+            elif size_bytes is not None and size_bytes != existing.size_bytes:
                 raise UnsupportedFieldError(
                     "volumes",
                     f"conflicting storage sizes for claim {claim_name!r}",
                     code=SandboxErrorCodes.VOLUME_CAPACITY_MISMATCH,
                 )
-            if explicit_size and not existing.explicit_size:
-                existing.size_bytes = size_bytes
-                existing.explicit_size = True
             existing.requires_read_only_drive = existing.requires_read_only_drive or has_rox
             existing.mounts.append(mount)
 
@@ -816,6 +858,8 @@ def _map_volumes(
                 "volumes",
                 f"pvc {group.claim_name!r} mixes ReadOnlyMany with a read-write mount",
             )
+        if group.size_bytes is None:
+            group.size_bytes = _parse_volume_size_bytes(volume_default_size)
         result.append(
             pb2.SandboxVolume(
                 name=group.name,
@@ -861,11 +905,6 @@ def _reject_unsupported_fields(request: CreateSandboxRequest) -> None:
     # credentialProxy is accepted and ignored at create time (OSEP-0022):
     # the vault is not carried at create — it is set after creation through
     # the server vault API over the FastPath handler relay.
-    if request.secure_access:
-        raise UnsupportedFieldError(
-            "secureAccess",
-            "secure access on fsb is deferred to phase 1b; not supported in phase 1a",
-        )
     for key in request.extensions or {}:
         if key not in SUPPORTED_EXTENSION_KEYS:
             raise UnsupportedFieldError(

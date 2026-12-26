@@ -43,7 +43,10 @@ class Volume:
             name (str): Unique identifier for the volume within the sandbox.
                 Must be a valid DNS label (lowercase alphanumeric, hyphens allowed, max 63 chars).
             mount_path (str): Absolute path inside the container where the volume is mounted.
-                Must start with '/'.
+                Must start with '/'. On fast-sandbox, `/` and reserved system
+                prefixes (`/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`,
+                `/.fast`) are rejected with 400, and on golden-template creates
+                `mountPath` must not overlap an active process working directory.
             host (Host | Unset): Host path bind mount backend. Maps a directory on the host filesystem
                 into the container. Only available when the runtime supports host mounts.
 
@@ -56,6 +59,10 @@ class Volume:
 
                 - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
                 - Docker: maps to a Docker named volume (created via `docker volume create`).
+                - Fast Sandbox (experimental — configuration and API semantics may change):
+                  maps to a shared-filesystem sparse `ext4` disk image attached over
+                  Firecracker `virtio-blk` (VirtIO-PCI) in the sandbox's namespace on
+                  volume-enabled Firecracker pools.
             ossfs (OSSFS | Unset): Alibaba Cloud OSS mount backend via ossfs.
 
                 The runtime mounts a host-side OSS path under `storage.ossfs_mount_root`

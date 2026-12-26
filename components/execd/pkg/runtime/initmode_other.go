@@ -22,6 +22,9 @@ package runtime
 
 import "github.com/alibaba/opensandbox/execd/pkg/log"
 
+// CheckProcessWaitSupport is a no-op off Linux.
+func CheckProcessWaitSupport(_ bool) error { return nil }
+
 // PrepareInitMode is unsupported off Linux; execd keeps today's behavior.
 func PrepareInitMode(_ func(int)) func([]string) error {
 	log.Warn("init: mode unsupported on this platform; continuing without init duties")

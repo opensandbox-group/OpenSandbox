@@ -428,6 +428,11 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /**
+                 * @description Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION`
+                 *     means Kubernetes rejected a child resource for the current sandbox configuration.
+                 *     Correct the resource settings or workload template before retrying.
+                 */
                 500: components["responses"]["InternalServerError"];
                 /** @description Runtime backend or required affinity host is temporarily unavailable */
                 503: {
@@ -1074,8 +1079,10 @@ export interface paths {
                      * @description Optional. When set, the server **issues a signed** access route (OSEP-0011). The value
                      *     is **Linux / Unix epoch seconds** — a decimal `uint64` count of **whole seconds** since
                      *     the Unix epoch (`1970-01-01 00:00:00` UTC, same as POSIX / `time(2)`), not
-                     *     milliseconds. Normalized to `expires_b36` for the four-segment route token. Omit to
-                     *     get the unsigned/legacy response shape. Cannot be combined with `use_server_proxy=true`.
+                     *     milliseconds. Normalized to `expires_b36` for the four-segment OSEP-0011 route token
+                     *     (Pod sandboxes and Fast Sandbox wildcard mode) or the expiring `f2.` signed route scope
+                     *     (Fast Sandbox header and URI modes). Omit to get the non-expiring route response shape.
+                     *     Cannot be combined with `use_server_proxy=true`.
                      */
                     expires?: string;
                 };
@@ -1307,12 +1314,15 @@ export interface components {
              *
              *     - `full` (default): the most complete capture the runtime
              *       supports. On the fast-sandbox backend that includes memory and
-             *       process state, and restoring resumes the sandbox in place;
+             *       process state, and restoring resumes the sandbox in place
+             *       (rejected with 409 when the sandbox has attached `volumes`);
              *       Docker and Kubernetes snapshots capture the filesystem only and
              *       do not restore running processes.
              *     - `rootfsOnly`: only the writable filesystem; restoring boots a
              *       fresh sandbox from the disk. Running processes and in-memory
-             *       state are discarded, and the entrypoint re-runs on restore.
+             *       state are discarded, and the entrypoint re-runs on restore
+             *       (external mounted `volumes` are excluded from the rootfs capture
+             *       and follow their own lifecycle).
              *       Supported only on the fast-sandbox backend, for sandboxes on
              *       either artifact path (native S3 templates and OCI/OverlayBD
              *       templates); Docker and Kubernetes reject the mode before any
@@ -1491,7 +1501,14 @@ export interface components {
              *     failed pull can recover, so this is a progress report, not a failure; it clears
              *     once the image is pulled.
              *
-             *     When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+             *     The `agent-sandbox` provider reports `Failed` with reason `InvalidConfiguration`
+             *     when Kubernetes rejects a child resource for the current generation.
+             *     This can happen before a Pod exists. If the controller omits
+             *     `observedGeneration` from the Ready condition, the provider cannot confirm
+             *     that the rejection applies to the current configuration and keeps the
+             *     sandbox `Pending` for this condition.
+             *
+             *     When a BatchSandbox is `Failed`, `reason` is the controller's active
              *     `PodFailed` condition reason, passed through unchanged. Examples include
              *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
              *     Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
@@ -1770,6 +1787,9 @@ export interface components {
              *     `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
              *     capability or captured runtime env metadata when enabled returns 400;
              *     legacy snapshots must be captured again before opting in.
+             *     On fast-sandbox restores, `volumes` (`Volume.pvc` on volume-enabled
+             *     Firecracker pools) is accepted for `rootfsOnly` snapshots and
+             *     rejected with 400 for `full` snapshots.
              */
             snapshotId?: string;
             /**
@@ -1778,10 +1798,14 @@ export interface components {
              *     Mutually exclusive with `image` and `snapshotId`; in template mode
              *     the workload shape is fixed by the template's golden image, so
              *     `entrypoint`, `resourceLimits`, `resourceRequests`,
-             *     `platform`, `secureAccess` and
+             *     `platform`, and
              *     lifecycle hooks are rejected (400), and `timeout` is required.
+             *     `secureAccess` is accepted when ingress gateway mode and
+             *     `[ingress.secure_access]` signing keys are configured.
              *     `volumes` is accepted where the target backend supports it
-             *     (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
+             *     (`Volume.pvc` on volume-enabled Firecracker pools using templates
+             *     built with VirtIO-PCI support, provided `mountPath` does not overlap
+             *     an active process working directory in the golden image; `host` and
              *     `ossfs` remain rejected with 400).
              *     Near-end `runtime-init` is opt-in via
              *     `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
@@ -1938,8 +1962,10 @@ export interface components {
             credentialProxy?: components["schemas"]["CredentialProxyConfig"];
             /**
              * @description Opts the sandbox into secured access for endpoint access.
-             *     This is currently supported only for Kubernetes sandboxes exposed
-             *     through ingress gateway mode. When enabled, the server provisions
+             *     Supported for Kubernetes pod sandboxes and Fast Sandbox (`fsb-`)
+             *     sandboxes (image, template, and snapshot creates) exposed through
+             *     ingress gateway mode (Fast Sandbox also requires `[ingress.secure_access]`
+             *     signing keys). When enabled, the server provisions
              *     the required request headers and returns them with
              *     endpoint responses. Clients must include those endpoint headers when
              *     calling the sandbox. When omitted or false, endpoints remain
@@ -1951,7 +1977,10 @@ export interface components {
             /**
              * @description Storage mounts for the sandbox. Each volume entry specifies a named backend-specific
              *     storage source and common mount settings. Exactly one backend type must be specified
-             *     per volume entry.
+             *     per volume entry. On fast-sandbox (`templateId` and `rootfsOnly` `snapshotId` creates),
+             *     up to 8 unique `Volume.pvc` claims (`claimName`) may be attached per sandbox (multiple
+             *     `subPath` mounts of the same `claimName` share a single drive); `host` and `ossfs` are
+             *     rejected with 400.
              */
             volumes?: components["schemas"]["Volume"][];
             /**
@@ -2415,7 +2444,10 @@ export interface components {
             ossfs?: components["schemas"]["OSSFS"];
             /**
              * @description Absolute path inside the container where the volume is mounted.
-             *     Must start with '/'.
+             *     Must start with '/'. On fast-sandbox, `/` and reserved system
+             *     prefixes (`/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`,
+             *     `/.fast`) are rejected with 400, and on golden-template creates
+             *     `mountPath` must not overlap an active process working directory.
              */
             mountPath: string;
             /**
@@ -2453,18 +2485,25 @@ export interface components {
          *
          *     - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
          *     - Docker: maps to a Docker named volume (created via `docker volume create`).
+         *     - Fast Sandbox (experimental — configuration and API semantics may change):
+         *       maps to a shared-filesystem sparse `ext4` disk image attached over
+         *       Firecracker `virtio-blk` (VirtIO-PCI) in the sandbox's namespace on
+         *       volume-enabled Firecracker pools.
          */
         PVC: {
             /**
              * @description Name of the volume on the target platform.
              *     In Kubernetes this is the PVC name; in Docker this is the named
-             *     volume name. Must be a valid DNS subdomain (dots allowed).
+             *     volume name; in fast-sandbox this is the namespace-scoped volume
+             *     claim name. Must be a valid DNS subdomain (dots allowed), except on
+             *     fast-sandbox where `claimName` must be a single DNS label (no dots,
+             *     max 63 chars).
              */
             claimName: string;
             /**
              * @description When true (the default), the volume is automatically created if
              *     it does not exist. When false, referencing a non-existent volume
-             *     fails with an error.
+             *     fails with an error (`404 VOLUME::PVC_NOT_FOUND` on fast-sandbox).
              * @default true
              */
             createIfNotExists: boolean;
@@ -2473,25 +2512,41 @@ export interface components {
              *     is deleted. Only applies to volumes that were created by the
              *     server on this request; pre-existing volumes are never removed.
              *     For Kubernetes, the resulting PVC delete triggers the bound PV's
-             *     StorageClass reclaim policy (`Retain`/`Delete`).
+             *     StorageClass reclaim policy (`Retain`/`Delete`). For fast-sandbox,
+             *     the volume image is deleted on termination when no active
+             *     `ReadOnlyMany` readers remain.
              * @default false
              */
             deleteOnSandboxTermination: boolean;
             /**
-             * @description Kubernetes StorageClass name for auto-created PVCs. Null means
-             *     use the cluster default. Ignored for Docker volumes.
+             * @description Storage class or durability tier hint for platform-managed volumes.
+             *     For Kubernetes auto-created PVCs, specifies the Kubernetes
+             *     StorageClass name (`null` uses the cluster default). For
+             *     fast-sandbox volumes, `null`, `""`, or `"fsb-blk"` selects the
+             *     default page-cache tier (with explicit `FIFREEZE`/`syncfs` and host
+             *     `fdatasync` durability at `Pause` and termination boundaries) and
+             *     `"fsb-blk-sync"` selects per-flush `Writeback` mode; other values
+             *     return 400. Ignored for Docker volumes.
              */
             storageClass?: string | null;
             /**
-             * @description Storage capacity request for auto-created PVCs (e.g. "1Gi",
+             * @description Storage capacity request for auto-created volumes (e.g. "1Gi",
              *     "10Gi"). Defaults to the server-configured `volume_default_size`
-             *     when omitted. Ignored for Docker volumes.
+             *     when omitted. On fast-sandbox, must be between `"64Mi"` and
+             *     `"1024Gi"` in whole MiB increments; capacity is immutable once
+             *     provisioned, and requesting a larger size than an existing volume
+             *     returns 400 (`VOLUME::CAPACITY_MISMATCH`). Ignored for Docker
+             *     volumes.
              */
             storage?: string | null;
             /**
-             * @description Access modes for auto-created PVCs (e.g. ["ReadWriteOnce"]).
-             *     Defaults to ["ReadWriteOnce"] when omitted. Ignored for Docker
-             *     volumes.
+             * @description Access modes for the volume (e.g. ["ReadWriteOnce"]).
+             *     Defaults to ["ReadWriteOnce"] when omitted. On fast-sandbox,
+             *     `"ReadWriteOnce"` (exclusive writer) and `"ReadOnlyMany"`
+             *     (concurrent read-only mounts; requires `Volume.readOnly: true`) are
+             *     supported, `"ReadWriteMany"` is rejected with 400, and conflicting
+             *     active or paused claims return 409 (`VOLUME::IN_USE`). Ignored for
+             *     Docker volumes.
              */
             accessModes?: string[] | null;
         };

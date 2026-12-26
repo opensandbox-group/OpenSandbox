@@ -151,8 +151,8 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     is_flag=True,
     default=False,
     help=(
-        "Enable secured access for sandbox endpoints (on-demand Kubernetes "
-        "gateway mode only; not supported for Fast Sandbox, Docker, or poolRef)."
+        "Enable secured access for sandbox endpoints (gateway mode; supported for "
+        "on-demand Kubernetes and Fast Sandbox; not supported for Docker or poolRef)."
     ),
 )
 @click.option("--volumes-file", type=click.Path(exists=True, dir_okay=False), default=None, help="Volumes JSON file (list of volume objects).")
@@ -279,8 +279,6 @@ def sandbox_create(
                 conflicts.append("--entrypoint")
             if credential_proxy:
                 conflicts.append("--credential-proxy")
-            if secure_access:
-                conflicts.append("--secure-access")
             if conflicts:
                 raise click.ClickException(
                     "Template mode fixes the workload shape on the server; "
@@ -392,6 +390,14 @@ def sandbox_create(
                     template_kwargs["network_policy"] = network_policy
                 if volumes is not None:
                     template_kwargs["volumes"] = volumes
+                if secure_access:
+                    if not _supports_kwarg(SandboxSync.create_from_template, "secure_access"):
+                        raise click.ClickException(
+                            "The installed 'opensandbox' SDK does not support template 'secure_access'. "
+                            "Upgrade 'opensandbox' to a version that accepts "
+                            "SandboxSync.create_from_template(..., secure_access=...)."
+                        )
+                    template_kwargs["secure_access"] = True
                 if lifecycle is not None and lifecycle.idle_policy is not None:
                     template_kwargs["idle_policy"] = lifecycle.idle_policy
                 sandbox = SandboxSync.create_from_template(
@@ -516,15 +522,14 @@ _SANDBOX_REQUEST_FILE_FIELDS = (
 )
 
 # Rejected alongside templateId: template mode fixes the workload shape on
-# the server (env, metadata, extensions, networkPolicy, lifecycle.idlePolicy and
-# timeout stay allowed).
+# the server (env, metadata, extensions, networkPolicy, lifecycle.idlePolicy,
+# secureAccess, volumes and timeout stay allowed).
 _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
     "entrypoint",
     "platform",
     "credentialProxy",
-    "secureAccess",
 )
 
 
@@ -669,7 +674,12 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
                     f"Request file field 'timeout' in '{path}' must be a positive integer "
                     "of seconds, or null for manual cleanup."
                 )
-            req["timeout"] = timedelta(seconds=raw_timeout)
+            try:
+                req["timeout"] = timedelta(seconds=raw_timeout)
+            except OverflowError as exc:
+                raise click.ClickException(
+                    f"Request file field 'timeout' in '{path}' is out of range."
+                ) from exc
             req["timeout_is_set"] = True
         else:
             raise click.ClickException(
@@ -731,8 +741,6 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
     if req["template"] is not None:
         def _is_set(name: str) -> bool:
             # Explicit disabled defaults stay allowed alongside templateId.
-            if name == "secureAccess":
-                return req["secure_access"] is True
             if name == "credentialProxy":
                 return (
                     req["credential_proxy"] is not None

@@ -25,10 +25,13 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/stretchr/testify/require"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
 type countingCredentialSource struct {
@@ -376,6 +379,117 @@ func TestCredentialVaultKeepsCompatibilityDefaultsWhenScopedMatchEnforcementIsOf
 	require.NoError(t, err)
 	require.Equal(t, []string{"GET", "POST", "PUT", "PATCH", "DELETE"}, state.Bindings[0].Match.Methods)
 	require.Equal(t, []string{"/*"}, state.Bindings[0].Match.Paths)
+}
+
+type scopeWarningLogger struct {
+	slogger.Logger
+	warnings []string
+}
+
+func (l *scopeWarningLogger) Warnf(format string, args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func setupScopeWarningTest(t *testing.T) (*Store, *policy.NetworkPolicy, *scopeWarningLogger) {
+	t.Helper()
+	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "false")
+	logger := &scopeWarningLogger{Logger: log.Logger}
+	log.Logger = logger
+	t.Cleanup(func() { log.Logger = logger.Logger })
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	return NewSubjectStore(), pol, logger
+}
+
+func TestCredentialVaultScopeWarnings(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := testCredentialVaultRequest()
+	req.Bindings[0].Match.Methods = nil
+	_, err := store.Create(req, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], "implicit methods=1, implicit paths=0, explicit /*=0")
+
+	// A patch checks only submitted bindings, including both add and replace.
+	replacement := testCredentialVaultRequest().Bindings[0]
+	replacement.Match.Paths = []string{}
+	added := testCredentialVaultRequest().Bindings[0]
+	added.Name = "other-binding"
+	added.Match.Methods = []string{"POST"}
+	added.Match.Paths = []string{"/private/*", " /* "}
+	patch := MutationRequest{Bindings: &BindingMutationSet{Add: []Binding{added}, Replace: []Binding{replacement}}}
+	_, err = store.Patch(patch, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 2)
+	require.Contains(t, logger.warnings[1], "implicit methods=0, implicit paths=1, explicit /*=1")
+	for _, warning := range logger.warnings {
+		require.Contains(t, warning, constants.EnvCredentialVaultRequireScopedMatch)
+		for _, private := range []string{"gitlab", "other-binding", "code.example.com", "/private/", "/api/v8/", "secret-token"} {
+			require.NotContains(t, warning, private)
+		}
+	}
+
+	_, err = store.Patch(patch, pol)
+	require.Error(t, err, "duplicate add")
+	_, err = store.Patch(MutationRequest{Credentials: &CredentialMutationSet{Replace: req.Credentials}}, pol)
+	require.NoError(t, err)
+	_, _, err = store.Replace(ReplaceRequest{CreateRequest: testCredentialVaultRequest()}, pol)
+	require.NoError(t, err)
+	require.NoError(t, store.Reload(4, req, pol))
+	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "true")
+	_, err = NewSubjectStore().Create(req, pol)
+	require.ErrorContains(t, err, "match.methods must be explicit")
+	require.Len(t, logger.warnings, 2)
+}
+
+func TestCredentialVaultScopeWarningsOnReplace(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := ReplaceRequest{CreateRequest: testCredentialVaultRequest()}
+	req.Bindings[0].Match.Paths = []string{"/*"}
+	_, _, err := store.Replace(req, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], "explicit /*=1")
+
+	candidate, err := store.PrepareReplace(req, pol)
+	require.NoError(t, err)
+	// Counts must reflect the prepared input even if the caller reuses its request.
+	req.Bindings[0].Match.Paths[0] = "/v1/*"
+	_, err = candidate.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	_, err = store.CommitCandidate(candidate)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 2)
+	require.Equal(t, logger.warnings[0], logger.warnings[1])
+}
+
+func TestCredentialVaultScopeWarningsOnlyOnCommit(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := testCredentialVaultRequest()
+	req.Bindings[0].Match.Paths = nil
+	create, err := store.PrepareCreate(req, pol)
+	require.NoError(t, err)
+	_, err = create.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, logger.warnings)
+	_, err = store.CommitCandidate(create)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+
+	patch, err := store.PreparePatch(MutationRequest{Bindings: &BindingMutationSet{Replace: req.Bindings}}, pol)
+	require.NoError(t, err)
+	_, err = patch.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	replace, err := store.PrepareReplace(ReplaceRequest{CreateRequest: req}, pol)
+	require.NoError(t, err)
+	_, err = replace.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	_, err = store.CommitCandidate(patch)
+	require.NoError(t, err)
+	_, err = store.CommitCandidate(replace)
+	require.ErrorIs(t, err, ErrStaleCandidate)
+	require.Len(t, logger.warnings, 2)
 }
 
 func TestCredentialVaultDefaultAllowRespectsExplicitDenyRule(t *testing.T) {

@@ -205,6 +205,17 @@ class SandboxCRReader:
                 self._client = K8sClient(self._config)
             return self._client
 
+    def get_cached(self, namespace: str, sandbox_id: str) -> Optional[dict]:
+        """Return a Sandbox CR from an already-synced informer cache, or None.
+
+        Does not lazily initialize a K8sClient, start an informer, or hit the
+        API server, so callers can invoke it directly on an asyncio event loop.
+        """
+        client = self._client
+        if client is None:
+            return None
+        return client.get_cached_custom_object(GROUP, VERSION, namespace, PLURAL, sandbox_id)
+
     def get(
         self,
         namespace: str,

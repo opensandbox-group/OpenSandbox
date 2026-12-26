@@ -45,22 +45,23 @@ func main() {
 	defer cancel()
 
 	cfg := config.LoadFromEnv()
+	log.PurgeStaleFailureMarker()
 
 	if _, err := droptelemetry.Parse(config.EnvRaw); err != nil {
-		log.Fatalf("drop telemetry configuration: %v", err)
+		log.ConfigFatalf("drop telemetry configuration: %v", err)
 	}
 	ctx = withLogger(ctx, cfg.LogLevel)
 	defer log.Logger.Sync()
 
 	profile, err := config.ParseEgressProfile(cfg.Profile)
 	if err != nil {
-		log.Fatalf("invalid %s: %v", constants.EnvEgressProfile, err)
+		log.ConfigFatalf("invalid %s: %v", constants.EnvEgressProfile, err)
 	}
 
 	// Forward mode (OSEP-0030) is parsed strictly and dispatched before ParseEgressMode.
 	scanCfg, scanErr := scan.ConfigForStartup(profile, cfg.RawMode, config.EnvLookup)
 	if scanErr != nil {
-		log.Fatalf("scan configuration: %v", scanErr)
+		log.ConfigFatalf("scan configuration: %v", scanErr)
 	}
 	scanRt, scanErr := scan.NewRuntime(ctx, scanCfg, nil)
 	if scanErr != nil {
@@ -74,34 +75,34 @@ func main() {
 	if config.IsForwardMode(cfg.RawMode) {
 		fm, err := forward.FromEnv(profile)
 		if err != nil {
-			log.Fatalf("invalid forward mode configuration: %v", err)
+			log.ConfigFatalf("invalid forward mode configuration: %v", err)
 		}
 		forward.Run(ctx, cfg, fm, scanRt)
 		return
 	}
 	if config.ContainsForwardToken(cfg.RawMode) {
-		log.Fatalf("invalid %s=%q: forward cannot be combined with other mode tokens", constants.EnvEgressMode, cfg.RawMode)
+		log.ConfigFatalf("invalid %s=%q: forward cannot be combined with other mode tokens", constants.EnvEgressMode, cfg.RawMode)
 	}
 
 	fsbMode, err := fastsandbox.RevisionRuntimeStartup(profile)
 	if err != nil {
-		log.Fatalf("invalid live revision runtime configuration: %v", err)
+		log.ConfigFatalf("invalid live revision runtime configuration: %v", err)
 	}
 	mode, err := config.ParseEgressMode(cfg.RawMode)
 	if err != nil {
-		log.Fatalf("invalid %s: %v", constants.EnvEgressMode, err)
+		log.ConfigFatalf("invalid %s: %v", constants.EnvEgressMode, err)
 	}
 	fastsandbox.SetStartupInterceptionMode(&fsbMode)
 	if fsbMode.DeprecatedAlias() {
 		log.Warnf("%s and %s are deprecated for Fast Sandbox TLS admission; use %s=credential-bound", constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission, constants.EnvFSBInterceptionMode)
 	}
 	if cfg.MITM.PassthroughSet && (profile == constants.ProfileFastSandbox || !cfg.Revision.Experimental) {
-		log.Fatalf("invalid %s configuration: requires sidecar live revision runtime", constants.EnvMitmproxyPassthroughHosts)
+		log.ConfigFatalf("invalid %s configuration: requires sidecar live revision runtime", constants.EnvMitmproxyPassthroughHosts)
 	}
 
 	upstreamSpec, err := shared.UpstreamProxySpecForProfile(profile)
 	if err != nil {
-		log.Fatalf("invalid upstream proxy configuration: %v", err)
+		log.ConfigFatalf("invalid upstream proxy configuration: %v", err)
 	}
 
 	if profile == constants.ProfileFastSandbox {

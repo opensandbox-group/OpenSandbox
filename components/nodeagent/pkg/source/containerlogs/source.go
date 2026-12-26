@@ -791,6 +791,10 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 }
 
 func isRecognizedLogArtifact(path string) bool {
+	// Like discoverDirectory, ignore kubelet's temporary files during compression.
+	if strings.HasSuffix(path, ".tmp") {
+		return false
+	}
 	name := strings.TrimSuffix(filepath.Base(path), ".gz")
 	return logNamePattern.MatchString(name)
 }
