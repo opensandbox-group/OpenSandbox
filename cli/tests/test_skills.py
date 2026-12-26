@@ -472,6 +472,31 @@ class TestSkillsCommands:
         content = dest.read_text(encoding="utf-8")
         assert content.count("<!-- BEGIN opensandbox-sandbox-troubleshooting -->") == 1
 
+    def test_reinstall_all_builtins_on_append_target_reports_already_present(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        args = [
+            "skills", "install", "--all-builtins",
+            "--target", "copilot", "--scope", "project", "-o", "json",
+        ]
+        first = runner.invoke(cli, args)
+        assert first.exit_code == 0
+        dest = tmp_path / ".github" / "copilot-instructions.md"
+        installed = dest.read_text(encoding="utf-8")
+        mtime = dest.stat().st_mtime_ns
+
+        second = runner.invoke(cli, args)
+
+        assert second.exit_code == 0
+        operations = json.loads(second.output)["operations"]
+        assert len(operations) > 1
+        assert {op["status"] for op in operations} == {"already_present"}
+        assert dest.read_text(encoding="utf-8") == installed
+        assert dest.stat().st_mtime_ns == mtime
+
     def test_append_target_ignores_reversed_markers_without_duplicating_text(
         self,
         runner: CliRunner,

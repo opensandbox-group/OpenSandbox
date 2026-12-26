@@ -385,8 +385,11 @@ def _install_append(name: str, scope: str, skill: SkillSpec, content: str) -> tu
     dest = _target_destination(name, scope, skill)
     existing = dest.read_text(encoding="utf-8") if dest.exists() else ""
     had_block = _has_marked_block(existing, skill)
-    cleaned = _remove_marked_block(existing, skill).rstrip("\n")
     marked_block = _build_marked_block(skill, content)
+    # Re-appending an unchanged block would only move it to the end of the file.
+    if had_block and marked_block.rstrip("\n") in existing:
+        return "already_present", dest
+    cleaned = _remove_marked_block(existing, skill).rstrip("\n")
     new_content = f"{cleaned}\n\n{marked_block}" if cleaned else marked_block
     if new_content == existing and existing:
         return "already_present", dest
