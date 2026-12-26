@@ -291,3 +291,92 @@ func TestProxyMiddlewareAnnouncesCloseWhenRequestBodyIsLeftUnread(t *testing.T) 
 		})
 	}
 }
+
+func TestProxyUsesSharedResponseBufferPool(t *testing.T) {
+	// sync.Pool may drop entries at any GC, so check wiring rather than reuse.
+	proxy := newReverseProxy(&url.URL{Scheme: "http", Host: "127.0.0.1:8080"})
+	if proxy.BufferPool != &proxyBuffers {
+		t.Fatal("reverse proxy must use the shared response buffer pool")
+	}
+}
+
+func TestProxyMiddlewareStreamsConcurrentEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	finish := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := r.URL.Query().Get("id")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: %s\n\n", id)
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-finish:
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", strings.Repeat(id, 64<<10))
+		}
+	}))
+	defer backend.Close()
+
+	router := gin.New()
+	router.Use(ProxyMiddleware())
+	proxy := httptest.NewServer(router)
+	defer proxy.Close()
+	upstream, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	endpoint := proxy.URL + "/proxy/" + upstream.Port() + "/command?id="
+
+	// Both streams must deliver their first event before either can finish.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	streams := make(map[string]io.Reader)
+	for _, id := range []string{"a", "b"} {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+id, nil)
+		require.NoError(t, err)
+		resp, err := proxy.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		first := make([]byte, len("data: a\n\n"))
+		_, err = io.ReadFull(resp.Body, first)
+		require.NoError(t, err)
+		require.Equal(t, "data: "+id+"\n\n", string(first))
+		streams[id] = resp.Body
+	}
+	close(finish)
+	for id, stream := range streams {
+		tail, err := io.ReadAll(stream)
+		require.NoError(t, err)
+		require.Equal(t, "data: "+strings.Repeat(id, 64<<10)+"\n\n", string(tail))
+	}
+}
+
+func BenchmarkProxyMiddlewareSSE(b *testing.B) {
+	const events = "data: start\n\ndata: ok\n\ndata: done\n\n"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/command" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, events)
+	}))
+	defer backend.Close()
+	upstream, err := url.Parse(backend.URL)
+	require.NoError(b, err)
+	path := "/proxy/" + upstream.Port() + "/command"
+	router := gin.New()
+	router.Use(ProxyMiddleware())
+
+	b.ReportAllocs()
+	for b.Loop() {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"command":"echo ok"}`))
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || w.Body.String() != events {
+			b.Fatalf("unexpected response: %d %q", w.Code, w.Body)
+		}
+	}
+}
