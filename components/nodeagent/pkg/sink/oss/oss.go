@@ -190,8 +190,9 @@ func (b *realBackend) Preflight(ctx context.Context, managed string) error {
 		return nil
 	}
 	for _, rule := range lifecycle.Rules {
-		prefix := strings.Trim(rule.Prefix, "/")
-		if prefix == "" || strings.HasPrefix(managed, prefix+"/") || strings.HasPrefix(prefix+"/", managed) {
+		// OSS matches a rule prefix as a plain string, so it can end inside a path
+		// segment. An empty prefix covers the whole bucket.
+		if strings.HasPrefix(managed, rule.Prefix) || strings.HasPrefix(rule.Prefix, managed) {
 			return api.Permanent(fmt.Errorf("OSS lifecycle prefix %q overlaps managed prefix %q", rule.Prefix, managed))
 		}
 	}
