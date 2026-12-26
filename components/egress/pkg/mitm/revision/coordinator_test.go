@@ -331,3 +331,81 @@ func TestInvalidInputsNeverReachTransport(t *testing.T) {
 	_, err = New("control", "subject", p, 0)
 	require.ErrorIs(t, err, ErrInvalid)
 }
+
+func TestCoordinatorAdmittedIdentityLifecycle(t *testing.T) {
+	p := &peer{}
+	c := newTestCoordinator(t, p)
+
+	_, ok := c.AdmittedIdentity()
+	require.False(t, ok, "initial state must not advertise an admitted identity")
+
+	v1, err := c.Apply(context.Background(), 1, 0, []byte("v1"))
+	require.NoError(t, err)
+	admitted, ok := c.AdmittedIdentity()
+	require.True(t, ok)
+	require.Equal(t, v1, admitted)
+
+	// Block at Prepare: confirmed V1 must remain readable.
+	prepEnter := make(chan struct{})
+	prepRelease := make(chan struct{})
+	p.onPrepare = func(ctx context.Context) {
+		close(prepEnter)
+		select {
+		case <-prepRelease:
+		case <-ctx.Done():
+		}
+	}
+	// Block at Commit: admitted identity must be fenced immediately before Commit RPC.
+	commitEnter := make(chan struct{})
+	commitRelease := make(chan struct{})
+	p.onCommit = func(ctx context.Context) {
+		close(commitEnter)
+		select {
+		case <-commitRelease:
+		case <-ctx.Done():
+		}
+	}
+
+	applyDone := make(chan error, 1)
+	go func() {
+		_, aErr := c.Apply(context.Background(), 2, 1, []byte("v2"))
+		applyDone <- aErr
+	}()
+
+	<-prepEnter
+	admittedDuringPrep, ok := c.AdmittedIdentity()
+	require.True(t, ok, "V1 must remain admitted during Prepare")
+	require.Equal(t, v1, admittedDuringPrep)
+	close(prepRelease)
+
+	<-commitEnter
+	_, ok = c.AdmittedIdentity()
+	require.False(t, ok, "AdmittedIdentity must be fenced while Commit is pending")
+	close(commitRelease)
+
+	require.NoError(t, <-applyDone)
+	v2, ok := c.AdmittedIdentity()
+	require.True(t, ok)
+	require.Equal(t, int64(2), v2.VaultRevision)
+
+	// Fail Commit to enter ErrIndeterminate, then recover via Reconcile.
+	p.onPrepare = nil
+	p.onCommit = nil
+	p.commitErr = errors.New("lost commit ack")
+	_, err = c.Apply(context.Background(), 3, 2, []byte("v3"))
+	require.ErrorIs(t, err, ErrIndeterminate)
+	_, ok = c.AdmittedIdentity()
+	require.False(t, ok, "AdmittedIdentity must stay fenced while indeterminate")
+
+	p.commitErr = nil
+	reconciled, err := c.Reconcile(context.Background())
+	require.NoError(t, err)
+	require.NotNil(t, reconciled)
+	admittedAfterReconcile, ok := c.AdmittedIdentity()
+	require.True(t, ok)
+	require.Equal(t, *reconciled, admittedAfterReconcile)
+
+	c.Close()
+	_, ok = c.AdmittedIdentity()
+	require.False(t, ok, "AdmittedIdentity must be cleared immediately on Close")
+}
