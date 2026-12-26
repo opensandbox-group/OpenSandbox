@@ -195,7 +195,8 @@ func TestScaleBatchSandboxRestoresMetadataLabelOverrides(t *testing.T) {
 		},
 	}
 	r := newTestReconciler(bs)
-	require.NoError(t, r.scaleBatchSandbox(context.Background(), bs, bs.Spec.Template, nil))
+	_, err := r.scaleBatchSandbox(context.Background(), bs, nil, nil)
+	require.NoError(t, err)
 	pod := &corev1.Pod{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{
 		Namespace: "default", Name: "label-recreation-0",

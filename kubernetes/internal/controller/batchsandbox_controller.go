@@ -225,9 +225,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused &&
 		batchSbx.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseCompleted &&
 		!hasTerminalPodFailureCondition(batchSbx.Status.Conditions) {
-		// Bounded replacement of stuck provisioning pods; scale recreates them.
-		r.recoverStuckPods(ctx, batchSbx, pods)
-		err := r.scaleBatchSandbox(ctx, batchSbx, batchSbx.Spec.Template, pods)
+		pods, err = r.scaleBatchSandbox(ctx, batchSbx, pods, podIndex)
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to scale batch sandbox %w", err)
 		}
@@ -716,37 +714,65 @@ func applyPodLabelOverrides(batchSandbox *sandboxv1alpha1.BatchSandbox, pod *cor
 	return nil
 }
 
-func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSandbox *sandboxv1alpha1.BatchSandbox, podTemplateSpec *corev1.PodTemplateSpec, pods []*corev1.Pod) error {
+// Task-backed pods require a scheduler handoff before removal.
+func supportsDedicatedScaleDown(bs *sandboxv1alpha1.BatchSandbox) bool {
+	return bs.Spec.PoolRef == "" && bs.Spec.TaskTemplate == nil &&
+		!controllerutil.ContainsFinalizer(bs, finalizerTaskCleanup) &&
+		bs.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming
+}
+
+// pods is sorted by replica index. Only retained Pods participate in recovery and status.
+func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSandbox *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod, podIndex map[string]int) ([]*corev1.Pod, error) {
 	log := logf.FromContext(ctx)
-	indexedPodMap := map[int]*corev1.Pod{}
-	for i := range pods {
-		pod := pods[i]
-		batchSandboxScaleExpectations.ObserveScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
-		idx, err := parseIndex(pod)
-		if err != nil {
-			return fmt.Errorf("failed to parse idx Pod %s, err %w", pod.Name, err)
-		}
-		indexedPodMap[idx] = pod
+	key := controllerutils.GetControllerKey(batchSandbox)
+	desired := int(*batchSandbox.Spec.Replicas)
+	present := sets.New[int]()
+	for _, pod := range pods {
+		batchSandboxScaleExpectations.ObserveScale(key, expectations.Create, pod.Name)
+		present.Insert(podIndex[pod.Name])
 	}
-	if satisfied, unsatisfiedDuration, dirtyPods := batchSandboxScaleExpectations.SatisfiedExpectations(controllerutils.GetControllerKey(batchSandbox)); !satisfied {
+
+	keep := len(pods)
+	if supportsDedicatedScaleDown(batchSandbox) {
+		for keep > 0 && podIndex[pods[keep-1].Name] >= desired {
+			keep--
+		}
+	}
+	r.recoverStuckPods(ctx, batchSandbox, pods[:keep])
+	if satisfied, unsatisfiedDuration, dirtyPods := batchSandboxScaleExpectations.SatisfiedExpectations(key); !satisfied {
 		// A Pod deleted before any reconcile listed it is never observed, and
 		// the timed requeue below stops once the timeout has passed, so drop
 		// a timed-out expectation instead of blocking every later scale (as
 		// the Pool controller does).
 		if unsatisfiedDuration >= expectations.ExpectationTimeout {
 			log.Info("scale expectations timed out, clearing stale expectations", "unsatisfiedDuration", unsatisfiedDuration, "dirtyPods", dirtyPods)
-			batchSandboxScaleExpectations.DeleteExpectations(controllerutils.GetControllerKey(batchSandbox))
+			batchSandboxScaleExpectations.DeleteExpectations(key)
 		} else {
 			log.Info("scale expectation is not satisfied", "unsatisfiedDuration", unsatisfiedDuration, "dirtyPods", dirtyPods)
 			durationStore.Push(types.NamespacedName{Namespace: batchSandbox.Namespace, Name: batchSandbox.Name}.String(), expectations.ExpectationTimeout-unsatisfiedDuration)
-			return nil
+			return pods, nil
 		}
 	}
-	// TODO consider supply Pods if Pods is deleted unexpectedly
+	if err := r.retireScaledDownFailures(ctx, batchSandbox, pods[:keep], pods[keep:]); err != nil {
+		return nil, err
+	}
+	for _, pod := range slices.Backward(pods[keep:]) {
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		if !metav1.IsControlledBy(pod, batchSandbox) {
+			return nil, fmt.Errorf("refusing to scale down pod %s not controlled by BatchSandbox %s", pod.Name, batchSandbox.Name)
+		}
+		err := r.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+		if client.IgnoreNotFound(err) != nil {
+			r.Recorder.Eventf(batchSandbox, corev1.EventTypeWarning, eventReasonFailedDelete, "Failed to scale down pod %s: %v", pod.Name, err)
+			return nil, fmt.Errorf("scale down pod %s: %w", pod.Name, err)
+		}
+	}
+
 	var needCreateIndex []int
-	for i := 0; i < int(*batchSandbox.Spec.Replicas); i++ {
-		_, ok := indexedPodMap[i]
-		if !ok {
+	for i := 0; i < desired; i++ {
+		if !present.Has(i) {
 			needCreateIndex = append(needCreateIndex, i)
 		}
 	}
@@ -754,44 +780,44 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 		log.Info("try to create Pods", "count", len(needCreateIndex), "indexes", needCreateIndex)
 	}
 	for _, idx := range needCreateIndex {
-		pod, err := utils.GetPodFromTemplate(podTemplateSpec, batchSandbox, metav1.NewControllerRef(batchSandbox, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("BatchSandbox")))
+		pod, err := utils.GetPodFromTemplate(batchSandbox.Spec.Template, batchSandbox, metav1.NewControllerRef(batchSandbox, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("BatchSandbox")))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// Apply shard patch if available for this index
 		if len(batchSandbox.Spec.ShardPatches) > 0 && idx < len(batchSandbox.Spec.ShardPatches) {
 			podBytes, err := json.Marshal(pod)
 			if err != nil {
-				return fmt.Errorf("failed to marshal pod: %w", err)
+				return nil, fmt.Errorf("failed to marshal pod: %w", err)
 			}
 			patch := batchSandbox.Spec.ShardPatches[idx]
 			modifiedPodBytes, err := strategicpatch.StrategicMergePatch(podBytes, patch.Raw, &corev1.Pod{})
 			if err != nil {
-				return fmt.Errorf("failed to apply shard patch for index %d: %w", idx, err)
+				return nil, fmt.Errorf("failed to apply shard patch for index %d: %w", idx, err)
 			}
 			if err := json.Unmarshal(modifiedPodBytes, pod); err != nil {
-				return fmt.Errorf("failed to unmarshal patched pod for index %d: %w", idx, err)
+				return nil, fmt.Errorf("failed to unmarshal patched pod for index %d: %w", idx, err)
 			}
 		}
 		if err := applyPodLabelOverrides(batchSandbox, pod); err != nil {
-			return err
+			return nil, err
 		}
 		if err := ctrl.SetControllerReference(pod, batchSandbox, r.Scheme); err != nil {
-			return err
+			return nil, err
 		}
 		pod.Labels[labelBatchSandboxPodIndexKey] = strconv.Itoa(idx)
 		pod.Labels[labelBatchSandboxNameKey] = batchSandbox.Name
 		pod.Namespace = batchSandbox.Namespace
 		pod.Name = batchSandboxPodName(batchSandbox, idx)
-		batchSandboxScaleExpectations.ExpectScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
+		batchSandboxScaleExpectations.ExpectScale(key, expectations.Create, pod.Name)
 		if err := r.Create(ctx, pod); err != nil {
-			batchSandboxScaleExpectations.ObserveScale(controllerutils.GetControllerKey(batchSandbox), expectations.Create, pod.Name)
+			batchSandboxScaleExpectations.ObserveScale(key, expectations.Create, pod.Name)
 			r.Recorder.Eventf(batchSandbox, corev1.EventTypeWarning, eventReasonFailedCreate, "failed to create pod: %v, pod: %v", err, utils.DumpJSON(pod))
-			return err
+			return nil, err
 		}
 		r.Recorder.Eventf(batchSandbox, corev1.EventTypeNormal, eventReasonSuccessfulCreate, "succeed to create pod %s", pod.Name)
 	}
-	return nil
+	return pods[:keep], nil
 }
 
 func batchSandboxPodName(bs *sandboxv1alpha1.BatchSandbox, index int) string {
