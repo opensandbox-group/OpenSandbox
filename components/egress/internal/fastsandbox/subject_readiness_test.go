@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -721,6 +722,56 @@ func (n *readinessBlockingNft) ApplyPolicy(ctx context.Context, subj subject.Sub
 		}
 	})
 	return n.fakeNft.ApplyPolicy(ctx, subj, pol)
+}
+
+func TestFastSandboxSubjectReadinessReplayDuringMirrorACK(t *testing.T) {
+	for _, tc := range []struct {
+		name, rejection string
+		wantStatus      int
+		wantState       subject.State
+	}{
+		{"confirmed", "", http.StatusOK, subject.StateActive},
+		{"rejected", "revision_rejected", http.StatusServiceUnavailable, subject.StateDenying},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The vault-write fault holds the second Prepare, here the snapshot
+			// queued after the first successful data-plane-ready hook.
+			s, _, fault := metricsSnapshotHarness(t, tc.rejection, "vault-write", subjectLifecycleDeadline)
+			subj := subject.FromSandboxUID(testUID)
+			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+			waitReadinessACK(t, s)
+			require.Equal(t, 200, readinessHook(t, s, testUID, testFenceR, testFenceA).Code)
+			awaitMetricsFault(t, fault.retryReached, "post-activation Prepare")
+			mirror := latestSubjectSnapshot(t, s, testUID)
+
+			// Deliver the mirror result during the replay's ApplyPolicy call.
+			blocking := &readinessBlockingNft{fakeNft: s.nft.(*fakeNft), reached: make(chan struct{}), release: make(chan struct{})}
+			s.nft = blocking
+			release := sync.OnceFunc(func() { close(blocking.release) })
+			defer release()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() { done <- readinessHook(t, s, testUID, testFenceR, testFenceA) }()
+			awaitMetricsFault(t, blocking.reached, "replayed policy apply")
+			close(fault.retryRelease)
+			require.Eventually(t, func() bool {
+				s.mu.RLock()
+				defer s.mu.RUnlock()
+				if tc.rejection != "" {
+					return s.subjectDrain.installFailed[subj]
+				}
+				return s.subjectDrain.acked[subj].snapshotSeq == mirror.seq
+			}, time.Second, time.Millisecond)
+			release()
+			select {
+			case response := <-done:
+				require.Equal(t, tc.wantStatus, response.Code, response.Body.String())
+			case <-time.After(5 * time.Second):
+				t.Fatal("replayed hook did not finish")
+			}
+			state, _ := s.reg.Get(subj)
+			require.Equal(t, tc.wantState, state)
+		})
+	}
 }
 
 func TestFastSandboxSubjectReadinessChildChangeDuringPolicy(t *testing.T) {

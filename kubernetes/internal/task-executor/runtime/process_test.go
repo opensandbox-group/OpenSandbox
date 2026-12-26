@@ -17,14 +17,17 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/config"
@@ -132,6 +135,82 @@ func TestProcessExecutor_Lifecycle(t *testing.T) {
 	if status.State != types.TaskStateFailed {
 		t.Errorf("Task should be failed (terminated), got: %s", status.State)
 	}
+}
+
+func TestProcessExecutor_StopWaitsForGracefulShutdown(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+	t.Parallel()
+
+	executor, dataDir := setupTestExecutor(t)
+	ctx := context.Background()
+	readyPath := filepath.Join(dataDir, "ready")
+	donePath := filepath.Join(dataDir, "done")
+	task := startSignalTask(t, executor, "graceful", fmt.Sprintf(
+		`trap 'sleep 1; touch %s; exit 0' TERM; touch %s; while :; do sleep 0.1; done`, donePath, readyPath))
+	waitForFile(t, readyPath)
+
+	require.NoError(t, executor.Stop(ctx, task))
+
+	assert.FileExists(t, donePath, "Stop returned before the process had shut down")
+	status, err := executor.Inspect(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, types.TaskStateFailed, status.State)
+	require.Len(t, status.SubStatuses, 1)
+	assert.Equal(t, 143, status.SubStatuses[0].ExitCode)
+}
+
+// This test waits out the full grace period that Stop gives a process before
+// SIGKILL.
+func TestProcessExecutor_StopKillsProcessThatIgnoresSIGTERM(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+	t.Parallel()
+
+	executor, dataDir := setupTestExecutor(t)
+	readyPath := filepath.Join(dataDir, "ready")
+	heartbeatPath := filepath.Join(dataDir, "heartbeat")
+	task := startSignalTask(t, executor, "stubborn", fmt.Sprintf(
+		`trap '' TERM; touch %s; while :; do touch %s; sleep 0.1; done`, readyPath, heartbeatPath))
+	waitForFile(t, readyPath)
+
+	require.NoError(t, executor.Stop(context.Background(), task))
+
+	// SIGKILL is delivered asynchronously. Once it has landed, nothing
+	// recreates the heartbeat.
+	require.Eventually(t, func() bool {
+		_ = os.Remove(heartbeatPath)
+		time.Sleep(500 * time.Millisecond)
+		_, err := os.Stat(heartbeatPath)
+		return errors.Is(err, os.ErrNotExist)
+	}, 5*time.Second, 10*time.Millisecond, "the process is still running after Stop")
+}
+
+// startSignalTask starts a shell script as a task and kills its process group
+// when the test ends.
+func startSignalTask(t *testing.T, executor Executor, name, script string) *types.Task {
+	t.Helper()
+	task := &types.Task{
+		Name:    name,
+		Process: &api.Process{Command: []string{"/bin/sh", "-c", script}},
+	}
+	taskDir, err := utils.SafeJoin(executor.(*processExecutor).rootDir, name)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(taskDir, 0755))
+	require.NoError(t, executor.Start(context.Background(), task))
+
+	pidData, err := os.ReadFile(filepath.Join(taskDir, pidFile))
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(string(pidData))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+	return task
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestProcessExecutor_ShortLived(t *testing.T) {

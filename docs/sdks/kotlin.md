@@ -185,6 +185,8 @@ while (true) {
 }
 ```
 
+Set `.cancelOnDisconnect(true)` on `RunCommandRequest` (or the code-interpreter `RunCodeRequest`) to cancel a foreground execution when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations
@@ -374,7 +376,7 @@ When creating many `Sandbox` instances in one JVM, inject a shared OkHttp `Conne
 | `requestTimeout` | `30s` | — | Per-phase transport timeout (does not cut off active upload/download progress) |
 | `headers` | `{}` | — | Extra headers (OpenSandbox auth headers are stripped on cross-origin redirects) |
 | `connectionPool` | Per-instance | — | Shared `okhttp3.ConnectionPool` |
-| `retryPolicy` | `RetryPolicy()` | — | Automatic retry policy for non-streaming requests |
+| `retryPolicy` | `RetryPolicy()` | — | Automatic retry policy; streaming requests only get its wake retry |
 | `enableTracing` | `false` | — | Emit OpenTelemetry spans + SLF4J MDC during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disableMetrics` | `false` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
 

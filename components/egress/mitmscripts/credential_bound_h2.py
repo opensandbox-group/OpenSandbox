@@ -954,7 +954,10 @@ class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
             if isinstance(event, events.ConnectionClosed) and event.connection is self.conn:
                 self.client_closed = True
                 self._retired_refused_streams.clear()
-            yield from super().handle_event(event)
+                if not self.upstream_failure_retired and self._handle_event != self.done:
+                    yield from self.close_connection("peer closed connection")
+            else:
+                yield from super().handle_event(event)
         finally:
             self._event_depth -= 1
         if (

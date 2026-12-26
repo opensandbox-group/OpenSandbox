@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/internal/safego"
@@ -471,8 +472,8 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 }
 
 const (
-	dynAllowV4Set  = "dyn_allow_v4"
-	dynAllowV6Set  = "dyn_allow_v6"
+	dynAllowV4Set  = constants.NftSetDynamicAllowV4
+	dynAllowV6Set  = constants.NftSetDynamicAllowV6
 	dynSetTimeoutS = 360
 	// nftTTLSlackSec is added to the DNS TTL before clamping, so allow entries
 	// slightly outlive the resolver cache and reduce races with short TTLs.

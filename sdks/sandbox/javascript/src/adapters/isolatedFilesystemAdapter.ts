@@ -41,6 +41,7 @@ import type {
   WriteEntry,
 } from "../models/filesystem.js";
 import { replaceItemsByPath } from "./replaceItems.js";
+import { toUploadBytes } from "./uploadChunk.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 
@@ -82,7 +83,7 @@ async function collectBytes(
           break;
         }
         if (value) {
-          const buf = value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
+          const buf = toUploadBytes(value);
           chunks.push(buf);
           total += buf.length;
         }
@@ -95,7 +96,7 @@ async function collectBytes(
     }
   } else {
     for await (const chunk of source) {
-      const buf = chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
+      const buf = toUploadBytes(chunk);
       chunks.push(buf);
       total += buf.length;
     }

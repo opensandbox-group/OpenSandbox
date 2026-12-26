@@ -1215,28 +1215,38 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if reserved_port_bindings:
                 release_port_bindings(reserved_port_bindings)
 
-        status_info = SandboxStatus(
-            state="Running",
-            reason="CONTAINER_RUNNING",
-            message="Sandbox container started successfully.",
-            last_transition_at=created_at,
-        )
+        try:
+            status_info = SandboxStatus(
+                state="Running",
+                reason="CONTAINER_RUNNING",
+                message="Sandbox container started successfully.",
+                last_transition_at=created_at,
+            )
 
-        if expires_at is not None:
-            # Caller (create_sandbox) already holds this sandbox's lifecycle lock.
-            self._schedule_expiration(sandbox_id, expires_at)
+            if expires_at is not None:
+                self._schedule_expiration(sandbox_id, expires_at)
 
-        effective_platform = self._resolve_platform_for_container(created_container, labels)
-        return CreateSandboxResponse(
-            id=sandbox_id,
-            status=status_info,
-            metadata=request.metadata,
-            extensions=extract_extensions_from_mapping(labels),
-            platform=effective_platform or request.platform,
-            expires_at=expires_at,
-            created_at=created_at,
-            entrypoint=entrypoint,
-        )
+            effective_platform = self._resolve_platform_for_container(created_container, labels)
+            return CreateSandboxResponse(
+                id=sandbox_id,
+                status=status_info,
+                metadata=request.metadata,
+                extensions=extract_extensions_from_mapping(labels),
+                platform=effective_platform or request.platform,
+                expires_at=expires_at,
+                created_at=created_at,
+                entrypoint=entrypoint,
+            )
+        except Exception:
+            # The worker still holds the lifecycle lock. The client has no sandbox ID yet.
+            try:
+                self._delete_sandbox_locked(sandbox_id)
+            except Exception as cleanup_exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to roll back create "
+                    f"after container startup: {cleanup_exc}"
+                )
+            raise
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         """List sandboxes with optional filtering and pagination.

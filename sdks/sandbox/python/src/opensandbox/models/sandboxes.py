@@ -1121,6 +1121,10 @@ class SandboxRenewResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
 
+def _is_api_key_header(name: str) -> bool:
+    return name.lower() == "open-sandbox-api-key"
+
+
 class SandboxEndpoint(BaseModel):
     """
     Connection endpoint information for a sandbox.
@@ -1150,14 +1154,30 @@ class SandboxEndpoint(BaseModel):
         The API key is attached only when the client declared server-proxy
         mode (``ConnectionConfig.use_server_proxy``): such requests pass the
         server's auth gate. In direct mode execd performs no auth and the
-        key must never travel into the untrusted sandbox.
+        key must never travel into the untrusted sandbox, so a key supplied
+        through ``headers`` or by the endpoint is removed as well. In
+        server-proxy mode such a key is kept ahead of the configured one.
         """
         headers = {
             "User-Agent": connection_config.user_agent,
             **connection_config.headers,
             **self.headers,
         }
-        if connection_config.use_server_proxy:
+        # Header names are case-insensitive but dict keys are not, so the key
+        # may be present under more than one spelling.
+        endpoint_key = next(
+            (name for name in self.headers if _is_api_key_header(name)), None
+        )
+        supplied = [name for name in headers if _is_api_key_header(name)]
+        if not connection_config.use_server_proxy:
+            for name in supplied:
+                del headers[name]
+        elif endpoint_key is not None:
+            # An endpoint-scoped key replaces a connection-level one.
+            for name in supplied:
+                if name != endpoint_key:
+                    del headers[name]
+        elif not supplied:
             api_key = connection_config.get_api_key()
             if api_key:
                 headers["OPEN-SANDBOX-API-KEY"] = api_key
@@ -1337,6 +1357,7 @@ class SandboxState:
         RUNNING (str): Sandbox is running and ready to accept requests.
         PAUSING (str): Sandbox is in the process of pausing.
         PAUSED (str): Sandbox has been paused while retaining its state.
+        RESUMING (str): Sandbox is being restored after a pause.
         STOPPING (str): Sandbox is being terminated.
         TERMINATED (str): Sandbox has been successfully terminated.
         FAILED (str): Sandbox encountered a critical error.
@@ -1346,16 +1367,18 @@ class SandboxState:
         - Pending -> Running: After creation completes.
         - Running -> Pausing: When pause is requested.
         - Pausing -> Paused: After pause operation completes.
-        - Paused -> Running: When resume is requested.
+        - Paused -> Resuming: When resume is requested.
+        - Resuming -> Running: When resume completes.
         - Running/Paused -> Stopping: When kill is requested or TTL expires.
         - Stopping -> Terminated: After kill/timeout operation completes.
-        - Pending/Running/Paused -> Failed: On critical error.
+        - Pending/Running/Paused/Resuming -> Failed: On critical error.
     """
 
     PENDING = "Pending"
     RUNNING = "Running"
     PAUSING = "Pausing"
     PAUSED = "Paused"
+    RESUMING = "Resuming"
     STOPPING = "Stopping"
     TERMINATED = "Terminated"
     FAILED = "Failed"

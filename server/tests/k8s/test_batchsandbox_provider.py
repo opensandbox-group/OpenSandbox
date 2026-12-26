@@ -3160,6 +3160,28 @@ spec:
             provider.pause_sandbox("test-id", "test-ns")
         mock_k8s_client.patch_custom_object.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "phase,conditions",
+        [
+            ("Paused", []),
+            ("Failed", [{"type": "ResumeFailed", "status": "True"}]),
+        ],
+    )
+    def test_resume_sandbox_rejects_sandbox_being_deleted(
+        self, mock_k8s_client, phase, conditions
+    ):
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.get_custom_object.return_value = {
+            "metadata": {"name": "test-id", "deletionTimestamp": "2026-12-10T10:33:47Z"},
+            "status": {"phase": phase, "conditions": conditions},
+        }
+
+        with pytest.raises(ValueError, match="being deleted"):
+            provider.resume_sandbox("test-id", "test-ns")
+
+        mock_k8s_client.patch_custom_object.assert_not_called()
+        mock_k8s_client.create_secret.assert_not_called()
+
     def test_resume_sandbox_paused_allows(self, mock_k8s_client):
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.get_custom_object.return_value = {

@@ -23,19 +23,23 @@ from concurrent import futures
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from logging.handlers import BufferingHandler
+import asyncio
 import json
 import logging
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import anyio.to_thread
 import grpc
+import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from kubernetes.client import ApiException, CustomObjectsApi, V1APIResource, V1APIResourceList
 
 from opensandbox_server.api import diagnostics, lifecycle, network_policy
-from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+from opensandbox_server.api.schema import Endpoint, RenewSandboxExpirationRequest
 from opensandbox_server.config import (
     AppConfig,
     EGRESS_MODE_DNS_NFT,
@@ -1054,6 +1058,60 @@ def test_http_read_and_metadata_patch_use_cr_fields(http_fsb):
     assert fake.last_update.expected_generation == 1
     assert listed["items"][0]["metadata"] == patched["metadata"]
     assert listed["pagination"]["totalItems"] == 1
+
+
+@pytest.mark.parametrize("key", ["example.com/team", "Team", "team_name"])
+def test_http_metadata_patch_rejects_keys_create_rejects(http_fsb, key):
+    client, fake, _ = http_fsb
+    sandbox_id = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python", "-m", "http.server"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+
+    created = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python", "-m", "http.server"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "metadata": {key: "x"},
+        },
+    )
+    patched = client.patch(f"/v1/sandboxes/{sandbox_id}/metadata", json={key: "x"})
+
+    assert created.status_code == 400
+    assert patched.status_code == 400
+    assert patched.json()["detail"]["code"] == SandboxErrorCodes.INVALID_METADATA_LABEL
+    assert fake.last_update is None
+
+
+def test_http_metadata_patch_checks_keys_only(http_fsb):
+    client, fake, _ = http_fsb
+    sandbox_id = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python", "-m", "http.server"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+
+    # An empty value is a valid label value, and a key is removed whatever its form.
+    patched = client.patch(
+        f"/v1/sandboxes/{sandbox_id}/metadata",
+        json={"team": "", "Team": None},
+    )
+
+    assert patched.status_code == 200
+    assert dict(fake.last_update.metadata_upsert) == {"team": ""}
+    assert list(fake.last_update.metadata_delete_keys) == ["Team"]
 
 
 @pytest.fixture
@@ -2111,6 +2169,70 @@ def _gateway_config(mode="header"):
             },
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composite", [False, True], ids=["direct", "composite"])
+async def test_fsb_endpoint_does_not_wait_for_a_worker(http_fsb, monkeypatch, composite):
+    client, _, fsb = http_fsb
+    fsb._app_config.ingress = _gateway_config("header")
+    if composite:
+        service = CompositeSandboxService(Mock(spec=KubernetesSandboxService), fsb)
+        monkeypatch.setattr(lifecycle, "sandbox_service", service)
+
+    # Reserve the only token. Neither the lookup nor FastAPI response validation
+    # should need a worker. The timeout only bounds a regression.
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    original = limiter.total_tokens
+    limiter.total_tokens = 1
+    try:
+        async with limiter, httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as session:
+            response = await asyncio.wait_for(
+                session.get("/v1/sandboxes/fsb-123/endpoints/44772"), timeout=2
+            )
+    finally:
+        limiter.total_tokens = original
+
+    assert response.status_code == 200
+    assert response.headers["OPEN-SANDBOX-ORIGIN"] == "template"
+    assert response.json() == fsb.get_endpoint("fsb-123", 44772).model_dump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composite", [False, True], ids=["standalone", "composite"])
+async def test_blocking_endpoint_lookup_stays_off_event_loop(http_fsb, monkeypatch, composite):
+    client, _, fsb = http_fsb
+    loop_thread = threading.get_ident()
+    calls = []
+
+    def lookup(sandbox_id, port, resolve_internal=False, expires=None, use_proxy_host=False):
+        calls.append((threading.get_ident(), sandbox_id, port, expires, get_current_tenant()))
+        return Endpoint(endpoint="example.test:8080")
+
+    backend = Mock(spec=KubernetesSandboxService)
+    backend.get_endpoint.side_effect = lookup
+    service = CompositeSandboxService(backend, fsb) if composite else backend
+    # A prefix alone cannot opt a standalone synchronous service into inline execution.
+    sandbox_id = "sbx-123" if composite else "fsb-123"
+    monkeypatch.setattr(lifecycle, "sandbox_service", service)
+    tenant = TenantEntry(name="tenant-a", namespace="tenant-a")
+    previous = get_current_tenant()
+    set_current_tenant(tenant)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as session:
+            response = await session.get(f"/v1/sandboxes/{sandbox_id}/endpoints/8080?expires=123")
+    finally:
+        set_current_tenant(previous)
+
+    assert response.status_code == 200
+    assert response.json() == {"endpoint": "example.test:8080"}
+    [(worker, sid, port, expires, current)] = calls
+    assert worker != loop_thread
+    assert (sid, port, expires, current) == (sandbox_id, 8080, 123, tenant)
 
 
 @pytest.mark.parametrize("mode", ["header", "uri"])
