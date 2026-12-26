@@ -216,7 +216,17 @@ func subjectBenchLaunch(tb testing.TB, n int) (*subjectBenchChild, mitmproxy.Sub
 	if err != nil {
 		tb.Fatal(err)
 	}
-	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(tb.TempDir(), "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
+	// Keep the Unix socket path short even with a long TMPDIR or sub-benchmark name.
+	dir, err := os.MkdirTemp("/tmp", "fsb-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			tb.Error(err)
+		}
+	})
+	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(dir, "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
 	cmd := exec.Command("python3", "../../tests/bench_subject_revision.py", "--ipc")
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
@@ -312,7 +322,7 @@ func subjectBenchWorker(tb testing.TB, n int, bindings int) (*fastSandboxPolicyS
 func subjectBenchCPU() int64 {
 	var u syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Sec*1e9 + u.Utime.Usec*1000 + u.Stime.Sec*1e9 + u.Stime.Usec*1000
+	return u.Utime.Nano() + u.Stime.Nano()
 }
 
 func BenchmarkSubjectWorkerIPC(b *testing.B) {
