@@ -82,8 +82,18 @@ func (c *ConfinedView) rawRel(path string) (string, error) {
 	return "", fmt.Errorf("path %q is outside the confined view root %q", path, c.Root)
 }
 
+// openConfinedRoot opens dir as an os.Root so callers resolve paths and
+// perform filesystem operations atomically relative to that directory fd.
+// Symlinks that would escape dir are refused by the root itself, closing
+// check-then-act swap races when untrusted workload code can write into dir.
+//
+// Requires openat2 (Linux 5.6+); os.OpenRoot fails on older kernels.
+func openConfinedRoot(dir string) (*os.Root, error) {
+	return os.OpenRoot(dir)
+}
+
 func (c *ConfinedView) openRoot() (*os.Root, error) {
-	return os.OpenRoot(c.Root)
+	return openConfinedRoot(c.Root)
 }
 
 // chownNew moves ownership of a created entry to the session identity.
