@@ -606,19 +606,29 @@ func TestProcessExecutor_PreStartHookOutlivesCanceledRequest(t *testing.T) {
 	require.FileExists(t, filepath.Join(taskDir, pidFile), "main process should start after the hook")
 }
 
-func TestPreStartContextLimitsHookWithoutTimeout(t *testing.T) {
+func TestExecLifecycleHook_DefaultTimeout(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+	task := &types.Task{Name: "hook-default-timeout"}
+
 	for _, timeoutSeconds := range []*int64{nil, ptr.To(int64(0))} {
-		ctx, cancel := preStartContext(context.Background(), &api.LifecycleHandler{TimeoutSeconds: timeoutSeconds})
-		defer cancel()
-		deadline, ok := ctx.Deadline()
-		require.True(t, ok)
-		require.WithinDuration(t, time.Now().Add(defaultPreStartTimeout), deadline, time.Minute)
+		hook := &api.LifecycleHandler{
+			Exec:           &api.ExecAction{Command: []string{"sleep", "30"}},
+			TimeoutSeconds: timeoutSeconds,
+		}
+		err := pExecutor.execLifecycleHook(context.Background(), task, hook, time.Second)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "timed out after 1s")
 	}
 
-	ctx, cancel := preStartContext(context.Background(), &api.LifecycleHandler{TimeoutSeconds: ptr.To(int64(3600))})
-	defer cancel()
-	_, ok := ctx.Deadline()
-	require.False(t, ok, "a hook with its own timeout may run longer than the default")
+	hook := &api.LifecycleHandler{
+		Exec:           &api.ExecAction{Command: []string{"sleep", "0.3"}},
+		TimeoutSeconds: ptr.To(int64(10)),
+	}
+	require.NoError(t, pExecutor.execLifecycleHook(context.Background(), task, hook, 50*time.Millisecond),
+		"timeoutSeconds should replace the default")
 }
 
 func TestProcessExecutor_PostStopHook(t *testing.T) {
@@ -981,7 +991,7 @@ func TestProcessExecutor_LifecycleHookOutputIsBounded(t *testing.T) {
 		Exec: &api.ExecAction{Command: []string{"/bin/sh", "-c", script}},
 	}
 
-	err := pExecutor.execLifecycleHook(context.Background(), task, hook)
+	err := pExecutor.execLifecycleHook(context.Background(), task, hook, 0)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "BEGIN_MARKER")
 	assert.Contains(t, err.Error(), "END_MARKER")

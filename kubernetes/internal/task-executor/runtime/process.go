@@ -40,8 +40,9 @@ const (
 	stdoutFile = "stdout.log"
 	stderrFile = "stderr.log"
 
-	// defaultPreStartTimeout matches how long the scheduler waits for a preStart
-	// hook without timeoutSeconds.
+	// defaultPreStartTimeout limits a preStart hook without timeoutSeconds. The
+	// task manager holds its lock while the hook runs, so a hook that hangs would
+	// block every other task operation. The scheduler waits just as long.
 	defaultPreStartTimeout = 30 * time.Minute
 
 	lifecycleHookOutputHeadBytes = 8 * 1024
@@ -80,9 +81,10 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 	// Execute preStart lifecycle hook if present
 	if task.Process != nil && task.Process.Lifecycle != nil && task.Process.Lifecycle.PreStart != nil {
 		klog.InfoS("Executing preStart lifecycle hook", "task", task.Name)
-		hookCtx, cancel := preStartContext(ctx, task.Process.Lifecycle.PreStart)
-		defer cancel()
-		if err := e.execLifecycleHook(hookCtx, task, task.Process.Lifecycle.PreStart); err != nil {
+		// The hook must outlive the request that starts the task: a controller
+		// restart drops the connection, and a killed hook fails the task for good.
+		hookCtx := context.WithoutCancel(ctx)
+		if err := e.execLifecycleHook(hookCtx, task, task.Process.Lifecycle.PreStart, defaultPreStartTimeout); err != nil {
 			return &types.StartError{
 				Reason:  types.ReasonPreStartHookFailed,
 				Message: fmt.Sprintf("preStart hook failed: %v", err),
@@ -147,18 +149,6 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 	}
 
 	return e.executeCommand(task, cmd, pidPath)
-}
-
-// preStartContext returns the context a preStart hook runs in. The hook must
-// outlive the request that starts the task: a controller restart drops the
-// connection, and a killed hook fails the task for good. The task manager holds
-// its lock while the hook runs, so a hook without its own timeout gets a default.
-func preStartContext(ctx context.Context, hook *api.LifecycleHandler) (context.Context, context.CancelFunc) {
-	ctx = context.WithoutCancel(ctx)
-	if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 {
-		return context.WithCancel(ctx)
-	}
-	return context.WithTimeout(ctx, defaultPreStartTimeout)
 }
 
 // executeCommand handles log setup and process starting.
@@ -378,7 +368,7 @@ func (e *processExecutor) Stop(ctx context.Context, task *types.Task) error {
 	// Execute postStop lifecycle hook if present
 	if task.Process != nil && task.Process.Lifecycle != nil && task.Process.Lifecycle.PostStop != nil {
 		klog.InfoS("Executing postStop lifecycle hook", "task", task.Name)
-		if err := e.execLifecycleHook(ctx, task, task.Process.Lifecycle.PostStop); err != nil {
+		if err := e.execLifecycleHook(ctx, task, task.Process.Lifecycle.PostStop, 0); err != nil {
 			klog.ErrorS(err, "postStop hook failed", "task", task.Name)
 			postStopErr = &types.StopError{
 				Reason:  types.ReasonPostStopHookFailed,
@@ -493,8 +483,10 @@ func isProcessRunning(pid int) bool {
 }
 
 // execLifecycleHook executes a lifecycle hook (preStart or postStop).
-// It returns a descriptive error that includes the stderr output on failure.
-func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Task, hook *api.LifecycleHandler) error {
+// A hook without timeoutSeconds is limited by defaultTimeout, where zero means
+// no limit. It returns a descriptive error that includes the stderr output on
+// failure.
+func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Task, hook *api.LifecycleHandler, defaultTimeout time.Duration) error {
 	if hook == nil || hook.Exec == nil {
 		return nil
 	}
@@ -506,11 +498,14 @@ func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Tas
 
 	safeCmdStr := shellEscape(cmdList)
 
-	// Apply per-hook timeout when specified.
-	hookCtx := ctx
+	timeout := defaultTimeout
 	if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 {
+		timeout = time.Duration(*hook.TimeoutSeconds) * time.Second
+	}
+	hookCtx := ctx
+	if timeout > 0 {
 		var cancel context.CancelFunc
-		hookCtx, cancel = context.WithTimeout(ctx, time.Duration(*hook.TimeoutSeconds)*time.Second)
+		hookCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 
@@ -567,14 +562,14 @@ func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Tas
 	err := cmd.Run()
 	capturedOutput := strings.TrimSpace(output.String())
 	if err != nil {
-		// When a per-hook timeout is configured and the hook context has been
+		// When a timeout applies and the hook context has been
 		// canceled (either DeadlineExceeded or Canceled propagated from the
 		// timeout), treat it as a timeout error.  We avoid comparing with
 		// context.DeadlineExceeded directly because the Go exec package may
 		// wrap or race with the context error after cmd.Cancel fires.
-		if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 && hookCtx.Err() != nil {
+		if timeout > 0 && hookCtx.Err() != nil {
 			return fmt.Errorf("lifecycle hook timed out after %ds: %w; output: %s",
-				*hook.TimeoutSeconds, context.DeadlineExceeded, capturedOutput)
+				int64(timeout.Seconds()), context.DeadlineExceeded, capturedOutput)
 		}
 		return fmt.Errorf("lifecycle hook failed: %w; output: %s", err, capturedOutput)
 	}
