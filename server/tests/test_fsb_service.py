@@ -1438,6 +1438,40 @@ def test_delete_with_finalizer_keeps_lists_cached_after_deletion_timestamp(persi
     assert api.list_namespaced_custom_object.call_count == lists_before
 
 
+@pytest.mark.parametrize("operation", ["create", "pause", "resume"])
+def test_deletion_supersedes_pending_status_update(http_fsb, sample_sandbox_request, operation):
+    client, fake, service = http_fsb
+    assert client.get("/v1/sandboxes").status_code == 200
+    informer = service._cr_reader._client._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
+    created = client.post("/v1/sandboxes", json={**sample_sandbox_request, "metadata": {}})
+    assert created.status_code == 202, created.text
+    sandbox_id = created.json()["id"]
+    url = f"/v1/sandboxes/{sandbox_id}"
+    cr = fake.crs[("ns-1", sandbox_id)]
+    cr["metadata"]["finalizers"] = ["sandbox.fast.io/cleanup"]
+    if operation != "create":
+        informer._handle_event({"type": "ADDED", "object": deepcopy(cr)})
+        assert client.post(f"{url}/{operation}").status_code == 202
+
+    # Deletion can reach WATCH before /status catches up to the earlier write.
+    cr["status"] = {}
+    wrong_uid = deepcopy(cr)
+    wrong_uid["metadata"].update(
+        uid="other-uid", resourceVersion="other-deletion", deletionTimestamp="2026-01-01T00:00:00Z"
+    )
+    informer._handle_event({"type": "MODIFIED", "object": wrong_uid})
+    assert informer.list_if_synced() is None
+
+    assert client.delete(url).status_code == 204
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    assert informer.get_if_synced(sandbox_id) == cr
+    assert informer.list_if_synced() == [cr]
+    assert client.get(url).json()["status"]["state"] == "Stopping"
+
+
 @pytest.mark.parametrize("previous_state", ["Pausing", "Paused", "Publishing"])
 def test_resume_waits_for_status_after_spec_watch_event(persisted_fsb, previous_state):
     client, fake, service, sandbox_id = persisted_fsb
@@ -1468,11 +1502,16 @@ def test_resume_waits_for_status_after_spec_watch_event(persisted_fsb, previous_
 
 
 @pytest.mark.parametrize(
-    "stale_state,stale_observed_offset,runtime_state",
-    [("Paused", 0, "Resuming"), ("Ready", -1, "Ready")],
+    "stale_state,stale_observed_offset,runtime_state,expected",
+    [
+        ("Paused", 0, "Resuming", "Resuming"),
+        ("Ready", -1, "Ready", "Running"),
+        ("Pending", -1, "Pending", "Pending"),
+        ("Creating", -1, "Creating", "Pending"),
+    ],
 )
 def test_resume_confirm_accepts_watch_without_live_get(
-    persisted_fsb, stale_state, stale_observed_offset, runtime_state
+    persisted_fsb, stale_state, stale_observed_offset, runtime_state, expected
 ):
     client, fake, service, sandbox_id = persisted_fsb
     k8s = service._cr_reader._client
@@ -1494,9 +1533,9 @@ def test_resume_confirm_accepts_watch_without_live_get(
     assert informer.get_if_synced(sandbox_id) is None
     informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
     gets_before = api.get_namespaced_custom_object.call_count
-    expected = "Running" if runtime_state == "Ready" else "Resuming"
     assert client.get(url).json()["status"]["state"] == expected
     assert api.get_namespaced_custom_object.call_count == gets_before
+    assert informer.list_if_synced() == [cr]
 
 
 def test_pause_waits_for_status_after_spec_watch_event(persisted_fsb):
@@ -1540,6 +1579,40 @@ def test_pause_waits_for_status_after_spec_watch_event(persisted_fsb):
     assert api.get_namespaced_custom_object.call_count == gets_before + 2
 
 
+@pytest.mark.parametrize(
+    "runtime_state,condition_type",
+    [("Ready", "Suspended"), ("Pending", "Ready"), ("Creating", "Ready"), ("Unavailable", None)],
+)
+def test_pause_confirm_accepts_controller_outcomes(persisted_fsb, runtime_state, condition_type):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    assert client.post(url + "/pause").status_code == 202
+    cr = fake.crs[("ns-1", sandbox_id)]
+    generation = cr["metadata"]["generation"]
+    cr["status"]["runtime"]["state"] = runtime_state
+    if condition_type:
+        # A Ready=True projection or a condition from the previous generation is insufficient.
+        stale = deepcopy(cr)
+        stale["metadata"]["resourceVersion"] = "stale"
+        stale["status"]["conditions"] = [
+            {"type": "Ready", "status": "True", "observedGeneration": generation},
+            {"type": "Suspended", "status": "False", "observedGeneration": generation - 1},
+        ]
+        informer._handle_event({"type": "MODIFIED", "object": stale})
+        assert informer.get_if_synced(sandbox_id) is None
+        cr["status"]["conditions"] = [
+            {"type": condition_type, "status": "False", "observedGeneration": generation}
+        ]
+
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    assert informer.get_if_synced(sandbox_id) == cr
+    assert informer.list_if_synced() == [cr]
+
+
 @pytest.mark.parametrize("already_state", ["Paused", "Publishing"])
 def test_pause_confirm_require_paused_waits_for_post_pause_status(persisted_fsb, already_state):
     """Idempotent pause on Paused/Publishing requires observedGeneration and post-pause state."""
@@ -1568,6 +1641,9 @@ def test_pause_confirm_require_paused_waits_for_post_pause_status(persisted_fsb,
     still_pausing = deepcopy(target_cr)
     still_pausing["metadata"]["resourceVersion"] = "2-pausing"
     still_pausing["status"]["runtime"]["state"] = "Pausing"
+    still_pausing["status"]["conditions"] = [
+        {"type": "Suspended", "status": "False", "observedGeneration": target_gen}
+    ]
     informer._handle_event({"type": "MODIFIED", "object": still_pausing})
     assert informer.get_if_synced(sandbox_id) is None
 

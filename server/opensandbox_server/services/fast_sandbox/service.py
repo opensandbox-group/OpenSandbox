@@ -137,11 +137,11 @@ _POST_READY_RUNTIME_STATES = frozenset(
     ("Paused", "Publishing", "Pausing", "Resuming", "Stopping", "Stopped", "Failed", "Unavailable")
 )
 _POST_PAUSE_RUNTIME_STATES = frozenset(
-    ("Paused", "Publishing", "Resuming", "Stopping", "Stopped", "Failed")
+    ("Paused", "Publishing", "Resuming", "Stopping", "Stopped", "Failed", "Unavailable")
 )
 _PAUSE_PROGRESS_RUNTIME_STATES = frozenset(("Pausing",)) | _POST_PAUSE_RUNTIME_STATES
 _POST_RESUME_RUNTIME_STATES = frozenset(
-    ("Resuming", "Ready", "Stopping", "Stopped", "Failed", "Unavailable")
+    ("Pending", "Creating", "Resuming", "Ready", "Stopping", "Stopped", "Failed", "Unavailable")
 )
 
 
@@ -197,7 +197,8 @@ def _confirm_cr_create(
         generation = _positive_int(metadata.get("generation"))
         if generation < target_gen:
             return False
-        if not require_observed or generation > target_gen:
+        # Deletion supersedes outstanding status updates while finalizers run.
+        if metadata.get("deletionTimestamp") or not require_observed or generation > target_gen:
             return True
         status_obj = cr.get("status")
         if not isinstance(status_obj, dict):
@@ -242,6 +243,8 @@ def _confirm_cr_pause(response: Any) -> Optional[Callable[[dict], bool]]:
     def _matches(cr: dict) -> bool:
         if not matches_generation(cr):
             return False
+        if cr["metadata"].get("deletionTimestamp"):
+            return True
         # FastPath commits spec.state=Paused before the controller patches /status.
         status_obj = cr.get("status")
         if not isinstance(status_obj, dict):
@@ -250,7 +253,16 @@ def _confirm_cr_pause(response: Any) -> Optional[Callable[[dict], bool]]:
         if observed < target_gen:
             return False
         runtime_state = ((status_obj.get("runtime") or {}).get("state") or "")
-        return observed > target_gen or runtime_state in accepted_states
+        if observed > target_gen or runtime_state in accepted_states:
+            return True
+        # A rejected or delayed pause can update conditions without changing runtime.state.
+        return not require_paused and any(
+            isinstance(c, dict)
+            and c.get("type") in ("Suspended", "Ready")
+            and c.get("status") == "False"
+            and _positive_int(c.get("observedGeneration")) >= target_gen
+            for c in status_obj.get("conditions") or []
+        )
 
     return _matches
 
@@ -263,6 +275,8 @@ def _confirm_cr_resume(uid: str, generation: int) -> Optional[Callable[[dict], b
     def _matches(cr: dict) -> bool:
         if not matches_generation(cr):
             return False
+        if cr["metadata"].get("deletionTimestamp"):
+            return True
         # FastPath commits spec before status. The spec event can still say Paused.
         status_obj = cr.get("status") or {}
         observed = _positive_int(status_obj.get("observedGeneration"))
