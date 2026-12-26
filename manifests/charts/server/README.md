@@ -157,6 +157,7 @@ The following table lists the configurable parameters of the chart and their def
 | server.image.tag | string | `""` | Server image tag. Empty uses the release-<appVersion> image tag published for this chart version. |
 | server.lifecycle | object | `{}` | Container lifecycle hooks. Empty (`{}`) uses a default 5s preStop exec sleep so Service endpoints drain before uvicorn receives SIGTERM; supply a custom lifecycle map to override without merging into the default hook, or set to null to omit lifecycle hooks. Hook commands must exist in the server image. |
 | server.nodeSelector | object | `{}` | Node selector for the server pod. |
+| server.openKruiseAgentsRBAC | bool | `false` | Grant access to native OpenKruise Agents Sandboxes. |
 | server.podAnnotations | object | `{}` | Extra annotations for the server pod. |
 | server.podLabels | object | `{}` | Extra labels for the server pod. |
 | server.podSecurityContext | object | `{}` | Pod-level security context for the server pod. |

@@ -2050,6 +2050,8 @@ class KubernetesSandboxService(
                 namespace=self._resolve_namespace(),
                 labels=label_patch,
             )
+        except HTTPException:
+            raise
         except Exception as e:
             if _is_not_found_error(e):
                 raise _build_sandbox_not_found_error(sandbox_id) from e

@@ -48,14 +48,12 @@ QUOTA_EXCEEDED_MESSAGE_MARKER = "exceeded quota"
 def _is_quota_exhausted_status(status_info: Dict[str, Any]) -> bool:
     """True when the workload condition reports a quota admission rejection.
 
-    The agent-sandbox controller surfaces K8s admission failures on the CR as
-    ``Ready=False, Reason=ReconcilerError`` with the API server's message.
-    Only the quota marker is matched — other ReconcilerError messages may be
-    transient and must keep polling.
+    Agent Sandbox reports ReconcilerError, OpenKruise Agents reports
+    PodCreateFailed. Other errors with these reasons may be transient.
     """
     reason = str(status_info.get("reason") or "")
     message = str(status_info.get("message") or "")
     return (
-        reason == "ReconcilerError"
+        reason in ("ReconcilerError", "PodCreateFailed")
         and QUOTA_EXCEEDED_MESSAGE_MARKER in message.lower()
     )
