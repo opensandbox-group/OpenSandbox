@@ -14,13 +14,16 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.api.models.execd.EventNode
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.jsonParser
 import java.io.BufferedReader
 
 /**
- * Shared execd SSE/NDJSON event decoding and foreground exit-code inference
- * for every execd streaming consumer. Not part of the stable public API.
+ * Shared execd SSE/NDJSON event decoding, terminal-event checks and foreground
+ * exit-code inference for every execd streaming consumer. Not part of the
+ * stable public API.
  */
 public object ExecdEventSupport {
     /** SSE comments and the fields other than `data`, which carry no payload. */
@@ -148,6 +151,19 @@ public object ExecdEventSupport {
         }
         val complete = execution.complete ?: return null
         return complete.exitCode ?: 0
+    }
+
+    /**
+     * Throws when a foreground stream ended without `execution_complete` or
+     * `error`, so a cut-off stream is not mistaken for a successful run.
+     */
+    public fun requireTerminalEvent(execution: Execution) {
+        if (execution.complete == null && execution.error == null) {
+            throw SandboxException(
+                message = "Foreground command stream ended without a terminal event",
+                error = SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+            )
+        }
     }
 
     /**

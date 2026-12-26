@@ -432,6 +432,7 @@ internal class IsolatedSessionsAdapter(
                 }
             }
 
+            ExecdEventSupport.requireTerminalEvent(execution)
             execution.exitCode = inferExitCode(execution)
             return execution
         } catch (e: Exception) {

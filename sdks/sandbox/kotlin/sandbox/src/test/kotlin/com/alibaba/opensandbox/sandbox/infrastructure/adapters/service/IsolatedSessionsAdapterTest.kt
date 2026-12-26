@@ -19,6 +19,8 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest
@@ -698,6 +700,24 @@ class IsolatedSessionsAdapterTest {
         assertEquals(0, execution.exitCode)
         assertEquals("/v1/isolated/session/sess-1", mockWebServer.takeRequest().path)
         assertEquals("/v1/isolated/session/sess-1/run", mockWebServer.takeRequest().path)
+    }
+
+    @Test
+    fun `run should fail when the stream ends without a terminal event`() {
+        mockWebServer.enqueue(MockResponse().setBody("""{"status":"active"}"""))
+        mockWebServer.enqueue(
+            MockResponse().setBody(
+                """
+                data: {"type":"init","text":"run-1","timestamp":1}
+                data: {"type":"stdout","text":"partial","timestamp":2}
+                """.trimIndent(),
+            ),
+        )
+
+        val session = adapter.attach("sess-1")
+        val failure = assertThrows(SandboxException::class.java) { session.run(IsolatedRunRequest(code = "echo partial")) }
+
+        assertEquals(SandboxError.COMMAND_STREAM_INCOMPLETE, failure.error.code)
     }
 
     @Test
