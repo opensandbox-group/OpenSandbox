@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { SandboxError, SandboxException } from "../core/exceptions.js";
+
 export interface OutputMessage {
   text: string;
   timestamp: number;
@@ -116,4 +118,19 @@ export interface ExecutionHandlers {
    * to prevent unbounded memory growth.
    */
   skipAccumulation?: boolean;
+}
+
+/**
+ * Throws when a foreground execution stream ended without `execution_complete` or
+ * `error`, so a cut-off stream is not mistaken for a successful run.
+ *
+ * @internal
+ */
+export function requireTerminalEvent(execution: Pick<Execution, "error" | "complete">): void {
+  if (execution.complete == null && execution.error == null) {
+    throw new SandboxException({
+      message: "Foreground command stream ended without a terminal event",
+      error: new SandboxError(SandboxError.COMMAND_STREAM_INCOMPLETE),
+    });
+  }
 }
