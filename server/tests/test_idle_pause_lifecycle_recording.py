@@ -41,7 +41,9 @@ class FakeCRReader:
 
     def invalidate(self, namespace: str) -> None: ...
 
-    def track_external_write(self, namespace: str, sandbox_id: str, *, confirm=None) -> None: ...
+    def track_external_write(
+        self, namespace: str, sandbox_id: str, *, expected_uid=None, confirm=None
+    ) -> None: ...
 
 
 class FakeFastPath:

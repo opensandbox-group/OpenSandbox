@@ -143,6 +143,9 @@ _PAUSE_PROGRESS_RUNTIME_STATES = frozenset(("Pausing",)) | _POST_PAUSE_RUNTIME_S
 _POST_RESUME_RUNTIME_STATES = frozenset(
     ("Pending", "Creating", "Resuming", "Ready", "Stopping", "Stopped", "Failed", "Unavailable")
 )
+_RESUME_REJECTION_REASONS = frozenset(
+    ("ActionBindingInvalid", "InvalidVolumes", "VolumesUnsupported")
+)
 
 
 def _positive_int(value: Any) -> int:
@@ -180,11 +183,15 @@ def _confirm_cr_delete(uid: str) -> Optional[Callable[[dict], bool]]:
     return _matches
 
 
+def _sandbox_uid(info: Any) -> Optional[str]:
+    identity = getattr(info, "identity", None)
+    return getattr(identity, "uid", None)
+
+
 def _confirm_cr_create(
     info: Any, min_generation: Any
 ) -> Optional[Callable[[dict], bool]]:
-    identity = getattr(info, "identity", None)
-    uid = getattr(identity, "uid", "")
+    uid = _sandbox_uid(info)
     target_gen = _positive_int(min_generation)
     if not isinstance(uid, str) or not uid or target_gen <= 0:
         return None
@@ -225,8 +232,7 @@ def _confirm_cr_create(
 
 def _confirm_cr_pause(response: Any) -> Optional[Callable[[dict], bool]]:
     sandbox = getattr(response, "sandbox", None)
-    identity = getattr(sandbox, "identity", None)
-    uid = getattr(identity, "uid", "")
+    uid = _sandbox_uid(sandbox)
     target_gen = _positive_int(getattr(response, "generation", 0))
     matches_generation = _confirm_cr_generation(uid, target_gen)
     if matches_generation is None:
@@ -283,7 +289,17 @@ def _confirm_cr_resume(uid: str, generation: int) -> Optional[Callable[[dict], b
         if observed < generation:
             return False
         runtime_state = (status_obj.get("runtime") or {}).get("state")
-        return observed > generation or runtime_state in _POST_RESUME_RUNTIME_STATES
+        if observed > generation or runtime_state in _POST_RESUME_RUNTIME_STATES:
+            return True
+        # Binding and volume rejections can leave the previous runtime state intact.
+        return any(
+            isinstance(c, dict)
+            and c.get("type") == "Ready"
+            and c.get("status") == "False"
+            and c.get("reason") in _RESUME_REJECTION_REASONS
+            and _positive_int(c.get("observedGeneration")) == generation
+            for c in status_obj.get("conditions") or []
+        )
 
     return _matches
 
@@ -860,8 +876,6 @@ class FastSandboxService(SandboxService, ExtensionService):
         sandbox_id = create_request.request_id
         sync_started = time.perf_counter()
         rpc_ms = -1
-        should_track_write = False
-        create_confirm: Optional[Callable[[dict], bool]] = None
 
         from opensandbox_server.services.snapshot_restore import (
             snapshot_restore_inflight,
@@ -945,9 +959,9 @@ class FastSandboxService(SandboxService, ExtensionService):
             try:
                 get_async = getattr(self._fastpath, "get_sandbox_async", None)
                 if inspect.iscoroutinefunction(get_async):
-                    existing = await get_async(namespace, sandbox_id)
+                    response = await get_async(namespace, sandbox_id)
                 else:
-                    existing = await asyncio.to_thread(
+                    response = await asyncio.to_thread(
                         self._fastpath.get_sandbox, namespace, sandbox_id
                     )
             except asyncio.CancelledError:
@@ -956,28 +970,24 @@ class FastSandboxService(SandboxService, ExtensionService):
             except FastPathNotFound:
                 raise self._fastpath_http_error(exc) from exc
             except FastPathError:
-                should_track_write = True
+                self._cr_reader.track_external_write(namespace, sandbox_id)
                 raise self._fastpath_http_error(exc) from exc
-            info = existing.sandbox
-            should_track_write = True
-            create_confirm = _confirm_cr_create(info, getattr(existing, "generation", 0))
         except asyncio.CancelledError:
             await self._rollback_create_intent(namespace, sandbox_id)
             raise
-        else:
-            info = response.sandbox
-            should_track_write = True
-            create_confirm = _confirm_cr_create(info, getattr(response, "generation", 0))
         finally:
-            if should_track_write:
-                self._cr_reader.track_external_write(
-                    namespace, sandbox_id, confirm=create_confirm
-                )
             total_ms = int((time.perf_counter() - sync_started) * 1000)
             logger.info(
                 f"fsb create served: sandbox={sandbox_id} total={total_ms}ms fastpath_rpc={rpc_ms}ms"
             )
 
+        info = response.sandbox
+        self._cr_reader.track_external_write(
+            namespace,
+            sandbox_id,
+            expected_uid=_sandbox_uid(info),
+            confirm=_confirm_cr_create(info, getattr(response, "generation", 0)),
+        )
         if idle_policy_annotation is not None:
             patch_fut = asyncio.get_running_loop().run_in_executor(
                 None,
@@ -1125,6 +1135,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             self._cr_reader.track_external_write(
                 namespace,
                 sandbox_id,
+                expected_uid=uid,
                 confirm=confirm,
                 pre_delete_resource_version=pre_delete_resource_version,
             )
@@ -1145,7 +1156,9 @@ class FastSandboxService(SandboxService, ExtensionService):
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.track_external_write(namespace, sandbox_id, confirm=confirm)
+            self._cr_reader.track_external_write(
+                namespace, sandbox_id, expected_uid=metadata["uid"], confirm=confirm
+            )
 
     def resume_sandbox(self, sandbox_id: str) -> None:
         self._resume_sandbox(sandbox_id, None)
@@ -1186,7 +1199,9 @@ class FastSandboxService(SandboxService, ExtensionService):
             # a stale key or aged tombstone must not cause an immediate pause.
             self._record_activity(sandbox_id)
         finally:
-            self._cr_reader.track_external_write(namespace, sandbox_id, confirm=confirm)
+            self._cr_reader.track_external_write(
+                namespace, sandbox_id, expected_uid=metadata["uid"], confirm=confirm
+            )
 
     def renew_expiration(
         self,
@@ -1203,27 +1218,31 @@ class FastSandboxService(SandboxService, ExtensionService):
         # The CRD stores whole seconds; report that value, as create does.
         expires_at_unix_seconds = int(normalized.timestamp())
         confirm: Optional[Callable[[dict], bool]] = None
+        uid = None
         try:
             current = (
                 prefetched
                 if prefetched is not None
                 else self._fastpath.get_sandbox(namespace, sandbox_id)
             )
+            uid = current.sandbox.identity.uid
             response = self._fastpath.update_expiration(
                 namespace,
                 sandbox_id,
                 expires_at_unix_seconds,
-                expected_uid=current.sandbox.identity.uid,
+                expected_uid=uid,
                 expected_generation=current.generation,
             )
             confirm = _confirm_cr_generation(
-                current.sandbox.identity.uid,
+                uid,
                 getattr(response, "committed_generation", 0),
             )
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.track_external_write(namespace, sandbox_id, confirm=confirm)
+            self._cr_reader.track_external_write(
+                namespace, sandbox_id, expected_uid=uid, confirm=confirm
+            )
         return RenewSandboxExpirationResponse(
             expires_at=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
         )
@@ -1263,7 +1282,9 @@ class FastSandboxService(SandboxService, ExtensionService):
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
-            self._cr_reader.track_external_write(namespace, sandbox_id)
+            self._cr_reader.track_external_write(
+                namespace, sandbox_id, expected_uid=metadata["uid"]
+            )
         return sandbox_from_cr(self._cr_reader.get(namespace, sandbox_id))
 
     # -- diagnostics -------------------------------------------------------

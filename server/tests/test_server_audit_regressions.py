@@ -541,13 +541,14 @@ def test_k8s_error_helpers_informer_windows_env_and_agent_sandbox() -> None:
     informer.track_write({"metadata": {"name": "sbx-1", "resourceVersion": "10"}})
     assert informer.list_if_synced() is None
 
-    # A DELETED watch event with a newer RV clears all pending writes for sbx-1
-    informer._handle_event(
-        {
-            "type": "DELETED",
-            "object": {"metadata": {"name": "sbx-1", "resourceVersion": "11"}},
-        }
-    )
+    # The write stays pending until its own watch event, which comes before the DELETED one
+    for event_type, version in (("MODIFIED", "10"), ("DELETED", "11")):
+        informer._handle_event(
+            {
+                "type": event_type,
+                "object": {"metadata": {"name": "sbx-1", "resourceVersion": version}},
+            }
+        )
     assert informer.list_if_synced() == []
 
     win_env = build_windows_profile_env({"FOO": "bar", "UNSET": None}, {})

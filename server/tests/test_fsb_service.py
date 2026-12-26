@@ -1340,6 +1340,16 @@ def test_create_confirm_waits_for_ready_status_before_serving_from_cache(
         },
     ).json()["id"]
 
+    # WATCH may still be replaying an older object with the same name.
+    old = deepcopy(fake.crs[("ns-1", sbx_b)])
+    old["metadata"].update(uid="old", resourceVersion="old-rv")
+    informer._handle_event({"type": "ADDED", "object": old})
+    assert informer.list_if_synced() is None
+    old["metadata"]["resourceVersion"] = "old-deleted"
+    informer._handle_event({"type": "DELETED", "object": old})
+    assert informer.list_if_synced() is None
+    assert informer.get_if_synced(sbx_a) is not None
+
     # Simulate an early ADDED event before Ready status landed.
     pending_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
     pending_cr["metadata"]["resourceVersion"] = "1-pending"
@@ -1381,7 +1391,8 @@ def test_rejected_create_does_not_leave_orphaned_pending_write(persisted_fsb, mo
     assert informer.list_if_synced() is not None
 
 
-def test_delete_watch_before_rpc_return_keeps_lists_cached(persisted_fsb, monkeypatch):
+@pytest.mark.parametrize("recreate", [False, True])
+def test_delete_watch_before_rpc_return_keeps_lists_cached(persisted_fsb, monkeypatch, recreate):
     client, fake, service, sandbox_id = persisted_fsb
     k8s = service._cr_reader._client
     api = k8s._custom_objects_api
@@ -1396,12 +1407,23 @@ def test_delete_watch_before_rpc_return_keeps_lists_cached(persisted_fsb, monkey
         delete(namespace, name, expected_uid=expected_uid)
         deleted["metadata"]["resourceVersion"] = "deleted"
         informer._handle_event({"type": "DELETED", "object": deleted})
+        if recreate:
+            replacement = deepcopy(deleted)
+            replacement["metadata"].update(uid="new", resourceVersion="new-rv")
+            fake.crs[(namespace, name)] = replacement
+            informer._handle_event({"type": "ADDED", "object": replacement})
 
     monkeypatch.setattr(service._fastpath, "delete_sandbox", delete_with_early_watch)
     assert client.delete(url).status_code == 204
     lists_before = api.list_namespaced_custom_object.call_count
-    assert client.get("/v1/sandboxes").json()["items"] == []
-    assert FastSandboxInventory(service.cr_reader).snapshot("ns-1") == []
+    if recreate:
+        gets_before = api.get_namespaced_custom_object.call_count
+        assert service.cr_reader.get("ns-1", sandbox_id)["metadata"]["uid"] == "new"
+        assert api.get_namespaced_custom_object.call_count == gets_before
+    expected_ids = [sandbox_id] if recreate else []
+    assert [item["id"] for item in client.get("/v1/sandboxes").json()["items"]] == expected_ids
+    inventory = FastSandboxInventory(service.cr_reader).snapshot("ns-1")
+    assert [item.sandbox_id for item in inventory] == expected_ids
     assert api.list_namespaced_custom_object.call_count == lists_before
     assert sandbox_id not in informer._pending_writes
 
@@ -1499,6 +1521,56 @@ def test_resume_waits_for_status_after_spec_watch_event(persisted_fsb, previous_
     informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
     assert client.get(url).json()["status"]["state"] == "Resuming"
     assert api.get_namespaced_custom_object.call_count == gets_before + 1
+
+
+@pytest.mark.parametrize(
+    "state,reason",
+    [
+        ("Pausing", "ActionBindingInvalid"),
+        ("Paused", "InvalidVolumes"),
+        ("Publishing", "VolumesUnsupported"),
+    ],
+)
+def test_resume_confirm_accepts_only_current_ready_rejections(persisted_fsb, state, reason):
+    client, fake, service, sandbox_id = persisted_fsb
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.post(url + "/pause").status_code == 202
+    informer = service._cr_reader._client._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
+    assert client.post(url + "/resume").status_code == 202
+    resumed = fake.crs[("ns-1", sandbox_id)]
+    generation = resumed["metadata"]["generation"]
+    rejected = deepcopy(resumed)
+    rejected["status"]["runtime"]["state"] = state
+    condition = {
+        "type": "Ready",
+        "status": "False",
+        "reason": reason,
+        "observedGeneration": generation,
+    }
+    rejected["status"]["conditions"] = [condition]
+
+    stale_conditions = (
+        {"observedGeneration": generation - 1},
+        {"reason": "RuntimeCreating"},
+        {"status": "True"},
+        {"type": "Suspended"},
+    )
+    for index, changes in enumerate(stale_conditions):
+        stale = deepcopy(rejected)
+        stale["metadata"]["resourceVersion"] = f"stale-{index}"
+        stale["status"]["conditions"][0].update(changes)
+        informer._handle_event({"type": "MODIFIED", "object": stale})
+        assert informer.list_if_synced() is None
+
+    rejected["metadata"]["resourceVersion"] = "rejected"
+    informer._handle_event({"type": "MODIFIED", "object": rejected})
+    assert informer.get_if_synced(sandbox_id) == rejected
+    assert informer.list_if_synced() == [rejected]
+    informer._handle_event({"type": "MODIFIED", "object": resumed})
+    assert informer.list_if_synced() == [resumed]
 
 
 @pytest.mark.parametrize(

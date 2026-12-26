@@ -50,7 +50,9 @@ def stub_workload_informer(monkeypatch):
         def track_delete(self, name, response):
             return None
 
-        def track_external_write(self, name, *, confirm=None, pre_delete_resource_version=None):
+        def track_external_write(
+            self, name, *, expected_uid=None, confirm=None, pre_delete_resource_version=None
+        ):
             return None
 
         def observe_live_get(self, name, obj, read_write_sequence):

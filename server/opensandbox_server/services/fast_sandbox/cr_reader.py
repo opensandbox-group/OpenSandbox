@@ -279,6 +279,7 @@ class SandboxCRReader:
         namespace: str,
         sandbox_id: str,
         *,
+        expected_uid: Optional[str] = None,
         confirm: Optional[Callable[[dict], bool]] = None,
         pre_delete_resource_version: Optional[str] = None,
     ) -> None:
@@ -290,6 +291,7 @@ class SandboxCRReader:
                     PLURAL,
                     namespace,
                     sandbox_id,
+                    expected_uid=expected_uid,
                     confirm=confirm,
                     pre_delete_resource_version=pre_delete_resource_version,
                 )

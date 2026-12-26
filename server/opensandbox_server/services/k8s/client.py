@@ -375,6 +375,7 @@ class K8sClient:
         namespace: str,
         name: str,
         *,
+        expected_uid: Optional[str] = None,
         confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
         pre_delete_resource_version: Optional[str] = None,
     ) -> None:
@@ -382,7 +383,10 @@ class K8sClient:
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
             informer.track_external_write(
-                name, confirm=confirm, pre_delete_resource_version=pre_delete_resource_version
+                name,
+                expected_uid=expected_uid,
+                confirm=confirm,
+                pre_delete_resource_version=pre_delete_resource_version,
             )
 
     def stop_informers(self) -> None:

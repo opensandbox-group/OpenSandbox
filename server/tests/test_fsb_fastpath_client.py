@@ -1023,12 +1023,14 @@ def test_fsb_create_cancellation_rollback_and_rejection_guard(cancellation_mode:
     pool_snap = PoolSnapshot("default-pool", "ns-1", True, {"cpu": "500m", "memory": "512Mi"}, ())
     service._pool_reader = SimpleNamespace(get_cached=lambda ns, name: pool_snap)  # type: ignore[assignment]
     tracked_deletes: list[tuple[str, str]] = []
-    tracked_writes: list[tuple[str, str]] = []
+    tracked_writes: list[tuple[str, str, str | None]] = []
     service._cr_reader = SimpleNamespace(
         invalidate=lambda ns: None,
         track_write=lambda ns, resp: None,
         track_delete=lambda ns, sid, resp=None: tracked_deletes.append((ns, sid)),
-        track_external_write=lambda ns, sid, *, confirm=None: tracked_writes.append((ns, sid)),
+        track_external_write=lambda ns, sid, *, expected_uid=None, confirm=None: tracked_writes.append(
+            (ns, sid, expected_uid)
+        ),
         close=lambda: None,
     )  # type: ignore[assignment]
     recorded: list[str] = []
@@ -1080,4 +1082,6 @@ def test_fsb_create_cancellation_rollback_and_rejection_guard(cancellation_mode:
 
     asyncio.run(run())
     assert deleted == [("ns-1", created_ids[0])]
+    if stage == "idle_annotation":
+        assert tracked_writes == [("ns-1", created_ids[0], f"uid-{created_ids[0]}")]
     assert ("ns-1", created_ids[0]) in tracked_deletes and recorded == []
