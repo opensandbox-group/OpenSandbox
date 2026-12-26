@@ -25,6 +25,8 @@ interface Health {
      *
      * @param sandboxId Unique identifier of the target sandbox
      * @return true if sandbox is healthy and responsive, false otherwise
+     * @throws com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException if the sandbox
+     * answers 401 or 403. Asking again with the same credentials gets the same answer.
      */
     fun ping(sandboxId: String): Boolean
 }

@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import okhttp3.mockwebserver.MockResponse
@@ -127,6 +128,29 @@ class HealthAdapterTest {
         val healthy = assertTimeoutPreemptively(Duration.ofSeconds(2)) { adapter.ping("sandbox-id") }
 
         assertFalse(healthy)
+    }
+
+    @Test
+    fun `ping throws when execd rejects the credentials`() {
+        provider = provider(stagedWarmup = true)
+        val adapter = adapter(provider)
+
+        listOf(401, 403).forEach { status ->
+            server.enqueue(MockResponse().setResponseCode(status))
+
+            val error = assertThrows<SandboxApiException> { adapter.ping("sandbox-id") }
+
+            assertEquals(status, error.statusCode)
+        }
+    }
+
+    @Test
+    fun `ping reports other client errors as unhealthy`() {
+        provider = provider(stagedWarmup = true)
+        val adapter = adapter(provider)
+        server.enqueue(MockResponse().setResponseCode(404))
+
+        assertFalse(adapter.ping("sandbox-id"))
     }
 
     private fun provider(

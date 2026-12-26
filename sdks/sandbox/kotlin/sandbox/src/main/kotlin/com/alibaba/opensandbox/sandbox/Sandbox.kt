@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
@@ -814,6 +815,7 @@ class Sandbox internal constructor(
      * @param pollingInterval Time between health check attempts
      * @throws InvalidArgumentException if pollingInterval is negative or zero
      * @throws SandboxReadyTimeoutException if health check doesn't pass within timeout
+     * @throws SandboxApiException if the built-in ping is answered with 401 or 403
      * @throws SandboxException if health check fails
      */
     fun checkReady(
@@ -829,8 +831,12 @@ class Sandbox internal constructor(
     }
 
     private fun checkReady(budget: ReadinessBudget) {
-        budget.health("domain=${httpClientProvider.config.getDomain()}, useServerProxy=${httpClientProvider.config.useServerProxy}") {
-            isHealthy()
+        val healthCheck = customHealthCheck
+        budget.health(
+            context = "domain=${httpClientProvider.config.getDomain()}, useServerProxy=${httpClientProvider.config.useServerProxy}",
+            failOnAuthRejection = healthCheck == null,
+        ) {
+            healthCheck?.invoke(this) ?: healthService.ping(id)
         }
     }
 
@@ -849,7 +855,12 @@ class Sandbox internal constructor(
      * @return `true` if execd is reachable and healthy.
      */
     fun ping(): Boolean {
-        return healthService.ping(id)
+        return try {
+            healthService.ping(id)
+        } catch (e: SandboxApiException) {
+            logger.debug("Health check rejected for sandbox {}", id, e)
+            false
+        }
     }
 
     /** Connects to an existing sandbox. */
