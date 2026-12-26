@@ -289,9 +289,11 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	if known && !registered {
 		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
 	}
-	if status, err := s.checkImportSeal(&pp.subjectStateDir, subj, fence); err != nil {
+	marker, status, err := s.checkImportSeal(&pp.subjectStateDir, subj, fence)
+	if err != nil {
 		return status, err
 	}
+	sealed = sealed || marker != nil
 	if fs, fsErr := pp.storeFor(subj); fsErr == nil {
 		if cur, snapErr := fs.Snapshot(); snapErr == nil && cur.Exists() {
 			if curPF, _, decErr := policy.DecodePolicyFile(cur.Data()); decErr == nil &&
@@ -309,22 +311,21 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 			return fs.SaveRaw(payload)
 		},
 		func() error {
+			if !registered || sealed {
+				if err := pp.unsealForImport(subj, marker, s.requirePolicyRecoveryLocked); err != nil {
+					return err
+				}
+			}
 			if !registered {
 				// Before SET_BINDING: registration reloads and validates.
 				s.mu.Lock()
 				delete(s.policies, subj)
 				s.mu.Unlock()
-				return s.policyFiles.unseal(subj)
+				return nil
 			}
-			err := s.installImportedPolicyLocked(subj, fence, pf.Revision, pol, sealed)
+			err := s.installImportedPolicyLocked(subj, fence, pf.Revision, pol)
 			if err != nil && sealed {
-				// The unseal already happened; restore the durable seal so
-				// disk and memory agree the bundle is still the truth (the
-				// commit protocol rolls the file back to the sealed image;
-				// the in-memory entry was never modified).
-				if sealErr := s.policyFiles.seal(subj); sealErr != nil {
-					log.Errorf("subject %s: policy seal marker restore failed after import apply failure: %v", subj, sealErr)
-				}
+				pp.restoreImportSeal(subj, marker, s.requirePolicyRecoveryLocked)
 			}
 			return err
 		},
@@ -348,20 +349,9 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	return http.StatusOK, nil
 }
 
-// installImportedPolicyLocked binds the imported revision into the live
-// per-subject record under the restored fence, replacing any stale record,
-// and unseals it. Ordering inside the commit protocol's apply step: the
-// durable unseal FIRST (a failure here mutates nothing live — the commit
-// protocol rolls the file back and the seal stays), then the state/fence
-// re-read, then enforcement, then the record. Enforcement runs WITHOUT
-// s.mu (it takes the registry write lock); the s.mu suffix is the
-// docstring's "Locked" sense: map mutations under s.mu.
-func (s *fastSandboxPolicyServer) installImportedPolicyLocked(subj subject.Subject, fence subject.Fencing, revision int64, pol *policy.NetworkPolicy, wasSealed bool) error {
-	if wasSealed {
-		if err := s.policyFiles.unseal(subj); err != nil {
-			return err
-		}
-	}
+// After unsealing, revalidate the target and enforce outside s.mu before
+// replacing the live record. A failed apply rolls back the file and seal.
+func (s *fastSandboxPolicyServer) installImportedPolicyLocked(subj subject.Subject, fence subject.Fencing, revision int64, pol *policy.NetworkPolicy) error {
 	state, err := s.policyCommitTarget(subj, fence)
 	if err != nil {
 		return err

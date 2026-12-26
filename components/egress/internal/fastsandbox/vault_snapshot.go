@@ -317,7 +317,8 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if known && !registered {
 		return http.StatusConflict, fmt.Errorf("stale vault import (fence mismatch) for subject %s", subj)
 	}
-	if status, err := s.checkImportSeal(&vp.subjectStateDir, subj, fence); err != nil {
+	marker, status, err := s.checkImportSeal(&vp.subjectStateDir, subj, fence)
+	if err != nil {
 		return status, err
 	}
 
@@ -359,9 +360,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		func() error {
 			if !registered {
 				// Before SET_BINDING: registration reloads and validates.
-				return vp.unseal(subj)
+				return vp.unsealForImport(subj, marker, s.requireVaultRecoveryLocked)
 			}
-			return s.installImportedVault(subj, fence, vf, body, validation, vp)
+			return s.installImportedVault(subj, fence, vf, body, validation, vp, marker)
 		},
 	)
 	if err != nil {
@@ -387,14 +388,14 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 // outside s.mu and swapped atomically under s.mu.Lock so concurrent RLock
 // readers never observe uncommitted credentials and a failed unseal leaves the
 // live in-memory Store untouched when the file rolls back.
-func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence) error {
+func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence, marker []byte) error {
 	store := credentialvault.NewSubjectStore()
 	if err := store.Reload(vf.Revision, credentialvault.CreateRequest(body), validation); err != nil {
 		return err
 	}
 	// Unseal only after the store accepted — a failed apply rolls the file
 	// back and keeps both the seal and the previous in-memory Store intact.
-	if err := vp.unseal(subj); err != nil {
+	if err := vp.unsealForImport(subj, marker, s.requireVaultRecoveryLocked); err != nil {
 		return err
 	}
 	s.mu.Lock()

@@ -43,48 +43,52 @@ type checkpointFence struct {
 
 var errSealConflict = errors.New("checkpoint seal belongs to another export")
 
-// A nil owner means an unsealed source or a legacy marker. Legacy markers
-// may only be released by the existing import or teardown paths.
-func (p *subjectStateDir) readSeal(subj subject.Subject) (owner *checkpointSeal, sealed bool, err error) {
+// Keep the exact marker bytes for import rollback. A legacy marker has no
+// checkpoint owner and may only be released by import or teardown.
+func (p *subjectStateDir) readSeal(subj subject.Subject) (owner *checkpointSeal, marker []byte, err error) {
 	path, err := p.markerFor(subj)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	data, err := readBoundedBundle(path, constants.MaxPolicyBodyBytes, errors.New("checkpoint seal too large"))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, false, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	if string(data) == "sealed" {
-		return nil, true, nil
+		return nil, data, nil
 	}
 	var seal checkpointSeal
 	if json.Unmarshal(data, &seal) != nil || seal.Checkpoint.UID == "" || seal.Checkpoint.Epoch == 0 ||
 		seal.Checkpoint.HandlerInstanceID == "" || seal.Fence.RuntimeInstanceID == "" || seal.Fence.AttachmentID == "" {
-		return nil, true, errors.New("unrecognized checkpoint seal")
+		return nil, nil, errors.New("unrecognized checkpoint seal")
 	}
-	return &seal, true, nil
+	return &seal, data, nil
 }
 
 // An import transfers an incarnation. A replay on the original live source
 // must not release a later pause, even when the file revision is unchanged.
-func (s *fastSandboxPolicyServer) checkImportSeal(p *subjectStateDir, subj subject.Subject, fence subject.Fencing) (int, error) {
+// Only a checkpoint-owned marker needs the durable import rollback path.
+func (s *fastSandboxPolicyServer) checkImportSeal(p *subjectStateDir, subj subject.Subject, fence subject.Fencing) ([]byte, int, error) {
 	s.mu.RLock()
 	guard := s.checkpointFences[subj]
 	s.mu.RUnlock()
 	if guard.vault != nil || guard.policy != nil {
-		return http.StatusServiceUnavailable, errors.New("checkpoint abort is unconfirmed")
+		return nil, http.StatusServiceUnavailable, errors.New("checkpoint abort is unconfirmed")
 	}
-	owner, _, err := p.readSeal(subj)
+	owner, marker, err := p.readSeal(subj)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return nil, http.StatusInternalServerError, err
 	}
-	if owner != nil && owner.Fence == fence {
-		return http.StatusConflict, errSealConflict
+	if owner == nil {
+		return nil, 0, nil
 	}
-	return 0, nil
+	if owner.Fence == fence {
+		return nil, http.StatusConflict, errSealConflict
+	}
+	return marker, 0, nil
 }
 
 // Removing a live binding leaves the subject registered. Only an
@@ -98,11 +102,11 @@ func (s *fastSandboxPolicyServer) unregisteredExport(p *subjectStateDir, subj su
 	_, registered := s.subjFence[subj]
 	stale := registered || s.subjectRebindingLocked(subj) || c.HandlerInstanceID != s.instanceID || c.Epoch > s.checkpointEpoch
 	s.mu.RUnlock()
-	_, sealed, err := p.readSeal(subj)
+	_, marker, err := p.readSeal(subj)
 	if err != nil {
 		return http.StatusServiceUnavailable, err
 	}
-	if stale || sealed {
+	if stale || marker != nil {
 		return http.StatusConflict, errSealConflict
 	}
 	path, err := p.pathFor(subj)
@@ -142,8 +146,8 @@ func (s *fastSandboxPolicyServer) checkExportSeal(p *subjectStateDir, subj subje
 	if c := t.Checkpoint; c != nil && (c.HandlerInstanceID != s.instanceID || c.Epoch < guard.minEpoch || c.Epoch > epoch) {
 		return errSealConflict
 	}
-	owner, sealed, err := p.readSeal(subj)
-	if err != nil || !sealed {
+	owner, marker, err := p.readSeal(subj)
+	if err != nil || marker == nil {
 		return err
 	}
 	if owner == nil && t.Checkpoint == nil {
@@ -159,22 +163,57 @@ func (p *subjectStateDir) writeCheckpointSeal(subj subject.Subject, fence subjec
 	if checkpoint == nil {
 		return p.seal(subj)
 	}
+	data, err := json.Marshal(checkpointSeal{Fence: fence, Checkpoint: *checkpoint})
+	if err != nil {
+		return err
+	}
+	return p.persistCheckpointSeal(subj, data)
+}
+
+func (p *subjectStateDir) persistCheckpointSeal(subj subject.Subject, data []byte) error {
 	path, err := p.markerFor(subj)
 	if err != nil {
 		return err
 	}
-	file, err := policy.NewAtomicPolicyFile(path)
+	file, err := p.newFile(path)
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(checkpointSeal{Fence: fence, Checkpoint: *checkpoint})
-	if err != nil {
-		return err
+	if data == nil {
+		if err := restoreVaultFile(file, policy.NewFileSnapshot(path, nil, false)); err != nil {
+			return errors.New("checkpoint seal removal unconfirmed")
+		}
+		return nil
 	}
 	if state, err := file.SaveRaw(data); err != nil || state != policy.FileCommitted {
 		return fmt.Errorf("checkpoint seal write unconfirmed (%v): %v", state, err)
 	}
 	return nil
+}
+
+// Import rolls back the state file on failure. Restore the matching marker
+// too, even if unlink succeeded but its directory sync was inconclusive.
+func (p *subjectStateDir) unsealForImport(subj subject.Subject, marker []byte, requireRecovery func(string)) error {
+	if marker == nil {
+		return p.unseal(subj)
+	}
+	if err := p.persistCheckpointSeal(subj, nil); err != nil {
+		p.restoreImportSeal(subj, marker, requireRecovery)
+		return err
+	}
+	return nil
+}
+
+func (p *subjectStateDir) restoreImportSeal(subj subject.Subject, marker []byte, requireRecovery func(string)) {
+	var err error
+	if marker == nil {
+		err = p.seal(subj)
+	} else {
+		err = p.persistCheckpointSeal(subj, marker)
+	}
+	if err != nil {
+		requireRecovery("seal restore after failed import was inconclusive")
+	}
 }
 
 func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envelope) (int, error) {
@@ -209,34 +248,26 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 		return http.StatusConflict, errSealConflict
 	}
 
-	owner, exists, err := dir.readSeal(subj)
+	owner, marker, err := dir.readSeal(subj)
 	if err != nil {
 		return http.StatusServiceUnavailable, err
 	}
-	if !exists && *pending != nil {
+	if marker == nil && *pending != nil {
 		owner = *pending
 	}
-	if (exists || sealed || owner != nil) && (owner == nil || owner.Fence != fence || owner.Checkpoint != c) {
+	if (marker != nil || sealed || owner != nil) && (owner == nil || owner.Fence != fence || owner.Checkpoint != c) {
 		return http.StatusConflict, errSealConflict
 	}
 	// Confirm absence even on retry after an uncertain unlink. No bundle
 	// path, revision change or new policy publication participates in abort.
-	path, err := dir.markerFor(subj)
-	if err != nil {
-		return http.StatusBadRequest, err
-	}
-	file, err := dir.newFile(path)
-	if err != nil {
-		return http.StatusServiceUnavailable, err
-	}
-	if state, err := file.Restore(policy.NewFileSnapshot(path, nil, false)); err != nil || state != policy.FileCommitted {
+	if err := dir.persistCheckpointSeal(subj, nil); err != nil {
 		if registered && owner != nil {
 			*pending = owner
 			s.mu.Lock()
 			s.checkpointFences[subj] = guard
 			s.mu.Unlock()
 		}
-		return http.StatusServiceUnavailable, errors.New("checkpoint seal removal unconfirmed")
+		return http.StatusServiceUnavailable, err
 	}
 
 	s.mu.Lock()

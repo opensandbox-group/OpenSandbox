@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/actionhandler"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
 )
@@ -184,4 +185,86 @@ func TestCheckpointExportEpochIsSubjectLocal(t *testing.T) {
 	c.Epoch = next.actionStatusResponse().CheckpointExportEpoch
 	c.HandlerInstanceID = next.instanceID
 	checkpointAction(t, next, "POLICY_EXPORT", filepath.Join(t.TempDir(), "retry"), c, 503)
+}
+
+func TestCheckpointExportImportRestoresPolicyOwner(t *testing.T) {
+	s, reg, nft := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	// A restart can recover a file-less seal before a new attachment imports.
+	subj := subject.FromSandboxUID(testUID)
+	previous := subject.Fencing{RuntimeInstanceID: snapshotResumeR, AttachmentID: snapshotResumeA}
+	c := actionhandler.CheckpointExport{UID: "pause", Epoch: 1, HandlerInstanceID: "previous"}
+	require.NoError(t, s.policyFiles.writeCheckpointSeal(subj, previous, &c))
+	marker, err := s.policyFiles.markerFor(subj)
+	require.NoError(t, err)
+	before, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	// Distinguish restoring the original bytes from re-encoding the owner.
+	before = append(before, '\n')
+	require.NoError(t, os.WriteFile(marker, before, 0o600))
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, 409, doPolicy(t, s, "GET", testUID, "", "").Code)
+
+	path := filepath.Join(t.TempDir(), "policy.json")
+	raw, err := policy.EncodePolicyFile(snapshotResumeR, snapshotResumeA, 5, json.RawMessage(policyAllowAlt()))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
+	request := snapshotBody(t, testUID, testFenceR, testFenceA, "POLICY_IMPORT", path)
+	nft.policyErr = errors.New("nft busy")
+	require.Equal(t, 500, doAction(t, s, request).Code)
+	after, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.Equal(t, 409, doPolicy(t, s, "GET", testUID, "", "").Code)
+	nft.policyErr = nil
+	require.Equal(t, 200, doAction(t, s, request).Code)
+	require.NoFileExists(t, marker)
+	require.Equal(t, 200, doPolicy(t, s, "GET", testUID, "", "").Code)
+}
+
+func TestCheckpointExportImportRequiresConfirmedRemoval(t *testing.T) {
+	for _, kind := range []string{"VAULT", "POLICY"} {
+		t.Run(kind, func(t *testing.T) {
+			s, reg, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+			require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+			path := filepath.Join(t.TempDir(), "bundle.json")
+			c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+			checkpointAction(t, s, kind+"_EXPORT", path, c, 200)
+
+			next, _, _ := fastSandboxTestServer(t)
+			next.SetVaultFiles(s.vaultFiles)
+			next.SetPolicyFiles(s.policyFiles)
+			dir := &next.vaultFiles.subjectStateDir
+			if kind == "POLICY" {
+				dir = &next.policyFiles.subjectStateDir
+			}
+			source := filepath.Join(dir.dir, testUID+".json")
+			marker := source + ".sealed"
+			before, err := os.ReadFile(marker)
+			require.NoError(t, err)
+			original, err := os.ReadFile(source)
+			require.NoError(t, err)
+			open := dir.newFile
+			dir.newFile = func(path string) (vaultFileStore, error) {
+				file, err := open(path)
+				if path == marker {
+					return unconfirmedSealRemoval{file}, err
+				}
+				return file, err
+			}
+			request := snapshotBody(t, testUID, snapshotResumeR, snapshotResumeA, kind+"_IMPORT", path)
+			require.Equal(t, 500, doAction(t, next, request).Code)
+			after, err := os.ReadFile(marker)
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+			data, err := os.ReadFile(source)
+			require.NoError(t, err)
+			require.Equal(t, original, data)
+			dir.newFile = open
+			require.Equal(t, 200, doAction(t, next, request).Code)
+			require.NoFileExists(t, marker)
+		})
+	}
 }
