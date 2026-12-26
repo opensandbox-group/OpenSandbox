@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -34,6 +35,9 @@ from opensandbox_cli.utils import (
     parse_nullable_duration,
     prepare_output,
 )
+
+# The lifecycle API rejects finite sandbox timeouts shorter than this.
+_MIN_SANDBOX_TIMEOUT = timedelta(seconds=60)
 
 
 @click.group("config", invoke_without_command=True)
@@ -176,11 +180,15 @@ def _validated_config_value(key: str, raw: str) -> Any:
     if kind != "duration-or-none":
         raise click.ClickException(f"Unsupported value kind '{kind}' for {key}.")
     try:
-        parse_nullable_duration(raw)
+        duration = parse_nullable_duration(raw)
     except click.BadParameter as exc:
         raise click.ClickException(
             f"Invalid value for {key}: '{raw}'. Use format like 10m, 1h30m, 90s, or 'none'."
         ) from exc
+    if duration is not None and duration < _MIN_SANDBOX_TIMEOUT:
+        raise click.ClickException(
+            f"Invalid value for {key}: '{raw}'. Sandbox timeout must be at least 60s, or 'none'."
+        )
     return raw
 
 
