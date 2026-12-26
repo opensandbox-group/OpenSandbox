@@ -750,4 +750,11 @@ func TestSandboxEntryPointsRejectNegativeReadyTimeoutBeforeAnyRequest(t *testing
 	if got := requests.Load(); got != 0 {
 		t.Errorf("requests = %d, want 0", got)
 	}
+	// The counterpart: with a valid timeout the same entry point does reach the
+	// transport, so the zero above is the rejection and not an unwired client.
+	before := requests.Load()
+	_, _ = ResumeSandbox(context.Background(), config, sb.id, ReadyOptions{Timeout: time.Millisecond})
+	if got := requests.Load() - before; got == 0 {
+		t.Error("a valid timeout sent no request; the entry points do not reach the transport")
+	}
 }
