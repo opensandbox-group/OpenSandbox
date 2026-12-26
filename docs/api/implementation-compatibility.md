@@ -51,4 +51,4 @@ OpenSandbox does not use a single global capability-negotiation endpoint; unsupp
 | **Templates (`/v1/templates`)** | Requires Kubernetes with Fast Sandbox enabled; Docker servers return `501 Not Implemented`. |
 | **Egress policy & Credential Vault** | Requires `[egress]` configuration (`bridge` on Docker, non-pooled or pre-wired Pool on Kubernetes, or Fastlet egress on Fast Sandbox). |
 | **Jupyter code execution (`/code`)** | Requires Jupyter and language kernels installed in the sandbox image (such as the official `code-interpreter` image). |
-| **Isolated sessions (`/v1/isolated`)** | Requires Linux namespace/bubblewrap support inside the sandbox; probe `GET /v1/isolated/capabilities` at runtime (`503 NOT_SUPPORTED` when unavailable). |
+| **Isolated sessions (`/v1/isolated`)** | Requires Linux namespaces and bubblewrap. When isolation is unavailable, `GET /v1/isolated/capabilities` returns `200` with `available: false`, and `POST /v1/isolated/session` returns `503 SERVICE_UNAVAILABLE`. If isolation is available but the requested UID mode or private networking is unsupported, session creation returns `503 NOT_SUPPORTED`. |
