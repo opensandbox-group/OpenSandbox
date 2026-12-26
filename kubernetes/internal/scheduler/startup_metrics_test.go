@@ -48,14 +48,14 @@ func TestStartupMetrics(t *testing.T) {
 	const ip = "192.0.2.1"
 	collector := NewMocktaskStatusCollector(ctl)
 	sch := &defaultTaskScheduler{taskStatusCollector: collector, logger: testLogger}
-	require.NoError(t, sch.recover())
+	require.NoError(t, sch.recover(nil))
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-1"}, Status: corev1.PodStatus{PodIP: ip}}
 	sch.allPods = []*corev1.Pod{pod}
 	// An incomplete result fails recovery even if the collector returns no error.
 	collector.EXPECT().Collect(gomock.Any(), []string{ip}).Return(nil, nil)
-	require.Error(t, sch.recover())
+	require.Error(t, sch.recover(nil))
 	collector.EXPECT().Collect(gomock.Any(), []string{ip}).Return(map[string]*api.Task{ip: nil}, nil)
-	require.NoError(t, sch.recover())
+	require.NoError(t, sch.recover(nil))
 
 	client := NewMocktaskClient(ctl)
 	send := func(node *taskNode) {

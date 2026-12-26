@@ -31,8 +31,13 @@ type TaskScheduler interface {
 	// Tasks whose names are already tracked are silently skipped, making this
 	// safe to call with the full task list during a scale-out reconciliation.
 	AddTasks(tasks []*apis.Task) error
+	// NewBindings returns task name to Pod name for tasks assigned but not yet dispatched.
+	NewBindings() map[string]string
+	Dispatch(taskNames []string)
 }
 
-func NewTaskScheduler(name string, tasks []*apis.Task, pods []*corev1.Pod, resPolicyWhenTaskCompleted sandboxv1alpha1.TaskResourcePolicy, logger logr.Logger) (TaskScheduler, error) {
-	return newTaskScheduler(name, tasks, pods, resPolicyWhenTaskCompleted, logger)
+// NewTaskScheduler builds a scheduler and recovers its state. persisted maps
+// task names to recorded Pod names; non-nil makes new tasks wait for Dispatch.
+func NewTaskScheduler(name string, tasks []*apis.Task, pods []*corev1.Pod, resPolicyWhenTaskCompleted sandboxv1alpha1.TaskResourcePolicy, persisted map[string]string, logger logr.Logger) (TaskScheduler, error) {
+	return newTaskScheduler(name, tasks, pods, resPolicyWhenTaskCompleted, persisted, logger)
 }

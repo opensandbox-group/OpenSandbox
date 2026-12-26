@@ -51,6 +51,18 @@ func (mr *MockTaskSchedulerMockRecorder) AddTasks(tasks interface{}) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddTasks", reflect.TypeOf((*MockTaskScheduler)(nil).AddTasks), tasks)
 }
 
+// Dispatch mocks base method.
+func (m *MockTaskScheduler) Dispatch(taskNames []string) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Dispatch", taskNames)
+}
+
+// Dispatch indicates an expected call of Dispatch.
+func (mr *MockTaskSchedulerMockRecorder) Dispatch(taskNames interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Dispatch", reflect.TypeOf((*MockTaskScheduler)(nil).Dispatch), taskNames)
+}
+
 // ListTask mocks base method.
 func (m *MockTaskScheduler) ListTask() []scheduler.Task {
 	m.ctrl.T.Helper()
@@ -63,6 +75,20 @@ func (m *MockTaskScheduler) ListTask() []scheduler.Task {
 func (mr *MockTaskSchedulerMockRecorder) ListTask() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ListTask", reflect.TypeOf((*MockTaskScheduler)(nil).ListTask))
+}
+
+// NewBindings mocks base method.
+func (m *MockTaskScheduler) NewBindings() map[string]string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "NewBindings")
+	ret0, _ := ret[0].(map[string]string)
+	return ret0
+}
+
+// NewBindings indicates an expected call of NewBindings.
+func (mr *MockTaskSchedulerMockRecorder) NewBindings() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "NewBindings", reflect.TypeOf((*MockTaskScheduler)(nil).NewBindings))
 }
 
 // Schedule mocks base method.

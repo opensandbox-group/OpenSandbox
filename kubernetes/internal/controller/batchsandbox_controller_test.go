@@ -693,6 +693,7 @@ func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
 				tSch: func() taskscheduler.TaskScheduler {
 					mockSche := mock_scheduler.NewMockTaskScheduler(ctrl)
 					mockSche.EXPECT().Schedule().Return(nil).Times(1)
+					mockSche.EXPECT().NewBindings().Return(nil).Times(1)
 					mockTask := mock_scheduler.NewMockTask(ctrl)
 					mockTask.EXPECT().GetState().Return(taskscheduler.SucceedTaskState).Times(1)
 					mockTask.EXPECT().IsResourceReleased().Return(true).Times(1)

@@ -27,12 +27,34 @@ import (
 
 // recover reconstructs the task scheduler state from existing pods and their endpoints
 // This function is used to restore the scheduler state after a restart
-func (sch *defaultTaskScheduler) recover() error {
+func (sch *defaultTaskScheduler) recover(persisted map[string]string) error {
 	if err := sch.recoverTaskNodesStatus(); err != nil {
 		return err
 	}
+	sch.recoverBindingsToDeadPods(persisted)
 	sch.logger.Info("task scheduler recovered", "scheduler", sch.name, "task_nodes", len(sch.taskNodes), "all_pods", len(sch.allPods))
 	return nil
+}
+
+// recoverBindingsToDeadPods fails and releases tasks whose recorded Pod is
+// terminal or gone: no executor can report them, so they would stay Pending.
+func (sch *defaultTaskScheduler) recoverBindingsToDeadPods(persisted map[string]string) {
+	podsByName := make(map[string]*v1.Pod, len(sch.allPods))
+	for _, pod := range sch.allPods {
+		podsByName[pod.Name] = pod
+	}
+	for taskName, podName := range persisted {
+		tNode := sch.taskNodeByNameIndex[taskName]
+		if tNode == nil || tNode.IP != "" {
+			continue // unknown task, or already recovered from its executor
+		}
+		if pod := podsByName[podName]; pod != nil && hasTaskEndpoint(pod) {
+			continue
+		}
+		tNode.PodName = podName
+		sch.releaseMissingPod(tNode)
+		sch.logger.Info("released task bound to a dead pod during recovery", "scheduler", sch.name, "task", taskName, "pod", podName)
+	}
 }
 
 func (sch *defaultTaskScheduler) recoverTaskNodesStatus() (err error) {
