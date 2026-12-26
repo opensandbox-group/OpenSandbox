@@ -19,11 +19,117 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 )
+
+func TestDedicatedCommandOutputDir(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("Unix directory permissions and shell syntax")
+	}
+	tmp, output := t.TempDir(), filepath.Join(t.TempDir(), "private")
+	t.Setenv("TMPDIR", tmp)
+	previous := flag.CommandOutputDir
+	t.Cleanup(func() { flag.CommandOutputDir = previous })
+	flag.CommandOutputDir = output
+	c := NewController("", "")
+
+	// A workload has changed the permissions of the default directory.
+	defaultDir := filepath.Join(tmp, commandOutputDirName)
+	require.NoError(t, os.Mkdir(defaultDir, 0o700))
+	require.NoError(t, os.Chmod(defaultDir, 0o755))
+
+	const command = `printf '%s' "$TMPDIR"; printf err >&2`
+	var stdout, stderr strings.Builder
+	var foregroundID string
+	foregroundReq := &ExecuteCodeRequest{
+		Language: Command,
+		Code:     command,
+		Hooks: ExecuteResultHook{
+			OnExecuteInit:   func(session string) { foregroundID = session },
+			OnExecuteStdout: func(text string) { stdout.WriteString(text) },
+			OnExecuteStderr: func(text string) { stderr.WriteString(text) },
+		},
+	}
+	foregroundReq.SetDefaultHooks()
+	require.NoError(t, c.Execute(foregroundReq))
+	require.NotEmpty(t, foregroundID)
+	require.Equal(t, tmp, stdout.String())
+	require.Equal(t, "err", stderr.String())
+	require.NoFileExists(t, filepath.Join(output, foregroundID+".stdout"))
+	require.NoFileExists(t, filepath.Join(output, foregroundID+".stderr"))
+
+	var backgroundID string
+	backgroundReq := &ExecuteCodeRequest{
+		Language: BackgroundCommand,
+		Code:     command,
+		Hooks: ExecuteResultHook{
+			OnExecuteInit: func(session string) { backgroundID = session },
+		},
+	}
+	backgroundReq.SetDefaultHooks()
+	require.NoError(t, c.Execute(backgroundReq))
+	require.NotEmpty(t, backgroundID)
+	require.Eventually(t, func() bool {
+		status, err := c.GetCommandStatus(backgroundID)
+		return err == nil && !status.Running
+	}, 5*time.Second, 10*time.Millisecond)
+	logPath := filepath.Join(output, backgroundID+".output")
+	require.FileExists(t, logPath)
+	data, cursor, err := c.SeekBackgroundCommandOutput(backgroundID, 0)
+	require.NoError(t, err)
+	require.Equal(t, tmp+"err", string(data))
+	require.Equal(t, int64(len(data)), cursor)
+	c.cleanupFinishedCommands(time.Now().Add(time.Minute))
+	require.NoFileExists(t, logPath)
+
+	require.NoError(t, os.Chmod(output, 0o755))
+	_, err = c.combinedOutputDescriptor("unsafe")
+	require.ErrorContains(t, err, "unsafe permissions")
+}
+
+func TestCommandOutputCleanupByDirectory(t *testing.T) {
+	tmp, dedicated := t.TempDir(), filepath.Join(t.TempDir(), "private")
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	for _, tc := range []struct {
+		name, outputDir string
+		sweepLegacy     bool
+	}{
+		{name: "unset", sweepLegacy: true},
+		{name: "explicit default", outputDir: filepath.Join(tmp, commandOutputDirName), sweepLegacy: true},
+		{name: "dedicated", outputDir: dedicated, sweepLegacy: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewController("", "")
+			c.outputDir = tc.outputDir
+			require.NoError(t, ensurePrivateCommandOutputDir(c.commandOutputDir()))
+			name := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.output"
+			legacy := filepath.Join(tmp, name)
+			private := filepath.Join(c.commandOutputDir(), name)
+			now := time.Now()
+			old := now.Add(-commandOutputRetention - time.Minute)
+			for _, path := range []string{legacy, private} {
+				require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+				require.NoError(t, os.Chtimes(path, old, old))
+			}
+
+			c.cleanupOrphanedCommandOutputs(now)
+			require.NoFileExists(t, private)
+			if tc.sweepLegacy {
+				require.NoFileExists(t, legacy)
+			} else {
+				require.FileExists(t, legacy)
+			}
+		})
+	}
+}
 
 func TestRunCommandRemovesForegroundOutputFiles(t *testing.T) {
 	if goruntime.GOOS == "windows" {

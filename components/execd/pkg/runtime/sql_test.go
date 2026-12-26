@@ -236,6 +236,16 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
 		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
 		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "SELECT*FROM users", wantColumns: []string{"name"}},
+		{code: "SELECT(name)FROM users", wantColumns: []string{"name"}},
+		{code: "select`name` from users", wantColumns: []string{"name"}},
+		{code: "SELECT'alice'", wantColumns: []string{"name"}},
+		{code: "SELECT@@version", wantColumns: []string{"name"}},
+		{code: "SELECT-1", wantColumns: []string{"name"}},
+		{code: "/* report */SELECT*FROM users", wantColumns: []string{"name"}},
+		{code: "(SELECT name FROM users)", wantColumns: []string{"name"}},
+		{code: "( /* report */ (SELECT name FROM users) UNION (TABLE users))", wantColumns: []string{"name"}},
+		{code: "UPDATE`users` SET name = 'bob'", wantColumns: []string{"affected_rows"}},
 		{code: "SHOW TABLES", wantColumns: []string{"name"}},
 		{code: "describe users", wantColumns: []string{"name"}},
 		{code: "DESC users", wantColumns: []string{"name"}},
@@ -288,4 +298,11 @@ func TestReturnsRowsMySQLWhitespaceAndExecutableComments(t *testing.T) {
 	require.False(t, returnsRows("/*!40101 SELECT name FROM users */"))
 	require.False(t, returnsRows("\u00a0SELECT name FROM users"))
 	require.False(t, returnsRows("SELECT\u2028name FROM users"))
+}
+
+func TestReturnsRowsKeywordEndsWithTheIdentifier(t *testing.T) {
+	// These are identifiers that only start like a keyword.
+	for _, query := range []string{"SELECT1", "SELECT_name FROM users", "SELECT$x", "SELECTé", "SHOWS TABLES"} {
+		require.False(t, returnsRows(query), query)
+	}
 }

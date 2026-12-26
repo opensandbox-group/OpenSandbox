@@ -83,15 +83,22 @@ class CreateSandboxRequest:
                 `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
                 capability or captured runtime env metadata when enabled returns 400;
                 legacy snapshots must be captured again before opting in.
+                On fast-sandbox restores, `volumes` (`Volume.pvc` on volume-enabled
+                Firecracker pools) is accepted for `rootfsOnly` snapshots and
+                rejected with 400 for `full` snapshots.
             template_id (str | Unset): fast-sandbox microVM template to create the sandbox from; on the
                 `kubernetes` runtime this routes the create to the fast-sandbox catalog.
                 Mutually exclusive with `image` and `snapshotId`; in template mode
                 the workload shape is fixed by the template's golden image, so
                 `entrypoint`, `resourceLimits`, `resourceRequests`,
-                `platform`, `secureAccess` and
+                `platform`, and
                 lifecycle hooks are rejected (400), and `timeout` is required.
+                `secureAccess` is accepted when ingress gateway mode and
+                `[ingress.secure_access]` signing keys are configured.
                 `volumes` is accepted where the target backend supports it
-                (`Volume.pvc` on volume-enabled Firecracker pools; `host` and
+                (`Volume.pvc` on volume-enabled Firecracker pools using templates
+                built with VirtIO-PCI support, provided `mountPath` does not overlap
+                an active process working directory in the golden image; `host` and
                 `ossfs` remain rejected with 400).
                 Near-end `runtime-init` is opt-in via
                 `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
@@ -207,8 +214,10 @@ class CreateSandboxRequest:
                 is strongly recommended; default-allow remains temporarily supported for
                 backward compatibility and emits a security warning.
             secure_access (bool | Unset): Opts the sandbox into secured access for endpoint access.
-                This is currently supported only for Kubernetes sandboxes exposed
-                through ingress gateway mode. When enabled, the server provisions
+                Supported for Kubernetes pod sandboxes and Fast Sandbox (`fsb-`)
+                sandboxes (image, template, and snapshot creates) exposed through
+                ingress gateway mode (Fast Sandbox also requires `[ingress.secure_access]`
+                signing keys). When enabled, the server provisions
                 the required request headers and returns them with
                 endpoint responses. Clients must include those endpoint headers when
                 calling the sandbox. When omitted or false, endpoints remain
@@ -218,7 +227,10 @@ class CreateSandboxRequest:
             volumes (list[Volume] | Unset): Storage mounts for the sandbox. Each volume entry specifies a named backend-
                 specific
                 storage source and common mount settings. Exactly one backend type must be specified
-                per volume entry.
+                per volume entry. On fast-sandbox (`templateId` and `rootfsOnly` `snapshotId` creates),
+                up to 8 unique `Volume.pvc` claims (`claimName`) may be attached per sandbox (multiple
+                `subPath` mounts of the same `claimName` share a single drive); `host` and `ossfs` are
+                rejected with 400.
             extensions (CreateSandboxRequestExtensions | Unset): Opaque container for provider-specific or transient
                 parameters not supported by the core API.
 

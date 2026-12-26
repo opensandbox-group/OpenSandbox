@@ -62,15 +62,16 @@ type IngressAccessInput struct {
 	RequestedAccessToken      string
 	ExpiresB36                string
 	Signature                 string
+	PreVerifiedSignedRoute    bool
 	SandboxID                 string
 	Port                      int
 	Verifier                  *Verifier
 }
 
 // CheckIngressSecureAccess enforces secure access: if OpenSandbox-Secure-Access
-// is present, compare to the annotation token (constant-time) and 401 on
-// mismatch (no route-signature fallback). If absent, verify route
-// signature+expiry.
+// is present, compare to the expected token (constant-time) and 401 on
+// mismatch (no route-signature fallback). If absent, accept a pre-verified
+// signed route scope (f2.) or verify route signature+expiry.
 func CheckIngressSecureAccess(in IngressAccessInput) error {
 	if !in.Secure {
 		return nil
@@ -82,6 +83,9 @@ func CheckIngressSecureAccess(in IngressAccessInput) error {
 			return nil
 		}
 		return ErrSecureHeaderMismatch
+	}
+	if in.PreVerifiedSignedRoute {
+		return nil
 	}
 	if in.Signature != "" && strings.TrimSpace(in.ExpiresB36) != "" {
 		if in.Verifier == nil || !in.Verifier.Enabled() {

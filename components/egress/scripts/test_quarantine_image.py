@@ -82,7 +82,10 @@ print(json.dumps(out))
 
 
 ENTRYPOINT = [SUPERVISOR, "--pre-start=/opt/opensandbox-egress/cleanup.sh",
-              "--name=egress", "--grace-period=20s", "--", EGRESS]
+              "--name=egress", "--grace-period=20s",
+              "--no-retry-exit-codes=78",
+              "--failure-marker=/opt/opensandbox/state/egress.failed",
+              "--", EGRESS]
 
 WORKLOAD = r'''
 import json, os, pathlib, socket, threading, uuid

@@ -211,18 +211,35 @@ func (denyAllPolicy) WakeAllowed(context.Context, string, string) bool { return 
 // ErrBudgetExhausted / ErrParkingLotFull -> 503 + Retry-After, else the
 // usual not-ready handling.
 func (w *Waker) Wake(ctx context.Context, target sandbox.EndpointTarget) (err error) {
-	probe, joined, err := w.joinConverging(ctx, target)
+	return w.WakeWithAuth(ctx, target, nil)
+}
+
+// WakeWithAuth probes the target sandbox, runs an optional authorization check
+// on the probe before waiting or resuming, and parks the caller when paused.
+func (w *Waker) WakeWithAuth(ctx context.Context, target sandbox.EndpointTarget, authorize func(sandbox.SandboxProbe) error) (err error) {
+	probe, joined, err := w.joinConverging(ctx, target, authorize)
 	if !joined {
 		probe, err = w.lifecycle.ProbeSandbox(ctx, target)
-		if err == nil && probe.Phase == sandbox.SandboxPhaseConverging {
-			probe, _, err = w.waitConverging(ctx, target, probe, false)
-		}
 	}
 	if err != nil {
 		if errors.Is(err, sandbox.ErrSandboxNotReady) {
 			return &notWakeableError{err: err}
 		}
 		return err
+	}
+	if !joined && authorize != nil {
+		if authErr := authorize(probe); authErr != nil {
+			return authErr
+		}
+	}
+	if !joined && probe.Phase == sandbox.SandboxPhaseConverging {
+		probe, _, err = w.waitConverging(ctx, target, probe, false)
+		if err != nil {
+			if errors.Is(err, sandbox.ErrSandboxNotReady) {
+				return &notWakeableError{err: err}
+			}
+			return err
+		}
 	}
 	switch probe.Phase {
 	case sandbox.SandboxPhaseReady:
@@ -358,21 +375,34 @@ func (e *notWakeableError) Unwrap() error        { return e.err }
 func (e *notWakeableError) Is(target error) bool { return target == ErrSandboxNotWakeable }
 
 type convergeCall struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	closed  bool
-	probe   sandbox.SandboxProbe
-	err     error
+	done         chan struct{}
+	cancel       context.CancelFunc
+	waiters      int
+	closed       bool
+	initialProbe sandbox.SandboxProbe
+	probe        sandbox.SandboxProbe
+	err          error
 }
 
-func (w *Waker) joinConverging(ctx context.Context, target sandbox.EndpointTarget) (sandbox.SandboxProbe, bool, error) {
+func (w *Waker) joinConverging(ctx context.Context, target sandbox.EndpointTarget, authorize func(sandbox.SandboxProbe) error) (sandbox.SandboxProbe, bool, error) {
 	key := flightKey{namespace: target.Namespace, sandboxID: target.SandboxID}
 	w.convergeMu.Lock()
-	active := w.converging[key] != nil && !w.converging[key].closed
+	call := w.converging[key]
+	active := call != nil && !call.closed
+	var initial sandbox.SandboxProbe
+	if active {
+		initial = call.initialProbe
+	}
 	w.convergeMu.Unlock()
 	if !active {
 		return sandbox.SandboxProbe{}, false, nil
+	}
+	// Authorize against the flight's initial probe before acquiring a parkingLot
+	// slot so unauthenticated request floods cannot exhaust ParkMax.
+	if authorize != nil {
+		if authErr := authorize(initial); authErr != nil {
+			return sandbox.SandboxProbe{}, true, authErr
+		}
 	}
 	return w.waitConverging(ctx, target, sandbox.SandboxProbe{}, true)
 }
@@ -400,7 +430,7 @@ func (w *Waker) waitConverging(ctx context.Context, target sandbox.EndpointTarge
 	} else {
 		traceCtx := oteltrace.ContextWithSpanContext(context.Background(), oteltrace.SpanContextFromContext(ctx))
 		pollCtx, cancel := context.WithTimeout(traceCtx, min(w.cfg.ParkBudget, DefaultConvergeBudget))
-		call = &convergeCall{done: make(chan struct{}), cancel: cancel, waiters: 1, probe: initial}
+		call = &convergeCall{done: make(chan struct{}), cancel: cancel, waiters: 1, initialProbe: initial, probe: initial}
 		w.converging[key] = call
 		w.convergeMu.Unlock()
 		go w.pollConverging(pollCtx, key, target, call)

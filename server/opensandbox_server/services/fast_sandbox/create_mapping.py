@@ -35,7 +35,13 @@ from typing import Optional
 
 from opensandbox_server.api.schema import CreateSandboxRequest
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_RUNTIME_INIT_KEY
-from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.constants import (
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+    SandboxErrorCodes,
+)
+from opensandbox_server.services.fast_sandbox.endpoint import (
+    format_secure_access_annotation,
+)
 from opensandbox_server.services.fast_sandbox.network_policy import normalized_policy
 from opensandbox_server.services.fast_sandbox.generated import (
     fastpath_pb2 as pb2,
@@ -133,6 +139,7 @@ def map_create_request(
     snapshot_limits: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
     execd_access_token_verifier: Optional[str] = None,
+    secure_access_key_id: Optional[str] = None,
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
@@ -210,6 +217,11 @@ def map_create_request(
 
     if request.env and not request.snapshot_id:
         for key, value in request.env.items():
+            if key.strip().upper() == "EXECD_ACCESS_TOKEN":
+                raise UnsupportedFieldError(
+                    "env",
+                    f"environment variable {key!r} is reserved by execd",
+                )
             if value is None:
                 raise UnsupportedFieldError(
                     "env",
@@ -217,6 +229,19 @@ def map_create_request(
                     "(FastPath v2 uses map<string,string>)",
                 )
             create.envs[key] = value
+
+    if not request.snapshot_id and execd_access_token_verifier:
+        create.envs["EXECD_ACCESS_TOKEN"] = execd_access_token_verifier
+
+    if request.secure_access:
+        if not secure_access_key_id:
+            raise UnsupportedFieldError(
+                "secureAccess",
+                "secureAccess requires ingress gateway mode with ingress.secure_access signing keys configured",
+            )
+        create.annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] = (
+            format_secure_access_annotation(secure_access_key_id)
+        )
 
     if request.metadata:
         create.metadata.update(request.metadata)
@@ -305,6 +330,7 @@ def map_template_create_request(
     template_machine: Optional[dict] = None,
     pool_is_resource_aware: bool = False,
     execd_access_token_verifier: Optional[str] = None,
+    secure_access_key_id: Optional[str] = None,
     pool_runtime: str = "",
     pool_volumes_enabled: bool = False,
     volume_default_size: str = "1Gi",
@@ -343,6 +369,16 @@ def map_template_create_request(
 
     if request.metadata:
         create.metadata.update(request.metadata)
+
+    if request.secure_access:
+        if not secure_access_key_id:
+            raise UnsupportedFieldError(
+                "secureAccess",
+                "secureAccess requires ingress gateway mode with ingress.secure_access signing keys configured",
+            )
+        create.annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] = (
+            format_secure_access_annotation(secure_access_key_id)
+        )
 
     # Same registration rule as map_create_request: every fast-sandbox sandbox gets
     # an egress subject at create.
@@ -869,11 +905,6 @@ def _reject_unsupported_fields(request: CreateSandboxRequest) -> None:
     # credentialProxy is accepted and ignored at create time (OSEP-0022):
     # the vault is not carried at create — it is set after creation through
     # the server vault API over the FastPath handler relay.
-    if request.secure_access:
-        raise UnsupportedFieldError(
-            "secureAccess",
-            "secure access on fsb is deferred to phase 1b; not supported in phase 1a",
-        )
     for key in request.extensions or {}:
         if key not in SUPPORTED_EXTENSION_KEYS:
             raise UnsupportedFieldError(

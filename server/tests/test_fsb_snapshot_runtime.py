@@ -486,6 +486,138 @@ def test_invalid_action_bindings_fail_before_snapshot_rpc(bindings) -> None:
     assert fastpath.create_requests == []
 
 
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+def test_create_captures_spec_envs_execd_access_token_without_replaying_startup_envs(mode) -> None:
+    runtime, fastpath, k8s = _runtime()
+    source = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "APP_MODE", "value": "prod"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:secret-verifier-digest"},
+        ],
+    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, mode=mode)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {}
+    serialized = json.dumps(asdict(status)) + str(fastpath.create_requests[0])
+    assert "EXECD_ACCESS_TOKEN" not in serialized
+    assert "secret-verifier-digest" not in serialized
+
+
+def test_create_preserves_runtime_init_envs_and_spec_execd_auth() -> None:
+    runtime, _fastpath, k8s = _runtime()
+    source = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "SPEC_ONLY", "value": "yes"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:spec-verifier"},
+        ],
+        actionBindings=[
+            {
+                "handler": "runtime-init",
+                "input": json.dumps({"envs": {"INIT_ONLY": "1"}}),
+            }
+        ],
+    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {"INIT_ONLY": "1"}
+
+
+@pytest.mark.parametrize(
+    "envs",
+    [
+        None,
+        {},
+        "invalid",
+        ["not-a-dict"],
+        [{}],
+        [{"name": "", "value": "x"}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": 123}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": None}],
+        [{"name": "EXECD_ACCESS_TOKEN", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}],
+    ],
+)
+def test_invalid_spec_envs_fail_before_snapshot_rpc(envs) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["envs"] = envs
+
+    assert runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID).state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
+
+
+def test_snapshot_of_image_secure_access_sandbox_with_startup_envs_restores_with_runtime_init() -> None:
+    from opensandbox_server.api.schema import ImageSpec
+    from opensandbox_server.services.fast_sandbox.create_mapping import (
+        UnsupportedFieldError,
+        map_create_request,
+    )
+
+    runtime, _fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "APP", "value": "1"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:source-verifier"},
+        ],
+    )
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {}
+
+    restore_without_init = CreateSandboxRequest.model_validate(
+        {"snapshotId": SNAPSHOT_ID, "timeout": 600, "entrypoint": ["/bin/sh"]}
+    )
+    restore_without_init.image = ImageSpec(uri="snapshot-image")
+    restore_without_init._resolved_snapshot_runtime_envs = status.runtime_envs
+    restore_without_init._resolved_snapshot_execd_auth_enabled = status.execd_auth_enabled
+    with pytest.raises(UnsupportedFieldError, match="rebind execd credentials"):
+        map_create_request(
+            restore_without_init,
+            sandbox_id="fsb-restored-1",
+            namespace="default",
+            fastpath_resource_pool="default-pool",
+        )
+
+    restore_with_init = CreateSandboxRequest.model_validate(
+        {
+            "snapshotId": SNAPSHOT_ID,
+            "timeout": 600,
+            "entrypoint": ["/bin/sh"],
+            "env": {"EXTRA": "2"},
+            "extensions": {"bootstrap.execd.runtime-init": "enable"},
+        }
+    )
+    restore_with_init.image = ImageSpec(uri="snapshot-image")
+    restore_with_init._resolved_snapshot_runtime_envs = status.runtime_envs
+    restore_with_init._resolved_snapshot_execd_auth_enabled = status.execd_auth_enabled
+    mapped = map_create_request(
+        restore_with_init,
+        sandbox_id="fsb-restored-2",
+        namespace="default",
+        fastpath_resource_pool="default-pool",
+        execd_access_token_verifier="sha256:v1:fresh-verifier",
+    )
+    runtime_init = next(b for b in mapped.action_bindings if b.handler == "runtime-init")
+    payload = json.loads(runtime_init.input)
+    assert payload["envs"] == {"EXTRA": "2"}
+    assert payload["accessTokenVerifier"] == "sha256:v1:fresh-verifier"
+    assert "source-verifier" not in runtime_init.input
+    assert "EXECD_ENVS" not in runtime_init.input
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("snapshot_request", "live_read_error"),

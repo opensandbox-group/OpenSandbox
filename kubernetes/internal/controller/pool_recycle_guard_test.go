@@ -273,7 +273,7 @@ func TestPoolRecycleGuardMixedOwnedAndOrphanPods(t *testing.T) {
 	r := newRecycleGuardTestReconciler(pool, sandbox, orphanPod, ownedPod)
 	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{orphanPod, ownedPod}, map[string][]string{
 		sandbox.Name: {orphanPod.Name, ownedPod.Name},
-	})
+	}, nil)
 	require.NoError(t, err)
 	assert.False(t, outcome.deferred)
 	assert.ElementsMatch(t, []string{orphanPod.Name, ownedPod.Name}, outcome.succeeded[sandbox.Name])
@@ -293,7 +293,7 @@ func TestPoolRecycleGuardFailsClosedOnCorruptAllocStatus(t *testing.T) {
 	sandbox.Annotations = map[string]string{annoAllocStatusKey: "{not-json"}
 
 	r := newRecycleGuardTestReconciler(pool, sandbox, pod)
-	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{sandbox.Name: {pod.Name}})
+	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{sandbox.Name: {pod.Name}}, nil)
 	require.Error(t, err)
 	assert.Empty(t, outcome.succeeded)
 }

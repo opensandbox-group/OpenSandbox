@@ -163,6 +163,49 @@ class SandboxTemplateLaunchTest {
             Sandbox.TemplateLauncher::class.java,
             Sandbox.TemplateLauncher::class.java.getMethod("env", Map::class.java).returnType,
         )
+        assertEquals(
+            Sandbox.TemplateLauncher::class.java,
+            Sandbox.TemplateLauncher::class.java.getMethod("secureAccess", Boolean::class.javaPrimitiveType).returnType,
+        )
+    }
+
+    @Test
+    fun `fromTemplate forwards secureAccess`() {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(
+                MockResponse()
+                    .setBody("""{"id":"fsb-sec","status":{"state":"Pending"},"createdAt":"2026-09-17T10:00:00Z","entrypoint":[]}""")
+                    .setResponseCode(201),
+            )
+            server.enqueue(
+                MockResponse()
+                    .setHeader(SandboxOrigin.HEADER_NAME, SandboxOrigin.TEMPLATE)
+                    .setBody("""{"endpoint":"localhost:${server.port}","headers":{}}"""),
+            )
+
+            val config =
+                ConnectionConfig
+                    .builder()
+                    .domain(server.url("/").toString())
+                    .disableMetrics()
+                    .build()
+            val sandbox =
+                Sandbox
+                    .fromTemplate()
+                    .templateId("tpl_1")
+                    .timeout(Duration.ofMinutes(5))
+                    .secureAccess()
+                    .connectionConfig(config)
+                    .skipHealthCheck()
+                    .create()
+
+            val createRequest = server.takeRequest()
+            val payload = Json.parseToJsonElement(createRequest.body.readUtf8()).jsonObject
+            assertEquals("tpl_1", payload["templateId"]!!.jsonPrimitive.content)
+            assertEquals("true", payload["secureAccess"]!!.jsonPrimitive.content)
+            sandbox.close()
+        }
     }
 
     @Test

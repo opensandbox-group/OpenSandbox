@@ -702,10 +702,7 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	}
 
 	// A run whose context ended while it waited for an earlier run must not
-	// start: its code would run after the caller saw it fail. Skipping it
-	// also keeps its cancellation SIGINT away from a fresh shell that has not
-	// read the INT trap yet; a cancellation after this check can still race
-	// the trap.
+	// start: its code would run after the caller saw it fail.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -731,8 +728,8 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	// A fresh marker separates wrapper completion from ordinary output; it is not an authentication boundary.
 	runMarker := fmt.Sprintf("%s_%s", isolatedRunEndMarkerPrefix, uuid.New().String())
 
-	// trap : INT makes the cancellation SIGINT kill the running command, not
-	// the persistent shell. Envs runs are subshell-wrapped so an interrupt
+	// The trap is set again for every run because an earlier run's code may
+	// have changed it. Envs runs are subshell-wrapped so an interrupt
 	// aborts the whole script; no-envs runs stay in the main shell to keep
 	// cross-run exports working. The code runs through eval, which parses
 	// and runs it one command at a time like top-level input, with stdin on
@@ -741,7 +738,7 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	// reaches the builtin even if an earlier run left a function or alias
 	// named eval.
 	var script strings.Builder
-	script.WriteString("trap : INT\n")
+	script.WriteString(interruptTrapScript)
 	if len(envs) > 0 {
 		script.WriteString("(\n")
 		for k, v := range envs {

@@ -406,6 +406,26 @@ class TemplatesAdapterTest {
     }
 
     @Test
+    fun `createSandboxFromTemplate forwards secureAccess`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setBody("""{"id":"fsb-sec","status":{"state":"Pending"},"createdAt":"2026-09-17T10:00:00Z","entrypoint":[]}""")
+                .setResponseCode(201),
+        )
+
+        sandboxesAdapter.createSandboxFromTemplate(
+            templateId = "tpl_1",
+            timeout = Duration.ofSeconds(300),
+            secureAccess = true,
+        )
+
+        val recorded = mockWebServer.takeRequest()
+        val payload = Json.parseToJsonElement(recorded.body.readUtf8()).jsonObject
+        assertEquals("tpl_1", payload["templateId"]!!.jsonPrimitive.content)
+        assertEquals("true", payload["secureAccess"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun `default interface template operations should be unsupported`() {
         // A bare Sandboxes implementation that does not override the template
         // operations must keep compiling: the interface defaults throw instead.

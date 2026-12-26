@@ -313,6 +313,37 @@ trust_mitm_ca() {
 	return 0
 }
 
+# Pre-seed the merged CA path with clean system/certifi roots when mitm CA wait
+# timed out or aborted on egress failure, so REQUESTS_CA_BUNDLE/SSL_CERT_FILE
+# never point at a missing (or stale) file while watch_mitm_ca awaits recovery.
+_seed_merged_ca_from_system() {
+	_merged_dst="$1"
+	_certifi_ca=""
+	if command -v python3 >/dev/null 2>&1; then
+		_certifi_ca="$(python3 -c 'import certifi; print(certifi.where())' 2>/dev/null)" || _certifi_ca=""
+	elif command -v python >/dev/null 2>&1; then
+		_certifi_ca="$(python -c 'import certifi; print(certifi.where())' 2>/dev/null)" || _certifi_ca=""
+	fi
+
+	for _candidate in \
+		"$_certifi_ca" \
+		/etc/ssl/certs/ca-certificates.crt \
+		/etc/pki/tls/certs/ca-bundle.crt \
+		/etc/ssl/cert.pem \
+		/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do
+		if [ -n "$_candidate" ] && [ -f "$_candidate" ] && [ -s "$_candidate" ]; then
+			mkdir -p "$(dirname "$_merged_dst")" 2>/dev/null || true
+			_seed_tmp="$_merged_dst.tmp.$$"
+			if cat "$_candidate" > "$_seed_tmp" 2>/dev/null && mv "$_seed_tmp" "$_merged_dst" 2>/dev/null; then
+				OPENSANDBOX_MERGED_CA="$_merged_dst"
+				return 0
+			fi
+			rm -f "$_seed_tmp" 2>/dev/null || true
+		fi
+	done
+	return 1
+}
+
 _mitm_ca_nss_directory() {
 	# Chromium 146+ prefers an existing legacy directory. Creating one beside an
 	# existing XDG database would hide that database from the browser. Keep legacy
@@ -688,21 +719,73 @@ _mitm_ca_already_installed() {
 # undergo sidecar purge/re-export). An egress starting later than the window
 # can still win the race; watch_mitm_ca heals that. Tunables:
 # MITM_CA_WAIT_TIMEOUT (300s), MITM_CA_STABILIZE_WINDOW (15s),
-# MITM_CA_POLL_INTERVAL (0.5s). Sets MITM_CA_WAIT_SECONDS; 1 on timeout.
+# MITM_CA_POLL_INTERVAL (0.5s). Sets MITM_CA_WAIT_SECONDS and
+# MITM_CA_EGRESS_FAILED_REASON; returns 1 on timeout or 2 when egress publishes
+# a terminal failure marker.
 wait_for_trustworthy_mitm_ca() {
 	ca="$1"
 	_wait_timeout="${MITM_CA_WAIT_TIMEOUT:-300}"
 	_stabilize="${MITM_CA_STABILIZE_WINDOW:-15}"
 	_poll="${MITM_CA_POLL_INTERVAL:-0.5}"
+	_progress_interval=30
+	case "$ca" in
+	*/*)
+		_ca_dir="${ca%/*}"
+		[ -n "$_ca_dir" ] || _ca_dir="/"
+		;;
+	*) _ca_dir="." ;;
+	esac
+	_fail_marker="$_ca_dir/state/egress.failed"
 	_start="$(date +%s)"
 	_deadline=$((_start + _wait_timeout))
+	_next_progress=$((_start + _progress_interval))
 	MITM_CA_WAIT_SECONDS=0
+	MITM_CA_EGRESS_FAILED_REASON=""
+
+	echo "waiting for egress mitm CA at $ca (timeout=${_wait_timeout}s)..."
 
 	_purge_seen=""
 	_wait_baseline_fp=""
+	_fail_purge_seen=""
+	_fail_baseline_fp=""
 	while :; do
 		_now="$(date +%s)"
+		if [ -n "$_fail_marker" ] && [ -f "$_fail_marker" ] && [ -s "$_fail_marker" ]; then
+			_fail_ready=""
+			if [ "$_stabilize" -le 0 ] 2>/dev/null; then
+				_fail_ready=1
+			else
+				_fail_fp="$(_ca_fingerprint "$_fail_marker")"
+				[ -n "$_fail_fp" ] || _fail_fp="<unfingerprintable>"
+				if [ -n "$_fail_purge_seen" ]; then
+					# Appeared after being seen absent: current generation failure
+					_fail_ready=1
+				elif [ -z "$_fail_baseline_fp" ]; then
+					# Pre-existing on a reused volume: give a starting replacement
+					# egress the stabilization window to purge the stale marker.
+					_fail_baseline_fp="$_fail_fp"
+					_fail_since="$_now"
+				elif [ "$_fail_fp" != "$_fail_baseline_fp" ]; then
+					# Replaced in place with a new error: current generation failure
+					_fail_ready=1
+				elif [ $((_now - _fail_since)) -ge "$_stabilize" ]; then
+					# Unchanged for the full window: no replacement purged it
+					_fail_ready=1
+				fi
+			fi
+			if [ -n "$_fail_ready" ]; then
+				MITM_CA_EGRESS_FAILED_REASON="$(head -c 1024 "$_fail_marker" 2>/dev/null | tr '\r\n' '  ' | sed -e 's/[[:space:]][[:space:]]*/ /g' -e 's/^ //' -e 's/ $//')"
+				[ -n "$MITM_CA_EGRESS_FAILED_REASON" ] || MITM_CA_EGRESS_FAILED_REASON="unknown egress error"
+				MITM_CA_WAIT_SECONDS=$(( $(date +%s) - _start ))
+				echo "warning: aborting mitm CA wait after ${MITM_CA_WAIT_SECONDS}s: egress failed ($MITM_CA_EGRESS_FAILED_REASON)" >&2
+				return 2
+			fi
+		else
+			_fail_purge_seen=1
+			_fail_baseline_fp=""
+		fi
 		if [ "$_now" -ge "$_deadline" ]; then
+			MITM_CA_WAIT_SECONDS=$((_now - _start))
 			return 1
 		fi
 		if [ -f "$ca" ] && [ -s "$ca" ]; then
@@ -729,6 +812,12 @@ wait_for_trustworthy_mitm_ca() {
 		else
 			_purge_seen=1
 			_wait_baseline_fp=""
+		fi
+		if [ "$_next_progress" -gt 0 ] && [ "$_now" -ge "$_next_progress" ]; then
+			echo "still waiting for egress mitm CA at $ca ($((_now - _start))s/${_wait_timeout}s elapsed)..."
+			while [ "$_next_progress" -le "$_now" ]; do
+				_next_progress=$((_next_progress + _progress_interval))
+			done
 		fi
 		sleep "$_poll" 2>/dev/null || sleep 1
 	done
@@ -804,8 +893,10 @@ watch_mitm_ca() {
 MITM_CA="${OPENSANDBOX_MITM_CA:-/opt/opensandbox/mitmproxy-ca-cert.pem}"
 if is_truthy "${OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT:-}"; then
 	_baseline_fp=""
+	_mitm_ca_ready=0
 	_mitm_already_installed=0
 	if wait_for_trustworthy_mitm_ca "$MITM_CA"; then
+		_mitm_ca_ready=1
 		echo "mitm CA ready at $MITM_CA after ${MITM_CA_WAIT_SECONDS}s"
 		# Baseline for the rotation watcher: what we are about to trust. If
 		# egress swaps the file during the install pass below, the watcher
@@ -822,7 +913,12 @@ if is_truthy "${OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT:-}"; then
 			_baseline_fp=""
 		fi
 	else
-		echo "warning: timed out after ${MITM_CA_WAIT_TIMEOUT:-300}s waiting for $MITM_CA (egress mitm CA export); continuing without system CA trust" >&2
+		_wait_rc=$?
+		if [ "$_wait_rc" -eq 2 ]; then
+			echo "warning: continuing without system CA trust due to egress startup failure" >&2
+		else
+			echo "warning: timed out after ${MITM_CA_WAIT_TIMEOUT:-300}s waiting for $MITM_CA (egress mitm CA export); continuing without system CA trust" >&2
+		fi
 		# Nothing was trusted; the watcher must install the first export it
 		# sees, never seed from whatever state the wait left behind.
 		_baseline_fp=""
@@ -841,27 +937,33 @@ if is_truthy "${OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT:-}"; then
 		fi
 	fi
 
-	# Seed env paths unconditionally: they are stable across rotations, and
-	# clients started after the watcher (re)builds the files pick up the
-	# current CA even when the export was absent or purged at bootstrap
-	# time. (REQUESTS_CA_BUNDLE and SSL_CERT_FILE replace the default
-	# bundle, so they point at the merged roots, not the bare mitm CA.)
+	# Seed env paths: REQUESTS_CA_BUNDLE and SSL_CERT_FILE replace the default
+	# bundle and fail hard if the target file does not exist, so pre-seed the
+	# merged path from system roots on wait timeout / egress failure and omit
+	# the exports if no bundle can be written.
 	export NODE_EXTRA_CA_CERTS="$MITM_CA"
-	if [ -n "$OPENSANDBOX_MERGED_CA" ]; then
+	_merged_ca_target="${OPENSANDBOX_MERGED_CA_PATH:-/opt/opensandbox/merged-ca-certificates.pem}"
+	if [ -n "$OPENSANDBOX_MERGED_CA" ] && [ -f "$_merged_ca_target" ]; then
 		# Merged bundle built: point at the stable merged path.
-		export REQUESTS_CA_BUNDLE="${OPENSANDBOX_MERGED_CA_PATH:-/opt/opensandbox/merged-ca-certificates.pem}"
+		export REQUESTS_CA_BUNDLE="$_merged_ca_target"
 		export SSL_CERT_FILE="$REQUESTS_CA_BUNDLE"
-	elif [ -f "$MITM_CA" ]; then
+	elif [ "$_mitm_ca_ready" -eq 1 ] && [ -f "$MITM_CA" ] && [ -s "$MITM_CA" ]; then
 		# Minimal image with no root bundle to merge: fall back to the bare
 		# mitm CA so transparent-MITM HTTPS still verifies.
 		echo "warning: merged CA bundle unavailable; REQUESTS_CA_BUNDLE/SSL_CERT_FILE will only contain the mitm CA" >&2
 		export REQUESTS_CA_BUNDLE="$MITM_CA"
 		export SSL_CERT_FILE="$MITM_CA"
-	else
-		# No export yet (wait timeout): the watcher builds the merged bundle
-		# on its first install, so seed the path it will appear at.
-		export REQUESTS_CA_BUNDLE="${OPENSANDBOX_MERGED_CA_PATH:-/opt/opensandbox/merged-ca-certificates.pem}"
+	elif _seed_merged_ca_from_system "$_merged_ca_target"; then
+		export REQUESTS_CA_BUNDLE="$_merged_ca_target"
 		export SSL_CERT_FILE="$REQUESTS_CA_BUNDLE"
+	else
+		echo "warning: no CA bundle available at $_merged_ca_target; leaving REQUESTS_CA_BUNDLE/SSL_CERT_FILE unset" >&2
+		if [ -n "${REQUESTS_CA_BUNDLE:-}" ] && [ ! -f "$REQUESTS_CA_BUNDLE" ]; then
+			unset REQUESTS_CA_BUNDLE
+		fi
+		if [ -n "${SSL_CERT_FILE:-}" ] && [ ! -f "$SSL_CERT_FILE" ]; then
+			unset SSL_CERT_FILE
+		fi
 	fi
 
 	# Arm regardless of the export's current presence: it covers a purge or

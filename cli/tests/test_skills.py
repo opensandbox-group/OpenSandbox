@@ -25,7 +25,12 @@ from click import Command, Group, Option
 from click.testing import CliRunner
 from opensandbox.models.sandboxes import NetworkRule
 
-from opensandbox_cli.commands.skills import _TARGETS, TargetConfig, skills_group
+from opensandbox_cli.commands.skills import (
+    _TARGETS,
+    TargetConfig,
+    _render_for_target,
+    skills_group,
+)
 from opensandbox_cli.main import cli
 from opensandbox_cli.output import OutputFormatter
 from opensandbox_cli.skill_registry import list_builtin_skills
@@ -509,6 +514,103 @@ class TestSkillsCommands:
         assert (tmp_path / ".claude" / "skills" / "network-egress" / "SKILL.md").exists()
         assert (tmp_path / ".claude" / "skills" / "sandbox-troubleshooting" / "SKILL.md").exists()
 
+    @pytest.mark.parametrize(
+        "user_file",
+        [
+            b"---\nname: command-execution\n---\n\n# Team runner\n",
+            b"# OpenSandbox Command Execution\n\nTeam notes under the built-in title.\n",
+            b"\xff\xfeteam skill\n",
+        ],
+        ids=["own-skill", "same-title", "not-utf8"],
+    )
+    def test_copy_target_keeps_unmanaged_file_unless_forced(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+        user_file: bytes,
+    ) -> None:
+        dest = tmp_path / ".claude" / "skills" / "command-execution" / "SKILL.md"
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(user_file)
+        args = ["command-execution", "--target", "claude", "--scope", "project"]
+
+        install = runner.invoke(skills_group, ["install", *args])
+        assert install.exit_code == 1
+        assert "--force" in install.output
+        assert "Done!" not in install.output
+        assert dest.read_bytes() == user_file
+
+        uninstall = runner.invoke(skills_group, ["uninstall", *args])
+        assert uninstall.exit_code == 0
+        assert "unmanaged" in uninstall.output
+        assert dest.read_bytes() == user_file
+
+        forced = runner.invoke(skills_group, ["install", *args, "--force"])
+        assert forced.exit_code == 0
+        assert "updated" in forced.output
+        assert runner.invoke(skills_group, ["uninstall", *args]).exit_code == 0
+        assert not dest.exists()
+
+    def test_install_all_builtins_continues_past_unmanaged_file(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        dest = tmp_path / ".cursor" / "rules" / "file-operations.mdc"
+        dest.parent.mkdir(parents=True)
+        dest.write_text("Team file rules\n", encoding="utf-8")
+
+        result = runner.invoke(
+            skills_group,
+            ["install", "--all-builtins", "--target", "cursor", "--scope", "project"],
+            obj=SimpleNamespace(output=OutputFormatter("json", color=False)),
+        )
+
+        assert result.exit_code == 1
+        statuses = {op["skill"]: op["status"] for op in json.loads(result.stdout)["operations"]}
+        assert statuses.pop("file-operations") == "unmanaged"
+        assert set(statuses.values()) == {"installed"}
+        assert str(dest) in result.stderr
+        assert dest.read_text(encoding="utf-8") == "Team file rules\n"
+
+        list_result = runner.invoke(
+            skills_group,
+            ["list"],
+            obj=SimpleNamespace(output=OutputFormatter("json", color=False)),
+        )
+        listed = {
+            row["skill"]: row["status"]
+            for target in json.loads(list_result.stdout)["targets"]
+            if target["target"] == "cursor" and target["scope"] == "project"
+            for row in target["skills"]
+        }
+        assert listed.pop("file-operations") == "not installed"
+        assert set(listed.values()) == {"installed"}
+
+    def test_install_copy_target_updates_managed_file_after_title_change(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        dest = tmp_path / ".cursor" / "rules" / "file-operations.mdc"
+        dest.parent.mkdir(parents=True)
+        dest.write_text(
+            "# Former Title\n\nOlder text.\n\n<!-- osb-managed: opensandbox-file-operations -->\n",
+            encoding="utf-8",
+        )
+
+        result = runner.invoke(
+            skills_group,
+            ["install", "file-operations", "--target", "cursor", "--scope", "project"],
+        )
+
+        assert result.exit_code == 0
+        assert "updated" in result.output
+        assert "Older text." not in dest.read_text(encoding="utf-8")
+
 
 _SKILLS_DIR = Path(__file__).resolve().parents[1] / "src" / "opensandbox_cli" / "skills"
 
@@ -536,6 +638,14 @@ def _option_names(command: Command) -> set[str]:
 
 
 class TestSkillContentQuality:
+    def test_copy_renders_carry_managed_marker(self) -> None:
+        for skill in list_builtin_skills():
+            for target_name, cfg in _TARGETS.items():
+                for scope, scope_cfg in cfg["scopes"].items():
+                    lines = _render_for_target(target_name, scope, skill).splitlines()
+                    marker = f"<!-- osb-managed: {skill.marker_id} -->"
+                    assert (lines[-1] == marker) == (scope_cfg["strategy"] == "copy")
+
     def test_sandbox_troubleshooting_keeps_triage_and_diagnostics_contract(self) -> None:
         content = _read_builtin_skill("opensandbox-sandbox-troubleshooting.md")
 

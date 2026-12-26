@@ -40,7 +40,10 @@ EGRESS = "/opt/opensandbox-egress/egress"
 SUPERVISOR = "/opt/opensandbox-egress/supervisor"
 FIXTURES = ROOT / "components/egress/tests/fixtures"
 ENTRYPOINT = [SUPERVISOR, "--pre-start=/opt/opensandbox-egress/cleanup.sh",
-              "--name=egress", "--grace-period=20s", "--", EGRESS]
+              "--name=egress", "--grace-period=20s",
+              "--no-retry-exit-codes=78",
+              "--failure-marker=/opt/opensandbox/state/egress.failed",
+              "--", EGRESS]
 TOKEN = "live-vault-test-token"
 SECRET_ONE = "live-secret-one" * 2
 SECRET_TWO = "rotated-live-secret-two" * 3

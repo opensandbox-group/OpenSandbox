@@ -57,6 +57,16 @@ For every key, type, default, and validation rule, see the complete [server conf
 
 `storage.allowed_host_paths` defaults to `[]`, rejecting all host bind mounts by default. Each configured prefix allows that directory and its descendants (preserving directory boundaries). Prefer narrow directory prefixes over broad roots (`/` or `D:/`) in shared environments.
 
+## Command Output Storage
+
+By default, `execd` captures foreground and background command output in `opensandbox-execd` under the system temporary directory. If a workload can fill or change permissions under `/tmp`, mount a separate writable filesystem at `/execd-output` inside each sandbox and set `EXECD_COMMAND_OUTPUT_DIR=/execd-output/private` in the sandbox environment before `execd` starts. This leaves the workload's `TMPDIR` unchanged. A different directory on the same filesystem still shares its free space and inodes.
+
+Even with a dedicated command output directory, `execd` still needs write access to the system temporary directory to create scripts for Bash sessions.
+
+The `execd` flag `--command-output-dir` overrides the environment variable. Use a writable absolute path dedicated to one `execd` instance. On Unix, `execd` creates missing parent directories with mode `0755` and the output directory with mode `0700`, subject to the process umask. An existing output directory must belong to the effective user of `execd` and grant no permissions to the group or others.
+
+With the default path, whether implicit or set explicitly, `execd` also cleans up expired logs that older versions wrote directly in the system temporary directory. If you choose a different path, cleanup stays in that directory.
+
 ## Sandbox Expiration
 
 - **Creation cap**: `server.max_sandbox_timeout_seconds` (minimum `60` when set) caps the `timeout` accepted on sandbox creation. Omit it to allow unbounded initial timeouts. It does not cap subsequent renewals or total lifetime.

@@ -182,7 +182,7 @@ for await (const event of sandbox.files.watch!("/workspace", { recursive: true }
 }
 ```
 
-For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
+For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). For large files, pass a stream such as `fs.createReadStream(path)`. Don't set an encoding on it: text chunks are always written as UTF-8, so `"latin1"` or `"base64"` would change the file. To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
 
 ### Administration & Metrics (`SandboxManager`)
 
