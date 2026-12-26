@@ -155,33 +155,36 @@ class DockerVolumesMixin:
         already have passed ``_validate_volume_definitions``.
 
         Returns Docker volume details by claimName for ``_build_volume_binds``
-        and the names of volumes this sandbox should clean up.
+        and the names of volumes to delete on sandbox termination.
         """
         if not request.volumes:
             return {}, []
 
         allowed_prefixes = self.app_config.storage.allowed_host_paths
         pvc_inspect_cache: dict[str, dict] = {}
-        auto_created_volumes: list[str] = []
+        created_volumes: list[str] = []
+        delete_on_termination: list[str] = []
         try:
             for volume in request.volumes:
                 if volume.host is not None:
                     self._validate_host_volume(volume, allowed_prefixes)
                 elif volume.pvc is not None:
-                    vol_info, was_created = self._validate_pvc_volume(volume, sandbox_id)
+                    vol_info, was_created = self._inspect_or_create_pvc_volume(volume, sandbox_id)
+                    if was_created:
+                        created_volumes.append(volume.pvc.claim_name)
+                        if volume.pvc.delete_on_sandbox_termination:
+                            delete_on_termination.append(volume.pvc.claim_name)
+                    self._validate_pvc_subpath(volume, vol_info)
                     pvc_inspect_cache[volume.pvc.claim_name] = vol_info
-                    if was_created and volume.pvc.delete_on_sandbox_termination:
-                        auto_created_volumes.append(volume.pvc.claim_name)
                 elif volume.ossfs is not None:
                     self._validate_ossfs_volume(volume)
         except Exception:
-            # If any subsequent volume validation fails, remove volumes we
-            # already auto-created so they don't leak — delete_sandbox will
-            # never run for a sandbox that was never provisioned.
-            self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
+            # Validation failed before provisioning. Roll back this attempt's
+            # volumes regardless of the requested termination policy.
+            self._cleanup_managed_volumes(sandbox_id, created_volumes)
             raise
 
-        return pvc_inspect_cache, auto_created_volumes
+        return pvc_inspect_cache, delete_on_termination
 
     @staticmethod
     def _validate_host_volume(volume, allowed_prefixes: Optional[list[str]]) -> None:
@@ -239,24 +242,12 @@ class DockerVolumesMixin:
                 },
             )
 
-    def _validate_pvc_volume(self, volume, sandbox_id: str) -> tuple[dict, bool]:
-        """
-        Docker-specific validation for the PVC (named volume) backend.
+    def _inspect_or_create_pvc_volume(self, volume, sandbox_id: str) -> tuple[dict, bool]:
+        """Return Docker volume details and whether this request created the volume.
 
         In Docker runtime, the ``pvc`` backend maps to a Docker named volume;
         ``pvc.claimName`` is used as the Docker volume name.  The volume must
         already exist unless ``createIfNotExists`` auto-creates it.
-
-        When ``subPath`` is specified, the volume must use the ``local`` driver
-        so that the host-side ``Mountpoint`` is a real filesystem path.  The
-        resolved path (``Mountpoint + subPath``) is validated for path-traversal
-        safety but *not* for existence, because the Mountpoint directory is
-        typically owned by root and may not be stat-able by the server process.
-
-        Returns the Docker volume details and whether the volume was
-        auto-created by this call.  Raises ``HTTPException`` when
-        the named volume does not exist, inspection fails, or subPath
-        constraints are violated.
         """
         volume_name = volume.pvc.claim_name
         auto_created = False
@@ -312,7 +303,13 @@ class DockerVolumesMixin:
                 },
             ) from exc
 
+        return vol_info, auto_created
+
+    @staticmethod
+    def _validate_pvc_subpath(volume, vol_info: dict) -> None:
+        """Validate subPath against the local driver's mountpoint, if requested."""
         if volume.sub_path:
+            volume_name = volume.pvc.claim_name
             driver = vol_info.get("Driver", "")
             if driver != "local":
                 raise HTTPException(
@@ -405,8 +402,6 @@ class DockerVolumesMixin:
             # False when the process lacks permission to stat the path, causing
             # false-negative rejections.  If the subPath does not actually
             # exist, Docker will report the error at container creation time.
-
-        return vol_info, auto_created
 
     def _build_volume_binds(
         self,
