@@ -378,6 +378,7 @@ export class FilesystemAdapter implements SandboxFiles {
   async deleteFiles(paths: string[]): Promise<void> {
     const { error, response } = await this.client.DELETE("/files", {
       params: { query: { path: paths } },
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Delete files failed");
   }
@@ -392,6 +393,7 @@ export class FilesystemAdapter implements SandboxFiles {
     const body = map as unknown as typeof FilesystemAdapter.Api.MakeDirsRequest;
     const { error, response } = await this.client.POST("/directories", {
       body,
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Create directories failed");
   }
@@ -399,6 +401,7 @@ export class FilesystemAdapter implements SandboxFiles {
   async deleteDirectories(paths: string[]): Promise<void> {
     const { error, response } = await this.client.DELETE("/directories", {
       params: { query: { path: paths } },
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Delete directories failed");
   }
@@ -428,6 +431,7 @@ export class FilesystemAdapter implements SandboxFiles {
       req as unknown as typeof FilesystemAdapter.Api.SetPermissionsRequest;
     const { error, response } = await this.client.POST("/files/permissions", {
       body,
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Set permissions failed");
   }
@@ -441,6 +445,7 @@ export class FilesystemAdapter implements SandboxFiles {
       req as unknown as typeof FilesystemAdapter.Api.MoveFilesRequest;
     const { error, response } = await this.client.POST("/files/mv", {
       body,
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Move files failed");
   }
