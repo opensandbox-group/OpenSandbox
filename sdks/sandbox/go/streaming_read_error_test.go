@@ -24,6 +24,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func TestStreamSSEReadErrorDiscardsPendingEvent(t *testing.T) {
@@ -105,9 +106,53 @@ func TestStreamSSEKeepsDelimitedRawEventsFromReadWithError(t *testing.T) {
 	}
 }
 
+func TestRunCommandForegroundExitBeforeEOF(t *testing.T) {
+	const success = `{"type":"execution_complete","exit_code":0}`
+	const failure = `{"type":"error","error":{"ename":"CommandExecError","exit_code":7}}`
+	callbackErr := errors.New("callback failed")
+
+	for _, tc := range []struct {
+		name        string
+		prefix      string
+		data        string
+		callbackErr error
+		wantErr     error
+	}{
+		{"success", "data: ", success, nil, nil},
+		{"failure", "data: ", failure, nil, nil},
+		{"raw JSON", "", success, nil, nil},
+		{"named event", "event: error\ndata: ", `{"error":{"exit_code":-1}}`, nil, nil},
+		{"callback error", "data: ", success, callbackErr, callbackErr},
+		{"null exit", "data: ", `{"type":"execution_complete","exit_code":null}`, nil, context.DeadlineExceeded},
+		{"null error exit", "data: ", `{"type":"error","error":{"exit_code":null}}`, nil, context.DeadlineExceeded},
+		{"misplaced error exit", "data: ", `{"type":"error","exit_code":7}`, nil, context.DeadlineExceeded},
+		{"invalid exit", "data: ", `{"type":"execution_complete","exit_code":"0"}`, nil, context.DeadlineExceeded},
+		{"unrelated event", "data: ", `{"type":"stdout","exit_code":0}`, nil, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A second read hits the deadline while execd keeps the response open.
+			body := &sseLineEndingBody{Reader: io.MultiReader(
+				strings.NewReader(tc.prefix+tc.data+"\n\n"),
+				iotest.ErrReader(context.DeadlineExceeded),
+			)}
+			client := NewExecdClient("http://unused.invalid", "", WithHTTPClient(&http.Client{
+				Transport: sseLineEndingTransport{body: body},
+			}))
+			var got []string
+			err := client.RunCommand(context.Background(), RunCommandRequest{Command: "test"}, func(event StreamEvent) error {
+				got = append(got, event.Data)
+				return tc.callbackErr
+			})
+			require.Equal(t, []string{tc.data}, got)
+			require.True(t, body.closed, "response body was not closed")
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+}
+
 func TestRunCommandTruncatedHTTPBodyPreservesReadError(t *testing.T) {
 	const rawStdout = `{"type":"stdout","text":"kept"}`
-	const rawComplete = `{"type":"execution_complete"}`
+	const rawComplete = `{"type":"execution_complete","exit_code":0}`
 
 	for _, tc := range []struct {
 		name      string
@@ -117,7 +162,7 @@ func TestRunCommandTruncatedHTTPBodyPreservesReadError(t *testing.T) {
 	}{
 		{
 			name:      "standard SSE block",
-			payload:   "event: stdout\ndata: kept\n\nevent: execution_complete\ndata: {\"type\":\"execution_complete\"}\n",
+			payload:   "event: stdout\ndata: kept\n\nevent: execution_complete\ndata: " + rawComplete + "\n",
 			truncated: true,
 			want:      []StreamEvent{{Event: "stdout", Data: "kept"}},
 		},

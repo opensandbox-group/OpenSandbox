@@ -144,21 +144,16 @@ func (e *ExecdClient) DeleteSession(ctx context.Context, sessionID string) error
 }
 
 // RunCommand executes a shell command and streams output events via SSE.
+// Foreground commands return after delivering an explicit exit status.
+// Background commands return on the startup acknowledgement.
 func (e *ExecdClient) RunCommand(ctx context.Context, req RunCommandRequest, handler EventHandler) error {
-	if !req.Background {
-		return e.client.doStreamRequest(ctx, http.MethodPost, "/command", req, handler)
-	}
 	// Returning a private sentinel closes the response without masking callback errors.
-	complete := fmt.Errorf("background command started")
+	complete := fmt.Errorf("command stream complete")
 	err := e.client.doStreamRequest(ctx, http.MethodPost, "/command", req, func(event StreamEvent) error {
 		if err := handler(event); err != nil {
 			return err
 		}
-		if event.Event == "execution_complete" {
-			return complete
-		}
-		var payload struct{ Type string }
-		if event.Event == "" && json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete" {
+		if commandStreamComplete(event, req.Background) {
 			return complete
 		}
 		return nil
@@ -167,6 +162,36 @@ func (e *ExecdClient) RunCommand(ctx context.Context, req RunCommandRequest, han
 		return nil
 	}
 	return err
+}
+
+func commandStreamComplete(event StreamEvent, background bool) bool {
+	if background {
+		if event.Event != "" {
+			return event.Event == "execution_complete"
+		}
+		var payload struct{ Type string }
+		return json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete"
+	}
+
+	// Older servers can send trailing output after a terminal event without an exit code.
+	if event.Event != "" && event.Event != "execution_complete" && event.Event != "error" {
+		return false
+	}
+	var payload sseEvent
+	if json.Unmarshal([]byte(event.Data), &payload) != nil {
+		return false
+	}
+	if payload.Type == "" {
+		payload.Type = event.Event
+	}
+	switch payload.Type {
+	case "execution_complete":
+		return payload.ExitCode != nil
+	case "error":
+		return payload.Error != nil && payload.Error.ExitCode != nil
+	default:
+		return false
+	}
 }
 
 // InterruptCommand interrupts the currently running command execution.
