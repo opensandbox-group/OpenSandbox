@@ -322,7 +322,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	}
 	// The authorized incarnation transfer (re-sealed locally under activeKid
 	// when a keyring is configured).
-	payload, err := s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
+	payload, localKeyID, err := s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
 	if err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault bundle re-stamp failed: %w", err)
 	}
@@ -404,7 +404,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 				// Before SET_BINDING: registration reloads and validates.
 				return vp.unseal(subj)
 			}
-			return s.installImportedVault(subj, fence, vf, body, validation, vp)
+			return s.installImportedVault(subj, fence, vf, body, localKeyID, validation, vp)
 		},
 	)
 	if err != nil {
@@ -440,7 +440,7 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 // outside s.mu and swapped atomically under s.mu.Lock so concurrent RLock
 // readers never observe uncommitted credentials and a failed unseal leaves the
 // live in-memory Store untouched when the file rolls back.
-func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence) error {
+func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, localKeyID string, validation *policy.NetworkPolicy, vp *vaultPersistence) error {
 	store := credentialvault.NewSubjectStore()
 	if err := store.Reload(vf.Revision, credentialvault.CreateRequest(body), validation); err != nil {
 		return err
@@ -459,6 +459,9 @@ func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fen
 	}
 	entry.sealed = false
 	entry.degraded = ""
+	entry.vaultStateUnknown = false
+	entry.allowLifecyclePurge = false
+	entry.localKeyID = localKeyID
 	s.setSubjectVaultEntryLocked(subj, entry)
 	s.recordSubjectSnapshotLocked(subj, fence)
 	s.mu.Unlock()

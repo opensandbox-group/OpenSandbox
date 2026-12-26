@@ -260,6 +260,7 @@ type KeyringWatcher struct {
 	lastHash          [sha256.Size]byte
 	lastLogErr        string
 	onActiveKeyChange func(*Keyring)
+	onKeyringChange   func(kr *Keyring, activeKeyChanged bool)
 }
 
 // NewKeyringWatcher loads and validates the keyring file at path. Any missing,
@@ -310,6 +311,18 @@ func (w *KeyringWatcher) SetOnActiveKeyChange(fn func(*Keyring)) {
 	}
 	w.mu.Lock()
 	w.onActiveKeyChange = fn
+	w.mu.Unlock()
+}
+
+// SetOnKeyringChange registers a callback invoked outside internal locks
+// whenever a live hot-reload parses a changed keyring (new activeKid, added/
+// removed decrypt keys, or updated key material).
+func (w *KeyringWatcher) SetOnKeyringChange(fn func(kr *Keyring, activeKeyChanged bool)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.onKeyringChange = fn
 	w.mu.Unlock()
 }
 
@@ -392,10 +405,15 @@ func (w *KeyringWatcher) RefreshIfChanged() {
 		w.mu.Unlock()
 		return
 	}
-	_, changedKR, hook, _ := w.reloadLocked(sig)
+	_, changedKR, activeChanged, activeHook, changeHook, _ := w.reloadLocked(sig)
 	w.mu.Unlock()
-	if changedKR != nil && hook != nil {
-		hook(changedKR)
+	if changedKR != nil {
+		if activeChanged && activeHook != nil {
+			activeHook(changedKR)
+		}
+		if changeHook != nil {
+			changeHook(changedKR, activeChanged)
+		}
 	}
 }
 
@@ -410,15 +428,20 @@ func (w *KeyringWatcher) ReloadNow() (*Keyring, error) {
 	}
 	sig := captureKeyringFileSig(w.path)
 	w.mu.Lock()
-	kr, changedKR, hook, err := w.reloadLocked(sig)
+	kr, changedKR, activeChanged, activeHook, changeHook, err := w.reloadLocked(sig)
 	w.mu.Unlock()
-	if changedKR != nil && hook != nil {
-		hook(changedKR)
+	if changedKR != nil {
+		if activeChanged && activeHook != nil {
+			activeHook(changedKR)
+		}
+		if changeHook != nil {
+			changeHook(changedKR, activeChanged)
+		}
 	}
 	return kr, err
 }
 
-func (w *KeyringWatcher) reloadLocked(sig keyringFileSig) (kr *Keyring, activeChanged *Keyring, hook func(*Keyring), err error) {
+func (w *KeyringWatcher) reloadLocked(sig keyringFileSig) (kr *Keyring, changedKR *Keyring, activeChanged bool, activeHook func(*Keyring), changeHook func(*Keyring, bool), err error) {
 	raw, readErr := readKeyringFile(w.path)
 	if readErr != nil {
 		// Clear lastAttemptSig on I/O errors so transient failures (e.g.,
@@ -426,22 +449,23 @@ func (w *KeyringWatcher) reloadLocked(sig keyringFileSig) (kr *Keyring, activeCh
 		// next RefreshIfChanged instead of caching the failed signature.
 		w.lastAttemptSig = keyringFileSig{}
 		w.recordReloadErrorLocked(readErr)
-		return w.current.Load(), nil, nil, readErr
+		return w.current.Load(), nil, false, nil, nil, readErr
 	}
 	sum := sha256.Sum256(raw)
 	if w.reloadErr.Load() == nil && sum == w.lastHash {
 		w.lastSig = sig
 		w.lastAttemptSig = sig
-		return w.current.Load(), nil, nil, nil
+		return w.current.Load(), nil, false, nil, nil, nil
 	}
 	parsed, parseErr := ParseKeyring(raw)
 	if parseErr != nil {
 		parseErr = fmt.Errorf("parse vault keyring file %q: %w", w.path, parseErr)
 		w.lastAttemptSig = sig
 		w.recordReloadErrorLocked(parseErr)
-		return w.current.Load(), nil, nil, parseErr
+		return w.current.Load(), nil, false, nil, nil, parseErr
 	}
 	prev := w.current.Load()
+	hashChanged := sum != w.lastHash
 	w.current.Store(parsed)
 	w.lastSig = sig
 	w.lastAttemptSig = sig
@@ -453,10 +477,11 @@ func (w *KeyringWatcher) reloadLocked(sig keyringFileSig) (kr *Keyring, activeCh
 	} else if prev == nil || prev.ActiveKid() != parsed.ActiveKid() || len(prev.sortedKids) != len(parsed.sortedKids) {
 		log.Infof("vault keyring hot-reloaded (activeKid=%s, keys=%d)", parsed.ActiveKid(), len(parsed.sortedKids))
 	}
-	if prev != nil && prev.ActiveKid() != parsed.ActiveKid() {
-		return parsed, parsed, w.onActiveKeyChange, nil
+	activeChanged = prev != nil && prev.ActiveKid() != parsed.ActiveKid()
+	if hashChanged || activeChanged {
+		return parsed, parsed, activeChanged, w.onActiveKeyChange, w.onKeyringChange, nil
 	}
-	return parsed, nil, nil, nil
+	return parsed, nil, false, nil, nil, nil
 }
 
 func (w *KeyringWatcher) recordReloadErrorLocked(err error) {

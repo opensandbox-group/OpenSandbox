@@ -4127,6 +4127,7 @@ vault_assert_sealed_envelope() { # <raw-bytes> <expected-scope> <expected-kid> <
 	local raw="$1" scope="$2" kid="$3" secret="$4"
 	[[ -n "$raw" ]] || return 1
 	printf '%s' "$raw" | jq -e --arg scope "$scope" --arg kid "$kid" '
+		.v == 2 and
 		.format == "opensandbox.vault.sealed.v1" and
 		.alg == "AES-256-GCM" and
 		.scope == $scope and

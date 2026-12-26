@@ -102,6 +102,9 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		resp.VaultKeyIDs = kr.KeyIDs()
 		resp.VaultKeyringReloadError = reloadErr
 	}
+	if s.vaultFiles != nil {
+		resp.VaultLocalKeyIds = s.vaultLocalKeyIDs()
+	}
 	if s.mitmGate != nil {
 		resp.MitmCaFingerprint = s.mitmGate.CAFingerprint()
 		if reason, down := s.mitmGate.DownReason(); down {
