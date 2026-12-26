@@ -38,9 +38,9 @@ npm run build
 
 Output in `dist/`; serve via nginx or ingress (same origin as BFF recommended).
 
-## Snapshot creation regression checks
+## Browser regression checks
 
-Run these commands in `console/web` with a Python virtual environment. The script serves the built page through Playwright's request interception and mocks the BFF. It needs no cluster or credentials.
+Run these commands in `console/web` with a Python virtual environment. The scripts serve the built page through Playwright's request interception and mock the BFF. They need no cluster or credentials.
 
 ```bash
 npm ci
@@ -48,6 +48,7 @@ npm run build
 python -m pip install playwright==1.62.0
 python -m playwright install chromium
 python tests/snapshot_progress.py -v
+python tests/sandbox_create.py -v
 ```
 
 Set `CHROMIUM_PATH` to use an existing Chromium executable instead of downloading a browser.
