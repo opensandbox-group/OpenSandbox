@@ -232,7 +232,7 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, pod); err != nil {
 			return nil, client.IgnoreNotFound(err)
 		}
-		if pod.Status.Phase != corev1.PodRunning {
+		if !isSnapshotSourcePod(pod, bs) {
 			return nil, nil
 		}
 		return pod, nil
@@ -254,12 +254,26 @@ func (r *SandboxSnapshotReconciler) findPodForSandbox(ctx context.Context, bs *s
 		return nil, fmt.Errorf("failed to list pods: %w", err)
 	}
 	for i := range podList.Items {
-		if podList.Items[i].Status.Phase == corev1.PodRunning {
+		if isSnapshotSourcePod(&podList.Items[i], bs) {
 			return &podList.Items[i], nil
 		}
 	}
 
 	return getRunningPod(batchSandboxPodName(bs, batchSandboxFirstPodIndex))
+}
+
+func isSnapshotSourcePod(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox) bool {
+	if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	// Pool Pods are owned by the Pool rather than the BatchSandbox. Their
+	// allocation annotation is the source of truth, so retain that path while
+	// requiring controller ownership for dedicated BatchSandbox Pods.
+	if bs.Spec.PoolRef != "" || bs.UID == "" {
+		return true
+	}
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.Kind == "BatchSandbox" && owner.UID == bs.UID
 }
 
 func snapshotImageTag(snapshot *sandboxv1alpha1.SandboxSnapshot, bs *sandboxv1alpha1.BatchSandbox) string {
