@@ -30,7 +30,11 @@ import websockets
 import yaml
 from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
-from opensandbox.exceptions import SandboxError, SandboxInternalException
+from opensandbox.exceptions import (
+    SandboxError,
+    SandboxInternalException,
+    SandboxTimeoutException,
+)
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.execd import (
     CommandLogs,
@@ -2661,6 +2665,177 @@ class TestCommandLogs:
         mock_sb.commands.get_background_command_logs.assert_called_once_with(
             "exec-1", cursor=None
         )
+
+
+class TestCommandWait:
+    def test_resumes_and_drains_after_exit(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        commands = sandbox.commands
+        commands.get_command_status.side_effect = [
+            CommandStatus(running=True),
+            CommandStatus(running=True),
+            CommandStatus(running=False, exit_code=7, error="exit status 7"),
+        ]
+        read = commands.get_background_command_logs
+        read.side_effect = [
+            CommandLogs(content="中", cursor=9),
+            CommandLogs(content="", cursor=9),
+            CommandLogs(content="last", cursor=13),
+            CommandLogs(content=" \x1b[31mpage\x1b[0m", cursor=27),
+            CommandLogs(content="", cursor=27),
+        ]
+        with patch("opensandbox_cli.commands.command.sleep"):
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", "--cursor", "6"], sandbox=sandbox
+            )
+
+        assert result.exit_code == 7
+        assert result.stdout == "中last \x1b[31mpage\x1b[0m"
+        assert "exit status 7" in result.stderr
+        assert [call.kwargs["cursor"] for call in read.call_args_list] == [6, 9, 9, 13, 27]
+        commands.run.assert_not_called()
+        commands.interrupt.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_finished_command_streams_pages_and_result(self, runner: CliRunner, fmt: str) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
+        sandbox.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="a\nb", cursor=3),
+            CommandLogs(content="", cursor=3),
+        ]
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-o", fmt], sandbox=sandbox)
+
+        assert result.exit_code == 0
+        assert not result.stderr
+        records = (
+            [json.loads(line) for line in result.stdout.splitlines()]
+            if fmt == "json" else list(yaml.safe_load_all(result.stdout))
+        )
+        assert records == [
+            {"content": "a\nb", "cursor": 3},
+            {"cursor": 3, "exit_code": 0, "error": None, "timed_out": False},
+        ]
+        sandbox.commands.get_command_status.assert_called_once_with("exec-1")
+
+    def test_timeout_detaches_with_last_cursor(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=True)
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now, \
+             patch("opensandbox_cli.commands.command.sleep") as sleep:
+            def read_page(execution_id: str, cursor: int) -> CommandLogs:
+                now.return_value = 0.9
+                return CommandLogs(content="abc", cursor=3)
+
+            def advance(seconds: float) -> None:
+                now.return_value += seconds
+
+            sandbox.commands.get_background_command_logs.side_effect = read_page
+            sleep.side_effect = advance
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", "-t", "1s", "-o", "json"], sandbox=sandbox
+            )
+
+        assert result.exit_code == 124
+        sleep.assert_called_once_with(pytest.approx(0.1))
+        final = json.loads(result.stdout.splitlines()[-1])
+        assert final["cursor"] == 3
+        assert final["timed_out"] is True
+        assert final["exit_code"] is None
+        sandbox.commands.interrupt.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    def test_timeout_during_status_does_not_start_log_request(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now:
+            def slow_status(execution_id: str) -> CommandStatus:
+                now.return_value = 1
+                return CommandStatus(running=True)
+
+            sandbox.commands.get_command_status.side_effect = slow_status
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", "-t", "1s"], sandbox=sandbox
+            )
+        assert result.exit_code == 124
+        assert "--cursor 0" in result.stderr
+        sandbox.commands.get_background_command_logs.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("sdk_timeout", [False, True])
+    def test_timeout_during_final_log_read(
+        self, runner: CliRunner, sdk_timeout: bool
+    ) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now:
+            def slow_tail(execution_id: str, cursor: int) -> CommandLogs:
+                now.return_value = 1.2
+                if sdk_timeout:
+                    raise SandboxTimeoutException("Log request timed out")
+                return CommandLogs(content="", cursor=cursor)
+
+            sandbox.commands.get_background_command_logs.side_effect = slow_tail
+            result = _invoke(
+                runner,
+                ["command", "wait", "sb-1", "exec-1", "--cursor", "3", "-t", "1s", "-o", "json"],
+                sandbox=sandbox,
+            )
+        assert result.exit_code == 124
+        final = json.loads(result.stdout)
+        assert final["cursor"] == 3
+        assert final["timed_out"] is True
+        assert final["exit_code"] is None
+
+    @pytest.mark.parametrize("timeout_args", [[], ["-t", "1s"]])
+    def test_sdk_timeout_without_expired_deadline(
+        self, runner: CliRunner, timeout_args: list[str]
+    ) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.side_effect = SandboxTimeoutException(
+            "Status request timed out"
+        )
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0):
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", *timeout_args], sandbox=sandbox
+            )
+        assert result.exit_code == 1
+        assert "Status request timed out" in result.stderr
+        sandbox.close.assert_called_once()
+
+    def test_rejects_zero_timeout(self, runner: CliRunner) -> None:
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-t", "0s"])
+        assert result.exit_code == 2
+        assert "--timeout" in result.stderr
+
+    def test_ctrl_c_only_stops_waiting(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.side_effect = KeyboardInterrupt
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-o", "raw"], sandbox=sandbox)
+        assert result.exit_code == 130
+        sandbox.commands.interrupt.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("cursor", [None, 3, 4])
+    def test_rejects_unusable_log_cursor(self, runner: CliRunner, cursor: int | None) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
+        sandbox.commands.get_background_command_logs.return_value = CommandLogs(content="x", cursor=cursor)
+        result = _invoke(
+            runner, ["command", "wait", "sb-1", "exec-1", "--cursor", "4"], sandbox=sandbox
+        )
+        assert result.exit_code == 1
+        assert not result.stdout
+        assert "cursor" in result.stderr
+        sandbox.close.assert_called_once()
+
+    def test_unknown_exit_code_is_not_success(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False)
+        sandbox.commands.get_background_command_logs.return_value = CommandLogs(content="", cursor=0)
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1"], sandbox=sandbox)
+        assert result.exit_code == 1
+        assert "exit code" in result.stderr
 
 
 class TestCommandInterrupt:

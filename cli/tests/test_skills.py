@@ -603,11 +603,15 @@ class TestSkillCliAlignment:
         run_cmd = _command(["command", "run"])
         session_run_cmd = _command(["command", "session", "run"])
         logs_cmd = _command(["command", "logs"])
+        wait_cmd = _command(["command", "wait"])
         session_delete_cmd = _command(["command", "session", "delete"])
 
         assert {"-d", "--background", "-w", "--workdir", "-t", "--timeout", "-o", "--output"} <= _option_names(run_cmd)
         assert {"-w", "--workdir", "-t", "--timeout", "-o", "--output"} <= _option_names(session_run_cmd)
         assert {"--cursor", "-o", "--output"} <= _option_names(logs_cmd)
+        assert {"--cursor", "-t", "--timeout", "-o", "--output"} <= _option_names(wait_cmd)
+        content = _read_builtin_skill("opensandbox-command-execution.md")
+        assert "osb command wait <sandbox-id> <execution-id>" in content
         assert {"-o", "--output"} <= _option_names(session_delete_cmd)
 
     def test_sandbox_lifecycle_skill_matches_sandbox_cli(self) -> None:
