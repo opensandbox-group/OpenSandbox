@@ -15,6 +15,7 @@
 import { SandboxApiException } from "../core/exceptions.js";
 import { willInjectClientIp } from "./clientIp.js";
 import { SUPPRESS_CLIENT_IP } from "./connection.js";
+import { markAfterRedirect, sdkTimeoutError } from "./retryPolicy.js";
 import { WAKE_BUDGET_HOOKS, type WakeRetryBudgetHooks } from "./wakeRetry.js";
 
 /**
@@ -309,7 +310,9 @@ export function createRedirectSafeFetch(
       chainTimer = setTimeout(
         () =>
           chainController.abort(
-            new Error(`Redirect chain timed out (overallTimeoutMs=${overallTimeoutMs})`),
+            // An SDK timeout, so a retry layer outside this guard retries it like the
+            // per-attempt timeout that usually fires at the same moment.
+            sdkTimeoutError(`Redirect chain timed out (overallTimeoutMs=${overallTimeoutMs})`),
           ),
         overallTimeoutMs,
       );
@@ -369,7 +372,12 @@ export function createRedirectSafeFetch(
       }
 
       for (let hop = 0; ; hop++) {
-        const response = await baseFetch(currentUrl, hopInit);
+        let response: Response;
+        try {
+          response = await baseFetch(currentUrl, hopInit);
+        } catch (err) {
+          throw hop > 0 ? markAfterRedirect(err) : err;
+        }
 
         // Browsers expose `redirect: "manual"` as an opaque response (status 0,
         // empty headers), so the redirect target cannot be inspected. Fail

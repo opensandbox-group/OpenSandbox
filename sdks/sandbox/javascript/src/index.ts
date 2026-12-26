@@ -36,6 +36,13 @@ export type { Diagnostics } from "./services/diagnostics.js";
 export { DefaultAdapterFactory, createDefaultAdapterFactory } from "./factory/defaultAdapterFactory.js";
 
 export { ConnectionConfig } from "./config/connection.js";
+export { RetryPolicy } from "./config/retryPolicy.js";
+export type {
+  JitterMode,
+  RetryCause,
+  RetryEvent,
+  RetryPolicyOptions,
+} from "./config/retryPolicy.js";
 export type { ConnectionConfigOptions, ConnectionProtocol } from "./config/connection.js";
 
 export type {

@@ -96,5 +96,14 @@ export {
   WAKE_DEFAULT_RETRY_AFTER_MS,
   RETRY_AFTER_CAP_MS,
 } from "./config/wakeRetry.js";
+// General retry (OSEP-0017) helpers (advanced/testing).
+export {
+  classifyFetchError,
+  computeBackoffMs,
+  createRetryFetch,
+  DEFAULT_RETRYABLE_STATUS_CODES_IDEMPOTENT,
+  sdkTimeoutError,
+  shouldRetry,
+} from "./config/retryPolicy.js";
 export { validateIdlePolicy } from "./internal/idlePolicy.js";
 export { validateRenewalPolicy } from "./internal/renewalPolicy.js";
