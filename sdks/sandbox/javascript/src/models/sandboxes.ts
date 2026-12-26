@@ -670,6 +670,10 @@ export interface CreateSandboxFromTemplateRequest extends Record<string, unknown
    */
   idlePolicy?: IdlePolicy;
   /**
+   * Whether to require secure access headers for sandbox endpoint access.
+   */
+  secureAccess?: boolean;
+  /**
    * Opaque extension parameters passed through to the server as-is.
    */
   extensions?: Record<string, string>;

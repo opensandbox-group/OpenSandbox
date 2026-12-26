@@ -275,6 +275,9 @@ type SandboxFromTemplateOptions struct {
 	// accepts it.
 	IdlePolicy *IdlePolicy
 
+	// SecureAccess enables secured access for sandbox endpoints.
+	SecureAccess bool
+
 	// SkipHealthCheck skips health probes but still waits for the execd endpoint.
 	SkipHealthCheck bool
 
@@ -314,6 +317,7 @@ func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, tem
 		TemplateID:    templateID,
 		Timeout:       &opts.TimeoutSeconds,
 		Env:           opts.Env,
+		SecureAccess:  opts.SecureAccess,
 		Metadata:      opts.Metadata,
 		NetworkPolicy: opts.NetworkPolicy,
 		Extensions:    opts.Extensions,

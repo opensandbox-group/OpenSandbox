@@ -764,14 +764,14 @@ def test_template_id_allows_credential_proxy_extra_forbid_and_create_location_he
     assert req.template_id == "tpl-00000000-0000-0000-0000-000000000001"
     assert req.credential_proxy == CredentialProxyConfig(enabled=True)
 
-    with pytest.raises(ValidationError, match="secureAccess"):
-        CreateSandboxRequest.model_validate(
-            {
-                "templateId": "tpl-00000000-0000-0000-0000-000000000001",
-                "timeout": 300,
-                "secureAccess": True,
-            }
-        )
+    secure_req = CreateSandboxRequest.model_validate(
+        {
+            "templateId": "tpl-00000000-0000-0000-0000-000000000001",
+            "timeout": 300,
+            "secureAccess": True,
+        }
+    )
+    assert secure_req.secure_access is True
 
     for model_cls, bad_payload in (
         (FsbTemplateReadiness, {"probe": "tcp://127.0.0.1:44772", "unexpected": 1}),

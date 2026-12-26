@@ -473,6 +473,27 @@ internal class SandboxesAdapter(
         extensions: Map<String, String>,
         idlePolicy: IdlePolicy?,
         env: Map<String, String>,
+    ): SandboxCreateResponse =
+        createSandboxFromTemplate(
+            templateId = templateId,
+            timeout = timeout,
+            metadata = metadata,
+            networkPolicy = networkPolicy,
+            extensions = extensions,
+            idlePolicy = idlePolicy,
+            env = env,
+            secureAccess = false,
+        )
+
+    override fun createSandboxFromTemplate(
+        templateId: String,
+        timeout: Duration,
+        metadata: Map<String, String>,
+        networkPolicy: NetworkPolicy?,
+        extensions: Map<String, String>,
+        idlePolicy: IdlePolicy?,
+        env: Map<String, String>,
+        secureAccess: Boolean,
     ): SandboxCreateResponse {
         logger.info("Creating sandbox from template: {}", templateId)
 
@@ -486,6 +507,7 @@ internal class SandboxesAdapter(
                     extensions = extensions,
                     idlePolicy = idlePolicy,
                     env = env,
+                    secureAccess = secureAccess,
                 )
             val response = api.sandboxesPost(createRequest).toSandboxCreateResponse()
 
