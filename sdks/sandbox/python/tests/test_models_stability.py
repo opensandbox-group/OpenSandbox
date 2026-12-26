@@ -543,6 +543,7 @@ def test_execution_command_line_fragments(
             stderr=[_make_output(part, is_error=True) for part in parts],
         ),
     )
+    ex._command_output = "command"
     assert ex.text == expected
     assert str(ex) == f"{expected}\n[stderr]\n{expected}"
 

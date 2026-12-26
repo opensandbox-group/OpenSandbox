@@ -201,6 +201,7 @@ class CommandsAdapterSync(CommandsSync):
         execution = self._run_command(command, opts, handlers)
         if not background:
             require_command_terminal(execution)
+            execution._command_output = "command"
         return execution
 
     def _run_command(
@@ -365,6 +366,7 @@ class CommandsAdapterSync(CommandsSync):
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
         require_command_terminal(execution)
+        execution._command_output = "session"
         return execution
 
     def delete_session(self, session_id: str) -> None:
