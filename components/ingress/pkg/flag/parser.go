@@ -68,8 +68,8 @@ func InitFlags() {
 	flag.Float64Var(&WakeRetryFactor, "wake-retry-factor", wake.DefaultRetryFactor, "Exponential growth factor of the wake poll interval")
 	flag.Float64Var(&WakeRetryJitter, "wake-retry-jitter", wake.DefaultRetryJitter, "Relative jitter applied to the wake poll interval")
 
-	// Secure access (signed routes) and FastPath (Fast Sandbox) routing.
-	flag.StringVar(&SecureAccessKeys, "secure-access-keys", "", "Verification keys for signed ingress routes and Fast Sandbox route scopes: a=base64,b=base64 (comma-separated; key_id is 1 char [0-9a-z])")
+	// Secure access (stateless static tokens, signed routes) and FastPath (Fast Sandbox) routing.
+	flag.StringVar(&SecureAccessKeys, "secure-access-keys", "", "Verification keys for signed ingress routes, stateless Kubernetes Pod/Fast Sandbox secureAccess static tokens, and Fast Sandbox route scopes: a=base64,b=base64 (comma-separated; key_id is 1 char [0-9a-z])")
 	flag.StringVar(&FastPathEndpoint, "fastpath-endpoint", "", "FastPath v2 gRPC endpoint; a non-empty value enables Fast Sandbox routing")
 	FastSandboxNamespace = ""
 	namespaceSet := false
