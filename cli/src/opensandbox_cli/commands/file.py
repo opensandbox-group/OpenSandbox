@@ -458,15 +458,32 @@ def file_replace(
     new: str,
     output_format: str | None,
 ) -> None:
-    """Replace content in a file."""
+    """Replace every exact match of a text in a file and report the match count."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     from opensandbox.models.filesystem import ContentReplaceEntry
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        sandbox.files.replace_contents(
+        results = sandbox.files.replace_contents_detailed(
             [ContentReplaceEntry(path=path, old_content=old, new_content=new)]
         )
-        obj.output.success(f"Replaced in: {path}")
+        # Results are keyed by path. Older execd builds return an empty body, so
+        # the count is unknown.
+        count = next((r.replaced_count for r in results if r.path == path), None)
+        if count == 0:
+            message = f"No match found in: {path}"
+        elif count is None:
+            message = f"Replaced in: {path} (match count not reported)"
+        else:
+            message = f"Replaced in: {path} ({count} {'match' if count == 1 else 'matches'})"
+
+        if obj.output.fmt != "table":
+            # The request succeeded even with no match, so status stays "ok" for
+            # existing scripts; replaced_count carries the outcome.
+            obj.output.print_dict({"status": "ok", "message": message, "replaced_count": count})
+        elif count == 0:
+            obj.output.info(message)
+        else:
+            obj.output.success(message)
     finally:
         sandbox.close()

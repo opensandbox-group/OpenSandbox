@@ -39,6 +39,7 @@ from opensandbox.models.execd import (
     ExecutionComplete,
     ExecutionError,
 )
+from opensandbox.models.filesystem import ContentReplaceEntry, ContentReplaceResult
 from opensandbox.models.sandboxes import (
     PagedSnapshotInfos,
     PaginationInfo,
@@ -1854,6 +1855,63 @@ class TestFileChmod:
         assert result.exit_code == 0
         entry = mock_sb.files.set_permissions.call_args.args[0][0]
         assert entry.mode == expected
+
+
+class TestFileReplace:
+    @pytest.mark.parametrize(
+        ("results", "message", "count"),
+        [
+            ([ContentReplaceResult(path="/tmp/a", replaced_count=1)], "Replaced in: /tmp/a (1 match)", 1),
+            ([ContentReplaceResult(path="/tmp/a", replaced_count=2)], "Replaced in: /tmp/a (2 matches)", 2),
+            ([ContentReplaceResult(path="/tmp/a", replaced_count=0)], "No match found in: /tmp/a", 0),
+            # Older execd builds return an empty body instead of counts.
+            ([], "Replaced in: /tmp/a (match count not reported)", None),
+            # A count for another file says nothing about the requested one.
+            (
+                [ContentReplaceResult(path="/tmp/b", replaced_count=0)],
+                "Replaced in: /tmp/a (match count not reported)",
+                None,
+            ),
+            (
+                [
+                    ContentReplaceResult(path="/tmp/b", replaced_count=0),
+                    ContentReplaceResult(path="/tmp/a", replaced_count=2),
+                ],
+                "Replaced in: /tmp/a (2 matches)",
+                2,
+            ),
+        ],
+    )
+    def test_replace_reports_match_count(
+        self,
+        runner: CliRunner,
+        results: list[ContentReplaceResult],
+        message: str,
+        count: int | None,
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.files.replace_contents_detailed.return_value = results
+        args = ["file", "replace", "sb-1", "/tmp/a", "--old", "x", "--new", "y"]
+
+        expected = {"status": "ok", "message": message, "replaced_count": count}
+
+        result = _invoke(runner, [*args, "-o", "json"], sandbox=mock_sb)
+
+        assert result.exit_code == 0
+        assert json.loads(result.output) == expected
+        mock_sb.files.replace_contents_detailed.assert_called_once_with(
+            [ContentReplaceEntry(path="/tmp/a", old_content="x", new_content="y")]
+        )
+
+        result = _invoke(runner, [*args, "-o", "yaml"], sandbox=mock_sb)
+
+        assert result.exit_code == 0
+        assert yaml.safe_load(result.output) == expected
+
+        result = _invoke(runner, [*args, "-o", "table"], sandbox=mock_sb)
+
+        assert result.exit_code == 0
+        assert result.output == f"{'INFO' if count == 0 else 'OK'}: {message}\n"
 
 
 class TestCommandSeparators:
