@@ -1589,7 +1589,7 @@ func TestPooledLongPoolNameMatchingAcrossPauseEvictAndSnapshot(t *testing.T) {
 	}
 }
 
-func TestSyncPauseOrClear_NoActivePoolPodPreservesQueuedResume(t *testing.T) {
+func TestSyncPauseOrClear_NoActivePoolPodAcksQueuedResumeAndStaysFailedOnReconcile(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, corev1.AddToScheme(scheme))
 	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
@@ -1647,12 +1647,13 @@ func TestSyncPauseOrClear_NoActivePoolPodPreservesQueuedResume(t *testing.T) {
 
 	res, err := r.syncPauseOrClear(context.Background(), bs)
 	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{RequeueAfter: time.Second}, res)
+	assert.Equal(t, ctrl.Result{}, res)
 
 	updatedBS := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-queued-resume"}, updatedBS))
 	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updatedBS.Status.Phase)
-	assert.Equal(t, int64(2), updatedBS.Status.PauseObservedGeneration)
+	assert.Equal(t, int64(3), updatedBS.Status.PauseObservedGeneration)
+	assert.Equal(t, "test-pool", updatedBS.Spec.PoolRef)
 
 	var cond *sandboxv1alpha1.BatchSandboxCondition
 	for i := range updatedBS.Status.Conditions {
@@ -1664,6 +1665,24 @@ func TestSyncPauseOrClear_NoActivePoolPodPreservesQueuedResume(t *testing.T) {
 	require.NotNil(t, cond)
 	assert.Equal(t, sandboxv1alpha1.ConditionTrue, cond.Status)
 	assert.Equal(t, "PodNotFound", cond.Reason)
+
+	// A subsequent resume attempt (Generation=4, spec.pause=false) must be refused
+	// without detaching poolRef or panicking on nil Spec.Template.
+	updatedBS.Generation = 4
+	require.NoError(t, c.Update(context.Background(), updatedBS))
+
+	reconcileRes, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: "default", Name: "sbx-queued-resume"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, reconcileRes)
+
+	afterReconcile := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "sbx-queued-resume"}, afterReconcile))
+	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, afterReconcile.Status.Phase)
+	assert.Equal(t, int64(4), afterReconcile.Status.PauseObservedGeneration)
+	assert.Equal(t, "test-pool", afterReconcile.Spec.PoolRef)
+	assert.True(t, hasTrueBatchSandboxCondition(afterReconcile.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))
 }
 
 func TestSyncPauseOrClear_UnlabelledSameNamePodTransitionsToFailed(t *testing.T) {
@@ -1739,4 +1758,176 @@ func TestSyncPauseOrClear_UnlabelledSameNamePodTransitionsToFailed(t *testing.T)
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-pod-1"}, updatedPod))
 	_, hasEvict := updatedPod.Labels[eviction.LabelEvict]
 	assert.False(t, hasEvict, "unrelated pod without pool-name label must not be marked for eviction")
+}
+
+func TestContinueResume_RefusesDetachWhenTemplateIsNil(t *testing.T) {
+	for _, format := range []sandboxv1alpha1.SandboxSnapshotFormat{"", sandboxv1alpha1.SandboxSnapshotFormatQEMUV1} {
+		t.Run("format="+string(format), func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "sbx-nil-template",
+					Namespace:  "default",
+					Generation: 3,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Pause:    ptr.To(false),
+					PoolRef:  "test-pool",
+					Replicas: ptr.To(int32(1)),
+				},
+				Status: sandboxv1alpha1.BatchSandboxStatus{
+					Phase:                   sandboxv1alpha1.BatchSandboxPhaseResuming,
+					PauseObservedGeneration: 3,
+				},
+			}
+			snap := &sandboxv1alpha1.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      internalPauseSnapshotName(bs.Name),
+					Namespace: "default",
+				},
+				Status: sandboxv1alpha1.SandboxSnapshotStatus{
+					Phase:  sandboxv1alpha1.SandboxSnapshotPhaseSucceed,
+					Format: format,
+				},
+			}
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}, &sandboxv1alpha1.SandboxSnapshot{}).
+				WithObjects(bs, snap).
+				Build()
+			r := &BatchSandboxReconciler{
+				Client:              c,
+				APIReader:           c,
+				Scheme:              scheme,
+				Recorder:            record.NewFakeRecorder(10),
+				StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+			}
+
+			res, err := r.continueResume(context.Background(), bs)
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, res)
+
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: bs.Name}, updated))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
+			assert.Equal(t, "test-pool", updated.Spec.PoolRef)
+			assert.True(t, hasTrueBatchSandboxCondition(updated.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))
+		})
+	}
+}
+
+func TestSyncPauseOrClear_SnapshotFailedAlignsFindPodForSandbox(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name         string
+		pod          *corev1.Pod
+		extraAnnoKey string
+	}{
+		{
+			name: "released pod",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pool-pod-1",
+					Namespace: "default",
+					Labels:    map[string]string{labelPoolName: "test-pool"},
+				},
+			},
+			extraAnnoKey: annoAllocReleasedKey,
+		},
+		{
+			name: "terminating pod",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "pool-pod-1",
+					Namespace:         "default",
+					Labels:            map[string]string{labelPoolName: "test-pool"},
+					DeletionTimestamp: &now,
+					Finalizers:        []string{"test/finalizer"},
+				},
+			},
+		},
+		{
+			name: "unlabelled same-name pod",
+			pod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "pool-pod-1",
+					Namespace: "default",
+				},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+
+			annos := map[string]string{
+				annoAllocStatusKey: `{"pods":["pool-pod-1"],"poolRef":"test-pool","generation":2}`,
+			}
+			if tc.extraAnnoKey != "" {
+				annos[tc.extraAnnoKey] = `{"pods":["pool-pod-1"]}`
+			}
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "sbx-snap-failed",
+					Namespace:   "default",
+					Generation:  2,
+					Annotations: annos,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Pause:    ptr.To(true),
+					PoolRef:  "test-pool",
+					Replicas: ptr.To(int32(1)),
+				},
+				Status: sandboxv1alpha1.BatchSandboxStatus{
+					Phase:                   sandboxv1alpha1.BatchSandboxPhasePausing,
+					PauseObservedGeneration: 2,
+				},
+			}
+			snap := &sandboxv1alpha1.SandboxSnapshot{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      internalPauseSnapshotName(bs.Name),
+					Namespace: "default",
+				},
+				Status: sandboxv1alpha1.SandboxSnapshotStatus{
+					Phase: sandboxv1alpha1.SandboxSnapshotPhaseFailed,
+				},
+			}
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&sandboxv1alpha1.BatchSandbox{}, &sandboxv1alpha1.SandboxSnapshot{}).
+				WithObjects(tc.pod, bs, snap).
+				Build()
+			r := &BatchSandboxReconciler{
+				Client:              c,
+				APIReader:           c,
+				Scheme:              scheme,
+				Recorder:            record.NewFakeRecorder(10),
+				StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+			}
+
+			res, err := r.syncPauseOrClear(context.Background(), bs)
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, res)
+
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: bs.Name}, updated))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseFailed, updated.Status.Phase)
+			var pauseFailed *sandboxv1alpha1.BatchSandboxCondition
+			for i := range updated.Status.Conditions {
+				if updated.Status.Conditions[i].Type == sandboxv1alpha1.BatchSandboxConditionPauseFailed {
+					pauseFailed = &updated.Status.Conditions[i]
+					break
+				}
+			}
+			require.NotNil(t, pauseFailed)
+			assert.Equal(t, sandboxv1alpha1.ConditionTrue, pauseFailed.Status)
+			assert.Equal(t, "PodNotFound", pauseFailed.Reason)
+		})
+	}
 }

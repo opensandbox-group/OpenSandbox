@@ -46,6 +46,7 @@ const internalPauseSnapshotSuffix = "-pause"
 const supportedPauseReplicas int32 = 1
 
 var errNoActivePoolPodsForPause = stderrors.New("no allocated pods found for pooled BatchSandbox")
+var errMissingTemplateForResume = stderrors.New("pooled BatchSandbox has no concrete pod template")
 
 const (
 	vmStateRestoreVolumeName = "opensandbox-vmstate-restore"
@@ -320,6 +321,25 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 				log.Info("Dispatch: sandbox is not paused, skipping resume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 				return ctrl.Result{}, false, nil
 			}
+			if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseFailed &&
+				(bs.Spec.Template == nil ||
+					(hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed) &&
+						!hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionResumeFailed))) {
+				reason := "SandboxFailed"
+				msg := "Cannot resume: sandbox is in Failed state"
+				if bs.Spec.Template == nil {
+					reason = "NoTemplate"
+					msg = "Cannot resume: sandbox failed without a concrete pod template"
+				}
+				log.Info("Dispatch: refusing resume on Failed sandbox", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "reason", reason)
+				if err := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, ""); err != nil {
+					return ctrl.Result{}, true, err
+				}
+				if err := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, reason, msg); err != nil {
+					return ctrl.Result{}, true, err
+				}
+				return ctrl.Result{}, true, nil
+			}
 			log.Info("Dispatch: handleResume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 			result, err := r.handleResume(ctx, bs)
 			return result, true, err
@@ -501,28 +521,11 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 			if stderrors.Is(err, errNoActivePoolPodsForPause) {
 				log.Info("No active pool pods left to complete pause; transitioning sandbox to Failed", "error", err.Error())
 				r.deleteTaskScheduler(ctx, bs)
-				var latest *sandboxv1alpha1.BatchSandbox
-				if statusErr := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-					latest = &sandboxv1alpha1.BatchSandbox{}
-					if getErr := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); getErr != nil {
-						return getErr
-					}
-					latest.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseFailed
-					// Only acknowledge the generation while pause is still requested, so a
-					// queued resume (spec.pause=false) remains unobserved for the next reconcile.
-					if latest.Spec.Pause != nil && *latest.Spec.Pause {
-						latest.Status.PauseObservedGeneration = latest.Generation
-					}
-					applyBatchSandboxPhaseConditions(&latest.Status)
-					setConditionInStatus(&latest.Status, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, "PodNotFound", err.Error())
-					return r.Status().Update(ctx, latest)
-				}); statusErr != nil {
-					return ctrl.Result{}, statusErr
+				if ackErr := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, ""); ackErr != nil {
+					return ctrl.Result{}, ackErr
 				}
-				r.StatusRVExpectation.Expect(latest)
-				bs.Status = latest.Status
-				if latest.Spec.Pause != nil && !*latest.Spec.Pause {
-					return ctrl.Result{RequeueAfter: time.Second}, nil
+				if condErr := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, "PodNotFound", err.Error()); condErr != nil {
+					return ctrl.Result{}, condErr
 				}
 				return ctrl.Result{}, nil
 			}
@@ -774,6 +777,12 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 		}
 		imageMap[c.ContainerName] = immutableImage
 	}
+	if bs.Spec.Template == nil && strategy.NewPoolStrategy(bs).IsPooledMode() {
+		const msg = "Cannot resume: pooled sandbox has no concrete pod template"
+		_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, "")
+		_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "NoTemplate", msg)
+		return ctrl.Result{}, nil
+	}
 	if snapshot.Status.Format == sandboxv1alpha1.SandboxSnapshotFormatQEMUV1 {
 		if bs.Spec.Template == nil {
 			msg := "qemu-v1 restore requires a concrete pod template"
@@ -809,6 +818,9 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 			ensureImagePullSecret(latest.Spec.Template, r.ResumePullSecret)
 		}
 
+		if latest.Spec.Template == nil && latest.Spec.PoolRef != "" {
+			return errMissingTemplateForResume
+		}
 		if latest.Spec.PoolRef != "" {
 			latest.Spec.PoolRef = ""
 			controllerutil.RemoveFinalizer(latest, finalizerPoolAllocation)
@@ -821,6 +833,12 @@ func (r *BatchSandboxReconciler) continueResume(ctx context.Context, bs *sandbox
 		patched = latest.DeepCopy()
 		return nil
 	}); err != nil {
+		if stderrors.Is(err, errMissingTemplateForResume) {
+			const msg = "Cannot resume: pooled sandbox has no concrete pod template"
+			_ = r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseFailed, "")
+			_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, "NoTemplate", msg)
+			return ctrl.Result{}, nil
+		}
 		return ctrl.Result{}, err
 	}
 
@@ -1033,17 +1051,46 @@ func (r *BatchSandboxReconciler) ackPauseWithPhase(ctx context.Context, bs *sand
 	return nil
 }
 
-// findPodForSandbox finds the Pod associated with a BatchSandbox.
+// findPodForSandbox finds an active Pod associated with a BatchSandbox.
 func (r *BatchSandboxReconciler) findPodForSandbox(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) (*corev1.Pod, error) {
 	poolStrategy := strategy.NewPoolStrategy(bs)
+	if poolStrategy.IsPooledMode() {
+		latestBS := &sandboxv1alpha1.BatchSandbox{}
+		if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latestBS); err != nil {
+			return nil, err
+		}
+		activeNames, err := activePoolPodNamesForPause(latestBS)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range activeNames {
+			pod := &corev1.Pod{}
+			if err := r.liveReader().Get(ctx, types.NamespacedName{Namespace: latestBS.Namespace, Name: name}, pod); err != nil {
+				if errors.IsNotFound(err) {
+					continue
+				}
+				return nil, err
+			}
+			if !pod.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if _, ok := podMatchesPoolRef(pod, latestBS.Spec.PoolRef); !ok {
+				continue
+			}
+			return pod, nil
+		}
+		return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
+	}
 	pods, err := r.listPods(ctx, poolStrategy, bs)
 	if err != nil {
 		return nil, err
 	}
-	if len(pods) == 0 {
-		return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
+	for _, pod := range pods {
+		if pod != nil && pod.DeletionTimestamp.IsZero() {
+			return pod, nil
+		}
 	}
-	return pods[0], nil
+	return nil, fmt.Errorf("no pods found for BatchSandbox %s/%s", bs.Namespace, bs.Name)
 }
 
 func (r *BatchSandboxReconciler) liveReader() client.Reader {

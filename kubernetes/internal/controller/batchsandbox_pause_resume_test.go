@@ -1806,7 +1806,11 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 	ctx := context.Background()
 
 	poolPod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "pool-pod-0", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pool-pod-0",
+			Namespace: "default",
+			Labels:    map[string]string{labelPoolName: "pool-a"},
+		},
 		Spec: corev1.PodSpec{
 			NodeName:   "test-node",
 			Containers: []corev1.Container{{Name: "sandbox", Image: "img"}},
