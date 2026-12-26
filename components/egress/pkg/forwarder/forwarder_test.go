@@ -23,9 +23,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -410,6 +412,34 @@ func TestProbeGateway(t *testing.T) {
 
 	srv.Close()
 	require.Error(t, f.ProbeGateway(context.Background()))
+}
+
+func TestProbeGatewaySingleStackReturnsFirstTLSError(t *testing.T) {
+	srv, _ := newGateway(t, http.StatusOK, true)
+	f := newTestForwarder(t, srv, true, Identity{SandboxID: "sbx-1"})
+	f.cfg.RootCAs = x509.NewCertPool()
+	f.handshakeTimeout = 500 * time.Millisecond
+
+	backup := netip.MustParseAddr("127.0.0.2")
+	// The listen backlog allows TCP to connect while leaving TLS unanswered.
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: backup.AsSlice(), Port: f.cfg.Port})
+	if errors.Is(err, syscall.EADDRNOTAVAIL) {
+		t.Skipf("second IPv4 loopback address unavailable: %v", err)
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	f.SetResolveHost(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr(f.cfg.Host), backup}, nil
+	})
+
+	var certErr x509.UnknownAuthorityError
+	require.ErrorAs(t, f.ProbeGateway(t.Context()), &certErr)
+	require.NoError(t, ln.SetDeadline(time.Now().Add(50*time.Millisecond)))
+	conn, err := ln.AcceptTCP()
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded, "probe must stop dialing after the first TCP success")
 }
 
 func TestDialGatewayUsesCustomResolveHost(t *testing.T) {

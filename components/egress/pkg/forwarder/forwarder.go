@@ -344,7 +344,7 @@ func dialResolvedAddrs(
 	dialCtx, cancelDial := context.WithDeadline(ctx, deadline)
 	defer cancelDial()
 	portStr := strconv.Itoa(port)
-	attempt := func(attemptCtx context.Context, ip netip.Addr) (net.Conn, error) {
+	attemptTCP := func(attemptCtx context.Context, ip netip.Addr) (net.Conn, error) {
 		if err := context.Cause(attemptCtx); err != nil {
 			return nil, err
 		}
@@ -365,9 +365,7 @@ func dialResolvedAddrs(
 			}
 			return nil, err
 		}
-		// The TCP deadline limits new connections. An established socket gets
-		// its existing TLS handshake budget, canceled if another candidate wins.
-		return ready(ctx, conn)
+		return conn, nil
 	}
 
 	if len(ips) == 0 {
@@ -386,17 +384,24 @@ func dialResolvedAddrs(
 			ordered = append(ordered, ips[1:i+1]...)
 			ips = append(ordered, ips[i+2:]...)
 		}
-		return dialStaggered(ctx, dialCtx, ips, attempt)
+		return dialStaggered(ctx, dialCtx, ips, func(attemptCtx context.Context, ip netip.Addr) (net.Conn, error) {
+			conn, err := attemptTCP(attemptCtx, ip)
+			if err != nil {
+				return nil, err
+			}
+			// TLS has its own deadline and ends early if another candidate wins.
+			return ready(ctx, conn)
+		})
 	}
 
 	var lastErr error
 	for i, ip := range ips {
 		now := time.Now()
 		attemptCtx, cancel := context.WithDeadline(dialCtx, now.Add(deadline.Sub(now)/time.Duration(len(ips)-i)))
-		conn, err := attempt(attemptCtx, ip)
+		conn, err := attemptTCP(attemptCtx, ip)
 		cancel()
 		if err == nil {
-			return conn, nil
+			return ready(ctx, conn)
 		}
 		lastErr = err
 		if dialCtx.Err() != nil {
