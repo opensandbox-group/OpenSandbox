@@ -259,6 +259,9 @@ class WorkloadProvider(ABC):
     def get_status(self, workload: Any) -> Dict[str, Any]:
         """Return a dict with ``state``, ``reason``, ``message``, ``last_transition_at``.
 
+        For a failed workload, set ``message_is_fallback=True`` when supplying
+        a placeholder so creation can look up Pod details before rollback.
+
         Providers that support pool-based allocation may report
         ``state="Pending"`` with ``reason="POOL_CAPACITY_EXHAUSTED"`` while
         waiting for pool capacity; ``KubernetesSandboxService`` enforces

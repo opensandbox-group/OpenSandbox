@@ -148,7 +148,9 @@ _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS = 600.0
 _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 
 
-#: Upper bound on the extra time a create timeout spends reading Pod details.
+# Early failures only need Pod status. Keep the longer budget for readiness
+# timeouts, which also fetch Warning events.
+_EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS = 1.0
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
 # Waits between attempts of one API call during managed-PVC cleanup.
@@ -707,20 +709,24 @@ class KubernetesSandboxService(
                             },
                         )
                     if current_state == "Failed":
+                        failure = current_message or current_reason or "no failure details"
                         error_code = SandboxErrorCodes.K8S_POD_FAILED
                         if (
                             isinstance(self.workload_provider, AgentSandboxProvider)
                             and current_reason == AgentSandboxProvider.INVALID_CONFIGURATION_REASON
                         ):
                             error_code = SandboxErrorCodes.K8S_INVALID_CONFIGURATION
+                        elif not current_message or status_info.get("message_is_fallback"):
+                            details = await self._startup_failure_details(
+                                sandbox_id, workload, status_only=True
+                            )
+                            if details:
+                                failure = f"{failure.removesuffix('.')}. Pod startup details: {details}"
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
                                 "code": error_code,
-                                "message": (
-                                    f"Sandbox {sandbox_id} failed: "
-                                    f"{current_message or current_reason or 'no failure details'}"
-                                ),
+                                "message": f"Sandbox {sandbox_id} failed: {failure}",
                             },
                         )
                     if current_state == "Stopping":
@@ -821,13 +827,12 @@ class KubernetesSandboxService(
                 unsubscribe()
 
     async def _startup_failure_details(
-        self, sandbox_id: str, workload: Any
+        self, sandbox_id: str, workload: Any, *, status_only: bool = False
     ) -> Optional[str]:
-        """Best-effort Pod failure reason for a create timeout.
+        """Best-effort Pod failure reason for a failed or timed-out create.
 
-        Never raises, and is bounded by ``_STARTUP_DETAILS_TIMEOUT_SECONDS``:
-        a failed or slow lookup must not change the timeout error or hold up
-        the rollback that follows it.
+        Bound the wait before rollback. A blocking Kubernetes call may still
+        finish in the worker thread after the caller times out.
         """
         try:
             return await asyncio.wait_for(
@@ -836,8 +841,13 @@ class KubernetesSandboxService(
                     sandbox_id,
                     self._resolve_namespace(),
                     workload,
+                    status_only=status_only,
                 ),
-                timeout=_STARTUP_DETAILS_TIMEOUT_SECONDS,
+                timeout=(
+                    _EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS
+                    if status_only
+                    else _STARTUP_DETAILS_TIMEOUT_SECONDS
+                ),
             )
         except Exception as exc:
             logger.warning(

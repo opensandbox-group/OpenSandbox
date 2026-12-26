@@ -795,8 +795,13 @@ class AgentSandboxProvider(WorkloadProvider):
             state = "Terminated"
             message = message or "Sandbox pod completed successfully."
         elif reason == "PodFailed":
-            state = "Failed"
-            message = message or "Sandbox pod failed."
+            return {
+                "state": "Failed",
+                "reason": reason,
+                "message": message or "Sandbox pod failed.",
+                "message_is_fallback": not message,
+                "last_transition_at": last_transition_at,
+            }
         elif (
             cond_status == "False"
             and reason == self.INVALID_CONFIGURATION_REASON
