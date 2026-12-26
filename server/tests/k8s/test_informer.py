@@ -612,6 +612,28 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") == confirmed
         assert informer.list_if_synced() is not None
 
+    @pytest.mark.parametrize("live_read", ["get", "list"])
+    def test_live_read_during_resync_preserves_confirmation_for_newer_snapshot(self, live_read):
+        publishing = {**_obj("foo", "2-publishing"), "state": "Publishing"}
+        paused = {**_obj("foo", "3-paused"), "state": "Paused"}
+
+        def list_fn():
+            # Both operations finish after the resync starts but before its snapshot.
+            informer.track_external_write(
+                "foo", confirm=lambda cr: cr["state"] in ("Publishing", "Paused")
+            )
+            if live_read == "get":
+                informer.observe_live_get("foo", publishing, informer.write_sequence)
+            else:
+                informer.observe_live_list([publishing], informer.write_sequence, complete=True)
+            return {"metadata": {"resourceVersion": "4"}, "items": [paused]}
+
+        informer = _make_informer(list_fn=list_fn)
+        assert informer._full_resync()
+        # WATCH starts at the LIST cursor and will never replay "2-publishing".
+        assert informer.get_if_synced("foo") is paused
+        assert informer.list_if_synced() == [paused]
+
     def test_external_write_during_list_does_not_abort_resync(self):
         list_started = threading.Event()
         release_list = threading.Event()

@@ -268,10 +268,10 @@ class WorkloadInformer:
 
         Other objects stay cached and in-flight LIST resyncs are not aborted.
         When ``confirm`` is provided, a cached or incoming WATCH/LIST object
-        satisfying ``confirm(obj)`` clears the pending write immediately;
-        otherwise a subsequent linearizable live GET/LIST promotes it to the
-        observed ``resourceVersion`` (or ``_DELETED``), and any LIST started
-        after the write clears it unconditionally.
+        satisfying ``confirm(obj)`` clears the pending write immediately.
+        While synced, a live GET/LIST can pin the observed ``resourceVersion``
+        if there is no predicate or the object satisfies it. A full resync
+        started after the write clears it unconditionally.
 
         For a delete, pass the target's pre-delete resourceVersion so a
         DELETED event received before the RPC returned can confirm it.
@@ -358,6 +358,10 @@ class WorkloadInformer:
         read_write_sequence: int,
     ) -> None:
         """Promote satisfied external writes to a concrete token. Caller must hold ``_lock``."""
+        # An in-flight LIST can skip this version and start WATCH past it.
+        # Keep the predicate so the newer snapshot can confirm the write.
+        if obj is not None and not self._has_synced:
+            return
         tokens = self._pending_writes.get(name)
         if not tokens:
             return
