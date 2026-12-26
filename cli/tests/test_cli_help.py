@@ -56,6 +56,11 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_create_help_describes_minimum_lifetime(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        assert "at least 60 seconds" in " ".join(result.output.split())
+
     def test_create_help_describes_template_env(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "create", "--help"])
         assert result.exit_code == 0

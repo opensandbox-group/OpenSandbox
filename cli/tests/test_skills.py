@@ -694,6 +694,7 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`--timeout` or `defaults.timeout` to at least 60 seconds" in content
         assert "`--timeout` (required), `--env`, `--metadata`" in content
         assert "runtime environment overrides for new commands and sessions" in content
         assert "does not restart the template entrypoint" in content
