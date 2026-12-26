@@ -139,7 +139,17 @@ def compute_backoff(
     base_s = policy.initial_backoff.total_seconds()
     m = policy.backoff_multiplier
 
-    exp_s = min(max_s, base_s * (m**retry_index)) if base_s > 0 else 0.0
+    exp_s = 0.0
+    if policy.jitter is not JitterMode.DECORRELATED and base_s > 0:
+        if base_s >= max_s:
+            exp_s = max_s
+        else:
+            try:
+                exp_s = min(max_s, base_s * (m**retry_index))
+            except OverflowError:
+                # An overflowing power with a positive timedelta base
+                # exceeds every representable timedelta cap.
+                exp_s = max_s
 
     if policy.jitter is JitterMode.NONE:
         sleep_s = exp_s
@@ -160,7 +170,12 @@ def compute_backoff(
             else:
                 sleep_s = rng.uniform(lower, upper)
 
-    return timedelta(seconds=max(0.0, sleep_s))
+    # total_seconds() can round a large timedelta cap up, even beyond
+    # timedelta.max. Return the exact configured cap instead of reconstructing
+    # it from that rounded value.
+    if sleep_s >= max_s:
+        return policy.max_backoff
+    return min(policy.max_backoff, timedelta(seconds=max(0.0, sleep_s)))
 
 
 # Fixed operational ceiling for server-supplied ``Retry-After`` waits.
