@@ -1433,6 +1433,46 @@ class TestSandboxResume:
 
 class TestSandboxMetrics:
     @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_metrics_watch_warnings_only(self, runner: CliRunner, fmt: str) -> None:
+        sandbox = MagicMock()
+        response = sandbox.metrics._httpx_client.stream.return_value.__enter__.return_value
+        response.iter_lines.return_value = ['{"error": "sample unavailable"}']
+
+        result = _invoke(
+            runner, ["sandbox", "metrics", "sb-1", "--watch", "-o", fmt], sandbox=sandbox
+        )
+
+        assert result.exit_code == 0
+        assert result.stdout == ""
+        assert result.stderr.strip() == "WARN: Metrics stream error: sample unavailable"
+
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_metrics_watch_keeps_warnings_off_stdout(self, runner: CliRunner, fmt: str) -> None:
+        sample = {"cpu_count": 2, "cpu_used_pct": 12.5, "mem_total_mib": 1024, "mem_used_mib": 256}
+        sandbox = MagicMock()
+        response = sandbox.metrics._httpx_client.stream.return_value.__enter__.return_value
+        response.iter_lines.return_value = [
+            "data: " + json.dumps(dict(sample, timestamp=1710000000000)),
+            '{"error": "sample unavailable"}',
+            "data: {",
+            "data: " + json.dumps(dict(sample, timestamp=1710000001000)),
+        ]
+
+        result = _invoke(
+            runner, ["sandbox", "metrics", "sb-1", "--watch", "-o", fmt], sandbox=sandbox
+        )
+
+        assert result.exit_code == 0
+        if fmt == "json":
+            samples = [json.loads(line) for line in result.stdout.splitlines()]
+        else:
+            samples = list(yaml.safe_load_all(result.stdout))
+        assert [item["timestamp"] for item in samples] == [1710000000000, 1710000001000]
+        assert all("message" not in item and "status" not in item for item in samples)
+        assert "Metrics stream error: sample unavailable" in result.stderr
+        assert "Metrics stream error: invalid JSON" in result.stderr
+
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
     def test_metrics_fetches_snapshot(self, runner: CliRunner, fmt: str) -> None:
         mock_sb = MagicMock()
         mock_sb.get_metrics.return_value = SandboxMetrics(

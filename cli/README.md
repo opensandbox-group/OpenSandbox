@@ -269,6 +269,8 @@ osb sandbox metrics <sandbox-id> --watch -o raw
 
 With `-o raw`, a snapshot and each `--watch` sample print the same one-line CPU/memory summary. Use `-o json` for every metrics field.
 
+With `sandbox metrics --watch`, `-o json` writes one JSON object per line and `-o yaml` writes one YAML document per sample. The CLI sends warnings to stderr and continues streaming valid samples to stdout.
+
 ### Pause a sandbox
 
 Pause is asynchronous. `Pause request accepted` confirms that the server accepted the request, not that the sandbox has reached the `Paused` state. Poll the sandbox until the transition finishes:

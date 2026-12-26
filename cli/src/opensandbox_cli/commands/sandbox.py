@@ -1055,7 +1055,11 @@ def sandbox_metrics(
     watch: bool,
     output_format: str | None,
 ) -> None:
-    """Get sandbox resource metrics."""
+    """Get sandbox resource metrics.
+
+    With --watch, JSON emits one object per line and YAML emits one document
+    per sample. Stream warnings go to stderr.
+    """
     fallback = "raw" if watch else "table"
     prepare_output(
         obj, output_format, allowed=("table", "json", "yaml", "raw"), fallback=fallback
