@@ -442,6 +442,48 @@ func TestRun_BurstExitPreservesWorkerTerminationLog(t *testing.T) {
 	}
 }
 
+func TestRun_BurstExitIncludesPreStartFailureAlongsidePriorWorkerError(t *testing.T) {
+	var buf bytes.Buffer
+	dir := t.TempDir()
+	termLog := filepath.Join(dir, "termination-log")
+	hookOnceMarker := filepath.Join(dir, "prestart.once")
+	hookScript := filepath.Join(dir, "prestart.sh")
+	script := fmt.Sprintf("#!/bin/sh\nif [ ! -f %q ]; then\n  touch %q\n  exit 0\nfi\nexit 1\n", hookOnceMarker, hookOnceMarker)
+	if err := os.WriteFile(hookScript, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-exit1",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_TERMLOG_MSG=failed to load initial egress policy: invalid CIDR",
+	)
+	spec.PreStart = []Hook{{Argv: []string{hookScript}}}
+	spec.TerminationLog = termLog
+	spec.BurstMax = 2
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Run(ctx, spec); !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	got := logger.ReadTerminationLog(termLog)
+	for _, sub := range []string{
+		"supervisor: crashloop budget exceeded; prestart hook",
+		hookScript,
+		"last error: failed to load initial egress policy: invalid CIDR",
+	} {
+		if !strings.Contains(got, sub) {
+			t.Fatalf("termination log %q missing %q", got, sub)
+		}
+	}
+}
+
 func TestRun_BurstExitCapsWrappedWorkerTerminationLogTo4096(t *testing.T) {
 	var buf bytes.Buffer
 	termLog := filepath.Join(t.TempDir(), "termination-log")

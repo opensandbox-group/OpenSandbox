@@ -70,7 +70,7 @@ func Run(ctx context.Context, spec Spec) error {
 			lastFailure = hookErr.Error()
 			starts.record()
 			if exitOnBurst(starts, spec, ew, attempt) {
-				writeBurstTerminationLog(spec.TerminationLog, lastFailure)
+				WriteTerminationSummary(spec.TerminationLog, fmt.Sprintf("%s; %s", ErrBurstExceeded.Error(), lastFailure))
 				return ErrBurstExceeded
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
