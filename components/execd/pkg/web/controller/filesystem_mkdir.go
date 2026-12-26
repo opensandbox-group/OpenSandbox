@@ -23,7 +23,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -88,7 +87,7 @@ func makeDirs(request map[string]model.Permission) error {
 	// A retry skips existing directories, so validate before creating any.
 	dirs := make([]requestedDir, 0, len(pending))
 	for abs, perm := range pending {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
+		mode, err := parseMode(perm.Mode)
 		if err != nil {
 			return err
 		}
@@ -97,7 +96,7 @@ func makeDirs(request map[string]model.Permission) error {
 			return err
 		}
 		dirs = append(dirs, requestedDir{
-			path: abs, mode: os.FileMode(mode), ownership: ownership,
+			path: abs, mode: mode, ownership: ownership,
 			owner: perm.Owner, group: perm.Group,
 		})
 	}

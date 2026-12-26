@@ -141,6 +141,10 @@ func parseUploadMetadata(header *multipart.FileHeader) (*model.FileMetadata, *up
 	if meta.Path == "" {
 		return nil, newUploadError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, "metadata path is empty")
 	}
+	// Check the mode before the file is written, not when it is applied after.
+	if _, err := parseMode(meta.Mode); err != nil {
+		return nil, newUploadError(http.StatusBadRequest, model.ErrorCodeInvalidFileMetadata, err.Error())
+	}
 	return &meta, nil
 }
 

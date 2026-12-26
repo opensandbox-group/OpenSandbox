@@ -64,11 +64,11 @@ func ChmodFile(file string, perms model.Permission) error {
 	}
 
 	if perms.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perms.Mode), 8, 32)
+		mode, err := parseMode(perms.Mode)
 		if err != nil {
 			return err
 		}
-		err = os.Chmod(abs, os.FileMode(mode))
+		err = os.Chmod(abs, mode)
 		if err != nil {
 			return err
 		}
