@@ -621,7 +621,11 @@ class KubernetesSandboxService(
                 try:
                     workload = pending_workload
                     pending_workload = None
-                    if workload is None:
+                    # A delete can complete before the ready event arrives or
+                    # while it is queued. Check cache visibility at consumption.
+                    if workload is None or not self.workload_provider.is_current_workload_event(
+                        self._resolve_namespace(), workload
+                    ):
                         reading_workload = True
                         try:
                             workload = await asyncio.to_thread(

@@ -33,6 +33,8 @@ from opensandbox_server.services.k8s import kubernetes_service as kubernetes_ser
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
 from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.services.k8s.client import K8sClient
+from opensandbox_server.services.k8s.informer import WorkloadInformer
 from opensandbox_server.api import lifecycle
 from opensandbox_server.services.constants import (
     EXECD_ACCESS_TOKEN_ENV,
@@ -4818,6 +4820,53 @@ async def test_create_wait_uses_event_object(k8s_service, notification):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_cls", [BatchSandboxProvider, AgentSandboxProvider])
+@pytest.mark.parametrize("delete_at", ["before_event", "after_event", None])
+async def test_create_wait_rechecks_queued_ready_event(k8s_service, k8s_runtime_config, provider_cls, delete_at):
+    with patch.object(K8sClient, "_load_config"):
+        client = K8sClient(k8s_runtime_config)
+    provider = provider_cls(client)
+    k8s_service.workload_provider = provider
+    namespace = k8s_service.namespace
+    name = "test-sandbox"
+    metadata = {"name": name, "uid": "uid-1"}
+    pending = {"metadata": {**metadata, "resourceVersion": "one"}}
+    ready = {"metadata": {**metadata, "resourceVersion": "two"}}
+    informer = WorkloadInformer(lambda: {"metadata": {"resourceVersion": "one"}, "items": [pending]})
+    assert informer._full_resync()
+    client._informers[provider.group, provider.version, provider.plural, namespace] = informer
+
+    def status(workload):
+        if workload is pending:
+            # Keep the waiter in its first status check while WATCH queues a
+            # ready event. Its matching DELETED has not been delivered yet.
+            if delete_at == "before_event":
+                informer.track_delete(name, {"details": metadata})
+            informer._handle_event({"type": "MODIFIED", "object": ready})
+            if delete_at == "after_event":
+                informer.track_delete(name, {"details": metadata})
+            return {"state": "Pending", "reason": "", "message": ""}
+        assert workload is ready
+        return {"state": "Running", "reason": "", "message": ""}
+
+    with (
+        patch.object(provider, "get_status", side_effect=status) as get_status,
+        patch.object(client.get_custom_objects_api(), "get_namespaced_custom_object",
+                     side_effect=ApiException(status=404)) as live_get,
+    ):
+        wait = k8s_service._wait_for_sandbox_ready(name, poll_interval_seconds=30)
+        if delete_at is None:
+            assert await asyncio.wait_for(wait, timeout=2) is ready
+            live_get.assert_not_called()
+        else:
+            with pytest.raises(HTTPException) as exc:
+                await asyncio.wait_for(wait, timeout=2)
+            assert exc.value.status_code == 409
+            live_get.assert_called()
+            get_status.assert_called_once_with(pending)
 
 
 @pytest.mark.asyncio
