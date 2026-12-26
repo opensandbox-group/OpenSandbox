@@ -6257,6 +6257,85 @@ class TestDockerVolumeValidation:
         assert "symlink" in exc_info.value.detail["message"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("api_version", "options", "native"),
+        [
+            ("1.45", {"o": "bind", "type": "none"}, True),
+            ("1.55", {"o": "ro,rbind", "type": "none"}, True),
+            ("1.44", {"o": "bind", "type": "none"}, False),
+            ("1.55", None, False),
+        ],
+    )
+    async def test_bind_backed_pvc_subpath(
+        self,
+        mock_docker: MagicMock,
+        api_version: str,
+        options: dict[str, str] | None,
+        native: bool,
+    ) -> None:
+        """Mount a bind-backed volume through its driver before selecting the subdirectory."""
+        client = mock_docker.from_env.return_value
+        client.containers.list.return_value = []
+        client.api.api_version = api_version
+        client.api.inspect_volume.return_value = {
+            "Name": "training",
+            "Driver": "local",
+            "Options": options,
+            "Mountpoint": "/volumes/training/_data",
+        }
+        client.api.create_host_config.return_value = {}
+        client.api.create_container.return_value = {"Id": "cid"}
+        service = DockerSandboxService(config=_app_config())
+        request = CreateSandboxRequest(
+            image=ImageSpec(uri="python:3.11"),
+            timeout=120,
+            resource_limits=ResourceLimits(root={}),
+            entrypoint=["python"],
+        )
+        request.volumes = [
+            Volume(
+                name="train",
+                pvc=PVC(claim_name="training"),
+                mount_path="/mnt/train",
+                sub_path="datasets/train",
+                read_only=True,
+            ),
+            Volume(name="all", pvc=PVC(claim_name="training"), mount_path="/mnt/all"),
+        ]
+
+        # The server may see a different filesystem at the daemon's mountpoint.
+        def server_realpath(path: str, **kwargs: Any) -> str:
+            if native and path == "/volumes/training/_data/datasets/train":
+                return "/other/datasets/train"
+            return path
+
+        with (
+            patch("opensandbox_server.services.docker.volumes.os.path.realpath", server_realpath),
+            patch.object(service, "_ensure_image_available"),
+            patch.object(service, "_prepare_sandbox_runtime"),
+        ):
+            await service.create_sandbox(request)
+
+        config = client.api.create_host_config.call_args.kwargs
+        if native:
+            assert config["binds"] == ["training:/mnt/all:rw"]
+            assert config["mounts"] == [
+                {
+                    "Type": "volume",
+                    "Source": "training",
+                    "Target": "/mnt/train",
+                    "ReadOnly": True,
+                    "VolumeOptions": {"Subpath": "datasets/train", "NoCopy": True},
+                }
+            ]
+        else:
+            assert "mounts" not in config
+            assert config["binds"] == [
+                "/volumes/training/_data/datasets/train:/mnt/train:ro",
+                "training:/mnt/all:rw",
+            ]
+
+    @pytest.mark.asyncio
     async def test_pvc_subpath_binds_resolved_to_mountpoint(self, mock_docker):
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
