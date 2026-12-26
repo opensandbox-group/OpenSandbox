@@ -170,6 +170,10 @@ func (s *Sandbox) templateBacked() bool {
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
 func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCreateOptions) (*Sandbox, error) {
+	return createSandboxWithRollback(ctx, config, opts, nil)
+}
+
+func createSandboxWithRollback(ctx context.Context, config ConnectionConfig, opts SandboxCreateOptions, onRollback func(*Sandbox, error)) (*Sandbox, error) {
 	hasPoolRef := strings.TrimSpace(opts.Extensions["poolRef"]) != ""
 	snapshotID := opts.SnapshotID
 	if hasPoolRef {
@@ -246,7 +250,7 @@ func CreateSandbox(ctx context.Context, config ConnectionConfig, opts SandboxCre
 		return nil, fmt.Errorf("opensandbox: create sandbox: missing sandbox ID in response")
 	}
 
-	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, started, opts.readyOptions())
+	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginUnknown, started, opts.readyOptions(), onRollback)
 }
 
 // SandboxFromTemplateOptions configures template-based sandbox creation.
@@ -332,7 +336,7 @@ func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, tem
 		return nil, fmt.Errorf("opensandbox: create sandbox from template: missing sandbox ID in response")
 	}
 
-	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginTemplate, started, opts.readyOptions())
+	return finishCreate(ctx, config, lc, created, startupSource, SandboxOriginTemplate, started, opts.readyOptions(), nil)
 }
 
 // readyOptions is the shared subset of create options that controls the
@@ -368,7 +372,7 @@ func (o SandboxFromTemplateOptions) readyOptions() readyOptions {
 // caller created the sandbox from a template); the server can refine it via
 // the OPEN-SANDBOX-ORIGIN header during execd resolution. On failure the
 // created sandbox is deleted best-effort.
-func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleClient, created *SandboxInfo, startupSource string, origin SandboxOrigin, started time.Time, opts readyOptions) (*Sandbox, error) {
+func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleClient, created *SandboxInfo, startupSource string, origin SandboxOrigin, started time.Time, opts readyOptions, onRollback func(*Sandbox, error)) (*Sandbox, error) {
 	sb := &Sandbox{
 		id:        created.ID,
 		config:    &config,
@@ -376,10 +380,18 @@ func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleCli
 		origin:    origin,
 	}
 
-	if err := sb.waitForRunning(ctx, opts.readyTimeout); err != nil {
-		// Best-effort cleanup
-		_ = lc.DeleteSandbox(context.Background(), created.ID)
+	// Creation owns this delete. Notify the pool before returning the readiness
+	// error so it can report the outcome without issuing a second delete.
+	rollback := func() {
+		killErr := lc.DeleteSandbox(context.Background(), created.ID)
+		if onRollback != nil {
+			onRollback(sb, killErr)
+		}
 		reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
+	}
+
+	if err := sb.waitForRunning(ctx, opts.readyTimeout); err != nil {
+		rollback()
 		return nil, err
 	}
 
@@ -391,15 +403,13 @@ func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleCli
 	timeout, interval := readinessDurations(ready)
 	deadline := time.Now().Add(timeout)
 	if err := sb.waitForExecd(ctx, deadline, timeout, interval); err != nil {
-		_ = lc.DeleteSandbox(context.Background(), created.ID)
-		reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
+		rollback()
 		return nil, fmt.Errorf("opensandbox: resolve execd: %w", err)
 	}
 
 	if !opts.skipHealthCheck {
 		if err := sb.waitUntilReady(ctx, ready, deadline, timeout); err != nil {
-			_ = lc.DeleteSandbox(context.Background(), created.ID)
-			reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
+			rollback()
 			return nil, err
 		}
 	}

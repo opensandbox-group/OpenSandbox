@@ -218,13 +218,10 @@ func (p *DefaultSandboxPool) runReconcileTick(ctx context.Context) {
 		}
 	}
 
-	createFn := func(ctx context.Context, reason PooledSandboxCreateReason) (string, error) {
-		return p.createOneSandbox(ctx, reason)
+	deleteFn := func(id string, reason PooledSandboxDestroyReason) {
+		p.killSandboxBestEffort(id, reason, nil)
 	}
-	deleteFn := func(sandboxID string) {
-		p.killSandboxBestEffort(sandboxID)
-	}
-	reconcileTick(ctx, p.config, p.config.StateStore, p.reconciler, p.config.Logger, createFn, deleteFn)
+	reconcileTick(ctx, p.config, p.config.StateStore, p.reconciler, p.config.Logger, p.createOneSandbox, deleteFn)
 }
 
 // Acquire takes or creates a sandbox from the pool.
@@ -309,15 +306,17 @@ func (p *DefaultSandboxPool) Acquire(ctx context.Context, opts AcquireOptions) (
 
 		sb, connectErr := p.connectIdle(ctx, takeResult.SandboxID, opts)
 		if connectErr != nil {
-			// Connect / readiness / health-check failed — the idle candidate itself is unusable.
-			// Remove it, best-effort kill, then either retry (RetryNextIdle*) or fall through
-			// (single-shot policies).
+			// Classify at connect failure, before detached cleanup can outlast the caller.
+			reason := DestroyReasonAcquireUnhealthy
+			if ctx.Err() != nil {
+				reason = DestroyReasonAcquireRollback
+			}
 			lastIdleAttemptErr = connectErr
 			// Detached: the caller's ctx may be cancelled, stranding the dead ID.
 			removeCtx, removeCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = p.config.StateStore.RemoveIdle(removeCtx, p.config.PoolName, takeResult.SandboxID)
 			removeCancel()
-			go p.killSandboxBestEffort(takeResult.SandboxID)
+			go p.killSandboxBestEffort(takeResult.SandboxID, reason, nil)
 			p.config.Logger.Warn("acquire: idle sandbox connect/health check failed",
 				"pool_name", p.config.PoolName,
 				"sandbox_id", takeResult.SandboxID,
@@ -362,7 +361,7 @@ func (p *DefaultSandboxPool) Acquire(ctx context.Context, opts AcquireOptions) (
 					"sandbox_id", takeResult.SandboxID,
 					"policy", policy,
 					"error", renewErr)
-				go p.killSandboxBestEffort(takeResult.SandboxID)
+				go p.killSandboxBestEffort(takeResult.SandboxID, DestroyReasonAcquireRollback, sb)
 				_ = sb.Close()
 				go p.killDiscardedAliveSandboxes(pendingKill)
 				return nil, fmt.Errorf("opensandbox: pool acquire: renew after connect failed: %w", renewErr)
@@ -482,7 +481,9 @@ func (p *DefaultSandboxPool) directCreate(ctx context.Context, opts AcquireOptio
 		}
 		sb, err = p.config.SandboxCreator.Create(ctx, createCtx)
 	} else {
-		sb, err = p.createSandboxFromSpec(ctx, p.config.ConnectionConfig, p.config.AcquireReadyTimeout, p.config.AcquireHealthCheckPollingInterval, opts.SkipHealthCheck, p.adaptAcquireHealthCheck())
+		sb, err = p.createSandboxFromSpec(ctx, p.config.ConnectionConfig, DestroyReasonAcquireRollback,
+			p.config.AcquireReadyTimeout, p.config.AcquireHealthCheckPollingInterval,
+			opts.SkipHealthCheck, p.adaptAcquireHealthCheck())
 	}
 	if err != nil {
 		return nil, err
@@ -503,7 +504,7 @@ func (p *DefaultSandboxPool) directCreate(ctx context.Context, opts AcquireOptio
 func (p *DefaultSandboxPool) postCreateChecks(ctx context.Context, sb *Sandbox, opts AcquireOptions) (*Sandbox, error) {
 	if opts.SandboxTimeout > 0 {
 		if _, err := sb.Renew(ctx, opts.SandboxTimeout); err != nil {
-			go p.killSandboxBestEffort(sb.ID())
+			go p.killSandboxBestEffort(sb.ID(), DestroyReasonAcquireRollback, sb)
 			_ = sb.Close()
 			return nil, fmt.Errorf("opensandbox: pool direct create: renew failed: %w", err)
 		}
@@ -533,7 +534,9 @@ func (p *DefaultSandboxPool) createOneSandbox(ctx context.Context, reason Pooled
 		}
 		sb, err = p.config.SandboxCreator.Create(ctx, createCtx)
 	} else {
-		sb, err = p.createSandboxFromSpec(ctx, warmupConfig, p.config.WarmupReadyTimeout, p.config.WarmupHealthCheckPollingInterval, p.config.WarmupSkipHealthCheck, p.adaptWarmupHealthCheck())
+		sb, err = p.createSandboxFromSpec(ctx, warmupConfig, DestroyReasonWarmupRollback,
+			p.config.WarmupReadyTimeout, p.config.WarmupHealthCheckPollingInterval,
+			p.config.WarmupSkipHealthCheck, p.adaptWarmupHealthCheck())
 	}
 	if err != nil {
 		return "", err
@@ -547,17 +550,21 @@ func (p *DefaultSandboxPool) finalizeWarmup(ctx context.Context, sb *Sandbox) (s
 	defer sb.Close()
 	sandboxID := sb.ID()
 	if err := p.applyWarmupCallbacks(ctx, sb); err != nil {
-		go p.killSandboxBestEffort(sandboxID)
+		go p.killSandboxBestEffort(sandboxID, DestroyReasonWarmupRollback, sb)
 		return "", err
 	}
 	if _, err := sb.Renew(ctx, p.config.IdleTimeout); err != nil {
-		go p.killSandboxBestEffort(sandboxID)
+		go p.killSandboxBestEffort(sandboxID, DestroyReasonWarmupRollback, sb)
 		return "", fmt.Errorf("opensandbox: pool warmup: renew failed: %w", err)
 	}
 	return sandboxID, nil
 }
 
-func (p *DefaultSandboxPool) createSandboxFromSpec(ctx context.Context, connConfig ConnectionConfig, readyTimeout time.Duration, healthCheckInterval time.Duration, skipHealthCheck bool, healthCheck func(ctx context.Context, sb *Sandbox) (bool, error)) (*Sandbox, error) {
+func (p *DefaultSandboxPool) createSandboxFromSpec(
+	ctx context.Context, connConfig ConnectionConfig, rollbackReason PooledSandboxDestroyReason,
+	readyTimeout, healthCheckInterval time.Duration, skipHealthCheck bool,
+	healthCheck func(context.Context, *Sandbox) (bool, error),
+) (*Sandbox, error) {
 	spec := p.config.CreationSpec
 	timeoutSec := int(p.config.IdleTimeout.Seconds())
 	if timeoutSec < 1 {
@@ -584,7 +591,9 @@ func (p *DefaultSandboxPool) createSandboxFromSpec(ctx context.Context, connConf
 		HealthCheckInterval: healthCheckInterval,
 		HealthCheck:         healthCheck,
 	}
-	return CreateSandbox(ctx, connConfig, createOpts)
+	return createSandboxWithRollback(ctx, connConfig, createOpts, func(sb *Sandbox, killErr error) {
+		p.notifyDiscard(sb.ID(), rollbackReason, sb, killErr)
+	})
 }
 
 func (p *DefaultSandboxPool) applyWarmupCallbacks(ctx context.Context, sb *Sandbox) error {
@@ -640,7 +649,7 @@ func (p *DefaultSandboxPool) ReleaseAllIdle(ctx context.Context) (int, error) {
 		if sandboxID == "" {
 			break
 		}
-		go p.killSandboxBestEffort(sandboxID)
+		go p.killSandboxBestEffort(sandboxID, DestroyReasonReleaseAllIdle, nil)
 		count++
 	}
 	return count, nil
@@ -686,7 +695,7 @@ func (p *DefaultSandboxPool) ReleaseAllIdleParallel(ctx context.Context, maxWork
 		go func() {
 			defer workers.Done()
 			for sandboxID := range jobs {
-				if err := p.killSandbox(sandboxID); err != nil {
+				if err := p.killSandbox(sandboxID, DestroyReasonReleaseAllIdle, nil); err != nil {
 					p.config.Logger.Warn("failed to kill sandbox (best-effort)",
 						"pool_name", p.config.PoolName,
 						"sandbox_id", sandboxID,
@@ -955,7 +964,7 @@ func (p *DefaultSandboxPool) ensureNamespaceActiveAfterCreate(ctx context.Contex
 			"error", err)
 		return nil
 	}
-	go p.killSandboxBestEffort(sb.ID())
+	go p.killSandboxBestEffort(sb.ID(), DestroyReasonAcquireRollback, sb)
 	_ = sb.Close()
 	return err
 }
@@ -999,18 +1008,20 @@ const (
 	killSandboxTimeout = 30 * time.Second
 )
 
-func (p *DefaultSandboxPool) killSandboxBestEffort(sandboxID string) {
-	_ = p.killSandbox(sandboxID)
+func (p *DefaultSandboxPool) killSandboxBestEffort(sandboxID string, reason PooledSandboxDestroyReason, sb *Sandbox) {
+	_ = p.killSandbox(sandboxID, reason, sb)
 }
 
-func (p *DefaultSandboxPool) killSandbox(sandboxID string) error {
+func (p *DefaultSandboxPool) killSandbox(sandboxID string, reason PooledSandboxDestroyReason, sb *Sandbox) error {
 	ctx, cancel := context.WithTimeout(context.Background(), killSandboxTimeout)
 	defer cancel()
-	return p.manager.KillSandbox(ctx, sandboxID)
+	err := p.manager.KillSandbox(ctx, sandboxID)
+	p.notifyDiscard(sandboxID, reason, sb, err)
+	return err
 }
 
 func (p *DefaultSandboxPool) killDiscardedAliveSandboxes(ids []string) {
 	for _, id := range ids {
-		p.killSandboxBestEffort(id)
+		p.killSandboxBestEffort(id, DestroyReasonAcquireStale, nil)
 	}
 }
