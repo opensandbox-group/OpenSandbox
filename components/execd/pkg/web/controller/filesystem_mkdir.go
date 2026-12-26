@@ -23,13 +23,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
-var errConflictingDirectoryPermissions = errors.New("conflicting permissions for the same directory")
+var (
+	errConflictingDirectoryPermissions = errors.New("conflicting permissions for the same directory")
+	errInvalidDirectoryMode            = errors.New("invalid mode")
+)
 
 func (c *FilesystemController) MakeDirs() {
 	var request map[string]model.Permission
@@ -43,7 +45,7 @@ func (c *FilesystemController) MakeDirs() {
 	}
 
 	if err := makeDirs(request); err != nil {
-		if errors.Is(err, errConflictingDirectoryPermissions) {
+		if errors.Is(err, errConflictingDirectoryPermissions) || errors.Is(err, errInvalidDirectoryMode) {
 			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 			return
 		}
@@ -60,6 +62,7 @@ func MakeDir(dir string, perm model.Permission) error {
 type requestedDir struct {
 	path      string
 	mode      os.FileMode
+	modeSet   bool
 	owner     string
 	group     string
 	ownership fileOwnership
@@ -69,6 +72,7 @@ type requestedDir struct {
 func makeDirs(request map[string]model.Permission) error {
 	pending := make(map[string]model.Permission, len(request))
 	for path, perm := range request {
+		perm.ModeSet = perm.ModeSet || perm.Mode != 0
 		abs, err := pathutil.ExpandAbsPath(path)
 		if err != nil {
 			return err
@@ -88,18 +92,22 @@ func makeDirs(request map[string]model.Permission) error {
 	// A retry skips existing directories, so validate before creating any.
 	dirs := make([]requestedDir, 0, len(pending))
 	for abs, perm := range pending {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
+		mode, err := permissionFileMode(perm.Mode)
 		if err != nil {
-			return err
-		}
-		ownership, err := resolveFileOwnership(perm.Owner, perm.Group)
-		if err != nil {
-			return err
+			return fmt.Errorf("%w for %s: %w", errInvalidDirectoryMode, abs, err)
 		}
 		dirs = append(dirs, requestedDir{
-			path: abs, mode: os.FileMode(mode), ownership: ownership,
+			path: abs, mode: mode, modeSet: perm.ModeSet,
 			owner: perm.Owner, group: perm.Group,
 		})
+	}
+	// An ownership error must not mask a bad mode elsewhere in the batch.
+	for i := range dirs {
+		ownership, err := resolveFileOwnership(dirs[i].owner, dirs[i].group)
+		if err != nil {
+			return err
+		}
+		dirs[i].ownership = ownership
 	}
 
 	// A parent has a shorter absolute path. Create it before a child can
@@ -132,7 +140,7 @@ func (dir *requestedDir) create(mayHaveChildren bool) error {
 
 	// Keep the directory private until its explicit mode is applied.
 	mode := os.ModePerm
-	if dir.mode != 0 {
+	if dir.modeSet {
 		mode = 0o700
 	}
 	if err := os.Mkdir(dir.path, mode); err != nil {
@@ -143,15 +151,21 @@ func (dir *requestedDir) create(mayHaveChildren bool) error {
 		return err
 	}
 	dir.created = true
-	// Linux can inherit setgid even for a 0700 directory. An explicit mode
-	// clears that bit, so do it before children inherit the parent's group.
-	if runtime.GOOS == "linux" && mayHaveChildren && dir.mode != 0 {
+	// Linux children inherit both setgid and the current GID. Keep the
+	// creator as owner so 0700 still allows traversal until the batch ends.
+	if runtime.GOOS == "linux" && mayHaveChildren && dir.modeSet {
+		setgid := dir.mode & os.ModeSetgid
+		if setgid != 0 {
+			if err := dir.ownership.applyGroup(dir.path); err != nil {
+				return err
+			}
+		}
 		info, err := os.Stat(dir.path)
 		if err != nil {
 			return err
 		}
-		if info.Mode()&os.ModeSetgid != 0 {
-			return os.Chmod(dir.path, info.Mode().Perm())
+		if info.Mode()&os.ModeSetgid != setgid {
+			return os.Chmod(dir.path, info.Mode().Perm()|setgid)
 		}
 	}
 	return nil
@@ -164,7 +178,7 @@ func (dir requestedDir) applyPermission() error {
 	if err := dir.ownership.apply(dir.path); err != nil {
 		return err
 	}
-	if dir.mode == 0 {
+	if !dir.modeSet {
 		return nil
 	}
 	return os.Chmod(dir.path, dir.mode)

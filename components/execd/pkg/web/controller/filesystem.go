@@ -127,6 +127,11 @@ func (c *FilesystemController) ChmodFiles() {
 		return
 	}
 
+	if err := validatePermissionModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for file, item := range request {
 		if err := rejectStagingPath(file); err != nil {
 			c.handleFileError(err)

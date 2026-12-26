@@ -59,22 +59,13 @@ func DeleteFile(filePath string) error {
 }
 
 func ChmodFile(file string, perms model.Permission) error {
+	perms.ModeSet = perms.ModeSet || perms.Mode != 0
 	abs, err := pathutil.ExpandAbsPath(file)
 	if err != nil {
 		return err
 	}
 
-	if perms.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perms.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		err = os.Chmod(abs, os.FileMode(mode))
-		if err != nil {
-			return err
-		}
-	}
-	return SetFileOwnership(abs, perms.Owner, perms.Group)
+	return applyFilePermission(abs, perms)
 }
 
 func SetFileOwnership(absPath string, owner string, group string) error {
@@ -136,6 +127,15 @@ func (o fileOwnership) apply(path string) error {
 	if err := os.Chown(path, o.uid, o.gid); err != nil {
 		return fmt.Errorf("failed to set owner/group for %s: %w", path, err)
 	}
+	return nil
+}
+
+func (o *fileOwnership) applyGroup(path string) error {
+	group := fileOwnership{uid: -1, gid: o.gid}
+	if err := group.apply(path); err != nil {
+		return err
+	}
+	o.gid = -1
 	return nil
 }
 

@@ -405,21 +405,32 @@ func (c *IsolatedSessionController) ChmodFiles() {
 		return
 	}
 
+	if err := validatePermissionModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for file, item := range request {
-		if item.Mode != 0 {
-			mode, err := strconv.ParseUint(strconv.Itoa(item.Mode), 8, 32)
-			if err != nil {
-				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
-					fmt.Sprintf("invalid mode for %s: %v", file, err))
-				return
-			}
-			if err := mv.Chmod(file, os.FileMode(mode)); err != nil {
-				c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
-				return
-			}
+		if err := chmodIsolatedFile(mv, file, item); err != nil {
+			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+			return
 		}
 	}
 	c.RespondSuccess(nil)
+}
+
+// chmodIsolatedFile retains the view's ownership policy; metadata owner/group
+// are ignored, as they are for isolated-session directory creation.
+func chmodIsolatedFile(mv vfs.FS, file string, perm model.Permission) error {
+	perm.ModeSet = perm.ModeSet || perm.Mode != 0
+	if !perm.ModeSet {
+		return nil
+	}
+	mode, err := permissionFileMode(perm.Mode)
+	if err != nil {
+		return err
+	}
+	return mv.Chmod(file, mode)
 }
 
 func (c *IsolatedSessionController) ReplaceContent() {
@@ -538,15 +549,13 @@ func (c *IsolatedSessionController) MakeDirs() {
 		return
 	}
 
+	if err := validatePermissionModes(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for dir, perm := range request {
-		mode := os.FileMode(0o755)
-		if perm.Mode != 0 {
-			parsed, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-			if err == nil {
-				mode = os.FileMode(parsed)
-			}
-		}
-		if err := mv.MkdirAll(dir, mode); err != nil {
+		if err := makeIsolatedDir(mv, dir, perm); err != nil {
 			if os.IsNotExist(err) {
 				c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
 			} else {
@@ -556,6 +565,36 @@ func (c *IsolatedSessionController) MakeDirs() {
 		}
 	}
 	c.RespondSuccess(nil)
+}
+
+// The view creates traversable parents. Limit a new target's access until the
+// view has assigned ownership and the final chmod can install special bits.
+func makeIsolatedDir(mv vfs.FS, dir string, perm model.Permission) error {
+	perm.ModeSet = perm.ModeSet || perm.Mode != 0
+	mode := os.FileMode(0o755)
+	if perm.ModeSet {
+		var err error
+		mode, err = permissionFileMode(perm.Mode)
+		if err != nil {
+			return err
+		}
+	}
+	_, statErr := mv.Stat(dir)
+	if statErr == nil {
+		// An overlay may materialize a lower-only directory in upper here.
+		return mv.MkdirAll(dir, mode)
+	}
+	// A lower non-directory can be shadowed by an upper directory.
+	if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, syscall.ENOTDIR) {
+		return statErr
+	}
+	if err := mv.MkdirAll(dir, mode.Perm()&0o755); err != nil {
+		return err
+	}
+	if perm.ModeSet {
+		return mv.Chmod(dir, mode)
+	}
+	return nil
 }
 
 func (c *IsolatedSessionController) RemoveDirs() {
