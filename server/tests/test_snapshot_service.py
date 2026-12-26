@@ -13,6 +13,8 @@
 # limitations under the License.
 
 from concurrent.futures import Future
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -20,12 +22,26 @@ import time
 from unittest.mock import Mock
 
 import pytest
-from docker.errors import APIError
+from docker.errors import APIError, NotFound as DockerNotFound
 from fastapi import HTTPException
 from requests.exceptions import ReadTimeout
 
-from opensandbox_server.api.schema import CreateSnapshotRequest, ListSnapshotsRequest, SnapshotFilter
+from opensandbox_server.api.schema import (
+    CreateSnapshotRequest,
+    ListSnapshotsRequest,
+    RenewSandboxExpirationRequest,
+    SnapshotFilter,
+)
+from opensandbox_server.config import AppConfig, IngressConfig, RuntimeConfig, ServerConfig
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.constants import (
+    SANDBOX_EXPIRES_AT_LABEL,
+    SANDBOX_ID_LABEL,
+    SandboxErrorCodes,
+    SnapshotErrorCodes,
+)
+from opensandbox_server.services.docker.docker_service import DockerSandboxService
+from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.snapshot_runtime import DockerSnapshotRuntime
 from opensandbox_server.services.snapshot_models import (
     SnapshotCreateSource,
@@ -45,9 +61,9 @@ from opensandbox_server.services.snapshot_runtime import (
 from opensandbox_server.services.snapshot_service import (
     PersistedSnapshotService,
     PostgreSQLKubernetesSnapshotService,
+    SnapshotService,
     create_snapshot_service,
 )
-from opensandbox_server.services.constants import SnapshotErrorCodes
 
 
 class StubSandboxService:
@@ -2221,3 +2237,529 @@ def test_snapshot_service_ready_keeps_persisted_limits_over_status(tmp_path) -> 
     )
 
     assert converged.restore_config.limits == {"cpu": "4", "memory": "2Gi"}
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "wrapped-default-service"])
+def test_create_snapshot_service_wires_docker_lifecycle_lock(
+    tmp_path,
+    monkeypatch,
+    wrapped: bool,
+) -> None:
+    repository = SQLiteSnapshotRepository(tmp_path / f"wire-{wrapped}.db")
+    config = AppConfig(
+        server=ServerConfig(),
+        runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"),
+        ingress=IngressConfig(mode="direct"),
+    )
+
+    def lock_factory(_sandbox_id: str):
+        return nullcontext()
+
+    docker_svc = SimpleNamespace(
+        docker_client=object(),
+        _sandbox_lifecycle_lock=lock_factory,
+    )
+    sandbox_service = (
+        SimpleNamespace(default_service=docker_svc) if wrapped else docker_svc
+    )
+
+    monkeypatch.setattr(snapshot_service_module, "get_config", lambda: config)
+    monkeypatch.setattr(snapshot_service_module, "get_snapshot_repository", lambda: repository)
+
+    service = create_snapshot_service(sandbox_service)
+    try:
+        assert isinstance(service, PersistedSnapshotService)
+        assert isinstance(service._snapshot_runtime, DockerSnapshotRuntime)
+        assert service._snapshot_runtime._lifecycle_lock is lock_factory
+    finally:
+        service.close()
+        repository.close()
+
+
+class _FakeDockerContainer:
+    """Stateful fake Docker container that models ``docker commit`` pausing it."""
+
+    def __init__(
+        self,
+        sandbox_id: str,
+        *,
+        paused: bool = False,
+        expires_at: datetime | None = None,
+        on_commit_entered: threading.Event | None = None,
+        commit_release: threading.Event | None = None,
+        client_containers: dict[str, "_FakeDockerContainer"] | None = None,
+    ) -> None:
+        self.sandbox_id = sandbox_id
+        self.id = f"ctr-{sandbox_id}"
+        self.name = f"sandbox-{sandbox_id}"
+        self._state_lock = threading.Lock()
+        self._on_commit_entered = on_commit_entered
+        self._commit_release = commit_release
+        self._client_containers = client_containers
+        self.commits: list[tuple[str, str]] = []
+        self.pause_calls = 0
+        self.unpause_calls = 0
+        self.kill_calls = 0
+        self.remove_calls = 0
+        self.removed = False
+        expiry = expires_at or (datetime.now(timezone.utc) + timedelta(minutes=30))
+        self.attrs = {
+            "Id": self.id,
+            "Name": f"/{self.name}",
+            "Created": datetime.now(timezone.utc).isoformat(),
+            "HostConfig": {"Runtime": "runc"},
+            "Config": {
+                "Image": "busybox:latest",
+                "Env": [],
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                    SANDBOX_EXPIRES_AT_LABEL: expiry.isoformat(),
+                },
+            },
+            "State": {
+                "Running": True,
+                "Paused": paused,
+                "Status": "paused" if paused else "running",
+                "StartedAt": datetime.now(timezone.utc).isoformat(),
+            },
+        }
+
+    def diff(self):
+        return []
+
+    def commit(self, *, repository: str, tag: str) -> None:
+        with self._state_lock:
+            if self.removed:
+                raise DockerNotFound(f"container {self.name} removed")
+            was_paused = self.attrs["State"]["Paused"]
+            # Real ``docker commit`` freezes the container while capturing its diff.
+            self.attrs["State"]["Paused"] = True
+            self.attrs["State"]["Status"] = "paused"
+        try:
+            if self._on_commit_entered is not None:
+                self._on_commit_entered.set()
+            if self._commit_release is not None:
+                assert self._commit_release.wait(5), "timed out waiting to release commit"
+            with self._state_lock:
+                if self.removed:
+                    raise DockerNotFound(f"container {self.name} removed mid-commit")
+                self.commits.append((repository, tag))
+        finally:
+            with self._state_lock:
+                if not self.removed:
+                    self.attrs["State"]["Paused"] = was_paused
+                    self.attrs["State"]["Status"] = "paused" if was_paused else "running"
+
+    def pause(self) -> None:
+        with self._state_lock:
+            self.pause_calls += 1
+            self.attrs["State"]["Paused"] = True
+            self.attrs["State"]["Status"] = "paused"
+
+    def unpause(self) -> None:
+        with self._state_lock:
+            self.unpause_calls += 1
+            self.attrs["State"]["Paused"] = False
+            self.attrs["State"]["Status"] = "running"
+
+    def kill(self) -> None:
+        with self._state_lock:
+            self.kill_calls += 1
+            self.attrs["State"]["Running"] = False
+            self.attrs["State"]["Paused"] = False
+            self.attrs["State"]["Status"] = "exited"
+
+    def remove(self, *, force: bool = False) -> None:
+        del force
+        with self._state_lock:
+            self.remove_calls += 1
+            self.removed = True
+            if self._client_containers is not None:
+                self._client_containers.pop(self.sandbox_id, None)
+
+
+class _FakeDockerContainersAPI:
+    def __init__(self, containers: dict[str, _FakeDockerContainer]) -> None:
+        self._containers = containers
+
+    def get(self, name: str) -> _FakeDockerContainer:
+        for container in list(self._containers.values()):
+            if container.name == name or container.id == name:
+                return container
+        raise DockerNotFound(f"No such container: {name}")
+
+    def list(self, *, all: bool = False, filters: dict | None = None):
+        del all
+        label_filter = (filters or {}).get("label")
+        matched: list[_FakeDockerContainer] = []
+        for container in list(self._containers.values()):
+            labels = container.attrs["Config"]["Labels"]
+            if label_filter is None:
+                matched.append(container)
+            elif isinstance(label_filter, str) and "=" in label_filter:
+                key, val = label_filter.split("=", 1)
+                if labels.get(key) == val:
+                    matched.append(container)
+        return matched
+
+
+def _make_docker_snapshot_stack(tmp_path, monkeypatch, containers: dict[str, _FakeDockerContainer]):
+    config = AppConfig(
+        server=ServerConfig(),
+        runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"),
+        ingress=IngressConfig(mode="direct"),
+    )
+    def _missing_volume(name: str):
+        raise DockerNotFound(f"No such volume: {name}")
+
+    fake_client = SimpleNamespace(
+        containers=_FakeDockerContainersAPI(containers),
+        info=lambda: {"Runtimes": {"runc": {"path": "runc"}}},
+        api=SimpleNamespace(timeout=60, inspect_volume=_missing_volume),
+    )
+    docker_service = DockerSandboxService(config=config)
+    docker_service.docker_client = fake_client
+    docker_service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    monkeypatch.setattr(snapshot_service_module, "get_config", lambda: config)
+    monkeypatch.setattr(snapshot_service_module, "get_snapshot_repository", lambda: repo)
+    snapshot_service = create_snapshot_service(docker_service)
+    return docker_service, snapshot_service, repo
+
+
+def _wait_snapshot_terminal(snapshot_service: SnapshotService, snapshot_id: str, timeout: float = 5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        snap = snapshot_service.get_snapshot(snapshot_id)
+        if snap.status.state != SnapshotState.CREATING.value:
+            return snap
+        time.sleep(0.01)
+    raise AssertionError(f"Snapshot {snapshot_id} did not reach a terminal state within {timeout}s")
+
+
+def test_docker_snapshot_commit_serializes_concurrent_pause(tmp_path, monkeypatch) -> None:
+    commit_entered, commit_release = threading.Event(), threading.Event()
+    containers: dict[str, _FakeDockerContainer] = {}
+    container = _FakeDockerContainer(
+        "sbx-pause",
+        on_commit_entered=commit_entered,
+        commit_release=commit_release,
+        client_containers=containers,
+    )
+    containers["sbx-pause"] = container
+    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+        tmp_path, monkeypatch, containers
+    )
+
+    try:
+        created = snapshot_service.create_snapshot("sbx-pause", CreateSnapshotRequest())
+        assert commit_entered.wait(5), "snapshot worker did not enter commit"
+
+        contender_started = threading.Event()
+        contender_error: list[BaseException] = []
+
+        def run_pause() -> None:
+            contender_started.set()
+            try:
+                docker_service.pause_sandbox("sbx-pause")
+            except BaseException as exc:  # noqa: BLE001
+                contender_error.append(exc)
+
+        thread = threading.Thread(target=run_pause)
+        thread.start()
+        assert contender_started.wait(5)
+        # While commit holds the per-sandbox lock, pause must stay blocked.
+        thread.join(timeout=0.08)
+        assert thread.is_alive(), "pause_sandbox did not block while snapshot commit held the lock"
+        assert container.pause_calls == 0
+
+        commit_release.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert contender_error == []
+        assert container.pause_calls == 1
+        assert container.attrs["State"]["Paused"] is True
+
+        final = _wait_snapshot_terminal(snapshot_service, created.id)
+        assert final.status.state == SnapshotState.READY.value
+    finally:
+        commit_release.set()
+        snapshot_service.close()
+        docker_service.close()
+        repo.close()
+
+
+def test_docker_snapshot_commit_serializes_concurrent_resume_on_running_sandbox(
+    tmp_path, monkeypatch
+) -> None:
+    commit_entered, commit_release = threading.Event(), threading.Event()
+    containers: dict[str, _FakeDockerContainer] = {}
+    container = _FakeDockerContainer(
+        "sbx-resume-running",
+        on_commit_entered=commit_entered,
+        commit_release=commit_release,
+        client_containers=containers,
+    )
+    containers["sbx-resume-running"] = container
+    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+        tmp_path, monkeypatch, containers
+    )
+
+    try:
+        created = snapshot_service.create_snapshot("sbx-resume-running", CreateSnapshotRequest())
+        assert commit_entered.wait(5)
+
+        contender_started = threading.Event()
+        contender_error: list[BaseException] = []
+
+        def run_resume() -> None:
+            contender_started.set()
+            try:
+                docker_service.resume_sandbox("sbx-resume-running")
+            except BaseException as exc:  # noqa: BLE001
+                contender_error.append(exc)
+
+        thread = threading.Thread(target=run_resume)
+        thread.start()
+        assert contender_started.wait(5)
+        thread.join(timeout=0.08)
+        assert thread.is_alive(), "resume_sandbox did not block while snapshot commit held the lock"
+        assert container.unpause_calls == 0
+
+        commit_release.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert len(contender_error) == 1
+        exc = contender_error[0]
+        assert isinstance(exc, HTTPException)
+        assert exc.status_code == 409
+        assert exc.detail["code"] == SandboxErrorCodes.SANDBOX_NOT_PAUSED
+        assert container.unpause_calls == 0
+
+        final = _wait_snapshot_terminal(snapshot_service, created.id)
+        assert final.status.state == SnapshotState.READY.value
+    finally:
+        commit_release.set()
+        snapshot_service.close()
+        docker_service.close()
+        repo.close()
+
+
+def test_docker_snapshot_commit_serializes_concurrent_delete(tmp_path, monkeypatch) -> None:
+    commit_entered, commit_release = threading.Event(), threading.Event()
+    containers: dict[str, _FakeDockerContainer] = {}
+    container = _FakeDockerContainer(
+        "sbx-delete",
+        on_commit_entered=commit_entered,
+        commit_release=commit_release,
+        client_containers=containers,
+    )
+    containers["sbx-delete"] = container
+    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+        tmp_path, monkeypatch, containers
+    )
+
+    try:
+        created = snapshot_service.create_snapshot("sbx-delete", CreateSnapshotRequest())
+        assert commit_entered.wait(5)
+
+        contender_started = threading.Event()
+        contender_error: list[BaseException] = []
+
+        def run_delete() -> None:
+            contender_started.set()
+            try:
+                docker_service.delete_sandbox("sbx-delete")
+            except BaseException as exc:  # noqa: BLE001
+                contender_error.append(exc)
+
+        thread = threading.Thread(target=run_delete)
+        thread.start()
+        assert contender_started.wait(5)
+        thread.join(timeout=0.08)
+        assert thread.is_alive(), "delete_sandbox did not block while snapshot commit held the lock"
+        assert container.kill_calls == 0
+        assert container.remove_calls == 0
+
+        commit_release.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert contender_error == []
+        assert container.kill_calls == 1
+        assert container.remove_calls == 1
+        assert "sbx-delete" not in containers
+
+        final = _wait_snapshot_terminal(snapshot_service, created.id)
+        assert final.status.state == SnapshotState.READY.value
+    finally:
+        commit_release.set()
+        snapshot_service.close()
+        docker_service.close()
+        repo.close()
+
+
+@pytest.mark.parametrize("operation", ["renew", "expire"])
+def test_docker_snapshot_commit_serializes_concurrent_renew_and_expiry(
+    tmp_path, monkeypatch, operation: str
+) -> None:
+    commit_entered, commit_release = threading.Event(), threading.Event()
+    containers: dict[str, _FakeDockerContainer] = {}
+    initial_expiry = (
+        datetime.now(timezone.utc) - timedelta(seconds=10)
+        if operation == "expire"
+        else datetime.now(timezone.utc) + timedelta(minutes=10)
+    )
+    container = _FakeDockerContainer(
+        f"sbx-{operation}",
+        expires_at=initial_expiry,
+        on_commit_entered=commit_entered,
+        commit_release=commit_release,
+        client_containers=containers,
+    )
+    sandbox_id = f"sbx-{operation}"
+    containers[sandbox_id] = container
+    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+        tmp_path, monkeypatch, containers
+    )
+
+    renewed_expiry = datetime.now(timezone.utc) + timedelta(hours=2)
+    try:
+        created = snapshot_service.create_snapshot(sandbox_id, CreateSnapshotRequest())
+        assert commit_entered.wait(5)
+
+        contender_started = threading.Event()
+        contender_error: list[BaseException] = []
+
+        def run_contender() -> None:
+            contender_started.set()
+            try:
+                if operation == "renew":
+                    docker_service.renew_expiration(
+                        sandbox_id, RenewSandboxExpirationRequest(expiresAt=renewed_expiry)
+                    )
+                else:
+                    docker_service._expire_sandbox(sandbox_id)
+            except BaseException as exc:  # noqa: BLE001
+                contender_error.append(exc)
+
+        thread = threading.Thread(target=run_contender)
+        thread.start()
+        assert contender_started.wait(5)
+        thread.join(timeout=0.08)
+        assert thread.is_alive(), f"{operation} did not block while snapshot commit held the lock"
+        if operation == "expire":
+            assert container.remove_calls == 0
+        else:
+            assert docker_service._metadata_store.get_expiration(sandbox_id) is None
+
+        commit_release.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert contender_error == []
+
+        final = _wait_snapshot_terminal(snapshot_service, created.id)
+        assert final.status.state == SnapshotState.READY.value
+
+        if operation == "renew":
+            assert docker_service._metadata_store.get_expiration(sandbox_id) == renewed_expiry.isoformat()
+        else:
+            assert container.remove_calls == 1
+            assert sandbox_id not in containers
+    finally:
+        commit_release.set()
+        snapshot_service.close()
+        docker_service.close()
+        repo.close()
+
+
+def test_docker_snapshot_commit_lock_is_isolated_per_sandbox(tmp_path, monkeypatch) -> None:
+    commit_entered, commit_release = threading.Event(), threading.Event()
+    containers: dict[str, _FakeDockerContainer] = {}
+    containers["sbx-a"] = _FakeDockerContainer(
+        "sbx-a",
+        on_commit_entered=commit_entered,
+        commit_release=commit_release,
+        client_containers=containers,
+    )
+    containers["sbx-b"] = _FakeDockerContainer(
+        "sbx-b",
+        client_containers=containers,
+    )
+    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+        tmp_path, monkeypatch, containers
+    )
+
+    try:
+        created = snapshot_service.create_snapshot("sbx-a", CreateSnapshotRequest())
+        assert commit_entered.wait(5)
+
+        # Lifecycle operations on sandbox-b must not block while sandbox-a commits.
+        docker_service.pause_sandbox("sbx-b")
+        assert containers["sbx-b"].pause_calls == 1
+        docker_service.delete_sandbox("sbx-b")
+        assert "sbx-b" not in containers
+
+        commit_release.set()
+        final = _wait_snapshot_terminal(snapshot_service, created.id)
+        assert final.status.state == SnapshotState.READY.value
+    finally:
+        commit_release.set()
+        snapshot_service.close()
+        docker_service.close()
+        repo.close()
+
+
+def test_docker_snapshot_commit_on_paused_sandbox_serializes_concurrent_resume(
+    tmp_path, monkeypatch
+) -> None:
+    commit_entered, commit_release = threading.Event(), threading.Event()
+    containers: dict[str, _FakeDockerContainer] = {}
+    container = _FakeDockerContainer(
+        "sbx-paused",
+        paused=True,
+        on_commit_entered=commit_entered,
+        commit_release=commit_release,
+        client_containers=containers,
+    )
+    containers["sbx-paused"] = container
+    docker_service, snapshot_service, repo = _make_docker_snapshot_stack(
+        tmp_path, monkeypatch, containers
+    )
+
+    try:
+        created = snapshot_service.create_snapshot("sbx-paused", CreateSnapshotRequest())
+        assert commit_entered.wait(5)
+
+        contender_started = threading.Event()
+        contender_error: list[BaseException] = []
+
+        def run_resume() -> None:
+            contender_started.set()
+            try:
+                docker_service.resume_sandbox("sbx-paused")
+            except BaseException as exc:  # noqa: BLE001
+                contender_error.append(exc)
+
+        thread = threading.Thread(target=run_resume)
+        thread.start()
+        assert contender_started.wait(5)
+        thread.join(timeout=0.08)
+        assert thread.is_alive(), "resume_sandbox did not block while paused sandbox commit held the lock"
+        assert container.unpause_calls == 0
+
+        commit_release.set()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert contender_error == []
+        assert container.unpause_calls == 1
+        assert container.attrs["State"]["Paused"] is False
+
+        final = _wait_snapshot_terminal(snapshot_service, created.id)
+        assert final.status.state == SnapshotState.READY.value
+    finally:
+        commit_release.set()
+        snapshot_service.close()
+        docker_service.close()
+        repo.close()
+

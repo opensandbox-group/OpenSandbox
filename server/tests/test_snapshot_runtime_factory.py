@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import cast
 
 import pytest
@@ -44,6 +45,23 @@ def test_create_snapshot_runtime_selects_docker_runtime() -> None:
     runtime = create_snapshot_runtime(config, docker_client=docker_client)
 
     assert isinstance(runtime, DockerSnapshotRuntime)
+
+
+def test_create_snapshot_runtime_passes_docker_lifecycle_lock() -> None:
+    config = AppConfig(runtime=RuntimeConfig(type="docker", execd_image="opensandbox/execd:test"))
+    docker_client = object()
+
+    def lock_factory(_sandbox_id: str):
+        return nullcontext()
+
+    runtime = create_snapshot_runtime(
+        config,
+        docker_client=docker_client,
+        docker_lifecycle_lock=lock_factory,
+    )
+
+    assert isinstance(runtime, DockerSnapshotRuntime)
+    assert runtime._lifecycle_lock is lock_factory
 
 
 def test_create_snapshot_runtime_composes_kubernetes_and_fsb_runtimes() -> None:

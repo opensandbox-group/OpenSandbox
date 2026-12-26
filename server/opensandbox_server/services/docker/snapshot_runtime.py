@@ -23,8 +23,9 @@ persisted first and the commit runs in the service's background worker.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, nullcontext
 import logging
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from fastapi import HTTPException, status
@@ -122,8 +123,24 @@ def build_snapshot_image_ref(snapshot_id: str) -> str:
 
 
 class DockerSnapshotRuntime:
-    def __init__(self, docker_client) -> None:
+    def __init__(
+        self,
+        docker_client,
+        lifecycle_lock: Optional[Callable[[str], AbstractContextManager[Any]]] = None,
+    ) -> None:
+        """Create a Docker snapshot runtime.
+
+        ``lifecycle_lock``, when provided, is a per-sandbox context manager
+        factory (such as ``DockerSandboxService._sandbox_lifecycle_lock``). It
+        serializes container lookup, safety checks, and ``container.commit``
+        against concurrent pause, resume, renew, expiry, and delete operations
+        on the same sandbox, since ``docker commit`` temporarily pauses the
+        container until the image is written. It is intentionally omitted from
+        ``preflight_create_snapshot`` (synchronous HTTP path) and released
+        before ``_confirm_image_after_commit_timeout``.
+        """
         self._docker_client = docker_client
+        self._lifecycle_lock = lifecycle_lock or (lambda _sandbox_id: nullcontext())
 
     def supports_create_snapshot(self) -> bool:
         return True
@@ -250,18 +267,27 @@ class DockerSnapshotRuntime:
         image_ref = build_snapshot_image_ref(snapshot_id)
 
         try:
-            container = self._get_container_by_sandbox_id(sandbox_id)
-            self._ensure_snapshot_supported(container, sandbox_id=sandbox_id)
-            self._reject_gvisor_filestore_only_diff(container, sandbox_id=sandbox_id)
-            try:
-                container.commit(
-                    repository=SNAPSHOT_IMAGE_REPOSITORY,
-                    tag=snapshot_id,
-                )
-            except ReadTimeout:
+            commit_read_timeout: Optional[ReadTimeout] = None
+            with self._lifecycle_lock(sandbox_id):
+                container = self._get_container_by_sandbox_id(sandbox_id)
+                self._ensure_snapshot_supported(container, sandbox_id=sandbox_id)
+                self._reject_gvisor_filestore_only_diff(container, sandbox_id=sandbox_id)
+                try:
+                    container.commit(
+                        repository=SNAPSHOT_IMAGE_REPOSITORY,
+                        tag=snapshot_id,
+                    )
+                except ReadTimeout as exc:
+                    commit_read_timeout = exc
+
+            if commit_read_timeout is not None:
                 # Docker can finish the commit before the client receives its response.
+                # Inspect the committed image after releasing the per-sandbox container
+                # lock: images.get does not protect source container state, and holding
+                # the lock for another daemon round-trip after a full api_timeout would
+                # stall concurrent lifecycle mutations unnecessarily.
                 if not self._confirm_image_after_commit_timeout(image_ref):
-                    raise
+                    raise commit_read_timeout
         except (ReadTimeout, ConnectTimeout, TimeoutError) as exc:
             logger.warning(
                 f"Timed out creating Docker snapshot {snapshot_id} from sandbox {sandbox_id}: {exc}"
