@@ -305,7 +305,7 @@ func (s *ptySession) StartPTY() error {
 		var perr error
 		ptmx, perr = pty.StartWithAttrs(cmd, &pty.Winsize{Cols: 80, Rows: 24}, attrs)
 		return perr
-	})
+	}, withDeferredReap())
 	if err != nil {
 		if ptmx != nil {
 			_ = ptmx.Close()
@@ -376,7 +376,7 @@ func (s *ptySession) StartPipe() error {
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 
-	mp, err := launchManagedWith(cmd, cmd.Start)
+	mp, err := launchManagedWith(cmd, cmd.Start, withDeferredReap())
 	if err != nil {
 		_ = stdinR.Close()
 		_ = stdinW.Close()
@@ -556,6 +556,40 @@ func (s *ptySession) recordExitLocked(exitCode int, canHoldReap, hasResidual boo
 	return doneCh, reapCh, reapDone, hold
 }
 
+func (s *ptySession) waitForReap(reapCh chan struct{}, forceRelease <-chan struct{}) {
+	if reapCh == nil {
+		return
+	}
+	select {
+	case <-reapCh:
+		return
+	case <-forceRelease:
+		s.cleanupResidualForForceRelease(reapCh)
+	}
+}
+
+// cleanupResidualForForceRelease handles init-mode shutdown releasing a held
+// exited shell without racing close() or prepareStart() on the reserved PID.
+func (s *ptySession) cleanupResidualForForceRelease(targetReapCh chan struct{}) {
+	s.mu.Lock()
+	if (s.closing && !s.closeDone) || s.reapCh != targetReapCh {
+		// close() or prepareStart() owns cleanup of this PID and will close
+		// targetReapCh as soon as killResidualPTYJobs finishes.
+		s.mu.Unlock()
+		<-targetReapCh
+		return
+	}
+	resPID, resIsPTY, reapCh, _ := s.popResidualLocked()
+	s.mu.Unlock()
+
+	if resPID != 0 {
+		killResidualPTYJobs(resPID, resIsPTY)
+	}
+	if reapCh != nil {
+		close(reapCh)
+	}
+}
+
 // waitAndExit waits for the PTY-mode process and updates session state on exit.
 func (s *ptySession) waitAndExit(mp *managedProcess, ptmx *os.File, outputDone <-chan struct{}) {
 	var (
@@ -567,6 +601,7 @@ func (s *ptySession) waitAndExit(mp *managedProcess, ptmx *os.File, outputDone <
 			close(reapDone)
 		}
 	}()
+	forceRelease := mp.forceReleaseCh()
 	waitPTYProcessExitBarrier(mp, true, func(exitCode int, canHoldReap, hasResidual bool) bool {
 		s.mu.Lock()
 		var doneCh chan struct{}
@@ -576,6 +611,7 @@ func (s *ptySession) waitAndExit(mp *managedProcess, ptmx *os.File, outputDone <
 
 		select {
 		case <-outputDone:
+		case <-forceRelease:
 		case <-time.After(ptyDrainTimeout):
 		}
 		_ = ptmx.Close()
@@ -583,9 +619,7 @@ func (s *ptySession) waitAndExit(mp *managedProcess, ptmx *os.File, outputDone <
 		close(doneCh)
 		return hold
 	}, func() {
-		if reapCh != nil {
-			<-reapCh
-		}
+		s.waitForReap(reapCh, forceRelease)
 	})
 }
 
@@ -600,6 +634,7 @@ func (s *ptySession) waitAndExitPipe(mp *managedProcess, stdinW, stdoutR, stderr
 			close(reapDone)
 		}
 	}()
+	forceRelease := mp.forceReleaseCh()
 	waitPTYProcessExitBarrier(mp, false, func(exitCode int, canHoldReap, hasResidual bool) bool {
 		// Close stdin write-end so the child (if still running) sees EOF.
 		_ = stdinW.Close()
@@ -613,9 +648,7 @@ func (s *ptySession) waitAndExitPipe(mp *managedProcess, stdinW, stdoutR, stderr
 		close(doneCh)
 		return hold
 	}, func() {
-		if reapCh != nil {
-			<-reapCh
-		}
+		s.waitForReap(reapCh, forceRelease)
 	})
 }
 

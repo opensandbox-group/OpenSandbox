@@ -28,26 +28,62 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// waitPTYProcessExitBarrier observes a PTY/pipe shell exit with WNOWAIT when
-// execd owns reaping directly (non-init mode). If onExit returns true, the
-// exited shell remains unreaped (reserving its numeric PID/PGID/SID in the
-// kernel) until waitForReap returns, so close() or a subsequent Start*() can
-// terminate lingering background jobs without PID-reuse mis-signaling. When no
-// background jobs remain and close() is not actively cleaning up, onExit
-// returns false and the shell is reaped immediately to avoid leaking zombies.
+// waitPTYProcessExitBarrier observes a PTY/pipe shell exit with WNOWAIT (both
+// in non-init mode and via initReaper's deferred-reap path in --init mode). If
+// onExit returns true, the exited shell remains unreaped (reserving its numeric
+// PID/PGID/SID in the kernel) until waitForReap returns, so close() or a
+// subsequent Start*() can terminate lingering background jobs without PID-reuse
+// mis-signaling. When no background jobs remain and close() is not actively
+// cleaning up, onExit returns false and the shell is reaped immediately to
+// avoid leaking zombies.
 func waitPTYProcessExitBarrier(
 	mp *managedProcess,
 	isPTY bool,
 	onExit func(exitCode int, canHoldReap, hasResidual bool) bool,
 	waitForReap func(),
 ) {
-	if initReaper != nil || mp == nil || mp.cmd == nil || mp.cmd.Process == nil {
+	if mp == nil || mp.cmd == nil || mp.cmd.Process == nil {
 		if mp != nil {
 			_ = mp.Wait()
 			_ = onExit(mp.ExitCode(), false, false)
 			return
 		}
 		_ = onExit(-1, false, false)
+		return
+	}
+
+	if mp.reaper != nil {
+		if !mp.deferReap.Load() {
+			_ = mp.Wait()
+			_ = onExit(mp.ExitCode(), false, false)
+			return
+		}
+		select {
+		case <-mp.observed:
+			if !mp.observedHeld {
+				_ = mp.Wait()
+				_ = onExit(mp.ExitCode(), false, false)
+				return
+			}
+		case <-mp.done:
+			_ = mp.Wait()
+			_ = onExit(mp.ExitCode(), false, false)
+			return
+		}
+		pid := mp.pid()
+		if mp.isForceReleased() {
+			killResidualPTYJobs(pid, isPTY)
+		}
+		exitCode := -1
+		if mp.observedWS.Exited() {
+			exitCode = mp.observedWS.ExitStatus()
+		}
+		hasResidual := hasResidualPTYJobs(pid, isPTY)
+		if onExit(exitCode, true, hasResidual) {
+			waitForReap()
+		}
+		mp.reaper.reapHeld(mp)
+		_ = mp.Wait()
 		return
 	}
 
@@ -136,7 +172,7 @@ func signalPTYJob(pid, sid int) {
 	}
 	defer unix.Close(fd)
 
-	state, _, currentSID, ok := readProcStatFields(pid)
+	state, _, _, currentSID, ok := readProcStat(pid)
 	if ok && state != 'Z' && currentSID == sid {
 		_ = unix.PidfdSendSignal(fd, syscall.SIGKILL, nil, 0)
 	}
@@ -156,7 +192,7 @@ func findResidualJobs(leaderPID int, isPTY bool, selfPID int) []int {
 		if err != nil || pid <= 0 || pid == leaderPID || pid == selfPID {
 			continue
 		}
-		state, pgrp, sid, ok := readProcStatFields(pid)
+		state, _, pgrp, sid, ok := readProcStat(pid)
 		if ok && state != 'Z' && (pgrp == leaderPID || (isPTY && sid == leaderPID)) {
 			out = append(out, pid)
 		}
@@ -165,25 +201,32 @@ func findResidualJobs(leaderPID int, isPTY bool, selfPID int) []int {
 }
 
 // readProcStatFields parses /proc/<pid>/stat for state, pgrp, and session.
+func readProcStatFields(pid int) (state byte, pgrp, sid int, ok bool) {
+	state, _, pgrp, sid, ok = readProcStat(pid)
+	return state, pgrp, sid, ok
+}
+
+// readProcStat parses /proc/<pid>/stat for state, ppid, pgrp, and session.
 // After the closing ')' of comm, the space-separated fields are:
 // 0: state, 1: ppid, 2: pgrp, 3: session.
-func readProcStatFields(pid int) (state byte, pgrp, sid int, ok bool) {
+func readProcStat(pid int) (state byte, ppid, pgrp, sid int, ok bool) {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	closeIdx := bytes.LastIndexByte(data, ')')
 	if closeIdx < 0 || closeIdx+2 >= len(data) {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	fields := bytes.Fields(data[closeIdx+1:])
 	if len(fields) < 4 || len(fields[0]) == 0 {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
+	ppid, err0 := strconv.Atoi(string(fields[1]))
 	pgrp, err1 := strconv.Atoi(string(fields[2]))
 	sid, err2 := strconv.Atoi(string(fields[3]))
-	if err1 != nil || err2 != nil {
-		return 0, 0, 0, false
+	if err0 != nil || err1 != nil || err2 != nil {
+		return 0, 0, 0, 0, false
 	}
-	return fields[0][0], pgrp, sid, true
+	return fields[0][0], ppid, pgrp, sid, true
 }
