@@ -81,30 +81,9 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 		SandboxID: pr.sandboxID,
 		Port:      pr.port,
 	}
-	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	endpoint, status, err := p.resolveEndpointWithWake(r, pr, target)
 	if err != nil {
-		// Resume invalidates cached routes, so resolve again after a successful wake.
-		if p.waker != nil && pr.routeKind == sandbox.RouteKindFastSandbox && errors.Is(err, sandbox.ErrSandboxNotReady) {
-			wakeErr := p.waker.WakeWithAuth(r.Context(), target, func(probe sandbox.SandboxProbe) error {
-				if probe.SecureAccessErr != nil {
-					return fmt.Errorf("%w: %v", signature.ErrVerifierNotConfigured, probe.SecureAccessErr)
-				}
-				_, authErr := p.verifySandboxAccess(pr, r, probe.SecureAccessRequired, "", probe.SecureAccessKeyID, probe.SandboxUID)
-				return authErr
-			})
-			if wakeErr == nil {
-				endpoint, err = p.resolveEndpoint(r.Context(), target)
-			} else if isIngressAccessErr(wakeErr) {
-				return nil, ingressRouteErrHTTPStatus(wakeErr), wakeErr
-			} else if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
-				return nil, httpStatusForWakeErr(wakeErr), wakeErr
-			} else {
-				return nil, httpStatusForWakeErr(wakeErr), &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
-			}
-		}
-		if err != nil {
-			return nil, providerErrHTTPStatus(err), err
-		}
+		return nil, status, err
 	}
 
 	need := endpoint.AccessVerificationRequired()
@@ -246,6 +225,40 @@ func (p *Proxy) parseFastSandboxScope(token, requestURI string) (parsedRoute, er
 		signedScope: scope.SignedAccess,
 		requestURI:  requestURI,
 	}, nil
+}
+
+func (p *Proxy) resolveEndpointWithWake(
+	r *http.Request,
+	pr parsedRoute,
+	target sandbox.EndpointTarget,
+) (*sandbox.EndpointInfo, int, error) {
+	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	if err == nil {
+		return endpoint, 0, nil
+	}
+	// Resume invalidates cached routes, so resolve again after a successful wake.
+	if p.waker != nil && pr.routeKind == sandbox.RouteKindFastSandbox && errors.Is(err, sandbox.ErrSandboxNotReady) {
+		wakeErr := p.waker.WakeWithAuth(r.Context(), target, func(probe sandbox.SandboxProbe) error {
+			if probe.SecureAccessErr != nil {
+				return fmt.Errorf("%w: %w", signature.ErrVerifierNotConfigured, probe.SecureAccessErr)
+			}
+			_, authErr := p.verifySandboxAccess(pr, r, probe.SecureAccessRequired, "", probe.SecureAccessKeyID, probe.SandboxUID)
+			return authErr
+		})
+		if wakeErr == nil {
+			endpoint, err = p.resolveEndpoint(r.Context(), target)
+			if err == nil {
+				return endpoint, 0, nil
+			}
+		} else if isIngressAccessErr(wakeErr) {
+			return nil, ingressRouteErrHTTPStatus(wakeErr), wakeErr
+		} else if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
+			return nil, httpStatusForWakeErr(wakeErr), wakeErr
+		} else {
+			return nil, httpStatusForWakeErr(wakeErr), &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
+		}
+	}
+	return nil, providerErrHTTPStatus(err), err
 }
 
 func (p *Proxy) verifySandboxAccess(
