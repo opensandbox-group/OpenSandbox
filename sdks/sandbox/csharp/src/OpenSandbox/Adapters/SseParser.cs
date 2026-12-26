@@ -54,6 +54,27 @@ internal static class SseParser
             if (parsed != null)
             {
                 yield return parsed;
+                continue;
+            }
+
+            // Permissive recovery for non-blank-delimited streams where an unclosed malformed
+            // `data:` line buffered valid single-line JSON events behind it until the next
+            // blank line or EOF. FilesystemWatchReader consumes ReadPayloadsAsync directly
+            // and keeps strict decoding.
+            if (payload.IndexOf('\n') >= 0)
+            {
+                foreach (var candidate in payload.Split('\n'))
+                {
+                    if (string.IsNullOrWhiteSpace(candidate))
+                    {
+                        continue;
+                    }
+                    var recovered = TryParseJson<T>(candidate);
+                    if (recovered != null)
+                    {
+                        yield return recovered;
+                    }
+                }
             }
         }
     }

@@ -310,6 +310,28 @@ data: {""type"":""stdout"",""text"":""line3""}
         events[1].ExecutionTime.Should().Be(7);
     }
 
+    [Fact]
+    public async Task ParseJsonEventStreamAsync_UnclosedMalformedDataLineWithoutBlankLine_RecoversSubsequentValidEventsOnFlush()
+    {
+        var sseContent =
+            "data: {\"type\":\n" +
+            "data: {\"type\":\"stdout\",\"text\":\"recovered\"}\n" +
+            "data: {\"type\":\"execution_complete\",\"execution_time\":11}\n";
+        var response = CreateMockResponse(HttpStatusCode.OK, sseContent);
+
+        var events = new List<ServerStreamEvent>();
+        await foreach (var ev in SseParser.ParseJsonEventStreamAsync<ServerStreamEvent>(response))
+        {
+            events.Add(ev);
+        }
+
+        events.Should().HaveCount(2);
+        events[0].Type.Should().Be("stdout");
+        events[0].Text.Should().Be("recovered");
+        events[1].Type.Should().Be("execution_complete");
+        events[1].ExecutionTime.Should().Be(11);
+    }
+
     private static HttpResponseMessage CreateMockResponse(HttpStatusCode statusCode, string content)
     {
         return new HttpResponseMessage(statusCode)

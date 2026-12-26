@@ -330,6 +330,24 @@ public class FilesystemWatchTests
         body.Disposed.Should().BeTrue();
     }
 
+    [Fact]
+    public async Task WatchAsync_ShouldRemainStrictForUnclosedMalformedLineFollowedByValidEvent()
+    {
+        var body =
+            "data: {\"type\":\"init\",\"path\":\"/w\",\"timestamp\":1}\n\n" +
+            "data: {\"type\":\n" +
+            "data: {\"type\":\"remove\",\"path\":\"/w\",\"timestamp\":2}\n\n";
+        var handler = new StreamHandler(body);
+        var events = new List<FilesystemEvent>();
+
+        var act = () => CollectAsync(CreateFiles(handler).WatchAsync("/w"), events);
+
+        var error = (await act.Should().ThrowAsync<SandboxException>()).Which;
+        error.Error.Code.Should().Be(SandboxErrorCodes.FilesystemWatchInterrupted);
+        error.InnerException.Should().BeAssignableTo<JsonException>();
+        events.Select(e => e.Type).Should().Equal("init");
+    }
+
     private static ISandboxFiles CreateFiles(StreamHandler handler)
     {
         var client = new HttpClient(handler);
