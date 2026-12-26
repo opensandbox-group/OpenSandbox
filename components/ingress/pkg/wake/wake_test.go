@@ -503,6 +503,59 @@ func TestWakeEndsImmediatelyOnPermanentRejection(t *testing.T) {
 	require.Equal(t, 1, resumeCalls) // no retry churn
 }
 
+func TestWakeEndsImmediatelyOnReprobePermanentRejection(t *testing.T) {
+	// Permanent rejections surfaced during a resume re-probe (after a fence
+	// conflict or ambiguous empty-fence join) must also terminate the flight
+	// immediately instead of burning the park budget and restore permit.
+	cases := []struct {
+		name       string
+		checkpoint string
+		outcome    sandbox.ResumeOutcome
+	}{
+		{
+			name:       "resume conflict",
+			checkpoint: "ckpt-1",
+			outcome:    sandbox.ResumeConflict,
+		},
+		{
+			name:       "ambiguous empty-fence already running",
+			checkpoint: "",
+			outcome:    sandbox.ResumeAlreadyRunning,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected := fmt.Errorf("%w: PermissionDenied", sandbox.ErrSandboxLifecycleRejected)
+			lifecycle := &scriptedLifecycle{
+				probes:     []probeCall{pausedProbe(tc.checkpoint), {err: rejected}},
+				resumeOut:  []sandbox.ResumeOutcome{tc.outcome},
+				resumeErrs: []error{nil},
+			}
+			waker, scripted := newTestWaker(t, Config{
+				ParkBudget:        200 * time.Millisecond,
+				MaxFlightLifetime: time.Second,
+				ParkMax:           8,
+				RestoreMax:        1,
+				RetryInterval:     5 * time.Millisecond,
+			}, lifecycle)
+
+			err := waker.Wake(context.Background(), wakeTarget)
+			require.ErrorIs(t, err, sandbox.ErrSandboxLifecycleRejected)
+
+			resumeCalls, _ := scripted.snapshot()
+			scripted.mu.Lock()
+			probeCalls := scripted.probeCalls
+			scripted.mu.Unlock()
+			require.Equal(t, 1, resumeCalls)
+			require.Equal(t, 2, probeCalls)
+			require.Eventually(t, func() bool {
+				return len(waker.permits) == 0
+			}, 100*time.Millisecond, time.Millisecond)
+		})
+	}
+}
+
 func TestWakeJoinerSharesRemainingBudget(t *testing.T) {
 	ownerStart := time.Now()
 	ownerReleased := make(chan struct{})
