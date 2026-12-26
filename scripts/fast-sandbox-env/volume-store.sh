@@ -500,6 +500,20 @@ volume_store_nfs4_ensure_worker_netns() {
 			|| die "failed to bring up $peer_veth in netns $ns"
 	fi
 
+	# Permit host <-> worker-netns traffic across the dedicated point-to-point
+	# veth pair when firewalld or host INPUT/OUTPUT iptables policies filter
+	# non-loopback interfaces (e.g. RHEL/ALinux default firewalld zones).
+	if command -v firewall-cmd >/dev/null 2>&1 \
+		&& systemctl is-active --quiet firewalld 2>/dev/null; then
+		sudo_ firewall-cmd --zone=trusted --add-interface="$host_veth" >/dev/null 2>&1 || true
+	fi
+	if command -v iptables >/dev/null 2>&1; then
+		sudo_ iptables -C INPUT -i "$host_veth" -s "$client_ip" -d "$host_ip" -j ACCEPT 2>/dev/null \
+			|| sudo_ iptables -I INPUT 1 -i "$host_veth" -s "$client_ip" -d "$host_ip" -j ACCEPT 2>/dev/null || true
+		sudo_ iptables -C OUTPUT -o "$host_veth" -s "$host_ip" -d "$client_ip" -j ACCEPT 2>/dev/null \
+			|| sudo_ iptables -I OUTPUT 1 -o "$host_veth" -s "$host_ip" -d "$client_ip" -j ACCEPT 2>/dev/null || true
+	fi
+
 	# Set a distinct per-netns NFSv4 client identifier so worker sends a
 	# different co_ownerid than the host netns (control-plane), even though
 	# both share the host UTS hostname.
@@ -522,8 +536,19 @@ volume_store_nfs4_ensure_worker_netns() {
 }
 
 volume_store_nfs4_teardown_worker_netns() {
-	if ip link show "$VOLUME_STORE_NFS_WORKER_HOST_VETH" >/dev/null 2>&1; then
-		sudo_ ip link del "$VOLUME_STORE_NFS_WORKER_HOST_VETH" 2>/dev/null || true
+	local host_veth="$VOLUME_STORE_NFS_WORKER_HOST_VETH"
+	local host_ip="$VOLUME_STORE_NFS_WORKER_HOST_IP"
+	local client_ip="$VOLUME_STORE_NFS_WORKER_CLIENT_IP"
+	if command -v firewall-cmd >/dev/null 2>&1 \
+		&& systemctl is-active --quiet firewalld 2>/dev/null; then
+		sudo_ firewall-cmd --zone=trusted --remove-interface="$host_veth" >/dev/null 2>&1 || true
+	fi
+	if command -v iptables >/dev/null 2>&1; then
+		while sudo_ iptables -D INPUT -i "$host_veth" -s "$client_ip" -d "$host_ip" -j ACCEPT 2>/dev/null; do :; done
+		while sudo_ iptables -D OUTPUT -o "$host_veth" -s "$host_ip" -d "$client_ip" -j ACCEPT 2>/dev/null; do :; done
+	fi
+	if ip link show "$host_veth" >/dev/null 2>&1; then
+		sudo_ ip link del "$host_veth" 2>/dev/null || true
 	fi
 	if [[ -e "$(volume_store_nfs4_worker_netns_path)" ]]; then
 		log "removing self-hosted NFSv4 worker netns $VOLUME_STORE_NFS_WORKER_NETNS"
@@ -575,14 +600,28 @@ volume_store_nfs4_mount_node() { # <role> <vers> [extra_opts]
 	opts="$(volume_store_nfs4_mount_opts "$vers" "$extra")"
 	if [[ "$role" == "worker" ]]; then
 		volume_store_nfs4_ensure_worker_netns
-		local netns_path
+		local netns_path probe_attempt probe_ok="0" probe_err=""
 		netns_path="$(volume_store_nfs4_worker_netns_path)"
 		# Enter only the worker netns (not its mount namespace) so the NFS
 		# mount lands in the host mount namespace and propagates into Kind via
 		# HostToContainer, while using worker's isolated struct nfs_net/clientid.
-		sudo_ nsenter --net="$netns_path" \
-			timeout 5 bash -c "exec 3<>/dev/tcp/${server_addr}/2049" 2>/dev/null \
-			|| die "worker netns ($VOLUME_STORE_NFS_WORKER_NETNS, $VOLUME_STORE_NFS_WORKER_CLIENT_IP) cannot reach nfsd at ${server_addr}:2049"
+		for probe_attempt in $(seq 1 10); do
+			if probe_err="$(sudo_ nsenter --net="$netns_path" \
+				timeout 2 bash -c "exec 3<>/dev/tcp/${server_addr}/2049" 2>&1)"; then
+				probe_ok="1"
+				break
+			fi
+			sleep 0.5
+		done
+		if [[ "$probe_ok" != "1" ]]; then
+			log "nfs4 worker netns probe stderr: ${probe_err:-<empty>}"
+			log "nfs4 host listeners (:2049): $(ss -ltn '( sport = :2049 )' 2>/dev/null | tr '\n' ' ' || true)"
+			log "nfs4 host veth: $(ip -o addr show dev "$VOLUME_STORE_NFS_WORKER_HOST_VETH" 2>/dev/null | tr '\n' ' ' || true)"
+			log "nfs4 worker netns addr: $(sudo_ ip -n "$VOLUME_STORE_NFS_WORKER_NETNS" -o addr show 2>/dev/null | tr '\n' ' ' || true)"
+			log "nfs4 worker netns route: $(sudo_ ip -n "$VOLUME_STORE_NFS_WORKER_NETNS" route show 2>/dev/null | tr '\n' ' ' || true)"
+			log "nfs4 host INPUT rules: $(sudo_ iptables -S INPUT 2>/dev/null | head -n 15 | tr '\n' ';' || true)"
+			die "worker netns ($VOLUME_STORE_NFS_WORKER_NETNS, $VOLUME_STORE_NFS_WORKER_CLIENT_IP) cannot reach nfsd at ${server_addr}:2049"
+		fi
 		sudo_ nsenter --net="$netns_path" \
 			mount -t "$fstype" -o "$opts" "${server_addr}:${VOLUME_STORE_NFS_EXPORT_PATH}" "$mp" \
 			|| die "nsenter --net=$netns_path mount -t $fstype -o $opts ${server_addr}:${VOLUME_STORE_NFS_EXPORT_PATH} $mp failed"
