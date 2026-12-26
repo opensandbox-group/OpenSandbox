@@ -213,3 +213,19 @@ func TestReplacementNeedsInPlace(t *testing.T) {
 	require.True(t, replacementNeedsInPlace(&os.PathError{Op: "chown", Err: unix.EPERM}))
 	require.False(t, replacementNeedsInPlace(&os.PathError{Op: "write", Err: unix.EPERM}))
 }
+
+func TestWriteReplacementPreservesHardLinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "other")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0o600))
+	if err := os.Link(target, link); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+
+	require.NoError(t, writeReplacement(target, "new"))
+
+	got, err := os.ReadFile(link)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(got))
+}
