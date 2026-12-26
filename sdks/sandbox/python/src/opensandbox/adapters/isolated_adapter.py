@@ -40,11 +40,16 @@ from opensandbox.adapters.converter.execution_event_dispatcher import (
 )
 from opensandbox.adapters.converter.response_handler import (
     build_api_exception_from_httpx,
+    extract_request_id,
 )
 from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
 from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxApiException,
+    SandboxError,
+)
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.isolated import (
     CreateIsolatedSessionRequest,
@@ -103,6 +108,50 @@ def _forward_echo_fields(state: dict, payload: dict) -> None:
     for key in _ECHO_FIELDS:
         if key in state and state[key] is not None:
             payload[key] = state[key]
+
+
+def _is_event_stream_response(headers: object) -> bool:
+    """Return True when response headers declare a text/event-stream media type."""
+    if not headers:
+        return False
+    raw: object = None
+    if hasattr(headers, "get"):
+        raw = headers.get("content-type") or headers.get("Content-Type")  # type: ignore[union-attr]
+    if raw is None and hasattr(headers, "items"):
+        for k, v in headers.items():  # type: ignore[union-attr]
+            if isinstance(k, str) and k.lower() == "content-type":
+                raw = v
+                break
+    if not isinstance(raw, str):
+        return False
+    return raw.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
+def _build_background_event_stream_error(
+    response: httpx.Response,
+) -> SandboxApiException:
+    """Build a non-retryable error when run_background gets a foreground SSE stream.
+
+    execd before v1.0.22 ignores ``background: true`` and streams the command in
+    the foreground with HTTP 200. Closing the stream without reading cancels
+    that foreground execution; surfacing why prevents callers from blindly
+    retrying and running code partway again.
+    """
+    status_code = int(response.status_code)
+    request_id = extract_request_id(response.headers)
+    message = (
+        "run background in isolated session failed: execd does not support "
+        "background runs (v1.0.22 or later) and returned an event stream "
+        f"(HTTP {status_code}); the code started in the foreground and was "
+        "cancelled when the stream was closed"
+    )
+    return SandboxApiException(
+        message=message,
+        status_code=status_code,
+        request_id=request_id,
+        error=SandboxError(SandboxError.UNEXPECTED_RESPONSE, message),
+        is_retryable=False,
+    )
 
 
 def _build_attach_info(session_id: str, state: dict) -> IsolatedSessionInfo:
@@ -402,12 +451,19 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
         url = self._get_url(self.RUN_PATH.format(session_id=quote(session_id, safe="")))
 
         try:
-            response = await self._httpx_client.post(url, json=json_body)
-            if response.status_code != 202:
-                raise build_api_exception_from_httpx(
-                    response, "run background in isolated session"
-                )
-            return IsolatedBackgroundRun(**response.json())
+            async with self._httpx_client.stream(
+                "POST", url, json=json_body
+            ) as response:
+                if 200 <= response.status_code < 300 and _is_event_stream_response(
+                    response.headers
+                ):
+                    raise _build_background_event_stream_error(response)
+                await response.aread()
+                if response.status_code != 202:
+                    raise build_api_exception_from_httpx(
+                        response, "run background in isolated session"
+                    )
+                return IsolatedBackgroundRun(**response.json())
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
