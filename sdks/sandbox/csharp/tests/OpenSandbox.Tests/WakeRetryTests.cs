@@ -570,4 +570,125 @@ public class WakeRetryTests
         isoExec.ExitCode.Should().Be(0);
         isoSseHandler.Requests.Should().HaveCount(2);
     }
+
+    /// <summary>
+    /// Handler that answers the first request with a marked wake timeout and hands every later
+    /// request, with its cancellation token, to <paramref name="next"/>.
+    /// </summary>
+    private sealed class MarkedThenHandler(Func<CancellationToken, Task<HttpResponseMessage>> next) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            if (Calls > 1)
+            {
+                return next(cancellationToken);
+            }
+
+            var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            response.Headers.TryAddWithoutValidation("OpenSandbox-Wake", "expired");
+            response.Headers.TryAddWithoutValidation("Retry-After", "0");
+            return Task.FromResult(response);
+        }
+    }
+
+    private static async Task<HttpResponseMessage> NeverAnswer(CancellationToken cancellationToken)
+    {
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        throw new InvalidOperationException("unreachable");
+    }
+
+    private static readonly TimeSpan ShortWakeDeadline = TimeSpan.FromMilliseconds(100);
+
+    [Fact]
+    public async Task OverallDeadlineBoundsARetryThatGetsNoResponse()
+    {
+        var handler = new MarkedThenHandler(NeverAnswer);
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(handler), "http://localhost:8080/v1", wakeRetry: new WakeRetryOptions(true, 5, ShortWakeDeadline));
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 }).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // The sandbox may have received the resent request, so this is not a
+        // SandboxWakeTimeoutException, which promises that it was never forwarded.
+        var thrown = await act.Should().ThrowAsync<TaskCanceledException>();
+        thrown.Which.InnerException.Should().BeOfType<TimeoutException>();
+        handler.Calls.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task CallerCancellationDuringARetryIsNotReportedAsTheDeadline()
+    {
+        using var cts = new CancellationTokenSource();
+        var handler = new MarkedThenHandler(token =>
+        {
+            cts.Cancel();
+            return NeverAnswer(token);
+        });
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(handler), "http://localhost:8080/v1", wakeRetry: new WakeRetryOptions(true, 5, TimeSpan.FromMinutes(1)));
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 }, cts.Token);
+
+        var thrown = await act.Should().ThrowAsync<TaskCanceledException>();
+        thrown.Which.CancellationToken.Should().Be(cts.Token);
+        handler.Calls.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task OverallDeadlineStopsApplyingOnceARetryReturnsItsResponse()
+    {
+        var handler = new ScriptedHandler();
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        var wrapper = NewWrapper(handler, new WakeRetryOptions(true, 5, ShortWakeDeadline));
+        using var client = new HttpClient(handler);
+        CancellationToken retryToken = default;
+
+        using var response = await wrapper.SendWithWakeRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Get, "http://localhost:8080/v1/stream"),
+            CancellationToken.None,
+            (request, token) =>
+            {
+                retryToken = token;
+                return client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            });
+        await Task.Delay(ShortWakeDeadline * 3);
+
+        // The caller may still be reading the body as a stream.
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        retryToken.IsCancellationRequested.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task OverallDeadlineDoesNotBoundARequestWithoutAWakeTimeout()
+    {
+        var wrapper = NewWrapper(new ScriptedHandler(), new WakeRetryOptions(true, 5, ShortWakeDeadline));
+
+        using var response = await wrapper.SendWithWakeRetryAsync(
+            () => new HttpRequestMessage(HttpMethod.Get, "http://localhost:8080/v1/slow"),
+            CancellationToken.None,
+            async (_, token) =>
+            {
+                await Task.Delay(ShortWakeDeadline * 3, token);
+                return new HttpResponseMessage(HttpStatusCode.OK);
+            });
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task OverallDeadlineLongerThanATimerAllowsIsAccepted()
+    {
+        var handler = new ScriptedHandler();
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        var wrapper = NewWrapper(handler, new WakeRetryOptions(true, 5, TimeSpan.FromSeconds(int.MaxValue)));
+
+        await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        handler.Requests.Should().HaveCount(2);
+    }
 }
