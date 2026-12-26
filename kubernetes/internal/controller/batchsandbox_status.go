@@ -371,14 +371,15 @@ func terminatedMainContainerCompletion(pod *corev1.Pod) (string, bool) {
 	return "", false
 }
 
-// summarizePodCompletions reports whether every observed pod's main container
-// completed successfully (with at least one pod observed). With multiple
-// replicas a single finished pod must not complete the whole sandbox while its
-// siblings are still running or starting. Failure detection always runs first
-// (see applySteadyRuntimePhase), so this only classifies workloads with no
-// observed failures.
-func summarizePodCompletions(pods []*corev1.Pod) (string, bool) {
-	if len(pods) == 0 {
+// Reconcile passes the index-sorted pod list from before scaling. A missing
+// dedicated replica may already be starting, so wait for every desired index
+// before recording a sticky completion. Pooled pods can be released individually.
+func summarizePodCompletions(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod) (string, bool) {
+	required := 0
+	if batchSbx.Spec.PoolRef == "" {
+		required = int(ptr.Deref(batchSbx.Spec.Replicas, 1))
+	}
+	if len(pods) == 0 || len(pods) < required {
 		return "", false
 	}
 	message := ""
@@ -386,6 +387,12 @@ func summarizePodCompletions(pods []*corev1.Pod) (string, bool) {
 		podMessage, completed := terminatedMainContainerCompletion(pod)
 		if !completed {
 			return "", false
+		}
+		if i < required {
+			index, err := parseIndex(pod)
+			if err != nil || index != i {
+				return "", false
+			}
 		}
 		if i == 0 {
 			message = podMessage
@@ -493,7 +500,7 @@ func buildRuntimeView(batchSbx *sandboxv1alpha1.BatchSandbox, pods []*corev1.Pod
 	case sandboxv1alpha1.BatchSandboxPhasePausing, sandboxv1alpha1.BatchSandboxPhasePaused:
 		// Keep lifecycle-owned stable phases unchanged.
 	case sandboxv1alpha1.BatchSandboxPhaseResuming:
-		applyResumingRuntimePhase(newStatus, pods)
+		applyResumingRuntimePhase(batchSbx, newStatus, pods)
 	default:
 		applySteadyRuntimePhase(batchSbx, newStatus, pods)
 	}
@@ -527,7 +534,7 @@ func isResumeInFlight(batchSbx *sandboxv1alpha1.BatchSandbox) bool {
 		batchSbx.Spec.Pause != nil && !*batchSbx.Spec.Pause
 }
 
-func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) {
+func applyResumingRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *sandboxv1alpha1.BatchSandboxStatus, pods []*corev1.Pod) {
 	if summary, hasFailures := summarizePodFailures(pods); hasFailures {
 		setConditionInStatus(status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(true))
 		setConditionInStatus(status, sandboxv1alpha1.BatchSandboxConditionPodFailed, sandboxv1alpha1.ConditionTrue, summary.primaryReason, summary.message(false))
@@ -546,7 +553,7 @@ func applyResumingRuntimePhase(status *sandboxv1alpha1.BatchSandboxStatus, pods 
 	// A restored workload whose main container already exited cleanly (before the
 	// pod ever became Ready again) is finished: converge to the sticky Completed
 	// phase instead of staying in Resuming until expireTime.
-	if message, completed := summarizePodCompletions(pods); completed {
+	if message, completed := summarizePodCompletions(batchSbx, pods); completed {
 		status.Phase = sandboxv1alpha1.BatchSandboxPhaseCompleted
 		status.FailedPodUIDs = nil
 		recordCompletedReadyCondition(status, message)
@@ -602,7 +609,7 @@ func applySteadyRuntimePhase(batchSbx *sandboxv1alpha1.BatchSandbox, status *san
 	// precedence and converges to Failed. A clean exit of the main container under
 	// restartPolicy=Never is final: converge to the sticky Completed phase within
 	// one reconcile instead of regressing to Pending until expireTime.
-	if message, completed := summarizePodCompletions(pods); completed {
+	if message, completed := summarizePodCompletions(batchSbx, pods); completed {
 		status.Phase = sandboxv1alpha1.BatchSandboxPhaseCompleted
 		status.FailedPodUIDs = nil
 		recordCompletedReadyCondition(status, message)
