@@ -157,6 +157,8 @@ ignore_hosts:
   - '.*\.log\.aliyuncs\.com'
 ```
 
+Write patterns in single quotes as above, or double each backslash inside double quotes (`".*\\.log\\.aliyuncs\\.com"`): in YAML, `"\."` is not a valid escape. The credential vault reads `ignore_hosts` from this file with a YAML decoder too; if it cannot decode the file, it logs a warning and falls back to a line-by-line read of `ignore_hosts`.
+
 `ignore_hosts` means **no decryption**, not "completely bypass mitm process": mitm still proxies the TCP connection, it just forwards bytes without breaking TLS, and addons do not see request/response content.
 
 `ignore_hosts` (like `tcp_hosts`/`udp_hosts`) is **incompatible** with `OPENSANDBOX_EGRESS_UPSTREAM_PROXY`: pass-through connections cannot be chained through a CONNECT proxy, so the upstream addon refuses to load when any pass-through list is non-empty instead of letting those destinations bypass the proxy.
