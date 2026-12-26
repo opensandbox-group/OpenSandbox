@@ -251,11 +251,11 @@ interface Sandboxes {
     fun createSandboxFromTemplate(
         templateId: String,
         timeout: Duration,
-        metadata: Map<String, String> = emptyMap(),
-        networkPolicy: NetworkPolicy? = null,
-        extensions: Map<String, String> = emptyMap(),
-        idlePolicy: IdlePolicy? = null,
-        env: Map<String, String> = emptyMap(),
+        metadata: Map<String, String>,
+        networkPolicy: NetworkPolicy?,
+        extensions: Map<String, String>,
+        idlePolicy: IdlePolicy?,
+        env: Map<String, String>,
     ): SandboxCreateResponse {
         if (env.isEmpty()) {
             return createSandboxFromTemplate(
@@ -269,6 +269,33 @@ interface Sandboxes {
         }
         throw UnsupportedOperationException(
             "Template environment overrides are not supported by this Sandboxes implementation",
+        )
+    }
+
+    /** False secureAccess delegates to the previous overload to preserve existing implementations. */
+    fun createSandboxFromTemplate(
+        templateId: String,
+        timeout: Duration,
+        metadata: Map<String, String> = emptyMap(),
+        networkPolicy: NetworkPolicy? = null,
+        extensions: Map<String, String> = emptyMap(),
+        idlePolicy: IdlePolicy? = null,
+        env: Map<String, String> = emptyMap(),
+        secureAccess: Boolean = false,
+    ): SandboxCreateResponse {
+        if (!secureAccess) {
+            return createSandboxFromTemplate(
+                templateId = templateId,
+                timeout = timeout,
+                metadata = metadata,
+                networkPolicy = networkPolicy,
+                extensions = extensions,
+                idlePolicy = idlePolicy,
+                env = env,
+            )
+        }
+        throw UnsupportedOperationException(
+            "Secure access for template-based sandbox creation is not supported by this Sandboxes implementation",
         )
     }
 

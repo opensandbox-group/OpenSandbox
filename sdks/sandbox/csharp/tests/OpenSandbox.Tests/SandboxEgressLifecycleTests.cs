@@ -352,6 +352,35 @@ public class SandboxEgressLifecycleTests
     }
 
     [Fact]
+    public async Task CreateFromTemplateAsync_ShouldForwardSecureAccess()
+    {
+        var sandboxes = new StubSandboxes();
+        var adapterFactory = new StubAdapterFactory(sandboxes, new StubEgress());
+
+        await using var sandbox = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTemplateOptions
+        {
+            TemplateId = "tpl-123",
+            TimeoutSeconds = 600,
+            SecureAccess = true,
+            ConnectionConfig = new ConnectionConfig(new ConnectionConfigOptions
+            {
+                Domain = "127.0.0.1:8080",
+                Protocol = ConnectionProtocol.Http
+            }),
+            AdapterFactory = adapterFactory,
+            SkipHealthCheck = true,
+            Diagnostics = new SdkDiagnosticsOptions
+            {
+                LoggerFactory = NullLoggerFactory.Instance
+            }
+        });
+
+        sandboxes.LastCreateRequest.Should().NotBeNull();
+        sandboxes.LastCreateRequest!.TemplateId.Should().Be("tpl-123");
+        sandboxes.LastCreateRequest.SecureAccess.Should().BeTrue();
+    }
+
+    [Fact]
     public async Task CreateAsync_ShouldRejectInvalidIdlePolicy()
     {
         var act = async () => await Sandbox.CreateAsync(new SandboxCreateOptions

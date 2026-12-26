@@ -111,6 +111,7 @@ class Sandboxes(Protocol):
         idle_policy: IdlePolicy | None = None,
         env: dict[str, str] | None = None,
         volumes: list[Volume] | None = None,
+        secure_access: bool = False,
     ) -> SandboxCreateResponse:
         """
         Create a sandbox from a ``Succeeded`` fsb template.

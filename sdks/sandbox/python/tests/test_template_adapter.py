@@ -577,12 +577,14 @@ def test_sync_create_sandbox_from_template_maps_wire_body(
     response = adapter.create_sandbox_from_template(
         "tpl_1",
         timeout=timedelta(minutes=5),
+        secure_access=True,
     )
 
     assert response.id == "sbx-from-template"
     body = captured["body"]
     assert body["templateId"] == "tpl_1"
     assert body["timeout"] == 300
+    assert body["secureAccess"] is True
     assert "resourceLimits" not in body
     assert "entrypoint" not in body
 

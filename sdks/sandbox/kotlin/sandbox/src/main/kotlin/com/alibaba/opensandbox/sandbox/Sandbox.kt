@@ -489,6 +489,7 @@ class Sandbox internal constructor(
             extensions: Map<String, String>,
             idlePolicy: IdlePolicy?,
             env: Map<String, String>,
+            secureAccess: Boolean,
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)?,
             healthCheckPollingInterval: Duration,
@@ -516,6 +517,7 @@ class Sandbox internal constructor(
                                 extensions = extensions,
                                 idlePolicy = idlePolicy,
                                 env = env,
+                                secureAccess = secureAccess,
                             )
                         createdSandboxId = response.id
                         InitializationResult.NewSandbox(response.id)
@@ -1846,6 +1848,7 @@ class Sandbox internal constructor(
          */
         private var networkPolicy: NetworkPolicy? = null
         private var idlePolicy: IdlePolicy? = null
+        private var secureAccess: Boolean = false
 
         /**
          * Optional extension parameters for server-side custom behaviors.
@@ -1999,6 +2002,15 @@ class Sandbox internal constructor(
         }
 
         /**
+         * Enables secured access for sandbox endpoints.
+         */
+        @JvmOverloads
+        fun secureAccess(enabled: Boolean = true): TemplateLauncher {
+            this.secureAccess = enabled
+            return this
+        }
+
+        /**
          * Adds a single extension parameter.
          *
          * Extensions are opaque client-side and are passed through to the server.
@@ -2124,6 +2136,7 @@ class Sandbox internal constructor(
                 extensions = extensions,
                 idlePolicy = idlePolicy,
                 env = env,
+                secureAccess = secureAccess,
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 healthCheckPollingInterval = healthCheckPollingInterval,

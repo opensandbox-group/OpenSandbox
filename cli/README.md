@@ -160,7 +160,7 @@ Create with Credential Vault proxy enabled:
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
 ```
 
-Create with secured endpoint access (on-demand Kubernetes gateway mode only; not supported for Fast Sandbox, Docker, or `extensions.poolRef`):
+Create with secured endpoint access (gateway mode; supported for on-demand Kubernetes and Fast Sandbox; not supported for Docker or `extensions.poolRef`):
 
 ```bash
 osb sandbox create --image python:3.12 --secure-access -o json
@@ -172,7 +172,7 @@ Create from a template (golden image):
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--credential-proxy`, and `--secure-access` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
 
 Create from a snapshot:
 

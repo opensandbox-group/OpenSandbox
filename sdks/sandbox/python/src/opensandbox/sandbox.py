@@ -654,6 +654,7 @@ class Sandbox:
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
         volumes: list[Volume] | None = None,
+        secure_access: bool = False,
         connection_config: ConnectionConfig | None = None,
         health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -729,6 +730,7 @@ class Sandbox:
                 idle_policy=idle_policy,
                 env=env,
                 volumes=volumes,
+                secure_access=secure_access,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )

@@ -124,6 +124,29 @@ class SandboxesCompatibilityTest {
     }
 
     @Test
+    fun `false secureAccess delegates to an implementation of the previous template signature`() {
+        val sandboxes = LegacyTemplateSandboxes()
+
+        val response =
+            sandboxes.createSandboxFromTemplate(
+                templateId = "tpl-1",
+                timeout = Duration.ofSeconds(60),
+                secureAccess = false,
+            )
+        assertEquals("legacy-template-sandbox", response.id)
+
+        val error =
+            assertThrows(UnsupportedOperationException::class.java) {
+                sandboxes.createSandboxFromTemplate(
+                    templateId = "tpl-1",
+                    timeout = Duration.ofSeconds(60),
+                    secureAccess = true,
+                )
+            }
+        assertTrue(error.message!!.contains("Secure access for template-based sandbox creation is not supported"))
+    }
+
+    @Test
     fun `default credential proxy overload rejects unsupported non-null config`() {
         val sandboxes = LegacySandboxes()
 
