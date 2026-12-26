@@ -12,11 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unused sidecar-only admission foundation for credential-bound TLS.
+"""TLS and HTTP request admission registry for credential-bound interception.
 
-RevisionPublisher provides optional internal joint Receiver publication. The
-standalone activate API still publishes only this registry. Neither path closes
-old connections nor authorizes a public mutation ACK.
+RevisionPublisher coordinates joint Receiver and TLSAdmissionRegistry updates,
+tracking decrypted connections and in-flight requests across revision drains.
 """
 
 from __future__ import annotations
@@ -589,3 +588,32 @@ class BoundConnectionRegistry:
     def count(self) -> int:
         with self._lock:
             return len(self._entries)
+
+    def draining_connections(self) -> int:
+        with self._lock:
+            if self._closed:
+                return len(self._entries)
+            draining = self._request_fenced.union(self._connection_deadlines)
+            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
+            return len(draining)
+
+    def connection_counts(self) -> tuple[int, int]:
+        """Return lock-consistent (active, draining) decrypted connection counts."""
+        with self._lock:
+            occupied = len(self._entries)
+            if self._closed:
+                return 0, occupied
+            draining = self._request_fenced.union(self._connection_deadlines)
+            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
+            draining_count = min(len(draining), occupied)
+            return occupied - draining_count, draining_count
+
+    def budget_observations(self) -> tuple[tuple[str, int, int], ...]:
+        if self._accounting is not None:
+            with self._lock, self._accounting._lock:
+                return (
+                    ("process", self._accounting.occupied, self._accounting.capacity),
+                    ("subject", len(self._entries), self._capacity),
+                )
+        with self._lock:
+            return (("process", len(self._entries), self._capacity),)

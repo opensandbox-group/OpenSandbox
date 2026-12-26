@@ -68,7 +68,13 @@ async def test_resume_records_activity_observation():
     service.resume_sandbox("fsb_1")
 
     assert fastpath.resumes == [
-        {"namespace": "ns1", "sandbox_id": "fsb_1", "expected_uid": "uid-1", "request_id": ""}
+        {
+            "namespace": "ns1",
+            "sandbox_id": "fsb_1",
+            "expires_at_unix_seconds": None,
+            "expected_uid": "uid-1",
+            "request_id": "",
+        }
     ]
     assert recorder.calls == ["fsb_1"]
 

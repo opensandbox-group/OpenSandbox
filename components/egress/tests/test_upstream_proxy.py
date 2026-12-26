@@ -285,6 +285,30 @@ class UpstreamProxyFailClosedTest(unittest.TestCase):
         addon.server_connect(data)
         self.assertIsNotNone(data.server.error)
 
+    def test_failed_load_latches_fail_closed(self) -> None:
+        with _env(**{UPSTREAM_ENV: "not-a-url"}):
+            addon = _load_addon()
+            with self.assertRaises(ValueError):
+                addon.load(types.SimpleNamespace())
+            data = types.SimpleNamespace(server=_Server(("93.184.216.34", 443)))
+            addon.server_connect(data)
+            self.assertIsNotNone(data.server.error)
+
+    def test_failed_configure_latches_fail_closed(self) -> None:
+        addon = self._addon()
+        addon.ctx.options.ignore_hosts = [".*"]
+        with self.assertRaises(ValueError):
+            addon.configure({"ignore_hosts"})
+        data = types.SimpleNamespace(server=_Server(("proxy.example.com", 8443)))
+        addon.server_connect(data)
+        self.assertIsNotNone(data.server.error)
+
+    def test_ipv6_literal_canonicalized_for_proxy_dial(self) -> None:
+        addon = self._addon("http://[2001:0db8:0000:0000:0000:0000:0000:0001]:3128")
+        data = types.SimpleNamespace(server=_Server(("2001:db8::1", 3128)))
+        addon.server_connect(data)
+        self.assertIsNone(data.server.error)
+
 
 if __name__ == "__main__":
     unittest.main()

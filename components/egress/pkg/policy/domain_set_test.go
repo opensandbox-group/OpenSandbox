@@ -70,4 +70,20 @@ func TestDomainSet_Empty(t *testing.T) {
 func TestDomainSet_EmptyHostNeverMatches(t *testing.T) {
 	d := NewDomainSet([]string{"foo.com"})
 	require.False(t, d.Match(""), "empty host must not match anything")
+	require.False(t, d.Match("."), "root dot must not match anything")
+}
+
+func TestDomainSet_IDNAUnicodeAndPunycodeMatch(t *testing.T) {
+	// Patterns loaded via LoadLogSkipFile / CanonicalTargetKey are stored in
+	// lowercase Punycode A-label form; Match must normalize Unicode queries too.
+	d := NewDomainSet([]string{
+		CanonicalTargetKey("bücher.example"),
+		CanonicalTargetKey("*.例子.测试"),
+		CanonicalTargetKey("İ.example.com"),
+	})
+	require.True(t, d.Match("BÜCHER.example."))
+	require.True(t, d.Match("xn--bcher-kva.example."))
+	require.True(t, d.Match("svc.例子。测试"))
+	require.True(t, d.Match("İ.example.com."))
+	require.False(t, d.Match("i.example.com"))
 }

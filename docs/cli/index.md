@@ -88,6 +88,9 @@ osb sandbox create --image python:3.12 --timeout none \
   --volumes-file volumes.json \
   --credential-proxy
 
+# Enable secured endpoint access (gateway mode; supported on on-demand Kubernetes and Fast Sandbox; unsupported on Docker or poolRef)
+osb sandbox create --image python:3.12 --secure-access -o json
+
 # From a published Fast Sandbox template (--timeout is required) or snapshot
 osb sandbox create --template <template-id> --timeout 30m -o json
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
@@ -99,10 +102,24 @@ osb sandbox endpoint <sandbox-id> --port 8080 -o json
 osb sandbox pause <sandbox-id> -o json
 # Poll `osb sandbox get <sandbox-id>` until status.state == "Paused", then:
 osb sandbox resume <sandbox-id> --resume-timeout 60s -o json
+# Fast Sandbox only, with a new one-hour lifetime
+osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 ```
 
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--secure-access` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+
+Create from a snapshot:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+```
+
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+
 ### Manage templates & snapshots {#manage-templates}
+
+Templates are golden-image builds; the build runs asynchronously, so poll `template get` until the status phase is `Succeeded`. Template management requires a Kubernetes-backed runtime.
 
 ```bash
 # Build Fast Sandbox templates (S3 native or OCI OverlayBD repository)
@@ -148,6 +165,12 @@ osb terminal <sandbox-id> -w /workspace
 ```
 
 ### Files
+
+To read part of a text file, use `--offset` for the first line (1-based) and `--limit` for the maximum number of lines. Both accept positive signed 64-bit integers. With only `--limit`, reading starts at line 1. With only `--offset`, reading continues to the end. In line mode, execd joins the selected lines with LF and does not append a final newline. Omit both flags to read the whole file as usual.
+
+```bash
+osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw
+```
 
 Regular-file downloads stage atomically into the target directory and replace the destination only after transfer succeeds (streaming directly when targeting `/dev/stdout`):
 

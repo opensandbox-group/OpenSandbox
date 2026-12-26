@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -49,6 +50,15 @@ import (
 
 func main() {
 	os.Exit(run())
+}
+
+func configureGoMemoryLimit(cgroupBytes int64) int64 {
+	if cgroupBytes <= 0 || os.Getenv("GOMEMLIMIT") != "" {
+		return 0
+	}
+	limit := cgroupBytes * 4 / 5
+	debug.SetMemoryLimit(limit)
+	return limit
 }
 
 func run() (exitCode int) {
@@ -125,11 +135,16 @@ func run() (exitCode int) {
 		<-signalCtx.Done()
 		return
 	}
-	if err := resourcecheck.Validate(cfg); err != nil {
+	memoryLimit, err := resourcecheck.ValidateWithMemoryLimit(cfg)
+	if err != nil {
 		readiness.Replace("host-reserve-unavailable")
 		log.Errorf("host resource reserve unavailable: %v", err)
 		<-signalCtx.Done()
 		return
+	}
+
+	if limit := configureGoMemoryLimit(memoryLimit); limit > 0 {
+		log.Infof("set Go soft memory limit to %d bytes (80%% of cgroup limit %d)", limit, memoryLimit)
 	}
 
 	var identityStore *store.Store

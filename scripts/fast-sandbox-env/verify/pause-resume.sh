@@ -51,9 +51,9 @@
 #      the SET_BINDING replay; "imported from snapshot bundle" when it
 #      lands registered), and the policy is STILL ENFORCING with the
 #      original rules.
-#   6. Policy update: PUT /networkpolicy replaces the rule set with a
-#      single allow github.com rule; the policy converges to enforcing
-#      with the new target.
+#   6. Policy update: PATCH /networkpolicy adds an allow github.com rule
+#      and DELETE /networkpolicy drops example.com; the policy converges
+#      to enforcing with the new target.
 #   7. ARTIFACT (second pause): pause again; the NEW checkpoint bundle's
 #      policy.json must carry the UPDATED policy — github.com present,
 #      example.com replaced (absent), and a revision strictly greater
@@ -115,8 +115,8 @@ pause_resume_verify() {
 	# Test shape: create WITH an egress policy -> pause -> the checkpoint
 	# bundle in the artifact store must carry the recorded policy file ->
 	# resume -> the sandbox serves again AND the policy is still enforced ->
-	# PUT a new rule set -> pause again -> the NEW checkpoint bundle must
-	# carry the UPDATED policy (new rule present, replaced rule gone).
+	# PATCH/DELETE rules -> pause again -> the NEW checkpoint bundle must
+	# carry the UPDATED policy (new rule present, deleted rule gone).
 	local created t0 t1 t2 t3 t4 rev1 rev2 sandbox_uid policy_file
 	# Every pause publishes a multi-GiB checkpoint set: drop stale ones from
 	# earlier runs before this verify adds its own (baseline template kept).
@@ -128,6 +128,7 @@ pause_resume_verify() {
 	log "verify (pause): creating a sandbox via the opensandbox CLI (templateId=$TEMPLATE_ID, with an egress policy)"
 	t0="$(now_ms)"
 	created="$(osb_api sandbox create --template "$TEMPLATE_ID" --timeout 1h \
+		--extension bootstrap.execd.runtime-init=enable \
 		--metadata origin=fast-sandbox-env-pause \
 		--network-policy-file "$policy_file" \
 		--skip-health-check -o json 2>/dev/null)" \
@@ -142,6 +143,10 @@ pause_resume_verify() {
 	[[ -n "$sandbox_uid" ]] || fail "sandbox CR carried no uid"
 
 	wait_for "pre-pause execd /ping 200 through the gateway" 100 execd_ping_ok
+	local original_token original_session
+	original_token="$(runtime_token)" || fail "pre-pause endpoint has no execd token"
+	runtime_auth_verify "$original_token"
+	original_session="$(runtime_state_seed)" || fail "pre-pause runtime state setup failed"
 	# The recorded policy file must exist before the checkpoint can carry it.
 	wait_for "egress policy enforcing pre-pause (networkPolicy -> binding -> nft)" 120 \
 		pause_policy_enforced example.com
@@ -177,6 +182,8 @@ pause_resume_verify() {
 	t3="$(now_ms)"
 	log "verify (pause): $VERIFY_ID resume->Running (checkpoint restored) $(( (t3 - t4) / 1000000 ))ms"
 	wait_for "post-resume execd /ping 200 through a fresh route" 100 execd_ping_ok
+	runtime_auth_verify "$original_token"
+	runtime_state_verify "$VERIFY_ID" full "$original_session"
 	# The bundle is delivered to egress (POLICY_IMPORT) before the data plane
 	# is ready, so the restored subject keeps the checkpoint's policy. The
 	# delivery lands before SET_BINDING (the pause's REMOVE_BINDING purged
@@ -189,13 +196,13 @@ pause_resume_verify() {
 	pass "policy survived the resume (imported from the bundle, still enforcing)"
 	pass "resume->Running $(( (t3 - t4) / 1000000 ))ms (checkpoint restored from the artifact store)"
 
-	# Policy update (raw PUT: the CLI only has merge-style patches), then a
-	# second pause whose checkpoint must publish the UPDATED policy.
-	local put_body
-	put_body="$(jq -n '{defaultAction: "deny", egress: [{action: "allow", target: "github.com"}]}')"
-	server_api PUT "/sandboxes/$VERIFY_ID/networkpolicy" "$put_body" >/dev/null \
-		|| fail "PUT networkpolicy failed for $VERIFY_ID"
-	wait_for "policy update converged (PUT -> ReplaceActionBindings -> nft)" 120 \
+	# Policy update via PATCH + DELETE, then a second pause whose checkpoint
+	# must publish the UPDATED policy.
+	server_api PATCH "/sandboxes/$VERIFY_ID/networkpolicy" '[{"action":"allow","target":"github.com"}]' >/dev/null \
+		|| fail "PATCH networkpolicy failed for $VERIFY_ID"
+	server_api DELETE "/sandboxes/$VERIFY_ID/networkpolicy" '["example.com"]' >/dev/null \
+		|| fail "DELETE networkpolicy failed for $VERIFY_ID"
+	wait_for "policy update converged (PATCH/DELETE -> nft)" 120 \
 		pause_policy_enforced github.com
 
 	log "verify (pause): osb sandbox pause $VERIFY_ID (second round, after the policy update)"

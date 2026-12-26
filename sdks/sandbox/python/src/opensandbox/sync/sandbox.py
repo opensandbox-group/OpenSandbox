@@ -628,10 +628,13 @@ class SandboxSync:
         *,
         timeout: timedelta,
         ready_timeout: timedelta = timedelta(seconds=30),
+        env: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
+        secure_access: bool = False,
         connection_config: ConnectionConfigSync | None = None,
         health_check: Callable[["SandboxSync"], bool] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -641,22 +644,33 @@ class SandboxSync:
         Create a new sandbox from a ``Succeeded`` fsb template (blocking).
 
         Template mode fixes the workload shape on the server: the entrypoint,
-        env, resources, volumes, platform and lifecycle hooks of the sandbox come
-        from the template's golden image and cannot be overridden here. Only
-        metadata, network policy, extensions and the control-plane
-        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``) may accompany the
-        template id, and the timeout is required.
+        resources, platform and lifecycle hooks of the sandbox come from the
+        template's golden image and cannot be overridden here. Only env,
+        metadata, network policy, extensions, the control-plane
+        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``), and optional
+        ``Volume.pvc`` ``volumes`` (experimental, on volume-enabled VirtIO-PCI
+        Firecracker pools) may accompany the template id, and the timeout is
+        required. Without ``env`` or
+        ``extensions["bootstrap.execd.runtime-init"] = "enable"``, template
+        creates remain compatible with legacy pools. Passing ``env`` requires
+        that opt-in extension on a runtime-init-capable pool.
 
         Args:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManagerSync.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
             ready_timeout: Total budget for endpoint publication and health checks.
+            env: Runtime environment overrides for new standard commands and
+                bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
+                does not restart the entrypoint.
             metadata: Custom metadata for the sandbox
             network_policy: Optional outbound network policy (egress).
             extensions: Opaque extension parameters passed through to the server as-is.
                 Prefer namespaced keys (e.g. ``storage.id``).
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
+            volumes: Optional persistent ``Volume.pvc`` mounts (experimental,
+                requires a volume-enabled Firecracker pool and VirtIO-PCI template).
+            secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom sync health check function
             health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
@@ -697,6 +711,9 @@ class SandboxSync:
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                env=env,
+                volumes=volumes,
+                secure_access=secure_access,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )
@@ -985,6 +1002,8 @@ class SandboxSync:
         resume_timeout: timedelta = timedelta(seconds=30),
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
         skip_health_check: bool = False,
+        *,
+        timeout: timedelta | None = None,
     ) -> "SandboxSync":
         """
         Resume a paused sandbox by ID and return a new, usable SandboxSync instance.
@@ -997,6 +1016,7 @@ class SandboxSync:
             sandbox_id: ID of the paused sandbox to resume.
             connection_config: Connection configuration (shared transport, headers, timeouts).
             health_check: Optional custom sync health check function (falls back to ping).
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
             resume_timeout: Total endpoint/health-check budget after the resume request
                 completes; see class timeout notes.
             health_check_polling_interval: Polling interval used while waiting for readiness/health.
@@ -1020,7 +1040,10 @@ class SandboxSync:
         try:
             sandbox_service = factory.create_sandbox_service()
             created_services.append(sandbox_service)
-            sandbox_service.resume_sandbox(sandbox_id)
+            if timeout is None:
+                sandbox_service.resume_sandbox(sandbox_id)
+            else:
+                sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
             execd_endpoint = budget.endpoint_sync(

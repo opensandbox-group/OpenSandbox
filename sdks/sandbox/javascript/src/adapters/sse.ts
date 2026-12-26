@@ -30,6 +30,41 @@ function requireJsonObject(text: string, parsed: unknown): object {
 }
 
 /**
+ * Whether a `data:` value opens a JSON object and leaves its brackets open,
+ * so its event continues on later `data:` lines. Brackets inside strings are
+ * ignored, and returning to depth 0 stops early so malformed closed objects
+ * such as `{"type":]}` or `{"a":1} {` are not buffered across later events.
+ */
+function opensUnclosedObject(data: string): boolean {
+  const start = data.search(/\S/);
+  if (start < 0 || data[start] !== "{") {
+    return false;
+  }
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < data.length; i += 1) {
+    const ch = data[i];
+    if (escaped) {
+      escaped = false;
+    } else if (inString) {
+      if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth <= 0) {
+        return false;
+      }
+    }
+  }
+  return depth > 0;
+}
+
+/**
  * Parses an SSE-like stream that may be either:
  * - SSE frames with one or more `data:` lines per JSON object
  * - newline-delimited JSON (one JSON object per line)
@@ -113,9 +148,10 @@ export async function* parseJsonEventStream<T>(
             continue;
           }
           // Legacy streams send complete objects without blank separators.
-          // Once an object spans lines, even a valid JSON fragment belongs to it.
+          // Buffer only while an object's brackets stay open so a malformed
+          // closed object such as {"type":]} does not swallow later events.
           parsed = tryParseJson(data);
-          if (parsed === undefined && data.trimStart().startsWith("{")) {
+          if (parsed === undefined && opensUnclosedObject(data)) {
             dataLines.push(data);
             continue;
           }

@@ -262,7 +262,8 @@ def _drain_background_logs(
         logs = sandbox.commands.get_background_command_logs(
             execution_id, cursor=requested
         )
-        next_cursor = logs.cursor if logs.cursor is not None else requested
+        # A missing cursor ends pagination but does not invalidate this page.
+        next_cursor = logs.cursor
         if requested is not None and next_cursor == requested:
             # No page beyond what was already returned; stop without
             # duplicating the content of the last read.
@@ -272,7 +273,7 @@ def _drain_background_logs(
                 emit(logs.content)
             else:
                 pages.append(logs.content)
-        if not logs.content or logs.cursor is None or not drain:
+        if not logs.content or next_cursor is None or not drain:
             break
         requested = next_cursor
     return "".join(pages), next_cursor
@@ -281,7 +282,12 @@ def _drain_background_logs(
 @command_group.command("logs")
 @click.argument("sandbox_id")
 @click.argument("execution_id")
-@click.option("--cursor", type=int, default=None, help="Cursor for incremental reads.")
+@click.option(
+    "--cursor",
+    type=click.IntRange(min=0, max=2**63 - 1),
+    default=None,
+    help="Byte offset for incremental reads.",
+)
 @output_option("table", "json", "yaml", "raw")
 @click.pass_obj
 @handle_errors

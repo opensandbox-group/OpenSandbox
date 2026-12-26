@@ -28,6 +28,19 @@ namespace OpenSandbox.Tests;
 public class SandboxesAdapterTests
 {
     [Fact]
+    public async Task ResumeSandbox_ShouldSendLifetimeOnlyWhenSpecified()
+    {
+        var handler = new CapturingHandler("{}");
+        using var client = new HttpClient(handler);
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, "http://localhost:8080/v1"));
+        await adapter.ResumeSandboxAsync("sbx-1");
+        handler.RequestBody.Should().BeNullOrEmpty();
+        await adapter.ResumeSandboxWithTimeoutAsync("sbx-1", 3600);
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-1/resume");
+        handler.RequestBody.Should().Be("""{"timeout":3600}""");
+    }
+
+    [Fact]
     public async Task GetSandboxEndpointAsync_ShouldIncludeUseServerProxyQueryParam()
     {
         var handler = new CaptureHandler();

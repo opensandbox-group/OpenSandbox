@@ -16,6 +16,7 @@ package profile
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -158,6 +159,7 @@ type FastSandboxPoolSpec struct {
 	NetworkCIDR           string                  `yaml:"networkCIDR,omitempty" json:"networkCIDR,omitempty"`
 	ImagePullSecrets      []string                `yaml:"imagePullSecrets,omitempty" json:"imagePullSecrets,omitempty"`
 	SoftMemoryReclaim     bool                    `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
+	RuntimeInitEnabled    bool                    `yaml:"runtimeInitEnabled,omitempty" json:"runtimeInitEnabled,omitempty"`
 }
 
 type OvercommitRatioSpec struct {
@@ -191,7 +193,44 @@ type SuitesSpec struct {
 	SoftMemoryReclaim   *SoftMemoryReclaimSuiteSpec   `yaml:"softMemoryReclaim,omitempty" json:"softMemoryReclaim,omitempty"`
 	MixedWorkload       *MixedWorkloadSuiteSpec       `yaml:"mixedWorkload,omitempty" json:"mixedWorkload,omitempty"`
 	MixedOOMIsolation   *MixedWorkloadSuiteSpec       `yaml:"mixedOomIsolation,omitempty" json:"mixedOomIsolation,omitempty"`
+	RuntimeInitOverhead *RuntimeInitOverheadSuiteSpec `yaml:"runtimeInitOverhead,omitempty" json:"runtimeInitOverhead,omitempty"`
 	Custom              map[string]map[string]any     `yaml:"custom,omitempty" json:"custom,omitempty"`
+}
+
+// AllowedRuntimeInitChildSuites lists the child suite names supported by runtime-init-overhead.
+var AllowedRuntimeInitChildSuites = []string{
+	"schedule-burst",
+	"steady-churn",
+	"pause-resume",
+	"full-snapshot",
+	"rootfs-only-restore",
+}
+
+const maxRuntimeInitEnvPayloadBytes = 64 * 1024
+
+// BuildRuntimeInitEnvs constructs deterministic synthetic environment variables for runtime-init benchmarking.
+func BuildRuntimeInitEnvs(count, valBytes int) map[string]string {
+	envs := make(map[string]string, count)
+	val := strings.Repeat("x", max(valBytes, 1))
+	for i := range count {
+		if i == 0 {
+			envs["RI_CHECK"] = val
+		} else {
+			envs[fmt.Sprintf("RI_ENV_%03d", i)] = val
+		}
+	}
+	return envs
+}
+
+// RuntimeInitOverheadSuiteSpec configures the opt-in runtime-init-overhead A/B suite.
+// It reuses existing suites (configured via their own profile sections), running each
+// once without and once with extensions["bootstrap.execd.runtime-init"]="enable".
+type RuntimeInitOverheadSuiteSpec struct {
+	Suites          []string `yaml:"suites,omitempty" json:"suites,omitempty"`
+	EnvCount        int      `yaml:"envCount,omitempty" json:"envCount,omitempty"`
+	EnvValBytes     int      `yaml:"envValBytes,omitempty" json:"envValBytes,omitempty"`
+	CooldownSeconds int      `yaml:"cooldownSeconds,omitempty" json:"cooldownSeconds,omitempty"`
+	TraceSamplerArg *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type ScheduleBurstSuiteSpec struct {
@@ -336,18 +375,32 @@ type NoisyNeighborSuiteSpec struct {
 }
 
 type RolloutDisruptionSuiteSpec struct {
-	Scenarios               []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
-	TargetRPS               float64  `yaml:"targetRps,omitempty" json:"targetRps,omitempty"`
-	BaselineSeconds         int      `yaml:"baselineSeconds,omitempty" json:"baselineSeconds,omitempty"`
-	PostRolloutSeconds      int      `yaml:"postRolloutSeconds,omitempty" json:"postRolloutSeconds,omitempty"`
-	RolloutTimeoutSeconds   int      `yaml:"rolloutTimeoutSeconds,omitempty" json:"rolloutTimeoutSeconds,omitempty"`
-	ColocationHoldSeconds   int      `yaml:"colocationHoldSeconds,omitempty" json:"colocationHoldSeconds,omitempty"`
-	SurvivorCount           int      `yaml:"survivorCount,omitempty" json:"survivorCount,omitempty"`
-	SurvivorProbeIntervalMs int      `yaml:"survivorProbeIntervalMs,omitempty" json:"survivorProbeIntervalMs,omitempty"`
-	PoolName                string   `yaml:"poolName,omitempty" json:"poolName,omitempty"`
-	DaemonSetName           string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
-	ReadinessPollMs         int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
-	TraceSamplerArg         *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
+	Scenarios                       []string `yaml:"scenarios,omitempty" json:"scenarios,omitempty"`
+	TargetRPS                       float64  `yaml:"targetRps,omitempty" json:"targetRps,omitempty"`
+	BaselineSeconds                 int      `yaml:"baselineSeconds,omitempty" json:"baselineSeconds,omitempty"`
+	PostRolloutSeconds              int      `yaml:"postRolloutSeconds,omitempty" json:"postRolloutSeconds,omitempty"`
+	RolloutTimeoutSeconds           int      `yaml:"rolloutTimeoutSeconds,omitempty" json:"rolloutTimeoutSeconds,omitempty"`
+	ColocationHoldSeconds           int      `yaml:"colocationHoldSeconds,omitempty" json:"colocationHoldSeconds,omitempty"`
+	DrainHoldSeconds                int      `yaml:"drainHoldSeconds,omitempty" json:"drainHoldSeconds,omitempty"`
+	BlockedObserveSeconds           int      `yaml:"blockedObserveSeconds,omitempty" json:"blockedObserveSeconds,omitempty"`
+	SurvivorCount                   int      `yaml:"survivorCount,omitempty" json:"survivorCount,omitempty"`
+	SurvivorProbeIntervalMs         int      `yaml:"survivorProbeIntervalMs,omitempty" json:"survivorProbeIntervalMs,omitempty"`
+	DiskIOProbeIntervalMs           int      `yaml:"diskIoProbeIntervalMs,omitempty" json:"diskIoProbeIntervalMs,omitempty"`
+	DiskIOWriteKiB                  int      `yaml:"diskIoWriteKiB,omitempty" json:"diskIoWriteKiB,omitempty"`
+	PauseDirtyMiB                   int      `yaml:"pauseDirtyMiB,omitempty" json:"pauseDirtyMiB,omitempty"`
+	PauseDirtyMemoryMiB             int      `yaml:"pauseDirtyMemoryMiB,omitempty" json:"pauseDirtyMemoryMiB,omitempty"`
+	PauseConcurrency                int      `yaml:"pauseConcurrency,omitempty" json:"pauseConcurrency,omitempty"`
+	SurvivorCreateConcurrency       int      `yaml:"survivorCreateConcurrency,omitempty" json:"survivorCreateConcurrency,omitempty"`
+	ControllerInflightOps           int      `yaml:"controllerInflightOps,omitempty" json:"controllerInflightOps,omitempty"`
+	EgressVerify                    *bool    `yaml:"egressVerify,omitempty" json:"egressVerify,omitempty"`
+	EchoServiceHost                 string   `yaml:"echoServiceHost,omitempty" json:"echoServiceHost,omitempty"`
+	EchoListenPort                  int      `yaml:"echoListenPort,omitempty" json:"echoListenPort,omitempty"`
+	PoolName                        string   `yaml:"poolName,omitempty" json:"poolName,omitempty"`
+	DaemonSetName                   string   `yaml:"daemonSetName,omitempty" json:"daemonSetName,omitempty"`
+	ControllerDeploymentName        string   `yaml:"controllerDeploymentName,omitempty" json:"controllerDeploymentName,omitempty"`
+	RelaxAntiAffinityForPoolRollout *bool    `yaml:"relaxAntiAffinityForPoolRollout,omitempty" json:"relaxAntiAffinityForPoolRollout,omitempty"`
+	ReadinessPollMs                 int      `yaml:"readinessPollMs,omitempty" json:"readinessPollMs,omitempty"`
+	TraceSamplerArg                 *float64 `yaml:"traceSamplerArg,omitempty" json:"traceSamplerArg,omitempty"`
 }
 
 type EgressScaleSuiteSpec struct {
@@ -618,7 +671,15 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 	if p.Suites.RolloutDisruption != nil {
 		rd := p.Suites.RolloutDisruption
 		if len(rd.Scenarios) == 0 {
-			rd.Scenarios = []string{"pool_rollout", "multi_fastlet_colocation", "daemonset_rollout"}
+			rd.Scenarios = []string{
+				"controller_rollout",
+				"pool_rollout_blocked",
+				"pool_rollout",
+				"pool_rollout_inplace",
+				"multi_fastlet_colocation",
+				"daemonset_rollout",
+				"node_drain",
+			}
 		}
 		if rd.TargetRPS == 0 {
 			rd.TargetRPS = 2.0
@@ -635,14 +696,52 @@ func (p *BenchmarkProfile) ApplyDefaults() {
 		if rd.ColocationHoldSeconds == 0 {
 			rd.ColocationHoldSeconds = 10
 		}
+		if rd.DrainHoldSeconds == 0 {
+			rd.DrainHoldSeconds = 10
+		}
+		if rd.BlockedObserveSeconds == 0 {
+			rd.BlockedObserveSeconds = 45
+		}
 		if rd.SurvivorCount == 0 {
-			rd.SurvivorCount = 4
+			rd.SurvivorCount = 6
 		}
 		if rd.SurvivorProbeIntervalMs == 0 {
 			rd.SurvivorProbeIntervalMs = 500
 		}
+		if rd.DiskIOProbeIntervalMs == 0 {
+			rd.DiskIOProbeIntervalMs = 200
+		}
+		if rd.DiskIOWriteKiB == 0 {
+			rd.DiskIOWriteKiB = 4
+		}
+		if rd.PauseDirtyMiB == 0 {
+			rd.PauseDirtyMiB = 16
+		}
+		if rd.PauseConcurrency == 0 {
+			rd.PauseConcurrency = 2
+		}
+		if rd.SurvivorCreateConcurrency == 0 {
+			rd.SurvivorCreateConcurrency = 8
+		}
+		if rd.ControllerInflightOps == 0 {
+			rd.ControllerInflightOps = 4
+		}
+		if rd.EgressVerify == nil {
+			v := true
+			rd.EgressVerify = &v
+		}
+		if rd.EchoListenPort == 0 {
+			rd.EchoListenPort = 18088
+		}
 		if strings.TrimSpace(rd.DaemonSetName) == "" {
 			rd.DaemonSetName = "firecracker-runtime"
+		}
+		if strings.TrimSpace(rd.ControllerDeploymentName) == "" {
+			rd.ControllerDeploymentName = "fast-sandbox-controller"
+		}
+		if rd.RelaxAntiAffinityForPoolRollout == nil {
+			v := true
+			rd.RelaxAntiAffinityForPoolRollout = &v
 		}
 		if rd.ReadinessPollMs == 0 {
 			rd.ReadinessPollMs = 10
@@ -934,20 +1033,52 @@ func (p *BenchmarkProfile) Validate() error {
 		if rd.ColocationHoldSeconds < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.colocationHoldSeconds must be >= 0, got %d", rd.ColocationHoldSeconds))
 		}
+		if rd.DrainHoldSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.drainHoldSeconds must be >= 0, got %d", rd.DrainHoldSeconds))
+		}
+		if rd.BlockedObserveSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.blockedObserveSeconds must be >= 0, got %d", rd.BlockedObserveSeconds))
+		} else if rd.BlockedObserveSeconds > 0 && rd.BlockedObserveSeconds <= 30 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.blockedObserveSeconds must be > 30 (exceeding poolUnschedulableWindow) when set, got %d", rd.BlockedObserveSeconds))
+		}
 		if rd.SurvivorCount < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorCount must be >= 0, got %d", rd.SurvivorCount))
 		}
 		if rd.SurvivorProbeIntervalMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorProbeIntervalMs must be >= 0, got %d", rd.SurvivorProbeIntervalMs))
 		}
+		if rd.DiskIOProbeIntervalMs < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.diskIoProbeIntervalMs must be >= 0, got %d", rd.DiskIOProbeIntervalMs))
+		}
+		if rd.DiskIOWriteKiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.diskIoWriteKiB must be >= 0, got %d", rd.DiskIOWriteKiB))
+		}
+		if rd.PauseDirtyMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseDirtyMiB must be >= 0, got %d", rd.PauseDirtyMiB))
+		}
+		if rd.PauseDirtyMemoryMiB < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseDirtyMemoryMiB must be >= 0, got %d", rd.PauseDirtyMemoryMiB))
+		}
+		if rd.PauseConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.pauseConcurrency must be >= 0, got %d", rd.PauseConcurrency))
+		}
+		if rd.SurvivorCreateConcurrency < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.survivorCreateConcurrency must be >= 0, got %d", rd.SurvivorCreateConcurrency))
+		}
+		if rd.ControllerInflightOps < 0 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.controllerInflightOps must be >= 0, got %d", rd.ControllerInflightOps))
+		}
+		if rd.EchoListenPort < 0 || rd.EchoListenPort > 65535 {
+			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.echoListenPort must be in 0..65535, got %d", rd.EchoListenPort))
+		}
 		if rd.ReadinessPollMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.rolloutDisruption.readinessPollMs must be >= 0, got %d", rd.ReadinessPollMs))
 		}
 		for _, sc := range rd.Scenarios {
 			switch sc {
-			case "pool_rollout", "multi_fastlet_colocation", "daemonset_rollout":
+			case "controller_rollout", "pool_rollout", "pool_rollout_blocked", "pool_rollout_inplace", "multi_fastlet_colocation", "daemonset_rollout", "node_drain":
 			default:
-				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected pool_rollout, multi_fastlet_colocation, or daemonset_rollout)", sc))
+				errs = append(errs, fmt.Errorf("suites.rolloutDisruption.scenarios contains unsupported scenario %q (expected controller_rollout, pool_rollout, pool_rollout_blocked, pool_rollout_inplace, multi_fastlet_colocation, daemonset_rollout, or node_drain)", sc))
 			}
 		}
 	}
@@ -1104,6 +1235,52 @@ func (p *BenchmarkProfile) Validate() error {
 	validateMixedSpec("mixedWorkload", p.Suites.MixedWorkload)
 	validateMixedSpec("mixedOomIsolation", p.Suites.MixedOOMIsolation)
 
+	if ri := p.Suites.RuntimeInitOverhead; ri != nil {
+		validateSampler("runtimeInitOverhead", ri.TraceSamplerArg)
+		if ri.EnvCount < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.envCount must be >= 0, got %d", ri.EnvCount))
+		}
+		if ri.EnvValBytes < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.envValBytes must be >= 0, got %d", ri.EnvValBytes))
+		}
+		if ri.CooldownSeconds < 0 {
+			errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.cooldownSeconds must be >= 0, got %d", ri.CooldownSeconds))
+		}
+		if ri.EnvCount > 0 {
+			valBytes := max(ri.EnvValBytes, 1)
+			// Short-circuit before allocating large maps when raw values already exceed the cap.
+			if int64(ri.EnvCount)*int64(valBytes) > maxRuntimeInitEnvPayloadBytes {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead env payload (%d * %d bytes) exceeds %d byte cap", ri.EnvCount, valBytes, maxRuntimeInitEnvPayloadBytes))
+			} else if encoded, err := json.Marshal(map[string]any{
+				"sandboxId":            "fsb-00000000-0000-0000-0000-000000000000",
+				"generation":           1,
+				"entrypointPolicy":     "keep",
+				"preserveRuntimeState": false,
+				"envs":                 BuildRuntimeInitEnvs(ri.EnvCount, ri.EnvValBytes),
+			}); err != nil {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead failed to serialize env payload: %w", err))
+			} else {
+				// Account for Python json.dumps default ", " / ": " spacing (server create_mapping.py).
+				estimated := len(encoded) + 8 + 2*ri.EnvCount
+				if estimated > maxRuntimeInitEnvPayloadBytes {
+					errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead serialized init input (~%d bytes) exceeds %d byte cap", estimated, maxRuntimeInitEnvPayloadBytes))
+				}
+			}
+		}
+		seenSuites := make(map[string]struct{}, len(ri.Suites))
+		for i, name := range ri.Suites {
+			if !slices.Contains(AllowedRuntimeInitChildSuites, name) {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is unsupported (allowed: %s)", i, name, strings.Join(AllowedRuntimeInitChildSuites, ", ")))
+				continue
+			}
+			if _, dup := seenSuites[name]; dup {
+				errs = append(errs, fmt.Errorf("suites.runtimeInitOverhead.suites[%d] %q is duplicated", i, name))
+				continue
+			}
+			seenSuites[name] = struct{}{}
+		}
+	}
+
 	return errors.Join(errs...)
 }
 
@@ -1169,6 +1346,10 @@ func (p *BenchmarkProfile) EffectiveSamplerArg(suiteName string) float64 {
 	case "mixed-oom-isolation":
 		if p.Suites.MixedOOMIsolation != nil && p.Suites.MixedOOMIsolation.TraceSamplerArg != nil {
 			return *p.Suites.MixedOOMIsolation.TraceSamplerArg
+		}
+	case "runtime-init-overhead":
+		if p.Suites.RuntimeInitOverhead != nil && p.Suites.RuntimeInitOverhead.TraceSamplerArg != nil {
+			return *p.Suites.RuntimeInitOverhead.TraceSamplerArg
 		}
 	}
 	return p.Environment.Tracing.DefaultSamplerArg

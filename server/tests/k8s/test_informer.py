@@ -236,6 +236,22 @@ class TestWorkloadInformerPendingWrites:
         assert informer.list_if_synced() == [_obj("other", "1")]
         assert informer._pending_writes == {}
 
+    def test_delayed_delete_does_not_confirm_same_name_recreation(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(_obj("foo", "old"), other)
+        informer.track_delete("foo", {"kind": "Status", "status": "Success"})
+        replacement = _obj("foo", "new")
+        informer.track_write(replacement)
+
+        # Both API calls returned before the watch caught up with the delete.
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "deleted")})
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+
+        informer._handle_event({"type": "ADDED", "object": replacement})
+        assert informer.get_if_synced("foo") is replacement
+        assert informer.list_if_synced() == [other, replacement]
+
     def test_pending_delete_of_absent_object_does_not_block_list(self):
         informer = self._synced_informer(_obj("other", "1"))
         informer._handle_event({"type": "ADDED", "object": _obj("foo", "2")})
@@ -472,6 +488,69 @@ class TestWorkloadInformerStaleness:
 
 
 class TestWorkloadInformerWatchResilience:
+    def test_short_empty_watches_back_off_until_progress_or_normal_timeout(self):
+        list_fn = MagicMock(return_value=_list_response("sandbox"))
+        informer = _make_informer(list_fn=list_fn, enable_watch=True)
+        clock = [0.0]
+        waits = []
+        versions = []
+        fake_watch = MagicMock()
+
+        outcomes = iter(["empty"] * 7 + ["event", "empty", "timeout", "empty", "stop"])
+
+        def stream(*args, **kwargs):
+            versions.append(kwargs["resource_version"])
+            outcome = next(outcomes, "stop")
+            if outcome == "event":
+                obj = {"metadata": {"name": "sandbox", "resourceVersion": "43"}}
+                return iter([{"type": "MODIFIED", "object": obj}])
+            if outcome == "timeout":
+                clock[0] += kwargs["timeout_seconds"]
+            if outcome == "stop":
+                informer.stop()
+            return iter(())
+
+        fake_watch.stream.side_effect = stream
+        with (
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch("opensandbox_server.services.k8s.informer.watch.Watch", return_value=fake_watch),
+            patch.object(informer._stop_event, "wait", side_effect=waits.append),
+        ):
+            informer._run()
+
+        assert waits == [1, 2, 4, 8, 16, 30, 30, 1, 1]
+        assert versions == ["42"] * 8 + ["43"] * 4
+        list_fn.assert_called_once()
+
+    def test_short_watch_backoff_respects_resync_and_stop(self):
+        list_fn = MagicMock(return_value=_list_response("sandbox"))
+        informer = _make_informer(list_fn=list_fn, enable_watch=True, resync_period_seconds=4)
+        clock = [0.0]
+        waits = []
+        fake_watch = MagicMock()
+
+        def wait(delay):
+            waits.append(delay)
+            clock[0] += delay
+            if len(waits) == 4:
+                informer.stop()
+
+        def stream(*args, **kwargs):
+            if fake_watch.stream.call_count > 4:
+                pytest.fail("unexpected watch after stop")
+            return iter(())
+
+        fake_watch.stream.side_effect = stream
+        with (
+            patch("time.monotonic", side_effect=lambda: clock[0]),
+            patch("opensandbox_server.services.k8s.informer.watch.Watch", return_value=fake_watch),
+            patch.object(informer._stop_event, "wait", side_effect=wait),
+        ):
+            informer._run()
+
+        assert waits == [1, 2, 1, 1]
+        assert list_fn.call_count == 2
+
     def test_watch_stream_sets_client_side_request_timeout(self):
         """A client read timeout is passed, above the server-side watch timeout."""
         informer = _make_informer()

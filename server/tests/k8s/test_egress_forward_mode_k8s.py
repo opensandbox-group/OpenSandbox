@@ -771,7 +771,7 @@ def test_scan_settings_from_server_reach_final_k8s_spec(mock_k8s_client, provide
     request = _create_request(env={"OPENSANDBOX_EGRESS_DROP_TELEMETRY": "off"})
     if egress_mode != "forward":
         request.network_policy = NetworkPolicy(default_action="deny", egress=[])
-    context = _build_create_workload_context(app, request, "sbx-scan", datetime.now(timezone.utc), lambda: "token", lambda: "unused", sandbox_namespace="team-ns")
+    context = _build_create_workload_context(app, request, "sbx-scan", datetime.now(timezone.utc), lambda: "token", sandbox_namespace="team-ns")
     assert context.egress_settings is not None
     provider_class = BatchSandboxProvider if provider_name == "batchsandbox" else AgentSandboxProvider
     provider = provider_class(mock_k8s_client, app)
@@ -830,7 +830,7 @@ def test_scan_final_admission_after_merge(mock_k8s_client, provider_name, scan_m
     app = _k8s_app_config(workload_provider=provider_name, egress=egress)
     request = _create_request()
     request.network_policy = NetworkPolicy(default_action="deny", egress=[])
-    context = _build_create_workload_context(app, request, "sbx-admission", datetime.now(timezone.utc), lambda: "token", lambda: "unused", sandbox_namespace="team-ns")
+    context = _build_create_workload_context(app, request, "sbx-admission", datetime.now(timezone.utc), lambda: "token", sandbox_namespace="team-ns")
     assert context.egress_settings is not None
     provider_class = BatchSandboxProvider if provider_name == "batchsandbox" else AgentSandboxProvider
     provider = provider_class(mock_k8s_client, app)

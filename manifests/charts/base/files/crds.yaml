@@ -637,6 +637,10 @@ spec:
                 description: SourcePodName is the name of the source Pod (resolved
                   by Controller).
                 type: string
+              sourceRecoveryPodUID:
+                description: SourceRecoveryPodUID is the original Pod identity used
+                  for source recovery after a failed commit.
+                type: string
               virtualMachine:
                 description: VirtualMachine contains the QEMU VM state artifact for
                   qemu-v1 snapshots.

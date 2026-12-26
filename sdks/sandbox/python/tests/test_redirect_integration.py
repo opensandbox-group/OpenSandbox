@@ -41,8 +41,8 @@ from opensandbox.sync.adapters.isolated_filesystem_adapter import (
 
 _PAYLOAD = b"network-upload-payload-" * 4096
 _SESSION_ID = "12345678-1234-5678-1234-567812345678"
+# The tenant key is attached by the SDK in server-proxy mode, not supplied here.
 _SENSITIVE_HEADERS = {
-    "OPEN-SANDBOX-API-KEY": "api-secret",
     "OPENSANDBOX-EGRESS-AUTH": "egress-secret",
     "OpenSandbox-Secure-Access": "access-secret",
     "X-Custom-Header": "preserved",
@@ -234,6 +234,8 @@ async def test_async_public_api_strips_headers_on_real_redirect() -> None:
         adapter = HealthAdapter(
             ConnectionConfig(
                 protocol="http",
+                api_key="api-secret",
+                use_server_proxy=True,
                 follow_redirects=True,
                 headers=_SENSITIVE_HEADERS,
             ),
@@ -254,6 +256,8 @@ def test_sync_public_api_strips_headers_on_real_redirect() -> None:
         adapter = HealthAdapterSync(
             ConnectionConfigSync(
                 protocol="http",
+                api_key="api-secret",
+                use_server_proxy=True,
                 follow_redirects=True,
                 headers=_SENSITIVE_HEADERS,
             ),

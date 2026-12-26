@@ -138,6 +138,7 @@ func classifyIsolatedCreateError(err error) (int, model.ErrorCode) {
 	}
 	if strings.Contains(err.Error(), "not in allowlist") ||
 		strings.Contains(err.Error(), "not allowed") ||
+		strings.Contains(err.Error(), "conflicts with upper-root tmpfs") ||
 		strings.Contains(err.Error(), "unknown isolation profile") ||
 		strings.Contains(err.Error(), "must be an existing path") ||
 		strings.Contains(err.Error(), "must be an absolute path") ||
@@ -446,8 +447,7 @@ func (c *IsolatedSessionController) GetRunLogs() {
 	}
 
 	c.ctx.Header("EXECD-ISOLATED-TAIL-CURSOR", strconv.FormatInt(lastCursor, 10))
-	c.ctx.Header("Content-Type", "text/plain; charset=utf-8")
-	c.ctx.String(http.StatusOK, "%s", output)
+	c.ctx.Data(http.StatusOK, "text/plain; charset=utf-8", output)
 }
 
 func (c *IsolatedSessionController) Delete() {

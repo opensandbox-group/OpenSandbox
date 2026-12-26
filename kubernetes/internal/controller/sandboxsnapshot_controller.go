@@ -92,6 +92,9 @@ type SandboxSnapshotReconciler struct {
 
 	// SnapshotRegistryInsecure controls whether image-committer uses insecure registry mode.
 	SnapshotRegistryInsecure bool
+
+	// SnapshotExcludeContainers lists sidecar container names to skip during snapshot commits.
+	SnapshotExcludeContainers map[string]struct{}
 }
 
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots,verbs=get;list;watch;create;update;patch;delete

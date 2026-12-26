@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -51,7 +52,14 @@ type ExecuteCodeRequest struct {
 	// into the launched shell argv so runtime audit events (Tetragon
 	// process_exec) can be correlated to the ingress request.
 	RequestID string `json:"request_id,omitempty"`
-	Hooks     ExecuteResultHook
+	// CancelOnDisconnect binds a foreground execution to RequestContext so a
+	// client disconnect cancels it. The default leaves execution detached.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
+	// RequestContext is the caller's HTTP request context. It is only used
+	// when CancelOnDisconnect is true and the execution is foreground; it is
+	// not part of the wire schema.
+	RequestContext context.Context `json:"-"`
+	Hooks          ExecuteResultHook
 }
 
 // SetDefaultHooks installs stdout logging fallbacks for unset hooks.
@@ -107,10 +115,12 @@ type bashSession struct {
 	env     map[string]string
 	cwd     string
 
-	// runPids holds the process group leader (bash) of each active run. Runs may
-	// overlap, so each run adds its pid after cmd.Start() and removes it when
-	// run() returns. interrupt() and close() kill every group still listed.
-	runPids map[int]struct{}
+	// activeRuns holds a termination callback for each active run. Runs may
+	// overlap, so each run adds its callback after cmd.Start() and removes it
+	// once the process is reaped. interrupt() and close() snapshot and invoke
+	// the callbacks after releasing mu.
+	activeRuns map[uint64]func()
+	nextRunID  uint64
 	// interrupts counts interrupt() calls. A run that sees it change before its
 	// process is tracked was interrupted while starting.
 	interrupts uint64

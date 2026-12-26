@@ -21,11 +21,23 @@ import (
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 )
 
 var errMalformedCRI = errors.New("malformed CRI record")
 
-const maxContinuationMarkers = 128
+const (
+	maxContinuationMarkers      = 128
+	maxPartialFragments         = 4096
+	maxPartialSpans             = 64
+	markerTruncated             = "[opensandbox: truncated]"
+	markerSpanLimit             = "[opensandbox: span-limit]"
+	markerPartialTimeout        = "[opensandbox: partial-timeout]"
+	markerIncompletePartial     = "[opensandbox: incomplete-partial]"
+	markerContinuationSpanLimit = "[opensandbox: continuation-after-span-limit]"
+	markerContinuationTimeout   = "[opensandbox: continuation-after-timeout]"
+)
 
 type criLine struct {
 	Timestamp time.Time
@@ -69,21 +81,32 @@ func parseCRILine(raw []byte) (criLine, error) {
 	return criLine{Timestamp: timestamp, Stream: stream, Partial: tag[0] == 'P', Body: body}, nil
 }
 
+const (
+	baseSpanJSONBytes             int64 = 104
+	partialTokenWrapperWorstBytes int64 = 100
+	finalTokenWrapperWorstBytes   int64 = 79
+)
+
 type partial struct {
-	timestamp time.Time
-	updatedAt time.Time
-	body      []byte
-	spans     []sourceSpan
-	truncated bool
-	spanLimit bool
-	fragments int
-	continued string
-	sequence  uint64
+	timestamp      time.Time
+	updatedAt      time.Time
+	body           []byte
+	spans          []sourceSpan
+	spansJSONBytes int64
+	truncated      bool
+	spanLimit      bool
+	spanLimitDrop  bool
+	fragments      int
+	continued      string
+	sequence       uint64
 }
+
+type spanBudgetFunc func(tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool
 
 type assembler struct {
 	maxLineBytes        int
 	timeout             time.Duration
+	fitsBudget          spanBudgetFunc
 	streams             map[partialKey]*partial
 	continuation        map[partialKey]continuationMarker
 	nextPartialSeq      uint64
@@ -109,13 +132,109 @@ type assembled struct {
 	dropReasons []string
 }
 
-func newAssembler(maxLineBytes int, timeout time.Duration) *assembler {
-	return &assembler{maxLineBytes: maxLineBytes, timeout: timeout, streams: make(map[partialKey]*partial), continuation: make(map[partialKey]continuationMarker)}
+func newAssembler(maxLineBytes int, timeout time.Duration, fitsBudget spanBudgetFunc) *assembler {
+	return &assembler{maxLineBytes: maxLineBytes, timeout: timeout, fitsBudget: fitsBudget, streams: make(map[partialKey]*partial), continuation: make(map[partialKey]continuationMarker)}
 }
 
-func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) *assembled {
+func intDecimalDigits(v int64) int64 {
+	if v == 0 {
+		return 1
+	}
+	var digits int64
+	if v < 0 {
+		digits = 1
+		u := uint64(-(v + 1)) + 1
+		return digits + uintDecimalDigits(u)
+	}
+	return uintDecimalDigits(uint64(v))
+}
+
+func uintDecimalDigits(v uint64) int64 {
+	if v == 0 {
+		return 1
+	}
+	var digits int64
+	for v > 0 {
+		digits++
+		v /= 10
+	}
+	return digits
+}
+
+func spanJSONLen(span sourceSpan, worstEndOffset bool) int64 {
+	endDigits := intDecimalDigits(span.EndOffset)
+	if worstEndOffset {
+		endDigits = 19
+	}
+	n := baseSpanJSONBytes +
+		recordcost.JSONStringContentLen(span.FileID) +
+		recordcost.JSONStringContentLen(span.Path) +
+		intDecimalDigits(span.StartOffset) +
+		endDigits +
+		uintDecimalDigits(span.Device) +
+		uintDecimalDigits(span.Inode) +
+		recordcost.JSONStringContentLen(span.PrefixHash) +
+		intDecimalDigits(int64(span.HashBytes))
+	if span.RepairGapID != "" {
+		n += 19 + recordcost.JSONStringContentLen(span.RepairGapID)
+	}
+	return n
+}
+
+func appendPartialSpan(current *partial, span sourceSpan) {
+	if len(current.spans) > 0 && spansCoalesce(current.spans[len(current.spans)-1], span) {
+		last := &current.spans[len(current.spans)-1]
+		current.spansJSONBytes += intDecimalDigits(span.EndOffset) - intDecimalDigits(last.EndOffset)
+		last.EndOffset = span.EndOffset
+		return
+	}
+	if len(current.spans) > 0 {
+		current.spansJSONBytes++
+	}
+	current.spans = append(current.spans, span)
+	current.spansJSONBytes += spanJSONLen(span, false)
+}
+
+func (a *assembler) shouldSplitBeforeSpan(current *partial, line criLine, span sourceSpan) bool {
+	if current == nil || len(current.spans) == 0 {
+		return false
+	}
+	if spansCoalesce(current.spans[len(current.spans)-1], span) {
+		return false
+	}
+	if len(current.spans) >= maxPartialSpans {
+		return true
+	}
+	if a.fitsBudget == nil {
+		return false
+	}
+	if !line.Partial {
+		combined := min(len(current.body)+len(line.Body), a.maxLineBytes)
+		bodyLen := len(current.continued) + combined
+		if current.truncated || len(current.body)+len(line.Body) > a.maxLineBytes {
+			bodyLen += len(markerTruncated)
+		}
+		tokenJSONLen := finalTokenWrapperWorstBytes + current.spansJSONBytes + 1 + spanJSONLen(span, false)
+		return !a.fitsBudget(tokenJSONLen, span.Path, bodyLen, line.Stream)
+	}
+	tokenJSONLen := partialTokenWrapperWorstBytes + current.spansJSONBytes + 1 + spanJSONLen(span, true)
+	return !a.fitsBudget(tokenJSONLen, span.Path, a.maxLineBytes+int(recordcost.ContainerLogMaxMarkerBytes), line.Stream)
+}
+
+func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) []assembled {
 	key := partialKey{restart: span.restart, stream: line.Stream, repairGapID: span.RepairGapID}
 	current := a.streams[key]
+	var out []assembled
+	if a.shouldSplitBeforeSpan(current, line, span) {
+		// Split to protect budgets/state without recording a data loss drop;
+		// the continuation marker preserves line lineage.
+		current.spanLimit = true
+		delete(a.streams, key)
+		a.setContinuation(key, markerContinuationSpanLimit)
+		body, reasons := finishPartial(current, "")
+		out = append(out, assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons})
+		current = nil
+	}
 	if line.Partial {
 		if current == nil {
 			a.nextPartialSeq++
@@ -124,60 +243,85 @@ func (a *assembler) consume(line criLine, span sourceSpan, now time.Time) *assem
 			a.streams[key] = current
 		}
 		current.updatedAt = now
-		current.spans = appendSourceSpan(current.spans, span)
+		appendPartialSpan(current, span)
 		current.fragments++
 		before := len(current.body)
 		current.body = appendLimited(current.body, line.Body, a.maxLineBytes)
 		current.truncated = current.truncated || before+len(line.Body) > len(current.body)
-		if current.fragments > 4096 {
+		if current.fragments > maxPartialFragments {
 			current.spanLimit = true
+			current.spanLimitDrop = true
 			delete(a.streams, key)
-			a.setContinuation(key, "[opensandbox: continuation-after-span-limit]")
+			a.setContinuation(key, markerContinuationSpanLimit)
 			body, reasons := finishPartial(current, "")
-			return &assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons}
+			out = append(out, assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons})
 		}
-		return nil
+		return out
 	}
 	if current == nil {
-		body := appendLimited(nil, line.Body, a.maxLineBytes)
+		payload := line.Body
 		var reasons []string
-		if len(line.Body) > len(body) {
-			body = append(body, []byte("[opensandbox: truncated]")...)
+		truncatedMarker := ""
+		if len(payload) > a.maxLineBytes {
+			payload = payload[:a.maxLineBytes]
+			truncatedMarker = markerTruncated
 			reasons = append(reasons, "line-truncated")
 		}
-		if continuation := a.continuation[key].value; continuation != "" {
-			body = append([]byte(continuation), body...)
+		continuation := a.continuation[key].value
+		if continuation != "" {
 			delete(a.continuation, key)
 		}
-		return &assembled{timestamp: line.Timestamp, stream: line.Stream, body: body, spans: []sourceSpan{span}, dropReasons: reasons}
+		body := assembleBody(continuation, payload, "", truncatedMarker, "")
+		out = append(out, assembled{timestamp: line.Timestamp, stream: line.Stream, body: body, spans: []sourceSpan{span}, dropReasons: reasons})
+		return out
 	}
 	delete(a.streams, key)
 	before := len(current.body)
 	current.body = appendLimited(current.body, line.Body, a.maxLineBytes)
 	current.truncated = current.truncated || before+len(line.Body) > len(current.body)
-	current.spans = appendSourceSpan(current.spans, span)
+	appendPartialSpan(current, span)
 	body, reasons := finishPartial(current, "")
-	return &assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons}
+	out = append(out, assembled{timestamp: current.timestamp, stream: line.Stream, body: body, spans: current.spans, dropReasons: reasons})
+	return out
+}
+
+func assembleBody(prefix string, payload []byte, spanLimit, truncated, terminal string) []byte {
+	total := len(prefix) + len(payload) + len(spanLimit) + len(truncated) + len(terminal)
+	if total == 0 {
+		return nil
+	}
+	body := make([]byte, 0, total)
+	if prefix != "" {
+		body = append(body, prefix...)
+	}
+	body = append(body, payload...)
+	if spanLimit != "" {
+		body = append(body, spanLimit...)
+	}
+	if truncated != "" {
+		body = append(body, truncated...)
+	}
+	if terminal != "" {
+		body = append(body, terminal...)
+	}
+	return body
 }
 
 func finishPartial(current *partial, terminal string) ([]byte, []string) {
-	body := append([]byte(nil), current.body...)
-	if current.continued != "" {
-		body = append([]byte(current.continued), body...)
-	}
 	var reasons []string
+	spanLimitMarker := ""
 	if current.spanLimit {
-		body = append(body, []byte("[opensandbox: span-limit]")...)
-		reasons = append(reasons, "partial-span-limit")
+		spanLimitMarker = markerSpanLimit
+		if current.spanLimitDrop {
+			reasons = append(reasons, "partial-span-limit")
+		}
 	}
+	truncatedMarker := ""
 	if current.truncated {
-		body = append(body, []byte("[opensandbox: truncated]")...)
+		truncatedMarker = markerTruncated
 		reasons = append(reasons, "line-truncated")
 	}
-	if terminal != "" {
-		body = append(body, []byte(terminal)...)
-	}
-	return body, reasons
+	return assembleBody(current.continued, current.body, spanLimitMarker, truncatedMarker, terminal), reasons
 }
 
 func (a *assembler) expired(now time.Time) []assembled {
@@ -186,10 +330,10 @@ func (a *assembler) expired(now time.Time) []assembled {
 		return now.Sub(current.updatedAt) >= a.timeout
 	}) {
 		key, current := entry.key, entry.current
-		body, reasons := finishPartial(current, "[opensandbox: partial-timeout]")
+		body, reasons := finishPartial(current, markerPartialTimeout)
 		out = append(out, assembled{timestamp: current.timestamp, stream: key.stream, body: body, spans: current.spans, dropReasons: reasons})
 		delete(a.streams, key)
-		a.setContinuation(key, "[opensandbox: continuation-after-timeout]")
+		a.setContinuation(key, markerContinuationTimeout)
 	}
 	return out
 }
@@ -198,7 +342,7 @@ func (a *assembler) finish() []assembled {
 	var out []assembled
 	for _, entry := range a.orderedPartials(nil) {
 		key, current := entry.key, entry.current
-		body, reasons := finishPartial(current, "[opensandbox: incomplete-partial]")
+		body, reasons := finishPartial(current, markerIncompletePartial)
 		out = append(out, assembled{timestamp: current.timestamp, stream: key.stream, body: body, spans: current.spans, dropReasons: reasons})
 		delete(a.streams, key)
 	}
@@ -249,10 +393,14 @@ func restartIdentity(path string) string {
 	return path
 }
 
+func spansCoalesce(last, span sourceSpan) bool {
+	return last.Path == span.Path && last.FileID == span.FileID && last.RepairGapID == span.RepairGapID && last.EndOffset == span.StartOffset && last.fingerprint == span.fingerprint
+}
+
 func appendSourceSpan(spans []sourceSpan, span sourceSpan) []sourceSpan {
 	if len(spans) > 0 {
 		last := &spans[len(spans)-1]
-		if last.Path == span.Path && last.FileID == span.FileID && last.RepairGapID == span.RepairGapID && last.EndOffset == span.StartOffset && last.fingerprint == span.fingerprint {
+		if spansCoalesce(*last, span) {
 			last.EndOffset = span.EndOffset
 			return spans
 		}

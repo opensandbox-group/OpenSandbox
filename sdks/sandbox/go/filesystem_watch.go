@@ -78,6 +78,13 @@ type WatchOptions struct {
 	Events []FilesystemEventType
 }
 
+// WatchFilesystem is the optional capability for watching a directory.
+// ExecdClient implements it, including clients returned by FilesWithIdentity,
+// which watch with their uid and gid.
+type WatchFilesystem interface {
+	WatchFiles(context.Context, string, WatchOptions, func(FilesystemEvent) error) error
+}
+
 // WatchFiles watches the directory at path and calls handler for each event,
 // starting with init, until ctx ends, handler returns an error, or execd ends
 // the stream. A stream that execd ends with an error event returns that

@@ -169,6 +169,10 @@ for {
 }
 ```
 
+Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open). Canceling `ctx` alone only closes the local SSE stream; the remote execution keeps running unless `CancelOnDisconnect` is set.
+
+`CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call `ExecuteCode` on the embedded sandbox with `RunCodeRequest{..., CancelOnDisconnect: true}`.
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations
@@ -202,6 +206,12 @@ err = sandbox.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: 
     })
 if errors.Is(err, opensandbox.ErrWatchInterrupted) {
     // rescan and watch again
+}
+
+// Watch as a specific Linux UID/GID through the optional WatchFilesystem capability
+if watcher, ok := userFiles.(opensandbox.WatchFilesystem); ok {
+    err = watcher.WatchFiles(ctx, "/home/app", opensandbox.WatchOptions{},
+        func(event opensandbox.FilesystemEvent) error { return nil })
 }
 ```
 
@@ -286,6 +296,8 @@ fsb, err := opensandbox.CreateSandboxFromTemplate(ctx, config, "tpl-go-agent", o
     },
 })
 ```
+
+For a sandbox with lifecycle hooks, call `status, err := sandbox.GetLifecycleStatus(ctx)` to [check hook status](/guides/lifecycle-hooks#check-hook-status). After checking `err`, compare `status.Startup.State` with `opensandbox.LifecycleStartupSucceeded` to see whether startup completed successfully. The default readiness check can pass while `preStart` is still running.
 
 When `ConnectionConfig.Retry` (or `WithRetry`) is enabled, requests to auto-paused sandboxes automatically retry `503` responses carrying `OpenSandbox-Wake: expired` + `Retry-After` (default 5 attempts / 60s across HTTP and SSE stream startups), returning `*SandboxWakeTimeoutError` if the wake budget expires.
 

@@ -437,10 +437,14 @@ class TestEnsureValidPvcName:
         assert ensure_valid_pvc_name("data-volume") is None
         assert ensure_valid_pvc_name("pvc1") is None
 
+    @pytest.mark.parametrize("name", ["my.models", "model.v2-cache", "a." + "b" * 251])
+    def test_valid_subdomain_name(self, name):
+        assert ensure_valid_pvc_name(name) is None
+
     @pytest.mark.parametrize(
         "name",
-        ["", "a" * 254, "MyPVC", "my_pvc"],
-        ids=["empty", "too-long", "uppercase", "underscore"],
+        ["", "a" * 254, "MyPVC", "my_pvc", ".models", "my..models", "models.", "bad-.models"],
+        ids=["empty", "too-long", "uppercase", "underscore", "leading-dot", "empty-label", "trailing-dot", "label-hyphen"],
     )
     def test_invalid_name_raises(self, name):
         with pytest.raises(HTTPException) as exc_info:

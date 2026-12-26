@@ -168,6 +168,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
             Content = form
         };
 
+        // A 301, 302 or 303 would resend the upload as a GET without the files, and the target's
+        // answer would read as a successful upload.
+        ProtectedRedirectHandler.RequireBodyOnRedirect(request);
+
         foreach (var header in _headers)
         {
             request.Headers.TryAddWithoutValidation(header.Key, header.Value);

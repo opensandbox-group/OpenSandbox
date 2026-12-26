@@ -29,11 +29,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
-IMG="opensandbox/egress:local"
+IMG="${IMG:-opensandbox/egress:local}"
 containerName="egress-smoke-dns-upstream-probe"
 POLICY_PORT=18080
-# Overwritten each run; inspect locally after failure.
-EGRESS_LOG_FILE="${SCRIPT_DIR}/egress-smoke-dns-upstream-probe.egress.log"
+# Overwritten each run; inspect locally after failure (removed on clean pass).
+EGRESS_LOG_FILE="${TMPDIR:-/tmp}/egress-smoke-dns-upstream-probe.egress.log"
 
 # Nothing listens here; probes and forwards should skip it quickly once marked dead.
 DEAD_PORT="${DEAD_PORT:-59123}"
@@ -46,8 +46,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-info "Building image ${IMG}"
-docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+  info "Building image ${IMG}"
+  docker build -t "${IMG}" -f "${REPO_ROOT}/components/egress/Dockerfile" "${REPO_ROOT}"
+fi
 
 info "Starting ${containerName} (dead upstream 127.0.0.1:${DEAD_PORT} then ${GOOD_DNS}:53)"
 docker run -d --name "${containerName}" \
@@ -76,7 +78,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 UPSTREAM_ENV="127.0.0.1:${DEAD_PORT},${GOOD_DNS}:53"
 info "Configured OPENSANDBOX_EGRESS_DNS_UPSTREAM=${UPSTREAM_ENV}"
-info "(dig only shows 127.0.0.1:15353; unreachable upstreams are logged per probe as \"[dns] upstream unreachable:\".)"
+info "(dig only shows 127.0.0.1:15353; unreachable upstreams are logged per probe as \"[dns] upstream probe <addr> failed\".)"
 
 info "Resolving via local DNS proxy (127.0.0.1:15353); if dead upstream were still first, this would take ~upstream-timeout (10s)."
 # First probe runs right after Start; wait so active list is pruned before dig.
@@ -101,9 +103,10 @@ info "Saving egress container logs to ${EGRESS_LOG_FILE}"
 docker logs "${containerName}"
 docker logs "${containerName}" >"${EGRESS_LOG_FILE}" 2>&1
 
-if ! grep -q '\[dns\] upstream probe' "${EGRESS_LOG_FILE}"; then
-  fail "expected log line containing \"[dns] upstream probe\" (dead upstream probe failure); see ${EGRESS_LOG_FILE}"
+if ! grep -q '\[dns\] upstream probe .* failed' "${EGRESS_LOG_FILE}"; then
+  fail "expected log line containing \"[dns] upstream probe ... failed\"; see ${EGRESS_LOG_FILE}"
 fi
-pass "egress log contains \"[dns] upstream probe\" (saved in ${EGRESS_LOG_FILE})"
+rm -f "${EGRESS_LOG_FILE}"
+pass "egress log contains \"[dns] upstream probe ... failed\""
 
 info "All smoke tests passed."
