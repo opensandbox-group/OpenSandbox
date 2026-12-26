@@ -9,10 +9,12 @@ Fast Sandbox separates **control-plane availability** from **data-plane availabi
 
 ## Why FastPath Runs Single-Active
 
-The Fast Sandbox control plane (FastPath + reconcilers) deliberately runs as a single active replica without distributed consensus on the placement hot path:
+The Fast Sandbox Helm chart currently requires a single controller replica. FastPath and the reconcilers run together without leader election, keeping distributed consensus off the placement hot path.
 
 - Keeping Fastlet slot occupancy and cache-affinity rankings in memory is what enables constant-time sub-second admission without per-sandbox distributed locking.
 - Because no durable truth lives solely in that memory, a FastPath restart causes only a brief pause in new mutations — **running microVMs keep executing and Ingress-to-Fastlet traffic continues uninterrupted** while the new process rebuilds state from `sandbox.fast.io` CRDs.
+
+The [OpenSandbox roadmap](https://github.com/opensandbox-group/OpenSandbox/blob/main/ROADMAP.md#scheduling-and-control-plane) tracks planned support for multiple FastPath instances.
 
 ## Converge-by-Observation Recovery
 
