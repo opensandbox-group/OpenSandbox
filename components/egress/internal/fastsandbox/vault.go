@@ -271,14 +271,17 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		// Persistence enabled: encode the candidate — stamped with the owning
 		// runtime fence — then run the commit protocol outside s.mu (the
 		// subject commit stripe serializes all writers for this subject).
-		var payload []byte
+		var (
+			payload    []byte
+			localKeyID string
+		)
 		if candidate != nil && candidate.Exists() {
 			full, fullErr := candidate.Full()
 			if fullErr != nil {
 				log.Errorf("subject %s: vault candidate read failed: %v", subj, fullErr)
 				return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
 			}
-			payload, err = s.encodeLocalVaultPayload(subj, fence, full.Revision, credentialvault.VaultFileBody{
+			payload, localKeyID, err = s.encodeLocalVaultPayload(subj, fence, full.Revision, credentialvault.VaultFileBody{
 				Credentials: full.Credentials,
 				Bindings:    full.Bindings,
 			})
@@ -311,6 +314,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 					}
 				}
 				s.clearVaultDegradedLocked(subj)
+				s.setVaultLocalKeyIDLocked(subj, fence, localKeyID)
 				if r.Method == http.MethodDelete {
 					resp = s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
 				} else {

@@ -740,5 +740,65 @@ func TestVaultSealedPreRegistrationImportAndRestartResealUnderActiveKid(t *testi
 			defer unlock()
 			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal)
 		}, 2*time.Second, 10*time.Millisecond, "legacy Plaintext v1 file reloaded under active keyring must be re-sealed under activeKid=k1")
+		assert.Equal(t, []string{"k1"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+	})
+}
+
+func TestVaultSealedLocalKeyIDsAndHotReloadSelfHealing(t *testing.T) {
+	k1 := testSealKey(0xb1)
+	k2 := testSealKey(0xb2)
+
+	t.Run("vaultLocalKeyIds tracks live local key migration and delete", func(t *testing.T) {
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+		assert.Equal(t, []string{"k1"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+
+		// Rotate activeKid k1 -> k2: vaultLocalKeyIds converges to ["k2"].
+		swap("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+		require.Eventually(t, func() bool {
+			return assert.ObjectsAreEqual([]string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// DELETE /vault clears vaultLocalKeyIds.
+		require.Equal(t, http.StatusNoContent, doVault(t, h.srv, http.MethodDelete, snapshotTestUID, "", "").Code)
+		assert.Empty(t, mustStatus(t, h.srv).VaultLocalKeyIds)
+	})
+
+	t.Run("re-adding a missing kid via hot-reload self-heals degraded subject and reseals to activeKid", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		k1Local, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 3, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, err)
+
+		h := newVaultPersistHarness(t)
+		kw, _, swap := newTestKeyringWatcher(t, "k2", map[string][]byte{"k2": k2})
+		h.srv.SetVaultKeyring(kw)
+		f := h.fileFor(snapshotTestUID)
+		f.data = append([]byte(nil), k1Local...)
+		f.exists = true
+
+		// Restart with k1 missing: subject is degraded (503) and file reports k1 in vaultLocalKeyIds.
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, snapshotTestUID, testFenceR, testFenceA, constants.HookRuntimeReady)).Code)
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, hookBody(t, snapshotTestUID, testFenceR, testFenceA, constants.HookDataPlaneReady)).Code)
+		assert.Equal(t, []string{snapshotTestUID}, mustStatus(t, h.srv).DegradedVaults)
+		assert.Equal(t, []string{"k1"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+		assert.Equal(t, http.StatusServiceUnavailable, doVault(t, h.srv, http.MethodGet, snapshotTestUID, "", "").Code)
+
+		// Hot-reload keyring adding k1 back (activeKid stays k2): subject self-heals
+		// without restarting egress AND proactively re-seals its local file to k2.
+		swap("..v2-restore-k1", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+
+		require.Eventually(t, func() bool {
+			st := mustStatus(t, h.srv)
+			return len(st.DegradedVaults) == 0 && assert.ObjectsAreEqual([]string{"k2"}, st.VaultLocalKeyIds)
+		}, 2*time.Second, 10*time.Millisecond, "degraded vault must self-heal and migrate to activeKid=k2 on keyring hot-reload")
+
+		assert.Equal(t, http.StatusOK, doVault(t, h.srv, http.MethodGet, snapshotTestUID, "", "").Code)
+		assert.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal))
 	})
 }

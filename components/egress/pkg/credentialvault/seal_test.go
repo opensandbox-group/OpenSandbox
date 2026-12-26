@@ -227,25 +227,49 @@ func TestOpenVaultFileLegacyDualReadAndUnconfiguredFailClosed(t *testing.T) {
 		assert.Len(t, body.Credentials, 1)
 	}
 
-	// Reserved "v": 2 still surfaces ErrUnsupportedFileVersion.
+	// Bare "v": 2 without "format" still surfaces ErrUnsupportedFileVersion.
 	v2 := []byte(`{"v":2,"kid":"k1","alg":"A256GCM","ct":"cGxhaW50ZXh0"}` + "\n")
 	_, _, _, err = OpenVaultFile(v2, kr, VaultScopeLocal, "uid-1")
 	assert.ErrorIs(t, err, ErrUnsupportedFileVersion)
 
-	// Sealed envelope without keyring fails closed with ErrVaultKeyringUnconfigured.
+	// Sealed envelope carries top-level "v": 2 so legacy DecodeVaultFile
+	// (older Egress rollback) surfaces ErrUnsupportedFileVersion instead of
+	// treating it as corrupt v1 and quarantining it.
 	sealed, err := SealVaultFile("rt-1", "att-1", 4, sampleVaultFileBody(), kr, VaultScopeCheckpoint, "uid-1")
 	require.NoError(t, err)
+	var sealedObj SealedVaultEnvelope
+	require.NoError(t, json.Unmarshal(sealed, &sealedObj))
+	assert.Equal(t, SealedVaultEnvelopeVersion, sealedObj.Version)
+	_, _, decLegacyErr := DecodeVaultFile(sealed)
+	assert.ErrorIs(t, decLegacyErr, ErrUnsupportedFileVersion)
+
+	// InspectVaultFileKeyID reports the sealed kid or "plaintext" without decrypting.
+	assert.Equal(t, "k1", InspectVaultFileKeyID(sealed))
+	assert.Equal(t, VaultLocalKeyIDPlaintext, InspectVaultFileKeyID(plain))
+	assert.Equal(t, "", InspectVaultFileKeyID(v2))
+
+	// Sealed envelope without keyring fails closed with ErrVaultKeyringUnconfigured.
 	_, _, _, err = OpenVaultFile(sealed, nil, VaultScopeCheckpoint, "uid-1")
 	assert.ErrorIs(t, err, ErrVaultKeyringUnconfigured)
 
 	// Future sealed format with extra fields surfaces ErrUnsupportedVaultFormat.
-	futureSealed := []byte(`{"format":"opensandbox.vault.sealed.v2","alg":"XCHACHA20","extra":true}` + "\n")
+	futureSealed := []byte(`{"v":2,"format":"opensandbox.vault.sealed.v2","alg":"XCHACHA20","extra":true}` + "\n")
 	_, _, _, err = OpenVaultFile(futureSealed, kr, VaultScopeLocal, "uid-1")
 	assert.ErrorIs(t, err, ErrUnsupportedVaultFormat)
 
-	// Ambiguous envelope with both format and v is rejected.
-	ambiguous := strings.Replace(string(sealed), `"format":`, `"v":1,"format":`, 1)
-	_, _, _, err = OpenVaultFile([]byte(ambiguous), kr, VaultScopeCheckpoint, "uid-1")
+	// Future sealed version v=3 surfaces ErrUnsupportedFileVersion.
+	futureVer := strings.Replace(string(sealed), `"v":2,`, `"v":3,`, 1)
+	_, _, _, err = OpenVaultFile([]byte(futureVer), kr, VaultScopeCheckpoint, "uid-1")
+	assert.ErrorIs(t, err, ErrUnsupportedFileVersion)
+
+	// Ambiguous envelope mixing format with plaintext v=1 is rejected.
+	mixedV1 := strings.Replace(string(sealed), `"v":2,`, `"v":1,`, 1)
+	_, _, _, err = OpenVaultFile([]byte(mixedV1), kr, VaultScopeCheckpoint, "uid-1")
+	assert.Error(t, err)
+
+	// Duplicate top-level key in sealed envelope is rejected.
+	dupKey := strings.Replace(string(sealed), `"v":2,`, `"v":2,"v":2,`, 1)
+	_, _, _, err = OpenVaultFile([]byte(dupKey), kr, VaultScopeCheckpoint, "uid-1")
 	assert.Error(t, err)
 
 	// Trailing JSON after sealed envelope is rejected.
@@ -275,8 +299,10 @@ func TestSealSizeCapsAndBounds(t *testing.T) {
 }
 
 func TestBuildVaultAADLengthPrefixedNoBoundaryShift(t *testing.T) {
-	a := buildVaultAAD("f", "alg", "k1", "checkpoint", "uid-1")
-	b := buildVaultAAD("f", "alg", "k1c", "heckpoint", "uid-1")
+	a := buildVaultAAD(SealedVaultEnvelopeVersion, "f", "alg", "k1", "checkpoint", "uid-1")
+	b := buildVaultAAD(SealedVaultEnvelopeVersion, "f", "alg", "k1c", "heckpoint", "uid-1")
+	c := buildVaultAAD(SealedVaultEnvelopeVersion+1, "f", "alg", "k1", "checkpoint", "uid-1")
 	assert.NotEqual(t, a, b, "length-prefixed AAD must prevent field-boundary collisions")
+	assert.NotEqual(t, a, c, "AAD must bind top-level envelope version v")
 	assert.True(t, bytes.HasPrefix(a, []byte("osb-vault-aad-v1\x00")))
 }

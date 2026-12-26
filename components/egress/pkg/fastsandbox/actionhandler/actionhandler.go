@@ -386,6 +386,10 @@ type StatusResponse struct {
 	// VaultKeyIDs lists all loaded non-sensitive decrypt key IDs in sorted
 	// order so rotation runbooks can verify pool-wide key distribution.
 	VaultKeyIDs []string `json:"vaultKeyIds,omitempty"`
+	// VaultLocalKeyIds lists the unique non-sensitive key IDs (or "plaintext"
+	// for legacy v1 files) currently persisted in live local vault files on
+	// this Pod so Step 3 key retirement can verify local migration cleanly.
+	VaultLocalKeyIds []string `json:"vaultLocalKeyIds,omitempty"`
 	// VaultKeyringReloadError surfaces the latest hot-reload error when a live
 	// Secret update failed validation (last-known-good keyring stays active).
 	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`

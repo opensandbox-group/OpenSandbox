@@ -154,6 +154,7 @@ class VaultEnvelopeAndStatusHelperTest(unittest.TestCase):
 
     def test_vault_assert_sealed_envelope_accepts_valid_and_rejects_invalid(self):
         valid_base = {
+            "v": 2,
             "format": "opensandbox.vault.sealed.v1",
             "alg": "AES-256-GCM",
             "kid": "pool-kek-v1",
@@ -179,6 +180,8 @@ class VaultEnvelopeAndStatusHelperTest(unittest.TestCase):
             ("invalid-json", "{not-json"),
             ("plaintext-v1", json.dumps({"v": 1, "credentials": [{"name": "tok", "value": "sekrit-vault-e2e"}]})),
             ("wrong-format", json.dumps(dict(valid_base, format="opensandbox.vault.sealed.v2"))),
+            ("wrong-version", json.dumps(dict(valid_base, v=1))),
+            ("missing-version", json.dumps({k: v for k, v in valid_base.items() if k != "v"})),
             ("wrong-alg", json.dumps(dict(valid_base, alg="ChaCha20-Poly1305"))),
             ("wrong-scope", json.dumps(dict(valid_base, scope="checkpoint"))),
             ("wrong-kid", json.dumps(dict(valid_base, kid="pool-kek-v2"))),

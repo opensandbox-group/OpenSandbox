@@ -65,6 +65,7 @@ type lazyVaultDiskProbe struct {
 	degraded            string
 	vaultStateUnknown   bool
 	allowLifecyclePurge bool
+	localKeyID          string
 }
 
 func probeLazyVaultDiskState(vp *vaultPersistence, kw *credentialvault.KeyringWatcher, subj subject.Subject) lazyVaultDiskProbe {
@@ -90,12 +91,18 @@ func probeLazyVaultDiskState(vp *vaultPersistence, kw *credentialvault.KeyringWa
 	if !snapshot.Exists() {
 		return out
 	}
-	vf, _, _, decodeErr := openVaultDataWithWatcher(snapshot.Data(), kw, credentialvault.VaultScopeLocal, vaultFileUID(subj))
+	vf, _, openMeta, decodeErr := openVaultDataWithWatcher(snapshot.Data(), kw, credentialvault.VaultScopeLocal, vaultFileUID(subj))
 	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion {
+		if openMeta.Sealed {
+			out.localKeyID = openMeta.Kid
+		} else {
+			out.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+		}
 		return out
 	}
 	out.vaultStateUnknown = true
 	out.allowLifecyclePurge = isSealedVaultDecodeError(decodeErr)
+	out.localKeyID = credentialvault.InspectVaultFileKeyID(snapshot.Data())
 	out.degraded = "unreadable or unsupported vault file schema"
 	return out
 }
@@ -110,6 +117,7 @@ func applyLazyVaultDiskProbe(entry *vaultEntry, probe lazyVaultDiskProbe) {
 	entry.degraded = probe.degraded
 	entry.vaultStateUnknown = probe.vaultStateUnknown
 	entry.allowLifecyclePurge = probe.allowLifecyclePurge
+	entry.localKeyID = probe.localKeyID
 }
 
 // inspectLazyVaultStateLocked discovers only whether a lazy vault must stay
@@ -135,12 +143,116 @@ func (s *fastSandboxPolicyServer) SetVaultFiles(vp *vaultPersistence) {
 
 // SetVaultKeyring wires the optional hot-reloading KEK keyring (OSEP-0040);
 // nil preserves Plaintext v1 behavior. When activeKid rotates, live subjects'
-// local vault files are asynchronously re-sealed under the new active key.
+// local vault files are asynchronously re-sealed under the new active key;
+// when any keyring update adds or fixes keys, degraded sealed subjects attempt
+// in-place self-healing without an egress restart.
 func (s *fastSandboxPolicyServer) SetVaultKeyring(kw *credentialvault.KeyringWatcher) {
 	if kw != nil {
-		kw.SetOnActiveKeyChange(s.scheduleLiveVaultReseal)
+		kw.SetOnKeyringChange(s.onVaultKeyringChanged)
 	}
 	s.vaultKeyring.Store(kw)
+}
+
+func (s *fastSandboxPolicyServer) onVaultKeyringChanged(kr *credentialvault.Keyring, activeKeyChanged bool) {
+	if kr == nil {
+		return
+	}
+	if activeKeyChanged {
+		s.scheduleLiveVaultReseal(kr)
+	}
+	if s.hasHealableDegradedVaults() {
+		s.scheduleHealDegradedVaults()
+	}
+}
+
+func (s *fastSandboxPolicyServer) hasHealableDegradedVaults() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, entry := range s.vaults {
+		if entry.vaultStateUnknown && entry.allowLifecyclePurge {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *fastSandboxPolicyServer) scheduleHealDegradedVaults() {
+	if s.currentVaultKeyring() == nil {
+		return
+	}
+	safego.Go(func() {
+		s.healDegradedVaults()
+	})
+}
+
+// healDegradedVaults re-attempts rehydrateVaultReload for subjects degraded by
+// sealed-envelope decode failures (e.g., ErrUnknownVaultKeyID or wrong key
+// material) after a live keyring hot-reload restores the missing/corrected key.
+func (s *fastSandboxPolicyServer) healDegradedVaults() {
+	if s.vaultRecoveryActive() || s.currentVaultKeyring() == nil {
+		return
+	}
+	s.vaultResealMu.Lock()
+	defer s.vaultResealMu.Unlock()
+
+	s.mu.RLock()
+	if s.vaultFiles == nil {
+		s.mu.RUnlock()
+		return
+	}
+	subjects := make([]subject.Subject, 0)
+	for subj, entry := range s.vaults {
+		if entry.vaultStateUnknown && entry.allowLifecyclePurge {
+			subjects = append(subjects, subj)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, subj := range subjects {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return
+		}
+		if s.vaultRecoveryActive() || s.currentVaultKeyring() == nil {
+			return
+		}
+		s.healDegradedVaultSubject(subj)
+	}
+}
+
+func (s *fastSandboxPolicyServer) healDegradedVaultSubject(subj subject.Subject) {
+	if s.subjectRebinding(subj) {
+		return
+	}
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
+
+	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return
+	}
+	pol := s.vaultValidationPolicy(subj)
+	s.mu.RLock()
+	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {
+		s.mu.RUnlock()
+		return
+	}
+	entry, ok := s.vaults[subj]
+	if !ok || entry.fence != fence || !entry.vaultStateUnknown || !entry.allowLifecyclePurge {
+		s.mu.RUnlock()
+		return
+	}
+	pEntry := s.policies[subj]
+	policyDegraded := pEntry != nil && pEntry.degraded != ""
+	s.mu.RUnlock()
+
+	s.rehydrateVaultReload(subj, fence, pol, policyDegraded)
+
+	s.mu.Lock()
+	if cur, live := s.vaults[subj]; live && cur.fence == fence && !cur.vaultStateUnknown && cur.degraded == "" {
+		s.recordSubjectSnapshotLocked(subj, fence)
+		log.Infof("subject %s: degraded vault self-healed after keyring hot-reload", subj)
+	}
+	s.mu.Unlock()
 }
 
 func (s *fastSandboxPolicyServer) vaultKeyringWatcher() *credentialvault.KeyringWatcher {
@@ -287,6 +399,9 @@ func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj 
 		return
 	}
 	if credentialvault.IsSealedWith(snap.Data(), activeKid, credentialvault.VaultScopeLocal) {
+		s.mu.Lock()
+		s.setVaultLocalKeyIDLocked(subj, fence, activeKid)
+		s.mu.Unlock()
 		return
 	}
 	payload, err := credentialvault.SealVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, full.Revision, credentialvault.VaultFileBody{
@@ -303,7 +418,12 @@ func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj 
 		func(store vaultFileStore) (policy.FileMutationState, error) {
 			return store.SaveRaw(payload)
 		},
-		func() error { return nil },
+		func() error {
+			s.mu.Lock()
+			s.setVaultLocalKeyIDLocked(subj, fence, activeKid)
+			s.mu.Unlock()
+			return nil
+		},
 	); err != nil {
 		log.Warnf("subject %s: live vault re-seal persist failed: %v", subj, err)
 		return
@@ -311,15 +431,49 @@ func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj 
 	log.Infof("subject %s: local vault file re-sealed under activeKid=%s (revision %d)", subj, activeKid, full.Revision)
 }
 
-func (s *fastSandboxPolicyServer) encodeLocalVaultPayload(subj subject.Subject, fence subject.Fencing, revision int64, body credentialvault.VaultFileBody) ([]byte, error) {
+func (s *fastSandboxPolicyServer) encodeLocalVaultPayload(subj subject.Subject, fence subject.Fencing, revision int64, body credentialvault.VaultFileBody) ([]byte, string, error) {
 	plain, err := credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, revision, body)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if kr := s.currentVaultKeyring(); kr != nil {
-		return credentialvault.SealVaultBytes(plain, kr, credentialvault.VaultScopeLocal, vaultFileUID(subj))
+		sealed, sealErr := credentialvault.SealVaultBytes(plain, kr, credentialvault.VaultScopeLocal, vaultFileUID(subj))
+		if sealErr != nil {
+			return nil, "", sealErr
+		}
+		return sealed, kr.ActiveKid(), nil
 	}
-	return plain, nil
+	return plain, credentialvault.VaultLocalKeyIDPlaintext, nil
+}
+
+func (s *fastSandboxPolicyServer) setVaultLocalKeyIDLocked(subj subject.Subject, fence subject.Fencing, localKeyID string) {
+	if e, ok := s.vaults[subj]; ok && e.fence == fence {
+		e.localKeyID = localKeyID
+		s.setSubjectVaultEntryLocked(subj, e)
+	}
+}
+
+func (s *fastSandboxPolicyServer) vaultLocalKeyIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.vaults) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.vaults))
+	for _, e := range s.vaults {
+		if e.localKeyID != "" {
+			seen[e.localKeyID] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for kid := range seen {
+		out = append(out, kid)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *fastSandboxPolicyServer) openVaultData(data []byte, expectedScope, sandboxUID string) (credentialvault.VaultFile, credentialvault.VaultFileBody, credentialvault.OpenVaultMeta, error) {
@@ -618,6 +772,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			entry.degraded = fmt.Sprintf("vault file not readable by this egress: %v", decErr)
 			entry.vaultStateUnknown = true
 			entry.allowLifecyclePurge = isSealedVaultDecodeError(decErr)
+			entry.localKeyID = credentialvault.InspectVaultFileKeyID(snap.Data())
 			log.Warnf("subject %s: %s (file preserved)", subj, entry.degraded)
 		case decErr != nil:
 			// Structurally corrupt: quarantine so the degradation cannot
@@ -632,17 +787,29 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			// WITHOUT quarantining the file — a policy/vault relay write
 			// heals the slice.
 			entry.degraded = "held degraded: the recorded policy is degraded at this restart"
+			if openMeta.Sealed {
+				entry.localKeyID = openMeta.Kid
+			} else {
+				entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+			}
 			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
 		case (subject.Fencing{RuntimeInstanceID: vf.Incarnation, AttachmentID: vf.AttachmentID}).Matches(fence):
 			if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
 				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
+				if openMeta.Sealed {
+					entry.localKeyID = openMeta.Kid
+				} else {
+					entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+				}
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
 			} else {
 				reloadedOK = true
 				reloadedMeta = openMeta
 				if openMeta.Sealed {
+					entry.localKeyID = openMeta.Kid
 					log.Infof("subject %s: vault reloaded from file (sealed, kid=%s, version %d, revision %d, incarnation %s)", subj, openMeta.Kid, vf.Version, vf.Revision, vf.Incarnation)
 				} else {
+					entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
 					log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
 				}
 			}

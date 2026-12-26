@@ -857,6 +857,10 @@ type vaultEntry struct {
 	// lazyVaultProbe limits retry-on-read to entries first created without a
 	// binding reload; ordinary reload failures still require SET_BINDING replay.
 	lazyVaultProbe bool
+	// localKeyID tracks the non-sensitive key ID (or "plaintext" for legacy v1)
+	// of this subject's committed local vault file so status can report
+	// vaultLocalKeyIds without per-poll disk reads.
+	localKeyID string
 }
 
 // vaultFor returns nil for absent or rebinding subjects. Otherwise the vault

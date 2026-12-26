@@ -29,11 +29,19 @@ import (
 )
 
 const (
+	// SealedVaultEnvelopeVersion is the top-level "v" field carried by
+	// OSEP-0040 sealed vault envelopes so older Egress builds whose
+	// DecodeVaultFile checks "v" > 1 return ErrUnsupportedFileVersion and
+	// preserve local files across rollbacks instead of quarantining them.
+	SealedVaultEnvelopeVersion = 2
 	// SealedVaultFormat identifies the OSEP-0040 outer AEAD envelope format.
-	// Deliberately orthogonal to VaultFileVersion=1 and reserved "v":2.
 	SealedVaultFormat = "opensandbox.vault.sealed.v1"
 	// SealedVaultAlg is the AEAD algorithm used for DEK wrapping and payload sealing.
 	SealedVaultAlg = "AES-256-GCM"
+
+	// VaultLocalKeyIDPlaintext is the sentinel reported in status
+	// vaultLocalKeyIds for unsealed Plaintext v1 local vault files.
+	VaultLocalKeyIDPlaintext = "plaintext"
 
 	// Canonical vault persistence and transfer scopes bound into AEAD AAD.
 	VaultScopeLocal      = "local"
@@ -75,6 +83,7 @@ var (
 // SealedVaultEnvelope is the outer JSON envelope written on disk and across
 // snapshot transfers when vault at-rest encryption is enabled (OSEP-0040).
 type SealedVaultEnvelope struct {
+	Version    int    `json:"v"`
 	Format     string `json:"format"`
 	Alg        string `json:"alg"`
 	Kid        string `json:"kid"`
@@ -105,7 +114,40 @@ func IsSealedWith(data []byte, kid, scope string) bool {
 	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return false
 	}
-	return env.Format == SealedVaultFormat && env.Alg == SealedVaultAlg && env.Kid == kid && env.Scope == scope
+	return env.Version == SealedVaultEnvelopeVersion &&
+		env.Format == SealedVaultFormat &&
+		env.Alg == SealedVaultAlg &&
+		env.Kid == kid &&
+		env.Scope == scope
+}
+
+// InspectVaultFileKeyID returns the non-sensitive key ID claimed by a local
+// vault file without decrypting it: the sealed envelope's kid for OSEP-0040
+// files, VaultLocalKeyIDPlaintext ("plaintext") for legacy Plaintext v1 files,
+// or "" if the payload cannot be classified.
+func InspectVaultFileKeyID(data []byte) string {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	top := inspectVaultTopLevelKeys(trimmed)
+	if top.duplicateKey != "" || top.hasTrailing {
+		return ""
+	}
+	if !top.hasFormat {
+		if top.hasVersion && top.versionVal == VaultFileVersion {
+			return VaultLocalKeyIDPlaintext
+		}
+		return ""
+	}
+	if top.formatVal != SealedVaultFormat || !top.hasVersion || top.versionVal != SealedVaultEnvelopeVersion {
+		return ""
+	}
+	var env SealedVaultEnvelope
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(env.Kid)
 }
 
 // SealVaultFile encodes a VaultFile v1 payload and seals it in memory using
@@ -135,7 +177,7 @@ func SealVaultBytes(plaintext []byte, keyring *Keyring, scope, sandboxUID string
 		return nil, err
 	}
 	kid, kek := keyring.ActiveKey()
-	aad := buildVaultAAD(SealedVaultFormat, SealedVaultAlg, kid, scope, aadUID)
+	aad := buildVaultAAD(SealedVaultEnvelopeVersion, SealedVaultFormat, SealedVaultAlg, kid, scope, aadUID)
 
 	dek := make([]byte, VaultKeyBytes)
 	defer clear(dek)
@@ -161,6 +203,7 @@ func SealVaultBytes(plaintext []byte, keyring *Keyring, scope, sandboxUID string
 	}
 
 	env := SealedVaultEnvelope{
+		Version:    SealedVaultEnvelopeVersion,
 		Format:     SealedVaultFormat,
 		Alg:        SealedVaultAlg,
 		Kid:        kid,
@@ -195,28 +238,34 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("vault file is empty")
 	}
 
-	formatVal, formatCount, hasVersion := inspectVaultTopLevelKeys(trimmed)
-	if formatCount == 0 {
-		// Unsealed Plaintext v1 (or reserved v2 / malformed JSON): delegate
-		// directly to DecodeVaultFile to preserve v2 version-hint semantics.
+	top := inspectVaultTopLevelKeys(trimmed)
+	if !top.hasFormat {
+		// Unsealed Plaintext v1 (or bare v2+ / malformed JSON): delegate
+		// directly to DecodeVaultFile to preserve version-hint semantics.
 		vf, body, err := DecodeVaultFile(trimmed)
 		if err != nil {
 			return emptyVF, emptyBody, emptyMeta, err
 		}
 		return vf, body, OpenVaultMeta{Sealed: false}, nil
 	}
-	if formatCount > 1 {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("ambiguous vault envelope contains duplicate format fields")
+	if top.duplicateKey != "" {
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("ambiguous vault envelope contains duplicate top-level field %q", top.duplicateKey)
 	}
-	if hasVersion {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("ambiguous vault envelope contains both format and v fields")
+	if top.hasTrailing {
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("sealed vault envelope contains trailing data")
+	}
+	if top.hasVersion && top.versionVal == VaultFileVersion {
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("ambiguous vault envelope mixes format with plaintext v=%d", VaultFileVersion)
 	}
 
 	// Check format identifier before strict schema decoding so future sealed
 	// format versions with additional fields remain distinguishable via
 	// ErrUnsupportedVaultFormat.
-	if formatVal != "" && formatVal != SealedVaultFormat {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w %q (want %q)", ErrUnsupportedVaultFormat, formatVal, SealedVaultFormat)
+	if top.formatVal != "" && top.formatVal != SealedVaultFormat {
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w %q (want %q)", ErrUnsupportedVaultFormat, top.formatVal, SealedVaultFormat)
+	}
+	if top.hasVersion && top.versionVal > SealedVaultEnvelopeVersion {
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w %d (newer than supported sealed version %d)", ErrUnsupportedFileVersion, top.versionVal, SealedVaultEnvelopeVersion)
 	}
 
 	var env SealedVaultEnvelope
@@ -228,6 +277,9 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 	var trailing struct{}
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("sealed vault envelope contains trailing data")
+	}
+	if env.Version != SealedVaultEnvelopeVersion {
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault version %d (want %d)", env.Version, SealedVaultEnvelopeVersion)
 	}
 	if env.Format != SealedVaultFormat {
 		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w %q (want %q)", ErrUnsupportedVaultFormat, env.Format, SealedVaultFormat)
@@ -291,7 +343,7 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault ciphertext length %d", len(ciphertext))
 	}
 
-	aad := buildVaultAAD(env.Format, env.Alg, env.Kid, env.Scope, aadUID)
+	aad := buildVaultAAD(env.Version, env.Format, env.Alg, env.Kid, env.Scope, aadUID)
 	dek, err := aesGCMOpen(kek[:], dekNonce, wrappedDEK, aad)
 	if err != nil {
 		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: unwrap DEK: %v", ErrVaultDecryptFailed, err)
@@ -341,12 +393,16 @@ func scopeAADSandboxUID(scope, sandboxUID string) (string, error) {
 
 // buildVaultAAD constructs the unambiguous, length-prefixed canonical AAD
 // specified in OSEP-0040 Section 2.
-func buildVaultAAD(format, alg, kid, scope, sandboxUID string) []byte {
+func buildVaultAAD(version int, format, alg, kid, scope, sandboxUID string) []byte {
 	total := len(vaultAADPrefix) +
+		4 +
 		5*4 +
 		len(format) + len(alg) + len(kid) + len(scope) + len(sandboxUID)
 	buf := make([]byte, 0, total)
 	buf = append(buf, vaultAADPrefix...)
+	var verBuf [4]byte
+	binary.BigEndian.PutUint32(verBuf[:], uint32(version))
+	buf = append(buf, verBuf[:]...)
 	for _, field := range []string{format, alg, kid, scope, sandboxUID} {
 		var lenBuf [4]byte
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(field)))
@@ -391,35 +447,60 @@ func aesGCMOpen(key, nonce, ciphertext, aad []byte) ([]byte, error) {
 	return gcm.Open(nil, nonce, ciphertext, aad)
 }
 
-func inspectVaultTopLevelKeys(data []byte) (formatVal string, formatCount int, hasVersion bool) {
+type vaultTopLevelSummary struct {
+	hasFormat    bool
+	formatVal    string
+	hasVersion   bool
+	versionVal   int
+	duplicateKey string
+	hasTrailing  bool
+}
+
+func inspectVaultTopLevelKeys(data []byte) vaultTopLevelSummary {
+	var out vaultTopLevelSummary
 	dec := json.NewDecoder(bytes.NewReader(data))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
-		return "", 0, false
+		return out
 	}
+	seen := make(map[string]struct{}, 10)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return formatVal, formatCount, hasVersion
+			return out
 		}
 		key, ok := keyTok.(string)
 		if !ok {
-			return formatVal, formatCount, hasVersion
+			return out
 		}
+		if _, dup := seen[key]; dup && out.duplicateKey == "" {
+			out.duplicateKey = key
+		}
+		seen[key] = struct{}{}
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
-			return formatVal, formatCount, hasVersion
+			return out
 		}
 		switch key {
 		case "format":
-			formatCount++
+			out.hasFormat = true
 			var parsed string
 			if err := json.Unmarshal(raw, &parsed); err == nil {
-				formatVal = parsed
+				out.formatVal = parsed
 			}
 		case "v":
-			hasVersion = true
+			out.hasVersion = true
+			var parsed int
+			if err := json.Unmarshal(raw, &parsed); err == nil {
+				out.versionVal = parsed
+			}
 		}
 	}
-	return formatVal, formatCount, hasVersion
+	if _, err := dec.Token(); err != nil {
+		return out
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		out.hasTrailing = true
+	}
+	return out
 }
