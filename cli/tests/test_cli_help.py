@@ -112,6 +112,13 @@ class TestCommandHelp:
 
 
 class TestFileHelp:
+    def test_cat_help_describes_line_range(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["file", "cat", "--help"])
+        assert result.exit_code == 0
+        assert "--offset" in result.output
+        assert "1-based" in result.output
+        assert "--limit" in result.output
+
     def test_file_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["file", "--help"])
         assert result.exit_code == 0

@@ -212,17 +212,25 @@ func firstSQLKeyword(query string) string {
 				return ""
 			}
 			query = query[end+4:]
+		case strings.HasPrefix(query, "("):
+			// Only a query can be wrapped in parentheses.
+			query = query[1:]
 		default:
-			for i, r := range query {
-				rest := query[i:]
-				if strings.ContainsRune(sqlWhitespace, r) || strings.HasPrefix(rest, "/*") ||
-					strings.HasPrefix(rest, "#") || startsSQLDashComment(rest) {
-					return strings.ToUpper(query[:i])
-				}
+			end := 0
+			for end < len(query) && isSQLIdentifierByte(query[end]) {
+				end++
 			}
-			return strings.ToUpper(query)
+			return strings.ToUpper(query[:end])
 		}
 	}
+}
+
+// isSQLIdentifierByte reports whether b can be part of an unquoted MySQL
+// identifier, which includes every non-ASCII character. Any other byte ends a
+// keyword, with or without a space.
+func isSQLIdentifierByte(b byte) bool {
+	return b == '_' || b == '$' || b >= 0x80 ||
+		'0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
 }
 
 // MySQL recognizes -- as a line comment only when followed by whitespace or a control character.

@@ -169,7 +169,6 @@ def test_resolve_pool_ref_selects_the_pool_the_create_targets(extensions, expect
             "resourceRequests",
             {"resource_requests": ResourceRequests(root={"cpu": "1"})},
         ),
-        ("secureAccess", {"secure_access": True}),
         ("volumes", {"volumes": [_host_volume()]}),
         (
             "lifecycle",
@@ -345,6 +344,43 @@ def test_map_create_request_reuses_absolute_expiry_on_remap():
         expires_at_unix_seconds=first.expires_at_unix_seconds,
     )
     assert retry.expires_at_unix_seconds == first.expires_at_unix_seconds == EXPECTED_EXPIRY
+
+
+def test_map_create_request_sets_secure_access_annotation_and_execd_verifier():
+    request = _base_request(secure_access=True)
+    create = map_create_request(
+        request,
+        "fsb-sec-1",
+        "ns-1",
+        now=NOW,
+        secure_access_key_id="k",
+        execd_access_token_verifier="sha256:v1:nonce:0123456789abcdef",
+    )
+    assert create.annotations["opensandbox.io/secure-access"] == "v1:k"
+    assert create.envs["EXECD_ACCESS_TOKEN"] == "sha256:v1:nonce:0123456789abcdef"
+
+    with pytest.raises(UnsupportedFieldError) as exc_info:
+        map_create_request(request, "fsb-sec-2", "ns-1", now=NOW)
+    assert exc_info.value.field == "secureAccess"
+
+    with pytest.raises(UnsupportedFieldError) as env_exc:
+        map_create_request(
+            _base_request(env={"EXECD_ACCESS_TOKEN": "forged"}),
+            "fsb-sec-3",
+            "ns-1",
+            now=NOW,
+        )
+    assert env_exc.value.field == "env"
+
+
+def test_map_template_create_request_sets_secure_access_annotation():
+    request = _template_request(secure_access=True)
+    create = _map_template(request, secure_access_key_id="a")
+    assert create.annotations["opensandbox.io/secure-access"] == "v1:a"
+
+    with pytest.raises(UnsupportedFieldError) as exc_info:
+        _map_template(request)
+    assert exc_info.value.field == "secureAccess"
 
 
 def test_map_create_request_accepts_matching_pool_resources():

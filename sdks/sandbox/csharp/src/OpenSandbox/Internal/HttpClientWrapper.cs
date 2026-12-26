@@ -587,7 +587,11 @@ internal sealed class HttpClientWrapper
     /// always safe), until the sandbox is <c>Running</c> or the policy budget is exhausted;
     /// exhaustion throws <see cref="SandboxWakeTimeoutException"/> while the
     /// server-side resume continues in the background. Every other response —
-    /// including a bare 503 — is returned untouched. <paramref name="sender"/>
+    /// including a bare 503 — is returned untouched. That also holds for a
+    /// marked answer received after a redirect, for every method including
+    /// GET and HEAD: the marker only covers the last hop, and an earlier one
+    /// may already have run the request.
+    /// <paramref name="sender"/>
     /// selects the transport per attempt: the shared client by default, or
     /// <see cref="SendTransferAsync"/> so downloads are not capped by the
     /// connection request timeout.
@@ -611,7 +615,10 @@ internal sealed class HttpClientWrapper
         {
             using var request = requestFactory();
             var response = await sender(request, cancellationToken).ConfigureAwait(false);
-            if (!IsWakeTimeoutResponse(response))
+            // ProtectedRedirectHandler follows a redirect by retargeting the same request and
+            // marks it. Comparing URIs would miss a redirect that ends on a URI equal to the
+            // one the request was built with.
+            if (!IsWakeTimeoutResponse(response) || ProtectedRedirectHandler.WasRedirected(request))
             {
                 return response;
             }

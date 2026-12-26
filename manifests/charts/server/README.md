@@ -107,8 +107,7 @@ For unsigned Fast Sandbox wildcard endpoints, set `server.gateway.gatewayRouteMo
 
 ### OSEP-0011 secure-access keys
 
-To enable signed, expiring sandbox routes, provide the signing keys either
-inline (plaintext in values — fine for local dev only):
+To enable signed, expiring sandbox routes and stateless `secureAccess` on Kubernetes pod (`BatchSandbox` / `agent-sandbox`) and Fast Sandbox backends, provide the signing keys either inline (plaintext in values — fine for local dev only):
 
 ```bash
 --set server.gateway.secureAccess.activeKey=a \

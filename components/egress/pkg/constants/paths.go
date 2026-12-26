@@ -17,7 +17,8 @@ package constants
 // Standard runtime filesystem paths, Unix socket defaults, script locations,
 // and rule files owned by egress.
 const (
-	OpenSandboxRootDir = "/opt/opensandbox"
+	OpenSandboxRootDir             = "/opt/opensandbox"
+	DefaultEgressFailureMarkerPath = "/opt/opensandbox/state/egress.failed"
 
 	DefaultCredentialProxySocket = "/run/opensandbox/credential-proxy/active.sock"
 	DefaultRevisionSessionParent = "/run/opensandbox/egress-revisions"

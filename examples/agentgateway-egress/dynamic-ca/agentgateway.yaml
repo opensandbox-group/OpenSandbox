@@ -1,0 +1,75 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+#
+# Standalone agentgateway v1.8.1+ configuration for OpenSandbox Egress Forward Mode
+# with dynamicCa inner TLS termination and scoped API key injection.
+#
+# Uses three independent TLS trust boundaries:
+#   1. Outer CONNECT tunnel: egress forwarder verifies outer-gw.crt against outer-ca.crt.
+#   2. Inner dynamicCa MITM: sandbox workload trusts dynamic-ca.crt.
+#   3. Upstream origin: gateway verifies upstream TLS against upstream-ca.crt.
+#
+# Demo credentials (Bearer opensandbox-demo-token, build-42-secret-key) are for local
+# testing only; replace them before using outside a local environment.
+
+frontendPolicies:
+  accessLog:
+    add:
+      sandbox_id: 'default(source.connectHeaders["opensandbox-sandbox-id"], "")'
+  networkAuthorization:
+    rules:
+    - 'source.connectHeaders["proxy-authorization"] == "Bearer opensandbox-demo-token" && "opensandbox-sandbox-id" in source.connectHeaders'
+
+binds:
+- port: 3128
+  tunnelProtocol: connect
+  listeners:
+  - name: outer-tls
+    hostname: "*"
+    protocol: HTTPS
+    tls:
+      cert: /etc/agentgateway/certs/outer-gw.crt
+      key: /etc/agentgateway/certs/outer-gw.key
+    routes: []
+
+- port: 443
+  mode: internal
+  listeners:
+  - name: build-api-mitm
+    hostname: "*"
+    protocol: HTTPS
+    tls:
+      mode: dynamicCa
+      cert: /etc/agentgateway/certs/dynamic-ca.crt
+      key: /etc/agentgateway/certs/dynamic-ca.key
+    routes:
+    - name: build-42-status
+      hostnames:
+      - api.internal.example.com
+      matches:
+      - method: GET
+        path:
+          exact: /v1/builds/42/status
+      policies:
+        transformations:
+          request:
+            set:
+              # Returning null strips any client-supplied x-api-key header.
+              x-api-key: 'source.connectHeaders["opensandbox-sandbox-id"] == "sbx-authorized" ? "build-42-secret-key" : null'
+      backends:
+      - dynamic: {}
+        policies:
+          backendTLS:
+            root: /etc/agentgateway/certs/upstream-ca.crt
+    - name: build-service-unauthenticated
+      hostnames:
+      - api.internal.example.com
+      policies:
+        transformations:
+          request:
+            remove:
+            - x-api-key
+      backends:
+      - dynamic: {}
+        policies:
+          backendTLS:
+            root: /etc/agentgateway/certs/upstream-ca.crt

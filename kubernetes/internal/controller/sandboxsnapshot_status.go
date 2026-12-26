@@ -25,6 +25,35 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
 
+const (
+	sourceRecoveryPending   = "SourceUnpausePending"
+	sourceRecoverySubmitted = "SourceUnpauseSubmitted"
+)
+
+func markSnapshotRecovery(status *sandboxv1alpha1.SandboxSnapshotStatus, message string) {
+	// Leave Failed unset while the source is still being recovered. Preserve
+	// the commit failure in Ready=False so it survives a restart or Job TTL.
+	setSnapshotConditionInStatus(status, sandboxv1alpha1.SandboxSnapshotConditionReady, sandboxv1alpha1.ConditionFalse, "", "")
+	status.Conditions = append(status.Conditions, sandboxv1alpha1.SandboxSnapshotCondition{
+		Type:               sandboxv1alpha1.SandboxSnapshotConditionReady,
+		Status:             sandboxv1alpha1.ConditionFalse,
+		Reason:             sourceRecoveryPending,
+		Message:            message,
+		LastTransitionTime: ptrToTime(metav1.Now()),
+	})
+}
+
+func findSnapshotRecovery(snapshot *sandboxv1alpha1.SandboxSnapshot) *sandboxv1alpha1.SandboxSnapshotCondition {
+	for i := range snapshot.Status.Conditions {
+		cond := &snapshot.Status.Conditions[i]
+		if cond.Type == sandboxv1alpha1.SandboxSnapshotConditionReady &&
+			cond.Status == sandboxv1alpha1.ConditionFalse && (cond.Reason == sourceRecoveryPending || cond.Reason == sourceRecoverySubmitted) {
+			return cond
+		}
+	}
+	return nil
+}
+
 func setSnapshotConditionInStatus(
 	status *sandboxv1alpha1.SandboxSnapshotStatus,
 	conditionType sandboxv1alpha1.SandboxSnapshotConditionType,
@@ -92,7 +121,9 @@ func (r *SandboxSnapshotReconciler) ackGeneration(ctx context.Context, snapshot 
 		if latest.Status.Phase == "" {
 			latest.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhasePending
 		}
-		applySnapshotPhaseConditions(&latest.Status, "", "")
+		if findSnapshotRecovery(latest) == nil {
+			applySnapshotPhaseConditions(&latest.Status, "", "")
+		}
 		return r.Status().Update(ctx, latest)
 	})
 }

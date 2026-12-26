@@ -109,7 +109,7 @@ Notes:
 
 ### Sandbox
 
-- `sandbox_create`: create a new sandbox and register it locally
+- `sandbox_create`: create and register a sandbox from exactly one of `image`, `template_id`, or `snapshot_id`
 - `sandbox_connect`: attach to an existing sandbox and register it locally
 - `sandbox_kill`: terminate a sandbox by ID
 - `sandbox_get_info`: fetch sandbox info by ID

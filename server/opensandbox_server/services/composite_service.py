@@ -209,9 +209,12 @@ class CompositeSandboxService(SandboxService, ExtensionService):
 async def resolve_public_endpoint(
     service: SandboxService, sandbox_id: str, port: int, expires: int | None
 ) -> Endpoint:
-    """Only Fast Sandbox builds its public route entirely from in-memory state."""
+    """Only Fast Sandbox can build its public route entirely from in-memory state."""
     backend = service._backend(sandbox_id) if isinstance(service, CompositeSandboxService) else service
     if isinstance(backend, FastSandboxService):
-        return backend.get_endpoint(sandbox_id, port, expires=expires)
-    # Docker and Kubernetes may perform blocking I/O. Keep the shared AnyIO limiter.
+        endpoint = backend.get_cached_endpoint(sandbox_id, port, expires)
+        if endpoint is not None:
+            return endpoint
+    # Docker and Kubernetes may perform blocking I/O, and so does Fast Sandbox when the
+    # Sandbox CR for the execd token isn't cached. Keep the shared AnyIO limiter.
     return await run_in_threadpool(backend.get_endpoint, sandbox_id, port, expires=expires)
