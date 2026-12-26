@@ -103,22 +103,38 @@ def sync_adapter():
 
 
 @pytest.mark.asyncio
-async def test_run_background_posts_background_flag_without_timeout(
-    async_adapter,
-):
-    async_adapter._httpx_client.post = AsyncMock(
-        return_value=_mock_response(202, _BACKGROUND_RUN_PAYLOAD)
-    )
+async def test_run_background_posts_background_flag_without_timeout():
+    import json
 
-    handle = _make_handle_async(async_adapter)
-    run = await handle.run_background(
-        "echo hi", opts=IsolatedRunOpts(timeout_seconds=30, envs={"A": "b"})
-    )
+    import httpx
 
-    async_adapter._httpx_client.post.assert_called_once()
-    call_url = async_adapter._httpx_client.post.call_args.args[0]
-    assert call_url.endswith("/v1/isolated/session/sess-1/run")
-    body = async_adapter._httpx_client.post.call_args.kwargs["json"]
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(202, json=_BACKGROUND_RUN_PAYLOAD)
+
+    config = ConnectionConfig(
+        api_key="test-key", domain="localhost", transport=httpx.MockTransport(handler)
+    )
+    adapter = IsolatedSessionsAdapter(
+        config, SandboxEndpoint(endpoint="localhost:8080", headers={})
+    )
+    handle = _make_handle_async(adapter)
+    try:
+        run = await handle.run_background(
+            "echo hi", opts=IsolatedRunOpts(timeout_seconds=30, envs={"A": "b"})
+        )
+    finally:
+        await adapter.aclose()
+
+    assert len(captured) == 1
+    assert captured[0].method == "POST"
+    assert str(captured[0].url).endswith("/v1/isolated/session/sess-1/run")
+    body = json.loads(captured[0].content.decode("utf-8"))
     assert body["code"] == "echo hi"
     assert body["background"] is True
     assert body["envs"] == {"A": "b"}
@@ -186,15 +202,34 @@ async def test_run_logs_falls_back_to_byte_length_without_header(async_adapter):
 
 
 @pytest.mark.asyncio
-async def test_run_background_propagates_http_error(async_adapter):
-    async_adapter._httpx_client.post = AsyncMock(
-        return_value=_mock_response(404, {"code": "SESSION_NOT_FOUND"})
-    )
+async def test_run_background_propagates_http_error():
+    import httpx
 
-    handle = _make_handle_async(async_adapter)
-    with pytest.raises(SandboxApiException) as exc_info:
-        await handle.run_background("echo hi")
-    assert exc_info.value.status_code == 404
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={"code": "SESSION_NOT_FOUND", "message": "session not found"},
+            headers={"X-Request-ID": "req-404"},
+        )
+
+    config = ConnectionConfig(
+        api_key="test-key", domain="localhost", transport=httpx.MockTransport(handler)
+    )
+    adapter = IsolatedSessionsAdapter(
+        config, SandboxEndpoint(endpoint="localhost:8080", headers={})
+    )
+    handle = _make_handle_async(adapter)
+    try:
+        with pytest.raises(SandboxApiException) as exc_info:
+            await handle.run_background("echo hi")
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.request_id == "req-404"
+        assert exc_info.value.error.code == "SESSION_NOT_FOUND"
+    finally:
+        await adapter.aclose()
 
 
 @pytest.mark.asyncio
@@ -235,17 +270,36 @@ def test_generated_run_endpoint_parses_background_202_handle():
 
 
 
-def test_sync_run_background_posts_background_flag_without_timeout(sync_adapter):
-    sync_adapter._httpx_client.post = MagicMock(
-        return_value=_mock_response(202, _BACKGROUND_RUN_PAYLOAD)
-    )
+def test_sync_run_background_posts_background_flag_without_timeout():
+    import json
 
-    handle = _make_handle_sync(sync_adapter)
-    run = handle.run_background(
-        "echo hi", opts=IsolatedRunOpts(timeout_seconds=30, envs={"A": "b"})
-    )
+    import httpx
 
-    body = sync_adapter._httpx_client.post.call_args.kwargs["json"]
+    from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(202, json=_BACKGROUND_RUN_PAYLOAD)
+
+    config = ConnectionConfigSync(
+        api_key="test-key", domain="localhost", transport=httpx.MockTransport(handler)
+    )
+    adapter = IsolatedSessionsAdapterSync(
+        config, SandboxEndpoint(endpoint="localhost:8080", headers={})
+    )
+    handle = _make_handle_sync(adapter)
+    try:
+        run = handle.run_background(
+            "echo hi", opts=IsolatedRunOpts(timeout_seconds=30, envs={"A": "b"})
+        )
+    finally:
+        adapter.close()
+
+    assert len(captured) == 1
+    body = json.loads(captured[0].content.decode("utf-8"))
     assert body["code"] == "echo hi"
     assert body["background"] is True
     assert "timeout_seconds" not in body
@@ -286,12 +340,161 @@ def test_sync_run_logs_uses_header_cursor(sync_adapter):
     assert logs.cursor == 12
 
 
-def test_sync_run_background_propagates_http_error(sync_adapter):
-    sync_adapter._httpx_client.post = MagicMock(
-        return_value=_mock_response(404, {"code": "SESSION_NOT_FOUND"})
-    )
+def test_sync_run_background_propagates_http_error():
+    import httpx
 
-    handle = _make_handle_sync(sync_adapter)
-    with pytest.raises(SandboxApiException) as exc_info:
-        handle.run_background("echo hi")
-    assert exc_info.value.status_code == 404
+    from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            json={"code": "SESSION_NOT_FOUND", "message": "session not found"},
+            headers={"X-Request-ID": "req-404-sync"},
+        )
+
+    config = ConnectionConfigSync(
+        api_key="test-key", domain="localhost", transport=httpx.MockTransport(handler)
+    )
+    adapter = IsolatedSessionsAdapterSync(
+        config, SandboxEndpoint(endpoint="localhost:8080", headers={})
+    )
+    handle = _make_handle_sync(adapter)
+    try:
+        with pytest.raises(SandboxApiException) as exc_info:
+            handle.run_background("echo hi")
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.request_id == "req-404-sync"
+        assert exc_info.value.error.code == "SESSION_NOT_FOUND"
+    finally:
+        adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_run_background_rejects_event_stream_without_draining():
+    import httpx
+
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    class _NeverDrainedAsyncStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.read_called = False
+            self.closed = False
+
+        async def __aiter__(self):
+            self.read_called = True
+            yield b'data: {"type":"init","text":"exec-1"}\n\n'
+            raise AssertionError("event stream body must not be drained for run_background")
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    stream = _NeverDrainedAsyncStream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "X-Request-ID": "req-old-execd-async",
+            },
+            stream=stream,
+        )
+
+    transport = httpx.MockTransport(handler)
+    config = ConnectionConfig(api_key="test-key", domain="localhost", transport=transport)
+    adapter = IsolatedSessionsAdapter(config, SandboxEndpoint(endpoint="localhost:8080", headers={}))
+    handle = _make_handle_async(adapter)
+    try:
+        with pytest.raises(SandboxApiException) as exc_info:
+            await handle.run_background("sleep 60")
+        assert exc_info.value.status_code == 200
+        assert exc_info.value.request_id == "req-old-execd-async"
+        assert exc_info.value.is_retryable is False
+        assert "event stream" in str(exc_info.value).lower()
+        assert "v1.0.22" in str(exc_info.value)
+        assert stream.read_called is False
+        assert stream.closed is True
+    finally:
+        await adapter.aclose()
+
+
+def test_sync_run_background_rejects_event_stream_without_draining():
+    import httpx
+
+    from opensandbox.config.connection_sync import ConnectionConfigSync
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    class _NeverDrainedSyncStream(httpx.SyncByteStream):
+        def __init__(self) -> None:
+            self.read_called = False
+            self.closed = False
+
+        def __iter__(self):
+            self.read_called = True
+            yield b'data: {"type":"init","text":"exec-1"}\n\n'
+            raise AssertionError("event stream body must not be drained for run_background")
+
+        def close(self) -> None:
+            self.closed = True
+
+    stream = _NeverDrainedSyncStream()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "X-Request-ID": "req-old-execd-sync",
+            },
+            stream=stream,
+        )
+
+    transport = httpx.MockTransport(handler)
+    config = ConnectionConfigSync(api_key="test-key", domain="localhost", transport=transport)
+    adapter = IsolatedSessionsAdapterSync(config, SandboxEndpoint(endpoint="localhost:8080", headers={}))
+    handle = _make_handle_sync(adapter)
+    try:
+        with pytest.raises(SandboxApiException) as exc_info:
+            handle.run_background("sleep 60")
+        assert exc_info.value.status_code == 200
+        assert exc_info.value.request_id == "req-old-execd-sync"
+        assert exc_info.value.is_retryable is False
+        assert "event stream" in str(exc_info.value).lower()
+        assert "v1.0.22" in str(exc_info.value)
+        assert stream.read_called is False
+        assert stream.closed is True
+    finally:
+        adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_run_background_keeps_error_status_when_non_2xx_has_event_stream_content_type():
+    import httpx
+
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models.sandboxes import SandboxEndpoint
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            content=b'{"code":"SESSION_NOT_FOUND","message":"session gone"}',
+            headers={"Content-Type": "text/event-stream", "X-Request-ID": "req-err-sse"},
+        )
+
+    config = ConnectionConfig(
+        api_key="test-key", domain="localhost", transport=httpx.MockTransport(handler)
+    )
+    adapter = IsolatedSessionsAdapter(
+        config, SandboxEndpoint(endpoint="localhost:8080", headers={})
+    )
+    handle = _make_handle_async(adapter)
+    try:
+        with pytest.raises(SandboxApiException) as exc_info:
+            await handle.run_background("echo hi")
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.error.code == "SESSION_NOT_FOUND"
+        assert "foreground" not in str(exc_info.value).lower()
+    finally:
+        await adapter.aclose()

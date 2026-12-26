@@ -39,7 +39,9 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.isolated_adapter import (
     TAIL_CURSOR_HEADER,
     _build_attach_info,
+    _build_background_event_stream_error,
     _build_session_state,
+    _is_event_stream_response,
 )
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
@@ -344,12 +346,19 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
         url = self._get_url(self.RUN_PATH.format(session_id=quote(session_id, safe="")))
 
         try:
-            response = self._httpx_client.post(url, json=json_body)
-            if response.status_code != 202:
-                raise build_api_exception_from_httpx(
-                    response, "run background in isolated session"
-                )
-            return IsolatedBackgroundRun(**response.json())
+            with self._httpx_client.stream(
+                "POST", url, json=json_body
+            ) as response:
+                if 200 <= response.status_code < 300 and _is_event_stream_response(
+                    response.headers
+                ):
+                    raise _build_background_event_stream_error(response)
+                response.read()
+                if response.status_code != 202:
+                    raise build_api_exception_from_httpx(
+                        response, "run background in isolated session"
+                    )
+                return IsolatedBackgroundRun(**response.json())
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
