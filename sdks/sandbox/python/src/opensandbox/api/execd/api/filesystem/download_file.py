@@ -14,7 +14,6 @@
 # limitations under the License.
 #
 
-from http import HTTPStatus
 from io import BytesIO
 from typing import Any, cast
 
@@ -132,7 +131,7 @@ def _build_response(
     *, client: AuthenticatedClient | Client, response: httpx.Response
 ) -> Response[Any | ErrorResponse | File]:
     return Response(
-        status_code=HTTPStatus(response.status_code),
+        status_code=response.status_code,
         content=response.content,
         headers=response.headers,
         parsed=_parse_response(client=client, response=response),
