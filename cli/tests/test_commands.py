@@ -30,7 +30,11 @@ import websockets
 import yaml
 from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
-from opensandbox.exceptions import SandboxError, SandboxInternalException
+from opensandbox.exceptions import (
+    SandboxError,
+    SandboxInternalException,
+    SandboxTimeoutException,
+)
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.execd import (
     CommandLogs,
@@ -2758,22 +2762,46 @@ class TestCommandWait:
         sandbox.commands.get_background_command_logs.assert_not_called()
         sandbox.close.assert_called_once()
 
-    def test_timeout_during_final_log_read(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("sdk_timeout", [False, True])
+    def test_timeout_during_final_log_read(
+        self, runner: CliRunner, sdk_timeout: bool
+    ) -> None:
         sandbox = MagicMock()
         sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
         with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now:
             def slow_tail(execution_id: str, cursor: int) -> CommandLogs:
                 now.return_value = 1.2
+                if sdk_timeout:
+                    raise SandboxTimeoutException("Log request timed out")
                 return CommandLogs(content="", cursor=cursor)
 
             sandbox.commands.get_background_command_logs.side_effect = slow_tail
             result = _invoke(
-                runner, ["command", "wait", "sb-1", "exec-1", "-t", "1s", "-o", "json"], sandbox=sandbox
+                runner,
+                ["command", "wait", "sb-1", "exec-1", "--cursor", "3", "-t", "1s", "-o", "json"],
+                sandbox=sandbox,
             )
         assert result.exit_code == 124
         final = json.loads(result.stdout)
+        assert final["cursor"] == 3
         assert final["timed_out"] is True
         assert final["exit_code"] is None
+
+    @pytest.mark.parametrize("timeout_args", [[], ["-t", "1s"]])
+    def test_sdk_timeout_without_expired_deadline(
+        self, runner: CliRunner, timeout_args: list[str]
+    ) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.side_effect = SandboxTimeoutException(
+            "Status request timed out"
+        )
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0):
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", *timeout_args], sandbox=sandbox
+            )
+        assert result.exit_code == 1
+        assert "Status request timed out" in result.stderr
+        sandbox.close.assert_called_once()
 
     def test_rejects_zero_timeout(self, runner: CliRunner) -> None:
         result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-t", "0s"])

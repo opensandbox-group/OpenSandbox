@@ -24,7 +24,7 @@ from datetime import timedelta
 from time import monotonic, sleep
 
 import click
-from opensandbox.exceptions import SandboxInternalException
+from opensandbox.exceptions import SandboxInternalException, SandboxTimeoutException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -415,6 +415,9 @@ def command_wait(
                 delay = 0.5 if deadline is None else min(0.5, deadline - monotonic())
                 if delay > 0:
                     sleep(delay)
+    except SandboxTimeoutException:
+        if deadline is None or monotonic() < deadline:
+            raise
     except KeyboardInterrupt:
         click.echo(f"Stopped waiting. Resume with --cursor {cursor}.", err=True)
         sys.exit(130)
