@@ -411,6 +411,9 @@ func TestPreflightRejectsOverlappingLifecyclePrefix(t *testing.T) {
 		{"logs/staging/", false},
 		{"logs-archive/", false},
 		{"other/", false},
+		// Object keys never start with a slash, so these rules match nothing.
+		{"/", false},
+		{"/logs/prod", false},
 	} {
 		t.Run(test.prefix, func(t *testing.T) {
 			mock.mu.Lock()
