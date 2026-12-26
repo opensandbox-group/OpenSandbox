@@ -216,7 +216,17 @@ func subjectBenchLaunch(tb testing.TB, n int) (*subjectBenchChild, mitmproxy.Sub
 	if err != nil {
 		tb.Fatal(err)
 	}
-	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(tb.TempDir(), "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
+	// Keep the Unix socket path short even with a long TMPDIR or sub-benchmark name.
+	dir, err := os.MkdirTemp("/tmp", "fsb-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			tb.Error(err)
+		}
+	})
+	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(dir, "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
 	cmd := exec.Command("python3", "../../tests/bench_subject_revision.py", "--ipc")
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
@@ -312,7 +322,7 @@ func subjectBenchWorker(tb testing.TB, n int, bindings int) (*fastSandboxPolicyS
 func subjectBenchCPU() int64 {
 	var u syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Sec*1e9 + u.Utime.Usec*1000 + u.Stime.Sec*1e9 + u.Stime.Usec*1000
+	return u.Utime.Nano() + u.Stime.Nano()
 }
 
 func BenchmarkSubjectWorkerIPC(b *testing.B) {
@@ -446,6 +456,55 @@ func TestSubjectBaselineQueueShape(t *testing.T) {
 			if intent.target != subjectBenchTarget(i) {
 				t.Fatal("coalescing changed another subject")
 			}
+		}
+	}
+}
+
+// Measure Go bookkeeping for one install/release pair with n existing subjects.
+// The applier counts full replacements but does not run nft.
+func BenchmarkSubjectGatewayDNSChurn(b *testing.B) {
+	for _, n := range subjectBenchSizes() {
+		for _, layout := range []string{"shared", "dedicated"} {
+			b.Run(fmt.Sprintf("N=%d/%s", n, layout), func(b *testing.B) {
+				ctx := b.Context()
+				s := newFastSandboxPolicyServer(ctx, nil, nil)
+				// The applier runs synchronously under gwMu on this benchmark goroutine.
+				calls := 0
+				s.dnsRedirectApply = func(context.Context, []netip.Addr, int) error {
+					calls++
+					return nil
+				}
+				gateway := netip.MustParseAddr("10.0.0.1")
+				// Direct seeding is safe only before the first reconcile builds the counts.
+				for i := range n {
+					s.gatewayDNSRefs[subject.Subject(subjectBenchTarget(i).SubjectKey)] = gateway
+					if layout == "dedicated" {
+						gateway = gateway.Next()
+					}
+				}
+				// Reconcile the seeded bindings once before timing warm updates.
+				const transient subject.Subject = "transient"
+				if err := s.releaseGatewayDNSRedirect(ctx, transient); err != nil {
+					b.Fatal(err)
+				}
+				calls = 0
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := s.installGatewayDNSRedirect(ctx, transient, gateway); err != nil {
+						b.Fatal(err)
+					}
+					if err := s.releaseGatewayDNSRedirect(ctx, transient); err != nil {
+						b.Fatal(err)
+					}
+				}
+				want := 0
+				if layout == "dedicated" {
+					want = 2 * b.N
+				}
+				if calls != want || len(s.gatewayDNSRefs) != n {
+					b.Fatalf("got %d replacements and %d owners, want %d and %d", calls, len(s.gatewayDNSRefs), want, n)
+				}
+			})
 		}
 	}
 }
