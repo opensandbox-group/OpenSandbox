@@ -145,7 +145,7 @@ class TestConfigShow:
         data = json.loads(result.output)
         assert "api_key" in data
         assert data["api_key"] == "te****ey"
-        assert data["config_path"].endswith(".opensandbox/config.toml")
+        assert Path(data["config_path"]).parts[-2:] == (".opensandbox", "config.toml")
         assert "config_file_exists" in data
 
     def test_show_table_output(self, runner: CliRunner) -> None:
