@@ -22,9 +22,10 @@ import time
 from contextlib import AbstractContextManager
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from requests.exceptions import RequestException
+from requests.exceptions import ConnectTimeout, RequestException
 from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
 
@@ -143,6 +144,18 @@ CONTAINER_RUNTIME_NETWORK_MODES = frozenset(
 EGRESS_SIDECAR_LABEL = "opensandbox.io/egress-sidecar-for"
 
 
+@dataclass
+class PendingSidecarPause:
+    main_id: str
+    was_paused: dict[str, bool]
+    unconfirmed_id: str | None = None
+
+    def record_interruption(self, sidecar_id: str, exc: Exception) -> None:
+        # Only a connect timeout guarantees the request was not sent. Otherwise
+        # a second pause could outlive a successful resume, even under the lock.
+        self.unconfirmed_id = None if isinstance(exc, ConnectTimeout) else sidecar_id
+
+
 class DockerNetworkingMixin:
     if TYPE_CHECKING:
         docker_client: Any
@@ -162,7 +175,7 @@ class DockerNetworkingMixin:
     """Mixin providing network validation, endpoint resolution, and egress sidecar."""
 
     app_config: AppConfig
-
+    _pending_sidecar_pauses: dict[str, PendingSidecarPause]
 
     def _is_user_defined_network(self) -> bool:
         """Return True when network_mode is a named user-defined network.
@@ -549,6 +562,7 @@ class DockerNetworkingMixin:
         """
         Remove egress sidecar associated with sandbox_id (best effort).
         """
+        self._pending_sidecar_pauses.pop(sandbox_id, None)
         try:
             containers = self.docker_client.containers.list(
                 all=True, filters={"label": f"{EGRESS_SIDECAR_LABEL}={sandbox_id}"}
