@@ -113,6 +113,9 @@ func TestDropTelemetryKernel(t *testing.T) {
 		}
 	})
 	run := rt.Wrap(fastsandboxnft.DefaultRunner, func(line string) droptelemetry.Reason {
+		if strings.Contains(line, "input udp dport 15357") {
+			return droptelemetry.SubjectInputDeny
+		}
 		if strings.Contains(line, "udp dport") {
 			return droptelemetry.DoT
 		}
@@ -121,7 +124,7 @@ func TestDropTelemetryKernel(t *testing.T) {
 		}
 		return droptelemetry.DenySet
 	})
-	_, err = run(ctx, "add table inet drop_test\nadd chain inet drop_test output { type filter hook output priority 0; policy accept; }\nadd rule inet drop_test output udp dport 15354 drop\nadd rule inet drop_test output tcp dport 15355 drop\nadd rule inet drop_test output ip daddr 127.0.0.2 drop\n")
+	_, err = run(ctx, "add table inet drop_test\nadd chain inet drop_test output { type filter hook output priority 0; policy accept; }\nadd rule inet drop_test output udp dport 15354 drop\nadd rule inet drop_test output tcp dport 15355 drop\nadd rule inet drop_test output ip daddr 127.0.0.2 drop\nadd chain inet drop_test input { type filter hook input priority 0; policy accept; }\nadd rule inet drop_test input udp dport 15357 drop\n")
 	require.NoError(t, err)
 	udp, err := net.ListenPacket("udp4", "127.0.0.1:15354")
 	require.NoError(t, err)
@@ -129,6 +132,7 @@ func TestDropTelemetryKernel(t *testing.T) {
 	tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 15355})
 	require.NoError(t, err)
 	defer tcp.Close()
+	sentAfter := time.Now().Truncate(time.Second)
 	for i := 0; i < 8; i++ {
 		conn, e := net.Dial("udp4", "127.0.0.1:15354")
 		require.NoError(t, e)
@@ -148,6 +152,11 @@ func TestDropTelemetryKernel(t *testing.T) {
 	_, err = conn.Write([]byte("address-only drop"))
 	require.True(t, err == nil || errors.Is(err, syscall.EPERM), "%v", err)
 	conn.Close()
+	inputConn, err := net.Dial("udp4", "127.0.0.1:15357")
+	require.NoError(t, err)
+	_, err = inputConn.Write([]byte("input metadata"))
+	require.NoError(t, err)
+	inputConn.Close()
 	seen := map[string]int{}
 	deadline := time.NewTimer(2 * time.Second)
 	defer deadline.Stop()
@@ -157,6 +166,19 @@ collect:
 		case p := <-samples:
 			seen[string(p.Reason)+":"+p.Proto]++
 			require.True(t, p.SrcIP.IsLoopback())
+			require.True(t, p.HookKnown)
+			if p.Reason == droptelemetry.SubjectInputDeny {
+				require.EqualValues(t, droptelemetry.HookInput, p.Hook)
+				require.False(t, p.SampledAt.IsZero(), "INPUT samples carry the kernel observation time")
+			} else {
+				require.EqualValues(t, droptelemetry.HookOutput, p.Hook)
+			}
+			if p.SampledAt.IsZero() {
+				t.Log("OUTPUT sample had no kernel timestamp")
+			} else {
+				require.False(t, p.SampledAt.Before(sentAfter))
+				require.False(t, p.SampledAt.After(time.Now()))
+			}
 		case <-deadline.C:
 			break collect
 		}
@@ -164,6 +186,7 @@ collect:
 	require.Equal(t, 1, seen["dot:udp"])
 	require.Equal(t, 1, seen["port_deny:tcp"])
 	require.Equal(t, 1, seen["deny_set:udp"])
+	require.Equal(t, 1, seen["subject_input_deny:udp"])
 	require.NoError(t, udp.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
 	_, _, err = udp.ReadFrom(make([]byte, 32))
 	require.Error(t, err, "even UDP packets above the sample limit remain dropped")

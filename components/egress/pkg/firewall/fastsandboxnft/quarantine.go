@@ -123,3 +123,23 @@ func (a *Applier) Quarantine(ctx context.Context, s subject.Subject) error {
 	telemetry.RecordNftablesUpdate()
 	return nil
 }
+
+// ClearQuarantine completes terminal retirement after durable marker deletion.
+func (a *Applier) ClearQuarantine(ctx context.Context, s subject.Subject) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	ip, ok := a.quarantined[s]
+	if !ok {
+		return nil
+	}
+	if err := validateQuarantineAddress(ip); err != nil {
+		return err
+	}
+	var b strings.Builder
+	writeQuarantineElement(&b, "delete", ip)
+	if _, err := a.run(ctx, b.String()); err != nil {
+		return err
+	}
+	delete(a.quarantined, s)
+	return nil
+}

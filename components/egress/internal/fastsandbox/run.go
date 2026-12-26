@@ -26,8 +26,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/internal/scan"
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
@@ -38,6 +40,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/mitmproxy"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/internal/safego"
@@ -45,7 +48,7 @@ import (
 
 // Run starts the fast-sandbox-profile control plane and blocks until ctx is
 // canceled or a fatal error occurs.
-func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.UpstreamProxySpec, interceptionMode InterceptionMode) {
+func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.UpstreamProxySpec, interceptionMode InterceptionMode, scanCfg scan.Config) {
 	log.Infof("egress profile: fast-sandbox (multi-sandbox control plane)")
 	if err := rejectStrictOwnerRecords(cfg.FastSandbox.PolicyDir); err != nil {
 		log.Fatalf("fast-sandbox Actions domain: %v", err)
@@ -74,14 +77,39 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 	}
 	log.Infof("loaded %d always-deny rule(s), %d always-allow rule(s) from /var/egress/rules", len(alwaysDeny), len(alwaysAllow))
 
+	var scanStore *subjectQuarantineStore
+	var restored map[subject.Subject]netip.Addr
+	if scanCfg.Mode == "quarantine" {
+		scanStore, restored, err = newSubjectQuarantineStore(cfg.FastSandbox.PolicyDir, cfg.FastSandbox.VaultDir)
+		if err != nil {
+			log.Fatalf("subject quarantine recovery: %v", err)
+		}
+	}
+	subjectScan := newSubjectScan(scanCfg, scanStore, restored)
+	if err := subjectScan.configureDNS(); err != nil {
+		log.Fatalf("subject scan control DNS: %v", err)
+	}
+	var scanServer atomic.Pointer[fastSandboxPolicyServer]
 	reg := subject.NewRegistry(alwaysDeny, alwaysAllow)
-	dropRuntime, closeDrop, err := shared.StartDropTelemetry(ctx, fastsandboxnft.TableName, fastsandboxnft.DefaultRunner, shared.SubjectDropResolver(reg))
+	dropRuntime, closeDrop, err := shared.StartDropTelemetry(ctx, fastsandboxnft.TableName, fastsandboxnft.DefaultRunner, shared.SubjectDropResolver(reg), func(p droptelemetry.Packet) {
+		if srv := scanServer.Load(); srv != nil {
+			subjectScan.observe(srv, p)
+		}
+	})
 	if err != nil {
 		log.Fatalf("drop telemetry configuration: %v", err)
 	}
 	defer closeDrop()
 	nftOptions := fastSandboxNftOptions(upstreamSpec, alwaysDeny)
+	if subjectScan != nil {
+		subjectScan.inputPort = uint16(nftOptions.MitmRedirectPort)
+	}
 	nftOptions.DropTelemetry = dropRuntime
+	if subjectScan != nil && scanCfg.Mode == "quarantine" {
+		nftOptions.SubjectQuarantine = true
+		nftOptions.Quarantined = subjectScan.restoredSlots()
+		nftOptions.QuarantineStatus = subjectScan.persisted
+	}
 	podNft := fastsandboxnft.NewApplier(nil, nftOptions)
 	// Construct the resolver without starting its listener. Seed hostname
 	// containment BEFORE touching the previous generation's kernel table.
@@ -110,6 +138,7 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 	}
 
 	fastSandboxSrv := newFastSandboxPolicyServer(ctx, reg, podNft)
+	fastSandboxSrv.scan = subjectScan
 	if fastSandboxSrv.maxEgressRules > 0 {
 		log.Infof("fast-sandbox policy relay: max egress rules per policy (PUT/PATCH) = %d (set %s=0 to disable)", fastSandboxSrv.maxEgressRules, constants.EnvMaxEgressRules)
 	}
@@ -117,19 +146,13 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 	// so configmap-mounted rule changes need no restart.
 	fastSandboxSrv.SetAlwaysRuleLoader(loader)
 
-	// Register the configured state-directory basenames BEFORE either
-	// constructor runs: the volume-root restriction must recognize the
-	// configured sibling as ours even on custom-named deployments.
 	vaultDir := cfg.FastSandbox.VaultDir
 	policyDir := cfg.FastSandbox.PolicyDir
 	if policyDir == "" {
 		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR is required (the recorded policy is egress-held state)")
 	}
-	registerStateDirName(vaultDir)
-	registerStateDirName(policyDir)
-	// Both persisters use <uid>.json and seal markers; aliased directories would corrupt each other's state.
-	if vaultDir != "" && policyDir != "" && sameStateDir(vaultDir, policyDir) {
-		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR must differ from OPENSANDBOX_EGRESS_VAULT_DIR (both resolve to %s)", policyDir)
+	if err := registerStateDirs(policyDir, vaultDir); err != nil {
+		log.Fatalf("fast-sandbox policy persistence: %v", err)
 	}
 
 	// A configured but unusable vault directory must fail startup rather than silently break acknowledged durability.
@@ -241,6 +264,12 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 			log.Infof("upstream proxy: literal endpoint %s:%d (profile-wide sandbox drop)", upstreamSpec.Host, upstreamSpec.Port)
 		}
 	}
+	if subjectScan != nil {
+		proxy.SetQueryQuarantineSelector(func(remote netip.Addr) bool {
+			subj, ok := reg.Resolve(subject.SubjectKey{SourceIP: remote})
+			return ok && subjectScan.isIsolated(subj)
+		})
+	}
 	proxy.SetQueryPolicySelector(newFastSandboxQueryPolicySelector(
 		reg,
 		fastSandboxSrv,
@@ -265,13 +294,17 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 		proxy,
 		constants.LogSkipFilePath,
 		cfg.Observability.BlockedWebhook,
-		"/etc/hosts",
-		"/etc/resolv.conf",
+		constants.SystemHostsPath,
+		constants.SystemResolvPath,
 	)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
 	defer closeDNSExtras()
+	if subjectScan != nil {
+		scanServer.Store(fastSandboxSrv)
+		safego.Go(func() { subjectScan.run(ctx, fastSandboxSrv) })
+	}
 	if err := proxy.Start(ctx); err != nil {
 		log.Fatalf("failed to start dns proxy: %v", err)
 	}
@@ -512,6 +545,9 @@ func newFastSandboxQueryPolicySelector(
 			// Unknown source: deny (fail closed), never a default policy.
 			return nil, "unknown source"
 		}
+		if fastSandboxSrv.scan.isIsolated(s) {
+			return &dnsproxy.QueryPolicy{Quarantined: true}, ""
+		}
 		eff := reg.EffectivePolicy(s)
 		if eff == nil {
 			return nil, "no effective policy for subject " + string(s)
@@ -519,6 +555,9 @@ func newFastSandboxQueryPolicySelector(
 		var onResolved func(string, []nftables.ResolvedIP) error
 		if onSubjectResolved != nil {
 			onResolved = func(domain string, ips []nftables.ResolvedIP) error {
+				if fastSandboxSrv.scan.isIsolated(s) {
+					return fastsandboxnft.ErrLeaseRejected
+				}
 				return onSubjectResolved(s, domain, ips)
 			}
 		}

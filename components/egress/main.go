@@ -91,6 +91,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("invalid %s: %v", constants.EnvEgressMode, err)
 	}
+	if err := fastsandbox.ValidateSubjectScanInterception(profile, scanCfg, fsbMode, cfg.MITM.Transparent); err != nil {
+		log.Fatalf("subject scan configuration: %v", err)
+	}
 	fastsandbox.SetStartupInterceptionMode(&fsbMode)
 	if fsbMode.DeprecatedAlias() {
 		log.Warnf("%s and %s are deprecated for Fast Sandbox TLS admission; use %s=credential-bound", constants.EnvExperimentalRevisionRuntime, constants.EnvExperimentalFSBTLSAdmission, constants.EnvFSBInterceptionMode)
@@ -105,7 +108,7 @@ func main() {
 	}
 
 	if profile == constants.ProfileFastSandbox {
-		fastsandbox.Run(ctx, cfg, upstreamSpec, fsbMode)
+		fastsandbox.Run(ctx, cfg, upstreamSpec, fsbMode, scanCfg)
 		return
 	}
 

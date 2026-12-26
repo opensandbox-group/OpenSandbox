@@ -342,7 +342,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		}
 		if removeOld {
 			nftCtx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-			err := s.nft.Remove(nftCtx, subj)
+			err := s.removeSubjectRules(nftCtx, subj)
 			cancel()
 			if err != nil {
 				return http.StatusInternalServerError, fmt.Errorf("old network removal: %w", err)
@@ -357,7 +357,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if err := s.unloadEnforcement(subj); err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("unknown network removal: %w", err)
 		}
-		if err := s.reg.UnsetPolicy(subj); err != nil {
+		if err := s.unsetPolicy(subj); err != nil {
 			return http.StatusInternalServerError, err
 		}
 	}
@@ -373,6 +373,9 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			seed = pol
 		}
 		s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+	}
+	if err := s.prepareSubjectScanBinding(subj, att.IP); err != nil {
+		return http.StatusInternalServerError, err
 	}
 	setBindingStarted := time.Now()
 	installStarted := time.Now()
@@ -622,6 +625,14 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 		return purgeStatus, fmt.Errorf("binding removal blocked: %w", purgeErr)
 	}
 	if token == nil && !ok {
+		if s.scan != nil {
+			if err := s.unloadEnforcement(subj); err != nil {
+				return http.StatusInternalServerError, err
+			}
+			if err := s.clearSubjectScan(subj); err != nil {
+				return http.StatusInternalServerError, err
+			}
+		}
 		unlockCommit := s.lockSubjectCommit(subj)
 		s.dropSubjectState(subj)
 		unlockCommit()
@@ -632,6 +643,9 @@ func (s *fastSandboxPolicyServer) applyRemoveBinding(env *actionhandler.Envelope
 	// identity but kernel effects may remain. Failure retains token and state.
 	if err := s.unloadEnforcement(subj); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("enforcement removal: %w", err)
+	}
+	if err := s.clearSubjectScan(subj); err != nil {
+		return http.StatusInternalServerError, err
 	}
 	prev := s.reg.Unregister(subj)
 	// Terminal file cleanup remains best-effort after Unregister. A failed

@@ -30,6 +30,7 @@ type ScanEvent struct {
 	Event     string    `json:"event"`
 	Source    string    `json:"source"`
 	SandboxID string    `json:"sandboxId"`
+	SubjectID string    `json:"subjectId,omitempty"`
 	Profile   string    `json:"profile"`
 	Trigger   string    `json:"trigger"`
 	Evidence  []string  `json:"evidence"`

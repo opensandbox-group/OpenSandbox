@@ -22,6 +22,8 @@ const (
 	DefaultCredentialProxySocket = "/run/opensandbox/credential-proxy/active.sock"
 	DefaultRevisionSessionParent = "/run/opensandbox/egress-revisions"
 
+	SystemHostsPath           = "/etc/hosts"
+	SystemResolvPath          = "/etc/resolv.conf"
 	ForwardSnapshotHostsPath  = "/run/opensandbox-egress/hosts"
 	ForwardSnapshotResolvPath = "/run/opensandbox-egress/resolv.conf"
 
