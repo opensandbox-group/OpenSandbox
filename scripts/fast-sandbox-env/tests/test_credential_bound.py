@@ -14,17 +14,20 @@
 
 """Local tests for the OSEP-0023 credential-bound integration wiring.
 
-Everything runs against disposable fixtures: the real shell functions are
+Everything runs against disposable fixtures: most real shell functions are
 sourced into a bash >= 4 subprocess with external writers (kubectl, docker,
 osb) replaced by recording stubs or the stateful fake boundary in
 cbv_fake_backend.py; the shell verdicts also run on real guest client
 output from the loopback TLS fixture in test_credential_bound_helpers.py.
+RuntimeHelpersTest extracts six complete functions for Bash 3 execution;
+it does not source or validate the guarded scripts as a whole.
 Nothing here proves the KVM behavior; that evidence comes only from the
 integration workflow.
 """
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -44,12 +47,6 @@ LIB_SH = os.path.join(ENV_DIR, "lib.sh")
 VAULT_SH = os.path.join(ENV_DIR, "verify", "vault.sh")
 FAKE_PY = os.path.join(HERE, "cbv_fake_backend.py")
 PROFILES = ("firecracker-egress-pool", "firecracker-egress-resource-aware-pool")
-# Pre-change baseline for the byte-for-byte golden comparisons (override with
-# CBV_GOLDEN_BASE; the golden tests skip when the commit is not available,
-# e.g. in a shallow clone). Bump in lockstep with CBV_GOLDEN_BASE in
-# .github/workflows/fast-sandbox-test.yml whenever a stage-list change is
-# intentional — WorkflowBaselineTest enforces the pairing.
-GOLDEN_BASE = os.environ.get("CBV_GOLDEN_BASE", "02be68b5fde9c74d69f5ba69a2dbb97c76f23c06")
 
 
 def find_bash():
@@ -78,27 +75,6 @@ kind() { printf 'kind %s\n' "$*" >> "$CALLS"; return 1; }
 helm() { printf 'helm %s\n' "$*" >> "$CALLS"; return 1; }
 failure_dump() { :; }
 '''
-
-
-def git_available(commit):
-    probe = subprocess.run(["git", "-C", REPO, "cat-file", "-e", commit + "^{commit}"],
-                           capture_output=True)
-    return probe.returncode == 0
-
-
-def materialize_base(commit, dest):
-    """Write the baseline env script + manifests it needs into dest."""
-    paths = ["scripts/fast-sandbox-env/integration-env.sh",
-             "manifests/third-party/fast-sandbox.commit"]
-    paths += ["scripts/fast-sandbox-env/manifests/pool/%s.yaml" % p for p in PROFILES]
-    for rel in paths:
-        blob = subprocess.run(["git", "-C", REPO, "show", "%s:%s" % (commit, rel)],
-                              capture_output=True, check=True).stdout
-        out = os.path.join(dest, rel)
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        with open(out, "wb") as handle:
-            handle.write(blob)
-    return os.path.join(dest, "scripts/fast-sandbox-env/integration-env.sh")
 
 
 @unittest.skipUnless(BASH, "bash >= 4 is required to source the env scripts")
@@ -176,6 +152,27 @@ def pool_mode_for(profile):
     return "legacy" if profile == "firecracker-egress-pool" else "resource-aware"
 
 
+RUNTIME_INIT_HANDLER = '''  - name: runtime-init
+    hooks: [sandbox.data-plane-ready]
+    exec:
+      timeoutSeconds: 15
+      maxRetries: 10
+      command:
+      - /usr/bin/curl
+      - -sS
+      - --fail-with-body
+      - --max-time
+      - "10"
+      - -X
+      - POST
+      - -H
+      - "Content-Type: application/json"
+      - --data-binary
+      - "@-"
+      - "http://{{.Attachment.Network.IP}}:44772/internal/init"
+'''
+
+
 class RenderPoolTest(ShellCase):
     def render(self, profile, mode, oci="1", warm="0", script=ENV_SH):
         return self.sourced(RENDER, script=script, EGRESS_INTERCEPTION_MODE=mode,
@@ -188,16 +185,28 @@ class RenderPoolTest(ShellCase):
                 self.assertNotIn("FSB_INTERCEPTION", out)
                 self.assertNotIn("@EGRESS_INTERCEPTION_ENV@", out)
 
-    @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
-    def test_empty_mode_is_byte_identical_to_baseline(self):
-        base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
+    def test_empty_mode_parses_as_yaml_for_all_variants(self):
+        try:
+            import yaml  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("PyYAML not installed")
         for profile in PROFILES:
             for oci in ("0", "1"):
                 for warm in ("0", "1"):
                     with self.subTest(profile=profile, oci=oci, warm=warm):
-                        new = self.render(profile, "", oci=oci, warm=warm)
-                        old = self.render(profile, "", oci=oci, warm=warm, script=base_sh)
-                        self.assertEqual(new, old)
+                        rendered = self.render(profile, "", oci=oci, warm=warm)
+                        doc = yaml.safe_load(rendered)
+                        pod_spec = doc["spec"]["fastletTemplate"]["spec"]
+                        containers = {c["name"]: c for c in pod_spec["containers"]}
+                        egress_env = [e["name"] for e in containers["egress"]["env"]]
+                        self.assertNotIn("OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE", egress_env)
+                        fastlet_mounts = [m["name"] for m in containers["fastlet"].get("volumeMounts", [])]
+                        self.assertNotIn("guest-kernel", fastlet_mounts)
+                        volume_names = [v["name"] for v in pod_spec.get("volumes", [])]
+                        self.assertNotIn("guest-kernel", volume_names)
+                        handlers = doc["spec"]["actionHandlers"]
+                        self.assertEqual([handler["name"] for handler in handlers], ["egress", "runtime-init"])
+                        self.assertEqual(handlers[1], yaml.safe_load(RUNTIME_INIT_HANDLER)[0])
 
     def test_nonempty_mode_injects_only_into_egress(self):
         for profile in PROFILES:
@@ -231,6 +240,283 @@ class RenderPoolTest(ShellCase):
             self.assertEqual(egress_env["OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE"], "credential-bound")
             fastlet_env = [e["name"] for e in containers["fastlet"]["env"]]
             self.assertNotIn("OPENSANDBOX_EGRESS_FSB_INTERCEPTION_MODE", fastlet_env)
+            handlers = doc["spec"]["actionHandlers"]
+            self.assertEqual([handler["name"] for handler in handlers], ["egress", "runtime-init"])
+            self.assertEqual(handlers[1], yaml.safe_load(RUNTIME_INIT_HANDLER)[0])
+
+
+class RuntimeConfigTest(ShellCase):
+    def test_rendered_execd_signing_key_path(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("tomllib requires Python >= 3.11")
+        self.sourced("render_server_config", OCI_STACK="0", IDLE_PAUSE="0")
+        with open(os.path.join(self.work, "gen", "osb-server-config.toml"), "rb") as handle:
+            config = tomllib.load(handle)
+        self.assertEqual(config["execd"]["auth_signing_key_file"],
+                         "/var/run/secrets/opensandbox/execd-signing/keys.json")
+
+
+# Only external osb/curl boundaries are replaced. Guest commands really execute;
+# their absolute guest paths are mapped into a disposable local filesystem.
+RUNTIME_BOUNDARY = r'''
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path(os.environ["FIXTURE"])
+args = sys.argv[2:]
+kind = sys.argv[1]
+log = root / "calls.jsonl"
+events = [json.loads(line) for line in log.read_text().splitlines()]
+with log.open("a") as handle:
+    handle.write(json.dumps([kind, args]) + "\n")
+if kind == "curl":
+    headers = [args[i + 1] for i, value in enumerate(args) if value == "-H"]
+    routes = [event for event in events if event[0] == "osb" and event[1][:2] == ["sandbox", "endpoint"]]
+    assert headers[0] == "OpenSandbox-Ingress-To: fresh-target-%d" % len(routes)
+    assert args[-1] == "http://fixture.invalid/metrics"
+    token = headers[1].removeprefix("X-EXECD-ACCESS-TOKEN: ")
+    status = {"current-secret": "CURRENT_STATUS", "source-secret": "SOURCE_STATUS",
+              "invalid-token": "SOURCE_STATUS", "": "MISSING_STATUS"}[token]
+    print(os.environ.get(status, "200" if token == "current-secret" else "401"), end="")
+    sys.exit(int(os.environ.get("CURL_RC", "0")))
+if args[:2] == ["sandbox", "endpoint"]:
+    assert args == ["sandbox", "endpoint", "target", "--port", "44772", "-o", "json"]
+    count = 1 + sum(event[0] == "osb" and event[1][:2] == args[:2] for event in events)
+    headers = {"OpenSandbox-Ingress-To": "fresh-target-%d" % count}
+    token = json.loads(os.environ.get("ENDPOINT_TOKEN", '"current-secret"'))
+    if token is not None:
+        headers["X-EXECD-ACCESS-TOKEN"] = token
+    print(json.dumps({"headers": headers}))
+    sys.exit(0)
+if args[:3] == ["command", "session", "create"]:
+    assert args == ["command", "session", "create", "target", "-o", "json"]
+    print(os.environ.get("SESSION_JSON", '{"session_id":"old-session"}'))
+    sys.exit(0)
+session = args[:3] == ["command", "session", "run"]
+if session:
+    assert args[:6] == ["command", "session", "run", "target", "old-session", "--"]
+    command = args[6:]
+else:
+    assert args[:4] == ["command", "run", "target", "--"]
+    command = args[4:]
+mode = os.environ.get("SESSION_RESULT" if session else "COMMAND_RESULT", "execute")
+if mode == "empty":
+    sys.exit(0)
+if mode == "fail":
+    # Even convincing stdout must not turn a nonzero exit into success.
+    print("RUNTIME_SESSION_OK\nRUNTIME_STATE_OK\nRUNTIME_ENV=target|inherited|override|added")
+    sys.exit(9)
+assert command[:2] == ["sh", "-c"]
+for guest, local in (("/var/tmp/fsb-runtime-state", "disk"),
+                     ("/var/tmp/fsb-runtime-boot", "saved-boot"),
+                     ("/proc/sys/kernel/random/boot_id", "boot"),
+                     ("/dev/shm/fsb-runtime-state", "memory")):
+    command[2] = command[2].replace(guest, str(root / local))
+env = dict(os.environ, OPENSANDBOX_ID=os.environ.get("SESSION_IDENTITY" if session else "GUEST_ID", "source" if session else "target"),
+           FSB_RUNTIME_KEEP=os.environ.get("GUEST_KEEP", "inherited"),
+           FSB_RUNTIME_CHANGE=os.environ.get("GUEST_CHANGE", "override"),
+           FSB_RUNTIME_ADD=os.environ.get("GUEST_ADD", "added"))
+sys.exit(subprocess.run(command, env=env).returncode)
+'''
+
+
+class RuntimeHelpersTest(unittest.TestCase):
+    """Run complete helper definitions on Bash 3, not the guarded env scripts."""
+
+    names = ("runtime_token", "execd_api", "runtime_auth_verify", "runtime_env_verify",
+             "runtime_state_seed", "runtime_state_verify")
+
+    @classmethod
+    def definitions(cls, path):
+        with open(path) as handle:
+            text = handle.read()
+        definitions = []
+        for name in cls.names:
+            # These helpers have no unindented inner closing braces/heredocs.
+            matches = re.findall(r"^" + name + r"\(\) \{[^\n]*\n.*?^\}", text, re.M | re.S)
+            if len(matches) != 1:
+                raise AssertionError("expected one complete definition of " + name)
+            definitions.append(matches[0])
+        return definitions
+
+    def setUp(self):
+        self.fixture = tempfile.TemporaryDirectory(prefix="runtime-helper-")
+        self.addCleanup(self.fixture.cleanup)
+        self.root = self.fixture.name
+        self.write("calls.jsonl", "")
+        self.write("disk", "source")
+        self.write("boot", "boot-source\n")
+        self.write("saved-boot", "boot-source\n")
+        self.write("memory", "source")
+
+    def write(self, name, content):
+        with open(os.path.join(self.root, name), "w") as handle:
+            handle.write(content)
+
+    def events(self, kind="osb"):
+        with open(os.path.join(self.root, "calls.jsonl")) as handle:
+            return [args for event, args in map(json.loads, handle) if event == kind]
+
+    def run_helper(self, body, **extra):
+        if not HAVE_JQ:
+            self.skipTest("jq required for real helper JSON assertions")
+        script = "set -euo pipefail\n" + "\n".join(self.definitions(ENV_SH)) + r'''
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+pass() { printf 'PASS: %s\n' "$*"; }
+osb_api() { "$PY" -c "$BOUNDARY" osb "$@"; }
+curl() { "$PY" -c "$BOUNDARY" curl "$@"; }
+''' + body
+        env = dict(os.environ, FIXTURE=self.root, PY=sys.executable, BOUNDARY=RUNTIME_BOUNDARY,
+                   VERIFY_ID="target", GATEWAY_URL="http://fixture.invalid", **extra)
+        return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True)
+
+    def assert_verdict(self, proc, success):
+        output = proc.stdout + proc.stderr
+        if success:
+            self.assertEqual(proc.returncode, 0, output)
+            self.assertIn("PASS:", output)
+        else:
+            self.assertNotEqual(proc.returncode, 0, output)
+            self.assertIn("FAIL:", output)
+            self.assertNotIn("PASS:", output)
+        for token in ("current-secret", "source-secret", "changed-secret"):
+            self.assertNotIn(token, output)
+
+    def test_helper_mirrors_match(self):
+        self.assertEqual(self.definitions(ENV_SH), self.definitions(LIB_SH))
+
+    def test_execd_api_uses_fresh_target_route_and_explicit_token(self):
+        proc = self.run_helper('execd_api /metrics source-secret -o /dev/null -w "%{http_code}"\n'
+                               'execd_api /metrics "" -o /dev/null -w "%{http_code}"')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "401401")
+        self.assertEqual(self.events(), [["sandbox", "endpoint", "target", "--port", "44772", "-o", "json"]] * 2)
+        for index, token in enumerate(("source-secret", ""), 1):
+            self.assertEqual(self.events("curl")[index - 1], [
+                "-sS", "-m", "45", "-H", "OpenSandbox-Ingress-To: fresh-target-%d" % index,
+                "-H", "X-EXECD-ACCESS-TOKEN: " + token, "-o", "/dev/null", "-w", "%{http_code}",
+                "http://fixture.invalid/metrics"])
+
+    def test_runtime_token_requires_nonempty_string_header(self):
+        for token in ("current-secret", None, "", 123):
+            with self.subTest(token=token):
+                proc = self.run_helper("runtime_token", ENDPOINT_TOKEN=json.dumps(token))
+                self.assertEqual(proc.returncode == 0, token == "current-secret", proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "current-secret" if token == "current-secret" else "")
+
+    def test_runtime_auth_accepts_current_and_rejects_source_and_missing(self):
+        self.assert_verdict(self.run_helper("runtime_auth_verify current-secret source-secret"), True)
+        self.assertEqual(len(self.events("curl")), 3)
+        self.assertEqual([args[6] for args in self.events("curl")], [
+            "X-EXECD-ACCESS-TOKEN: current-secret", "X-EXECD-ACCESS-TOKEN: source-secret",
+            "X-EXECD-ACCESS-TOKEN: "])
+
+    def test_runtime_auth_rejects_bad_status_or_changed_or_missing_token(self):
+        for extra in ({"SOURCE_STATUS": "200"}, {"MISSING_STATUS": "200"},
+                      {"CURRENT_STATUS": "503"}, {"CURRENT_STATUS": "401"},
+                      {"ENDPOINT_TOKEN": '"changed-secret"'}, {"ENDPOINT_TOKEN": "null"},
+                      {"ENDPOINT_TOKEN": '""'}, {"CURL_RC": "7"}):
+            with self.subTest(extra=extra):
+                self.assert_verdict(self.run_helper("runtime_auth_verify current-secret source-secret", **extra), False)
+
+    def test_runtime_env_executes_guest_command(self):
+        self.assert_verdict(self.run_helper("runtime_env_verify override added"), True)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_runtime_env_rejects_wrong_identity_and_lost_or_unapplied_env(self):
+        for extra in ({"GUEST_ID": "source"}, {"GUEST_KEEP": ""}, {"GUEST_CHANGE": "original"},
+                      {"GUEST_ADD": ""}, {"COMMAND_RESULT": "empty"}, {"COMMAND_RESULT": "fail"}):
+            with self.subTest(extra=extra):
+                self.assert_verdict(self.run_helper("runtime_env_verify override added", **extra), False)
+
+    def test_runtime_state_seed_writes_state_and_returns_session(self):
+        proc = self.run_helper("runtime_state_seed")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "old-session")
+        for name, expected in (("disk", "target"), ("memory", "target"), ("saved-boot", "boot-source\n")):
+            with open(os.path.join(self.root, name)) as handle:
+                self.assertEqual(handle.read(), expected)
+        self.assertEqual(self.events()[-1], ["command", "session", "create", "target", "-o", "json"])
+
+    def test_runtime_state_seed_fails_on_command_or_missing_session(self):
+        for extra in ({"COMMAND_RESULT": "fail"}, {"SESSION_JSON": "{}"}, {"SESSION_JSON": '{"session_id":""}'}):
+            with self.subTest(extra=extra):
+                proc = self.run_helper("runtime_state_seed", **extra)
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_full_state_preserves_boot_memory_and_original_session_env(self):
+        self.assert_verdict(self.run_helper("runtime_state_verify source full old-session"), True)
+        calls = self.events()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][-3:], ["sh", "source", "full"])
+        self.assertEqual(calls[1][:6], ["command", "session", "run", "target", "old-session", "--"])
+        self.assertEqual(calls[1][-2:], ["sh", "source"])
+
+    def test_rootfs_state_requires_new_boot_no_memory_and_never_uses_old_session(self):
+        self.write("boot", "boot-clone\n")
+        os.unlink(os.path.join(self.root, "memory"))
+        self.assert_verdict(self.run_helper("runtime_state_verify source rootfsOnly old-session",
+                                           SESSION_RESULT="fail"), True)
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(self.events()[0][-3:], ["sh", "source", "rootfsOnly"])
+
+    def test_state_rejects_empty_or_failing_commands_and_full_session(self):
+        for mode in ("full", "rootfsOnly"):
+            if mode == "rootfsOnly":
+                self.write("boot", "boot-clone\n")
+                os.unlink(os.path.join(self.root, "memory"))
+            for result in ("empty", "fail"):
+                with self.subTest(mode=mode, result=result):
+                    self.assert_verdict(self.run_helper("runtime_state_verify source " + mode + " old-session",
+                                                       COMMAND_RESULT=result), False)
+        self.write("boot", "boot-source\n")
+        self.write("memory", "source")
+        for extra in ({"SESSION_RESULT": "empty"}, {"SESSION_RESULT": "fail"}, {"SESSION_IDENTITY": "target"}):
+            with self.subTest(extra=extra):
+                self.assert_verdict(self.run_helper("runtime_state_verify source full old-session", **extra), False)
+
+    def test_state_guest_assertions_reject_wrong_disk_boot_and_memory(self):
+        for mode, disk, boot, memory in (
+                ("full", "wrong", "boot-source\n", "source"),
+                ("full", "source", "boot-clone\n", "source"),
+                ("full", "source", "boot-source\n", None),
+                ("full", "source", "boot-source\n", "wrong"),
+                ("rootfsOnly", "wrong", "boot-clone\n", None),
+                ("rootfsOnly", "source", "boot-source\n", None),
+                ("rootfsOnly", "source", "boot-clone\n", "source")):
+            with self.subTest(mode=mode, disk=disk, boot=boot, memory=memory):
+                self.write("disk", disk)
+                self.write("boot", boot)
+                self.write("memory", memory or "")
+                if memory is None:
+                    os.unlink(os.path.join(self.root, "memory"))
+                self.assert_verdict(self.run_helper("runtime_state_verify source " + mode + " old-session"), False)
+
+
+class RuntimeInitSdkTest(ShellCase):
+    def test_sdk_e2e_selects_runtime_init_pool(self):
+        with open(os.path.join(self.work, "template-id"), "w") as handle:
+            handle.write("tpl-1")
+        body = r'''
+kind() { printf '%s\n' "$KIND_CLUSTER"; }
+curl() { return 0; }
+docker() { printf '192.0.2.1\n'; }
+log() { :; }
+uv() { printf '%s|%s\n' "$OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL" "$*"; }
+sdk_e2e
+'''
+        for profile in PROFILES:
+            for override in ("", "custom-runtime-pool"):
+                with self.subTest(profile=profile, override=override):
+                    proc = self.sourced(body, OCI_STACK="0", POOL_MODE=pool_mode_for(profile),
+                                        OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL=override)
+                    self.assertEqual(proc.stdout.strip(),
+                                     f"{override or profile}|run pytest tests/test_fsb_e2e.py")
 
 
 # Records the lane's stage registrations without running any stage.
@@ -268,11 +554,6 @@ class StageGateTest(ShellCase):
         self.assertFalse(any("credential-bound" in l for l in off))
         self.assertIn("UNVERIFIED|", off)
 
-    @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
-    def test_off_stage_list_matches_baseline(self):
-        base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
-        self.assertEqual(self.lanes("all"), self.lanes("", script=base_sh))
-
     def test_native_rootfs_only_stage_registers_on_the_oci_lane(self):
         # Both lanes register the stage by default; the native lane publishes
         # an s3:// manifest, the overlaybd lane an oci:// pair.
@@ -289,23 +570,29 @@ class StageGateTest(ShellCase):
         self.assertFalse(any("rootfs_only_verify" in l for l in off))
         self.assertFalse(any("rootfs-only snapshot verify (native template" in l for l in off))
 
-    def test_credential_bound_registers_both_lanes_and_runs_exchange(self):
+    def test_credential_bound_registers_once_and_runs_exchange(self):
         off = self.lanes("all")
         cb = self.lanes("credential-bound")
         cb_runs = [l for l in cb if "credential_bound_verify" in l]
+        # storage-independent: proven once on the overlaybd lane
         self.assertEqual(cb_runs, [
-            "RUN|credential-bound interception verify (native template, OSEP-0023)|credential_bound_verify|tpl-native",
             "RUN|credential-bound interception verify (overlaybd template, OSEP-0023)|credential_bound_verify|tpl-oci",
         ])
-        # the one real implementation is sourced for each lane; no placeholder
+        # the one real implementation is sourced once; no placeholder
         self.assertEqual([l for l in cb if l.startswith("SOURCE|")],
-                         ["SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh"] * 2)
+                         ["SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh"])
         self.assertEqual([l for l in cb if l.startswith(("BEGIN|", "UNVERIFIED|"))], ["UNVERIFIED|"])
         self.assertTrue(any("exchange_resolver_verify" in l for l in cb))
         self.assertFalse(any("NOT_RUN" in l for l in cb))
         # every other off-mode stage is still registered, in order
         kept = [l for l in cb if l.startswith("RUN|") and "credential_bound_verify" not in l]
         self.assertEqual(kept, [l for l in off if l.startswith("RUN|")])
+
+    def test_credential_bound_falls_back_to_native_without_the_oci_stack(self):
+        cb = self.lanes("credential-bound", oci_stack="0")
+        self.assertEqual([l for l in cb if "credential_bound_verify" in l], [
+            "RUN|credential-bound interception verify (native template, OSEP-0023)|credential_bound_verify|tpl-native",
+        ])
 
     def test_verify_credential_bound_delta_requires_mode_and_covers_egress_stages(self):
         delta_body = r'''
@@ -497,14 +784,6 @@ class StageSummaryTest(ShellCase):
         self.assertNotIn("NOT_RUN", cb.stdout + cb.stderr)
         self.assertEqual(cb.stdout.count("OK in"), 2)
 
-    @unittest.skipUnless(git_available(GOLDEN_BASE), "golden baseline commit not available")
-    def test_off_summary_matches_baseline(self):
-        base_sh = materialize_base(GOLDEN_BASE, os.path.join(self.tmp, "base"))
-        body = 'run_stage "a" true\nrun_stage "b" true\nstage_summary\n'
-        new = self.sourced(body, EGRESS_INTERCEPTION_MODE="").stdout
-        old = self.sourced(body, script=base_sh).stdout
-        self.assertEqual(new, old)
-
     def test_vault_direct_entry_gate(self):
         body = 'exchange_resolver_verify() { echo EXCHANGE-RAN; }\nexchange_stage "x" ""\n'
         off = self.sourced(body, script=VAULT_SH, EGRESS_INTERCEPTION_MODE="")
@@ -593,95 +872,27 @@ cat "$LOGS_DIR"/failure-mode-*.txt
 
 
 class WorkflowBaselineTest(ShellCase):
-    def test_guard_and_tests_share_job_baseline(self):
-        import yaml
-        with open(os.path.join(REPO, ".github/workflows/fast-sandbox-test.yml")) as handle:
-            job = yaml.safe_load(handle)["jobs"]["verifier-tests"]
-        baseline = job["env"]["CBV_GOLDEN_BASE"]
-        guard = next(s for s in job["steps"] if s.get("name") == "Verify local test prerequisites")
-        runner = next(s for s in job["steps"] if s.get("name") == "Run verifier regression tests")
-        for step in (guard, runner):
-            self.assertNotIn("CBV_GOLDEN_BASE", step.get("env", {}))
-        for value in (baseline, "HEAD"):
-            env = dict(job["env"], CBV_GOLDEN_BASE=value)
-            proc = subprocess.run([BASH, "-c", guard["run"]], cwd=REPO,
-                                  env=dict(os.environ, **env), capture_output=True, text=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            code = "import runpy; print(runpy.run_path(%r)['GOLDEN_BASE'])" % __file__
-            proc = subprocess.run([sys.executable, "-c", code], cwd=REPO,
-                                  env=dict(os.environ, **env), capture_output=True, text=True, check=True)
-            self.assertEqual(proc.stdout.strip(), value)
-        missing = "missing-osep23-test-baseline"
-        proc = subprocess.run([BASH, "-c", guard["run"]], cwd=REPO,
-                              env=dict(os.environ, CBV_GOLDEN_BASE=missing), capture_output=True, text=True)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("::error::golden baseline commit " + missing, proc.stdout)
-
-    def test_egress_modes_collapse_and_delta_gating(self):
+    def test_single_default_egress_mode(self):
         import yaml
         with open(os.path.join(REPO, ".github/workflows/fast-sandbox-test.yml")) as handle:
             wf = yaml.safe_load(handle)
-        resolve = wf["jobs"]["egress-modes"]["steps"][0]["run"]
-        for event_name, requested, want_matrix, want_delta in (
-            ("pull_request", "", '[""]', "true"),
-            ("workflow_dispatch", "default,all", '[""]', "true"),
-            ("workflow_dispatch", "default,credential-bound", '[""]', "false"),
-            ("workflow_dispatch", "all", '["all"]', "false"),
-            ("workflow_dispatch", "credential-bound,all", '["credential-bound"]', "true"),
-            ("workflow_dispatch", "all,default,credential-bound,all", '[""]', "true"),
-            ("workflow_dispatch", "default", '[""]', "false"),
-            ("workflow_dispatch", "credential-bound", '["credential-bound"]', "false"),
-        ):
-            with self.subTest(event_name=event_name, requested=requested):
-                gh_out = os.path.join(self.tmp, "gh_output")
-                open(gh_out, "w").close()
-                env = dict(os.environ, EVENT_NAME=event_name, REQUESTED=requested, GITHUB_OUTPUT=gh_out)
-                proc = subprocess.run([BASH, "-c", resolve], cwd=REPO, env=env, capture_output=True, text=True)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                with open(gh_out) as fh:
-                    kv = dict(line.strip().split("=", 1) for line in fh if "=" in line)
-                self.assertEqual(kv["matrix"], want_matrix)
-                self.assertEqual(kv["run_all_delta"], want_delta)
-
+        self.assertNotIn("egress-modes", wf["jobs"])
+        self.assertNotIn("egress_modes", wf[True]["workflow_dispatch"]["inputs"])
         caller_job = wf["jobs"]["integration"]
         self.assertEqual(caller_job.get("uses"), "./.github/workflows/fast-sandbox-e2e.yml")
-        self.assertEqual(
-            caller_job["with"]["run_all_delta"],
-            "${{ needs.egress-modes.outputs.run_all_delta == 'true' }}",
-        )
-        self.assertEqual(
-            caller_job["with"]["egress_interception_mode"],
-            "${{ matrix.egress_interception_mode }}",
-        )
+        self.assertNotIn("strategy", caller_job)
+        self.assertNotIn("egress_interception_mode", caller_job["with"])
+        self.assertNotIn("run_all_delta", caller_job["with"])
         with open(os.path.join(REPO, ".github/workflows/fast-sandbox-e2e.yml")) as handle:
             reusable = yaml.safe_load(handle)
-        steps = reusable["jobs"]["e2e"]["steps"]
-        delta_steps = [s for s in steps if s.get("name") in (
-            "Run all fallback egress verify (OSEP-0023)",
-            "Run all fallback SDK egress e2e (OSEP-0023)",
-        )]
-        self.assertEqual(len(delta_steps), 2)
-        for step in delta_steps:
-            self.assertEqual(
-                step.get("if"),
-                "inputs.run_all_delta && inputs.egress_interception_mode != 'all'",
-            )
-        for step in delta_steps:
-            self.assertIn("EGRESS_INTERCEPTION_MODE=all", step["run"])
-        self.assertIn("verify-egress-mode", delta_steps[0]["run"])
-        unknown = subprocess.run([BASH, "-c", resolve], cwd=REPO,
-                                 env=dict(os.environ, EVENT_NAME="workflow_dispatch", REQUESTED="unknown",
-                                          GITHUB_OUTPUT=os.path.join(self.tmp, "unknown")),
-                                 capture_output=True, text=True)
-        self.assertNotEqual(unknown.returncode, 0)
-        self.assertIn("unknown egress mode", unknown.stdout)
-        sdk_step = next(s for s in delta_steps if "SDK egress" in s["name"])
-        for test_name in (
-            "test_02_sandbox_surface_and_egress_methods",
-            "test_02b_network_policy_port_scoped_contract",
-            "test_02c_network_policy_port_scoped_enforcement",
-        ):
-            self.assertIn(test_name, sdk_step["run"])
+        inputs = reusable[True]["workflow_call"]["inputs"]
+        self.assertNotIn("egress_interception_mode", inputs)
+        self.assertNotIn("run_all_delta", inputs)
+        job = reusable["jobs"]["e2e"]
+        self.assertNotIn("EGRESS_INTERCEPTION_MODE", job["env"])
+        for step in job["steps"]:
+            self.assertNotIn("EGRESS_INTERCEPTION_MODE=all", step.get("run", ""))
+            self.assertNotIn("verify-egress-mode", step.get("run", ""))
 
 
 class SourcingTest(ShellCase):

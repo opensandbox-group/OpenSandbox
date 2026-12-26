@@ -2,7 +2,24 @@
 
 `components/e2b-shim` is the optional component proposed by [OSEP-0027](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0027-optional-e2b-compatibility.md). This README describes the current development scaffold only. It stays out of the docs site until the proof of concept works end to end.
 
-> **Scaffold only.** Gate 0 of OSEP-0027 is pending. The module loads and validates configuration, starts an HTTP server, and answers a liveness check. It does not implement any E2B lifecycle, command, or file operation, and it never calls the native OpenSandbox API or envd. No E2B SDK, envd, or Fast Sandbox combination has been tested. Do not treat this module as a deployment recipe or a compatibility commitment.
+> **Scaffold only.** Gate 0 of OSEP-0027 is pending. The binary loads and validates configuration and serves a liveness check. It registers no E2B routes and makes no calls to OpenSandbox or envd. This scaffold makes no SDK compatibility commitment.
+
+[`pkg/rules`](pkg/rules) handles token derivation, template resolution, metadata encoding, timeouts and create options. [`pkg/native`](pkg/native) implements template-based create, get, delete, endpoint lookup and metadata patch against the [native lifecycle API](../../specs/sandbox-lifecycle.yml). The client retries selected read failures within a fixed attempt limit. It submits each mutation once. A lost response, a `429` on create or a `404` on metadata patch leaves the outcome ambiguous because the server may already have applied the write.
+
+The client honors the caller's context deadline. A positive `ClientConfig.RequestTimeout` overrides the supplied HTTP client's timeout. When both a deadline and a timeout apply, the earlier one wins. With neither set, each create request has 45 seconds and other requests have 15 seconds per attempt. These limits govern HTTP requests. The sandbox lifetime is set separately by `TimeoutSeconds`.
+
+[`pkg/adapter`](pkg/adapter) provides a standalone HTTP handler for one trusted administrative scope. It requires `X-API-KEY` and matches routes only under the configured compatibility prefix. Its constructor reserves the top-level `v1`, `v2` and `sandboxes` paths and requires an expected envd version in `MAJOR.MINOR.PATCH` format, at least `0.1.0`.
+
+- `POST /v2/sandboxes` validates options before allocation. It returns `201` after observing a running sandbox with a finite lifetime, initializing envd, confirming the native state again and opening route admission.
+- If initialization or admission fails, the handler attempts to revoke access and reads native state again before cleanup. It skips deletion if it cannot verify ownership, the template revision or a previously observed creation time. The read and delete are separate operations, so an external writer can still change the sandbox between them. The request log records `admission_revoked` and `native_delete` independently when cleanup runs.
+- `DELETE /sandboxes/{id}` checks ownership and revokes access before requesting deletion. A `204` requires confirmed revocation and either native acceptance or confirmation that the sandbox has terminated or no longer exists. If DELETE returns `404` for a previously live sandbox or loses its reply, the handler checks native state without repeating the mutation. An unresolved outcome returns `503` with `Should-Retry: false`. Physical cleanup can continue asynchronously.
+- A conflicting delete for the same ID on the same handler returns `409`. List, info, connect, pause and timeout changes return `501`.
+
+The caller supplies the native client, envd initializer and admission controller. Its own tests use an in-memory native backend and stand-ins for initialization and admission. Neither subcommand mounts this handler.
+
+[`pkg/envdinit`](pkg/envdinit) is the envd initializer for newly created sandboxes. Through the native endpoint, it sends one `POST /init` with the access token, the template's `default_user` and `envVars`. envd must report the template's `expected_envd_version` in `X-Envd-Version` and the same user in `X-Envd-Defaults`. envd accepts every request until it has a token, so the initializer also requires `GET /metrics` to succeed with the token and to return `401` with a wrong token and without one. It does not retry any request. By default, it connects directly and ignores proxy environment variables. If any step fails, the adapter runs the cleanup described above.
+
+With envd `0.4.0` or later, the pinned SDK names no user unless the caller does. envd would then run commands and file operations as `root`, so every template needs an explicit `default_user`. This is a default, not a restriction: a client with the access token can still name another user, including `root`. The initializer does not check that the user exists in the guest image. If it does not, envd rejects requests that name no user. Sandboxes resumed from a pause need separate handling.
 
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
@@ -35,7 +52,7 @@ make build
 
 ## Configuration file
 
-The file must contain a JSON object. The loader rejects unknown fields, trailing data, and `null` for top-level fields. Secret fields accept references only. The loader decodes file-based secret references even when an environment override is present. Scalar settings are decoded after applying overrides. Decode and secret-resolution errors precede semantic validation errors.
+The file must contain a JSON object. The loader rejects unknown fields, trailing data, and `null` for top-level fields. Field names match exactly, including inside template entries and secret references; a key that differs only in case is an unknown field. Secret fields accept references only. The loader decodes file-based secret references even when an environment override is present. Scalar settings are decoded after applying overrides. Decode and secret-resolution errors precede semantic validation errors.
 
 ```json
 {
@@ -53,8 +70,9 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
       "template_id": "base",
       "aliases": ["base-envd"],
       "native_template_id": "envd-only-base",
-      "revision": "envd-only-base@rev-1",
-      "expected_envd_version": "0.8.0"
+      "revision": "envd-only-base.rev-1",
+      "expected_envd_version": "0.8.0",
+      "default_user": "user"
     }
   ],
   "adapter_api_key": { "env": "MY_ADAPTER_API_KEY" },
@@ -68,18 +86,39 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
 | `listen` | No | `127.0.0.1:8080` | `host:port` with a decimal port `0`–`65535`. The host may contain letters, digits, and `.-_:[]`. An empty host listens on all interfaces. |
 | `compat_prefix` | No | `/compat/e2b` | Absolute path below `/`. One trailing `/` is removed. Disallows queries, fragments, `%`, `\`, whitespace, control characters, and empty, `.` or `..` segments. Must not be `/healthz` or start with `/healthz/`. |
 | `native_api_url` | Yes | — | Hierarchical `http` or `https` URL with a host. A base path such as `/v1` is allowed. An explicit port must be `1`–`65535`. No user info, query, or fragment. The scaffold does not connect to it. |
-| `adapter_id` | Yes | — | Non-empty deployment identity for the future E2B `clientID`. Whitespace and control characters are disallowed. |
+| `adapter_id` | Yes | — | Deployment identity for the future E2B `clientID`, persisted as a native sandbox metadata label value. Must match Fast Sandbox label-value syntax `^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$` (1–63 ASCII characters; no whitespace, control characters, or `@`). |
 | `domain` | No | empty | Bare host name. Disallows `/`, `?`, `#`, `@`, `:`, whitespace, and control characters. |
-| `hmac_key_version` | Yes | — | Non-empty HMAC key configuration label. Whitespace and control characters are disallowed. |
-| `timeout_default_seconds` | No | `300` | Integer. Omitted-timeout create default reserved for later stages. |
-| `timeout_min_seconds` | No | `60` | Integer, at least `1`. |
+| `hmac_key_version` | Yes | — | HMAC key configuration label, persisted as a native sandbox metadata label value. Must match Fast Sandbox label-value syntax `^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$` (1–63 ASCII characters; no whitespace, control characters, or `@`). |
+| `timeout_default_seconds` | No | `300` | Integer. Omitted-timeout default for create and connect policy evaluation. |
+| `timeout_min_seconds` | No | `60` | Integer, at least `60`, the OSEP-0027 initial-profile create minimum. The native create API also requires at least 60 seconds. |
 | `timeout_max_seconds` | Yes | — | Integer. Copy it explicitly from the native deployment; the scaffold does not verify it against the native server. |
 | `templates` | No | `[]` | See below. An empty list means no template is available. |
 | `adapter_api_key`, `native_api_key`, `hmac_key` | Yes | — | Secret reference: exactly one of `{"env": "NAME"}` or `{"file": "/path"}`. |
 
-Timeouts must be integer seconds and satisfy `timeout_min_seconds` ≤ `timeout_default_seconds` ≤ `timeout_max_seconds`. Each value must fit in a Go `time.Duration` after conversion to nanoseconds (at most `9223372036` seconds). The scaffold does not apply any request-level timeout rule.
+Timeouts must be integer seconds and satisfy `timeout_min_seconds` ≤ `timeout_default_seconds` ≤ `timeout_max_seconds`. Each value must fit in a Go `time.Duration` after conversion to nanoseconds (at most `9223372036` seconds). Request-level timeout evaluation is implemented as pure functions in `pkg/rules` and is not yet wired to HTTP endpoints.
 
-Each element of `templates` must be an object with a non-empty `template_id`, `native_template_id`, `revision`, and `expected_envd_version`. Omitting `aliases` or setting it to `null` means an empty list. Each alias must be non-empty. Whitespace and control characters are disallowed in the four required fields and in aliases. Template IDs and aliases share one selector namespace and must be unique across all mappings. Each `revision` must also be unique. The scaffold stores mappings only; it does not check template readiness.
+Each element of `templates` must be an object with a non-empty `template_id`, `native_template_id`, `revision`, `expected_envd_version`, and `default_user`. `revision` is persisted as a native sandbox metadata label value and must match Fast Sandbox label-value syntax `^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$` (1–63 ASCII characters; `@` is disallowed). Omitting `aliases` or setting it to `null` means an empty list, and each alias must be non-empty. Whitespace and control characters are disallowed in the five required fields and in aliases. Template IDs and aliases share one selector namespace and must be unique across all mappings, and each `revision` must be unique. Three optional per-template fields are also supported (explicit JSON `null` is rejected on all three): `ready` (boolean, default `true`; `false` blocks new creates while keeping `revision` lookup available for existing owned instances), `profile_compatible` (boolean, default `true`; `false` blocks new creates for incompatible mappings), and `timeout_max_seconds` (integer tightening the per-template ceiling within `timeout_min_seconds`..`timeout_max_seconds`). The configuration loader does not query native template readiness over the network.
+
+## Gate 1a Create Options Inventory
+
+`pkg/rules.ValidateCreateRequest` evaluates every field of the pinned `e2b==2.62.1` `NewSandboxV2` and legacy `NewSandbox` models before any allocation or side effect:
+
+| Field | Gate 1a disposition | Rationale & validation rule |
+|---|---|---|
+| `templateID` | Accept | Required non-empty JSON string; resolved against approved, ready, profile-compatible `templates` (`template_id` or `aliases`) and recorded by canonical `revision`. |
+| `timeout` | Accept | Optional JSON integer seconds (`timeout_default_seconds` = `300` when omitted); must satisfy `timeout_min_seconds`..effective template/profile max without clamping or rounding; `null`, booleans, floats (including `60.0`), scientific notation, strings, and overflow are rejected. |
+| `metadata` | Accept | Optional `map[string]string` (`{}` or omitted accepted; `null`, non-object, duplicate keys, or non-string values rejected); keys must be 1–63 character Fast Sandbox DNS labels (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`) outside reserved `opensandbox.io/` and `e2b-shim-` prefixes, and values must be 1–63 character label values (`^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$`). |
+| `envVars` | Accept | Optional `map[string]string` (`{}` or omitted accepted; `null`, non-object, duplicate keys, or non-string values rejected); keys must be non-empty without `=` or NUL bytes, and values must contain no NUL bytes. `pkg/envdinit` sends them in the private envd `POST /init` rather than as native template-mode `env` overrides. Not yet accepted on Fast Sandbox (E10). |
+| `autoPause` | Accept default only | Omitted or `false` accepted; `true` rejected (`ErrUnsupportedOption`) because automatic pause on timeout is excluded from Gate 1a; `null` or non-boolean rejected. |
+| `autoPauseMemory` | Reject | Omitted only; any explicit value (`true`, `false`, `null`, etc.) rejected (`ErrUnsupportedOption`) because auto-pause snapshot modes are excluded. |
+| `autoResume` | Reject | Omitted only; any explicit value rejected (`ErrUnsupportedOption`) because automatic resume is excluded. |
+| `secure` | Accept default only | Legacy `NewSandbox` field; omitted or `true` accepted because envd communication is always authenticated; `false` rejected (`ErrUnsupportedOption`); `null` or non-boolean rejected. |
+| `allow_internet_access` | Accept default only | Omitted or `true` accepted; `false` rejected (`ErrUnsupportedOption`) rather than ignoring requested internet egress denial; `null` or non-boolean rejected. |
+| `network` | Reject | Omitted only; any explicit value rejected (`ErrUnsupportedOption`) rather than ignoring per-sandbox network policy rules. |
+| `mcp` | Reject | Omitted only; any explicit value rejected (`ErrUnsupportedOption`) because E2B MCP server configuration is unsupported. |
+| `iam` | Reject | Omitted only; any explicit value rejected (`ErrUnsupportedOption`) because E2B workload identity is unsupported. |
+| `volumeMounts` | Reject | Omitted only; any explicit value rejected (`ErrUnsupportedOption`) because E2B volume mounts are unsupported and rejected in native template mode. |
+| Unknown fields | Reject | Any unrecognized field (`ErrUnknownField`), duplicate JSON key (`ErrDuplicateField`), non-object body, or trailing token is rejected before side effects. |
 
 ## Environment variables
 
@@ -108,11 +147,12 @@ Precedence, highest first: `--listen` flag, environment variable, configuration 
 - A secret comes from one source. Setting both `E2B_SHIM_X` and `E2B_SHIM_X_FILE` for the same secret is an error.
 - Missing, empty, or unreadable secrets are errors.
 - For file sources, one trailing `\n` or `\r\n` is removed. No other trimming is applied. Environment values are used as is.
+- The standalone handler constructor (`adapter.New`) rejects `adapter_api_key` values with control characters or leading or trailing ASCII spaces. Spaces inside the key are significant.
 - Loaded secrets are redacted in every formatted, JSON, and log output of the configuration.
 
 ## Limitations
 
-- No E2B API, command, or file operation is implemented. The pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, and Fast Sandbox backends are not tested.
+- The binary exposes no E2B routes. The handler and initializer tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.

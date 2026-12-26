@@ -22,7 +22,10 @@ from datetime import datetime, timedelta
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
@@ -110,7 +113,7 @@ class SandboxesAdapterSync(SandboxesSync):
             base_url=self.connection_config.get_base_url(),
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(
                 self.connection_config,
                 self.connection_config.get_base_url(),
@@ -118,6 +121,10 @@ class SandboxesAdapterSync(SandboxesSync):
             ),
         )
         self._client.set_httpx_client(self._httpx_client)
+
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
 
     def _get_client(self):
         return self._client
@@ -189,6 +196,8 @@ class SandboxesAdapterSync(SandboxesSync):
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
     ) -> SandboxCreateResponse:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import post_sandboxes
@@ -203,6 +212,8 @@ class SandboxesAdapterSync(SandboxesSync):
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                env=env,
+                volumes=volumes,
             )
             response_obj = post_sandboxes.sync_detailed(
                 client=self._get_client(), body=create_request
@@ -397,14 +408,17 @@ class SandboxesAdapterSync(SandboxesSync):
             logger.warning(f"Failed to pause sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (
                 post_sandboxes_sandbox_id_resume,
             )
 
             response_obj = post_sandboxes_sandbox_id_resume.sync_detailed(
-                client=self._get_client(), sandbox_id=sandbox_id
+                client=self._get_client(), sandbox_id=sandbox_id,
+                body=SandboxModelConverter.to_api_resume_request(timeout),
             )
             handle_api_error(response_obj, f"Resume sandbox {sandbox_id}")
         except Exception as e:

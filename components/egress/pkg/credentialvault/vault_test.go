@@ -25,10 +25,13 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
-	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
 type countingCredentialSource struct {
@@ -378,6 +381,117 @@ func TestCredentialVaultKeepsCompatibilityDefaultsWhenScopedMatchEnforcementIsOf
 	require.Equal(t, []string{"/*"}, state.Bindings[0].Match.Paths)
 }
 
+type scopeWarningLogger struct {
+	slogger.Logger
+	warnings []string
+}
+
+func (l *scopeWarningLogger) Warnf(format string, args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func setupScopeWarningTest(t *testing.T) (*Store, *policy.NetworkPolicy, *scopeWarningLogger) {
+	t.Helper()
+	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "false")
+	logger := &scopeWarningLogger{Logger: log.Logger}
+	log.Logger = logger
+	t.Cleanup(func() { log.Logger = logger.Logger })
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	return NewSubjectStore(), pol, logger
+}
+
+func TestCredentialVaultScopeWarnings(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := testCredentialVaultRequest()
+	req.Bindings[0].Match.Methods = nil
+	_, err := store.Create(req, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], "implicit methods=1, implicit paths=0, explicit /*=0")
+
+	// A patch checks only submitted bindings, including both add and replace.
+	replacement := testCredentialVaultRequest().Bindings[0]
+	replacement.Match.Paths = []string{}
+	added := testCredentialVaultRequest().Bindings[0]
+	added.Name = "other-binding"
+	added.Match.Methods = []string{"POST"}
+	added.Match.Paths = []string{"/private/*", " /* "}
+	patch := MutationRequest{Bindings: &BindingMutationSet{Add: []Binding{added}, Replace: []Binding{replacement}}}
+	_, err = store.Patch(patch, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 2)
+	require.Contains(t, logger.warnings[1], "implicit methods=0, implicit paths=1, explicit /*=1")
+	for _, warning := range logger.warnings {
+		require.Contains(t, warning, constants.EnvCredentialVaultRequireScopedMatch)
+		for _, private := range []string{"gitlab", "other-binding", "code.example.com", "/private/", "/api/v8/", "secret-token"} {
+			require.NotContains(t, warning, private)
+		}
+	}
+
+	_, err = store.Patch(patch, pol)
+	require.Error(t, err, "duplicate add")
+	_, err = store.Patch(MutationRequest{Credentials: &CredentialMutationSet{Replace: req.Credentials}}, pol)
+	require.NoError(t, err)
+	_, _, err = store.Replace(ReplaceRequest{CreateRequest: testCredentialVaultRequest()}, pol)
+	require.NoError(t, err)
+	require.NoError(t, store.Reload(4, req, pol))
+	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "true")
+	_, err = NewSubjectStore().Create(req, pol)
+	require.ErrorContains(t, err, "match.methods must be explicit")
+	require.Len(t, logger.warnings, 2)
+}
+
+func TestCredentialVaultScopeWarningsOnReplace(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := ReplaceRequest{CreateRequest: testCredentialVaultRequest()}
+	req.Bindings[0].Match.Paths = []string{"/*"}
+	_, _, err := store.Replace(req, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], "explicit /*=1")
+
+	candidate, err := store.PrepareReplace(req, pol)
+	require.NoError(t, err)
+	// Counts must reflect the prepared input even if the caller reuses its request.
+	req.Bindings[0].Match.Paths[0] = "/v1/*"
+	_, err = candidate.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	_, err = store.CommitCandidate(candidate)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 2)
+	require.Equal(t, logger.warnings[0], logger.warnings[1])
+}
+
+func TestCredentialVaultScopeWarningsOnlyOnCommit(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := testCredentialVaultRequest()
+	req.Bindings[0].Match.Paths = nil
+	create, err := store.PrepareCreate(req, pol)
+	require.NoError(t, err)
+	_, err = create.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, logger.warnings)
+	_, err = store.CommitCandidate(create)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+
+	patch, err := store.PreparePatch(MutationRequest{Bindings: &BindingMutationSet{Replace: req.Bindings}}, pol)
+	require.NoError(t, err)
+	_, err = patch.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	replace, err := store.PrepareReplace(ReplaceRequest{CreateRequest: req}, pol)
+	require.NoError(t, err)
+	_, err = replace.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	_, err = store.CommitCandidate(patch)
+	require.NoError(t, err)
+	_, err = store.CommitCandidate(replace)
+	require.ErrorIs(t, err, ErrStaleCandidate)
+	require.Len(t, logger.warnings, 2)
+}
+
 func TestCredentialVaultDefaultAllowRespectsExplicitDenyRule(t *testing.T) {
 	store := NewStore(nil, func() bool { return true })
 	pol := testCredentialPolicy(t, `{"defaultAction":"allow","egress":[{"action":"deny","target":"code.example.com"}]}`)
@@ -639,7 +753,7 @@ func testExchangePolicy(t *testing.T) *policy.NetworkPolicy {
 
 func testResolverReadyStore() *Store {
 	store := NewStore(nil, func() bool { return true })
-	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
+	store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true, SigningKeyReady: true})
 	return store
 }
 
@@ -858,7 +972,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		for _, timeout := range []string{"5", "", "invalid", "not injected"} {
 			t.Run(operation+"/timeout="+timeout, func(t *testing.T) {
 				t.Setenv(constants.EnvCredentialResolverTimeout, timeout)
-				store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+				store := NewLiveStore(nil, func() bool { return true }, passthrough.Config{})
 				config, configErr := ResolverConfigFromEnv()
 				if timeout == "invalid" {
 					require.Error(t, configErr)
@@ -912,7 +1026,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		}
 	}
 	t.Run("static passthrough conflict", func(t *testing.T) {
-		config, err := mitmpassthrough.Parse(`["api.internal.example.com"]`, true)
+		config, err := passthrough.Parse(`["api.internal.example.com"]`, true)
 		require.NoError(t, err)
 		store := NewLiveStore(nil, func() bool { return true }, config)
 		store.SetResolverConfig(ResolverConfig{TimeoutConfigured: true})
@@ -924,7 +1038,7 @@ func TestCredentialVaultLiveRevisionRuntimeExchangeAdmission(t *testing.T) {
 		require.ErrorIs(t, err, ErrNotFound)
 	})
 	t.Run("inline without resolver", func(t *testing.T) {
-		store := NewLiveStore(nil, func() bool { return true }, mitmpassthrough.Config{})
+		store := NewLiveStore(nil, func() bool { return true }, passthrough.Config{})
 		pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
 		_, err := store.Create(testCredentialVaultRequest(), pol)
 		require.NoError(t, err)
@@ -1279,6 +1393,42 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 			want: "credential name cannot contain control characters",
 		},
 		{
+			name: "credential name slash",
+			req: CreateRequest{
+				Credentials: []Credential{{Name: "org/token", Source: validCred.Source}},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: validBinding.Match,
+					Auth:  Auth{Type: "bearer", Credential: "org/token"},
+				}},
+			},
+			want: "credential name cannot contain '/'",
+		},
+		{
+			name: "binding name slash",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "org/api",
+					Match: validBinding.Match,
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "binding name cannot contain '/'",
+		},
+		{
+			name: "binding host invalid punycode",
+			req: CreateRequest{
+				Credentials: []Credential{validCred},
+				Bindings: []Binding{{
+					Name:  "api",
+					Match: Match{Hosts: []string{"xn--.example.com"}},
+					Auth:  validBinding.Auth,
+				}},
+			},
+			want: "must be an FQDN",
+		},
+		{
 			name: "match method control char",
 			req: CreateRequest{
 				Credentials: []Credential{validCred},
@@ -1311,5 +1461,139 @@ func TestCreateRejectsControlCharactersInNamesAndMatchFields(t *testing.T) {
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.want)
 		})
+	}
+}
+
+func TestCredentialVaultDefenseInDepthControlsAndDeadCombinations(t *testing.T) {
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"}]}`)
+
+	// 1. Inline values reject all HTTP header CTLs (including BEL, ESC, DEL, CR, LF, NUL).
+	for _, badValue := range []string{"sec\x00ret", "sec\rret", "sec\nret", "sec\x07ret", "sec\x1bret", "sec\x7fret"} {
+		store := NewStore(nil, func() bool { return true })
+		_, err := store.Create(CreateRequest{
+			Credentials: []Credential{{Name: "tok", Source: mustMarshal(map[string]string{"type": "inline", "value": badValue})}},
+		}, pol)
+		require.ErrorContains(t, err, "invalid control characters")
+	}
+
+	// 2. Static header injections expand URL/form/JSON redaction variants just like substitutions and exchange headers.
+	store := NewStore(nil, func() bool { return true })
+	secret := `tok "a"&b+c`
+	_, err := store.Create(CreateRequest{
+		Credentials: []Credential{{Name: "tok", Source: mustMarshal(map[string]string{"type": "inline", "value": secret})}},
+		Bindings: []Binding{{
+			Name:  "api",
+			Match: Match{Hosts: []string{"api.example.com"}},
+			Auth:  Auth{Type: "apiKey", Name: "X-API-Key", Credential: "tok"},
+		}},
+	}, pol)
+	require.NoError(t, err)
+	snapshot, _, _, err := store.ActiveSnapshotIfChanged(context.Background(), "")
+	require.NoError(t, err)
+	for _, variant := range substitutionRedactionVariants(secret) {
+		require.Contains(t, snapshot.Redactions, variant)
+	}
+
+	// 3. Exchange bindings reject explicit http scheme (runtime requires TLS SNI proof).
+	store = testResolverReadyStore()
+	_, err = store.Create(CreateRequest{
+		Credentials: []Credential{testExchangeCredential("spi-signer")},
+		Bindings: []Binding{{
+			Name:  "http-exchange",
+			Match: Match{Hosts: []string{"api.example.com"}, Schemes: []string{"http"}},
+			Auth:  Auth{Credential: "spi-signer"},
+		}},
+	}, pol)
+	require.ErrorContains(t, err, "only supports https scheme")
+
+	// 4. Overlapping bodyDigest="sha256" exchange binding and static "body" substitution binding are rejected.
+	store = testResolverReadyStore()
+	_, err = store.Create(CreateRequest{
+		Credentials: []Credential{
+			testExchangeCredential("spi-signer"),
+			{Name: "body-tok", Source: mustMarshal(map[string]string{"type": "inline", "value": "body-secret"})},
+		},
+		Bindings: []Binding{
+			{
+				Name:  "exchange-digest",
+				Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"POST"}, Paths: []string{"/v1/*"}},
+				Auth:  Auth{Credential: "spi-signer", BodyDigest: "sha256"},
+			},
+			{
+				Name:  "body-sub",
+				Match: Match{Hosts: []string{"api.example.com"}, Methods: []string{"POST"}, Paths: []string{"/v1/items"}},
+				Auth: Auth{
+					Type:          "passthrough",
+					Substitutions: []Substitution{{Credential: "body-tok", Placeholder: "__TOK__", In: []string{"body"}}},
+				},
+			},
+		},
+	}, pol)
+	require.ErrorContains(t, err, "combine bodyDigest exchange auth with body substitution")
+}
+
+func TestCreateNormalizesIDNABindingHostsAgainstUnicodePolicy(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"deny",
+		"egress":[
+			{"action":"allow","target":"bücher.example"},
+			{"action":"allow","target":"*.例子.测试"},
+			{"action":"allow","target":"İ.example.com"},
+			{"action":"allow","target":"FAẞ.de"}
+		]
+	}`)
+	require.NoError(t, err)
+
+	state, err := store.Create(CreateRequest{
+		Credentials: []Credential{{
+			Name:   "tok",
+			Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-val"}),
+		}},
+		Bindings: []Binding{{
+			Name:  "intl",
+			Match: Match{Hosts: []string{"BÜCHER.example.", "*.例子.测试", "İ.example.com", "FAẞ.de"}},
+			Auth:  Auth{Type: "bearer", Credential: "tok"},
+		}},
+	}, pol)
+	require.NoError(t, err)
+	require.Len(t, state.Bindings, 1)
+	require.Equal(t, []string{
+		"xn--bcher-kva.example",
+		"*.xn--fsqu00a.xn--0zwm56d",
+		"xn--i-9bb.example.com",
+		"fass.de",
+	}, state.Bindings[0].Match.Hosts)
+}
+
+func TestCreateRejectsUTS46CaseFoldedIDNAHostDeniedByPolicy(t *testing.T) {
+	store := NewStore(nil, nil)
+
+	// Under UTS #46, 'İ' (U+0130) maps to 'i' + U+0307 -> xn--i-9bb, NOT ASCII 'i'.
+	// Pre-lowercasing UTF-8 before ToASCII would mis-map "İ.example.com" to
+	// "i.example.com" and bypass the deny rule under defaultAction=allow.
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"İ.example.com"},
+			{"action":"deny","target":"*.FAẞ.de"}
+		]
+	}`)
+	require.NoError(t, err)
+
+	for _, deniedHost := range []string{"İ.example.com", "*.FAẞ.de", "XN--.EXAMPLE.COM"} {
+		_, err := store.Create(CreateRequest{
+			Credentials: []Credential{{
+				Name:   "tok",
+				Source: mustMarshal(map[string]string{"type": "inline", "value": "secret-val"}),
+			}},
+			Bindings: []Binding{{
+				Name:  "denied",
+				Match: Match{Hosts: []string{deniedHost}},
+				Auth:  Auth{Type: "bearer", Credential: "tok"},
+			}},
+		}, pol)
+		require.Error(t, err, "host %q must be rejected", deniedHost)
 	}
 }

@@ -31,14 +31,17 @@ controller:
   # -- Number of controller replicas
   replicaCount: 1
 
-  # -- Resource requests and limits for the controller
+  # -- Pod termination grace period in seconds. Null keeps the Kubernetes default; zero is honored.
+  terminationGracePeriodSeconds: 30
+
+  # -- Resource requests and limits for the controller (1:2 overcommit ratio)
   resources:
     limits:
-      cpu: 500m
-      memory: 128Mi
+      cpu: "1"
+      memory: 1Gi
     requests:
-      cpu: 10m
-      memory: 64Mi
+      cpu: 500m
+      memory: 512Mi
 
   # -- Log level for zap logger (debug, info, error)
   logLevel: info
@@ -95,8 +98,8 @@ controller:
   # -- Pause/Resume snapshot configuration
   snapshot:
     # -- Image used for commit operations.
-    # DockerHub: opensandbox/image-committer:release-1.3.1-rc.4
-    imageCommitterImage: "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.1-rc.4"
+    # DockerHub: opensandbox/image-committer:release-1.3.2-rc.2
+    imageCommitterImage: "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.2-rc.2"
     # -- PodTemplateSpec overlay for image-committer commit Job Pods.
     imageCommitterPodTemplate: {}
     # -- Containerd socket path of host. Defaults to empty so the controller uses its built-in default (/var/run/containerd/containerd.sock) without passing the `--containerd-socket-path` flag.

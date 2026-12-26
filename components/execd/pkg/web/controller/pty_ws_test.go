@@ -1020,3 +1020,20 @@ func TestPTYWS_RESTDeleteSession(t *testing.T) {
 	_ = resp2.Body.Close()
 	require.Equal(t, http.StatusNotFound, resp2.StatusCode)
 }
+
+func TestPTYWS_HolderClosesConnWhenClientLeaves(t *testing.T) {
+	requireBash(t)
+	srv := newPTYTestServer(t)
+	defer srv.Close()
+
+	id := ptyCreateSession(t, srv)
+	conn := wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "")
+	ptyWaitFrame(t, conn, "connected", 10*time.Second)
+
+	// Half-close so the handler sees EOF and returns; the server must then close its end.
+	netConn := conn.NetConn()
+	require.NoError(t, netConn.(*net.TCPConn).CloseWrite())
+	_ = netConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.Copy(io.Discard, netConn)
+	require.NoError(t, err, "server did not close the holder connection")
+}

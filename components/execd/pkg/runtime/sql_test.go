@@ -213,3 +213,79 @@ func TestExecuteUpdateSQLQuery_Success(t *testing.T) {
 	require.Len(t, qr.Rows[0], 1, "unexpected row entry length")
 	require.Equal(t, float64(3), qr.Rows[0][0])
 }
+
+func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
+	tests := []struct {
+		code        string
+		wantColumns []string
+	}{
+		{code: "SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "-- report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/*+ report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nWITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "WITH/* report */ u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "\v/* report */ \f-- daily\r\n# report\nshow tables", wantColumns: []string{"name"}},
+		{code: "SELECT/* report */ name FROM users", wantColumns: []string{"name"}},
+		{code: "SHOW/* report */ TABLES", wantColumns: []string{"name"}},
+		{code: "\vSELECT\f name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH/* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "SHOW TABLES", wantColumns: []string{"name"}},
+		{code: "describe users", wantColumns: []string{"name"}},
+		{code: "DESC users", wantColumns: []string{"name"}},
+		{code: "EXPLAIN SELECT * FROM users", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "TABLE users", wantColumns: []string{"name"}},
+		{code: "VALUES ROW(1)", wantColumns: []string{"name"}},
+		{code: "UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			c := NewController("", "")
+			c.db = newStubDB(t, &stubDriver{
+				columns:          []string{"name"},
+				rows:             [][]driver.Value{{"alice"}},
+				execRowsAffected: 1,
+			})
+
+			var gotResult map[string]any
+			req := &ExecuteCodeRequest{
+				Code: tt.code,
+				Hooks: ExecuteResultHook{
+					OnExecuteInit: func(string) {},
+					OnExecuteResult: func(result map[string]any, _ int) {
+						gotResult = result
+					},
+					OnExecuteError: func(err *execute.ErrorOutput) {
+						t.Fatalf("unexpected error: %+v", err)
+					},
+					OnExecuteComplete: func(time.Duration) {},
+				},
+			}
+
+			require.NoError(t, c.runSQL(context.Background(), req))
+
+			var qr QueryResult
+			require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
+			require.Equal(t, tt.wantColumns, qr.Columns)
+			if tt.wantColumns[0] == "name" {
+				require.Equal(t, [][]any{{"alice"}}, qr.Rows)
+			} else {
+				require.Equal(t, [][]any{{float64(1)}}, qr.Rows)
+			}
+		})
+	}
+}
+
+func TestReturnsRowsMySQLWhitespaceAndExecutableComments(t *testing.T) {
+	// The dispatcher does not evaluate version-dependent executable comments.
+	require.False(t, returnsRows("/*!40101 SELECT name FROM users */"))
+	require.False(t, returnsRows("\u00a0SELECT name FROM users"))
+	require.False(t, returnsRows("SELECT\u2028name FROM users"))
+}

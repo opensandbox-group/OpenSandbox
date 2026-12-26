@@ -243,14 +243,22 @@ class K8sClient:
         name: str,
         *,
         use_cache: bool = True,
+        allow_informer_start: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
         Tries the informer cache first when available and synced, unless
-        ``use_cache`` is False. Returns None on 404.
+        ``use_cache`` is False. When ``allow_informer_start`` is False, only an
+        already-running informer is consulted so unauthenticated paths (such as
+        JWKS lookups) never lazily spawn background informer threads/watches.
+        Returns None on 404.
         """
         if use_cache:
-            informer = self._get_informer(group, version, plural, namespace)
+            informer = (
+                self._get_informer(group, version, plural, namespace)
+                if allow_informer_start
+                else self._lookup_informer(group, version, plural, namespace)
+            )
             if informer:
                 cached = informer.get_if_synced(name)
                 if cached is not None:
@@ -462,18 +470,29 @@ class K8sClient:
         self,
         namespace: str,
         name: str,
-    ) -> None:
-        """Delete a PersistentVolumeClaim by name. 404 is swallowed."""
+        uid: Optional[str] = None,
+    ) -> bool:
+        """Delete a PersistentVolumeClaim by name.
+
+        Return True when the delete was accepted and False when the claim was
+        already gone (404). If ``uid`` is set, the API server rejects the
+        delete with 409 when the claim has a different UID.
+        """
         if self._write_limiter:
             self._write_limiter.acquire()
+        kwargs: Dict[str, Any] = {}
+        if uid:
+            kwargs["body"] = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
         try:
             self.get_core_v1_api().delete_namespaced_persistent_volume_claim(
                 name=name,
                 namespace=namespace,
+                **kwargs,
             )
+            return True
         except ApiException as e:
             if e.status == 404:
-                return
+                return False
             raise
 
     def patch_pvc(
@@ -521,6 +540,20 @@ class K8sClient:
             namespace=namespace,
             body=body,
         )
+
+    def delete_secret(self, namespace: str, name: str) -> None:
+        """Delete a namespaced Secret, ignoring 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        try:
+            self.get_core_v1_api().delete_namespaced_secret(
+                name=name,
+                namespace=namespace,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
 
 
     def patch_pod_labels(

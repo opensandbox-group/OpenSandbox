@@ -181,6 +181,60 @@ func TestSamplerDiscardsRoundsAcrossBindingChangesAndRecovers(t *testing.T) {
 	require.False(t, recovered.Timestamp.Before(failed.Timestamp))
 }
 
+func TestSamplerTriggerSampleWakesNewAllocationWithoutCancellingRenewal(t *testing.T) {
+	first := &binding.RuntimeBinding{SandboxID: "first", Generation: 1}
+	next := &binding.RuntimeBinding{SandboxID: "next", Generation: 1}
+	previous := binding.Apply(first)
+	t.Cleanup(func() { binding.Apply(previous) })
+
+	synctest.Test(t, func(t *testing.T) {
+		var s sampler
+		var aborted atomic.Int32
+		windows := make(chan time.Duration, 2)
+		ctx, cancel := context.WithCancel(t.Context())
+		done := s.start(ctx, func(ctx context.Context, window time.Duration) (Snapshot, cpuThrottlingReadings) {
+			windows <- window
+			timer := time.NewTimer(window)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				aborted.Add(1)
+				return Snapshot{CPUCount: 99}, cpuThrottlingReadings{}
+			case <-timer.C:
+				return Snapshot{CPUCount: 2}, cpuThrottlingReadings{}
+			}
+		}, sampleInterval)
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		require.Equal(t, initialSampleInterval, awaitSampleEvent(t, windows))
+		require.Equal(t, sampleInterval, awaitSampleEvent(t, windows))
+		synctest.Wait()
+
+		// A same-sandbox renewal keeps the allocation, so TriggerSample must not cancel the active round.
+		binding.ApplyPreservingRuntime(&binding.RuntimeBinding{SandboxID: "first", Generation: 2})
+		s.triggerSample()
+		synctest.Wait()
+		require.Zero(t, aborted.Load())
+
+		// A new allocation wakes the sampler asynchronously without calling waitForSnapshot.
+		binding.Apply(next)
+		start := time.Now()
+		s.triggerSample()
+		require.Equal(t, initialSampleInterval, awaitSampleEvent(t, windows))
+		require.Equal(t, int32(1), aborted.Load())
+		time.Sleep(initialSampleInterval)
+		synctest.Wait()
+		snapshot, ok := s.latest()
+		require.True(t, ok)
+		require.Same(t, next, snapshot.Binding)
+		require.Equal(t, 2.0, snapshot.CPUCount)
+		require.GreaterOrEqual(t, time.Since(start), initialSampleInterval)
+	})
+}
+
 func TestSamplerPrimesNewAllocationDuringPreviousCPUWindow(t *testing.T) {
 	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "first"})
 	t.Cleanup(func() { binding.Apply(previous) })
@@ -225,6 +279,28 @@ func TestSamplerPrimesNewAllocationDuringPreviousCPUWindow(t *testing.T) {
 		require.Same(t, next, snapshot.Binding)
 		require.Equal(t, 2.0, snapshot.CPUCount)
 	})
+}
+
+type pressureBackend struct {
+	hostBackend
+	reads int
+}
+
+func (b *pressureBackend) pressure() Pressure {
+	b.reads++
+	return Pressure{CPUSomeAvg10: new(12.0)}
+}
+
+func TestSampleBackendSkipsPressureAfterBindingAndRollback(t *testing.T) {
+	source := &pressureBackend{}
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "pooled"})
+	defer binding.Apply(previous)
+	sample, _ := sampleBackend(t.Context(), time.Millisecond, source)
+	require.Empty(t, sample.Pressure)
+	binding.Apply(nil)
+	sample, _ = sampleBackend(t.Context(), time.Millisecond, source)
+	require.Empty(t, sample.Pressure)
+	require.Zero(t, source.reads)
 }
 
 func TestThrottlingBaselinesTrackCountersIndependently(t *testing.T) {

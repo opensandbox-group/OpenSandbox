@@ -32,6 +32,7 @@ const (
 	StateRunning    SandboxState = "Running"
 	StatePausing    SandboxState = "Pausing"
 	StatePaused     SandboxState = "Paused"
+	StateResuming   SandboxState = "Resuming"
 	StateStopping   SandboxState = "Stopping"
 	StateTerminated SandboxState = "Terminated"
 	StateFailed     SandboxState = "Failed"
@@ -648,11 +649,23 @@ type RenewExpirationResponse struct {
 }
 
 type PolicyStatusResponse struct {
-	Status          string         `json:"status,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	EnforcementMode string         `json:"enforcementMode,omitempty"`
-	Reason          string         `json:"reason,omitempty"`
-	Policy          *NetworkPolicy `json:"policy,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	Mode               string         `json:"mode,omitempty"`
+	EnforcementMode    string         `json:"enforcementMode,omitempty"`
+	Reason             string         `json:"reason,omitempty"`
+	Policy             *NetworkPolicy `json:"policy,omitempty"`
+	DroppedEstablished *int           `json:"droppedEstablished,omitempty"`
+}
+
+// PolicyMutationOptions configures optional parameters for egress policy rule
+// mutations (PATCH and DELETE).
+type PolicyMutationOptions struct {
+	// DropEstablished asks a dns+nft egress sidecar to tear down established
+	// and related flows to destinations removed by the mutation
+	// (query parameter dropEstablished=true). Omitted when false.
+	// Unsupported sidecar configurations return HTTP 501 without changing the
+	// policy; template-backed (Fsb) sandboxes ignore this parameter.
+	DropEstablished bool
 }
 
 type CredentialSourceType string
@@ -909,6 +922,9 @@ type CreateContextRequest struct {
 type RunCodeRequest struct {
 	Context *CodeContext `json:"context,omitempty"`
 	Code    string       `json:"code"`
+	// CancelOnDisconnect cancels the foreground execution when the HTTP/SSE
+	// client disconnects. Default false keeps execution decoupled.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
 }
 
 // Session represents a bash session with a unique identifier.
@@ -930,6 +946,10 @@ type RunCommandRequest struct {
 	Cwd  string   `json:"cwd,omitempty"`
 	// Background runs the command asynchronously when true.
 	Background bool `json:"background,omitempty"`
+	// CancelOnDisconnect cancels a foreground command when the HTTP/SSE client
+	// disconnects. Default false keeps execution decoupled; ignored when
+	// Background is true.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
 	// Timeout is the maximum command duration in milliseconds. Zero omits the
 	// field and the server enforces no timeout (see execd-api.yaml). Note this
 	// differs from the second-based TimeoutSeconds fields elsewhere in the SDK.
@@ -984,7 +1004,10 @@ type FileInfo struct {
 type Permission struct {
 	Owner string `json:"owner,omitempty"`
 	Group string `json:"group,omitempty"`
-	Mode  int    `json:"mode"`
+
+	// Mode is omitted when zero, preserving existing permissions apart from
+	// any effects of changing ownership. Mode 0000 requires a raw API request.
+	Mode int `json:"mode,omitempty"`
 }
 
 // PermissionsRequest maps file paths to their desired permission settings.
@@ -1041,4 +1064,13 @@ type MetricsWithThrottling struct {
 	CPUThrottledUsec         *int64 `json:"cpu_throttled_usec,omitempty"`
 	WorkloadCPUNrThrottled   *int64 `json:"workload_cpu_nr_throttled,omitempty"`
 	WorkloadCPUThrottledUsec *int64 `json:"workload_cpu_throttled_usec,omitempty"`
+}
+
+// MetricsWithPressure extends a resource snapshot with optional kernel avg10
+// stall percentages. A nil field indicates an unavailable reading.
+type MetricsWithPressure struct {
+	MetricsWithThrottling
+	CPUSomePressureAvg10 *float64 `json:"cpu_some_pressure_avg10,omitempty"`
+	MemFullPressureAvg10 *float64 `json:"mem_full_pressure_avg10,omitempty"`
+	IOFullPressureAvg10  *float64 `json:"io_full_pressure_avg10,omitempty"`
 }

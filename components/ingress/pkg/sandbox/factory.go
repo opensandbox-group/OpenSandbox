@@ -36,9 +36,9 @@ func NewProviderFactory(config *rest.Config, resyncPeriod time.Duration) Provide
 func (f *providerFactory) CreateProvider(providerType ProviderType) (Provider, error) {
 	switch providerType {
 	case ProviderTypeBatchSandbox:
-		return NewBatchSandboxProvider(f.config, f.resyncPeriod), nil
+		return NewBatchSandboxProvider(f.config, f.resyncPeriod)
 	case ProviderTypeAgentSandbox:
-		return NewAgentSandboxProvider(f.config, f.resyncPeriod), nil
+		return NewAgentSandboxProvider(f.config, f.resyncPeriod)
 	default:
 		return nil, fmt.Errorf("unsupported provider type: %s", providerType)
 	}

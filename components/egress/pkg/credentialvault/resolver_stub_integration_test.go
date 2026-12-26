@@ -222,10 +222,11 @@ func TestStubIntegrationHTTPS(t *testing.T) {
 	require.Equal(t, origin, stub.endpoint)
 
 	client, err := NewResolverClient(ResolverClientOptions{
-		Endpoint:        stub.endpoint,
-		Timeout:         5 * time.Second,
-		MaxConcurrency:  4,
-		TLSClientConfig: stubResolverTLSConfig(t),
+		Endpoint:           stub.endpoint,
+		Timeout:            5 * time.Second,
+		MaxConcurrency:     4,
+		TLSClientConfig:    stubResolverTLSConfig(t),
+		CredentialProvider: testPoolCredentialProvider(t),
 	})
 	require.NoError(t, err)
 	decision, err := client.Resolve(context.Background(), resolverTestInput())

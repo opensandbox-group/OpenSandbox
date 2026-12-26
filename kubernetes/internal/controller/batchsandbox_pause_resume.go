@@ -306,6 +306,14 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 				result, err := r.handlePause(ctx, bs)
 				return result, true, err
 			}
+			if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed ||
+				bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePending {
+				// spec.pause stays false after a resume, so the resume's own template
+				// rewrite or a renew-only spec change also lands here. A live sandbox
+				// has nothing to resume; the normal flow ACKs the generation.
+				log.Info("Dispatch: sandbox is not paused, skipping resume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
+				return ctrl.Result{}, false, nil
+			}
 			log.Info("Dispatch: handleResume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 			result, err := r.handleResume(ctx, bs)
 			return result, true, err
@@ -451,8 +459,6 @@ func (r *BatchSandboxReconciler) stopTasksBeforePause(ctx context.Context, bs *s
 // 2. Requeue so a subsequent pass can consume the snapshot result
 func (r *BatchSandboxReconciler) handleResume(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-
-	_ = r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionFalse, "", "")
 
 	log.Info("ACK Resuming phase")
 	if err := r.ackPauseWithPhase(ctx, bs, sandboxv1alpha1.BatchSandboxPhaseResuming, ""); err != nil {
@@ -897,23 +903,28 @@ func setContainerEnv(container *corev1.Container, name, value string) {
 }
 
 func (r *BatchSandboxReconciler) ackPauseWithPhase(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, phase sandboxv1alpha1.BatchSandboxPhase, _ string) error {
+	applyAck := func(obj *sandboxv1alpha1.BatchSandbox) {
+		obj.Status.PauseObservedGeneration = obj.Generation
+		obj.Status.Phase = phase
+		if phase == sandboxv1alpha1.BatchSandboxPhaseResuming {
+			// Clear a previous failure atomically with the new resume attempt.
+			setConditionInStatus(&obj.Status, sandboxv1alpha1.BatchSandboxConditionResumeFailed, sandboxv1alpha1.ConditionFalse, "", "")
+		}
+		applyBatchSandboxPhaseConditions(&obj.Status)
+	}
 	var latest *sandboxv1alpha1.BatchSandbox
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		latest = &sandboxv1alpha1.BatchSandbox{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, latest); err != nil {
 			return err
 		}
-		latest.Status.PauseObservedGeneration = latest.Generation
-		latest.Status.Phase = phase
-		applyBatchSandboxPhaseConditions(&latest.Status)
+		applyAck(latest)
 		return r.Status().Update(ctx, latest)
 	}); err != nil {
 		return err
 	}
 	r.StatusRVExpectation.Expect(latest)
-	bs.Status.PauseObservedGeneration = bs.Generation
-	bs.Status.Phase = phase
-	applyBatchSandboxPhaseConditions(&bs.Status)
+	applyAck(bs)
 	return nil
 }
 

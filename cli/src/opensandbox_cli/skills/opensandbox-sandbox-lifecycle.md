@@ -115,6 +115,7 @@ osb sandbox create --image python:3.12 --extension storage.id=abc123 -o json
 osb sandbox create --image python:3.12 --ready-timeout 90s -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
+osb sandbox create --image python:3.12 --secure-access -o json
 osb sandbox create --image python:3.12 --volumes-file volumes.json -o json
 osb sandbox create -f sandbox-request.json -o json
 ```
@@ -131,6 +132,7 @@ Use these options deliberately:
 - `--ready-timeout`: increase this when the image or workload needs more startup time
 - `--skip-health-check`: use only when the user explicitly wants object creation without waiting for readiness; do not use it to mask startup problems
 - `--credential-proxy`: enable Credential Vault transparent proxy support; requires `--network-policy-file`
+- `--secure-access`: enable secured access for sandbox endpoints in on-demand Kubernetes gateway mode; not supported for Fast Sandbox (`--template`), Docker, or `extensions.poolRef`
 - `--template <tpl-id>`: create from a `Succeeded` template; mutually exclusive with `--image` and `--snapshot-id`; requires an explicit `--timeout`
 - `--snapshot-id <snap-id>`: restore a sandbox from a snapshot; mutually exclusive with `--image` and `--template`
 - `--inherit-snapshot-resources`: with `--snapshot-id`, omit the SDK's default limits when the backend supports inheriting the snapshot's resources.
@@ -161,17 +163,21 @@ Create a sandbox from a succeeded template:
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--env`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--metadata`, `--extension`, and `--network-policy-file` may accompany it.
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--credential-proxy`, and `--secure-access` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint.
 
-Snapshots capture a running sandbox's memory and disk state and can back new sandboxes:
+Snapshots capture a sandbox so new sandboxes can be restored from it. What is captured depends on the runtime and `--mode`:
 
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
+
+- `full` (default): the runtime's most complete capture. On fast-sandbox that includes memory and running processes; Docker and Kubernetes capture the filesystem only and do not restore processes.
+- `rootfsOnly` (fast-sandbox only; other runtimes reject it): the writable filesystem only. Restore cold-boots, re-runs the entrypoint, and loses memory and running processes.
 
 Template-based creation requires a Kubernetes-backed fast-sandbox runtime; snapshot flows depend on the runtime supporting checkpoint/restore.
 
@@ -281,6 +287,7 @@ Rules:
 - `create --timeout none` means no automatic expiration; cleanup becomes an explicit `kill` responsibility
 - `create` without `--timeout` does not mean manual cleanup; it uses `defaults.timeout` first and otherwise leaves TTL selection to the SDK/server default
 - `pause` is asynchronous; `Pause request accepted` does not mean the sandbox is already paused
+- Only pass `--timeout 1h` on resume for a Fast Sandbox lifetime. `--resume-timeout` controls the readiness wait.
 - `pause` and `resume` may depend on the underlying runtime; if the runtime does not support them, avoid promising they will work
 - only templates in the `Succeeded` phase can back `sandbox create --template`; poll `template get` while the build is `Pending`/`Building`
 - `sandbox create --template` requires an explicit finite `--timeout`; `--timeout none` is rejected in template mode

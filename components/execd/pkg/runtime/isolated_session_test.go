@@ -815,7 +815,8 @@ func TestRunInIsolatedSession_ReportsFailedScriptWrite(t *testing.T) {
 	defer runner.DeleteIsolatedSession(id)
 
 	// Simulate a shell that no longer reads its stdin (e.g. it was killed):
-	// the script goes to a pipe whose read end is already closed.
+	// sleep takes its place and keeps stdout open, and the script goes to a
+	// pipe whose read end is already closed.
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -827,6 +828,9 @@ func TestRunInIsolatedSession_ReportsFailedScriptWrite(t *testing.T) {
 	s.stdin = pw
 	s.mu.Unlock()
 	defer shellStdin.Close()
+	if _, err := io.WriteString(shellStdin, "exec sleep 30\n"); err != nil {
+		t.Fatal(err)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

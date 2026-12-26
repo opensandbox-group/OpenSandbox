@@ -1,6 +1,6 @@
 {
   "name": "@alibaba-group/opensandbox",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "OpenSandbox TypeScript/JavaScript SDK (sandbox lifecycle + execd APIs)",
   "license": "Apache-2.0",
   "type": "module",
@@ -8,22 +8,52 @@
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.cts",
+        "default": "./dist/cjs/index.cjs"
+      },
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/cjs/index.cjs",
       "default": "./dist/index.js"
     },
     "./internal": {
+      "import": {
+        "types": "./dist/internal.d.ts",
+        "default": "./dist/internal.js"
+      },
+      "require": {
+        "types": "./dist/cjs/internal.d.cts",
+        "default": "./dist/cjs/internal.cjs"
+      },
       "types": "./dist/internal.d.ts",
-      "import": "./dist/internal.js",
-      "require": "./dist/cjs/internal.cjs",
       "default": "./dist/internal.js"
     },
     "./pool-redis": {
+      "import": {
+        "types": "./dist/poolRedis.d.ts",
+        "default": "./dist/poolRedis.js"
+      },
+      "require": {
+        "types": "./dist/cjs/poolRedis.d.cts",
+        "default": "./dist/cjs/poolRedis.cjs"
+      },
       "types": "./dist/poolRedis.d.ts",
-      "import": "./dist/poolRedis.js",
-      "require": "./dist/cjs/poolRedis.cjs",
       "default": "./dist/poolRedis.js"
+    },
+    "./resolver-auth": {
+      "import": {
+        "types": "./dist/resolverAuth.d.ts",
+        "default": "./dist/resolverAuth.js"
+      },
+      "require": {
+        "types": "./dist/cjs/resolverAuth.d.cts",
+        "default": "./dist/cjs/resolverAuth.cjs"
+      },
+      "types": "./dist/resolverAuth.d.ts",
+      "default": "./dist/resolverAuth.js"
     }
   },
   "browser": "./dist/index.js",
@@ -37,8 +67,7 @@
   },
   "homepage": "https://open-sandbox.ai",
   "files": [
-    "dist",
-    "src"
+    "dist"
   ],
   "engines": {
     "node": ">=20"
@@ -54,6 +83,7 @@
   },
   "dependencies": {
     "@opentelemetry/api": "^1.9.0",
+    "jose": "^5.10.0",
     "openapi-fetch": "^0.14.1",
     "undici": "^7.30.1"
   },
@@ -64,6 +94,6 @@
     "openapi-typescript": "^7.13.0",
     "tsup": "^8.5.1",
     "typescript": "^5.7.2",
-    "typescript-eslint": "^8.59.0"
+    "typescript-eslint": "^8.73.0"
   }
 }

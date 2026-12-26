@@ -27,6 +27,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -93,6 +95,15 @@ func (c *Controller) getBashSession(sessionId string) *bashSession {
 			return s
 		}
 	}
+	return nil
+}
+
+func (c *Controller) interruptBashSession(sessionId string) error {
+	session := c.getBashSession(sessionId)
+	if session == nil {
+		return ErrContextNotFound
+	}
+	session.interrupt()
 	return nil
 }
 
@@ -196,27 +207,43 @@ func (s *bashSession) start() error {
 	return nil
 }
 
-func (s *bashSession) trackRunProcess(pid int) {
+// trackRun records a run's termination callback. interrupts is the count the
+// run saw when it started.
+func (s *bashSession) trackRun(cancel func(), interrupts uint64) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.started {
-		// close() ran after this run passed its started check, so nothing
-		// else will stop this process group.
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			log.Warn("bash session: kill process group %d started after close: %v", pid, err)
-		}
-		return
+	if !s.started || s.interrupts != interrupts {
+		return 0, false
 	}
-	if s.runPids == nil {
-		s.runPids = make(map[int]struct{})
+	s.nextRunID++
+	runID := s.nextRunID
+	if s.activeRuns == nil {
+		s.activeRuns = make(map[uint64]func())
 	}
-	s.runPids[pid] = struct{}{}
+	s.activeRuns[runID] = cancel
+	return runID, true
 }
 
-func (s *bashSession) untrackRunProcess(pid int) {
+func (s *bashSession) untrackRun(runID uint64) {
+	if runID == 0 {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.runPids, pid)
+	delete(s.activeRuns, runID)
+}
+
+// snapshotRunCancelsLocked returns the cancellation callbacks of every active
+// run. s.mu must be held.
+func (s *bashSession) snapshotRunCancelsLocked() []func() {
+	if len(s.activeRuns) == 0 {
+		return nil
+	}
+	cancels := make([]func(), 0, len(s.activeRuns))
+	for _, cancel := range s.activeRuns {
+		cancels = append(cancels, cancel)
+	}
+	return cancels
 }
 
 //nolint:gocognit
@@ -239,6 +266,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		cwd = expandedCwd
 	}
 	sessionID := s.config.Session
+	interrupts := s.interrupts
 	s.mu.Unlock()
 
 	startAt := time.Now()
@@ -287,8 +315,10 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stdoutW
 
-	mp, err := launchManaged(cmd)
+	groupTracker := newBashSessionGroupTracker(stdoutR)
+	mp, err := launchManaged(cmd, groupTracker.preReapOption(cmd))
 	if err != nil {
+		groupTracker.close()
 		_ = stdoutR.Close()
 		_ = stdoutW.Close()
 		log.Error("bash session: start %s: %v (command: %q)", shell, err, log.SanitizeCommand(request.Code))
@@ -299,13 +329,84 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// inherited stdout) exit.
 	_ = stdoutW.Close()
 	defer stdoutR.Close()
+	defer groupTracker.close()
 	runPid := cmd.Process.Pid
-	s.trackRunProcess(runPid)
-	defer s.untrackRunProcess(runPid)
 
-	stopGroupKill := killProcessGroupOnDone(ctx, cmd.Process.Pid)
+	var terminated atomic.Bool
+	terminateRun := func() {
+		terminated.Store(true)
+		signaled := false
+		mp.Cancel(func() {
+			signaled = true
+			if err := syscall.Kill(-runPid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				log.Warn("bash session: kill process group %d: %v", runPid, err)
+			}
+		})
+		if !signaled {
+			// The leader was already reaped asynchronously by initReaper, so
+			// the reaper lock can no longer authorize a numeric group kill.
+			groupTracker.killRemaining(runPid)
+		}
+		// A detached descendant in a new session/process group can keep the
+		// write end of stdout open after the shell is killed or already
+		// reaped; expire the read deadline so scanLineFragments cannot block.
+		_ = stdoutR.SetReadDeadline(time.Now())
+	}
+	runID, tracked := s.trackRun(terminateRun, interrupts)
+	if tracked {
+		defer s.untrackRun(runID)
+	} else {
+		// close() or interrupt() ran after this run passed its started check,
+		// so nothing else will stop this process group.
+		terminateRun()
+	}
+
+	stopGroupKill := killProcessGroupOnDone(ctx, terminateRun)
 	defer stopGroupKill()
 
+	envLines, pwdLine, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
+
+	waitErr := mp.Wait()
+	stopGroupKill()
+	s.untrackRun(runID)
+	groupTracker.close()
+
+	interruptedRead := terminated.Load() && errors.Is(scanErr, os.ErrDeadlineExceeded)
+	if scanErr != nil && !interruptedRead {
+		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
+		return fmt.Errorf("read stdout: %w", scanErr)
+	}
+
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		log.Error("bash session: timeout after %s (command: %q)", wait, log.SanitizeCommand(request.Code))
+		return fmt.Errorf("timeout after %s", wait)
+	}
+
+	if exitCode == nil && mp.ExitCode() >= 0 {
+		code := mp.ExitCode()
+		exitCode = &code
+	}
+
+	if !terminated.Load() {
+		updatedEnv := parseExportDump(envLines)
+		s.mu.Lock()
+		if s.started {
+			if len(updatedEnv) > 0 {
+				s.env = updatedEnv
+			}
+			if pwdLine != "" {
+				s.cwd = pwdLine
+			}
+		}
+		s.mu.Unlock()
+	}
+
+	return reportRunResult(request, waitErr, exitCode, startAt)
+}
+
+// scanBashSessionOutput streams user stdout fragments to onStdout while
+// extracting the wrapper script's env dump, working directory, and exit code.
+func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string, *int, error) {
 	var (
 		envLines []string
 		pwdLine  string
@@ -326,8 +427,8 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	}
 
 	emit := func(fragment string) {
-		if request.Hooks.OnExecuteStdout != nil {
-			request.Hooks.OnExecuteStdout(fragment)
+		if onStdout != nil {
+			onStdout(fragment)
 		}
 	}
 
@@ -374,7 +475,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	// line, so it can be split across two pieces. The scanner always passes
 	// another fragment after an unfinished piece, so carry is never left over.
 	var carry string
-	scanErr := scanLineFragments(stdoutR, func(fragment string, complete bool) {
+	scanErr := scanLineFragments(r, func(fragment string, complete bool) {
 		fragment = carry + fragment
 		carry = ""
 		if !complete {
@@ -383,37 +484,12 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		handleFragment(fragment)
 	})
 	if inEnv {
-		flushEnvRecord()
+		// The run was killed before the dump ended. A partial dump must not
+		// replace the session environment.
+		envLines = nil
 	}
 
-	waitErr := mp.Wait()
-
-	if scanErr != nil {
-		log.Error("bash session: read stdout: %v (command: %q)", scanErr, log.SanitizeCommand(request.Code))
-		return fmt.Errorf("read stdout: %w", scanErr)
-	}
-
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		log.Error("bash session: timeout after %s (command: %q)", wait, log.SanitizeCommand(request.Code))
-		return fmt.Errorf("timeout after %s", wait)
-	}
-
-	if exitCode == nil && mp.ExitCode() >= 0 {
-		code := mp.ExitCode()
-		exitCode = &code
-	}
-
-	updatedEnv := parseExportDump(envLines)
-	s.mu.Lock()
-	if len(updatedEnv) > 0 {
-		s.env = updatedEnv
-	}
-	if pwdLine != "" {
-		s.cwd = pwdLine
-	}
-	s.mu.Unlock()
-
-	return reportRunResult(request, waitErr, exitCode, startAt)
+	return envLines, pwdLine, exitCode, scanErr
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
@@ -512,26 +588,34 @@ func reportRunResult(request *ExecuteCodeRequest, waitErr error, exitCode *int, 
 	return nil
 }
 
-// killProcessGroupOnDone kills pid's process group, as close() does, if ctx is
-// done before stop is called. exec.CommandContext only kills the leader, and
-// children holding the output pipe would keep the run blocked until they exit.
-func killProcessGroupOnDone(ctx context.Context, pid int) (stop func()) {
+// killProcessGroupOnDone invokes cancel if ctx is done before stop is called.
+// stop blocks until both the watcher goroutine and any in-flight cancel
+// callback (including mp.Cancel and any post-reap killRemaining scan) finish,
+// so cleanup work cannot outlive the run that owns the process group even when
+// context cancellation races normal command exit.
+func killProcessGroupOnDone(ctx context.Context, cancel func()) (stop func()) {
 	done := make(chan struct{})
+	watcherDone := make(chan struct{})
 	safego.Go(func() {
+		defer close(watcherDone)
 		select {
 		case <-done:
 		case <-ctx.Done():
 			// Re-check done: the run may be returning concurrently, after
-			// which -pid may name a recycled process group.
+			// which the process group may already be reaped.
 			select {
 			case <-done:
 				return
 			default:
 			}
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			cancel()
 		}
 	})
-	return func() { close(done) }
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(done) })
+		<-watcherDone
+	}
 }
 
 func buildWrappedScript(command string, env map[string]string, cwd string) string {
@@ -554,9 +638,11 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	}
 
 	if cwd != "" {
+		// A directory removed since the last run must not leave the command
+		// running in execd's own working directory.
 		b.WriteString("cd ")
 		b.WriteString(shellEscape(cwd))
-		b.WriteString("\n")
+		b.WriteString(" || exit\n")
 	}
 
 	b.WriteString(command)
@@ -746,20 +832,28 @@ func splitEnvPair(kv string) (string, string, bool) {
 	return parts[0], parts[1], true
 }
 
+// interrupt stops every active run and keeps the session, so the next run
+// still sees its environment and working directory.
+func (s *bashSession) interrupt() {
+	s.mu.Lock()
+	s.interrupts++
+	cancels := s.snapshotRunCancelsLocked()
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
 func (s *bashSession) close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	pids := s.runPids
-	s.runPids = nil
+	cancels := s.snapshotRunCancelsLocked()
+	s.activeRuns = nil
 	s.started = false
 	s.env = nil
 	s.cwd = ""
-
-	for pid := range pids {
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			log.Warn("bash session: kill process group %d: %v (process may have already exited)", pid, err)
-		}
+	s.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
 	}
 	return nil
 }

@@ -272,12 +272,17 @@ public sealed class Sandbox : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// Template mode fixes the workload shape on the server: the entrypoint,
-    /// env, resources, volumes, platform and lifecycle hooks of the sandbox
+    /// resources, volumes, platform and lifecycle hooks of the sandbox
     /// come from the template's golden image and cannot be overridden here.
-    /// Only metadata, network policy, extensions and the OSEP-0024 idle policy
+    /// Metadata, network policy, extensions, env and the OSEP-0024 idle policy
     /// (control-plane state, not workload shape) may accompany the template
-    /// id, and the timeout is required. The created sandbox routes egress
-    /// policy operations through the lifecycle control plane.
+    /// id, and the timeout is required. Without env or
+    /// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c>, template creates
+    /// remain compatible with legacy pools. Passing env requires
+    /// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c> on a
+    /// runtime-init-capable pool; env applies only to new standard commands and
+    /// bash/PTY sessions and does not restart the entrypoint. The created sandbox
+    /// routes egress policy operations through the lifecycle control plane.
     /// </remarks>
     /// <returns>The created sandbox.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when request options are invalid.</exception>
@@ -304,6 +309,7 @@ public sealed class Sandbox : IAsyncDisposable
         {
             TemplateId = options.TemplateId,
             Timeout = options.TimeoutSeconds,
+            Env = options.Env,
             Metadata = options.Metadata,
             NetworkPolicy = options.NetworkPolicy != null
                 ? new NetworkPolicy
@@ -410,7 +416,7 @@ public sealed class Sandbox : IAsyncDisposable
                 connectionConfig.UseServerProxy,
                 token), interval).ConfigureAwait(false);
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
-            var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
+            var execdHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, endpoint.Headers);
 
             var execdStack = factory.CreateExecdStack(new CreateExecdStackOptions
             {
@@ -454,7 +460,7 @@ public sealed class Sandbox : IAsyncDisposable
                     connectionConfig.UseServerProxy,
                     token), interval).ConfigureAwait(false);
                 var egressBaseUrl = $"{protocol}://{egressEndpoint.EndpointAddress}";
-                var egressHeaders = MergeHeaders(connectionConfig.Headers, egressEndpoint.Headers);
+                var egressHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, egressEndpoint.Headers);
 
                 var egressStack = factory.CreateEgressStack(new CreateEgressStackOptions
                 {
@@ -548,6 +554,10 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxConnectOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null || string.IsNullOrWhiteSpace(options.SandboxId))
+        {
+            throw new InvalidArgumentException("SandboxId must be specified.");
+        }
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -588,7 +598,7 @@ public sealed class Sandbox : IAsyncDisposable
                 token), interval).ConfigureAwait(false);
             var protocol = connectionConfig.Protocol == ConnectionProtocol.Https ? "https" : "http";
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
-            var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
+            var execdHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, endpoint.Headers);
 
             var execdStack = adapterFactory.CreateExecdStack(new CreateExecdStackOptions
             {
@@ -629,7 +639,7 @@ public sealed class Sandbox : IAsyncDisposable
                     connectionConfig.UseServerProxy,
                     token), interval).ConfigureAwait(false);
                 var egressBaseUrl = $"{protocol}://{egressEndpoint.EndpointAddress}";
-                var egressHeaders = MergeHeaders(connectionConfig.Headers, egressEndpoint.Headers);
+                var egressHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, egressEndpoint.Headers);
 
                 var egressStack = adapterFactory.CreateEgressStack(new CreateEgressStackOptions
                 {
@@ -677,6 +687,14 @@ public sealed class Sandbox : IAsyncDisposable
         }
     }
 
+    private static void ValidateResumeReadinessTimeout(int? readyTimeoutSeconds)
+    {
+        if (readyTimeoutSeconds is <= 0)
+        {
+            throw new InvalidArgumentException($"ReadyTimeoutSeconds must be positive when resuming a sandbox, got: {readyTimeoutSeconds}.");
+        }
+    }
+
     /// <summary>
     /// Resumes a paused sandbox by ID.
     /// </summary>
@@ -689,6 +707,12 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxConnectOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null || string.IsNullOrWhiteSpace(options.SandboxId))
+        {
+            throw new InvalidArgumentException("SandboxId must be specified.");
+        }
+        ValidateResumeReadinessTimeout(options.ReadyTimeoutSeconds);
+
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -707,7 +731,7 @@ public sealed class Sandbox : IAsyncDisposable
                 LoggerFactory = loggerFactory
             });
 
-            await lifecycleStack.Sandboxes.ResumeSandboxAsync(options.SandboxId, cancellationToken).ConfigureAwait(false);
+            await lifecycleStack.Sandboxes.ResumeWithLifetimeAsync(options.SandboxId, options.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
             return await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -795,6 +819,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <param name="options">Optional resume options.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new sandbox instance with refreshed connections.</returns>
+    /// <exception cref="InvalidArgumentException">Thrown when the readiness timeout is not positive.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="SandboxException">Thrown when sandbox resume fails.</exception>
@@ -802,7 +827,8 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxResumeOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await _sandboxes.ResumeSandboxAsync(Id, cancellationToken).ConfigureAwait(false);
+        ValidateResumeReadinessTimeout(options?.ReadyTimeoutSeconds);
+        await _sandboxes.ResumeWithLifetimeAsync(Id, options?.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
 
         return await ConnectAsync(new SandboxConnectOptions
         {
@@ -1052,6 +1078,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Waits until the sandbox is ready.
     /// </summary>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public async Task WaitUntilReadyAsync(
@@ -1077,6 +1104,11 @@ public sealed class Sandbox : IAsyncDisposable
             }
             catch (Exception error)
             {
+                // Custom checks retry until the deadline because application auth may still be starting up.
+                if (healthCheck == null && ReadinessBudget.IsReadinessAuthError(error))
+                {
+                    throw;
+                }
                 budget.Remaining();
                 budget.Record(error);
             }

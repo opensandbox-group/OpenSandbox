@@ -351,3 +351,272 @@ async def test_connect_failure_after_its_caller_cancelled_is_not_logged(
     await asyncio.sleep(0)
 
     assert reported == []
+
+
+@pytest.mark.asyncio
+async def test_kill_during_inflight_connect_does_not_resurrect_sandbox(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    created_sandboxes: list[_FakeSandbox] = []
+
+    class _MetricsSandbox(_FakeSandbox):
+        async def get_metrics(self):
+            return "metrics"
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            entered.set()
+            await release.wait()
+            sbx = _MetricsSandbox(sandbox_id)
+            created_sandboxes.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(
+        fake.tools["sandbox_get_metrics"]("sbx-kill-race", connect_if_missing=True)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-kill-race")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-kill-race" not in state.sandboxes
+    assert created_sandboxes[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_explicit_sandbox_connect_killed_inflight_does_not_register(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    connected: list[_FakeSandbox] = []
+
+    class _InfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            raise AssertionError("get_info must not run when killed during connect")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            entered.set()
+            await release.wait()
+            sbx = _InfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(fake.tools["sandbox_connect"]("sbx-explicit-race"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-explicit-race")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-explicit-race" not in state.sandboxes
+    assert connected[0].closed is True
+
+
+class _ReadFiles:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str | None, str | None]] = []
+
+    async def read_file(self, path, encoding=None, range_header=None):
+        self.calls.append((path, encoding, range_header))
+        return "content"
+
+
+class _ReadSandbox(_FakeSandbox):
+    def __init__(self, sandbox_id: str) -> None:
+        super().__init__(sandbox_id)
+        self.files = _ReadFiles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "encoding", ["not-a-codec", "hex", "base64", "rot13", "bz2"]
+)
+async def test_file_read_unsupported_encoding_is_actionable_tool_error(
+    server, monkeypatch, encoding
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    connects: list[str] = []
+
+    class _UnexpectedConnect:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            connects.append(sandbox_id)
+            raise AssertionError(
+                "sandbox must not be contacted for an invalid encoding"
+            )
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _UnexpectedConnect)
+
+    with pytest.raises(ToolError) as excinfo:
+        await fake.tools["file_read"](
+            "sbx-unregistered",
+            "/tmp/a.txt",
+            encoding=encoding,
+            connect_if_missing=True,
+        )
+
+    assert str(excinfo.value) == f"Unsupported text encoding: {encoding!r}"
+    assert connects == []
+    assert "sbx-unregistered" not in state.sandboxes
+
+
+@pytest.mark.asyncio
+async def test_file_read_passes_valid_encoding_to_sdk(server) -> None:
+    fake, state = server
+    sbx = _ReadSandbox("sbx-read")
+    state.sandboxes["sbx-read"] = sbx
+
+    response = await fake.tools["file_read"](
+        "sbx-read", "/tmp/a.txt", encoding="latin-1"
+    )
+
+    assert response.path == "/tmp/a.txt"
+    assert response.content == "content"
+    assert sbx.files.calls == [("/tmp/a.txt", "latin-1", None)]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_connect_get_info_failure_keeps_existing_registration(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, state = server
+    existing = _FakeSandbox("sbx-keep")
+    state.sandboxes["sbx-keep"] = existing
+    connected: list[_FakeSandbox] = []
+
+    class _FailingInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            raise SandboxException("transient failure")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            sbx = _FailingInfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    with pytest.raises(ToolError, match="transient failure"):
+        await fake.tools["sandbox_connect"]("sbx-keep")
+
+    assert state.sandboxes["sbx-keep"] is existing
+    assert existing.closed is False
+    assert connected[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_sandbox_connect_killed_during_get_info_does_not_register(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    connected: list[_FakeSandbox] = []
+
+    class _SlowInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            entered.set()
+            await release.wait()
+            return None
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            sbx = _SlowInfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(fake.tools["sandbox_connect"]("sbx-slow-info"))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-slow-info")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-slow-info" not in state.sandboxes
+    assert connected[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_sandbox_connect_killed_during_failing_get_info_reports_kill(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, state = server
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    connected: list[_FakeSandbox] = []
+
+    class _FailingSlowInfoSandbox(_FakeSandbox):
+        async def get_info(self):
+            entered.set()
+            await release.wait()
+            raise SandboxException("transient 503")
+
+    class _FakeServerSandboxModule:
+        @staticmethod
+        async def connect(sandbox_id, connection_config=None, **kwargs):
+            sbx = _FailingSlowInfoSandbox(sandbox_id)
+            connected.append(sbx)
+            return sbx
+
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeServerSandboxModule)
+
+    inflight = asyncio.create_task(
+        fake.tools["sandbox_connect"]("sbx-failing-info")
+    )
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    await fake.tools["sandbox_kill"]("sbx-failing-info")
+    release.set()
+
+    with pytest.raises(ToolError, match="killed while connection was in progress"):
+        await inflight
+
+    assert "sbx-failing-info" not in state.sandboxes
+    assert connected[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_create_server_lifespan_closes_owned_transport_on_exit() -> None:
+    from opensandbox_mcp.server import create_server
+
+    cfg = ConnectionConfig().with_transport_if_missing()
+    spy = _SpyTransport(cfg.transport)
+    cfg.transport = spy
+
+    mcp = create_server(connection_config=cfg)
+    async with mcp._lowlevel_server.lifespan(mcp._lowlevel_server):
+        assert spy.closed is False
+    assert spy.closed is True

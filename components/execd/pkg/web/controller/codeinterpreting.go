@@ -134,6 +134,7 @@ func (c *CodeInterpretingController) RunCode() {
 	ctx, cancel := context.WithCancel(c.ctx.Request.Context())
 	tracker := newExecutionTracker(ctx, "run_code")
 	runCodeRequest := c.buildExecuteCodeRequest(request)
+	runCodeRequest.RequestContext = c.ctx.Request.Context()
 	eventsHandler, stopSSE := c.setServerEventsHandler(ctx)
 	defer func() { cancel(); stopSSE() }()
 
@@ -146,6 +147,22 @@ func (c *CodeInterpretingController) RunCode() {
 	err = codeRunner.Execute(runCodeRequest)
 	if err != nil {
 		tracker.record("failure")
+		if errors.Is(err, runtime.ErrContextNotFound) && !c.streamStarted() {
+			c.RespondError(
+				http.StatusNotFound,
+				model.ErrorCodeContextNotFound,
+				fmt.Sprintf("context %s not found", request.Context.ID),
+			)
+			return
+		}
+		if errors.Is(err, runtime.ErrUnsupportedLanguage) && !c.streamStarted() {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("error running codes %v", err),
+			)
+			return
+		}
 		c.respondRunError(runCodeRequest.Hooks, tracker.done, fmt.Sprintf("error running codes %v", err))
 		return
 	}
@@ -418,9 +435,10 @@ func (c *CodeInterpretingController) DeleteSession() {
 
 func (c *CodeInterpretingController) buildExecuteCodeRequest(request model.RunCodeRequest) *runtime.ExecuteCodeRequest {
 	req := &runtime.ExecuteCodeRequest{
-		Language: runtime.Language(request.Context.Language),
-		Code:     request.Code,
-		Context:  request.Context.ID,
+		Language:           runtime.Language(request.Context.Language),
+		Code:               request.Code,
+		Context:            request.Context.ID,
+		CancelOnDisconnect: request.CancelOnDisconnect,
 	}
 
 	if req.Language == "" {

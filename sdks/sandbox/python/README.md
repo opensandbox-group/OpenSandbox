@@ -349,6 +349,29 @@ result = await sandbox.commands.run(
 print(f"exit_code: {result.exit_code}")
 ```
 
+#### Cancelling a foreground command on disconnect
+
+By default, closing the output stream leaves the remote command running. Pass
+`RunCommandOpts(cancel_on_disconnect=True)` to have execd cancel a foreground
+command when the HTTP/SSE client disconnects. Background commands stay
+detached even when the option is set.
+
+```python
+from datetime import timedelta
+from opensandbox.models.execd import RunCommandOpts
+
+await sandbox.commands.run(
+    "sleep 30",
+    opts=RunCommandOpts(cancel_on_disconnect=True, timeout=timedelta(seconds=45)),
+)
+```
+
+The option is sent as `cancel_on_disconnect` in the execd request. Only
+foreground `/command` and `/code` executions honor it: `/session/run` and
+isolated `/run` ignore it, older execd versions ignore the unknown field, and
+the disconnect must reach execd (an intermediate proxy may keep the stream
+open). Default behavior is unchanged when the option is omitted.
+
 ### 4. Comprehensive File Operations
 
 Manage files and directories, including read, write, list, delete, and search.
@@ -730,6 +753,12 @@ await sandbox.credential_vault.create(
         )
     ],
 )
+```
+
+To verify incoming `OpenSandbox-Egress-Credential` ES512 caller tokens inside a Python HTTPS resolver with `opensandbox.resolver_auth.CredentialVaultCallerAuth`, install the optional extra:
+
+```bash
+pip install "opensandbox[resolver-auth]"
 ```
 
 See [Credential Vault](../../../docs/guides/credential-vault.md) for auth types, binding guidance, and Git/curl examples.

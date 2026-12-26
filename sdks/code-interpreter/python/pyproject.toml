@@ -43,7 +43,7 @@ classifiers = [
 ]
 dependencies = [
     "pydantic>=2.4.2,<3.0",
-    "opensandbox>=1.3.0,<2.0.0",
+    "opensandbox>=1.3.1,<2.0.0",
 ]
 
 [project.urls]
@@ -60,7 +60,7 @@ source = "vcs"
 root = "../../.."
 tag_regex = "^release-(?P<version>\\d+\\.\\d+\\.\\d+(?:[\\.\\w\\+\\-]*)?)$"
 git_describe_command = 'git describe --dirty --tags --long --match "release-*"'
-fallback_version = "0.1.3"
+fallback_version = "1.3.1"
 
 [tool.hatch.build]
 include = [
@@ -109,12 +109,11 @@ typeCheckingMode = "standard"
 pythonVersion = "3.10"
 pythonPlatform = "All"
 
-include = ["src"]
+include = ["src", "tests/test_code_protocol_typing.py"]
 
 exclude = [
     "**/node_modules",
     "**/__pycache__",
-    "src/opensandbox/api/**",
 ]
 
 venvPath = "."

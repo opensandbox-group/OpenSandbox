@@ -61,6 +61,58 @@ func TestProxyMiddlewareReturnsSidecarForbiddenForActiveVault(t *testing.T) {
 	require.Equal(t, "/credential-vault/_active", <-receivedPath)
 }
 
+func TestProxyMiddlewareForwardsEscapedPathUnchanged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	receivedURI := make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		receivedURI <- r.RequestURI
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+	_, port, err := net.SplitHostPort(backendURL.Host)
+	require.NoError(t, err)
+
+	router := gin.New()
+	router.Use(ProxyMiddleware())
+	proxyServer := httptest.NewServer(router)
+	defer proxyServer.Close()
+
+	resp, err := proxyServer.Client().Get(proxyServer.URL + "/proxy/" + port + "/api/items/a%2Fb%20c?q=1")
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Equal(t, "/api/items/a%2Fb%20c?q=1", <-receivedURI)
+}
+
+// A chunked response has no declared length, so a cut connection is the only
+// sign for the client that it did not get all of it.
+func TestRouterCutsProxiedResponseThatUpstreamBreaksOff(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "partial")
+		_ = http.NewResponseController(w).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	defer backend.Close()
+
+	backendURL, err := url.Parse(backend.URL)
+	require.NoError(t, err)
+
+	proxyServer := httptest.NewServer(NewRouter(""))
+	defer proxyServer.Close()
+
+	resp, err := proxyServer.Client().Get(proxyServer.URL + "/proxy/" + backendURL.Port() + "/")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	body, err := io.ReadAll(resp.Body)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	require.Equal(t, "partial", string(body))
+}
+
 func TestProxyMiddlewareReusesUpstreamConnections(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	var newConns atomic.Int32

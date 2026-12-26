@@ -14,8 +14,10 @@
 
 import inspect
 import logging
+from typing import Optional
 
 from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
@@ -23,7 +25,6 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
-    NetworkPolicy,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
     RenewSandboxExpirationResponse,
@@ -55,6 +56,14 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def set_tenant_provider(self, provider: object) -> None:
         self._kubernetes.set_tenant_provider(provider)
         self._fsb.set_tenant_provider(provider)
+
+    def set_jwks_invalidator(self, invalidator: Optional[object]) -> None:
+        self._kubernetes.set_jwks_invalidator(invalidator)
+
+    def get_egress_signing_jwk(
+        self, scope: str, sandbox_id: str, kid: str
+    ) -> Optional[dict]:
+        return self._kubernetes.get_egress_signing_jwk(scope, sandbox_id, kid)
 
     def close(self) -> None:
         self._fsb.close()
@@ -117,10 +126,15 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def resume_sandbox(self, sandbox_id: str) -> None:
         self._backend(sandbox_id).resume_sandbox(sandbox_id)
 
+    def resume_sandbox_with_timeout(self, sandbox_id: str, timeout: int) -> None:
+        self._backend(sandbox_id).resume_sandbox_with_timeout(sandbox_id, timeout)
+
     def renew_expiration(
-        self, sandbox_id: str, request: RenewSandboxExpirationRequest
+        self, sandbox_id: str, request: RenewSandboxExpirationRequest, *, extend_only: bool = False
     ) -> RenewSandboxExpirationResponse:
-        return self._backend(sandbox_id).renew_expiration(sandbox_id, request)
+        return self._backend(sandbox_id).renew_expiration(
+            sandbox_id, request, extend_only=extend_only
+        )
 
     def get_endpoint(
         self,
@@ -139,9 +153,6 @@ class CompositeSandboxService(SandboxService, ExtensionService):
 
     def get_network_policy(self, sandbox_id: str) -> dict:
         return self._fsb.get_network_policy(sandbox_id)
-
-    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        return self._fsb.replace_network_policy(sandbox_id, policy)
 
     def patch_network_policy(self, sandbox_id: str, rules: list) -> dict:
         return self._fsb.patch_network_policy(sandbox_id, rules)
@@ -193,3 +204,14 @@ class CompositeSandboxService(SandboxService, ExtensionService):
 
     def get_sandbox_events(self, sandbox_id: str, limit: int = 50) -> str:
         return self._backend(sandbox_id).get_sandbox_events(sandbox_id, limit)
+
+
+async def resolve_public_endpoint(
+    service: SandboxService, sandbox_id: str, port: int, expires: int | None
+) -> Endpoint:
+    """Only Fast Sandbox builds its public route entirely from in-memory state."""
+    backend = service._backend(sandbox_id) if isinstance(service, CompositeSandboxService) else service
+    if isinstance(backend, FastSandboxService):
+        return backend.get_endpoint(sandbox_id, port, expires=expires)
+    # Docker and Kubernetes may perform blocking I/O. Keep the shared AnyIO limiter.
+    return await run_in_threadpool(backend.get_endpoint, sandbox_id, port, expires=expires)

@@ -36,17 +36,7 @@ export interface paths {
          *     lifecycle API authentication.
          */
         get: operations["getSandboxNetworkPolicy"];
-        /**
-         * Replace the complete sandbox network policy
-         * @description Replaces defaultAction and all rules, rather than merging them. Fsb
-         *     relays the replacement to the egress-held policy record through the
-         *     FastPath handler relay — the ack means the egress applied it (and, with
-         *     policy persistence, that it is durable). The create-time binding input
-         *     is the bootstrap only; runtime changes never rewrite it, and a paused
-         *     (sealed) sandbox rejects mutations until resume. Other backends proxy
-         *     the sandbox-side egress service.
-         */
-        put: operations["replaceSandboxNetworkPolicy"];
+        put?: never;
         post?: never;
         /**
          * Delete sandbox network policy rules by target
@@ -264,6 +254,37 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/credential-vault/jwks/{kid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Publish one credential-vault resolver caller-authentication public key
+         * @description Credential-vault resolver caller authentication (OSEP-0025): TCP
+         *     credential resolvers verify the `OpenSandbox-Egress-Credential` ES512
+         *     JWT offline against the EC P-521 public key identified by `kid`.
+         *
+         *     The endpoint is public by design — it serves public keys only (RFC 7517
+         *     `{"keys": [<JWK>]}`) and requires no API key. Request rate limiting is
+         *     handled by the trusted ingress/API gateway. `kid` follows either the
+         *     Sidecar format (`sbx.<scope>.<sandboxId>.<incarnation>`) or the Fast
+         *     Sandbox pool format (`pool.<pool>.<version>`). Off-grammar or traversal
+         *     paths do not qualify for the unauthenticated exemption (returning 401
+         *     when API-key auth is enabled, or 404 when auth is disabled); valid
+         *     unknown kids resolve via O(1) scoped/indexed lookup and answer 404.
+         */
+        get: operations["getEgressSigningJwk"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/sandboxes": {
         parameters: {
             query?: never;
@@ -407,7 +428,22 @@ export interface paths {
                         "application/json": components["schemas"]["ErrorResponse"];
                     };
                 };
+                /**
+                 * @description Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION`
+                 *     means Kubernetes rejected a child resource for the current sandbox configuration.
+                 *     Correct the resource settings or workload template before retrying.
+                 */
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend or required affinity host is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -522,12 +558,16 @@ export interface paths {
         /**
          * Delete a snapshot
          * @description Delete a persistent sandbox snapshot by id. Snapshots that are still
-         *     being created cannot be deleted.
+         *     being created, still publishing remote artifacts in the background, or
+         *     still referenced by active sandboxes or child snapshots cannot be
+         *     deleted (`409 Conflict`).
          *
-         *     For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-         *     and Kubernetes coordination resources, but does not guarantee removal
-         *     of pushed OCI images from the configured registry. Use registry
-         *     retention or garbage collection policies for image lifecycle cleanup.
+         *     For Fast Sandbox OCI snapshots, deletion synchronously removes the
+         *     published OCI manifest pair once no active consumers remain. For
+         *     pod-based Kubernetes snapshots and native artifact stores, deletion
+         *     removes OpenSandbox metadata and Kubernetes coordination resources
+         *     while external registry or object-store retention policies govern
+         *     underlying layer cleanup.
          */
         delete: {
             parameters: {
@@ -771,9 +811,11 @@ export interface paths {
                 /**
                  * @description Snapshot creation accepted.
                  *
-                 *     The returned snapshot includes `status.state: "Creating"`.
-                 *     Poll GET /snapshots/{snapshotId} to track progress until the snapshot
-                 *     transitions to `Ready` or `Failed`.
+                 *     The returned snapshot includes `status.state: "Creating"` while capture
+                 *     is in progress, or `"Ready"` immediately when the backend reaches a
+                 *     consumable point synchronously (for example, local pinning during
+                 *     background remote publication). Poll GET /snapshots/{snapshotId} while
+                 *     `Creating` until it transitions to `Ready` or `Failed`.
                  */
                 202: {
                     headers: {
@@ -827,8 +869,9 @@ export interface paths {
                 /**
                  * @description Pause operation accepted.
                  *
-                 *     Sandbox will transition to Pausing state and eventually Paused.
-                 *     Poll GET /sandboxes/{sandboxId} to track progress.
+                 *     Sandbox transitions through `Pausing` to `Paused`, or may already be
+                 *     `Paused` when the backend completes local checkpoint pinning
+                 *     synchronously. Poll GET /sandboxes/{sandboxId} to confirm `Paused`.
                  */
                 202: {
                     headers: {
@@ -842,6 +885,16 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -860,8 +913,13 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Resume a paused sandbox
-         * @description Resume execution of a paused sandbox. Poll GET /sandboxes/{sandboxId} to track state transition through Resuming and eventually Running.
+         * Resume a sandbox
+         * @description Resume execution of a paused sandbox. An explicit retry is also accepted
+         *     for a Kubernetes BatchSandbox in Failed when its ResumeFailed condition
+         *     is True and no terminal Pod failure was recorded. Other Failed sandboxes
+         *     return 409 Conflict.
+         *     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
+         *     If an explicit timeout is unsupported or outside the runtime's resume limits, return 400 without resuming the sandbox.
          */
         post: {
             parameters: {
@@ -873,12 +931,22 @@ export interface paths {
                 };
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    /**
+                     * @example {
+                     *       "timeout": 3600
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ResumeSandboxRequest"];
+                };
+            };
             responses: {
                 /**
                  * @description Resume operation accepted.
                  *
-                 *     Sandbox will transition from Paused → Resuming → Running.
+                 *     A successful resume transitions from Paused through Resuming to Running.
+                 *     An eligible retry starts from Failed and follows the same path through Resuming.
                  *     Poll GET /sandboxes/{sandboxId} to track progress.
                  */
                 202: {
@@ -888,11 +956,33 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
+                /** @description Required resume capacity is temporarily exhausted */
+                429: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        "Retry-After": components["headers"]["RetryAfter"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
                 500: components["responses"]["InternalServerError"];
+                /** @description Runtime backend or required affinity host is temporarily unavailable */
+                503: {
+                    headers: {
+                        "X-Request-ID": components["headers"]["XRequestId"];
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -1053,14 +1143,14 @@ export interface paths {
         /**
          * Create a fsb template
          * @description Declares a golden-image build executed by fast-sandbox.
-         *     Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+         *     Available on the Kubernetes runtime (`runtime.type = "kubernetes"` with FastPath configured);
          *     501 otherwise (e.g. the Docker runtime).
          *
          *     The build is asynchronous: the response carries `status.phase: Pending`;
          *     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
          *     `status.message`). Only `Succeeded` templates can back template-based
          *     sandbox creation. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          *
          *     Templates are tenant-private: every template is scoped to the
          *     requester's fast-sandbox namespace.
@@ -1077,7 +1167,7 @@ export interface paths {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -1128,6 +1218,33 @@ export interface components {
             createDurationMs: number;
             /** @description Whether create + readiness completed successfully */
             success: boolean;
+        };
+        /**
+         * @description RFC 7517 JWK Set carrying one egress caller-authentication public key
+         *     (OSEP-0025).
+         */
+        EgressSigningJwks: {
+            keys: components["schemas"]["EgressSigningJwk"][];
+        };
+        /**
+         * @description One egress caller-authentication EC P-521 public key (OSEP-0025).
+         *     Public material only — never carries the private coordinate `d`.
+         */
+        EgressSigningJwk: {
+            /** @enum {string} */
+            kty: "EC";
+            /** @enum {string} */
+            crv: "P-521";
+            /** @description 66-byte big-endian P-521 X coordinate, base64url without padding */
+            x: string;
+            /** @description 66-byte big-endian P-521 Y coordinate, base64url without padding */
+            y: string;
+            /** @description Platform key identifier (`sbx.<scope>.<sandboxId>.<incarnation>` or `pool.<pool>.<version>`) */
+            kid: string;
+            /** @enum {string} */
+            alg: "ES512";
+            /** @enum {string} */
+            use: "sig";
         };
         ListSandboxesResponse: {
             items: components["schemas"]["Sandbox"][];
@@ -1195,12 +1312,15 @@ export interface components {
              *
              *     - `full` (default): the most complete capture the runtime
              *       supports. On the fast-sandbox backend that includes memory and
-             *       process state, and restoring resumes the sandbox in place;
+             *       process state, and restoring resumes the sandbox in place
+             *       (rejected with 409 when the sandbox has attached `volumes`);
              *       Docker and Kubernetes snapshots capture the filesystem only and
              *       do not restore running processes.
              *     - `rootfsOnly`: only the writable filesystem; restoring boots a
              *       fresh sandbox from the disk. Running processes and in-memory
-             *       state are discarded, and the entrypoint re-runs on restore.
+             *       state are discarded, and the entrypoint re-runs on restore
+             *       (external mounted `volumes` are excluded from the rootfs capture
+             *       and follow their own lifecycle).
              *       Supported only on the fast-sandbox backend, for sandboxes on
              *       either artifact path (native S3 templates and OCI/OverlayBD
              *       templates); Docker and Kubernetes reject the mode before any
@@ -1355,6 +1475,7 @@ export interface components {
          *     - Running → Pausing (when pause is requested)
          *     - Pausing → Paused (pause operation completes)
          *     - Paused → Resuming (when resume is requested)
+         *     - Failed → Resuming (when an explicit resume retry is accepted for a Kubernetes BatchSandbox with ResumeFailed=True and no terminal Pod failure)
          *     - Resuming → Running (when resume operation completes)
          *     - Running/Paused → Stopping (when kill is requested or TTL expires)
          *     - Stopping → Terminated (kill/timeout operation completes)
@@ -1378,7 +1499,14 @@ export interface components {
              *     failed pull can recover, so this is a progress report, not a failure; it clears
              *     once the image is pulled.
              *
-             *     When a Kubernetes sandbox is `Failed`, `reason` is the controller's active
+             *     The `agent-sandbox` provider reports `Failed` with reason `InvalidConfiguration`
+             *     when Kubernetes rejects a child resource for the current generation.
+             *     This can happen before a Pod exists. If the controller omits
+             *     `observedGeneration` from the Ready condition, the provider cannot confirm
+             *     that the rejection applies to the current configuration and keeps the
+             *     sandbox `Pending` for this condition.
+             *
+             *     When a BatchSandbox is `Failed`, `reason` is the controller's active
              *     `PodFailed` condition reason, passed through unchanged. Examples include
              *     `ContainerFailed`, `InitContainerFailed`, `PodFailed`, and `PodDisrupted`.
              *     Kubelet waiting reasons such as `CrashLoopBackOff` can also surface after a
@@ -1644,16 +1772,51 @@ export interface components {
             /**
              * @description Snapshot identifier to restore from.
              *     Mutually exclusive with `image`.
+             *     For fast-sandbox snapshots, near-end `runtime-init` is opt-in via
+             *     `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
+             *     When enabled, both Full and RootfsOnly creates require a
+             *     `runtime-init` handler on the default SandboxPool and an execd
+             *     supporting `/internal/init`. The handler binds a new sandbox identity
+             *     with `entrypointPolicy=keep` and `preserveRuntimeState=true`; existing
+             *     processes and restored sessions retain their environment, while new
+             *     standard `/command` and bash/PTY `/session` invocations receive the new
+             *     `OPENSANDBOX_ID` and captured env with request overrides.
+             *     Passing `env` or restoring an authenticated snapshot without
+             *     `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
+             *     capability or captured runtime env metadata when enabled returns 400;
+             *     legacy snapshots must be captured again before opting in.
+             *     On fast-sandbox restores, `volumes` (`Volume.pvc` on volume-enabled
+             *     Firecracker pools) is accepted for `rootfsOnly` snapshots and
+             *     rejected with 400 for `full` snapshots.
              */
             snapshotId?: string;
             /**
-             * @description Fsb (fast-sandbox microVM) template to create the sandbox from; on the
-             *     `kubernetes` runtime this routes the create to the fsb catalog.
+             * @description fast-sandbox microVM template to create the sandbox from; on the
+             *     `kubernetes` runtime this routes the create to the fast-sandbox catalog.
              *     Mutually exclusive with `image` and `snapshotId`; in template mode
              *     the workload shape is fixed by the template's golden image, so
-             *     `entrypoint`, `env`, `resourceLimits`, `resourceRequests`,
-             *     `volumes`, `platform`, `secureAccess` and
+             *     `entrypoint`, `resourceLimits`, `resourceRequests`,
+             *     `platform`, `secureAccess` and
              *     lifecycle hooks are rejected (400), and `timeout` is required.
+             *     `volumes` is accepted where the target backend supports it
+             *     (`Volume.pvc` on volume-enabled Firecracker pools using templates
+             *     built with VirtIO-PCI support, provided `mountPath` does not overlap
+             *     an active process working directory in the golden image; `host` and
+             *     `ossfs` remain rejected with 400).
+             *     Near-end `runtime-init` is opt-in via
+             *     `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
+             *     when `env` is provided). When enabled, the create requires a
+             *     `runtime-init` action handler on the selected SandboxPool; otherwise
+             *     the server returns 400 INVALID_PARAMETER. The handler binds the new
+             *     sandbox identity and optional env to an `/internal/init`-capable execd
+             *     with `entrypointPolicy=keep`: new standard `/command` and bash/PTY
+             *     `/session` invocations receive the new `OPENSANDBOX_ID` and env, but
+             *     the running entrypoint is not restarted and keeps its existing env.
+             *     When server signing is configured and `bootstrap.execd.runtime-init` is enabled, it
+             *     also binds a new execd token. Initialization authentication must remain
+             *     disabled for this handler. Null values, `=` in keys, reserved execd env
+             *     names, invalid keys, and runtime-init binding payloads exceeding
+             *     64 KiB are rejected with 400.
              *     `credentialProxy` is accepted and ignored: the vault is not
              *     carried at create time — it is configured after creation through
              *     the server-routed Credential Vault API
@@ -1808,7 +1971,10 @@ export interface components {
             /**
              * @description Storage mounts for the sandbox. Each volume entry specifies a named backend-specific
              *     storage source and common mount settings. Exactly one backend type must be specified
-             *     per volume entry.
+             *     per volume entry. On fast-sandbox (`templateId` and `rootfsOnly` `snapshotId` creates),
+             *     up to 8 unique `Volume.pvc` claims (`claimName`) may be attached per sandbox (multiple
+             *     `subPath` mounts of the same `claimName` share a single drive); `host` and `ossfs` are
+             *     rejected with 400.
              */
             volumes?: components["schemas"]["Volume"][];
             /**
@@ -1821,6 +1987,7 @@ export interface components {
              *     - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
              *
              *     **Well-known keys**:
+             *     - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any other value (HTTP 400).
              *     - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
              *     - `access.renew.extend.seconds` (**deprecated**): Decimal integer
              *       string from **300** to **86400** (5 minutes to 24 hours
@@ -1901,6 +2068,16 @@ export interface components {
          */
         FsbTemplateResourceLimits: {
             [key: string]: string;
+        };
+        ResumeSandboxRequest: {
+            /**
+             * @description Sandbox lifetime in seconds, starting when the sandbox resumes.
+             *     Omit this field or set it to null to use the runtime's default resume behavior.
+             *     For CreateSandboxRequest.timeout, omission or null instead requests a sandbox without automatic expiration.
+             *     Resume accepts positive seconds as a signed 64-bit integer. Create's 60-second minimum and
+             *     server.max_sandbox_timeout_seconds do not automatically apply. A runtime may impose its own resume limits.
+             */
+            timeout?: number | null;
         };
         RenewSandboxExpirationRequest: {
             /**
@@ -2114,6 +2291,7 @@ export interface components {
             bodyDigest?: "sha256";
         };
         Credential: {
+            /** @description Non-blank credential name; must not contain control characters or `/`. */
             name: string;
             source: components["schemas"]["CredentialSource"];
         };
@@ -2126,8 +2304,9 @@ export interface components {
          *     - `exchange`: no local material. Egress resolves header sets per
          *       request from a header-resolver service addressed by `endpoint`.
          *       Supported endpoint forms are `unix:///absolute/path` (HTTP over a
-         *       Unix domain socket) and `https://host[:port]` (TLS); anything else
-         *       is rejected with 400.
+         *       Unix domain socket), `https://host[:port][/prefix]` (TLS), and
+         *       loopback-only `http://` (`localhost`, `127.0.0.1`, or `[::1]`);
+         *       anything else is rejected with 400.
          *
          *     Fields of the other kind must be absent; for example `value` together
          *     with `type: exchange` is rejected with 400.
@@ -2147,6 +2326,7 @@ export interface components {
             endpoint?: string;
         };
         CredentialBinding: {
+            /** @description Non-blank binding name; must not contain control characters or `/`. */
             name: string;
             match: components["schemas"]["CredentialMatch"];
             auth: components["schemas"]["CredentialAuth"];
@@ -2258,7 +2438,10 @@ export interface components {
             ossfs?: components["schemas"]["OSSFS"];
             /**
              * @description Absolute path inside the container where the volume is mounted.
-             *     Must start with '/'.
+             *     Must start with '/'. On fast-sandbox, `/` and reserved system
+             *     prefixes (`/proc`, `/sys`, `/dev`, `/run`, `/opt/opensandbox`,
+             *     `/.fast`) are rejected with 400, and on golden-template creates
+             *     `mountPath` must not overlap an active process working directory.
              */
             mountPath: string;
             /**
@@ -2296,18 +2479,25 @@ export interface components {
          *
          *     - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
          *     - Docker: maps to a Docker named volume (created via `docker volume create`).
+         *     - Fast Sandbox (experimental — configuration and API semantics may change):
+         *       maps to a shared-filesystem sparse `ext4` disk image attached over
+         *       Firecracker `virtio-blk` (VirtIO-PCI) in the sandbox's namespace on
+         *       volume-enabled Firecracker pools.
          */
         PVC: {
             /**
              * @description Name of the volume on the target platform.
              *     In Kubernetes this is the PVC name; in Docker this is the named
-             *     volume name. Must be a valid DNS label.
+             *     volume name; in fast-sandbox this is the namespace-scoped volume
+             *     claim name. Must be a valid DNS subdomain (dots allowed), except on
+             *     fast-sandbox where `claimName` must be a single DNS label (no dots,
+             *     max 63 chars).
              */
             claimName: string;
             /**
              * @description When true (the default), the volume is automatically created if
              *     it does not exist. When false, referencing a non-existent volume
-             *     fails with an error.
+             *     fails with an error (`404 VOLUME::PVC_NOT_FOUND` on fast-sandbox).
              * @default true
              */
             createIfNotExists: boolean;
@@ -2316,25 +2506,41 @@ export interface components {
              *     is deleted. Only applies to volumes that were created by the
              *     server on this request; pre-existing volumes are never removed.
              *     For Kubernetes, the resulting PVC delete triggers the bound PV's
-             *     StorageClass reclaim policy (`Retain`/`Delete`).
+             *     StorageClass reclaim policy (`Retain`/`Delete`). For fast-sandbox,
+             *     the volume image is deleted on termination when no active
+             *     `ReadOnlyMany` readers remain.
              * @default false
              */
             deleteOnSandboxTermination: boolean;
             /**
-             * @description Kubernetes StorageClass name for auto-created PVCs. Null means
-             *     use the cluster default. Ignored for Docker volumes.
+             * @description Storage class or durability tier hint for platform-managed volumes.
+             *     For Kubernetes auto-created PVCs, specifies the Kubernetes
+             *     StorageClass name (`null` uses the cluster default). For
+             *     fast-sandbox volumes, `null`, `""`, or `"fsb-blk"` selects the
+             *     default page-cache tier (with explicit `FIFREEZE`/`syncfs` and host
+             *     `fdatasync` durability at `Pause` and termination boundaries) and
+             *     `"fsb-blk-sync"` selects per-flush `Writeback` mode; other values
+             *     return 400. Ignored for Docker volumes.
              */
             storageClass?: string | null;
             /**
-             * @description Storage capacity request for auto-created PVCs (e.g. "1Gi",
+             * @description Storage capacity request for auto-created volumes (e.g. "1Gi",
              *     "10Gi"). Defaults to the server-configured `volume_default_size`
-             *     when omitted. Ignored for Docker volumes.
+             *     when omitted. On fast-sandbox, must be between `"64Mi"` and
+             *     `"1024Gi"` in whole MiB increments; capacity is immutable once
+             *     provisioned, and requesting a larger size than an existing volume
+             *     returns 400 (`VOLUME::CAPACITY_MISMATCH`). Ignored for Docker
+             *     volumes.
              */
             storage?: string | null;
             /**
-             * @description Access modes for auto-created PVCs (e.g. ["ReadWriteOnce"]).
-             *     Defaults to ["ReadWriteOnce"] when omitted. Ignored for Docker
-             *     volumes.
+             * @description Access modes for the volume (e.g. ["ReadWriteOnce"]).
+             *     Defaults to ["ReadWriteOnce"] when omitted. On fast-sandbox,
+             *     `"ReadWriteOnce"` (exclusive writer) and `"ReadOnlyMany"`
+             *     (concurrent read-only mounts; requires `Volume.readOnly: true`) are
+             *     supported, `"ReadWriteMany"` is rejected with 400, and conflicting
+             *     active or paused claims return 409 (`VOLUME::IN_USE`). Ignored for
+             *     Docker volumes.
              */
             accessModes?: string[] | null;
         };
@@ -2385,7 +2591,7 @@ export interface components {
          *     The server persists the build intent, projects it onto a
          *     SandboxTemplate CRD, and reports the asynchronous build through the
          *     template status. Kernel, execd and guest init are server-side build
-         *     inputs supplied from the `[fsb]` configuration, not client fields.
+         *     inputs supplied from the `[kubernetes]` configuration, not client fields.
          */
         CreateFsbTemplateRequest: {
             /** @description Source OCI image reference the golden image is built from. */
@@ -2456,7 +2662,7 @@ export interface components {
          *     by fast-sandbox.
          */
         FsbTemplate: {
-            /** @description Server-generated template ID (`tpl_<uuid>`). */
+            /** @description Server-generated template ID (`tpl-<uuid>`). */
             templateId: string;
             /** @description Source OCI image reference. */
             image: string;
@@ -2645,49 +2851,6 @@ export interface operations {
             409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
             /** @description Policy state is temporarily unavailable. */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
-    replaceSandboxNetworkPolicy: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                /** @description Unique sandbox identifier */
-                sandboxId: components["parameters"]["SandboxId"];
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["NetworkPolicy"];
-            };
-        };
-        responses: {
-            /** @description Committed policy intent; Fsb omits enforcementMode. */
-            200: {
-                headers: {
-                    "X-Request-ID": components["headers"]["XRequestId"];
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PolicyStatusResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            409: components["responses"]["Conflict"];
-            500: components["responses"]["InternalServerError"];
-            /** @description FastPath or policy state is temporarily unavailable. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3187,6 +3350,73 @@ export interface operations {
             500: components["responses"]["InternalServerError"];
         };
     };
+    getEgressSigningJwk: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Platform key identifier, e.g. `pool.pool-a.v2` or `sbx.default.550e8400-e29b-41d4-a716-446655440000.a1b2c3d4e5f6`. */
+                kid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description RFC 7517 JWK Set containing the single EC P-521 public key for this kid */
+            200: {
+                headers: {
+                    "X-Request-ID": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "keys": [
+                     *         {
+                     *           "kty": "EC",
+                     *           "crv": "P-521",
+                     *           "x": "AekpBQ8ST8a8VcfVOTNl353vSrDCLLJXmPk06wTjxrrj3DvVNcC4wB1mY0b7gS9q-d-3h5X9-l4W2Z9c8H7k6J5M",
+                     *           "y": "ADSmRA43Z1DSNx_RvcLI87cdL07l6jQyyBXMoxVg_l2Th-x3S1WDhjDly79ajL4Kkd0AZMaNrhB2-0B8L7M6K5N4",
+                     *           "kid": "pool.pool-a.v2",
+                     *           "alg": "ES512",
+                     *           "use": "sig"
+                     *         }
+                     *       ]
+                     *     }
+                     */
+                    "application/json": components["schemas"]["EgressSigningJwks"];
+                };
+            };
+            /** @description Unauthorized — off-grammar or malformed `kid` path is not exempt from API-key authentication */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unknown or off-grammar kid */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description JWKS publication is not configured on this server (no egress configuration) */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Transient backend failure; retry later */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     listTemplates: {
         parameters: {
             query?: {
@@ -3255,7 +3485,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;
@@ -3282,7 +3512,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description Template identifier (`tpl_<uuid>`) */
+                /** @description Template identifier (`tpl-<uuid>`) */
                 templateId: string;
             };
             cookie?: never;

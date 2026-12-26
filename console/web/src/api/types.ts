@@ -74,8 +74,8 @@ export interface RuntimeStats {
 
 export interface Snapshot {
   id: string;
+  sandboxId: string;
   name?: string;
-  sourceSandboxId?: string;
   status?: { state?: string; message?: string };
   createdAt?: string;
 }

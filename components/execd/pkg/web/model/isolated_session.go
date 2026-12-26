@@ -44,7 +44,7 @@ type CreateIsolatedSessionRequest struct {
 	Uid                *uint32            `json:"uid,omitempty"`
 	Gid                *uint32            `json:"gid,omitempty"`
 	UidMode            string             `json:"uid_mode,omitempty"` // "setpriv" (default) | "userns"
-	IdleTimeoutSeconds int                `json:"idle_timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int                `json:"idle_timeout_seconds,omitempty" validate:"omitempty,lte=9223372036"`
 }
 
 type WorkspaceSpec struct {
@@ -188,7 +188,7 @@ func (r *CreateIsolatedSessionRequest) EffectiveOverlays() []OverlaySpec {
 type IsolatedRunRequest struct {
 	Code           string            `json:"code" validate:"required"`
 	Envs           map[string]string `json:"envs,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" validate:"omitempty,gte=0"`
+	TimeoutSeconds int               `json:"timeout_seconds,omitempty" validate:"omitempty,gte=0,lte=9223372036"` // at most what a time.Duration holds
 	Background     bool              `json:"background,omitempty"`
 }
 
@@ -267,8 +267,10 @@ type CapabilitiesResponse struct {
 	// Per-mode private network namespace availability (share_net=false).
 	// execd rejects such create requests with a named error when the
 	// requested mode's flag is false.
-	SetprivNetAvailable bool               `json:"setpriv_net_available"`
-	UsernsNetAvailable  bool               `json:"userns_net_available"`
-	Hardening           *HardeningStatus   `json:"hardening,omitempty"`
-	RuntimeInit         *RuntimeInitStatus `json:"runtimeInit,omitempty"`
+	SetprivNetAvailable bool             `json:"setpriv_net_available"`
+	UsernsNetAvailable  bool             `json:"userns_net_available"`
+	Hardening           *HardeningStatus `json:"hardening,omitempty"`
+	// RuntimeInit is an internal control-plane capability advertisement
+	// (intentionally omitted from public specs/execd-api.yaml SDK models).
+	RuntimeInit *RuntimeInitStatus `json:"runtimeInit,omitempty"`
 }

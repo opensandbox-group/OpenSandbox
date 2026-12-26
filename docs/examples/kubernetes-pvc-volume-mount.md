@@ -1,222 +1,101 @@
 ---
 title: Kubernetes PVC
-description: Mount Kubernetes PersistentVolumeClaims into OpenSandbox containers for persistent storage.
+description: Mount bring-your-own, server-provisioned persistent, or auto-cleaned ephemeral Kubernetes PersistentVolumeClaims into sandboxes.
 ---
 
 # Kubernetes PVC Volume Mount
 
-This example shows how to back a sandbox with a Kubernetes [PersistentVolumeClaim](https://kubernetes.io/docs/concepts/storage/persistent-volumes/) (PVC). Data written to a PVC outlives the sandbox process, so files are still there when a follow-up sandbox mounts the same claim.
+Attach Kubernetes `PersistentVolumeClaim`s (PVCs) to container sandboxes (`BatchSandbox` provider) across three lifecycle modes:
 
-OpenSandbox supports two modes for sourcing the PVC. Pick based on who owns the claim's lifecycle:
-
-| Mode | `createIfNotExists` | `deleteOnSandboxTermination` | Who owns the PVC | When to use |
-|------|---------------------|------------------------------|------------------|-------------|
-| **Bring your own** | `false` | _ignored_ | You (provisioned out-of-band) | Long-lived shared storage; model caches; baseline datasets that multiple sandboxes reuse |
-| **Server-managed, persistent** | `true` | `false` (default) | You (after first create) | Provision on first use, keep across sandbox lifecycles |
-| **Server-managed, ephemeral** | `true` | `true` | Server | Scratch storage scoped to a single sandbox; auto-cleaned when the sandbox terminates |
-
-Both modes mount the resulting PVC the same way; the difference is only in provisioning and cleanup. See [PVC lifecycle](#pvc-lifecycle) for the cleanup mechanics in detail.
-
-## Prerequisites
-
-### CSI Driver
-
-Kubernetes PVCs need a [Container Storage Interface (CSI)](https://kubernetes-csi.github.io/docs/drivers.html) driver to provision and attach storage. Install one that matches your storage backend. For example, the [Alibaba Cloud CSI Driver](https://github.com/kubernetes-sigs/alibaba-cloud-csi-driver) covers:
-
-- **Cloud Disk (EBS)** -- block storage; high-performance single-node read-write
-- **NAS** -- shared file storage; multi-node read-write (`ReadWriteMany`)
-- **OSS** -- object storage; large-scale shared read
-- **CPFS** -- high-performance parallel file system
-- **LVM** -- local volume management
-
-### OpenSandbox Server
-
-The server must run on the Kubernetes runtime with the BatchSandbox workload provider. The stock Helm chart grants the RBAC needed by both BYO mounts and server-managed provisioning (`get`/`create`/`list`/`delete`/`patch` on `persistentvolumeclaims`).
-
-### Python SDK
-
-```shell
-uv pip install opensandbox
-```
+| Lifecycle Mode | `createIfNotExists` | `deleteOnSandboxTermination` | PVC Owner & Use Case |
+|---|---|---|---|
+| **[Mode 1: Bring your own](#mode-1-bring-your-own-pvc)** | `False` | *(ignored)* | **Operator/User** — pre-created shared NAS/OSS datasets or model weight caches |
+| **[Mode 2a: Auto-provision & persist](#mode-2-server-managed-pvc)** | `True` | `False` *(default)* | **User after first boot** — created on first reference and retained across future sandboxes |
+| **[Mode 2b: Auto-provision & clean up](#mode-2-server-managed-pvc)** | `True` | `True` | **Server (exclusive to 1 sandbox)** — per-sandbox scratch disk deleted automatically on termination/TTL expiry |
 
 ## Mode 1: Bring your own PVC
 
-Use this when the PVC is part of your platform setup -- e.g. a shared NAS that several sandboxes reuse, or a pre-warmed disk holding model weights.
-
-### 1. Create the PVC
+Pre-create a PVC in the sandbox workload namespace (e.g. `opensandbox`) backed by your cluster's CSI `StorageClass`:
 
 ```yaml
-# pvc.yaml
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: my-pvc
   namespace: opensandbox
 spec:
-  accessModes:
-    - ReadWriteOnce
+  accessModes: [ReadWriteOnce]
   storageClassName: <your-storage-class>
   resources:
     requests:
       storage: 10Gi
 ```
 
-```shell
-kubectl apply -f pvc.yaml
-kubectl get pvc my-pvc -n opensandbox        # should be Bound
-```
-
-### 2. Mount it from a sandbox
+Mount it with `createIfNotExists=False` (OpenSandbox never deletes pre-existing PVCs):
 
 ```python
 from opensandbox import Sandbox
 from opensandbox.models.sandboxes import PVC, Volume
 
 sandbox = await Sandbox.create(
-    image="python:3.11",
+    "python:3.11",
     volumes=[
         Volume(
             name="data-volume",
-            pvc=PVC(
-                claimName="my-pvc",
-                createIfNotExists=False,      # never auto-provision a BYO claim
-            ),
+            pvc=PVC(claimName="my-pvc", createIfNotExists=False),
             mountPath="/mnt/data",
             readOnly=False,
         ),
     ],
 )
-
-result = await sandbox.commands.run("ls -la /mnt/data")
-print("\n".join(msg.text for msg in result.logs.stdout))
 ```
 
-The PVC is never deleted by OpenSandbox: when the sandbox terminates, the claim stays bound and the data is available for the next sandbox that mounts it.
-
-### Run the end-to-end example
+Run the two-sandbox persistence verification script:
 
 ```shell
-export OPEN_SANDBOX_API_KEY=your-api-key
 export OPEN_SANDBOX_BASE_URL=http://localhost:8080
+export OPEN_SANDBOX_API_KEY=your-api-key
 export SANDBOX_PVC_NAME=my-pvc
-
-python examples/kubernetes-pvc-volume-mount/main.py
+uv run python examples/kubernetes-pvc-volume-mount/main.py
 ```
-
-```text
-============================================================
-OpenSandbox Kubernetes PVC Volume Mount Example
-============================================================
-Server URL : http://localhost:8080
-PVC Name   : my-pvc
-Namespace  : default
-
-============================================================
-Step 1: Create sandbox and write data to PVC
-============================================================
-  PVC name  : my-pvc
-  Mount path: /mnt/data
-
-  Created sandbox: <sandbox-id-1>
-  Written test file to /mnt/data/sandbox-test.txt
-  Read back: Hello from OpenSandbox!
-  Sandbox killed.
-
-============================================================
-Step 2: Create new sandbox and verify data persistence
-============================================================
-  Created new sandbox: <sandbox-id-2>
-  Read back from new sandbox: Hello from OpenSandbox!
-  Data persistence verified!
-  Sandbox killed.
-
-All steps completed successfully!
-```
-
-The script creates a sandbox, writes a marker file under `/mnt/data`, kills it, then creates a second sandbox bound to the same PVC and confirms the marker is still there.
-
-## Pool mode: pre-mount a shared PVC
-
-Pool pods are created before a sandbox is allocated, so storage shared by a pool must be part of the Pool pod template. Create the PVC in the lifecycle server's configured Kubernetes sandbox namespace. This example uses `opensandbox`.
-
-```yaml
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: shared-workspace-pvc
-  namespace: opensandbox
-spec:
-  accessModes: [ReadWriteMany]
-  storageClassName: <your-rwx-storage-class>
-  resources:
-    requests:
-      storage: 100Gi
-```
-
-Start from the [Kubernetes Pool sample](https://github.com/opensandbox-group/OpenSandbox/blob/main/kubernetes/config/samples/sandbox_v1alpha1_pool.yaml), which sets up the task executor and execd used by SDK-created sandboxes. Set the Pool's `metadata.name` to `shared-workspace-pool` and its namespace to the PVC's namespace. Append the following entry to `spec.template.spec.volumes`.
-
-```yaml
-- name: shared-workspace
-  persistentVolumeClaim:
-    claimName: shared-workspace-pvc
-```
-
-Append the following entry to `volumeMounts` on the sample's `sandbox` container.
-
-```yaml
-- name: shared-workspace
-  mountPath: /mnt/data
-```
-
-Apply the PVC and updated Pool before creating sandboxes. Set `extensions.poolRef` to `shared-workspace-pool` and omit per-sandbox `volumes`. You can also [select the Pool from an SDK client pool](/guides/client-pool#use-a-kubernetes-pool-as-the-backend).
-
-::: warning Static pool storage only
-The PVC must already exist, and its access mode and storage backend must allow all scheduled warm pods to mount it. OpenSandbox does not create, mutate, or delete PVCs referenced by a Pool template. A sandbox creation request cannot add `volumes` while also using `extensions.poolRef`, because the selected warm pod already exists.
-:::
 
 ## Mode 2: Server-managed PVC
 
-Use this when the sandbox should own its storage. The server creates the PVC on demand the first time the claim name is referenced. You control whether the claim survives sandbox termination through `deleteOnSandboxTermination`.
-
-### Provision and persist (default)
-
-The classic "first sandbox provisions, later sandboxes reuse" pattern -- e.g. a warm cache that survives crashes and restarts but never needs manual `kubectl apply`.
+Let `opensandbox-server` provision the PVC on demand when `createIfNotExists=True`:
 
 ```python
-sandbox = await Sandbox.create(
-    image="python:3.11",
+from datetime import timedelta
+from opensandbox import Sandbox
+from opensandbox.models.sandboxes import PVC, Volume
+
+# Persistent cache (survives sandbox deletion; reusable by later sandboxes)
+persistent_sbx = await Sandbox.create(
+    "python:3.11",
     volumes=[
         Volume(
             name="cache",
             pvc=PVC(
                 claimName="agent-cache",
-                createIfNotExists=True,                   # auto-provision on first use
-                deleteOnSandboxTermination=False,         # default: keep the PVC
-                storageClass="alibaba-cloud-disk-ssd",    # optional; defaults to cluster default
-                storage="20Gi",                           # optional; defaults to server config
-                accessModes=["ReadWriteOnce"],            # optional; defaults to ReadWriteOnce
+                createIfNotExists=True,
+                deleteOnSandboxTermination=False,
+                storageClass="alibaba-cloud-disk-ssd",  # optional
+                storage="20Gi",                         # optional; defaults to [storage].volume_default_size
+                accessModes=["ReadWriteOnce"],
             ),
             mountPath="/mnt/cache",
         ),
     ],
 )
-```
 
-The first call provisions `agent-cache`; subsequent calls with the same `claimName` mount the existing PVC and skip provisioning. The PVC remains until you delete it with `kubectl`.
-
-### Provision and clean up
-
-Ephemeral scratch storage scoped to one sandbox -- the server reclaims the PVC when the sandbox terminates (including TTL expiry).
-
-```python
-sandbox = await Sandbox.create(
-    image="python:3.11",
-    timeout=600,                                   # 10-minute sandbox
+# Ephemeral per-sandbox scratch disk (auto-deleted on kill or TTL expiry)
+scratch_sbx = await Sandbox.create(
+    "python:3.11",
+    timeout=timedelta(minutes=10),
     volumes=[
         Volume(
             name="scratch",
             pvc=PVC(
-                claimName=f"scratch-{run_id}",   # unique per run; opted-in PVCs are owned exclusively
+                claimName=f"scratch-{run_id}",  # must be unique per sandbox!
                 createIfNotExists=True,
                 deleteOnSandboxTermination=True,
                 storage="5Gi",
@@ -227,37 +106,17 @@ sandbox = await Sandbox.create(
 )
 ```
 
-::: tip Cleanup scope
-The server only deletes PVCs it provisioned with this opt-in. Pre-existing PVCs and PVCs provisioned with `deleteOnSandboxTermination=false` are never touched. An opted-in PVC is exclusively owned by the sandbox that created it — a second sandbox attempting to mount the same `claimName` is rejected with `409 CONFLICT`. Use unique `claimName`s per sandbox, or use a non-opted-in / pre-existing PVC if you need to share storage.
-:::
+## Pool mode: pre-mount a shared PVC
+
+Because warm `Pool` pods start before any create request arrives, per-request `volumes` cannot be combined with `extensions={"poolRef": "..."}`. Instead, pre-create a multi-node `ReadWriteMany` PVC and mount it directly in `Pool.spec.template.spec.volumes` and `volumeMounts`.
 
 ## PVC lifecycle
 
-The cleanup behavior follows the mode used at create time:
-
-| Source | Cleanup on sandbox termination |
-|--------|-------------------------------|
-| Pre-existing PVC (BYO) | Never touched by the server. |
-| Auto-created, `deleteOnSandboxTermination=false` (default) | PVC persists; caller owns cleanup. |
-| Auto-created, `deleteOnSandboxTermination=true` | Server deletes the PVC. |
-
-For opted-in PVCs, the server labels them with `opensandbox.io/volume-managed-by=server` and `opensandbox.io/id=<sandbox-id>`, then runs cleanup through two layered paths:
-
-1. **`ownerReferences`** -- the PVC is patched to point at the sandbox's workload custom resource right after creation. Kubernetes garbage collection cascade-deletes the PVC whenever the CR is removed, including controller-driven TTL expiry that never reaches the `DELETE /sandboxes/{id}` API.
-2. **Label-selector sweep** -- on `DELETE /sandboxes/{id}`, the server lists PVCs by those labels and deletes them best-effort. This catches cases where the `ownerReferences` patch failed (e.g. RBAC) and ensures the PVC is gone as soon as the API returns.
-
-Both paths only match server-labeled PVCs, so BYO and opted-out claims are never reclaimed. The underlying PV follows its `StorageClass.reclaimPolicy` once the PVC is deleted.
-
-## Important notes
-
-::: warning
-- Per-sandbox `volumes` cannot be combined with `extensions.poolRef`. For Pool mode, pre-mount an existing shared PVC in `Pool.spec.template` as described above.
-- Multiple sandboxes can mount the same PVC if the access mode allows (e.g. `ReadWriteMany`) — but only when the PVC is **not** opted into auto-cleanup. PVCs created with `deleteOnSandboxTermination=true` are owned exclusively by the creating sandbox; the server rejects attempts by other sandboxes to mount them with `409 CONFLICT`.
-- All mounts of the same `claimName` in a single request must agree on `createIfNotExists` and `deleteOnSandboxTermination`; mismatches are rejected with `400 INVALID_PARAMETER`.
-:::
+- **Exclusive ownership on `deleteOnSandboxTermination=True`**: Ephemeral server-created PVCs are labeled (`opensandbox.io/volume-managed-by=server`, `opensandbox.io/id=<sandbox-id>`) and bound via Kubernetes `ownerReferences` to the workload CR (plus swept on `DELETE /v1/sandboxes/{id}`). Attempting to mount another sandbox onto an active ephemeral `claimName` fails with `409 CONFLICT`.
+- **Consistent mount flags**: If a single create request mounts the same `claimName` at multiple `mountPath`s, all entries must specify identical `createIfNotExists` and `deleteOnSandboxTermination` values (`400 INVALID_PARAMETER` otherwise).
+- **Delete-time cleanup without discovery**: At creation the server records each managed PVC's name and UID in the `opensandbox.io/managed-pvcs` annotation on the workload CR. On `DELETE /v1/sandboxes/{id}` a sandbox with no managed PVCs sends no PVC requests; otherwise each recorded claim is read by name, checked for UID and labels, and deleted with a UID precondition so a same-named replacement is kept. If the annotation is absent (sandboxes created by an earlier server) or the workload is already gone (a retried `DELETE`), the server falls back to listing PVCs by label.
 
 ## References
 
 - [Kubernetes CSI Drivers](https://kubernetes-csi.github.io/docs/drivers.html)
-- [Alibaba Cloud CSI Driver](https://github.com/kubernetes-sigs/alibaba-cloud-csi-driver)
-- [Source code on GitHub](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/kubernetes-pvc-volume-mount)
+- [Example Source Code](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/kubernetes-pvc-volume-mount)

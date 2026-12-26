@@ -219,6 +219,8 @@ const execution = await sandbox.commands.run(
 console.log("exitCode:", execution.exitCode);
 ```
 
+Pass `cancelOnDisconnect: true` in `RunCommandOpts` (the second argument) to cancel a foreground command when the HTTP/SSE client disconnects; background commands stay detached. Only foreground `/command` and `/code` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 ### 4. Comprehensive File Operations
 
 Manage files and directories, including read, write, list/search, and delete.
@@ -240,6 +242,14 @@ const files = await sandbox.files.search({
 console.log(files.map((f) => f.path));
 
 await sandbox.files.deleteDirectories(["/tmp/demo"]);
+```
+
+`files.watch` follows changes under a directory. See [File Operations & Volumes](../../../docs/sdks/javascript.md#file-operations--volumes) for how a watch ends.
+
+```ts
+for await (const event of sandbox.files.watch!("/workspace", { recursive: true })) {
+  console.log(event.type, event.path, event.newPath);
+}
 ```
 
 ### 5. Endpoints
@@ -574,4 +584,4 @@ Both `Sandbox` and `SandboxManager` own a scoped HTTP agent when running on Node
 - The SDK can run in browsers, but **streaming file uploads are Node-only**.
 - If you pass `ReadableStream` or `AsyncIterable` for `writeFiles`, the browser will fall back to **buffering in memory** before upload.
 - Reason: browsers do not support streaming `multipart/form-data` bodies with custom boundaries (required by the execd upload API).
-- Redirects: same-origin redirects keep request headers, while cross-origin redirects drop `OPEN-SANDBOX-*` / `OPENSANDBOX-*` headers and the endpoint-issued `X-EXECD-ACCESS-TOKEN` (plus `Authorization`, `Cookie`, and `Proxy-Authorization`) so credentials are never replayed. File uploads never follow redirects. Browsers cannot inspect a manual redirect target, so a request carrying protected headers fails closed when a redirect is received; Node.js is unaffected. See [Redirects and protected headers](../../../docs/sdks/javascript.md#redirects-and-protected-headers).
+- Redirects: same-origin redirects keep request headers, while cross-origin redirects drop `OPEN-SANDBOX-*` / `OPENSANDBOX-*` headers and the endpoint-issued `X-EXECD-ACCESS-TOKEN` (plus `Authorization`, `Cookie`, and `Proxy-Authorization`) so credentials are never replayed. File uploads never follow redirects. Browsers cannot inspect a manual redirect target, so a request carrying protected headers fails closed when a redirect is received; Node.js is unaffected. See [Browser Compatibility](../../../docs/sdks/javascript.md#browser-compatibility).

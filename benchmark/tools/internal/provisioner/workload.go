@@ -545,7 +545,12 @@ func (p *OverlayBDProvisioner) ensureResourceAwarePool(ctx context.Context, rc *
 		return fmt.Errorf("apply SandboxPool %s/%s: %w", resourceNS, defaultPoolName, err)
 	}
 
-	return p.waitForSandboxPoolReady(ctx, rc, resourceNS, prof.Stack.FastSandbox.Pool.MinFastlets, prof.Stack.FastSandbox.Pool.EgressEnabled)
+	var desiredGen int64
+	if appliedPool, err := res.Get(ctx, defaultPoolName, metav1.GetOptions{}); err == nil && appliedPool != nil {
+		desiredGen = appliedPool.GetGeneration()
+	}
+
+	return p.waitForSandboxPoolReady(ctx, rc, resourceNS, prof.Stack.FastSandbox.Pool.MinFastlets, prof.Stack.FastSandbox.Pool.EgressEnabled, desiredGen)
 }
 
 func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
@@ -554,8 +559,39 @@ func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
 	resourceNS string,
 	minFastlets int,
 	egressEnabled bool,
+	desiredGen int64,
 ) error {
-	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("%d Ready fastlet pods (egress=%v) in %q", minFastlets, egressEnabled, resourceNS), func(ctx context.Context) (bool, error) {
+	return p.pollUntil(ctx, rc, p.readyTimeout(), fmt.Sprintf("%d Ready fastlet pods (egress=%v, gen=%d) in %q", minFastlets, egressEnabled, desiredGen, resourceNS), func(ctx context.Context) (bool, error) {
+		curPool, err := rc.dyn.Resource(sandboxPoolGVR).Namespace(resourceNS).Get(ctx, defaultPoolName, metav1.GetOptions{})
+		if err != nil {
+			return false, fmt.Errorf("get SandboxPool %s/%s: %w", resourceNS, defaultPoolName, err)
+		}
+		if desiredGen > 0 {
+			if curPool.GetGeneration() < desiredGen {
+				return false, nil
+			}
+			if obsGen, ok, _ := unstructured.NestedInt64(curPool.Object, "status", "observedGeneration"); ok && obsGen < desiredGen {
+				return false, nil
+			}
+			if conds, ok, _ := unstructured.NestedSlice(curPool.Object, "status", "conditions"); ok {
+				for _, raw := range conds {
+					c, ok := raw.(map[string]any)
+					if !ok || c["type"] != "RuntimeReady" {
+						continue
+					}
+					if cGen, ok, _ := unstructured.NestedInt64(c, "observedGeneration"); ok && cGen < desiredGen {
+						return false, nil
+					}
+					if status, _ := c["status"].(string); !strings.EqualFold(status, "True") {
+						return false, nil
+					}
+				}
+			}
+		}
+		if phase, ok, _ := unstructured.NestedString(curPool.Object, "status", "upgrade", "phase"); ok && phase != "" && !strings.EqualFold(phase, "Completed") {
+			return false, nil
+		}
+
 		pods, err := rc.kube.CoreV1().Pods(resourceNS).List(ctx, metav1.ListOptions{
 			LabelSelector: fastletPodSelector,
 		})
@@ -564,12 +600,12 @@ func (p *OverlayBDProvisioner) waitForSandboxPoolReady(
 		}
 		readyFastlets := 0
 		for i := range pods.Items {
-			if isFastletReady(&pods.Items[i], egressEnabled) {
+			if pods.Items[i].DeletionTimestamp == nil && isFastletReady(&pods.Items[i], egressEnabled) {
 				readyFastlets++
 			}
 		}
 		if readyFastlets >= minFastlets {
-			rc.logger.Info("ResourceAware SandboxPool ready", "pool", defaultPoolName, "readyFastlets", readyFastlets, "egressEnabled", egressEnabled)
+			rc.logger.Info("ResourceAware SandboxPool ready", "pool", defaultPoolName, "readyFastlets", readyFastlets, "egressEnabled", egressEnabled, "generation", curPool.GetGeneration())
 			return true, nil
 		}
 		return false, nil
@@ -615,6 +651,12 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 		fastletEnv = append(fastletEnv, map[string]any{
 			"name":  "FAST_SANDBOX_OCI_BLOB_CACHE_SIZE_BYTES",
 			"value": strconv.FormatInt(pool.BlobCacheMaxBytes, 10),
+		})
+	}
+	if pool.SoftMemoryReclaim {
+		fastletEnv = append(fastletEnv, map[string]any{
+			"name":  "FAST_SANDBOX_EXPERIMENTAL_SOFT_MEMORY_RECLAIM",
+			"value": "true",
 		})
 	}
 	if tracingEnabled(prof) {
@@ -799,6 +841,32 @@ func buildResourceAwarePoolCRWithPullSecrets(prof *profile.BenchmarkProfile, res
 			},
 		}
 	}
+	if pool.RuntimeInitEnabled {
+		handlers, _ := spec["actionHandlers"].([]any)
+		handlers = append(handlers, map[string]any{
+			"name":  "runtime-init",
+			"hooks": []any{"sandbox.data-plane-ready"},
+			"exec": map[string]any{
+				"timeoutSeconds": int64(15),
+				"maxRetries":     int64(10),
+				"command": []any{
+					"/usr/bin/curl",
+					"-sS",
+					"--fail-with-body",
+					"--max-time",
+					"10",
+					"-X",
+					"POST",
+					"-H",
+					"Content-Type: application/json",
+					"--data-binary",
+					"@-",
+					"http://{{.Attachment.Network.IP}}:44772/internal/init",
+				},
+			},
+		})
+		spec["actionHandlers"] = handlers
+	}
 
 	fastletTemplateSpec := map[string]any{
 		"containers": containers,
@@ -965,6 +1033,10 @@ func (p *OverlayBDProvisioner) deleteBenchResources(ctx context.Context, rc *res
 	}
 
 	// Runner RBAC & ServiceAccount.
+	ignoreNotFound(rc.kube.RbacV1().RoleBindings(systemNS).Delete(ctx, runnerSystemRoleName, metav1.DeleteOptions{}), "rolebinding/"+systemNS+"/"+runnerSystemRoleName)
+	ignoreNotFound(rc.kube.RbacV1().Roles(systemNS).Delete(ctx, runnerSystemRoleName, metav1.DeleteOptions{}), "role/"+systemNS+"/"+runnerSystemRoleName)
+	ignoreNotFound(rc.kube.RbacV1().RoleBindings(benchNS).Delete(ctx, runnerBenchRoleName, metav1.DeleteOptions{}), "rolebinding/"+benchNS+"/"+runnerBenchRoleName)
+	ignoreNotFound(rc.kube.RbacV1().Roles(benchNS).Delete(ctx, runnerBenchRoleName, metav1.DeleteOptions{}), "role/"+benchNS+"/"+runnerBenchRoleName)
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoleBindings().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrolebinding/"+runnerClusterRoleName)
 	ignoreNotFound(rc.kube.RbacV1().ClusterRoles().Delete(ctx, runnerClusterRoleName, metav1.DeleteOptions{}), "clusterrole/"+runnerClusterRoleName)
 	ignoreNotFound(rc.kube.CoreV1().ServiceAccounts(benchNS).Delete(ctx, runnerServiceAccountName, metav1.DeleteOptions{}), "serviceaccount/"+runnerServiceAccountName)

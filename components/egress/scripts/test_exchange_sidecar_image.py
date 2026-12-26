@@ -69,6 +69,7 @@ LABEL_KEY = "opensandbox.exchange-sidecar-test"
 REQUIRED = [
     "TestExchangeSidecarImagePrerequisites",
     "TestUDSHappyPathSignature",
+    "TestH2ClientDisconnectResourceCleanup",
     "TestMixedStaticBindingIndependent",
     "TestR4ResolverSocketAccessControl",
     "TestResolverDownFailClosedMatrix",
@@ -81,6 +82,7 @@ LIVE_REQUIRED = [
     "TestLiveExchangeSidecarPrerequisites",
     "TestLiveExchangeRuntimeGateEvidence",
     "TestLiveExchangeUDSHappyPath",
+    "TestLiveExchangeH2ClientDisconnectResourceCleanup",
     "TestLiveExchangeOutageFailClosedAndRecovery",
 ]
 
@@ -167,6 +169,95 @@ print(json.dumps({
     },
     "rules_dir_writable": rules_writable,
 }))
+"""
+
+MITMDUMP_RESOURCE_PROBE = r"""
+# mitmdump_resource_probe
+import json, os, pathlib, time
+
+TCP_STATES = {
+    "01": "ESTABLISHED", "02": "SYN_SENT", "03": "SYN_RECV",
+    "04": "FIN_WAIT1", "05": "FIN_WAIT2", "06": "TIME_WAIT",
+    "07": "CLOSE", "08": "CLOSE_WAIT", "09": "LAST_ACK",
+    "0A": "LISTEN", "0B": "CLOSING",
+}
+
+def sample_once():
+    candidates = []
+    for proc in pathlib.Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            args = [v.decode("utf-8", "replace") for v in (proc / "cmdline").read_bytes().split(b"\0") if v]
+            status_lines = (proc / "status").read_text(encoding="utf-8").splitlines()
+            status = dict(line.split(":", 1) for line in status_lines if ":" in line)
+            if not args or status.get("State", "").strip().startswith("Z"):
+                continue
+            if any(pathlib.Path(a).name == "mitmdump" for a in args[:2]):
+                pid = int(proc.name)
+                start = (proc / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[19]
+                uid = int(status["Uid"].split()[0])
+                threads = int(status.get("Threads", "0").strip() or "0")
+                rss_raw = status.get("VmRSS", "0").strip().split()
+                rss_kib = int(rss_raw[0]) if rss_raw and rss_raw[0].isdecimal() else 0
+                candidates.append((pid, uid, start, threads, rss_kib))
+        except (OSError, KeyError, ValueError, IndexError):
+            continue
+    if len(candidates) != 1:
+        raise SystemExit(f"expected exactly 1 live mitmdump process, found {len(candidates)}")
+    pid, uid, start, threads, rss_kib = candidates[0]
+    fd_dir = pathlib.Path(f"/proc/{pid}/fd")
+    entries = os.listdir(fd_dir)
+    inodes = set()
+    for name in entries:
+        try:
+            target = os.readlink(fd_dir / name)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            inodes.add(target[8:-1])
+    downstream_active = []
+    downstream_close_wait = []
+    upstream_443 = []
+    for table in (f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"):
+        try:
+            rows = pathlib.Path(table).read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            parts = row.split()
+            if len(parts) <= 9 or parts[9] not in inodes:
+                continue
+            lport = int(parts[1].split(":")[1], 16)
+            rport = int(parts[2].split(":")[1], 16)
+            state = TCP_STATES.get(parts[3].upper(), parts[3].upper())
+            if lport == 18081 and state != "LISTEN":
+                item = {"state": state, "remote_port": rport}
+                downstream_active.append(item)
+                if state == "CLOSE_WAIT":
+                    downstream_close_wait.append(item)
+            if rport == 443:
+                upstream_443.append({"state": state, "local_port": lport})
+    return {
+        "pid": pid,
+        "uid": uid,
+        "start": start,
+        "open_fds": len(entries),
+        "threads": threads,
+        "rss_kib": rss_kib,
+        "downstream_active": downstream_active,
+        "downstream_close_wait": downstream_close_wait,
+        "upstream_443": upstream_443,
+    }
+
+deadline = time.monotonic() + 5.0
+snap = sample_once()
+while time.monotonic() < deadline:
+    if not snap["downstream_active"] and not snap["upstream_443"]:
+        break
+    time.sleep(0.05)
+    snap = sample_once()
+print(json.dumps(snap))
 """
 
 
@@ -553,6 +644,8 @@ class ExchangeSidecarRuntime:
         self.shared = self.workdir / "shared"
         self.tls = self.workdir / "tls"
         self.rulesdir = self.workdir / "rules"
+        self.signing_dir = self.workdir / "signing"
+        self.signing_kid = f"sbx.docker.{SUBJECT}.{self.run_id[:12]}"
         self.subnet = ""
         self.created: set[str] = set()
         self.cleanup_report: list[dict] = []
@@ -589,10 +682,10 @@ class ExchangeSidecarRuntime:
             "OPENSANDBOX_EGRESS_RULES": json.dumps(self.policy()),
             "OPENSANDBOX_EGRESS_TOKEN": TOKEN,
             "OPENSANDBOX_EGRESS_SANDBOX_ID": SUBJECT,
-            # Resolver operator env (D13). Caller auth is deferred (D5):
-            # resolver dials carry no Authorization header.
+            # Resolver operator env (OSEP-0025): timeout + ES512 signing key dir (signing.key + kid).
             "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT": "2",
             "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY": "4",
+            "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR": "/run/opensandbox/egress-signing",
             "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA": "/run/live-origin/ca.pem",
         }
         if self.profile == "live":
@@ -607,6 +700,26 @@ class ExchangeSidecarRuntime:
             self.shared.mkdir()
             self.tls.mkdir()
             self.rulesdir.mkdir()
+            self.signing_dir.mkdir(mode=0o700)
+            signing_key = self.signing_dir / "signing.key"
+            subprocess.run(
+                [
+                    "openssl",
+                    "genpkey",
+                    "-algorithm",
+                    "EC",
+                    "-pkeyopt",
+                    "ec_paramgen_curve:P-521",
+                    "-out",
+                    str(signing_key),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            signing_key.chmod(0o400)
+            signing_kid_file = self.signing_dir / "kid"
+            signing_kid_file.write_text(self.signing_kid, encoding="ascii")
+            signing_kid_file.chmod(0o400)
             # Named volume: macOS bind mounts cannot chmod a unix socket.
             # The test provisions the R4 0710 layout; the stub only chmods
             # directories it creates.
@@ -635,6 +748,7 @@ class ExchangeSidecarRuntime:
                     "--label", self.label,
                     "--cap-add", "NET_ADMIN", "--security-opt", "no-new-privileges",
                     "-v", f"{self.shared}:/run/live-origin:ro",
+                    "-v", f"{self.signing_dir}:/run/opensandbox/egress-signing:ro",
                     "-v", f"{self.spi_volume}:{SPI_DIR}"]
             if self.profile == "live":
                 args += ["-v", f"{self.rulesdir}:/var/egress/rules"]
@@ -951,6 +1065,13 @@ class ExchangeSidecarRuntime:
         except ValueError as exc:
             raise Failure(f"live runtime snapshot not JSON: {sanitize(result.stdout[:1000])}") from exc
 
+    def mitmdump_resource_snapshot(self) -> dict:
+        result = self.exec_egress("python3", "-c", MITMDUMP_RESOURCE_PROBE)
+        try:
+            return json.loads(result.stdout)
+        except ValueError as exc:
+            raise Failure(f"mitmdump resource snapshot not JSON: {sanitize(result.stdout[:1000])}") from exc
+
 
 def run_case(name, action, results, artifacts, *, profile: str = "plain"):
     print(f"=== RUN   {name} [profile={profile}]", flush=True)
@@ -990,6 +1111,90 @@ def test_uds_happy_path(runtime: ExchangeSidecarRuntime):
     # ("Bearer test-" + credential) is the presence check.
     require(str(echo.get("authorization", "")).startswith("present(22 chars)"),
             f"authorization marker missing: {echo.get('authorization')!r}")
+
+
+def assert_mitmdump_no_resource_leak(baseline: dict, after: dict, *, rounds: int) -> None:
+    for label, snap in (("baseline", baseline), ("after", after)):
+        require(
+            isinstance(snap, dict)
+            and isinstance(snap.get("pid"), int)
+            and snap.get("uid") == 10042
+            and isinstance(snap.get("start"), str)
+            and bool(snap.get("start"))
+            and isinstance(snap.get("open_fds"), int)
+            and isinstance(snap.get("threads"), int)
+            and isinstance(snap.get("downstream_active"), list)
+            and isinstance(snap.get("downstream_close_wait"), list)
+            and isinstance(snap.get("upstream_443"), list),
+            f"{label} mitmdump resource snapshot malformed: {snap!r}",
+        )
+    require(
+        after["pid"] == baseline["pid"] and after["start"] == baseline["start"],
+        f"mitmdump restarted during {rounds} H2 sessions ({baseline} -> {after})",
+    )
+    require(
+        not baseline["downstream_active"] and not baseline["upstream_443"],
+        f"warmup H2 connection did not drain cleanly before baseline: {baseline}",
+    )
+    require(
+        not after["downstream_close_wait"] and not after["downstream_active"],
+        f"mitmdump leaked client-side CLOSE_WAIT/active sockets on :18081: {after}",
+    )
+    require(
+        not after["upstream_443"],
+        f"mitmdump leaked upstream :443 sockets after client disconnect: {after}",
+    )
+    require(
+        after["open_fds"] <= baseline["open_fds"] + 1,
+        f"mitmdump open FD count grew across {rounds} closed H2 sessions ({baseline['open_fds']} -> {after['open_fds']})",
+    )
+    require(
+        after["threads"] <= baseline["threads"] + 1,
+        f"mitmdump thread count grew across {rounds} closed H2 sessions ({baseline['threads']} -> {after['threads']})",
+    )
+
+
+def test_h2_client_disconnect_resource_cleanup(runtime: ExchangeSidecarRuntime):
+    runtime.ensure_uds_resolver()
+    current = runtime.vault("GET", "/credential-vault")
+    if current.get("status") != 200 or f'"name":"{BINDING}"' not in current.get("body", ""):
+        deleted = runtime.vault("DELETE", "/credential-vault")
+        require(deleted.get("status") in (204, 404), f"H2 test vault reset failed: {deleted}")
+        created = runtime.vault(
+            "POST", "/credential-vault", exchange_vault_body(f"unix://{RESOLVER_SOCKET}")
+        )
+        require(created.get("status") == 201, f"H2 test vault create failed: {created}")
+
+    def run_h2_exchange_probe(tag: str) -> None:
+        probe_path = f"/echo?h2={tag}-{uuid.uuid4().hex[:10]}"
+        res = runtime.request(probe_path, host=BOUND, trust="mitm", protocol="h2")
+        require(
+            res.get("status") == 200 and "error" not in res and res.get("alpn") == "h2",
+            f"transparent HTTP/2 exchange request failed ({tag}): {res}",
+        )
+        echo = res.get("echo") or {}
+        require(
+            echo.get("x_test_signature") == expected_signature(probe_path)
+            and echo.get("x_test_subject") == SUBJECT
+            and str(echo.get("authorization", "")).startswith("present(22 chars)"),
+            f"transparent HTTP/2 exchange headers mismatch ({tag}): {res}",
+        )
+
+    run_h2_exchange_probe("warmup")
+    baseline = runtime.mitmdump_resource_snapshot()
+    rounds = 8
+    for idx in range(rounds):
+        run_h2_exchange_probe(f"round-{idx}")
+    after = runtime.mitmdump_resource_snapshot()
+    assert_mitmdump_no_resource_leak(baseline, after, rounds=rounds)
+    if getattr(runtime, "profile", "plain") == "live":
+        runtime.live_evidence["h2_resource_cleanup"] = {
+            "rounds": rounds,
+            "baseline_fds": baseline["open_fds"],
+            "after_fds": after["open_fds"],
+            "downstream_close_wait": len(after["downstream_close_wait"]),
+            "upstream_443": len(after["upstream_443"]),
+        }
 
 
 def test_mixed_static_binding(runtime: ExchangeSidecarRuntime):
@@ -1399,6 +1604,7 @@ def test_live_outage_and_recovery(runtime: ExchangeSidecarRuntime):
 
 PLAIN_CASES = {
     "TestUDSHappyPathSignature": test_uds_happy_path,
+    "TestH2ClientDisconnectResourceCleanup": test_h2_client_disconnect_resource_cleanup,
     "TestMixedStaticBindingIndependent": test_mixed_static_binding,
     "TestR4ResolverSocketAccessControl": test_r4_socket_access_control,
     "TestResolverDownFailClosedMatrix": test_resolver_down_fail_closed,
@@ -1410,6 +1616,7 @@ PLAIN_CASES = {
 LIVE_CASES = {
     "TestLiveExchangeRuntimeGateEvidence": test_live_runtime_gate_evidence,
     "TestLiveExchangeUDSHappyPath": test_live_uds_happy_path,
+    "TestLiveExchangeH2ClientDisconnectResourceCleanup": test_h2_client_disconnect_resource_cleanup,
     "TestLiveExchangeOutageFailClosedAndRecovery": test_live_outage_and_recovery,
 }
 

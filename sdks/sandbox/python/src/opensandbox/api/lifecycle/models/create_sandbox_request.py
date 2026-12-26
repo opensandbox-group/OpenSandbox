@@ -70,13 +70,48 @@ class CreateSandboxRequest:
                 Supports public registry images and private registry images with authentication.
             snapshot_id (str | Unset): Snapshot identifier to restore from.
                 Mutually exclusive with `image`.
-            template_id (str | Unset): Fsb (fast-sandbox microVM) template to create the sandbox from; on the
-                `kubernetes` runtime this routes the create to the fsb catalog.
+                For fast-sandbox snapshots, near-end `runtime-init` is opt-in via
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
+                When enabled, both Full and RootfsOnly creates require a
+                `runtime-init` handler on the default SandboxPool and an execd
+                supporting `/internal/init`. The handler binds a new sandbox identity
+                with `entrypointPolicy=keep` and `preserveRuntimeState=true`; existing
+                processes and restored sessions retain their environment, while new
+                standard `/command` and bash/PTY `/session` invocations receive the new
+                `OPENSANDBOX_ID` and captured env with request overrides.
+                Passing `env` or restoring an authenticated snapshot without
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
+                capability or captured runtime env metadata when enabled returns 400;
+                legacy snapshots must be captured again before opting in.
+                On fast-sandbox restores, `volumes` (`Volume.pvc` on volume-enabled
+                Firecracker pools) is accepted for `rootfsOnly` snapshots and
+                rejected with 400 for `full` snapshots.
+            template_id (str | Unset): fast-sandbox microVM template to create the sandbox from; on the
+                `kubernetes` runtime this routes the create to the fast-sandbox catalog.
                 Mutually exclusive with `image` and `snapshotId`; in template mode
                 the workload shape is fixed by the template's golden image, so
-                `entrypoint`, `env`, `resourceLimits`, `resourceRequests`,
-                `volumes`, `platform`, `secureAccess` and
+                `entrypoint`, `resourceLimits`, `resourceRequests`,
+                `platform`, `secureAccess` and
                 lifecycle hooks are rejected (400), and `timeout` is required.
+                `volumes` is accepted where the target backend supports it
+                (`Volume.pvc` on volume-enabled Firecracker pools using templates
+                built with VirtIO-PCI support, provided `mountPath` does not overlap
+                an active process working directory in the golden image; `host` and
+                `ossfs` remain rejected with 400).
+                Near-end `runtime-init` is opt-in via
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
+                when `env` is provided). When enabled, the create requires a
+                `runtime-init` action handler on the selected SandboxPool; otherwise
+                the server returns 400 INVALID_PARAMETER. The handler binds the new
+                sandbox identity and optional env to an `/internal/init`-capable execd
+                with `entrypointPolicy=keep`: new standard `/command` and bash/PTY
+                `/session` invocations receive the new `OPENSANDBOX_ID` and env, but
+                the running entrypoint is not restarted and keeps its existing env.
+                When server signing is configured and `bootstrap.execd.runtime-init` is enabled, it
+                also binds a new execd token. Initialization authentication must remain
+                disabled for this handler. Null values, `=` in keys, reserved execd env
+                names, invalid keys, and runtime-init binding payloads exceeding
+                64 KiB are rejected with 400.
                 `credentialProxy` is accepted and ignored: the vault is not
                 carried at create time — it is configured after creation through
                 the server-routed Credential Vault API
@@ -188,7 +223,10 @@ class CreateSandboxRequest:
             volumes (list[Volume] | Unset): Storage mounts for the sandbox. Each volume entry specifies a named backend-
                 specific
                 storage source and common mount settings. Exactly one backend type must be specified
-                per volume entry.
+                per volume entry. On fast-sandbox (`templateId` and `rootfsOnly` `snapshotId` creates),
+                up to 8 unique `Volume.pvc` claims (`claimName`) may be attached per sandbox (multiple
+                `subPath` mounts of the same `claimName` share a single drive); `host` and `ossfs` are
+                rejected with 400.
             extensions (CreateSandboxRequestExtensions | Unset): Opaque container for provider-specific or transient
                 parameters not supported by the core API.
 
@@ -200,6 +238,10 @@ class CreateSandboxRequest:
                 - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
                 **Well-known keys**:
+                - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on
+                `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot
+                create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any
+                other value (HTTP 400).
                 - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod
                 names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
                 - `access.renew.extend.seconds` (**deprecated**): Decimal integer

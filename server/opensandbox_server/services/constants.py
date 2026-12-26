@@ -38,6 +38,9 @@ SANDBOX_EMBEDDING_PROXY_PORT_LABEL = (
 SANDBOX_HTTP_PORT_LABEL = "opensandbox.io/http-port"  # maps container 8080 -> host port
 SANDBOX_OSSFS_MOUNTS_LABEL = "opensandbox.io/ossfs-mounts"
 SANDBOX_MANAGED_VOLUMES_LABEL = "opensandbox.io/volume-managed-by"
+# Workload annotation: JSON list of server-managed PVC names and UIDs.
+# An absent annotation means the inventory is unknown, not empty.
+SANDBOX_MANAGED_PVCS_ANNOTATION = "opensandbox.io/managed-pvcs"
 OPEN_SANDBOX_INGRESS_HEADER = "OpenSandbox-Ingress-To"
 OPEN_SANDBOX_EGRESS_AUTH_HEADER = "OPENSANDBOX-EGRESS-AUTH"
 # Response header published by the lifecycle server on endpoint lookups:
@@ -84,14 +87,25 @@ OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH = (
 )
 # OSEP-0025 credential resolver tuning env forwarded to the egress sidecar
 # (must match components/egress/pkg/constants/configuration.go
-# EnvCredentialResolver{Timeout,MaxConcurrency}). Resolver caller auth (D5)
-# is deferred: no auth env exists on either side.
+# EnvCredentialResolver{Timeout,MaxConcurrency}).
 OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"
 )
 OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY"
 )
+# OSEP-0025 ES512 resolver caller authentication: private keys are delivered
+# strictly via read-only 0400 file mounts (never Pod/CR env).
+OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR = (
+    "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
+)
+EGRESS_SIGNING_KEY_MOUNT_PATH = "/run/opensandbox/egress-signing"
+EGRESS_SIGNING_KEY_VOLUME_NAME = "opensandbox-egress-signing-key"
+EGRESS_SIGNING_KEY_FILE = "signing.key"
+EGRESS_SIGNING_KID_FILE = "kid"
+EGRESS_SIGNING_SECRET_PREFIX = "opensandbox-egress-signing"
+# Workload annotation / container label carrying the public EC P-521 JWK only.
+EGRESS_SIGNING_JWK_ANNOTATION = "opensandbox.io/egress-signing-jwk"
 # Server-injected from [egress.upstream_proxy]; admin-only, deliberately not in
 # ALLOWED_EGRESS_ENV_VARS so request env cannot set them.
 # Must match components/egress/pkg/constants/configuration.go EnvUpstreamProxy{,Auth}.
@@ -123,6 +137,9 @@ EGRESS_RESOLVER_MOUNT_PATH = "/run/opensandbox-egress"
 OPENSANDBOX_EGRESS_DROP_TELEMETRY = "OPENSANDBOX_EGRESS_DROP_TELEMETRY"
 OPENSANDBOX_EGRESS_DROP_LOG_RATE = "OPENSANDBOX_EGRESS_DROP_LOG_RATE"
 OPENSANDBOX_EGRESS_DROP_COUNTER_POLL = "OPENSANDBOX_EGRESS_DROP_COUNTER_POLL"
+# Consolidated scan detection JSON env (admin-only, deliberately excluded from
+# ALLOWED_EGRESS_ENV_VARS). Must match components/egress/pkg/constants/configuration.go EnvScanConfig.
+OPENSANDBOX_EGRESS_SCAN_CONFIG = "OPENSANDBOX_EGRESS_SCAN_CONFIG"
 ALLOWED_EGRESS_ENV_VARS = frozenset({
     "OPENSANDBOX_EGRESS_LOG_LEVEL",
     "OPENSANDBOX_EGRESS_DNS_UPSTREAM_TIMEOUT",
@@ -172,6 +189,7 @@ class SandboxErrorCodes:
     K8S_INITIALIZATION_ERROR = "KUBERNETES::INITIALIZATION_ERROR"
     K8S_SANDBOX_NOT_FOUND = "KUBERNETES::SANDBOX_NOT_FOUND"
     K8S_POD_FAILED = "KUBERNETES::POD_FAILED"
+    K8S_INVALID_CONFIGURATION = "KUBERNETES::INVALID_CONFIGURATION"
     K8S_POD_READY_TIMEOUT = "KUBERNETES::POD_READY_TIMEOUT"
     K8S_API_ERROR = "KUBERNETES::API_ERROR"
     K8S_POD_IP_NOT_AVAILABLE = "KUBERNETES::POD_IP_NOT_AVAILABLE"
@@ -213,6 +231,8 @@ class SandboxErrorCodes:
     PVC_VOLUME_NOT_FOUND = "VOLUME::PVC_NOT_FOUND"
     PVC_VOLUME_INSPECT_FAILED = "VOLUME::PVC_INSPECT_FAILED"
     PVC_SUBPATH_UNSUPPORTED_DRIVER = "VOLUME::PVC_SUBPATH_UNSUPPORTED_DRIVER"
+    VOLUME_IN_USE = "VOLUME::IN_USE"
+    VOLUME_CAPACITY_MISMATCH = "VOLUME::CAPACITY_MISMATCH"
     INVALID_OSSFS_VERSION = "VOLUME::INVALID_OSSFS_VERSION"
     INVALID_OSSFS_ENDPOINT = "VOLUME::INVALID_OSSFS_ENDPOINT"
     INVALID_OSSFS_BUCKET = "VOLUME::INVALID_OSSFS_BUCKET"
@@ -280,6 +300,7 @@ __all__ = [
     "EGRESS_RESOLVER_MOUNT_PATH",
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT",
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY",
+    "OPENSANDBOX_EGRESS_SCAN_CONFIG",
     "ALLOWED_EGRESS_ENV_VARS",
     "OPENSANDBOX_RUNTIME_VOLUME_NAME",
     "OPENSANDBOX_RUNTIME_MOUNT_PATH",

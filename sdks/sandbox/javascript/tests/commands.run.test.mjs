@@ -400,6 +400,28 @@ test("native argv preserves literals and execution options", async () => {
   }
 });
 
+test("cancelOnDisconnect maps to cancel_on_disconnect only when opted in", async () => {
+  for (const [opts, expected] of [
+    [{}, undefined],
+    [{ cancelOnDisconnect: false }, undefined],
+    [{ cancelOnDisconnect: true }, true],
+  ]) {
+    let body;
+    const adapter = new CommandsAdapter({}, {
+      baseUrl: "http://localhost",
+      fetch: async (_url, init) => {
+        body = JSON.parse(init.body);
+        return new Response('data: {"type":"execution_complete"}\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    await adapter.run("echo hi", opts);
+    assert.equal(body.cancel_on_disconnect, expected);
+    assert.equal(Object.hasOwn(body, "cancel_on_disconnect"), expected !== undefined);
+  }
+});
+
 test("native argv rejects invalid inputs before transport", async () => {
   const sparse = ["tool"];
   sparse.length = 2;

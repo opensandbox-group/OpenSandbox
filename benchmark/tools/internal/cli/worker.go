@@ -55,6 +55,7 @@ type workerRunOptions struct {
 	Cycles                 int
 	Warmup                 int
 	TemplateID             string
+	EgressEchoHost         string
 	NoLeakAudit            bool
 	LeakAuditGrace         time.Duration
 	LeakAuditGraceSet      bool
@@ -253,6 +254,9 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			hooks = buildClusterBenchHooks(ctx, collCfg, clients, clusterOps, promScraper)
 		}
 	}
+	if strings.TrimSpace(opts.EgressEchoHost) != "" {
+		hooks.EgressEchoHost = strings.TrimSpace(opts.EgressEchoHost)
+	}
 	summary.TelemetryStatus = telemetryStatus
 	summary.LeakAudit = &leakAuditSummary{Skipped: opts.NoLeakAudit || clients == nil}
 
@@ -312,8 +316,9 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 		}
 
 		var (
-			firstErr           error
-			cyclePeakSandboxes int
+			firstErr                     error
+			cyclePeakSandboxes           int
+			cycleExpectedSandboxOOMKills int
 		)
 		for idx, s := range selected {
 			suiteName := s.Name()
@@ -366,6 +371,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 					loadSampler.Start(ctx)
 					suiteHooks.ActiveSandboxReporter = loadSampler.SetActiveSandboxes
 					suiteHooks.StepTelemetrySampler = newCollectorStepTelemetrySampler(loadSampler)
+					suiteHooks.NodeLiveSampler = newCollectorNodeLiveSampler(loadSampler)
 					if suiteName == "high-density-soak" {
 						suiteHooks.SoakLoadSampler = newCollectorSoakSampler(loadSampler, promScraper)
 					}
@@ -394,6 +400,22 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			if res != nil {
 				if p := resolvePeakActiveSandboxes(res, opSamples, loadSampler, nil); p > cyclePeakSandboxes {
 					cyclePeakSandboxes = p
+				}
+				if res.Extra != nil {
+					switch v := res.Extra["expected_sandbox_oom_kills"].(type) {
+					case int:
+						if v > 0 {
+							cycleExpectedSandboxOOMKills += v
+						}
+					case int64:
+						if v > 0 {
+							cycleExpectedSandboxOOMKills += int(v)
+						}
+					case float64:
+						if v > 0 {
+							cycleExpectedSandboxOOMKills += int(math.Round(v))
+						}
+					}
 				}
 				if clients != nil {
 					if promAfter, sErr := promScraper.Snapshot(ctx); sErr == nil {
@@ -466,20 +488,27 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 			switch {
 			case clients != nil && leakAuditor != nil:
 				var minStateRootFreeGiB float64
-				if prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
-					minStateRootFreeGiB = float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB)
+				if _, ok := rep.Suites["high-density-soak"]; ok && prof.Suites.HighDensitySoak != nil && prof.Suites.HighDensitySoak.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = max(minStateRootFreeGiB, float64(prof.Suites.HighDensitySoak.MinStateRootFreeGiB))
+				}
+				if _, ok := rep.Suites["mixed-oom-isolation"]; ok && prof.Suites.MixedOOMIsolation != nil && prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = max(minStateRootFreeGiB, float64(prof.Suites.MixedOOMIsolation.MinStateRootFreeGiB))
+				}
+				if _, ok := rep.Suites["mixed-workload"]; ok && prof.Suites.MixedWorkload != nil && prof.Suites.MixedWorkload.MinStateRootFreeGiB > 0 {
+					minStateRootFreeGiB = max(minStateRootFreeGiB, float64(prof.Suites.MixedWorkload.MinStateRootFreeGiB))
 				}
 				effectiveGrace := collector.AdaptiveLeakAuditGrace(gracePeriod, cyclePeakSandboxes)
 				auditTimeout := effectiveGrace + 45*time.Second
 				auditCtx, cancel := context.WithTimeout(context.Background(), auditTimeout)
 				audit, auditErr := leakAuditor.Audit(auditCtx, collector.LeakAuditOptions{
-					MinStateRootFreeGiB:    minStateRootFreeGiB,
-					BaselineHostOOMKills:   leakBaseline.HostOOMKills,
-					BaselineCgroupOOMKills: leakBaseline.CgroupOOMKills,
-					BaselineCleanSlots:     leakBaseline.CleanSlots,
-					BaselineNonIdleUblk:    leakBaseline.BaselineNonIdleUblk,
-					GracePeriod:            effectiveGrace,
-					DegradedTelemetry:      degradedRun,
+					MinStateRootFreeGiB:     minStateRootFreeGiB,
+					BaselineHostOOMKills:    leakBaseline.HostOOMKills,
+					BaselineCgroupOOMKills:  leakBaseline.CgroupOOMKills,
+					ExpectedSandboxOOMKills: cycleExpectedSandboxOOMKills,
+					BaselineCleanSlots:      leakBaseline.CleanSlots,
+					BaselineNonIdleUblk:     leakBaseline.BaselineNonIdleUblk,
+					GracePeriod:             effectiveGrace,
+					DegradedTelemetry:       degradedRun,
 				})
 				cancel()
 				if auditErr != nil {
@@ -593,7 +622,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim", "mixed-workload", "mixed-oom-isolation", "runtime-init-overhead":
 		return true
 	default:
 		return false
@@ -604,7 +633,7 @@ func hasObservedLeak(a *report.LeakAudit) bool {
 	if a == nil {
 		return false
 	}
-	return a.HostOOMKills > 0 ||
+	return max(0, a.HostOOMKills-a.ExpectedSandboxOOMKills) > 0 ||
 		a.PodCgroupOOMKills > 0 ||
 		a.ResidualSandboxCRs > 0 ||
 		a.ResidualSnapshotCRs > 0 ||
@@ -715,11 +744,60 @@ func buildClusterBenchHooks(
 ) suite.BenchHooks {
 	resolver := &collectorNodeResolver{clients: clients, resourceNS: cfg.ResourceNamespace}
 	hooks := suite.BenchHooks{
-		CacheEvictor:   &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
-		NodeIsolator:   &collectorNodeIsolator{ops: ops},
-		NodeResolver:   resolver,
-		PublishWaiter:  resolver,
-		RolloutTrigger: &collectorRolloutTrigger{ops: ops},
+		CacheEvictor:         &collectorCacheEvictor{ops: ops, poolLow: cfg.PoolLow},
+		NodeIsolator:         &collectorNodeIsolator{ops: ops},
+		NodeResolver:         resolver,
+		PublishWaiter:        resolver,
+		RolloutTrigger:       &collectorRolloutTrigger{ops: ops},
+		EgressScaleTelemetry: &collectorEgressScaleTelemetry{probe: collector.NewEgressPodProbe(cfg, clients, scraper)},
+		SoftReclaimOps:       &collectorSoftReclaimOps{ops: ops, clients: clients, scraper: scraper},
+		OOMBlastRadiusInspector: func(rCtx context.Context, fastletNS, fastletPodName, nodeName string) (*suite.OOMBlastRadiusSnapshot, error) {
+			if ops == nil {
+				return nil, fmt.Errorf("cluster ops unavailable")
+			}
+			snap, err := ops.InspectOOMBlastRadius(rCtx, fastletNS, fastletPodName, nodeName)
+			if snap == nil {
+				return nil, err
+			}
+			ctrs := make([]suite.DaemonContainerHealth, 0, len(snap.Containers))
+			for _, c := range snap.Containers {
+				ctrs = append(ctrs, suite.DaemonContainerHealth{
+					PodName:               c.PodName,
+					ContainerName:         c.ContainerName,
+					Ready:                 c.Ready,
+					State:                 c.State,
+					RestartCount:          c.RestartCount,
+					LastTerminationReason: c.LastTerminationReason,
+					OOMKilled:             c.OOMKilled,
+				})
+			}
+			return &suite.OOMBlastRadiusSnapshot{
+				Timestamp:                snap.Timestamp,
+				NodeName:                 snap.NodeName,
+				NodeReady:                snap.NodeReady,
+				NodeMemoryPressure:       snap.NodeMemoryPressure,
+				FastletPodName:           snap.FastletPodName,
+				FastletPodPhase:          snap.FastletPodPhase,
+				FastletPodReady:          snap.FastletPodReady,
+				RuntimePodName:           snap.RuntimePodName,
+				RuntimePodReady:          snap.RuntimePodReady,
+				Containers:               ctrs,
+				TotalRestarts:            snap.TotalRestarts,
+				AnyContainerOOMKilled:    snap.AnyContainerOOMKilled,
+				SandboxCgroupMemMiB:      snap.SandboxCgroupMemMiB,
+				SandboxCgroupLimitMiB:    snap.SandboxCgroupLimitMiB,
+				SandboxCgroupMaxEvents:   snap.SandboxCgroupMaxEvents,
+				SandboxCgroupOOMEvents:   snap.SandboxCgroupOOMEvents,
+				SandboxCgroupOOMKills:    snap.SandboxCgroupOOMKills,
+				SiblingContainerOOMKills: snap.SiblingContainerOOMKills,
+				PodOuterLocalOOMKills:    snap.PodOuterLocalOOMKills,
+				HostVmstatOOMKills:       snap.HostVmstatOOMKills,
+				HostMemTotalMiB:          snap.HostMemTotalMiB,
+				HostMemAvailableMiB:      snap.HostMemAvailableMiB,
+				CgroupProbeSucceeded:     snap.CgroupProbeSucceeded,
+				Warnings:                 append([]string(nil), snap.Warnings...),
+			}, err
+		},
 		WakeResumeCounter: func(rCtx context.Context) (int64, error) {
 			snap, err := scraper.Snapshot(rCtx)
 			if err != nil || snap == nil || snap.Merged == nil {
@@ -810,26 +888,147 @@ type collectorRolloutTrigger struct {
 	ops *collector.ClusterOps
 }
 
-func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario string, opts suite.RolloutTriggerOptions) (*suite.RolloutTriggerResult, error) {
-	res, err := t.ops.TriggerRollout(ctx, scenario, collector.RolloutTriggerOptions{
-		PoolName:       opts.PoolName,
-		DaemonSetName:  opts.DaemonSetName,
-		Timeout:        opts.Timeout,
-		ColocationHold: opts.ColocationHold,
-		PollInterval:   opts.PollInterval,
-	})
+func toSuiteRolloutResult(res *collector.RolloutTriggerResult) *suite.RolloutTriggerResult {
 	if res == nil {
-		return nil, err
+		return nil
 	}
 	return &suite.RolloutTriggerResult{
-		Scenario:         res.Scenario,
-		Target:           res.Target,
-		TargetNode:       res.TargetNode,
-		DurationSeconds:  res.DurationSeconds,
-		AffectedPods:     res.AffectedPods,
-		RolloutCompleted: res.RolloutCompleted,
-		Detail:           res.Detail,
-	}, err
+		Scenario:                    res.Scenario,
+		Target:                      res.Target,
+		TargetNode:                  res.TargetNode,
+		DurationSeconds:             res.DurationSeconds,
+		AffectedPods:                res.AffectedPods,
+		RolloutCompleted:            res.RolloutCompleted,
+		Detail:                      res.Detail,
+		UpgradePhases:               res.UpgradePhases,
+		FinalUpgradePhase:           res.FinalUpgradePhase,
+		SurgeReadySeconds:           res.SurgeReadySeconds,
+		DrainCompleteSeconds:        res.DrainCompleteSeconds,
+		PoolFastletPodsUnchanged:    res.PoolFastletPodsUnchanged,
+		PoolRevisionUnchanged:       res.PoolRevisionUnchanged,
+		UnexpectedFastletPodChanges: res.UnexpectedFastletPodChanges,
+		OldPodsDraining:             res.OldPodsDraining,
+		BlockedLivelockDetected:     res.BlockedLivelockDetected,
+		ControllerPatchAt:           res.ControllerPatchAt,
+		ControllerTermAt:            res.ControllerTermAt,
+		ControllerReadyAt:           res.ControllerReadyAt,
+		OldFastletPods:              res.OldFastletPods,
+		NewFastletPods:              res.NewFastletPods,
+		DrainingOldPods:             res.DrainingOldPods,
+	}
+}
+
+type collectorPoolRolloutSession struct {
+	handle *collector.PoolRolloutHandle
+}
+
+func (s *collectorPoolRolloutSession) Target() string           { return s.handle.Target() }
+func (s *collectorPoolRolloutSession) OldFastletPods() []string { return s.handle.OldFastletPods() }
+func (s *collectorPoolRolloutSession) WaitDraining(ctx context.Context, timeout time.Duration) (*suite.RolloutTriggerResult, error) {
+	res, err := s.handle.WaitDraining(ctx, timeout)
+	return toSuiteRolloutResult(res), err
+}
+func (s *collectorPoolRolloutSession) OldPodsAlive(ctx context.Context) (int, error) {
+	return s.handle.OldPodsAlive(ctx)
+}
+func (s *collectorPoolRolloutSession) PodAlive(ctx context.Context, podName string) (bool, error) {
+	return s.handle.PodAlive(ctx, podName)
+}
+func (s *collectorPoolRolloutSession) WaitPodsDeleted(ctx context.Context, podNames []string, timeout time.Duration) error {
+	return s.handle.WaitPodsDeleted(ctx, podNames, timeout)
+}
+func (s *collectorPoolRolloutSession) WaitCompleted(ctx context.Context, timeout time.Duration) (*suite.RolloutTriggerResult, error) {
+	res, err := s.handle.WaitCompleted(ctx, timeout)
+	return toSuiteRolloutResult(res), err
+}
+func (s *collectorPoolRolloutSession) Finish(rollback bool) error {
+	return s.handle.Finish(rollback)
+}
+
+func (t *collectorRolloutTrigger) TriggerRollout(ctx context.Context, scenario string, opts suite.RolloutTriggerOptions) (*suite.RolloutTriggerResult, error) {
+	res, err := t.ops.TriggerRollout(ctx, scenario, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		DaemonSetName:     opts.DaemonSetName,
+		DeploymentName:    opts.DeploymentName,
+		NodeName:          opts.NodeName,
+		Timeout:           opts.Timeout,
+		ColocationHold:    opts.ColocationHold,
+		BlockedObserve:    opts.BlockedObserve,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+		AllowPreDrain:     opts.AllowPreDrain,
+		OnBeforePatch:     opts.OnBeforePatch,
+		OnColocationReady: opts.OnColocationReady,
+	})
+	return toSuiteRolloutResult(res), err
+}
+
+func (t *collectorRolloutTrigger) PreparePoolRolloutTarget(ctx context.Context, opts suite.RolloutTriggerOptions) (string, bool, func() error, error) {
+	return t.ops.PreparePoolRolloutTarget(ctx, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		NodeName:          opts.NodeName,
+		Timeout:           opts.Timeout,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+	})
+}
+
+func (t *collectorRolloutTrigger) PrepareColocationNode(ctx context.Context, poolName, nodeName string) (func() error, error) {
+	return t.ops.PrepareColocationNode(ctx, poolName, nodeName)
+}
+
+func (t *collectorRolloutTrigger) PoolFastletPods(ctx context.Context, poolName string) ([]string, error) {
+	return t.ops.ListPoolFastletPodNames(ctx, poolName)
+}
+
+func (t *collectorRolloutTrigger) BeginPoolRollout(ctx context.Context, opts suite.RolloutTriggerOptions) (suite.PoolRolloutSession, error) {
+	handle, err := t.ops.BeginPoolRollout(ctx, collector.RolloutTriggerOptions{
+		PoolName:          opts.PoolName,
+		Timeout:           opts.Timeout,
+		PollInterval:      opts.PollInterval,
+		RelaxAntiAffinity: opts.RelaxAntiAffinity,
+		AllowPreDrain:     opts.AllowPreDrain,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &collectorPoolRolloutSession{handle: handle}, nil
+}
+
+type collectorNodeDrainSession struct {
+	handle *collector.NodeDrainHandle
+}
+
+func (s *collectorNodeDrainSession) TargetNode() string    { return s.handle.TargetNode() }
+func (s *collectorNodeDrainSession) FastletPods() []string { return s.handle.FastletPods() }
+func (s *collectorNodeDrainSession) PodAlive(ctx context.Context, podName string) (bool, error) {
+	return s.handle.PodAlive(ctx, podName)
+}
+func (s *collectorNodeDrainSession) EvictFastletPods(ctx context.Context, timeout time.Duration) error {
+	return s.handle.EvictFastletPods(ctx, timeout)
+}
+func (s *collectorNodeDrainSession) Finish(ctx context.Context) error {
+	return s.handle.Finish(ctx)
+}
+
+func (t *collectorRolloutTrigger) BeginNodeDrain(ctx context.Context, poolName, nodeName string) (suite.NodeDrainSession, error) {
+	handle, err := t.ops.BeginNodeDrain(ctx, poolName, nodeName)
+	if err != nil {
+		return nil, err
+	}
+	return &collectorNodeDrainSession{handle: handle}, nil
+}
+
+func (t *collectorRolloutTrigger) SandboxPlacement(ctx context.Context, sandboxID string) (*suite.SandboxPlacement, error) {
+	podName, podUID, nodeName, err := t.ops.ResolveSandboxPlacement(ctx, sandboxID)
+	if err != nil {
+		return nil, err
+	}
+	return &suite.SandboxPlacement{
+		FastletPodName: podName,
+		FastletPodUID:  podUID,
+		NodeName:       nodeName,
+	}, nil
 }
 
 type collectorNodeResolver struct {
@@ -926,15 +1125,45 @@ func (r *collectorNodeResolver) SandboxNodes(ctx context.Context, sandboxIDs []s
 }
 
 func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandboxID string, pollInterval time.Duration) error {
+	_, _, err := r.waitSandboxPublished(ctx, sandboxID, pollInterval, nil)
+	return err
+}
+
+func (r *collectorNodeResolver) WaitSandboxPublishedWithObserver(
+	ctx context.Context,
+	sandboxID string,
+	pollInterval time.Duration,
+	probePodAlive func(context.Context) (alive bool, checked bool),
+) (bool, bool, error) {
+	return r.waitSandboxPublished(ctx, sandboxID, pollInterval, probePodAlive)
+}
+
+func (r *collectorNodeResolver) waitSandboxPublished(
+	ctx context.Context,
+	sandboxID string,
+	pollInterval time.Duration,
+	probePodAlive func(context.Context) (alive bool, checked bool),
+) (preserved bool, checkedAny bool, err error) {
+	preserved = true
 	if r.clients == nil || r.clients.DynamicClient == nil || strings.TrimSpace(sandboxID) == "" {
-		return nil
+		return preserved, false, nil
 	}
 	if pollInterval < 200*time.Millisecond {
 		pollInterval = 200 * time.Millisecond
 	}
 	for {
+		// Sample Pod liveness strictly BEFORE reading the Sandbox CR: monotonic state
+		// transitions guarantee that (!podAlive && CR != Published) proves premature Pod
+		// deletion, whereas a Pod deleted immediately after Published will not false-fail.
+		var podAlive, podChecked bool
+		if probePodAlive != nil {
+			podAlive, podChecked = probePodAlive(ctx)
+		}
 		var runtimeState string
+		var checkpointPublishState string
 		var foundCR bool
+		var hasTransientErr bool
+		var lastGetErr error
 		for _, fetch := range []func() (*unstructured.Unstructured, error){
 			func() (*unstructured.Unstructured, error) {
 				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha2).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
@@ -943,30 +1172,103 @@ func (r *collectorNodeResolver) WaitSandboxPublished(ctx context.Context, sandbo
 				return r.clients.DynamicClient.Resource(collector.SandboxGVRV1Alpha1).Namespace(r.resourceNS).Get(ctx, sandboxID, metav1.GetOptions{})
 			},
 		} {
-			u, err := fetch()
-			if err != nil {
+			u, getErr := fetch()
+			if getErr != nil {
+				lastGetErr = getErr
+				if !apierrors.IsNotFound(getErr) {
+					hasTransientErr = true
+				}
 				continue
 			}
 			foundCR = true
 			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "state"); ok {
 				runtimeState = strings.TrimSpace(v)
 			}
+			if v, ok, _ := unstructured.NestedString(u.Object, "status", "runtime", "checkpoint", "publishState"); ok {
+				checkpointPublishState = strings.TrimSpace(v)
+			}
 			break
 		}
-		if !foundCR || runtimeState == "" {
-			return nil
-		}
-		switch strings.ToLower(runtimeState) {
-		case "publishing", "pausing":
+		if !foundCR {
+			if !hasTransientErr {
+				return preserved, checkedAny, fmt.Errorf("sandbox %s CR not found while waiting for checkpoint publish: %w", sandboxID, lastGetErr)
+			}
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (last get error: %v): %w", sandboxID, lastGetErr, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		if runtimeState == "" && checkpointPublishState == "" {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (empty runtime status): %w", sandboxID, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		if strings.EqualFold(checkpointPublishState, "failed") || strings.EqualFold(checkpointPublishState, "lost") {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			return preserved, checkedAny, fmt.Errorf("sandbox %s checkpoint publish entered state=%s", sandboxID, checkpointPublishState)
+		}
+		if strings.EqualFold(checkpointPublishState, "published") {
+			if podChecked && podAlive {
+				checkedAny = true
+			}
+			return preserved, checkedAny, nil
+		}
+		if strings.EqualFold(checkpointPublishState, "publishing") {
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (checkpoint.publishState=%s): %w", sandboxID, checkpointPublishState, ctx.Err())
+			case <-time.After(pollInterval):
+			}
+			continue
+		}
+		switch strings.ToLower(runtimeState) {
+		case "publishing", "pausing", "running", "ready", "creating", "pending", "starting":
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return preserved, checkedAny, fmt.Errorf("wait for sandbox %s checkpoint publish (last runtime.state=%s): %w", sandboxID, runtimeState, ctx.Err())
 			case <-time.After(pollInterval):
 			}
 		case "failed", "stopped", "unavailable":
-			return fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
+			if podChecked {
+				checkedAny = true
+				if !podAlive {
+					preserved = false
+				}
+			}
+			return preserved, checkedAny, fmt.Errorf("sandbox %s entered runtime.state=%s while waiting for checkpoint publish", sandboxID, runtimeState)
 		default:
-			return nil
+			if podChecked && podAlive {
+				checkedAny = true
+			}
+			return preserved, checkedAny, nil
 		}
 	}
 }
@@ -1082,7 +1384,9 @@ func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targe
 		SReclaimableMiB:        snap.SReclaimableMiB,
 		SUnreclaimMiB:          snap.SUnreclaimMiB,
 		FCPIDCount:             snap.FCPIDCount,
+		FCPssTotalMiB:          snap.FCPssTotalMiB,
 		FCPssAvgMiB:            snap.FCPssAvgMiB,
+		FCRssTotalMiB:          snap.FCRssTotalMiB,
 		FCRssAvgMiB:            snap.FCRssAvgMiB,
 		FastletRSSMiB:          snap.FastletRSSMiB,
 		EgressRSSMiB:           snap.EgressRSSMiB,
@@ -1100,6 +1404,172 @@ func (c *collectorStepTelemetrySampler) SnapshotNodes(ctx context.Context, targe
 
 func newCollectorStepTelemetrySampler(sampler *collector.LoadSampler) suite.StepTelemetrySampler {
 	return &collectorStepTelemetrySampler{sampler: sampler}
+}
+
+func newCollectorNodeLiveSampler(sampler *collector.LoadSampler) func(string) (suite.NodeLiveSample, bool) {
+	return func(nodeName string) (suite.NodeLiveSample, bool) {
+		if sampler == nil {
+			return suite.NodeLiveSample{}, false
+		}
+		h, ok := sampler.LatestNodeSnapshot(nodeName)
+		if !ok {
+			return suite.NodeLiveSample{}, false
+		}
+		return suite.NodeLiveSample{
+			NodeName:             h.NodeName,
+			CPUUtilPct:           h.CPUUtilPct,
+			CPUIOWaitPct:         h.CPUIOWaitPct,
+			Load1m:               h.Load1m,
+			MemTotalMiB:          h.MemTotalMiB,
+			MemAvailableMiB:      h.MemAvailableMiB,
+			SlabMiB:              h.SlabMiB,
+			SUnreclaimMiB:        h.SUnreclaimMiB,
+			CPUPressureSomeAvg10: h.CPUPSI.SomeAvg10,
+			CPUPressureSomeAvg60: h.CPUPSI.SomeAvg60,
+			MemPressureFullAvg10: h.MemoryPSI.FullAvg10,
+			MemPressureFullAvg60: h.MemoryPSI.FullAvg60,
+			IOPressureFullAvg10:  h.IOPSI.FullAvg10,
+			HostOOMKills:         h.OOMKillTotal,
+			PodCgroupOOMKills:    sampler.LatestPodCgroupOOMDelta(),
+			StateRootFreeGiB:     h.StateRootFreeGiB,
+			ActiveUblkDevices:    h.ActiveUblkDevices,
+			FirecrackerPIDCount:  h.FirecrackerPIDCount,
+		}, true
+	}
+}
+
+type collectorEgressScaleTelemetry struct {
+	probe *collector.EgressPodProbe
+}
+
+func (c *collectorEgressScaleTelemetry) ListFastletPods(ctx context.Context) ([]suite.FastletPodRef, error) {
+	pods, err := c.probe.ListFastletPods(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]suite.FastletPodRef, 0, len(pods))
+	for _, p := range pods {
+		out = append(out, suite.FastletPodRef{
+			Namespace: p.Namespace,
+			PodName:   p.PodName,
+			NodeName:  p.NodeName,
+			PodIP:     p.PodIP,
+		})
+	}
+	return out, nil
+}
+
+func (c *collectorEgressScaleTelemetry) SnapshotPod(ctx context.Context, namespace, podName string) (*suite.EgressPodTelemetrySnapshot, error) {
+	snap, err := c.probe.SnapshotPod(ctx, namespace, podName)
+	if snap == nil {
+		return nil, err
+	}
+	convert := func(in collector.ContainerProcTelemetry) suite.EgressContainerTelemetry {
+		return suite.EgressContainerTelemetry{
+			Timestamp:       in.Timestamp,
+			CPUUsageUsec:    in.CPUUsageUsec,
+			CPUUserUsec:     in.CPUUserUsec,
+			CPUSystemUsec:   in.CPUSystemUsec,
+			NrPeriods:       in.NrPeriods,
+			NrThrottled:     in.NrThrottled,
+			ThrottledUsec:   in.ThrottledUsec,
+			CgroupMemMiB:    in.CgroupMemMiB,
+			PrimaryRSSMiB:   in.PrimaryRSSMiB,
+			PrimaryOpenFDs:  in.PrimaryOpenFDs,
+			PrimaryThreads:  in.PrimaryThreads,
+			MitmRSSMiB:      in.MitmRSSMiB,
+			MitmOpenFDs:     in.MitmOpenFDs,
+			MitmThreads:     in.MitmThreads,
+			MitmPIDCount:    in.MitmPIDCount,
+			Goroutines:      in.Goroutines,
+			PromCPUSeconds:  in.PromCPUSeconds,
+			NftFastLines:    in.NftFastLines,
+			NftMitmLines:    in.NftMitmLines,
+			NftGatewayLines: in.NftGatewayLines,
+		}
+	}
+	return &suite.EgressPodTelemetrySnapshot{
+		Timestamp: snap.Timestamp,
+		Namespace: snap.Namespace,
+		PodName:   snap.PodName,
+		NodeName:  snap.NodeName,
+		Egress:    convert(snap.Egress),
+		Fastlet:   convert(snap.Fastlet),
+		Warnings:  snap.Warnings,
+	}, err
+}
+
+func (c *collectorEgressScaleTelemetry) ReadDenyFirstLogs(ctx context.Context, namespace, podName string, since time.Time) ([]suite.EgressDenyFirstTiming, error) {
+	entries, err := c.probe.ReadDenyFirstLogs(ctx, namespace, podName, since)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]suite.EgressDenyFirstTiming, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, suite.EgressDenyFirstTiming{
+			SubjectUID:    e.SubjectUID,
+			TotalMs:       e.TotalMs,
+			DenyFirstMs:   e.DenyFirstMs,
+			DNSRedirectMs: e.DNSRedirectMs,
+			MitmMs:        e.MitmMs,
+		})
+	}
+	return out, nil
+}
+
+type collectorSoftReclaimOps struct {
+	ops     *collector.ClusterOps
+	clients *collector.Clients
+	scraper *collector.PrometheusScraper
+}
+
+func (c *collectorSoftReclaimOps) PrepareNode(ctx context.Context) (string, func(context.Context) error, error) {
+	return c.ops.PrepareSoftReclaimNode(ctx, c.scraper)
+}
+
+func (c *collectorSoftReclaimOps) CreateTempPool(ctx context.Context, cfg suite.SoftReclaimPoolConfig) (*suite.SoftReclaimPoolInfo, func(context.Context) error, error) {
+	h, err := c.ops.CreateTempSoftReclaimPool(ctx, collector.SoftReclaimPoolSpec{
+		Mode:                  cfg.Mode,
+		EnableSoftReclaim:     cfg.EnableSoftReclaim,
+		TargetBudgetMiB:       cfg.TargetBudgetMiB,
+		MinSlots:              cfg.MinSlots,
+		TemplateVCPUs:         cfg.TemplateVCPUs,
+		TemplateMemoryMiB:     cfg.TemplateMemoryMiB,
+		OvercommitMemoryRatio: cfg.OvercommitMemoryRatio,
+		FastletImage:          cfg.FastletImage,
+		TargetNode:            cfg.TargetNode,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	beforeSnap, _ := collector.ScrapeFastletPromSnapshot(ctx, c.clients, c.scraper, h.Namespace, h.FastletPodName)
+	info := &suite.SoftReclaimPoolInfo{
+		PoolName: h.PoolName, Namespace: h.Namespace, FastletPodName: h.FastletPodName,
+		NodeName: h.NodeName, KernelVersion: h.KernelVersion, FastletImage: h.FastletImage,
+		BudgetMiB: h.BudgetMiB, SandboxMemoryMiB: h.SandboxMemoryMiB, MaxSlots: h.MaxSlots,
+		CollectPromDeltas: func(snapCtx context.Context) (map[string]float64, error) {
+			afterSnap, sErr := collector.ScrapeFastletPromSnapshot(snapCtx, c.clients, c.scraper, h.Namespace, h.FastletPodName)
+			if sErr != nil {
+				return nil, sErr
+			}
+			return collector.ComputeDeltas(beforeSnap, afterSnap), nil
+		},
+	}
+	return info, func(cleanCtx context.Context) error { return c.ops.DeleteTempSoftReclaimPool(cleanCtx, h) }, nil
+}
+
+func (c *collectorSoftReclaimOps) ScrapeFastlet(ctx context.Context, namespace, podName string, includeEffectiveMem bool) (*suite.SoftReclaimMetrics, error) {
+	s, err := collector.ScrapeFastletSoftReclaimMetrics(ctx, c.clients, c.scraper, namespace, podName, includeEffectiveMem)
+	if err != nil || s == nil {
+		return nil, err
+	}
+	return &suite.SoftReclaimMetrics{
+		AggregateMemoryMiB: s.AggregateMemoryMiB, AggregateLimitMiB: s.AggregateLimitMiB,
+		BalloonInflatedMiB: s.BalloonInflatedMiB, ReclaimedBytesBalloon: s.ReclaimedBytesBalloon,
+		ReclaimedBytesCgroup: s.ReclaimedBytesCgroup, GuestOOMEvents: s.GuestOOMEvents,
+		HostOOMEvents: s.HostOOMEvents, WaitDeflateTimeouts: s.WaitDeflateTimeouts,
+		MetricsPresent: s.MetricsPresent, EffectiveMemory: s.EffectiveMemory, AdmissionBlocked: s.AdmissionBlocked,
+	}, nil
 }
 
 func newCollectorSoakSampler(sampler *collector.LoadSampler, scraper *collector.PrometheusScraper) suite.SoakLoadSampler {

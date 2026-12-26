@@ -39,11 +39,14 @@ from opensandbox_server.config import (
     IngressConfig,
 )
 from opensandbox_server.extensions import ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY
+from opensandbox_server.integrations.renew_intent.controller import AccessRenewController
+from opensandbox_server.integrations.renew_intent.logutil import RENEW_SOURCE_SERVER_PROXY
 from opensandbox_server.services.constants import (
     EGRESS_MODE_ENV,
     OTEL_EXPORTER_OTLP_ENDPOINT,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     OPENSANDBOX_EGRESS_SANDBOX_ID,
+    OPENSANDBOX_LIFECYCLE,
     OPENSANDBOX_RUNTIME_MOUNT_PATH,
     OPENSANDBOX_EGRESS_TOKEN,
 )
@@ -76,7 +79,6 @@ from opensandbox_server.api.schema import (
     Host,
     IdlePolicy,
     ImageSpec,
-    LifecycleHook,
     ListSandboxesRequest,
     NetworkPolicy,
     OSSFS,
@@ -209,6 +211,184 @@ async def test_create_sandbox_applies_security_defaults(mock_docker):
     assert "no-new-privileges=true" in host_config.get("security_opt", [])
     assert host_config.get("cap_drop") == service.app_config.docker.drop_capabilities
     assert host_config.get("pids_limit") == service.app_config.docker.pids_limit
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_orders_lifecycle_calls_sent_while_provisioning(mock_docker, tmp_path):
+    """A sandbox is listed once its container exists, before create returns.
+
+    A renew sent in that window used to return 200 and then be overwritten by
+    create's own expiration scheduling, so the sandbox expired at its original
+    time; a delete made create fail with 500. Such calls now run after create.
+    """
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = MagicMock()
+    mock_docker.from_env.return_value = mock_client
+
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+    renewed = datetime.now(timezone.utc) + timedelta(minutes=30)
+    renew_done = threading.Event()
+    renew_threads: list[threading.Thread] = []
+
+    def provision_step(container, sandbox_id, *args, **kwargs):
+        # The container exists now; another client renews the sandbox it just listed.
+        listed = MagicMock()
+        original_expiry = datetime.now(timezone.utc) + timedelta(seconds=120)
+        listed.attrs = {
+            "Config": {
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                    SANDBOX_EXPIRES_AT_LABEL: original_expiry.isoformat(),
+                }
+            }
+        }
+
+        def renew():
+            with patch.object(service, "_get_container_by_sandbox_id", return_value=listed):
+                service.renew_expiration(
+                    sandbox_id, RenewSandboxExpirationRequest(expiresAt=renewed)
+                )
+            renew_done.set()
+
+        t = threading.Thread(target=renew)
+        renew_threads.append(t)
+        t.start()
+        renew_done.wait(0.5)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime", side_effect=provision_step),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 40001),
+                "8080": ("0.0.0.0", 40002),
+            },
+        ),
+    ):
+        response = await service.create_sandbox(request)
+
+    renew_threads[0].join(5)
+    assert renew_done.is_set()
+    assert service._get_tracked_expiration(response.id, {}) == renewed
+    service._remove_expiration_tracking(response.id)
+
+
+@pytest.mark.asyncio
+@patch("opensandbox_server.services.docker.docker_service.docker")
+async def test_create_sandbox_orders_delete_sent_while_provisioning(mock_docker, tmp_path):
+    """A delete sent while create is still provisioning must wait until create finishes.
+
+    Without holding the lifecycle lock across provisioning, delete removed the
+    container before create started it, causing create to fail with 500
+    (DockerNotFound). With the lock held, create completes normally and delete
+    then removes the container, expiration tracking, and persisted metadata.
+    """
+    container = MagicMock()
+    container_removed = threading.Event()
+
+    def remove_container(*args, **kwargs):
+        container_removed.set()
+
+    def start_container():
+        if container_removed.is_set():
+            raise DockerNotFound("No such container")
+
+    container.remove.side_effect = remove_container
+    container.start.side_effect = start_container
+
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    mock_client.api.create_host_config.return_value = {}
+    mock_client.api.create_container.return_value = {"Id": "cid"}
+    mock_client.containers.get.return_value = container
+    mock_docker.from_env.return_value = mock_client
+
+    metadata_root = tmp_path / "metadata"
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=metadata_root)
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=120,
+        resourceLimits=ResourceLimits(root={}),
+        env={},
+        metadata={},
+        entrypoint=["python"],
+    )
+    delete_started = threading.Event()
+    delete_done = threading.Event()
+    delete_finished_during_provision = False
+    delete_errors: list[BaseException] = []
+    delete_threads: list[threading.Thread] = []
+
+    def provision_step(created_container, sandbox_id, *args, **kwargs):
+        nonlocal delete_finished_during_provision
+        created_container.attrs = {
+            "Config": {
+                "Labels": {
+                    SANDBOX_ID_LABEL: sandbox_id,
+                }
+            }
+        }
+        service._metadata_store.set_transition(sandbox_id, "Running", datetime.now(timezone.utc))
+
+        def delete():
+            delete_started.set()
+            try:
+                with patch.object(
+                    service, "_get_container_by_sandbox_id", return_value=created_container
+                ):
+                    service.delete_sandbox(sandbox_id)
+            except BaseException as exc:  # noqa: BLE001
+                delete_errors.append(exc)
+            finally:
+                delete_done.set()
+
+        t = threading.Thread(target=delete)
+        delete_threads.append(t)
+        t.start()
+        delete_started.wait(5)
+        # delete_sandbox must stay blocked until _provision_sandbox releases the lock.
+        delete_finished_during_provision = delete_done.wait(0.2)
+
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime", side_effect=provision_step),
+        patch(
+            "opensandbox_server.services.docker.docker_service.allocate_port_bindings",
+            return_value={
+                "44772": ("0.0.0.0", 40001),
+                "8080": ("0.0.0.0", 40002),
+            },
+        ),
+    ):
+        response = await service.create_sandbox(request)
+
+    delete_threads[0].join(5)
+    assert delete_started.is_set()
+    assert not delete_finished_during_provision
+    assert delete_done.is_set()
+    assert not delete_errors
+    container.start.assert_called_once()
+    container.kill.assert_called_once()
+    container.remove.assert_called_once_with(force=True)
+    assert response.id not in service._sandbox_expirations
+    assert response.id not in service._expiration_timers
+    assert service._metadata_store.get_transition_time(response.id, "Running") is None
+    assert [p for p in metadata_root.rglob("*") if p.is_file()] == []
 
 
 @pytest.mark.asyncio
@@ -591,28 +771,63 @@ async def test_create_sandbox_rejects_pool_ref_on_docker(mock_docker):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hooks", [
+    {"preStart": {"command": ["echo", "a=b"], "timeoutSeconds": 30}},
+    {"periodic": [{"name": "sync", "schedule": "@hourly", "command": ["sync"]}]},
+])
 @patch("opensandbox_server.services.docker.docker_service.docker")
-async def test_create_sandbox_rejects_lifecycle_hooks_on_docker(mock_docker):
-    mock_client = MagicMock()
-    mock_client.containers.list.return_value = []
-    mock_docker.from_env.return_value = mock_client
-
+async def test_create_sandbox_transports_only_lifecycle_hooks(mock_docker, hooks):
+    client = mock_docker.from_env.return_value
+    client.containers.list.return_value = []
+    client.api.create_container.return_value = {"Id": "cid"}
     service = DockerSandboxService(config=_app_config())
-    request = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        entrypoint=["python"],
-        resourceLimits=ResourceLimits(root={}),
-        lifecycle=SandboxLifecycle(
-            preStart=LifecycleHook(command=["true"]),
-        ),
-    )
+    request = CreateSandboxRequest.model_validate({
+        "image": {"uri": "python:3.11"},
+        "entrypoint": ["python"],
+        "resourceLimits": {},
+        "env": {"USER_ENV": "value"},
+        "lifecycle": {**hooks, "renewalPolicy": {"extendSeconds": 3600}},
+    })
 
-    with pytest.raises(HTTPException) as exc:
+    with (
+        patch.object(service, "_ensure_image_available"),
+        patch.object(service, "_prepare_sandbox_runtime"),
+    ):
         await service.create_sandbox(request)
 
+    kwargs = client.api.create_container.call_args.kwargs
+    assert kwargs["labels"][ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
+    assert "USER_ENV=value" in kwargs["environment"]
+    prefix = f"{OPENSANDBOX_LIFECYCLE}="
+    payloads = [
+        entry.removeprefix(prefix) for entry in kwargs["environment"] if entry.startswith(prefix)
+    ]
+    assert [json.loads(payload) for payload in payloads] == [hooks]
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_rejects_lifecycle_hooks_on_windows():
+    service = DockerSandboxService(config=_app_config())
+    request = CreateSandboxRequest.model_validate({
+        "image": {"uri": "dockurr/windows:latest"},
+        "entrypoint": ["cmd"],
+        "resourceLimits": {},
+        "platform": {"os": "windows", "arch": "amd64"},
+        "lifecycle": {"preStart": {"command": ["whoami"]}},
+    })
+
+    with (
+        patch.object(service, "_validate_network_exists") as validate_network,
+        pytest.raises(HTTPException) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    validate_network.assert_not_called()
     assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
-    assert exc.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
-    mock_client.containers.create.assert_not_called()
+    detail = cast(dict[str, Any], exc.value.detail)
+    assert detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert "Windows" in detail["message"]
+    assert "hooks" in detail["message"]
 
 
 @pytest.mark.asyncio
@@ -836,6 +1051,34 @@ def test_fetch_execd_archive_caches_by_platform_key(mock_docker):
     assert amd64_second == b"amd64"
     assert arm64_data == b"arm64"
     assert mock_client.containers.create.call_count == 2
+    container_amd64.remove.assert_called_once_with(force=True)
+    container_arm64.remove.assert_called_once_with(force=True)
+
+
+@pytest.mark.parametrize(
+    "step, cleanup_fails", [("start", False), ("reload", False), ("reload", True)]
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_fetch_execd_archive_cleans_up_on_startup_failure(mock_docker, step, cleanup_fails):
+    client = mock_docker.from_env.return_value
+    client.containers.list.return_value = []
+    container = client.containers.create.return_value
+    failure = DockerException(f"{step} failed")
+    getattr(container, step).side_effect = failure
+    if cleanup_fails:
+        container.remove.side_effect = DockerException("cleanup failed")
+
+    service = DockerSandboxService(config=_app_config())
+    with patch.object(service, "_ensure_image_available"):
+        with pytest.raises(HTTPException) as exc_info:
+            service._fetch_execd_archive()
+
+    assert exc_info.value.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.EXECD_START_FAILED
+    assert exc_info.value.__cause__ is failure
+    container.remove.assert_called_once_with(force=True)
+    container.get_archive.assert_not_called()
+    assert not service._execd_archive_cache
 
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
@@ -993,6 +1236,7 @@ def test_fetch_execd_archive_rejects_session_gate_read_failure(mock_docker):
 
     assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
     assert exc_info.value.detail["code"] == SandboxErrorCodes.EXECD_DISTRIBUTION_FAILED
+    container.remove.assert_called_once_with(force=True)
 
 @patch("opensandbox_server.services.docker.docker_service.docker")
 def test_fetch_execd_archive_maps_platform_typeerror_to_invalid_parameter(mock_docker):
@@ -1332,7 +1576,9 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
         {"Id": "sidecar-id"},
         {"Id": "main-id"},
     ]
-    mock_client.containers.get.side_effect = [MagicMock(id="sidecar-id"), MagicMock(id="main-id")]
+    sidecar_mock = MagicMock(id="sidecar-id")
+    main_mock = MagicMock(id="main-id")
+    mock_client.containers.get.side_effect = [sidecar_mock, main_mock]
     mock_docker.from_env.return_value = mock_client
 
     cfg = _app_config()
@@ -1373,7 +1619,23 @@ async def test_create_sandbox_network_policy_enables_mitm_only_for_credential_pr
     assert f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=true" in sidecar_env
     runtime_volume = "opensandbox-runtime-" + main_kwargs["labels"][SANDBOX_ID_LABEL]
     expected_runtime_bind = f"{runtime_volume}:{OPENSANDBOX_RUNTIME_MOUNT_PATH}:rw"
-    assert sidecar_kwargs["host_config"]["binds"] == [expected_runtime_bind]
+    sidecar_binds = sidecar_kwargs["host_config"]["binds"]
+    assert expected_runtime_bind in sidecar_binds
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in sidecar_binds
+    )
+    assert not any(
+        "/run/opensandbox/egress-signing" in b for b in main_kwargs["host_config"]["binds"]
+    )
+    assert not any("BEGIN PRIVATE KEY" in entry for entry in sidecar_env)
+    assert not any(
+        entry.startswith("OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KID=") for entry in sidecar_env
+    )
+    sidecar_mock.put_archive.assert_called_once()
+    assert sidecar_mock.put_archive.call_args.kwargs["path"] == "/"
+    assert b"signing.key" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    assert b"/kid" in sidecar_mock.put_archive.call_args.kwargs["data"]
+    main_mock.put_archive.assert_not_called()
 
     forwarded_env = main_kwargs["environment"]
     assert "SSL_CERT_FILE=/custom.pem" in forwarded_env
@@ -2336,6 +2598,8 @@ def test_delete_sandbox_concurrent_outcomes(
     service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
     expiration = datetime.now(timezone.utc) + timedelta(hours=1)
     service._metadata_store.set_expiration("sandbox-id", expiration)
+    jwks_invalidator = MagicMock()
+    service.set_jwks_invalidator(jwks_invalidator)
     main = _lifecycle_container("main-id", running=True, paused=False)
     error_type = DockerNotFound if docker_status == 404 else APIError
     error = error_type(message, response=MagicMock(status_code=docker_status), explanation=message)
@@ -2359,19 +2623,459 @@ def test_delete_sandbox_concurrent_outcomes(
             "message": "Sandbox sandbox-id not found.",
         }
         cleanup_sidecar.assert_called_once_with("sandbox-id")
+        jwks_invalidator.assert_called_once_with("sandbox-id")
+        remove_tracking.assert_called_once_with("sandbox-id")
+        cleanup_oem.assert_called_once_with("sandbox-id", main.attrs["Config"]["Labels"])
+        release_mounts.assert_not_called()
+        cleanup_volumes.assert_called_once_with("sandbox-id", [])
+        assert service._metadata_store.get_expiration("sandbox-id") is None
     else:
         assert exc_info.value.detail["code"] == SandboxErrorCodes.SANDBOX_DELETE_FAILED
         assert exc_info.value.detail["message"]
         cleanup_sidecar.assert_not_called()
+        jwks_invalidator.assert_not_called()
+        remove_tracking.assert_not_called()
+        cleanup_oem.assert_not_called()
+        release_mounts.assert_not_called()
+        cleanup_volumes.assert_not_called()
+        assert service._metadata_store.get_expiration("sandbox-id") == expiration.isoformat()
         if expected_status == 500:
             assert str(error) in exc_info.value.detail["message"]
     if failed_operation == "kill":
         main.remove.assert_not_called()
-    remove_tracking.assert_not_called()
-    cleanup_oem.assert_not_called()
+
+
+def test_delete_sandbox_lookup_not_found_cleans_remaining_resources(tmp_path):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    sandbox_id = "sandbox-missing"
+    expiration = datetime.now(timezone.utc) + timedelta(hours=1)
+    service._metadata_store.set_expiration(sandbox_id, expiration)
+    service._metadata_store.set_transition(sandbox_id, "Paused", expiration)
+    service._metadata_store.patch(sandbox_id, {}, {"team": "infra"})
+    timer = MagicMock()
+    service._expiration_timers[sandbox_id] = timer
+    service._sandbox_expirations[sandbox_id] = expiration
+    jwks_invalidator = MagicMock()
+    service.set_jwks_invalidator(jwks_invalidator)
+
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={
+            "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+            "message": f"Sandbox {sandbox_id} not found.",
+        },
+    )
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=not_found),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_cleanup_windows_oem_volume") as cleanup_oem,
+        patch.object(service, "_release_ossfs_mounts") as release_mounts,
+        patch.object(service, "_cleanup_managed_volumes") as cleanup_volumes,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        service.delete_sandbox(sandbox_id)
+
+    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+    assert exc_info.value.detail == not_found.detail
+    timer.cancel.assert_called_once_with()
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+    cleanup_sidecar.assert_called_once_with(sandbox_id)
+    jwks_invalidator.assert_called_once_with(sandbox_id)
+    cleanup_oem.assert_called_once_with(sandbox_id, None)
     release_mounts.assert_not_called()
     cleanup_volumes.assert_not_called()
-    assert service._metadata_store.get_expiration("sandbox-id") == expiration.isoformat()
+    assert service._metadata_store.get_expiration(sandbox_id) is None
+    assert service._metadata_store.get_transition_time(sandbox_id, "Paused") is None
+    assert service._metadata_store.get(sandbox_id, {}) is None
+
+
+@pytest.mark.parametrize("sandbox_id", ["_expiration", "bad..id"])
+def test_delete_sandbox_lookup_not_found_ignores_invalid_metadata_id(sandbox_id):
+    service = DockerSandboxService(config=_app_config())
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={
+            "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+            "message": f"Sandbox {sandbox_id} not found.",
+        },
+    )
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=not_found),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch.object(service, "_cleanup_windows_oem_volume") as cleanup_oem,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        service.delete_sandbox(sandbox_id)
+
+    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+    assert exc_info.value.detail == not_found.detail
+    cleanup_sidecar.assert_called_once_with(sandbox_id)
+    cleanup_oem.assert_called_once_with(sandbox_id, None)
+
+
+@pytest.mark.parametrize("failed_operation", ["kill", "remove"])
+def test_delete_sandbox_mid_delete_not_found_cleans_resources_but_keeps_ossfs_refs(
+    tmp_path, failed_operation
+):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-mid-race"
+    mount_key = "/mnt/ossfs/bucket-race/prefix"
+
+    def inspect_volume(name: str) -> dict:
+        if name == "auto-vol":
+            return {
+                "Labels": {
+                    SANDBOX_MANAGED_VOLUMES_LABEL: "server",
+                    SANDBOX_ID_LABEL: sandbox_id,
+                }
+            }
+        return {"Labels": {}}
+
+    mock_client.api.inspect_volume.side_effect = inspect_volume
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    expiration = datetime.now(timezone.utc) + timedelta(hours=1)
+    service._metadata_store.set_expiration(sandbox_id, expiration)
+    service._metadata_store.patch(sandbox_id, {}, {"team": "infra"})
+    timer = MagicMock()
+    service._expiration_timers[sandbox_id] = timer
+    service._sandbox_expirations[sandbox_id] = expiration
+    service._ossfs_mount_ref_counts[mount_key] = 1
+    jwks_invalidator = MagicMock()
+    service.set_jwks_invalidator(jwks_invalidator)
+
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    main.attrs["Config"]["Labels"].update(
+        {
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_PLATFORM_OS_LABEL: "windows",
+            SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key]),
+            SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps(["auto-vol", "preexisting-vol"]),
+        }
+    )
+    getattr(main, failed_operation).side_effect = DockerNotFound("No such container: main-id")
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=main),
+        patch.object(service, "_cleanup_egress_sidecar") as cleanup_sidecar,
+        patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+        patch(
+            "opensandbox_server.services.docker.ossfs_mixin.subprocess.run",
+            return_value=MagicMock(returncode=0, stderr=""),
+        ) as mock_unmount,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        service.delete_sandbox(sandbox_id)
+
+    assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+    assert exc_info.value.detail == {
+        "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+        "message": f"Sandbox {sandbox_id} not found.",
+    }
+    timer.cancel.assert_called_once_with()
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+    cleanup_sidecar.assert_called_once_with(sandbox_id)
+    jwks_invalidator.assert_called_once_with(sandbox_id)
+    assert service._ossfs_mount_ref_counts[mount_key] == 1
+    mock_unmount.assert_not_called()
+    removed_volumes = [c.args[0] for c in mock_client.api.remove_volume.call_args_list]
+    assert f"opensandbox-win-oem-{sandbox_id}" in removed_volumes
+    assert "auto-vol" in removed_volumes
+    assert "preexisting-vol" not in removed_volumes
+    assert service._metadata_store.get_expiration(sandbox_id) is None
+    assert service._metadata_store.get(sandbox_id, {}) is None
+
+
+def test_delete_sandbox_concurrent_serialized_calls_release_shared_ossfs_once(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-shared-ossfs"
+    mount_key = "/mnt/ossfs/bucket-shared/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    service._ossfs_mount_ref_counts[mount_key] = 2
+
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    main.attrs["Config"]["Labels"].update(
+        {
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key]),
+        }
+    )
+
+    entered_remove = threading.Event()
+    allow_remove = threading.Event()
+    removed = False
+
+    def lookup(_sid: str):
+        if removed:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+                    "message": f"Sandbox {sandbox_id} not found.",
+                },
+            )
+        return main
+
+    def remove_container(**_kwargs):
+        nonlocal removed
+        entered_remove.set()
+        assert allow_remove.wait(timeout=5)
+        removed = True
+
+    main.remove.side_effect = remove_container
+    outcomes: list[object] = []
+
+    def run_delete():
+        try:
+            service.delete_sandbox(sandbox_id)
+            outcomes.append("ok")
+        except HTTPException as exc:
+            outcomes.append(exc.status_code)
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+        patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_unmount,
+    ):
+        first = threading.Thread(target=run_delete)
+        second = threading.Thread(target=run_delete)
+        first.start()
+        assert entered_remove.wait(timeout=5)
+        second.start()
+        allow_remove.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+
+        # A third repeated 404 delete remains idempotent and does not touch ref counts.
+        with pytest.raises(HTTPException) as exc_info:
+            service.delete_sandbox(sandbox_id)
+        assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+
+    assert sorted(str(x) for x in outcomes) == ["404", "ok"]
+    assert service._ossfs_mount_ref_counts[mount_key] == 1
+    mock_unmount.assert_not_called()
+
+
+def test_delete_sandbox_create_rollback_race_releases_shared_ossfs_once(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-create-rollback-race"
+    mount_key = "/mnt/ossfs/bucket-create-race/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    # Another live sandbox already owns one reference to this shared mount.
+    service._ossfs_mount_ref_counts[mount_key] = 1
+
+    created = _lifecycle_container("created-id", running=False, paused=False)
+    created.attrs["Config"]["Labels"].update(
+        {
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key]),
+        }
+    )
+
+    container_visible = False
+    delete_looked_up = threading.Event()
+    create_removed_container = threading.Event()
+    delete_started = threading.Event()
+    delete_outcomes: list[int] = []
+
+    def prepare_mounts(_volumes):
+        service._ossfs_mount_ref_counts[mount_key] += 1
+        return [mount_key]
+
+    def lookup(_sid: str):
+        if not container_visible:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail={
+                    "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+                    "message": f"Sandbox {sandbox_id} not found.",
+                },
+            )
+        delete_looked_up.set()
+        return created
+
+    def kill_container():
+        assert create_removed_container.wait(timeout=5)
+        raise DockerNotFound("No such container: created-id")
+
+    created.kill.side_effect = kill_container
+
+    def run_delete():
+        delete_started.set()
+        try:
+            service.delete_sandbox(sandbox_id)
+        except HTTPException as exc:
+            delete_outcomes.append(exc.status_code)
+
+    delete_thread = threading.Thread(target=run_delete)
+
+    def create_and_start_failing(*_args, **_kwargs):
+        nonlocal container_visible
+        container_visible = True
+        delete_thread.start()
+        assert delete_started.wait(timeout=5)
+        # Provisioning does not hold _sandbox_lifecycle_lock, so DELETE can see
+        # the half-created container before startup failure removes it.
+        assert delete_looked_up.wait(timeout=5)
+        container_visible = False
+        create_removed_container.set()
+        raise DockerException("container start failed")
+
+    request = CreateSandboxRequest(
+        image=ImageSpec(uri="python:3.11"),
+        timeout=60,
+        resourceLimits=ResourceLimits(root={}),
+        entrypoint=["python"],
+    )
+
+    with (
+        patch.object(service, "_prepare_ossfs_mounts", side_effect=prepare_mounts),
+        patch.object(service, "_create_and_start_container", side_effect=create_and_start_failing),
+        patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+        patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+        patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_unmount,
+    ):
+        with pytest.raises(DockerException, match="container start failed"):
+            service._provision_sandbox(
+                sandbox_id,
+                request,
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc) + timedelta(seconds=60),
+                (None, None, None, None),
+            )
+        delete_thread.join(timeout=5)
+
+    assert delete_outcomes == [status.HTTP_404_NOT_FOUND]
+    assert service._ossfs_mount_ref_counts[mount_key] == 1
+    mock_unmount.assert_not_called()
+
+
+def test_delete_sandbox_lookup_not_found_drains_expiration_retry_fallback_mounts(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-retry-fallback"
+    mount_key = "/mnt/ossfs/bucket-retry/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    service._ossfs_mount_ref_counts[mount_key] = 1
+
+    transient_error = HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={"code": SandboxErrorCodes.CONTAINER_QUERY_FAILED, "message": "daemon timeout"},
+    )
+    not_found = HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={
+            "code": SandboxErrorCodes.SANDBOX_NOT_FOUND,
+            "message": f"Sandbox {sandbox_id} not found.",
+        },
+    )
+
+    try:
+        with (
+            patch.object(
+                service,
+                "_get_container_by_sandbox_id",
+                side_effect=[transient_error, not_found, not_found],
+            ),
+            patch.object(service, "_cleanup_egress_sidecar"),
+            patch.object(service, "_cleanup_windows_oem_volume"),
+            patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.subprocess.run",
+                return_value=MagicMock(returncode=0, stderr=""),
+            ) as mock_unmount,
+        ):
+            # Startup-restored expired sandbox fails its first lookup and schedules
+            # a retry carrying fallback_mount_keys.
+            service._expire_sandbox(sandbox_id, fallback_mount_keys=[mount_key])
+            assert sandbox_id in service._expiration_timers
+
+            # Subsequent DELETE hits lookup-stage 404, cancels the retry timer,
+            # and drains the cached fallback mount keys once.
+            with pytest.raises(HTTPException) as exc_info:
+                service.delete_sandbox(sandbox_id)
+            assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+            assert sandbox_id not in service._expiration_timers
+            assert mount_key not in service._ossfs_mount_ref_counts
+            mock_unmount.assert_called_once()
+
+            # A repeated 404 DELETE stays idempotent and does not release again.
+            with pytest.raises(HTTPException) as exc_info:
+                service.delete_sandbox(sandbox_id)
+            assert exc_info.value.status_code == status.HTTP_404_NOT_FOUND
+            mock_unmount.assert_called_once()
+    finally:
+        service.close()
+
+
+def test_delete_sandbox_with_pending_retry_fallback_does_not_double_release(tmp_path):
+    mock_client = MagicMock()
+    mock_client.containers.list.return_value = []
+    sandbox_id = "sandbox-retry-present"
+    mount_key = "/mnt/ossfs/bucket-retry-shared/prefix"
+
+    with patch("docker.from_env", return_value=mock_client):
+        service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(tmp_path / "metadata")
+    service._ossfs_mount_ref_counts[mount_key] = 2
+
+    main = _lifecycle_container("main-id", running=True, paused=False)
+    main.attrs["Config"]["Labels"].update(
+        {
+            SANDBOX_ID_LABEL: sandbox_id,
+            SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key]),
+        }
+    )
+    transient_error = HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail={"code": SandboxErrorCodes.CONTAINER_QUERY_FAILED, "message": "daemon timeout"},
+    )
+
+    try:
+        with (
+            patch.object(
+                service,
+                "_get_container_by_sandbox_id",
+                side_effect=[transient_error, main],
+            ),
+            patch.object(service, "_cleanup_egress_sidecar"),
+            patch.object(service, "_cleanup_windows_oem_volume"),
+            patch("opensandbox_server.services.docker.ossfs_mixin.os.path.ismount", return_value=True),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_unmount,
+        ):
+            service._expire_sandbox(sandbox_id, fallback_mount_keys=[mount_key])
+            assert sandbox_id in service._expiration_timers
+
+            service.delete_sandbox(sandbox_id)
+
+        assert sandbox_id not in service._expiration_timers
+        assert service._ossfs_mount_ref_counts[mount_key] == 1
+        mock_unmount.assert_not_called()
+    finally:
+        service.close()
 
 
 @pytest.mark.parametrize("operation", ["pause", "resume"])
@@ -2798,9 +3502,7 @@ def test_restore_cleans_orphan_sidecar():
     service = DockerSandboxService(config=cfg)
 
     orphan_sidecar = MagicMock()
-    orphan_sidecar.attrs = {
-        "Config": {"Labels": {"opensandbox.io/egress-sidecar-for": "orphan-id"}}
-    }
+    orphan_sidecar.attrs = {"Labels": {"opensandbox.io/egress-sidecar-for": "orphan-id"}}
 
     with (
         patch.object(service.docker_client.containers, "list", return_value=[orphan_sidecar]),
@@ -2939,25 +3641,36 @@ def test_build_labels_stores_renewal_policy_from_lifecycle():
         lifecycle=SandboxLifecycle(renewalPolicy={"extendSeconds": 3600}),
     )
 
-    labels, _ = service._build_labels_and_env("sandbox-renew", request, None)
+    labels, environment = service._build_labels_and_env("sandbox-renew", request, None)
 
     assert labels[ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY] == "3600"
+    assert not any(entry.startswith(f"{OPENSANDBOX_LIFECYCLE}=") for entry in environment)
 
 
-def test_docker_create_rejects_lifecycle_hooks():
+@pytest.mark.parametrize(
+    "key", [OPENSANDBOX_LIFECYCLE, "opensandbox_lifecycle", "OPENSANDBOX_LIFECYCLE={}"]
+)
+def test_docker_rejects_reserved_lifecycle_env(sample_sandbox_request, key):
     service = DockerSandboxService(config=_app_config())
-    request = CreateSandboxRequest(
-        image=ImageSpec(uri="python:3.11"),
-        resourceLimits=ResourceLimits(root={}),
-        env={},
-        entrypoint=["python"],
-        lifecycle=SandboxLifecycle(preStart=LifecycleHook(command=["true"])),
-    )
+    request = CreateSandboxRequest.model_validate(sample_sandbox_request)
+    request.env = {key: "value"}
 
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(service.create_sandbox(request))
-    assert exc.value.status_code == 400
-    assert "hooks" in exc.value.detail["message"]
+        service._build_labels_and_env("sandbox-env", request, None)
+    assert exc.value.status_code == status.HTTP_400_BAD_REQUEST
+    assert OPENSANDBOX_LIFECYCLE in str(exc.value.detail)
+
+
+def test_docker_ignores_reserved_lifecycle_env_in_defaults(sample_sandbox_request):
+    config = _app_config()
+    config.docker.sandbox_env = {OPENSANDBOX_LIFECYCLE: "{}", "KEEP": "yes"}
+    service = DockerSandboxService(config=config)
+    request = CreateSandboxRequest.model_validate(sample_sandbox_request)
+
+    _, environment = service._build_labels_and_env("sandbox-env", request, None)
+
+    assert "KEEP=yes" in environment
+    assert not any(entry.startswith(f"{OPENSANDBOX_LIFECYCLE}=") for entry in environment)
 
 
 def test_docker_create_rejects_idle_policy():
@@ -3397,12 +4110,10 @@ def test_restore_existing_sandboxes_keeps_manual_cleanup_sandbox_with_blanked_ex
     service = DockerSandboxService(config=_app_config())
     container = MagicMock()
     container.attrs = {
-        "Config": {
-            "Labels": {
-                SANDBOX_ID_LABEL: "restored-sandbox",
-                SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-                SANDBOX_EXPIRES_AT_LABEL: "",
-            }
+        "Labels": {
+            SANDBOX_ID_LABEL: "restored-sandbox",
+            SANDBOX_MANUAL_CLEANUP_LABEL: "true",
+            SANDBOX_EXPIRES_AT_LABEL: "",
         }
     }
 
@@ -3801,11 +4512,9 @@ def test_restore_existing_sandboxes_ignores_manual_cleanup_without_warning():
     service = DockerSandboxService(config=_app_config())
     manual_container = MagicMock()
     manual_container.attrs = {
-        "Config": {
-            "Labels": {
-                SANDBOX_ID_LABEL: "manual-id",
-                SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-            }
+        "Labels": {
+            SANDBOX_ID_LABEL: "manual-id",
+            SANDBOX_MANUAL_CLEANUP_LABEL: "true",
         }
     }
 
@@ -3820,37 +4529,32 @@ def test_restore_existing_sandboxes_ignores_manual_cleanup_without_warning():
     mock_warning.assert_not_called()
 
 
-def test_restore_existing_sandboxes_lists_with_ignore_removed():
+def test_restore_existing_sandboxes_lists_sparse_containers():
     service = DockerSandboxService(config=_app_config())
 
     with patch.object(service.docker_client.containers, "list", return_value=[]) as mock_list:
         service._restore_existing_sandboxes()
 
-    mock_list.assert_called_once_with(all=True, ignore_removed=True)
+    mock_list.assert_called_once_with(all=True, sparse=True)
 
 
-def test_restore_existing_sandboxes_skips_container_removed_during_listing(tmp_path):
-    """A container removed between list and inspect must not abort the restore."""
+def test_restore_existing_sandboxes_uses_summary_labels_without_inspect(tmp_path):
+    """Restore from the list snapshot even if a later inspect would return 404."""
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
     expires_at = datetime.now(timezone.utc) + timedelta(hours=1)
     client = MagicMock()
-    client.api.containers.return_value = [{"Id": "removed-id"}, {"Id": "alive-id"}]
-
-    def inspect_container(container_id):
-        if container_id == "removed-id":
-            raise DockerNotFound("No such container: removed-id")
-        return {
-            "Id": container_id,
-            "Config": {
-                "Labels": {
-                    SANDBOX_ID_LABEL: "alive-sandbox",
-                    SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat(),
-                }
+    client.api.containers.return_value = [
+        {"Id": "unrelated-id", "Labels": None},
+        {
+            "Id": "alive-id",
+            "Labels": {
+                SANDBOX_ID_LABEL: "alive-sandbox",
+                SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat(),
             },
-        }
-
-    client.api.inspect_container.side_effect = inspect_container
+        },
+    ]
+    client.api.inspect_container.side_effect = DockerNotFound("No such container")
 
     with (
         patch.object(service.docker_client, "containers", ContainerCollection(client=client)),
@@ -3858,7 +4562,42 @@ def test_restore_existing_sandboxes_skips_container_removed_during_listing(tmp_p
     ):
         service._restore_existing_sandboxes()
 
+    client.api.inspect_container.assert_not_called()
     mock_schedule.assert_called_once_with("alive-sandbox", expires_at)
+
+
+def test_restore_rechecks_shared_mount_owners_before_starting_timers():
+    service = DockerSandboxService(config=_app_config())
+    client = MagicMock()
+    mount = "/mnt/ossfs/bucket-test/shared"
+    deadline = datetime.now(timezone.utc) + timedelta(minutes=10)
+
+    def summary(name):
+        return {
+            "Id": name,
+            "Labels": {
+                SANDBOX_ID_LABEL: name,
+                SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount]),
+                SANDBOX_EXPIRES_AT_LABEL: deadline.isoformat(),
+            },
+        }
+
+    alive = summary("alive")
+    client.api.containers.side_effect = [[summary("deleted"), alive], [alive]]
+
+    def schedule(sandbox_id, expires_at):
+        assert service._ossfs_mount_ref_counts == {mount: 1}
+
+    with (
+        patch.object(service.docker_client, "containers", ContainerCollection(client=client)),
+        patch.object(service, "_schedule_expiration", side_effect=schedule) as timer,
+    ):
+        service._restore_existing_sandboxes()
+
+    timer.assert_called_once_with("alive", deadline)
+    assert client.api.containers.call_count == 2
+    assert client.api.containers.call_args.kwargs["filters"] == {"label": SANDBOX_OSSFS_MOUNTS_LABEL}
+    client.api.inspect_container.assert_not_called()
 
 
 def test_restore_existing_sandboxes_raises_on_docker_list_error():
@@ -3996,29 +4735,59 @@ def test_renew_expiration_sets_future_timestamp_without_create_limit(tmp_path, d
 
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-        patch.object(service, "_schedule_expiration") as mock_schedule,
-        patch.object(service, "_update_container_labels") as mock_update,
+        patch.object(threading.Timer, "start") as start,
     ):
         response = service.renew_expiration(
             "sandbox-1", RenewSandboxExpirationRequest(expiresAt=new_expiration)
         )
 
     assert response.expires_at == new_expiration
-    mock_schedule.assert_called_once_with("sandbox-1", new_expiration)
-    mock_update.assert_called_once_with(container, labels)
-    assert labels[SANDBOX_EXPIRES_AT_LABEL] == new_expiration.isoformat()
+    start.assert_called_once()
+    assert service._sandbox_expirations["sandbox-1"] == new_expiration
+    container.update.assert_not_called()
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
 
 
-def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
+@pytest.mark.parametrize("initial_minutes, manual_minutes", [(2, 60), (60, 10)])
+def test_access_renewal_uses_latest_manual_expiration(tmp_path, initial_minutes, manual_minutes):
+    service = DockerSandboxService(config=_app_config())
+    service._metadata_store = DockerMetadataStore(root=tmp_path)
+    now = datetime.now(timezone.utc)
+    initial = now + timedelta(minutes=initial_minutes)
+    manual = now + timedelta(minutes=manual_minutes)
+    container = MagicMock()
+    container.attrs = {"Config": {"Labels": {SANDBOX_EXPIRES_AT_LABEL: initial.isoformat()}}}
+    sandbox = MagicMock(expires_at=initial)
+    sandbox.status.state = "Running"
+
+    def renew_during_policy_lookup(sandbox_id):
+        service.renew_expiration(sandbox_id, RenewSandboxExpirationRequest(expires_at=manual))
+        return 300
+
+    with (
+        patch.object(service, "get_sandbox", return_value=sandbox),
+        patch.object(service, "get_access_renew_extend_seconds", renew_during_policy_lookup),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(threading.Timer, "start") as start,
+    ):
+        controller = AccessRenewController(service, service)
+        assert controller._try_renew_sync("sandbox-1", source=RENEW_SOURCE_SERVER_PROXY)
+
+    start.assert_called_once()
+    assert service._sandbox_expirations["sandbox-1"] == manual
+    assert service._metadata_store.get_expiration("sandbox-1") == manual.isoformat()
+
+
+def test_renew_expiration_persists_override_without_updating_container_labels(tmp_path):
     service = DockerSandboxService(config=_app_config())
     service._metadata_store = DockerMetadataStore(root=tmp_path / "metadata")
+    original_label = datetime(2026, 7, 9, tzinfo=timezone.utc).isoformat()
     container = MagicMock()
     container.attrs = {
         "Config": {
             "Labels": {
                 SANDBOX_ID_LABEL: "sandbox-1",
-                SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 7, 9, tzinfo=timezone.utc).isoformat(),
+                SANDBOX_EXPIRES_AT_LABEL: original_label,
             }
         }
     }
@@ -4027,14 +4796,128 @@ def test_renew_expiration_persists_override_when_label_refresh_fails(tmp_path):
 
     with (
         patch.object(service, "_get_container_by_sandbox_id", return_value=container),
-        patch.object(service, "_schedule_expiration") as mock_schedule,
-        patch.object(service, "_update_container_labels", side_effect=TypeError("labels unsupported")),
+        patch.object(threading.Timer, "start") as start,
     ):
         response = service.renew_expiration("sandbox-1", request)
 
-    mock_schedule.assert_called_once_with("sandbox-1", new_expiration)
+    start.assert_called_once()
     assert response.expires_at == new_expiration
+    container.update.assert_not_called()
+    assert container.attrs["Config"]["Labels"][SANDBOX_EXPIRES_AT_LABEL] == original_label
     assert service._metadata_store.get_expiration("sandbox-1") == new_expiration.isoformat()
+
+
+@pytest.mark.parametrize("failure", ["start", "persist"])
+def test_failed_renewal_keeps_original_timer_and_deadline(failure):
+    service = DockerSandboxService(config=_app_config())
+    original = datetime.now(timezone.utc) + timedelta(minutes=5)
+    request = RenewSandboxExpirationRequest(expires_at=original + timedelta(hours=1))
+    container = _mock_container("sb", extra_labels={SANDBOX_EXPIRES_AT_LABEL: original.isoformat()})
+    service._metadata_store.set_expiration("sb", original)
+    with service._sandbox_lifecycle_lock("sb"):
+        service._schedule_expiration("sb", original)
+    old = service._expiration_timers["sb"]
+    candidates = []
+    start = threading.Timer.start
+
+    def start_candidate(timer):
+        candidates.append(timer)
+        if failure == "start":
+            raise RuntimeError("can't start new thread")
+        start(timer)
+
+    try:
+        with (
+            patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+            patch.object(threading.Timer, "start", start_candidate),
+            patch.object(service._metadata_store, "set_expiration", side_effect=OSError("disk full")) as write,
+            pytest.raises(HTTPException) as error,
+        ):
+            service.renew_expiration("sb", request)
+        assert error.value.status_code == 500
+        assert write.call_count == (1 if failure == "persist" else 0)
+        container.update.assert_not_called()
+        assert service._expiration_timers["sb"] is old
+        assert old.is_alive() and not old.finished.is_set()
+        assert service._get_tracked_expiration("sb", {}) == original
+        assert service._metadata_store.get_expiration("sb") == original.isoformat()
+        assert container.attrs["Config"]["Labels"][SANDBOX_EXPIRES_AT_LABEL] == original.isoformat()
+        if failure == "persist":
+            candidates[0].join(2)
+            assert not candidates[0].is_alive()
+        with patch.object(service, "_expire_sandbox_locked") as expire:
+            # Even a callback already queued before rollback must be ignored.
+            if failure == "persist":
+                candidates[0].function()
+                expire.assert_not_called()
+            old.function()
+            expire.assert_called_once_with("sb")
+    finally:
+        for timer in [old, *candidates]:
+            timer.cancel()
+            if timer.ident is not None:
+                timer.join(2)
+
+
+@pytest.mark.parametrize("contender", ["delete", "old_callback"])
+def test_renewal_commit_serializes_with_delete_and_old_callback(contender):
+    service = DockerSandboxService(config=_app_config())
+    original = datetime.now(timezone.utc) + timedelta(minutes=5)
+    renewed = original + timedelta(hours=1)
+    container = _mock_container("sb", extra_labels={SANDBOX_EXPIRES_AT_LABEL: original.isoformat()})
+    blocked, release = threading.Event(), threading.Event()
+    persist = service._metadata_store.set_expiration
+
+    def delayed_write(sandbox_id, expires_at):
+        blocked.set()
+        assert release.wait(5)
+        persist(sandbox_id, expires_at)
+
+    with (
+        patch.object(threading.Timer, "start"),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container) as lookup,
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service._metadata_store, "set_expiration", side_effect=delayed_write),
+    ):
+        with service._sandbox_lifecycle_lock("sb"):
+            service._schedule_expiration("sb", original)
+        old = service._expiration_timers["sb"]
+        _run_lifecycle_interleaving(
+            lambda: service.renew_expiration("sb", RenewSandboxExpirationRequest(expires_at=renewed)),
+            old.function if contender == "old_callback" else lambda: service.delete_sandbox("sb"),
+            blocked,
+            release,
+        )
+    assert old.finished.is_set()
+    if contender == "delete":
+        container.remove.assert_called_once_with(force=True)
+        assert "sb" not in service._expiration_timers
+        assert "sb" not in service._sandbox_expirations
+        assert service._metadata_store.get_expiration("sb") is None
+    else:
+        lookup.assert_called_once_with("sb")
+        container.remove.assert_not_called()
+        assert service._get_tracked_expiration("sb", {}) == renewed
+        assert service._metadata_store.get_expiration("sb") == renewed.isoformat()
+
+
+def test_long_expiration_rearms_at_platform_timeout_without_deleting():
+    service = DockerSandboxService(config=_app_config())
+    deadline = datetime.now(timezone.utc) + timedelta(hours=1)
+    container = _mock_container("sb")
+    with (
+        patch("opensandbox_server.services.docker.docker_service.TIMEOUT_MAX", 60),
+        patch.object(threading.Timer, "start"),
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+    ):
+        with service._sandbox_lifecycle_lock("sb"):
+            service._schedule_expiration("sb", deadline)
+        first = service._expiration_timers["sb"]
+        assert first.interval == 60
+        first.function()
+        assert service._expiration_timers["sb"] is not first
+        assert service._get_tracked_expiration("sb", {}) == deadline
+        container.remove.assert_not_called()
 
 
 def test_get_tracked_expiration_prefers_persisted_override(tmp_path):
@@ -4054,11 +4937,9 @@ def test_restore_existing_sandboxes_prefers_persisted_expiration_override(tmp_pa
     service._metadata_store.set_expiration("sandbox-1", persisted)
     container = MagicMock()
     container.attrs = {
-        "Config": {
-            "Labels": {
-                SANDBOX_ID_LABEL: "sandbox-1",
-                SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
-            }
+        "Labels": {
+            SANDBOX_ID_LABEL: "sandbox-1",
+            SANDBOX_EXPIRES_AT_LABEL: datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
         }
     }
 
@@ -4130,7 +5011,6 @@ def test_renew_waits_for_inflight_expiration_before_reporting_success():
     with (
         patch.object(service, "_get_container_by_sandbox_id", side_effect=lookup),
         patch.object(service, "_schedule_expiration"),
-        patch.object(service, "_update_container_labels"),
         patch.object(service, "_cleanup_egress_sidecar"),
         patch.object(service, "_cleanup_windows_oem_volume"),
         patch.object(service, "_cleanup_managed_volumes"),
@@ -4220,17 +5100,18 @@ class TestBuildVolumeBinds:
         assert "/data/work:/mnt/work:rw" in binds
         assert "/data/shared:/mnt/data:ro" in binds
 
-    def test_single_pvc_volume_rw(self, mock_docker):
+    @pytest.mark.parametrize("claim_name", ["my-shared-volume", "my.shared-volume"])
+    def test_single_pvc_volume_rw(self, mock_docker, claim_name):
         mock_docker.from_env.return_value = MagicMock()
         service = DockerSandboxService(config=_app_config())
         volume = Volume(
             name="shared-data",
-            pvc=PVC(claim_name="my-shared-volume"),
+            pvc=PVC(claim_name=claim_name),
             mount_path="/mnt/data",
             read_only=False,
         )
         binds = service._build_volume_binds([volume])
-        assert binds == ["my-shared-volume:/mnt/data:rw"]
+        assert binds == [f"{claim_name}:/mnt/data:rw"]
 
     def test_single_pvc_volume_ro(self, mock_docker):
         mock_docker.from_env.return_value = MagicMock()
@@ -4545,6 +5426,7 @@ class TestDockerVolumeValidation:
 
         def create_volume(name, labels):
             volumes[name] = {"Name": name, "Labels": labels}
+            return volumes[name]
 
         mock_client.api.inspect_volume.side_effect = inspect_volume
         mock_client.api.create_volume.side_effect = create_volume
@@ -4594,14 +5476,21 @@ class TestDockerVolumeValidation:
 
         assert raised is pull_failed
 
-    def test_pvc_volume_auto_created_when_not_found(self, mock_docker):
+    @pytest.mark.parametrize(
+        "labels,created",
+        [
+            ({SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-1"}, True),
+            ({SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-2"}, False),
+            (None, False),
+        ],
+    )
+    def test_pvc_volume_creation_checks_returned_labels(self, mock_docker, labels, created):
+        """Another caller may create the volume between inspect and create."""
         mock_client = MagicMock()
         mock_client.containers.list.return_value = []
-        mock_client.api.inspect_volume.side_effect = [
-            DockerNotFound("volume not found"),
-            {"Name": "my-volume", "Driver": "local", "Mountpoint": "/var/lib/docker/volumes/my-volume/_data"},
-        ]
-        mock_client.api.create_volume.return_value = {}
+        info = {"Name": "my-volume", "Labels": labels}
+        mock_client.api.inspect_volume.side_effect = DockerNotFound("volume not found")
+        mock_client.api.create_volume.return_value = info
         mock_docker.from_env.return_value = mock_client
 
         cfg = _app_config()
@@ -4613,14 +5502,25 @@ class TestDockerVolumeValidation:
             mount_path="/mnt/data",
             read_only=False,
         )
-        vol_info, auto_created = service._validate_pvc_volume(volume)
+        vol_info, auto_created = service._validate_pvc_volume(volume, "sandbox-1")
 
+        assert vol_info == info
+        assert auto_created is created
         mock_client.api.create_volume.assert_called_once_with(
             name="my-volume",
-            labels={"opensandbox.io/volume-managed-by": "server"},
+            labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-1"},
         )
-        assert vol_info["Name"] == "my-volume"
-        assert auto_created is True
+
+    def test_cleanup_skips_volume_recreated_by_another_sandbox(self, mock_docker):
+        mock_client = mock_docker.from_env.return_value
+        mock_client.api.inspect_volume.return_value = {
+            "Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: "sandbox-2"},
+        }
+        service = DockerSandboxService(config=_app_config())
+
+        service._cleanup_managed_volumes("sandbox-1", ["my-volume"])
+
+        mock_client.api.remove_volume.assert_not_called()
 
     def test_ossfs_inline_credentials_missing_rejected(self, mock_docker):
         mock_client = MagicMock()
@@ -5039,14 +5939,11 @@ class TestDockerVolumeValidation:
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
         container = MagicMock()
         container.attrs = {
-            "Config": {
-                "Labels": {
-                    SANDBOX_ID_LABEL: "sandbox-1",
-                    SANDBOX_EXPIRES_AT_LABEL: expires_at,
-                    SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
-                }
-            },
-            "State": {"Running": True},
+            "Labels": {
+                SANDBOX_ID_LABEL: "sandbox-1",
+                SANDBOX_EXPIRES_AT_LABEL: expires_at,
+                SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
+            }
         }
         mock_client = MagicMock()
         mock_client.containers.list.return_value = [container]
@@ -5082,7 +5979,9 @@ class TestDockerVolumeValidation:
             "State": {"Running": True},
         }
         mock_client = MagicMock()
-        mock_client.containers.list.return_value = [container_a, container_b]
+        mock_client.containers.list.return_value = [
+            MagicMock(attrs=container.attrs["Config"]) for container in (container_a, container_b)
+        ]
         mock_client.containers.get.side_effect = lambda name: {
             "sandbox-sandbox-a": container_a,
             "sandbox-sandbox-b": container_b,
@@ -5103,14 +6002,11 @@ class TestDockerVolumeValidation:
         mount_key = "/mnt/ossfs/bucket-manual/data"
         container = MagicMock()
         container.attrs = {
-            "Config": {
-                "Labels": {
-                    SANDBOX_ID_LABEL: "sandbox-manual",
-                    SANDBOX_MANUAL_CLEANUP_LABEL: "true",
-                    SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
-                }
-            },
-            "State": {"Running": True},
+            "Labels": {
+                SANDBOX_ID_LABEL: "sandbox-manual",
+                SANDBOX_MANUAL_CLEANUP_LABEL: "true",
+                SANDBOX_OSSFS_MOUNTS_LABEL: f'["{mount_key}"]',
+            }
         }
         mock_client = MagicMock()
         mock_client.containers.list.return_value = [container]
@@ -6984,6 +7880,88 @@ async def test_create_sandbox_cleans_up_after_egress_sidecar_start_failure(
         name=runtime_volume, labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"}
     )
     client.api.remove_volume.assert_called_once_with(runtime_volume)
+
+
+@pytest.mark.parametrize("remove_fails", [False, True])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_expiration_timer_fails_to_start(
+    egress_port_retry_sandbox, egress_port_binding_sets, remove_fails
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": 60})
+    bindings = egress_port_binding_sets[0]
+    sandbox_id = "timer-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+    if remove_fails:
+        main.remove.side_effect = DockerException("container removal failed")
+
+    timer_error = RuntimeError("can't start new thread")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=bindings),
+        patch.object(docker_service, "release_port_bindings") as release,
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(threading.Timer, "start", side_effect=timer_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is timer_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    release.assert_called_once_with(bindings)
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+    if remove_fails:
+        sidecar.remove.assert_not_called()
+        client.api.remove_volume.assert_not_called()
+    else:
+        sidecar.remove.assert_called_once_with(force=True)
+        client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+
+
+@pytest.mark.parametrize("timeout", [None, 60])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_response_construction_fails(
+    egress_port_retry_sandbox, egress_port_binding_sets, timeout
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": timeout})
+    sandbox_id = "response-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+
+    response_error = RuntimeError("failed to build create response")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(docker_service, "Timer") as timer,
+        patch.object(docker_service, "CreateSandboxResponse", side_effect=response_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is response_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    sidecar.remove.assert_called_once_with(force=True)
+    client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+    if timeout is not None:
+        timer.return_value.start.assert_called_once_with()
+        timer.return_value.cancel.assert_called_once_with()
+    else:
+        timer.assert_not_called()
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
 
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])

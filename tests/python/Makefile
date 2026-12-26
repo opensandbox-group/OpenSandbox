@@ -1,4 +1,4 @@
-.PHONY: sync sync-dev test test-k8s test-sandbox test-manager test-code test-pool test-credential-vault test-fsb test-fsb-idle-pause lint fmt
+.PHONY: sync sync-dev test test-k8s test-sandbox test-manager test-code test-pool test-credential-vault test-resolver-auth test-fsb test-fsb-idle-pause test-fsb-volumes lint fmt
 
 sync:
 	uv sync
@@ -7,7 +7,7 @@ sync-dev:
 	uv sync --group dev
 
 test:
-	uv run pytest --ignore=tests/test_execd_hardening_e2e.py --ignore=tests/test_fsb_e2e.py --ignore=tests/test_fsb_idle_pause_e2e.py
+	uv run pytest --ignore=tests/test_execd_hardening_e2e.py --ignore=tests/test_fsb_e2e.py --ignore=tests/test_fsb_idle_pause_e2e.py --ignore=tests/test_fsb_volumes_e2e.py
 
 test-kubernetes-mini:
 	uv run pytest \
@@ -29,6 +29,9 @@ test-pool:
 test-credential-vault:
 	uv run pytest tests/test_credential_vault_e2e.py
 
+test-resolver-auth:
+	uv run pytest tests/test_resolver_auth_e2e.py
+
 # fast-sandbox (fsb) integration env: requires the stack from
 # scripts/fast-sandbox-env/integration-env.sh up plus
 # OPENSANDBOX_TEST_FSB_TEMPLATE_ID; skipped everywhere else.
@@ -40,6 +43,11 @@ test-fsb:
 # OPENSANDBOX_TEST_IDLE_PAUSE=1; skipped everywhere else.
 test-fsb-idle-pause:
 	uv run pytest tests/test_fsb_idle_pause_e2e.py
+
+# OSEP-0037 virtio-blk volumes suite: requires the stack brought up with
+# VOLUME_STORE=1 (integration-env.sh volumes-e2e); skipped everywhere else.
+test-fsb-volumes:
+	uv run pytest tests/test_fsb_volumes_e2e.py
 
 lint:
 	uv run ruff check tests benchmarks

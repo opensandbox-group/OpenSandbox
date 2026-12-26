@@ -26,18 +26,24 @@ import java.time.OffsetDateTime
  * - Running: Sandbox is running and ready to accept requests
  * - Pausing: Sandbox is in the process of pausing
  * - Paused: Sandbox has been paused while retaining its state
+ * - Resuming: Sandbox is being restored after a pause
  * - Stopping: Sandbox is being terminated
  * - Terminated: Sandbox has been successfully terminated
  * - Failed: Sandbox encountered a critical error
+ *
+ * Sandbox listings can report [RESUMING] during restore. You can filter for it with [SandboxFilter].
  *
  * State transitions:
  * - Pending → Running (after creation completes)
  * - Running → Pausing (when pause is requested)
  * - Pausing → Paused (pause operation completes)
- * - Paused → Running (when resume is requested)
+ * - Paused → Resuming (when resume is requested)
+ * - Failed → Resuming (when an explicit retry is accepted for a Kubernetes BatchSandbox
+ *   with ResumeFailed=True and no terminal Pod failure)
+ * - Resuming → Running (when resume completes)
  * - Running/Paused → Stopping (when kill is requested or TTL expires)
  * - Stopping → Terminated (kill/timeout operation completes)
- * - Pending/Running/Paused → Failed (on error)
+ * - Pending/Running/Paused/Resuming → Failed (on error)
  *
  * Note: New state values may be added in future versions.
  * Clients should handle unknown state values gracefully.
@@ -47,6 +53,7 @@ object SandboxState {
     const val RUNNING = "Running"
     const val PAUSING = "Pausing"
     const val PAUSED = "Paused"
+    const val RESUMING = "Resuming"
     const val STOPPING = "Stopping"
     const val TERMINATED = "Terminated"
     const val FAILED = "Failed"
@@ -59,7 +66,7 @@ object SandboxState {
  * @property states Filter by sandbox states (e.g., RUNNING, PAUSED)
  * @property metadata Filter by metadata key-value pairs
  * @property pageSize Number of items per page
- * @property page Page number (0-indexed)
+ * @property page Page number (1-indexed)
  */
 class SandboxFilter private constructor(
     val states: List<String>?,
@@ -188,6 +195,20 @@ class SandboxImageAuth private constructor(
     companion object {
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        /** Lenient wire decoder: servers redact registry passwords on read-back. */
+        internal fun fromWire(
+            username: String?,
+            password: String?,
+        ): SandboxImageAuth? {
+            if (username.isNullOrBlank() && password.isNullOrBlank()) {
+                return null
+            }
+            return SandboxImageAuth(
+                username = username.orEmpty(),
+                password = password.orEmpty(),
+            )
+        }
     }
 
     class Builder {
@@ -1087,17 +1108,78 @@ class PaginationInfo(
  * @property cpuThrottledUsec Sandbox base throttled time in microseconds since the allocation baseline, if available
  * @property workloadCpuNrThrottled Workload throttled periods since the allocation baseline, if available
  * @property workloadCpuThrottledUsec Workload throttled time in microseconds since the allocation baseline, if available
+ * @property cpuSomePressureAvg10 Sandbox CPU some pressure avg10 percentage, if available
+ * @property memFullPressureAvg10 Sandbox memory full pressure avg10 percentage, if available
+ * @property ioFullPressureAvg10 Sandbox I/O full pressure avg10 percentage, if available
  */
-class SandboxMetrics
+class SandboxMetrics private constructor(
+    val cpuCount: Float,
+    val cpuUsedPercentage: Float,
+    val memoryTotalInMiB: Float,
+    val memoryUsedInMiB: Float,
+    val timestamp: Long,
+    val cpuNrThrottled: Long?,
+    val cpuThrottledUsec: Long?,
+    val workloadCpuNrThrottled: Long?,
+    val workloadCpuThrottledUsec: Long?,
+    val cpuSomePressureAvg10: Double?,
+    val memFullPressureAvg10: Double?,
+    val ioFullPressureAvg10: Double?,
+) {
     @JvmOverloads
     constructor(
-        val cpuCount: Float,
-        val cpuUsedPercentage: Float,
-        val memoryTotalInMiB: Float,
-        val memoryUsedInMiB: Float,
-        val timestamp: Long,
-        val cpuNrThrottled: Long? = null,
-        val cpuThrottledUsec: Long? = null,
-        val workloadCpuNrThrottled: Long? = null,
-        val workloadCpuThrottledUsec: Long? = null,
+        cpuCount: Float,
+        cpuUsedPercentage: Float,
+        memoryTotalInMiB: Float,
+        memoryUsedInMiB: Float,
+        timestamp: Long,
+        cpuNrThrottled: Long? = null,
+        cpuThrottledUsec: Long? = null,
+        workloadCpuNrThrottled: Long? = null,
+        workloadCpuThrottledUsec: Long? = null,
+    ) : this(
+        cpuCount,
+        cpuUsedPercentage,
+        memoryTotalInMiB,
+        memoryUsedInMiB,
+        timestamp,
+        cpuNrThrottled,
+        cpuThrottledUsec,
+        workloadCpuNrThrottled,
+        workloadCpuThrottledUsec,
+        null,
+        null,
+        null,
     )
+
+    companion object {
+        internal fun fromWire(
+            cpuCount: Float,
+            cpuUsedPercentage: Float,
+            memoryTotalInMiB: Float,
+            memoryUsedInMiB: Float,
+            timestamp: Long,
+            cpuNrThrottled: Long?,
+            cpuThrottledUsec: Long?,
+            workloadCpuNrThrottled: Long?,
+            workloadCpuThrottledUsec: Long?,
+            cpuSomePressureAvg10: Double?,
+            memFullPressureAvg10: Double?,
+            ioFullPressureAvg10: Double?,
+        ): SandboxMetrics =
+            SandboxMetrics(
+                cpuCount,
+                cpuUsedPercentage,
+                memoryTotalInMiB,
+                memoryUsedInMiB,
+                timestamp,
+                cpuNrThrottled,
+                cpuThrottledUsec,
+                workloadCpuNrThrottled,
+                workloadCpuThrottledUsec,
+                cpuSomePressureAvg10,
+                memFullPressureAvg10,
+                ioFullPressureAvg10,
+            )
+    }
+}

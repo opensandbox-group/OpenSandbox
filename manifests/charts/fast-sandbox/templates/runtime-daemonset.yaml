@@ -3,23 +3,38 @@
 {{- $dartDiscover := printf "dns:dart.%s.svc.cluster.local:%d" $ns (int .Values.runtime.dartPeerPort) }}
 {{- $probeCmd := printf "curl -fsS -X POST --unix-socket %s/runtime.sock -H 'Content-Type: application/json' -d \"{\\\"podUid\\\":\\\"$POD_UID\\\",\\\"namespace\\\":\\\"%s\\\"}\" http://firecracker-agent/v1/health | grep -q '\"ok\":true'" .Values.runtime.socketDir $ns }}
 {{- $overlaybdRecoveryMode := "auto" }}
-{{- $overlaybdRecoveryTimeout := 60 }}
 {{- if .Values.runtime.overlaybd.enabled }}
 {{-   $overlaybdRecoveryMode = default "auto" .Values.runtime.overlaybd.recoveryMode }}
-{{-   if not (has $overlaybdRecoveryMode (list "off" "auto" "manual")) }}
-{{-     fail (printf "runtime.overlaybd.recoveryMode must be off, auto, or manual (got %v)" $overlaybdRecoveryMode) }}
+{{-   if not (has $overlaybdRecoveryMode (list "off" "auto")) }}
+{{-     fail (printf "runtime.overlaybd.recoveryMode must be off or auto (got %v)" $overlaybdRecoveryMode) }}
 {{-   end }}
-{{-   if hasKey .Values.runtime.overlaybd "recoveryTimeout" }}
-{{-     if not (kindIs "invalid" .Values.runtime.overlaybd.recoveryTimeout) }}
-{{-       $rawTimeout := printf "%v" .Values.runtime.overlaybd.recoveryTimeout }}
-{{-       if not (regexMatch "^[1-9][0-9]*$" $rawTimeout) }}
-{{-         fail (printf "runtime.overlaybd.recoveryTimeout must be an integer between 1 and 600 (got %v)" .Values.runtime.overlaybd.recoveryTimeout) }}
-{{-       end }}
-{{-       $overlaybdRecoveryTimeout = int .Values.runtime.overlaybd.recoveryTimeout }}
-{{-     end }}
+{{- end }}
+{{- include "fast-sandbox.validateVolumeStore" . }}
+{{- $volumeStoreEnabled := eq (include "fast-sandbox.volumeStoreEnabled" .) "true" }}
+{{- $volumeStore := dict }}
+{{- $volumeStoreMountPath := "" }}
+{{- $volumeStoreHostMountPath := "" }}
+{{- $volumeStoreExistingClaim := "" }}
+{{- $volumeStoreDriver := "auto" }}
+{{- $volumeStoreDeliveryMode := "hostpath" }}
+{{- $volumeStoreSeedSizes := list }}
+{{- $nodeReadinessMinMemory := "2GiB" }}
+{{- if $volumeStoreEnabled }}
+{{-   $volumeStore = index (.Values.runtime | default dict) "volumeStore" }}
+{{-   $volumeStoreMountPath = include "fast-sandbox.volumeStoreMountPath" . }}
+{{-   $volumeStoreHostMountPath = include "fast-sandbox.volumeStoreHostMountPath" . }}
+{{-   if hasKey $volumeStore "existingClaim" }}
+{{-     $volumeStoreExistingClaim = trim (toString (default "" $volumeStore.existingClaim)) }}
 {{-   end }}
-{{-   if or (lt $overlaybdRecoveryTimeout 1) (gt $overlaybdRecoveryTimeout 600) }}
-{{-     fail (printf "runtime.overlaybd.recoveryTimeout must be an integer between 1 and 600 (got %d)" $overlaybdRecoveryTimeout) }}
+{{-   if hasKey $volumeStore "driver" }}
+{{-     $volumeStoreDriver = trim (toString (default "" $volumeStore.driver)) }}
+{{-   end }}
+{{-   $volumeStoreDeliveryMode = include "fast-sandbox.volumeStoreDeliveryMode" . }}
+{{-   if and (hasKey $volumeStore "seedSizes") (kindIs "slice" $volumeStore.seedSizes) }}
+{{-     $volumeStoreSeedSizes = $volumeStore.seedSizes }}
+{{-   end }}
+{{-   if and (eq $volumeStoreDeliveryMode "hostpath") (eq $volumeStoreDriver "juicefs") }}
+{{-     $nodeReadinessMinMemory = "6GiB" }}
 {{-   end }}
 {{- end }}
 ---
@@ -156,7 +171,16 @@ data:
       fcVersion: v1.16.1
       interval: 5m
       minFree: 10GiB
-      minMemory: 2GiB
+      minMemory: {{ $nodeReadinessMinMemory }}
+    {{- if $volumeStoreEnabled }}
+    volumeStore:
+      mountPath: {{ $volumeStoreMountPath }}
+      driver: {{ $volumeStoreDriver }}
+      {{- with $volumeStoreSeedSizes }}
+      seedSizes:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
     {{- end }}
 ---
 apiVersion: apps/v1
@@ -254,11 +278,12 @@ spec:
         imagePullPolicy: {{ .Values.runtime.image.pullPolicy }}
         {{- if .Values.runtime.overlaybd.enabled }}
         # The first host-readiness pass pings the node ublkd socket once;
-        # gate on it so the check doesn't race the sidecar's startup (including
-        # startup ublk recovery and pool prewarm when recovery is enabled).
+        # gate on it so the check doesn't race the sidecar's startup (60s when
+        # recovery is off; 90s when auto recovery is enabled to cover the
+        # built-in 60s recovery window plus 30s headroom).
         {{- $sockWaitIters := 300 }}
-        {{- if ne $overlaybdRecoveryMode "off" }}
-        {{-   $sockWaitIters = mul (add $overlaybdRecoveryTimeout 30) 5 }}
+        {{- if eq $overlaybdRecoveryMode "auto" }}
+        {{-   $sockWaitIters = 450 }}
         {{- end }}
         command: ["/bin/sh", "-ec"]
         args:
@@ -280,12 +305,14 @@ spec:
         # Relaxes the XFS/reflink node readiness requirement.
         - name: FAST_SANDBOX_OCI_ENABLED
           value: "true"
-        # Keep in sync with overlaybd-ublkd so readiness waits through the full
-        # startup recovery window when recoveryTimeout is customized.
+        # Keep in sync with overlaybd-ublkd so readiness waits through the
+        # built-in startup recovery window when auto recovery is enabled.
         - name: OVERLAYBD_RECOVERY_MODE
           value: {{ $overlaybdRecoveryMode | quote }}
-        - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: {{ $overlaybdRecoveryTimeout | quote }}
+        {{- end }}
+        {{- if $volumeStoreEnabled }}
+        - name: FAST_SANDBOX_VOLUME_DELIVERY_MODE
+          value: {{ $volumeStoreDeliveryMode | quote }}
         {{- end }}
         - name: FAST_SANDBOX_AGENT_CONFIG
           value: /etc/fast-sandbox/agent-config/agent.yaml
@@ -304,6 +331,15 @@ spec:
               fieldPath: status.podIP
         securityContext:
           privileged: true
+        # Announce node-runtime drain before SIGTERM closes runtime.sock so
+        # Fastlets fence new unpinned creates while sockets are still live.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - {{ printf "mkdir -p %s; touch %s/draining; if [ \"$FAST_SANDBOX_OCI_ENABLED\" = true ] && [ -d /run/fast-sandbox/overlaybd ]; then touch /run/fast-sandbox/overlaybd/draining; fi; sleep 5" .Values.runtime.socketDir .Values.runtime.socketDir | quote }}
         readinessProbe:
           exec:
             # $POD_UID must expand inside sh (double quotes): a single-quoted
@@ -351,6 +387,13 @@ spec:
         - name: overlaybd-socket
           mountPath: /run/fast-sandbox/overlaybd
         {{- end }}
+        {{- if $volumeStoreEnabled }}
+        - name: volume-store
+          mountPath: {{ $volumeStoreHostMountPath }}
+          {{- if eq $volumeStoreDeliveryMode "hostpath" }}
+          mountPropagation: HostToContainer
+          {{- end }}
+        {{- end }}
       {{- if .Values.runtime.overlaybd.enabled }}
       # One shared ublkd per node: fsb-vm connects directly over the socket;
       # StateRoot and host /dev must match the agent's view.
@@ -377,18 +420,26 @@ spec:
           value: {{ .Values.runtime.overlaybd.poolSizeGB | quote }}
         - name: OVERLAYBD_RECOVERY_MODE
           value: {{ $overlaybdRecoveryMode | quote }}
-        - name: OVERLAYBD_RECOVERY_TIMEOUT
-          value: {{ $overlaybdRecoveryTimeout | quote }}
         securityContext:
           privileged: true
+        # Hold off SIGTERM for the preStop drain window so ublkd.sock stays
+        # live while Fastlets observe the drain marker and stop new creates.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+              - /bin/sh
+              - -ec
+              - 'if [ "$FAST_SANDBOX_OCI_ENABLED" = true ]; then mkdir -p /run/fast-sandbox/overlaybd; touch /run/fast-sandbox/overlaybd/draining; sleep 5; fi'
         {{- with .Values.runtime.resources.ublkd }}
         resources:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-        {{- if ne $overlaybdRecoveryMode "off" }}
+        {{- if eq $overlaybdRecoveryMode "auto" }}
         # overlaybd-ublkd completes startup recovery and pool prewarm before
-        # binding ublkd.sock; hold off livenessProbe across the configured
-        # recovery window plus headroom so kubelet does not kill a recovering daemon.
+        # binding ublkd.sock; hold off livenessProbe across the built-in 60s
+        # recovery window plus 30s headroom (18 * 5s = 90s) so kubelet does not
+        # kill a recovering daemon.
         startupProbe:
           exec:
             command:
@@ -397,7 +448,7 @@ spec:
             - curl -fsS --max-time 2 --unix-socket /run/fast-sandbox/overlaybd/ublkd.sock http://localhost/v1/ping
           periodSeconds: 5
           timeoutSeconds: 3
-          failureThreshold: {{ div (add $overlaybdRecoveryTimeout 34) 5 }}
+          failureThreshold: 18
         {{- end }}
         readinessProbe:
           exec:
@@ -446,6 +497,11 @@ spec:
       {{- if .Values.runtime.overlaybd.enabled }}
       {{- $janitorArgs = append $janitorArgs (printf "--oci-state-root=%s" .Values.runtime.stateRoot) }}
       {{- end }}
+      {{- if $volumeStoreEnabled }}
+      {{- $janitorArgs = append $janitorArgs (printf "--volume-mount-path=%s" $volumeStoreMountPath) }}
+      {{- $janitorArgs = append $janitorArgs (printf "--volume-driver=%s" $volumeStoreDriver) }}
+      {{- $janitorArgs = append $janitorArgs (printf "--volume-delivery-mode=%s" $volumeStoreDeliveryMode) }}
+      {{- end }}
       - name: janitor
         image: {{ include "fast-sandbox.image" (dict "repository" .Values.janitor.image.repository "tag" .Values.janitor.image.tag "appVersion" .Chart.AppVersion) }}
         imagePullPolicy: {{ .Values.janitor.image.pullPolicy }}
@@ -456,6 +512,11 @@ spec:
           containerPort: 9092
         securityContext:
           privileged: true
+        # Keep the node-cleanup socket alive through the preStop drain window.
+        lifecycle:
+          preStop:
+            exec:
+              command: ["/bin/sh", "-ec", "sleep 5"]
         env:
         - name: NODE_NAME
           valueFrom:
@@ -489,6 +550,13 @@ spec:
           mountPath: /dev
         - name: agent-state
           mountPath: {{ .Values.runtime.stateRoot }}
+        {{- end }}
+        {{- if $volumeStoreEnabled }}
+        - name: volume-store
+          mountPath: {{ $volumeStoreHostMountPath }}
+          {{- if eq $volumeStoreDeliveryMode "hostpath" }}
+          mountPropagation: HostToContainer
+          {{- end }}
         {{- end }}
       volumes:
       - name: agent-socket
@@ -562,5 +630,16 @@ spec:
         hostPath:
           path: /dev
           type: Directory
+      {{- end }}
+      {{- if $volumeStoreEnabled }}
+      - name: volume-store
+        {{- if eq $volumeStoreDeliveryMode "csi-pvc" }}
+        persistentVolumeClaim:
+          claimName: {{ $volumeStoreExistingClaim | quote }}
+        {{- else }}
+        hostPath:
+          path: {{ $volumeStoreHostMountPath }}
+          type: DirectoryOrCreate
+        {{- end }}
       {{- end }}
 {{- end }}

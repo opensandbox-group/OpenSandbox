@@ -46,7 +46,7 @@ printf 'ip6tables\n' >> "`+orderPath+`"
 exit 0
 `)
 	writeExecutable(t, filepath.Join(binDir, "pkill"), `#!/bin/sh
-exit 0
+exit 1
 `)
 
 	cmd := exec.Command("sh", "scripts/cleanup.sh")

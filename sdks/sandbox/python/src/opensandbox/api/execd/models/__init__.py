@@ -35,6 +35,8 @@ from .error_response import ErrorResponse
 from .file_info import FileInfo
 from .file_info_type import FileInfoType
 from .file_metadata import FileMetadata
+from .filesystem_watch_event import FilesystemWatchEvent
+from .filesystem_watch_event_type import FilesystemWatchEventType
 from .get_files_info_response_200 import GetFilesInfoResponse200
 from .hardening_layer_state import HardeningLayerState
 from .hardening_layer_state_state import HardeningLayerStateState
@@ -61,9 +63,14 @@ from .isolated_session_summary_status import IsolatedSessionSummaryStatus
 from .isolated_upload_file_body import IsolatedUploadFileBody
 from .isolated_workspace_spec import IsolatedWorkspaceSpec
 from .isolated_workspace_spec_mode import IsolatedWorkspaceSpecMode
+from .lifecycle_hook_status import LifecycleHookStatus
+from .lifecycle_startup_status import LifecycleStartupStatus
+from .lifecycle_startup_status_state import LifecycleStartupStatusState
+from .lifecycle_status import LifecycleStatus
 from .list_isolated_sessions_response import ListIsolatedSessionsResponse
 from .make_dirs_body import MakeDirsBody
 from .metrics import Metrics
+from .periodic_lifecycle_hook_status import PeriodicLifecycleHookStatus
 from .permission import Permission
 from .rename_file_item import RenameFileItem
 from .replace_content_body import ReplaceContentBody
@@ -104,6 +111,8 @@ __all__ = (
     "FileInfo",
     "FileInfoType",
     "FileMetadata",
+    "FilesystemWatchEvent",
+    "FilesystemWatchEventType",
     "GetFilesInfoResponse200",
     "HardeningLayerState",
     "HardeningLayerStateState",
@@ -130,9 +139,14 @@ __all__ = (
     "IsolatedUploadFileBody",
     "IsolatedWorkspaceSpec",
     "IsolatedWorkspaceSpecMode",
+    "LifecycleHookStatus",
+    "LifecycleStartupStatus",
+    "LifecycleStartupStatusState",
+    "LifecycleStatus",
     "ListIsolatedSessionsResponse",
     "MakeDirsBody",
     "Metrics",
+    "PeriodicLifecycleHookStatus",
     "Permission",
     "RenameFileItem",
     "ReplaceContentBody",

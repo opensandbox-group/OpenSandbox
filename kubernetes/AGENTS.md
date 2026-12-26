@@ -60,7 +60,7 @@ Do not change annotation keys or JSON shapes without updating both writers and a
 
 ## Label Contracts
 
-- `sandbox.opensandbox.io/pool-name`: labels pool-owned pods
+- `sandbox.opensandbox.io/pool-name`: identifies the Pool that owns a Pod. The value is the Pool name if it fits the 63-character label limit, or `uid_<pool-uid>` otherwise. For a UID-encoded value, resolve the Pool name from the Pod's Pool controller reference and verify that the UID matches the label.
 - `sandbox.opensandbox.io/pool-revision`: revision hash for rolling updates
 - `batch-sandbox.sandbox.opensandbox.io/pod-index`: pod index within a BatchSandbox
 - `pool.opensandbox.io/evict`: marks idle pool pods for eviction
@@ -167,7 +167,7 @@ Always:
 
 - Run `make manifests generate` after changing `apis/` types.
 - Run `make test` after controller or allocator changes.
-- Update CRD YAML, Helm values/templates, Kustomize manifests, and docs together when controller flags or CRD behavior changes.
+- Update CRD YAML, Helm values/templates, and Kustomize manifests together when controller flags or CRD behavior changes; touch `../docs/` only when existing user-facing docs become inaccurate or a genuinely new user/operator feature is added (per root `AGENTS.md`).
 - Add focused regression tests for bug fixes in controller or allocator logic.
 - Keep reconciler logic idempotent — controllers may reconcile the same object concurrently.
 - Preserve annotation backward compatibility; add new fields rather than renaming existing ones.

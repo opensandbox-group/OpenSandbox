@@ -35,6 +35,7 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/store"
@@ -44,9 +45,11 @@ import (
 )
 
 const (
-	sourceName = api.SourceNameContainerLogs
+	sourceName     = api.SourceNameContainerLogs
+	watchBatchSize = 4096
 	// This must not exceed the state package's on-disk checkpoint limit.
 	maxFingerprintHashBytes = 4096
+	placeholderRecordID     = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 var logNamePattern = regexp.MustCompile(`^(\d+)\.log(?:\.(.+))?$`)
@@ -72,7 +75,9 @@ func init() {
 			return nil, err
 		}
 		cfg := dependencies.Config
-		return newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg)}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError), nil
+		source := newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg), PerSandboxQueueBytes: cfg.PerSandboxQueueBytes}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError)
+		source.onWatchOverflow = dependencies.OnWatchOverflow
+		return source, nil
 	})
 }
 
@@ -93,20 +98,22 @@ type checkpointStore interface {
 var _ checkpointStore = state.LegacyContainerLogCheckpoint(nil)
 
 type sourceConfig struct {
-	LogRoot             string
-	MaxLineBytes        int
-	PartialTimeout      time.Duration
-	ReconcileInterval   time.Duration
-	EndedStateRetention time.Duration
-	PruneEndedState     bool
+	LogRoot              string
+	MaxLineBytes         int
+	PartialTimeout       time.Duration
+	ReconcileInterval    time.Duration
+	EndedStateRetention  time.Duration
+	PruneEndedState      bool
+	PerSandboxQueueBytes int64
 }
 
 type containerLogSource struct {
-	cfg     sourceConfig
-	store   store.View
-	state   checkpointStore
-	log     logger.Logger
-	onError func(error)
+	cfg             sourceConfig
+	store           store.View
+	state           checkpointStore
+	log             logger.Logger
+	onError         func(error)
+	onWatchOverflow func(bool)
 
 	mu                           sync.Mutex
 	streams                      map[string]*streamRuntime
@@ -114,6 +121,7 @@ type containerLogSource struct {
 	cancel                       context.CancelFunc
 	done                         chan struct{}
 	scanCursor                   int
+	overflowScope                string
 	epochID                      string
 	watches                      map[string]watchIdentity
 	pendingRootWatchReplacements map[string]map[string]struct{}
@@ -594,6 +602,7 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 	}
 	runtime.persisted = next
 	runtime.outcome = outcomeFromState(next)
+	clear(runtime.pending[:count])
 	runtime.pending = runtime.pending[count:]
 	return nil
 }
@@ -601,7 +610,7 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 func (s *containerLogSource) run(ctx context.Context) {
 	defer close(s.done)
 	defer close(s.out)
-	watcher, err := fsnotify.NewWatcher()
+	watcher, err := fsnotify.NewBufferedWatcher(watchBatchSize)
 	if err != nil {
 		s.fail(err)
 		return
@@ -611,19 +620,16 @@ func (s *containerLogSource) run(ctx context.Context) {
 		s.fail(err)
 		return
 	}
-	if err := s.scanAll(ctx, watcher); err != nil {
-		s.fail(err)
-	}
 	ticker := time.NewTicker(s.cfg.ReconcileInterval)
 	defer ticker.Stop()
+	s.reconcile(ctx, watcher, false)
 	for {
+		var tick time.Time
+		var overflow bool
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.store.Changes():
-			if err := s.scanAll(ctx, watcher); err != nil {
-				s.fail(err)
-			}
 		case event, ok := <-watcher.Events:
 			if !ok {
 				if err := s.recordWatchDiscontinuityAll("event-channel-closed"); err != nil {
@@ -632,14 +638,9 @@ func (s *containerLogSource) run(ctx context.Context) {
 				s.fail(errors.New("fsnotify event channel closed"))
 				return
 			}
-			if event.Name != "" {
-				if err := s.recordUnobservedWatchEvent(event); err != nil {
-					s.fail(err)
-					continue
-				}
-				if err := s.scanAll(ctx, watcher); err != nil {
-					s.fail(err)
-				}
+			if err := s.recordWatchBatch(watcher.Events, event); err != nil {
+				s.fail(err)
+				continue
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -649,21 +650,92 @@ func (s *containerLogSource) run(ctx context.Context) {
 				s.fail(errors.New("fsnotify error channel closed"))
 				return
 			}
-			if err != nil {
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				overflow = true
+			} else {
 				if recordErr := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); recordErr != nil {
 					s.fail(recordErr)
 					return
 				}
 				s.fail(fmt.Errorf("fsnotify: %w", err))
-				if scanErr := s.scanAll(ctx, watcher); scanErr != nil {
-					s.fail(scanErr)
-				}
 			}
-		case now := <-ticker.C:
-			if err := s.scanAll(ctx, watcher); err != nil {
-				s.fail(err)
+		case tick = <-ticker.C:
+		}
+		s.reconcile(ctx, watcher, overflow)
+		if !tick.IsZero() {
+			s.flushExpired(ctx, tick)
+		}
+	}
+}
+
+func (s *containerLogSource) recordWatchBatch(events <-chan fsnotify.Event, first fsnotify.Event) error {
+	if err := s.recordUnobservedWatchEvent(first); err != nil {
+		return err
+	}
+	// Rescan at the first non-write event while rotated files may still exist.
+	if first.Op != fsnotify.Write {
+		return nil
+	}
+	pending := len(events)
+	if pending == 0 {
+		return nil
+	}
+	seen := map[fsnotify.Event]bool{first: true}
+	for range pending {
+		event := <-events
+		if event.Op != fsnotify.Write {
+			return s.recordUnobservedWatchEvent(event)
+		}
+		if !seen[event] {
+			seen[event] = true
+			if err := s.recordUnobservedWatchEvent(event); err != nil {
+				return err
 			}
-			s.flushExpired(ctx, now)
+		}
+	}
+	return nil
+}
+
+func (s *containerLogSource) recordOverflow(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Reuse one gap until a complete scan succeeds, including for streams
+	// that start monitoring during an interrupted scan.
+	if s.overflowScope == "" {
+		s.overflowScope = "watch-error-" + uuid.NewString()
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(true)
+		}
+		s.log.Warnf("container log watch overflow; recording coverage gap and rescanning: %v", fsnotify.ErrEventOverflow)
+	}
+	return s.recordWatchDiscontinuityAll(s.overflowScope)
+}
+
+func (s *containerLogSource) reconcile(ctx context.Context, watcher *fsnotify.Watcher, overflow bool) {
+	if overflow || s.overflowScope != "" {
+		if err := s.recordOverflow(ctx); err != nil {
+			s.fail(err)
+			return
+		}
+	}
+	if err := s.scanAll(ctx, watcher); err != nil {
+		// Yield to the event loop if finalization encounters another overflow.
+		if errors.Is(err, fsnotify.ErrEventOverflow) {
+			err = s.recordOverflow(ctx)
+		}
+		if err != nil {
+			s.fail(err)
+		}
+		return
+	}
+	if s.overflowScope != "" {
+		s.overflowScope = ""
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(false)
 		}
 	}
 }
@@ -719,6 +791,10 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 }
 
 func isRecognizedLogArtifact(path string) bool {
+	// Like discoverDirectory, ignore kubelet's temporary files during compression.
+	if strings.HasSuffix(path, ".tmp") {
+		return false
+	}
 	name := strings.TrimSuffix(filepath.Base(path), ".gz")
 	return logNamePattern.MatchString(name)
 }
@@ -957,7 +1033,7 @@ func (s *containerLogSource) recordWatchDiscontinuity(runtime *streamRuntime, sc
 
 func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logDirectory string) (bool, error) {
 	hadRelevantActivity := false
-	for {
+	for range watchBatchSize {
 		select {
 		case event, ok := <-watcher.Events:
 			if !ok {
@@ -979,6 +1055,9 @@ func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logD
 				}
 				return true, errors.New("fsnotify error channel closed")
 			}
+			if errors.Is(watchErr, fsnotify.ErrEventOverflow) {
+				return true, watchErr
+			}
 			if watchErr != nil {
 				if err := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); err != nil {
 					return true, err
@@ -989,6 +1068,7 @@ func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logD
 			return hadRelevantActivity, nil
 		}
 	}
+	return true, nil
 }
 
 func watchEventRelevantToStream(logDirectory, eventName string) bool {
@@ -1496,14 +1576,14 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			flushedMalformedLines = malformedLines
 			malformedLines = 0
 		}
-		runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: fileState})
-		record := runtime.assembler.consume(line, span, time.Now())
+		appendPendingSpan(runtime, fileState, line, span)
+		records := runtime.assembler.consume(line, span, time.Now())
 		runtime.mu.Unlock()
 		if flushedMalformedLines > 0 {
 			s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, flushedMalformedLines)
 		}
-		if record != nil {
-			if err := s.emit(ctx, streamRef, runtime, *record); err != nil {
+		for _, record := range records {
+			if err := s.emit(ctx, streamRef, runtime, record); err != nil {
 				return false, err
 			}
 		}
@@ -1518,6 +1598,25 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 		s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, malformedLines)
 	}
 	return changed, nil
+}
+
+func appendPendingSpan(runtime *streamRuntime, file *fileRuntime, line criLine, span sourceSpan) {
+	key := partialKey{restart: span.restart, stream: line.Stream, repairGapID: span.RepairGapID}
+	current := runtime.assembler.streams[key]
+	if current != nil && len(runtime.pending) > 0 {
+		last := runtime.pending[len(runtime.pending)-1]
+		// Only extend the same unfinished logical record. Physical fragment
+		// counting stays in the assembler, including its 4097-fragment limit.
+		if last.file == file && last.tokenID == "" && !last.complete &&
+			sameSpan(last.span, current.spans[len(current.spans)-1]) &&
+			last.span.EndOffset == span.StartOffset && last.span.FileID == span.FileID &&
+			last.span.Path == span.Path && last.span.RepairGapID == span.RepairGapID &&
+			last.span.fingerprint == span.fingerprint {
+			last.span.EndOffset = span.EndOffset
+			return
+		}
+	}
+	runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: file})
 }
 
 func appendCompletedDrop(runtime *streamRuntime, file *fileRuntime, span sourceSpan, reason string) {
@@ -1537,7 +1636,7 @@ func readPhysicalLine(reader *bufio.Reader, retainLimit int) ([]byte, int64, boo
 	if retainLimit < 1 {
 		retainLimit = 1
 	}
-	retained := make([]byte, 0, min(retainLimit, 4096))
+	var retained []byte
 	var consumed int64
 	for {
 		fragment, err := reader.ReadSlice('\n')
@@ -1895,11 +1994,27 @@ func (s *containerLogSource) hydrateFiles(runtime *streamRuntime) error {
 	return nil
 }
 
+func fixedDeliveryCost(resource streamResource, streamRefID string) int64 {
+	r := resource.Resource
+	size := int64(len(placeholderRecordID) + len(placeholderRecordID) + len(sourceName) + len(streamRefID) + len(api.RecordKindContainerLog))
+	size += int64(len(r.SandboxID) + len(r.ClusterName) + len(r.Namespace) + len(r.PodName) + len(r.PodUID) + len(r.NodeName) + len(r.Container))
+	size += int64(3*64 + len("source") + len("container.") + len("stream") + len("log.file.path"))
+	size += int64(64 + len(streamformat.ContainerLogDirectoryMetadata) + len(resource.LogDirectory))
+	return size
+}
+
+func deliveryFitsBudget(perSandboxQueueBytes, fixedCost, tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool {
+	if perSandboxQueueBytes <= 0 {
+		return true
+	}
+	size := recordcost.BodyBytes(int64(bodyLen)) + recordcost.TokenBytes(tokenJSONLen) + fixedCost + int64(2*len(stream)+len(lastPath))
+	return size <= perSandboxQueueBytes
+}
+
 func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state.SourceStream) *streamRuntime {
-	return &streamRuntime{
+	runtime := &streamRuntime{
 		resource:    resource,
 		files:       make(map[string]*fileRuntime),
-		assembler:   newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout),
 		revision:    persisted.Revision,
 		ended:       persisted.Ended && persisted.AcknowledgedRevision >= persisted.Revision,
 		endAcked:    persisted.AcknowledgedRevision >= persisted.Revision,
@@ -1907,6 +2022,16 @@ func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state
 		outcome:     outcomeFromState(persisted),
 		persisted:   persisted,
 	}
+	var fits spanBudgetFunc
+	if cfg.PerSandboxQueueBytes > 0 {
+		budget := cfg.PerSandboxQueueBytes
+		fixedCost := fixedDeliveryCost(resource, streamRef(resource).ID)
+		fits = func(tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool {
+			return deliveryFitsBudget(budget, fixedCost, tokenJSONLen, lastPath, bodyLen, stream)
+		}
+	}
+	runtime.assembler = newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout, fits)
+	return runtime
 }
 
 func freezeResource(resource streamResource) state.FrozenResource {

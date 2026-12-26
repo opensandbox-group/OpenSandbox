@@ -2,10 +2,11 @@
 
 Go client library for the [OpenSandbox](https://github.com/opensandbox-group/OpenSandbox) API.
 
-Covers all three OpenAPI specs:
+Covers all four OpenAPI specs:
 - **Lifecycle** — Create, manage, and destroy sandbox instances
 - **Execd** — Execute commands, manage files, monitor metrics inside sandboxes
 - **Egress** — Inspect and mutate sandbox network policy at runtime
+- **Diagnostics** — Retrieve sandbox diagnostic context, events, and logs
 
 ## Installation
 
@@ -136,6 +137,18 @@ err := exec.RunCommand(ctx, opensandbox.RunCommandRequest{
 })
 ```
 
+Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground command when the HTTP/SSE client disconnects; background commands stay detached. Only foreground `/command` and `/code` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open). Canceling `ctx` alone only closes the local SSE stream; the remote execution keeps running unless `CancelOnDisconnect` is set.
+
+`CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call the embedded sandbox helper:
+
+```go
+exec, err := ci.ExecuteCode(ctx, opensandbox.RunCodeRequest{
+    Code:               "print('hello')",
+    Context:            &opensandbox.CodeContext{Language: "python"},
+    CancelOnDisconnect: true,
+}, nil)
+```
+
 ### Create and restore snapshots
 
 ```go
@@ -257,6 +270,8 @@ updated, err := egress.PatchPolicy(ctx, []opensandbox.NetworkRule{
 })
 ```
 
+For incremental updates, pass `opensandbox.PolicyMutationOptions{DropEstablished: true}` to `sandbox.PatchEgressRulesWithOptions` or `sandbox.DeleteEgressRulesWithOptions` to ask a `dns+nft` sidecar to close connections to newly forbidden destinations. Template-backed Fast Sandbox sandboxes ignore this option. The response reports the best-effort count in `DroppedEstablished`.
+
 ### Use Credential Vault
 
 Credential Vault injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `CredentialProxy` enabled, then write credentials and bindings through the sandbox helpers or `EgressClient`.
@@ -372,6 +387,15 @@ entries, err := sbx.ListDirectory(ctx, "/workspace")
 deep, err := sbx.ListDirectoryWithDepth(ctx, "/workspace", 3) // 0 returns empty
 hits, err := sbx.SearchFiles(ctx, "/workspace", "*.json")
 info, err := sbx.GetFileInfo(ctx, "/workspace/app.py")
+
+// Watch for changes. Events start with init, once the watch is live. After
+// an overflow some events were lost, so rescan. The watch is not resumed
+// once it ends; ErrWatchInterrupted means the stream was cut off.
+err = sbx.WatchFiles(ctx, "/workspace", opensandbox.WatchOptions{Recursive: true},
+    func(event opensandbox.FilesystemEvent) error {
+        fmt.Println(event.Type, event.Path, event.NewPath)
+        return nil
+    })
 
 // Directories, moves, permissions
 // mode is octal digits packed into a decimal int: pass 755, or
@@ -491,7 +515,9 @@ Created with `NewLifecycleClient(baseURL, apiKey string, opts ...Option)`.
 | `DeleteTemplate(ctx, id)` | Delete a template |
 | `GetNetworkPolicy(ctx, sandboxID)` | Get the network policy of a sandbox |
 | `PatchNetworkPolicy(ctx, sandboxID, rules)` | Merge rules into a sandbox's network policy |
+| `PatchNetworkPolicyWithOptions(ctx, sandboxID, rules, opts)` | Merge rules with options such as `DropEstablished` |
 | `DeleteNetworkPolicyRules(ctx, sandboxID, targets)` | Remove rules from a sandbox's network policy |
+| `DeleteNetworkPolicyRulesWithOptions(ctx, sandboxID, targets, opts)` | Remove rules with options such as `DropEstablished` |
 
 ### SandboxManager
 
@@ -567,6 +593,7 @@ Created with `NewExecdClient(baseURL, accessToken string, opts ...Option)`.
 | `SearchFiles(ctx, dir, pattern)` | Search files by glob pattern |
 | `ListDirectory(ctx, path)` | List immediate directory contents (server-side default depth) |
 | `ListDirectoryWithDepth(ctx, path, depth)` | List directory contents up to the given depth (`0` returns empty) |
+| `WatchFiles(ctx, path, opts, handler)` | Stream changes under a directory until `ctx` ends |
 | `ReplaceInFiles(ctx, req)` | Text replacement in files |
 | `ReplaceInFilesDetailed(ctx, req)` | Text replacement returning per-file replacement counts |
 | `UploadFile(ctx, file, opts)` | Upload a file to the sandbox |
@@ -594,6 +621,9 @@ Created with `NewEgressClient(baseURL, authToken string, opts ...Option)`.
 |--------|-------------|
 | `GetPolicy(ctx)` | Get current egress policy |
 | `PatchPolicy(ctx, rules)` | Merge rules into current policy |
+| `PatchPolicyWithOptions(ctx, rules, opts)` | Merge rules into current policy with options such as `DropEstablished` |
+| `DeletePolicy(ctx, targets)` | Remove rules by target from current policy |
+| `DeletePolicyWithOptions(ctx, targets, opts)` | Remove rules by target with options such as `DropEstablished` |
 | `CreateCredentialVault(ctx, req)` | Create sandbox-local Credential Vault state |
 | `GetCredentialVault(ctx)` | Get sanitized Credential Vault state |
 | `PatchCredentialVault(ctx, req)` | Atomically mutate credentials and bindings |
@@ -655,7 +685,7 @@ Return a non-nil error from the handler to stop processing the stream early.
 
 ## Client Options
 
-Cross-origin redirects strip protected OpenSandbox headers, including for file transfers and SSE. See [redirect behavior](../../../docs/sdks/go.md#follow-redirects) for details and custom HTTP client behavior.
+Cross-origin redirects strip protected OpenSandbox headers, including for file transfers and SSE. See [redirect behavior](../../../docs/sdks/go.md#redirects-and-tls-hardening) for details and custom HTTP client behavior.
 
 All client constructors accept optional `Option` functions:
 
@@ -669,7 +699,7 @@ client := opensandbox.NewExecdClient(url, token,
 )
 ```
 
-SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, DSA P >= 2048/Q >= 224, hash >= 224). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
+SDK-created HTTP clients enforce NIST 2030 minimum TLS certificate strength by default (RSA >= 2048, EC >= 224, Ed25519, hash >= 224; DSA keys are rejected). If you must interoperate with legacy endpoints, set `AllowWeakServerCertKeyLengths: true` in `TransportConfig`.
 
 ## Error Handling
 

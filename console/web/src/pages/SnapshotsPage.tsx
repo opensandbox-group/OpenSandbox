@@ -26,6 +26,65 @@ function snapshotUnavailable(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 403 || error.status === 404 || error.status === 501);
 }
 
+const POLL_INTERVAL_MS = 2_000;
+const POLL_TIMEOUT_MS = 300_000;
+
+// A newly requested snapshot may not yet appear on the current page.
+function SnapshotProgress({
+  id,
+  tenant,
+  onDone,
+}: {
+  id: string;
+  tenant?: string;
+  onDone: (id: string, snapshot?: Snapshot) => void;
+}) {
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer = window.setTimeout(check, POLL_INTERVAL_MS);
+    const deadline = window.setTimeout(() => {
+      controller.abort();
+      window.clearTimeout(timer);
+      message.warning(`Status check for snapshot ${id} timed out. Refresh to check again.`);
+      onDone(id);
+    }, POLL_TIMEOUT_MS);
+
+    async function check() {
+      try {
+        const snapshot = tenant
+          ? await adminApi.getSnapshot(id, tenant, signal)
+          : await snapshotApi.get(id, signal);
+        if (signal.aborted) return;
+        if (snapshot.status?.state === 'Creating') {
+          timer = window.setTimeout(check, POLL_INTERVAL_MS);
+          return;
+        }
+        window.clearTimeout(deadline);
+        if (snapshot.status?.state === 'Ready') {
+          message.success(`Snapshot ${id} is ready`);
+        } else if (snapshot.status?.state === 'Failed') {
+          message.error(snapshot.status.message || `Snapshot ${id} failed`);
+        }
+        onDone(id, snapshot);
+      } catch (error) {
+        if (signal.aborted) return;
+        window.clearTimeout(deadline);
+        message.error(error instanceof Error ? error.message : `Failed to check snapshot ${id}`);
+        onDone(id);
+      }
+    }
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      window.clearTimeout(deadline);
+    };
+  }, [id, tenant, onDone]);
+
+  return null;
+}
+
 export function SnapshotsPage() {
   const { user } = useAuth();
   const [loading, setLoading] = useState(false);
@@ -39,6 +98,31 @@ export function SnapshotsPage() {
   const [total, setTotal] = useState(0);
   const requestSeq = useRef(0);
   const appliedTenant = useRef<string | undefined>(undefined);
+  const [tracking, setTracking] = useState<string[]>([]);
+  const scope = useRef(0);
+  // A list request started before the detail GET can still return Creating.
+  const completedDuringLoad = useRef(new Map<string, Snapshot>());
+
+  const finishTracking = useCallback((id: string, snapshot?: Snapshot) => {
+    setTracking((ids) => ids.filter((key) => key !== id));
+    if (snapshot) {
+      completedDuringLoad.current.set(id, snapshot);
+      setItems((rows) => rows.map((row) =>
+        row.id === id && row.status?.state === 'Creating' ? snapshot : row,
+      ));
+    }
+  }, []);
+
+  useEffect(() => {
+    completedDuringLoad.current.clear();
+    setTracking([]);
+    setItems([]);
+    setTotal(0);
+    return () => {
+      scope.current++;
+      requestSeq.current++;
+    };
+  }, [adminTenant, user?.role]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -56,9 +140,11 @@ export function SnapshotsPage() {
       setItems([]);
       setTotal(0);
       setUnavailable(false);
+      setLoading(false);
       return;
     }
     const seq = ++requestSeq.current;
+    completedDuringLoad.current.clear();
     setLoading(true);
     setUnavailable(false);
     try {
@@ -67,7 +153,13 @@ export function SnapshotsPage() {
           ? await adminApi.listSnapshots(adminTenant, { page, pageSize })
           : await snapshotApi.list({ page: String(page), pageSize: String(pageSize) });
       if (seq !== requestSeq.current) return;
-      setItems(data.items ?? []);
+      const rows = (data.items ?? []).map((row) =>
+        row.status?.state === 'Creating' ? completedDuringLoad.current.get(row.id) ?? row : row,
+      );
+      setItems(rows);
+      setTracking((ids) => ids.filter((id) =>
+        !rows.some((row) => row.id === id && row.status?.state !== 'Creating'),
+      ));
       setTotal(data.pagination?.totalItems ?? data.items?.length ?? 0);
     } catch (e) {
       if (seq !== requestSeq.current) return;
@@ -88,40 +180,50 @@ export function SnapshotsPage() {
   }, [load]);
 
   const onDelete = (id: string) => {
+    const target = scope.current;
     Modal.confirm({
       title: 'Delete snapshot?',
       okType: 'danger',
       onOk: async () => {
+        if (target !== scope.current) return;
         try {
           if (user?.role === 'admin' && adminTenant) {
             await adminApi.deleteSnapshot(id, adminTenant);
           } else {
             await snapshotApi.remove(id);
           }
+          if (scope.current !== target) return;
+          finishTracking(id);
           message.success('Deleted');
           await load();
         } catch (e) {
-          message.error(e instanceof Error ? e.message : 'Failed to delete');
+          if (scope.current === target) message.error(e instanceof Error ? e.message : 'Failed to delete');
         }
       },
     });
   };
 
   const onCreate = async (values: { sandboxId: string; name?: string }) => {
+    if (user?.role === 'admin' && !adminTenant) {
+      message.warning('Select a tenant');
+      return;
+    }
+    const target = scope.current;
+    const sandboxId = values.sandboxId.trim();
+    const body = values.name ? { name: values.name } : undefined;
     try {
-      if (user?.role === 'admin') {
-        if (!adminTenant) {
-          message.warning('Select a tenant');
-          return;
-        }
-        await adminApi.createSnapshot(values.sandboxId.trim(), adminTenant, values.name ? { name: values.name } : undefined);
-      } else {
-        await sandboxApi.createSnapshot(values.sandboxId.trim(), values.name ? { name: values.name } : undefined);
+      const snapshot = adminTenant
+        ? await adminApi.createSnapshot(sandboxId, adminTenant, body)
+        : await sandboxApi.createSnapshot(sandboxId, body);
+      if (scope.current !== target) return;
+      if (snapshot.status?.state === 'Creating') {
+        setTracking((ids) => ids.includes(snapshot.id) ? ids : [...ids, snapshot.id]);
       }
       message.success('Snapshot creation requested');
       setCreateOpen(false);
       await load();
     } catch (e) {
+      if (scope.current !== target) return;
       message.error(e instanceof Error ? e.message : 'Failed to create');
     }
   };
@@ -129,7 +231,7 @@ export function SnapshotsPage() {
   const columns: ColumnsType<Snapshot> = [
     { title: 'ID', dataIndex: 'id' },
     { title: 'Name', dataIndex: 'name', render: (v) => v ?? '—' },
-    { title: 'Source Sandbox', dataIndex: 'sourceSandboxId' },
+    { title: 'Source Sandbox', dataIndex: 'sandboxId' satisfies keyof Snapshot },
     {
       title: 'Status',
       render: (_, r) => <SandboxStateTag state={r.status?.state} />,
@@ -187,6 +289,10 @@ export function SnapshotsPage() {
           The snapshot API is unavailable or not enabled for the current runtime.
         </Typography.Paragraph>
       )}
+
+      {tracking.map((id) => (
+        <SnapshotProgress key={id} id={id} tenant={adminTenant} onDone={finishTracking} />
+      ))}
 
       <Table
         rowKey="id"

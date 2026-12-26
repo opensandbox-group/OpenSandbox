@@ -38,7 +38,8 @@ func DeleteFile(filePath string) error {
 		return fmt.Errorf("invalid path: %w", err)
 	}
 
-	fileInfo, err := os.Stat(absPath)
+	// Lstat, so a symbolic link is removed itself, as os.Remove does.
+	fileInfo, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
@@ -77,10 +78,18 @@ func ChmodFile(file string, perms model.Permission) error {
 }
 
 func SetFileOwnership(absPath string, owner string, group string) error {
-	if owner == "" && group == "" {
-		return nil
+	ownership, err := resolveFileOwnership(owner, group)
+	if err != nil {
+		return err
 	}
+	return ownership.apply(absPath)
+}
 
+type fileOwnership struct {
+	uid, gid int
+}
+
+func resolveFileOwnership(owner, group string) (fileOwnership, error) {
 	uid := -1
 	if owner != "" {
 		userInfo, lookupErr := user.Lookup(owner)
@@ -88,13 +97,13 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 			var err error
 			uid, err = strconv.Atoi(userInfo.Uid)
 			if err != nil {
-				return fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
+				return fileOwnership{}, fmt.Errorf("failed to convert uid for user %s: %w", owner, err)
 			}
 		} else {
 			var ok bool
 			uid, ok = parseOwnershipID(owner)
 			if !ok {
-				return fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
+				return fileOwnership{}, fmt.Errorf("failed to lookup user %s: %w", owner, lookupErr)
 			}
 		}
 	}
@@ -106,21 +115,27 @@ func SetFileOwnership(absPath string, owner string, group string) error {
 			var err error
 			gid, err = strconv.Atoi(groupInfo.Gid)
 			if err != nil {
-				return fmt.Errorf("failed to convert gid for group %s: %w", group, err)
+				return fileOwnership{}, fmt.Errorf("failed to convert gid for group %s: %w", group, err)
 			}
 		} else {
 			var ok bool
 			gid, ok = parseOwnershipID(group)
 			if !ok {
-				return fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
+				return fileOwnership{}, fmt.Errorf("failed to lookup group %s: %w", group, lookupErr)
 			}
 		}
 	}
 
-	if err := os.Chown(absPath, uid, gid); err != nil {
-		return fmt.Errorf("failed to set owner/group for %s: %w", absPath, err)
-	}
+	return fileOwnership{uid: uid, gid: gid}, nil
+}
 
+func (o fileOwnership) apply(path string) error {
+	if o.uid == -1 && o.gid == -1 {
+		return nil
+	}
+	if err := os.Chown(path, o.uid, o.gid); err != nil {
+		return fmt.Errorf("failed to set owner/group for %s: %w", path, err)
+	}
 	return nil
 }
 
@@ -141,7 +156,8 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("invalid destination path: %w", err)
 	}
 
-	if _, err := os.Stat(srcPath); os.IsNotExist(err) {
+	// Lstat, so a symbolic link is moved itself, as os.Rename does.
+	if _, err := os.Lstat(srcPath); os.IsNotExist(err) {
 		return fmt.Errorf("source path not found: %s: %w", item.Src, err)
 	}
 
@@ -151,7 +167,7 @@ func RenameFile(item model.RenameFileItem) error {
 		return fmt.Errorf("failed to create destination directory: %w", err)
 	}
 
-	if _, err := os.Stat(dstPath); err == nil {
+	if _, err := os.Lstat(dstPath); err == nil {
 		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
@@ -206,32 +222,6 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 		if err := SetFileOwnership(cur, owner, group); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func MakeDir(dir string, perm model.Permission) error {
-	abs, err := pathutil.ExpandAbsPath(dir)
-	if err != nil {
-		return err
-	}
-	if err := rejectStagingPath(abs); err != nil {
-		return err
-	}
-
-	_, statErr := os.Stat(abs)
-	existed := statErr == nil
-
-	if err := MkdirAllWithOwnership(abs, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return err
-	}
-
-	if !existed && perm.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		return os.Chmod(abs, os.FileMode(mode))
 	}
 	return nil
 }

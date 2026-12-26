@@ -253,6 +253,26 @@ def handle_api_error(response_obj: Any, operation_name: str = "API call") -> Non
                     message=str(parsed_message or ""),
                 )
 
+        # When the generated OpenAPI client has no schema for this status code
+        # (e.g. HTTP 404 on POST /v1/sandboxes), parsed is None even though the
+        # server returned a structured JSON ErrorResponse. Fall back to parsing
+        # the raw JSON body before surfacing the raw fragment.
+        if sandbox_error is None and raw_body:
+            from opensandbox.adapters.converter.exception_converter import (
+                parse_sandbox_error,
+            )
+
+            parsed_raw = parse_sandbox_error(raw_body)
+            if (
+                parsed_raw is not None
+                and parsed_raw.code != SandboxError.UNEXPECTED_RESPONSE
+            ):
+                sandbox_error = parsed_raw
+                if sandbox_error.message:
+                    error_message = f"{operation_name} failed: {sandbox_error.message}"
+                elif sandbox_error.code:
+                    error_message = f"{operation_name} failed: {sandbox_error.code}"
+
         # Fall back to the raw body when the SDK could not parse a
         # structured message/code, so callers do not lose the server's
         # own explanation.

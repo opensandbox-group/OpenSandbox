@@ -54,7 +54,10 @@ dependencies = [
 [project.optional-dependencies]
 pool-redis = [
     "redis>=5.0,<6.0",
-    "pyjwt>=2.14.0",
+]
+resolver-auth = [
+    "cryptography>=43.0.0",
+    "pyjwt[crypto]>=2.14.0",
 ]
 
 [project.urls]
@@ -71,7 +74,7 @@ source = "vcs"
 root = "../../.."
 tag_regex = "^release-(?P<version>\\d+\\.\\d+\\.\\d+(?:[\\.\\w\\+\\-]*)?)$"
 git_describe_command = 'git describe --dirty --tags --long --match "release-*"'
-fallback_version = "0.1.16"
+fallback_version = "1.3.1"
 
 [tool.hatch.build]
 include = [
@@ -142,6 +145,7 @@ asyncio_mode = "auto"
 
 [tool.uv]
 constraint-dependencies = [
+    "cryptography>=43.0.0",
     "pyjwt>=2.14.0",
 ]
 
@@ -152,6 +156,8 @@ branch = true
 [dependency-groups]
 dev = [
     "redis>=5.0,<6.0",
+    "cryptography>=43.0.0",
+    "pyjwt[crypto]>=2.14.0",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",

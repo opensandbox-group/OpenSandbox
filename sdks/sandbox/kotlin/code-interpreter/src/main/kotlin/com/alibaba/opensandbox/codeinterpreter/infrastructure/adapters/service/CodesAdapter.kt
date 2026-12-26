@@ -46,18 +46,17 @@ class CodesAdapter(
 ) : Codes {
     companion object {
         private const val RUN_CODE_PATH = "/code"
+        private val jsonParser =
+            Json {
+                ignoreUnknownKeys = true
+                isLenient = true
+                encodeDefaults = true
+                coerceInputValues = true
+            }
     }
 
-    private val jsonParser =
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            encodeDefaults = true
-            coerceInputValues = true
-        }
-
     private val logger = LoggerFactory.getLogger(CodesAdapter::class.java)
-    private val baseUrl = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val baseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val apiClient =
         httpClientProvider.httpClient.newBuilder()
             .addInterceptor { chain ->
@@ -146,11 +145,11 @@ class CodesAdapter(
 
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, request.handlers)
-                    ExecdEventSupport.eventLines(reader)
-                        .forEach { line ->
+                    ExecdEventSupport.eventPayloads(reader)
+                        .forEach { payload ->
                             val eventNode =
-                                ExecdEventSupport.decodeEventLine(line) { failingLine, error ->
-                                    logger.error("Failed to parse SSE line: {}", failingLine, error)
+                                ExecdEventSupport.decodeEvent(payload) { failingPayload, error ->
+                                    logger.error("Failed to parse SSE event: {}", failingPayload, error)
                                 } ?: return@forEach
                             dispatcher.dispatch(eventNode)
                         }

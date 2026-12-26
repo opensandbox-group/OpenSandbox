@@ -256,6 +256,30 @@ func TestMergedView_Rename_LowerSymlinkStaysSymlink(t *testing.T) {
 	assert.Equal(t, "/etc/hostname", target)
 }
 
+// A symlink the session can plant below UpperDir is refused; one above it is
+// part of where the session lives and is followed.
+func TestMergedView_RejectsSymlinkOnlyBelowUpperDir(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(target, link))
+	require.NoError(t, os.Mkdir(filepath.Join(target, "workspace"), 0o755))
+	workspace := filepath.Join(link, "workspace")
+	mv := NewMergedView(workspace, workspace, WorkspaceRW, uint32(os.Getuid()), uint32(os.Getgid()))
+
+	require.NoError(t, mv.WriteFile("file.txt", []byte("x"), 0o644))
+	data, err := mv.ReadFile("file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(data))
+
+	require.NoError(t, os.Mkdir(filepath.Join(target, "outside"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(target, "outside"), filepath.Join(workspace, "escape")))
+	_, err = mv.Stat("escape")
+	assert.ErrorIs(t, err, ErrSymlinkDenied)
+	err = mv.WriteFile("escape/file.txt", []byte("x"), 0o644)
+	assert.ErrorIs(t, err, ErrSymlinkDenied)
+	assert.NoFileExists(t, filepath.Join(target, "outside", "file.txt"))
+}
+
 func TestMergedView_Chmod_LowerSymlinkDenied(t *testing.T) {
 	mv := newTestMergedView(t, WorkspaceRW)
 	target := filepath.Join(t.TempDir(), "outside.txt")
@@ -462,6 +486,25 @@ func TestMergedView_ReadDir_Whiteout(t *testing.T) {
 	for _, e := range entries {
 		assert.NotEqual(t, "hidden.txt", e.Name(), "whiteout should hide lower entry")
 	}
+}
+
+// A deleted lower file written again is listed, whether its name sorts
+// before or after its ".wh." marker.
+func TestMergedView_ReadDir_ListsFileRecreatedOverWhiteout(t *testing.T) {
+	mv := newTestMergedView(t, WorkspaceRW)
+	for _, name := range []string{".env", "z.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, name), []byte("old"), 0o644))
+		require.NoError(t, mv.Remove(name))
+		require.NoError(t, mv.WriteFile(name, []byte("new"), 0o644))
+	}
+
+	entries, err := mv.ReadDir(".")
+	require.NoError(t, err)
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.ElementsMatch(t, []string{".env", "z.txt"}, names)
 }
 
 func TestMergedView_WriteFileReader(t *testing.T) {

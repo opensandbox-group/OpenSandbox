@@ -15,7 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import contextlib
 import functools
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 
@@ -60,10 +64,14 @@ class ServerState:
     connecting: dict[str, asyncio.Task[Sandbox | Exception]] = field(
         default_factory=dict
     )
+    kill_epochs: dict[str, int] = field(default_factory=dict)
 
     async def add(self, sandbox: Sandbox) -> None:
         async with self.lock:
+            old = self.sandboxes.get(sandbox.id)
             self.sandboxes[sandbox.id] = sandbox
+        if old is not None and old is not sandbox:
+            await old.close()
 
     async def get(self, sandbox_id: str) -> Sandbox | None:
         async with self.lock:
@@ -73,6 +81,15 @@ class ServerState:
         async with self.lock:
             return self.sandboxes.pop(sandbox_id, None)
 
+    async def aclose(self) -> None:
+        async with self.lock:
+            sandboxes = list(self.sandboxes.values())
+            self.sandboxes.clear()
+        for sandbox in sandboxes:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+        await self.connection_config.close_transport_if_owned()
+
 
 def _discard_connecting(
     state: ServerState, sandbox_id: str, task: asyncio.Task[Sandbox | Exception]
@@ -81,6 +98,12 @@ def _discard_connecting(
     # must not evict a newer connect).
     if state.connecting.get(sandbox_id) is task:
         state.connecting.pop(sandbox_id)
+
+
+def _killed_while_connecting_error(sandbox_id: str) -> ToolError:
+    return ToolError(
+        f"Sandbox {sandbox_id} was killed while connection was in progress"
+    )
 
 
 class StatusResponse(BaseModel):
@@ -136,14 +159,16 @@ def register_tools(
             async def wrapper(*args, **kwargs):
                 try:
                     return await func(*args, **kwargs)
-                except SandboxException as exc:
+                except (SandboxException, ValueError, OverflowError) as exc:
                     raise ToolError(str(exc)) from exc
 
             return mcp.tool()(wrapper)
 
         return decorator
 
-    async def _connect_and_register(sandbox_id: str) -> Sandbox | Exception:
+    async def _connect_and_register(
+        sandbox_id: str, expected_epoch: int
+    ) -> Sandbox | Exception:
         # A failure is returned, not raised: once every caller is cancelled,
         # asyncio.shield (Python 3.14+) reports a failed task to the loop
         # exception handler, although nobody waits for it any more.
@@ -153,7 +178,21 @@ def register_tools(
             )
         except Exception as exc:
             return exc
-        await state.add(sandbox)
+        old: Sandbox | None = None
+        killed_while_connecting = False
+        async with state.lock:
+            if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
+                killed_while_connecting = True
+            else:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed_while_connecting:
+            await sandbox.close()
+            return ToolError(
+                f"Sandbox {sandbox_id} was killed while connection was in progress"
+            )
+        if old is not None and old is not sandbox:
+            await old.close()
         return sandbox
 
     async def _get_or_connect_sandbox(
@@ -175,7 +214,10 @@ def register_tools(
                         "Sandbox not found in local registry. Call sandbox_connect or "
                         "set connect_if_missing=True with connection parameters."
                     )
-                task = asyncio.ensure_future(_connect_and_register(sandbox_id))
+                epoch = state.kill_epochs.get(sandbox_id, 0)
+                task = asyncio.ensure_future(
+                    _connect_and_register(sandbox_id, epoch)
+                )
                 state.connecting[sandbox_id] = task
                 task.add_done_callback(
                     lambda t: _discard_connecting(state, sandbox_id, t)
@@ -280,13 +322,23 @@ def register_tools(
             connection_config=_borrowed_config(state),
         )
         await state.add(sandbox)
-        if ctx:
-            await ctx.report_progress(
-                progress=0.8, total=1.0, message="Fetching sandbox info"
-            )
-        info = await sandbox.get_info()
-        if ctx:
-            await ctx.report_progress(progress=1.0, total=1.0, message="Done")
+        try:
+            if ctx:
+                await ctx.report_progress(
+                    progress=0.8, total=1.0, message="Fetching sandbox info"
+                )
+            info = await sandbox.get_info()
+            if ctx:
+                await ctx.report_progress(progress=1.0, total=1.0, message="Done")
+        except BaseException:
+            removed = await state.remove(sandbox.id)
+            target = removed or sandbox
+            try:
+                await target.kill()
+            finally:
+                with contextlib.suppress(Exception):
+                    await target.close()
+            raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
@@ -316,6 +368,8 @@ def register_tools(
         Example:
             result = await sandbox_connect(sandbox_id="sbx_123")
         """
+        async with state.lock:
+            expected_epoch = state.kill_epochs.get(sandbox_id, 0)
         sandbox = await Sandbox.connect(
             sandbox_id,
             connection_config=_borrowed_config(state),
@@ -325,8 +379,45 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        await state.add(sandbox)
-        info = await sandbox.get_info()
+        # Kill check 1 (before validation): a connect killed while
+        # Sandbox.connect() was in flight must not issue get_info() through the
+        # handle or touch the registry.
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _killed_while_connecting_error(sandbox_id)
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            # Kill check 2: a kill can make get_info() itself fail; it still
+            # deserves the killed error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _killed_while_connecting_error(sandbox_id) from exc
+            raise
+        # Kill check 3: a kill between validation and registration. A kill
+        # after registration is covered by sandbox_kill popping the entry.
+        old: Sandbox | None = None
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _killed_while_connecting_error(sandbox_id)
+        if old is not None and old is not sandbox:
+            with contextlib.suppress(Exception):
+                await old.close()
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
@@ -341,7 +432,10 @@ def register_tools(
         Returns:
             {"status": "killed"} when successful.
         """
-        sandbox = await state.remove(sandbox_id)
+        async with state.lock:
+            state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
+            state.connecting.pop(sandbox_id, None)
+            sandbox = state.sandboxes.pop(sandbox_id, None)
         if sandbox is None:
             manager = await SandboxManager.create(
                 connection_config=_borrowed_config(state)
@@ -647,6 +741,19 @@ def register_tools(
             {"path": "...", "content": "..."}.
 
         """
+        # Match what the SDK does with this value: it decodes the response
+        # body with bytes.decode(encoding) (see
+        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
+        # which raises LookupError both for an unknown codec and for non-text
+        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
+        # The tool wrapper does not map LookupError to ToolError, so reject
+        # unsupported encodings here, before contacting the sandbox.
+        try:
+            codec = codecs.lookup(encoding)
+        except LookupError as exc:
+            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+        if not getattr(codec, "_is_text_encoding", True):
+            raise ToolError(f"Unsupported text encoding: {encoding!r}")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
@@ -843,11 +950,7 @@ def register_tools(
             sandbox_id,
             connect_if_missing=connect_if_missing,
         )
-        replace_entries = [
-            ContentReplaceEntry(**entry.model_dump(exclude_none=True))
-            for entry in entries
-        ]
-        return await sandbox.files.replace_contents_detailed(replace_entries)
+        return await sandbox.files.replace_contents_detailed(entries)
 
     @tool()
     async def sandbox_get_endpoint(
@@ -878,6 +981,16 @@ def register_tools(
 
 def create_server(connection_config: ConnectionConfig | None = None) -> MCPServer:
     """Create the MCP server instance for OpenSandbox."""
+    states: list[ServerState] = []
+
+    @asynccontextmanager
+    async def _lifespan(_server: MCPServer) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            for s in states:
+                await s.aclose()
+
     mcp = MCPServer(
         "OpenSandbox Sandbox",
         instructions=(
@@ -890,6 +1003,7 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "new output with command_get_logs, passing back the returned cursor; "
             "once the status reports running=false, read the logs one last time."
         ),
+        lifespan=_lifespan,
     )
-    register_tools(mcp, connection_config=connection_config)
+    states.append(register_tools(mcp, connection_config=connection_config))
     return mcp

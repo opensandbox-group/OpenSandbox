@@ -247,6 +247,130 @@ func (c *scaleClient) runCommandWithTimeout(ctx context.Context, endpointURL str
 	return c.runCommandWithClient(cmdCtx, streamHTTP, endpointURL, headers, command)
 }
 
+func (c *scaleClient) newExecdClient(endpointURL string, headers map[string]string, httpClient *http.Client) *opensandbox.ExecdClient {
+	opts := []opensandbox.Option{
+		opensandbox.WithHTTPClient(httpClient),
+	}
+	if len(headers) > 0 {
+		opts = append(opts, opensandbox.WithHeaders(headers))
+	}
+	return opensandbox.NewExecdClient(endpointURL, "", opts...)
+}
+
+// startBackgroundCommand launches a detached guest command via execd and returns its command ID
+// from the SSE init event so the caller can explicitly interrupt and confirm process termination.
+func (c *scaleClient) startBackgroundCommand(ctx context.Context, endpointURL string, headers map[string]string, command string, timeoutMs int64) (string, error) {
+	startCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	streamHTTP := &http.Client{
+		Transport: c.http.Transport,
+	}
+	execd := c.newExecdClient(endpointURL, headers, streamHTTP)
+	var (
+		cmdID  string
+		cmdErr string
+	)
+	err := execd.RunCommand(startCtx, opensandbox.RunCommandRequest{
+		Command:    command,
+		Background: true,
+		Timeout:    timeoutMs,
+	}, func(ev opensandbox.StreamEvent) error {
+		if ev.Data == "" {
+			return nil
+		}
+		var payload struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+			Err  *struct {
+				Name  string `json:"ename,omitempty"`
+				Value string `json:"evalue,omitempty"`
+			} `json:"error,omitempty"`
+			EName  string `json:"ename,omitempty"`
+			EValue string `json:"evalue,omitempty"`
+		}
+		if json.Unmarshal([]byte(ev.Data), &payload) != nil {
+			return nil
+		}
+		switch payload.Type {
+		case "init":
+			if payload.Text != "" {
+				cmdID = payload.Text
+			}
+		case "error":
+			if payload.Err != nil {
+				cmdErr = strings.TrimSpace(payload.Err.Name + ": " + payload.Err.Value)
+			} else {
+				cmdErr = strings.TrimSpace(payload.EName + ": " + payload.EValue)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return cmdID, err
+	}
+	if cmdErr != "" {
+		return cmdID, fmt.Errorf("background command start error: %s", cmdErr)
+	}
+	if cmdID == "" {
+		return "", fmt.Errorf("background command did not emit init command ID")
+	}
+	return cmdID, nil
+}
+
+func (c *scaleClient) isBackgroundCommandRunning(ctx context.Context, endpointURL string, headers map[string]string, commandID string) (bool, error) {
+	if commandID == "" {
+		return false, nil
+	}
+	execd := c.newExecdClient(endpointURL, headers, c.http)
+	st, err := execd.GetCommandStatus(ctx, commandID)
+	if err != nil {
+		if scaleIsHTTPStatus(err, http.StatusNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return st.Running, nil
+}
+
+// stopBackgroundCommand interrupts a background guest command and polls GetCommandStatus
+// until execd confirms the process group is no longer running.
+func (c *scaleClient) stopBackgroundCommand(ctx context.Context, endpointURL string, headers map[string]string, commandID string) error {
+	if commandID == "" {
+		return nil
+	}
+	execd := c.newExecdClient(endpointURL, headers, c.http)
+	if err := execd.InterruptCommand(ctx, commandID); err != nil && !scaleIsHTTPStatus(err, http.StatusNotFound) {
+		return fmt.Errorf("interrupt guest command %s: %w", commandID, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	retried := false
+	retryAt := time.Now().Add(time.Second)
+	for {
+		st, err := execd.GetCommandStatus(ctx, commandID)
+		if scaleIsHTTPStatus(err, http.StatusNotFound) {
+			return nil
+		}
+		if err == nil && !st.Running {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("confirm guest command %s stopped: %w", commandID, err)
+			}
+			return fmt.Errorf("guest command %s still running after interrupt", commandID)
+		}
+		if !retried && time.Now().After(retryAt) {
+			retried = true
+			_ = execd.InterruptCommand(ctx, commandID)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
 func (c *scaleClient) runCommandWithClient(ctx context.Context, httpClient *http.Client, endpointURL string, headers map[string]string, command string) (string, error) {
 	opts := []opensandbox.Option{
 		opensandbox.WithHTTPClient(httpClient),
