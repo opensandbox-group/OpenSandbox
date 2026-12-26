@@ -560,6 +560,7 @@ Created with `NewExecdClient(baseURL, accessToken string, opts ...Option)`.
 | Method | Description |
 |--------|-------------|
 | `Ping(ctx)` | Check server health |
+| `GetLifecycleStatus(ctx)` | Read the current execd startup state and lifecycle hook results |
 
 **Code Execution:**
 | Method | Description |
@@ -645,6 +646,7 @@ Convenience methods on `*Sandbox` (the object `CreateSandbox` returns) — they 
 | `WaitUntilReady(ctx, opts)` | Poll until ready (execd `/ping` by default; custom `ReadyOptions.HealthCheck` replaces it) |
 | `IsHealthy(ctx)` | One-shot health check |
 | `Ping(ctx)` | Ping execd |
+| `GetLifecycleStatus(ctx)` | Check startup progress and the latest preStart and periodic hook results |
 | `GetEndpoint(ctx, port)` | Get a public endpoint for a sandbox port |
 | `GetSignedEndpoint(ctx, port, expires)` | Get a signed endpoint URL with OSEP-0011 route token |
 | `Pause(ctx)` | Pause this sandbox |

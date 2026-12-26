@@ -907,6 +907,43 @@ func (e *APIError) Error() string {
 // Execd types are hand-written: execd uses SSE streaming, multipart upload, and
 // text responses that do not fit this SDK's higher-level API ergonomics.
 
+// LifecycleStatus reports startup and hook results for the current execd process.
+type LifecycleStatus struct {
+	Startup  LifecycleStartupStatus        `json:"startup"`
+	PreStart *LifecycleHookStatus          `json:"preStart,omitempty"`
+	Periodic []PeriodicLifecycleHookStatus `json:"periodic,omitempty"`
+}
+
+// LifecycleStartupStatus describes startup even when no preStart hook is configured.
+type LifecycleStartupStatus struct {
+	State LifecycleStartupState `json:"state"`
+}
+
+// LifecycleStartupState tracks execd startup independently of the sandbox phase.
+type LifecycleStartupState string
+
+const (
+	LifecycleStartupPending   LifecycleStartupState = "pending"
+	LifecycleStartupRunning   LifecycleStartupState = "running"
+	LifecycleStartupSucceeded LifecycleStartupState = "succeeded"
+	LifecycleStartupFailed    LifecycleStartupState = "failed"
+)
+
+// LifecycleHookStatus describes the most recent finished run of a hook.
+type LifecycleHookStatus struct {
+	LastRunAt *time.Time `json:"lastRunAt,omitempty"`
+	// LastExitCode is nil if no exit code was available, for example after a timeout.
+	LastExitCode        *int `json:"lastExitCode,omitempty"`
+	ConsecutiveFailures int  `json:"consecutiveFailures"`
+}
+
+// PeriodicLifecycleHookStatus includes the next scheduled run if the hook is enabled.
+type PeriodicLifecycleHookStatus struct {
+	Name string `json:"name"`
+	LifecycleHookStatus
+	NextRunAt *time.Time `json:"nextRunAt,omitempty"`
+}
+
 // CodeContext represents a code execution context identifier and language.
 type CodeContext struct {
 	ID       string `json:"id,omitempty"`
