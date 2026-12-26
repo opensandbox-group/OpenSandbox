@@ -607,19 +607,36 @@ func TestCreateRejectionsBeforeAllocation(t *testing.T) {
 	}
 }
 
+func (h *harness) checkStageTimings(t *testing.T, want map[string]int64) {
+	t.Helper()
+	var log struct {
+		Stages map[string]int64 `json:"stages_ms"`
+	}
+	if err := json.Unmarshal([]byte(h.logs.String()), &log); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(log.Stages, want) {
+		t.Fatalf("stages_ms = %v, want %v", log.Stages, want)
+	}
+}
+
 func TestCreateHappyPathReadinessPollingAndAdmissionOrdering(t *testing.T) {
+	now := time.Now()
 	var h *harness
-	h = newHarness(t, harnessOpts{domain: "sandbox.example.internal", observe: func(read int, s *native.Sandbox) *native.Sandbox {
+	observe := func(read int, s *native.Sandbox) *native.Sandbox {
 		if read == 1 {
+			now = now.Add(21 * time.Millisecond)
 			if err := h.fakeNative.ScheduleTransitions(s.ID, []fakenative.TransitionStep{{State: native.StatePending}, {State: native.StateRunning}}); err != nil {
 				t.Error(err)
 			}
 		}
 		return s
-	}})
+	}
+	h = newHarness(t, harnessOpts{domain: "sandbox.example.internal", clock: func() time.Time { return now }, observe: observe})
 	h.fakeNative.SetTemplate(fakenative.TemplateSpec{ID: "native-tpl-base", Ready: true, InitialState: native.StatePending})
 
 	h.init.fn = func(ctx context.Context, req adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
+		now = now.Add(7 * time.Millisecond)
 		if openNow, err := h.admission.IsOpen(ctx, req.SandboxID); err != nil || openNow {
 			t.Errorf("admission IsOpen during Initialize = (%v, %v), want (false, nil)", openNow, err)
 		}
@@ -668,6 +685,10 @@ func TestCreateHappyPathReadinessPollingAndAdmissionOrdering(t *testing.T) {
 	if snap, ok := h.fakeNative.GetSandboxSnapshot("sbx-1"); !ok || snap.Metadata[rules.MetaKeyRevision] != "tpl-base.rev-1" || snap.Metadata["tenant"] != testMetaUserVal {
 		t.Fatalf("unexpected persisted native metadata: %v", snap.Metadata)
 	}
+
+	h.checkStageTimings(t, map[string]int64{
+		"allocate": 0, "wait_running": 21, "endpoint": 0, "envd_init": 7, "verify": 0, "admission": 0,
+	})
 
 	hNoDomain := newHarness(t, harnessOpts{})
 	resp2, raw2 := hNoDomain.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
@@ -771,6 +792,25 @@ func TestCreateFailuresZeroReplayAndPostAllocationCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateStageTimingsOnInitFailure(t *testing.T) {
+	now := time.Now()
+	h := newHarness(t, harnessOpts{clock: func() time.Time { return now }})
+	h.init.fn = func(context.Context, adapter.EnvdInitRequest) (*adapter.EnvdInitResult, error) {
+		now = now.Add(7 * time.Millisecond)
+		return nil, errors.New("init failed")
+	}
+	h.admission.onClose = func(context.Context, string) error {
+		now = now.Add(3 * time.Millisecond)
+		return nil
+	}
+
+	resp, raw := h.do(t, http.MethodPost, "/compat/e2b/v2/sandboxes", testAdapterAPIKey, `{"templateID":"tpl-base"}`)
+	assertAPIError(t, resp, raw, http.StatusServiceUnavailable, "envd_init_failed", true)
+	h.checkStageTimings(t, map[string]int64{
+		"allocate": 0, "wait_running": 0, "endpoint": 0, "envd_init": 7, "cleanup": 3,
+	})
 }
 
 func TestCreateCleanupRechecksOwnership(t *testing.T) {
@@ -1150,7 +1190,7 @@ func TestRedactionAndStructuredLogSafety(t *testing.T) {
 	allowedLogKeys := map[string]bool{
 		"time": true, "level": true, "msg": true, "operation": true, "outcome": true,
 		"status": true, "duration_ms": true, "request_id": true, "sandbox_id": true, "error_code": true,
-		"admission_revoked": true, "native_delete": true,
+		"admission_revoked": true, "native_delete": true, "stages_ms": true,
 	}
 	for _, line := range strings.Split(strings.TrimSpace(h.logs.String()), "\n") {
 		if line == "" {

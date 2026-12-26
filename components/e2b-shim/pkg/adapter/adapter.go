@@ -293,19 +293,27 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		return
 	}
 
+	stages := make([]slog.Attr, 0, 7)
+	record := func(name string, since time.Time) {
+		stages = append(stages, slog.Int64(name, max(h.clock().Sub(since).Milliseconds(), 0)))
+	}
+	timings := func() slog.Attr { return slog.GroupAttrs("stages_ms", stages...) }
+
 	// Strictly single native create attempt: never replay on ambiguous outcomes.
+	started := h.clock()
 	created, err := h.native.CreateTemplateSandbox(r.Context(), native.CreateTemplateSandboxRequest{
 		TemplateID:     validated.Template.NativeTemplateID,
 		TimeoutSeconds: validated.TimeoutSeconds,
 		Metadata:       validated.NativeMetadata,
 	})
+	record("allocate", started)
 	if native.IsDefiniteFailure(err) {
 		st, errMsg, errCode, noRetry := mapNativeDefiniteError(err, true)
-		h.respondError(w, start, reqID, opCreate, "", st, errMsg, errCode, noRetry)
+		h.respondError(w, start, reqID, opCreate, "", st, errMsg, errCode, noRetry, timings())
 		return
 	}
 	if err != nil || created == nil || !isValidSandboxID(created.ID) {
-		h.respondError(w, start, reqID, opCreate, "", http.StatusServiceUnavailable, "sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true)
+		h.respondError(w, start, reqID, opCreate, "", http.StatusServiceUnavailable, "sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true, timings())
 		return
 	}
 
@@ -313,15 +321,17 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 	if _, busy := h.inFlight.LoadOrStore(sandboxID, struct{}{}); busy {
 		// A conflicting native ID cannot safely be initialized or deleted.
 		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable,
-			"sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true)
+			"sandbox creation outcome is ambiguous", "create_outcome_ambiguous", true, timings())
 		return
 	}
 	defer h.inFlight.Delete(sandboxID)
 	a := allocation{id: sandboxID, revision: validated.Template.Revision}
 	failPostAlloc := func(errMsg, errCode string) {
+		started := h.clock()
 		revoked, deletion := h.cleanupOnCreateFailure(&a)
+		record("cleanup", started)
 		h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable, errMsg, errCode, true,
-			slog.Bool("admission_revoked", revoked), slog.String("native_delete", deletion))
+			slog.Bool("admission_revoked", revoked), slog.String("native_delete", deletion), timings())
 	}
 
 	// Native allocation has its own request timeout. Polling, endpoint lookup,
@@ -332,12 +342,15 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		if errors.Is(err, errIdentityChanged) {
 			// An ID alone is no longer enough to target a compensating delete.
 			h.respondError(w, start, reqID, opCreate, sandboxID, http.StatusServiceUnavailable,
-				"sandbox identity could not be confirmed", "sandbox_identity_unconfirmed", true)
+				"sandbox identity could not be confirmed", "sandbox_identity_unconfirmed", true, timings())
 			return
 		}
 		failPostAlloc("sandbox failed to reach Running readiness", "sandbox_readiness_failed")
 	}
-	if err := h.waitForRunning(ctx, &a, created.Status.State); err != nil {
+	started = h.clock()
+	err = h.waitForRunning(ctx, &a, created.Status.State)
+	record("wait_running", started)
+	if err != nil {
 		failReadiness(err)
 		return
 	}
@@ -346,11 +359,14 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		failPostAlloc("failed to derive sandbox access token", "initialization_failed")
 		return
 	}
+	started = h.clock()
 	ep, err := h.native.GetEndpoint(ctx, sandboxID, EnvdPort)
+	record("endpoint", started)
 	if err != nil || ep == nil || ep.URL == "" {
 		failPostAlloc("failed to resolve sandbox envd endpoint", "endpoint_resolution_failed")
 		return
 	}
+	started = h.clock()
 	initRes, err := h.initializer.Initialize(ctx, EnvdInitRequest{
 		SandboxID:           sandboxID,
 		AccessToken:         token,
@@ -359,19 +375,25 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		Endpoint:            &native.Endpoint{URL: ep.URL, Headers: maps.Clone(ep.Headers)},
 		EnvVars:             maps.Clone(validated.EnvVars),
 	})
+	record("envd_init", started)
 	if err != nil || initRes == nil || initRes.EnvdVersion == "" || initRes.EnvdVersion != validated.Template.ExpectedEnvdVersion {
 		failPostAlloc("failed to initialize sandbox envd daemon", "envd_init_failed")
 		return
 	}
+	started = h.clock()
 	after, err := h.readAllocation(ctx, &a)
+	record("verify", started)
 	if err != nil || after.Status.State != native.StateRunning || !h.live(after) || ctx.Err() != nil {
 		failReadiness(err)
 		return
 	}
-	if err := h.admission.Open(ctx, AdmissionRecord{
+	started = h.clock()
+	err = h.admission.Open(ctx, AdmissionRecord{
 		SandboxID: sandboxID, TemplateRevision: a.revision,
 		EnvdVersion: initRes.EnvdVersion, Initialized: true,
-	}); err != nil || ctx.Err() != nil || !h.live(after) {
+	})
+	record("admission", started)
+	if err != nil || ctx.Err() != nil || !h.live(after) {
 		failPostAlloc("failed to open sandbox admission", "admission_open_failed")
 		return
 	}
@@ -380,7 +402,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		TemplateID: validated.Template.TemplateID, SandboxID: sandboxID, ClientID: h.adapterID,
 		EnvdVersion: initRes.EnvdVersion, EnvdAccessToken: token, Domain: h.domain,
 	})
-	h.logRequest(start, reqID, opCreate, "success", http.StatusCreated, sandboxID, "")
+	h.logRequest(start, reqID, opCreate, "success", http.StatusCreated, sandboxID, "", timings())
 }
 
 func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, start time.Time, reqID, sandboxID string) {
