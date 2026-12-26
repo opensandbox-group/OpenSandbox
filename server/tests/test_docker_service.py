@@ -3291,6 +3291,19 @@ def test_pause_sandbox_without_egress_sidecar_preserves_main_only_behavior():
     main.pause.assert_called_once_with()
 
 
+def test_pause_sandbox_accepts_optimize_as_noop():
+    service = DockerSandboxService(config=_app_config())
+    main = _lifecycle_container("main-id", running=True, paused=False)
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=main),
+        patch.object(service, "_get_egress_sidecars", return_value=[]),
+    ):
+        service.pause_sandbox("sandbox-id", optimize=True)
+
+    main.pause.assert_called_once_with()
+
+
 def test_pause_sandbox_rejects_already_paused_main_without_mutating_containers():
     service = DockerSandboxService(config=_app_config())
     main = _lifecycle_container("main-id", running=True, paused=True, egress_expected=True)

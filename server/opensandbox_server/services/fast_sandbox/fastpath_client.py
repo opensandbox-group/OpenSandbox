@@ -541,6 +541,7 @@ class FastPathClient:
         expected_uid: str = "",
         expected_generation: int = 0,
         request_id: str = "",
+        optimize: bool = False,
         timeout_seconds: Optional[float] = None,
     ) -> fastpath_pb2.PauseSandboxResponse:
         """Pause until checkpoint is locally pinned (PUBLISHING) or PAUSED."""
@@ -548,6 +549,7 @@ class FastPathClient:
             sandbox=namespaced_reference(namespace, sandbox_name, expected_uid=expected_uid),
             expected_generation=expected_generation,
             request_id=request_id,
+            optimize=optimize,
         )
         deadline = self._checkpoint_rpc_timeout(timeout_seconds)
         return self._call(

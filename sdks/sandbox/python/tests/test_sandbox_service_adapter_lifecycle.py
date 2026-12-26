@@ -382,7 +382,10 @@ async def test_pause_resume_kill_call_openapi(monkeypatch: pytest.MonkeyPatch) -
     sbx_id = str(uuid4())
     calls: list[tuple[str, str]] = []
 
-    async def _ok_pause(*, client, sandbox_id):
+    async def _ok_pause(*, client, sandbox_id, body):
+        from opensandbox.api.lifecycle.types import UNSET
+
+        assert body is UNSET
         calls.append(("pause", sandbox_id))
         return _Resp(status_code=204, parsed=None)
 

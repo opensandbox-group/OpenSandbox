@@ -377,19 +377,25 @@ class SandboxSync:
         """Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged."""
         self._egress_service.delete_rules(targets)
 
-    def pause(self) -> None:
+    def pause(self, *, optimize: bool = False) -> None:
         """
         Pause the sandbox while preserving its state.
 
         The sandbox will transition to PAUSED state and can be resumed later.
         All running processes will be suspended.
 
+        Args:
+            optimize: Request best-effort pre-pause memory reclamation (Fast Sandbox).
+
         Raises:
             SandboxException: if pause operation fails
         """
         logger.info(f"Pausing sandbox: {self.id}")
         self._sandbox_service.invalidate_endpoint_cache(self.id)
-        self._sandbox_service.pause_sandbox(self.id)
+        if optimize is False:
+            self._sandbox_service.pause_sandbox(self.id)
+        else:
+            self._sandbox_service.pause_sandbox(self.id, optimize=optimize)
 
     def kill(self) -> None:
         """

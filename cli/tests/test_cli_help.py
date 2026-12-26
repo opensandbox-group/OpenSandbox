@@ -75,6 +75,11 @@ class TestSandboxHelp:
         for subcmd in ("create", "list", "get", "kill", "pause", "resume", "renew", "endpoint", "health", "metrics"):
             assert subcmd in result.output
 
+    def test_pause_help_lists_optimize_option(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "pause", "--help"])
+        assert result.exit_code == 0
+        assert "--optimize" in result.output
+
 
 class TestTemplateAndSnapshotHelp:
     def test_template_create_help_describes_oci_destination(self, runner: CliRunner) -> None:

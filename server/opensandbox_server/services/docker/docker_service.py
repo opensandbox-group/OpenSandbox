@@ -1476,7 +1476,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             managed_volumes=managed_volumes,
         )
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
+        del optimize  # Docker pause has no guest memory reclaim step; ignore hint.
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._pause_sandbox_locked(sandbox_id)
 

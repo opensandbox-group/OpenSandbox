@@ -817,6 +817,14 @@ export interface ListSandboxesParams {
   pageSize?: number;
 }
 
+export interface PauseSandboxOptions {
+  /**
+   * Request best-effort pre-pause memory reclamation (Fast Sandbox).
+   * Omit or pass `false` for standard pause behavior (no request body sent).
+   */
+  optimize?: boolean;
+}
+
 export interface ListSnapshotsParams {
   sandboxId?: SandboxId;
   name?: string;

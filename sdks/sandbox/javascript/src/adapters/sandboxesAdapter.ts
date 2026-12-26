@@ -31,6 +31,7 @@ import type {
   ListSnapshotsResponse,
   ListSandboxesParams,
   ListSandboxesResponse,
+  PauseSandboxOptions,
   RenewSandboxExpirationRequest,
   RenewSandboxExpirationResponse,
   SnapshotInfo,
@@ -328,9 +329,16 @@ export class SandboxesAdapter implements Sandboxes {
     throwOnOpenApiFetchError({ error, response }, "Delete sandbox failed");
   }
 
-  async pauseSandbox(sandboxId: SandboxId): Promise<void> {
+  async pauseSandbox(sandboxId: SandboxId, opts?: PauseSandboxOptions): Promise<void> {
+    if (opts !== undefined && (opts === null || typeof opts !== "object" || Array.isArray(opts))) {
+      throw new TypeError("Pause options must be an object");
+    }
+    if (opts?.optimize !== undefined && typeof opts.optimize !== "boolean") {
+      throw new TypeError("Pause optimize option must be a boolean");
+    }
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/pause", {
       params: { path: { sandboxId } },
+      ...(opts?.optimize ? { body: { optimize: true } } : {}),
       // Pause and resume return bodyless 202s. Without Content-Length,
       // openapi-fetch would otherwise try to parse the empty body as JSON.
       parseAs: "text",

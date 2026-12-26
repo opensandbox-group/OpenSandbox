@@ -283,6 +283,17 @@ class SandboxTest {
     }
 
     @Test
+    fun `pause with optimize should delegate to sandboxService overload`() {
+        every { sandboxService.invalidateEndpointCache(sandboxId) } just Runs
+        every { sandboxService.pauseSandbox(sandboxId, true) } just Runs
+
+        sandbox.pause(optimize = true)
+
+        verify { sandboxService.invalidateEndpointCache(sandboxId) }
+        verify { sandboxService.pauseSandbox(sandboxId, true) }
+    }
+
+    @Test
     fun `kill should delegate to sandboxService`() {
         every { sandboxService.invalidateEndpointCache(sandboxId) } just Runs
         every { sandboxService.killSandbox(sandboxId) } just Runs

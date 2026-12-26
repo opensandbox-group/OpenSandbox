@@ -1767,7 +1767,8 @@ class KubernetesSandboxService(
             )
         return True
     
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
+        del optimize  # Kubernetes runtime pause has no guest memory reclaim step; ignore hint.
         try:
             ns = self._resolve_namespace()
             if get_current_tenant() is not None:

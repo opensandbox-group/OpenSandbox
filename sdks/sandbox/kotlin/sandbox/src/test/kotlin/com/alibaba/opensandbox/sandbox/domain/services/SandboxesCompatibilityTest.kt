@@ -48,6 +48,26 @@ import java.time.OffsetDateTime
 
 class SandboxesCompatibilityTest {
     @Test
+    fun `pauseSandbox overload delegates false and rejects true on legacy implementations`() {
+        var pausedId: String? = null
+        val sandboxes =
+            object : LegacySandboxes() {
+                override fun pauseSandbox(sandboxId: String) {
+                    pausedId = sandboxId
+                }
+            }
+
+        sandboxes.pauseSandbox("sbx-1", optimize = false)
+        assertEquals("sbx-1", pausedId)
+
+        val error =
+            assertThrows(UnsupportedOperationException::class.java) {
+                sandboxes.pauseSandbox("sbx-1", optimize = true)
+            }
+        assertTrue(error.message!!.contains("pause optimization"))
+    }
+
+    @Test
     fun `custom implementation can implement previous createSandbox signature`() {
         val sandboxes = LegacySandboxes()
 
@@ -234,7 +254,7 @@ class SandboxesCompatibilityTest {
         assertTrue(error.message!!.contains("not supported"))
     }
 
-    private class LegacySandboxes : Sandboxes {
+    private open class LegacySandboxes : Sandboxes {
         override fun createSandbox(
             spec: SandboxImageSpec?,
             entrypoint: List<String>?,
@@ -312,7 +332,9 @@ class SandboxesCompatibilityTest {
             useServerProxy: Boolean,
         ): SandboxEndpoint = unsupported()
 
-        override fun pauseSandbox(sandboxId: String) = unsupported()
+        override fun pauseSandbox(sandboxId: String) {
+            unsupported()
+        }
 
         override fun resumeSandbox(sandboxId: String) = unsupported()
 
@@ -395,7 +417,9 @@ class SandboxesCompatibilityTest {
             useServerProxy: Boolean,
         ): SandboxEndpoint = unsupported()
 
-        override fun pauseSandbox(sandboxId: String) = unsupported()
+        override fun pauseSandbox(sandboxId: String) {
+            unsupported()
+        }
 
         override fun resumeSandbox(sandboxId: String) = unsupported()
 

@@ -4697,6 +4697,10 @@ class TestSharedNamespaceTenantIsolation:
         finally:
             self._clear_tenant(previous)
 
+    def test_pause_accepts_optimize_as_noop(self, k8s_service):
+        k8s_service.pause_sandbox("sbx-opt", optimize=True)
+        k8s_service.workload_provider.pause_sandbox.assert_called_once_with("sbx-opt", "test-namespace")
+
     def test_resume_other_tenant_returns_404(self, k8s_service, mock_workload):
         other = self._labeled_workload(mock_workload, "other-id", "geip")
         k8s_service.workload_provider.get_workload.return_value = other

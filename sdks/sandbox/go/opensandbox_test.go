@@ -612,11 +612,43 @@ func TestPauseSandbox(t *testing.T) {
 		if r.URL.Path != "/sandboxes/sbx-pause/pause" {
 			assert.Fail(t, fmt.Sprintf("expected /sandboxes/sbx-pause/pause, got %s", r.URL.Path))
 		}
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, "", string(body))
 		w.WriteHeader(http.StatusAccepted)
 	})
 
 	err := client.PauseSandbox(context.Background(), "sbx-pause")
 	require.NoErrorf(t, err, "PauseSandbox")
+}
+
+func TestPauseSandboxWithOptions(t *testing.T) {
+	var bodies []string
+	_, client := newLifecycleServer(t, func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, "/sandboxes/sbx-pause/pause", r.URL.Path)
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		bodies = append(bodies, strings.TrimSpace(string(body)))
+		w.WriteHeader(http.StatusAccepted)
+	})
+
+	ctx := context.Background()
+	require.NoError(t, client.PauseSandboxWithOptions(ctx, "sbx-pause", PauseOptions{}))
+	require.NoError(t, client.PauseSandboxWithOptions(ctx, "sbx-pause", PauseOptions{Optimize: true}))
+	require.Equal(t, []string{"", `{"optimize":true}`}, bodies)
+
+	mgr := &SandboxManager{lifecycle: client}
+	require.NoError(t, mgr.PauseSandboxWithOptions(ctx, "sbx-pause", PauseOptions{Optimize: true}))
+
+	cache := NewEndpointCache(4, time.Minute)
+	cache.Put(endpointCacheKey{sandboxID: "sbx-pause", port: 8080}, &Endpoint{Endpoint: "old"})
+	client.cache = cache
+	sb := &Sandbox{id: "sbx-pause", lifecycle: client}
+	require.NoError(t, sb.PauseWithOptions(ctx, PauseOptions{Optimize: true}))
+	_, ok := cache.Get(endpointCacheKey{sandboxID: "sbx-pause", port: 8080})
+	require.Equal(t, false, ok)
+	require.Equal(t, []string{"", `{"optimize":true}`, `{"optimize":true}`, `{"optimize":true}`}, bodies)
 }
 
 func TestAPIError(t *testing.T) {

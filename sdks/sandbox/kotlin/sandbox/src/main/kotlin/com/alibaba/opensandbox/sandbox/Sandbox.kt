@@ -766,12 +766,18 @@ class Sandbox internal constructor(
      * The sandbox will transition to PAUSED state and can be resumed later.
      * All running processes will be suspended.
      *
+     * @param optimize Request best-effort pre-pause memory reclamation (Fast Sandbox)
      * @throws SandboxException if pause operation fails
      */
-    fun pause() {
+    @JvmOverloads
+    fun pause(optimize: Boolean = false) {
         logger.info("Pausing sandbox: {}", id)
         sandboxService.invalidateEndpointCache(id)
-        sandboxService.pauseSandbox(id)
+        if (!optimize) {
+            sandboxService.pauseSandbox(id)
+        } else {
+            sandboxService.pauseSandbox(id, true)
+        }
     }
 
     /**

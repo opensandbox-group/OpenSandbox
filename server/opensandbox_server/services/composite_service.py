@@ -120,8 +120,11 @@ class CompositeSandboxService(SandboxService, ExtensionService):
     def delete_sandbox(self, sandbox_id: str) -> None:
         self._backend(sandbox_id).delete_sandbox(sandbox_id)
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
-        self._backend(sandbox_id).pause_sandbox(sandbox_id)
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
+        if optimize:
+            self._backend(sandbox_id).pause_sandbox(sandbox_id, optimize=True)
+        else:
+            self._backend(sandbox_id).pause_sandbox(sandbox_id)
 
     def resume_sandbox(self, sandbox_id: str) -> None:
         self._backend(sandbox_id).resume_sandbox(sandbox_id)

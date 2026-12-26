@@ -243,3 +243,29 @@ internal static class ResumeSandboxExtensions
         return adapter.ResumeSandboxWithTimeoutAsync(sandboxId, timeoutSeconds.Value, cancellationToken);
     }
 }
+
+/// <summary>Optional adapter capability for pause options such as pre-pause memory reclamation.</summary>
+public interface IPauseSandboxWithOptions
+{
+    /// <summary>Pauses a sandbox with optional pre-pause optimization.</summary>
+    Task PauseSandboxWithOptionsAsync(
+        string sandboxId,
+        bool optimize,
+        CancellationToken cancellationToken = default);
+}
+
+internal static class PauseSandboxExtensions
+{
+    internal static Task PauseWithOptionsAsync(
+        this ISandboxes sandboxes,
+        string sandboxId,
+        bool optimize,
+        CancellationToken cancellationToken)
+    {
+        if (!optimize)
+            return sandboxes.PauseSandboxAsync(sandboxId, cancellationToken);
+        if (sandboxes is not IPauseSandboxWithOptions adapter)
+            throw new NotSupportedException("This adapter does not support pause options.");
+        return adapter.PauseSandboxWithOptionsAsync(sandboxId, optimize: true, cancellationToken);
+    }
+}

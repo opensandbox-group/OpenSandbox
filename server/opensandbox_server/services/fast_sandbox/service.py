@@ -940,7 +940,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         finally:
             self._cr_reader.invalidate(namespace)
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         """Persist the pause intent; PAUSING -> PAUSED completes asynchronously."""
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
@@ -950,6 +950,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                 sandbox_id,
                 expected_uid=metadata["uid"],
                 request_id=get_request_id() or "",
+                optimize=optimize,
             )
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc

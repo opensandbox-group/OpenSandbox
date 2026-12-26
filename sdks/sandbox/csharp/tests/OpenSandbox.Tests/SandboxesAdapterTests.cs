@@ -28,6 +28,26 @@ namespace OpenSandbox.Tests;
 public class SandboxesAdapterTests
 {
     [Fact]
+    public async Task PauseSandbox_ShouldSendOptimizeOnlyWhenEnabled()
+    {
+        var handler = new CapturingHandler("{}");
+        using var client = new HttpClient(handler);
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, "http://localhost:8080/v1"));
+
+        await adapter.PauseSandboxAsync("sbx-1");
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-1/pause");
+        handler.RequestBody.Should().BeNullOrEmpty();
+
+        await adapter.PauseSandboxWithOptionsAsync("sbx-1", optimize: false);
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-1/pause");
+        handler.RequestBody.Should().BeNullOrEmpty();
+
+        await adapter.PauseSandboxWithOptionsAsync("sbx-1", optimize: true);
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-1/pause");
+        handler.RequestBody.Should().Be("""{"optimize":true}""");
+    }
+
+    [Fact]
     public async Task ResumeSandbox_ShouldSendLifetimeOnlyWhenSpecified()
     {
         var handler = new CapturingHandler("{}");

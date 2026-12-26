@@ -198,6 +198,16 @@ class SandboxManagerTest {
     }
 
     @Test
+    fun `pauseSandbox with optimize should call service overload`() {
+        val sandboxId = "sandbox-id"
+        every { sandboxService.pauseSandbox(sandboxId, true) } just Runs
+
+        sandboxManager.pauseSandbox(sandboxId, optimize = true)
+
+        verify { sandboxService.pauseSandbox(sandboxId, true) }
+    }
+
+    @Test
     fun `resumeSandbox should call service`() {
         val sandboxId = "sandbox-id"
         every { sandboxService.resumeSandbox(sandboxId) } just Runs

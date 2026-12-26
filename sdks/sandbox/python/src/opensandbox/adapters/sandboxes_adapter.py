@@ -669,7 +669,7 @@ class SandboxesAdapter(Sandboxes):
             )
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    async def pause_sandbox(self, sandbox_id: str) -> None:
+    async def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         """Pause a running sandbox while preserving its state."""
         logger.info(f"Pausing sandbox: {sandbox_id}")
 
@@ -682,6 +682,7 @@ class SandboxesAdapter(Sandboxes):
             response_obj = await post_sandboxes_sandbox_id_pause.asyncio_detailed(
                 client=client,
                 sandbox_id=sandbox_id,
+                body=SandboxModelConverter.to_api_pause_request(optimize),
             )
 
             handle_api_error(response_obj, f"Pause sandbox {sandbox_id}")

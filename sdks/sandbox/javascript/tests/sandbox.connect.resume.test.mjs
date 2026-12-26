@@ -45,7 +45,9 @@ function createAdapterFactory() {
       throw new Error("not implemented");
     },
     async deleteSandbox() {},
-    async pauseSandbox() {},
+    async pauseSandbox(...args) {
+      calls.push({ method: "pauseSandbox", args });
+    },
     async renewSandboxExpiration() {
       throw new Error("not implemented");
     },
@@ -141,4 +143,36 @@ test("Sandbox.resume refreshes endpoints through connect after resuming lifecycl
   calls.length = 0;
   await sandbox.resume({ skipHealthCheck: true, timeoutSeconds: 120 });
   assert.deepEqual(calls[0].args, ["sbx-2", undefined, 120]);
+});
+
+test("Sandbox.pause invalidates endpoint cache and forwards PauseSandboxOptions when provided", async () => {
+  const { adapterFactory, calls } = createAdapterFactory();
+  const baseCreateLifecycleStack = adapterFactory.createLifecycleStack.bind(adapterFactory);
+  adapterFactory.createLifecycleStack = (opts) => {
+    const stack = baseCreateLifecycleStack(opts);
+    stack.sandboxes.invalidateEndpointCache = (sandboxId) => {
+      calls.push({ method: "invalidateEndpointCache", args: [sandboxId] });
+    };
+    return stack;
+  };
+  const connectionConfig = new ConnectionConfig({ domain: "http://127.0.0.1:8080" });
+  connectionConfig.withTransportIfMissing = () => connectionConfig;
+
+  const sandbox = await Sandbox.connect({
+    sandboxId: "sbx-3",
+    connectionConfig,
+    adapterFactory,
+    skipHealthCheck: true,
+  });
+
+  calls.length = 0;
+  await sandbox.pause();
+  await sandbox.pause({ optimize: true });
+
+  assert.deepEqual(calls, [
+    { method: "invalidateEndpointCache", args: ["sbx-3"] },
+    { method: "pauseSandbox", args: ["sbx-3"] },
+    { method: "invalidateEndpointCache", args: ["sbx-3"] },
+    { method: "pauseSandbox", args: ["sbx-3", { optimize: true }] },
+  ]);
 });

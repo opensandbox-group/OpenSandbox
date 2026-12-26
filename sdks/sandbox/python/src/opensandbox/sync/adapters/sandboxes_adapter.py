@@ -394,14 +394,16 @@ class SandboxesAdapterSync(SandboxesSync):
             )
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import (
                 post_sandboxes_sandbox_id_pause,
             )
 
             response_obj = post_sandboxes_sandbox_id_pause.sync_detailed(
-                client=self._get_client(), sandbox_id=sandbox_id
+                client=self._get_client(),
+                sandbox_id=sandbox_id,
+                body=SandboxModelConverter.to_api_pause_request(optimize),
             )
             handle_api_error(response_obj, f"Pause sandbox {sandbox_id}")
         except Exception as e:

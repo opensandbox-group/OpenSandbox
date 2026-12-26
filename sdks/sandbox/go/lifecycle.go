@@ -401,9 +401,29 @@ func (c *LifecycleClient) DeleteSandbox(ctx context.Context, id string) error {
 	return nil
 }
 
+// PauseOptions configures optional behavior for PauseSandboxWithOptions and Sandbox.PauseWithOptions.
+type PauseOptions struct {
+	// Optimize requests best-effort pre-pause memory reclamation (Fast Sandbox).
+	// When false, no request body is sent and standard pause behavior is used.
+	Optimize bool
+}
+
 // PauseSandbox pauses a running sandbox while preserving its state.
 func (c *LifecycleClient) PauseSandbox(ctx context.Context, id string) error {
-	if err := c.doRequest(ctx, "POST", "/sandboxes/"+url.PathEscape(id)+"/pause", nil, nil); err != nil {
+	return c.pauseSandbox(ctx, id, nil)
+}
+
+// PauseSandboxWithOptions pauses a running sandbox with optional pause behavior.
+func (c *LifecycleClient) PauseSandboxWithOptions(ctx context.Context, id string, opts PauseOptions) error {
+	var body any
+	if opts.Optimize {
+		body = map[string]bool{"optimize": true}
+	}
+	return c.pauseSandbox(ctx, id, body)
+}
+
+func (c *LifecycleClient) pauseSandbox(ctx context.Context, id string, body any) error {
+	if err := c.doRequest(ctx, "POST", "/sandboxes/"+url.PathEscape(id)+"/pause", body, nil); err != nil {
 		return err
 	}
 	if c.cache != nil {

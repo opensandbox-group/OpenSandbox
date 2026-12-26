@@ -436,6 +436,23 @@ interface Sandboxes {
     fun pauseSandbox(sandboxId: String)
 
     /**
+     * Pauses a running sandbox with optional pre-pause memory reclamation (Fast Sandbox).
+     *
+     * @param sandboxId Unique identifier of the sandbox
+     * @param optimize Whether to request best-effort pre-pause memory reclamation
+     */
+    fun pauseSandbox(
+        sandboxId: String,
+        optimize: Boolean,
+    ) {
+        if (!optimize) {
+            pauseSandbox(sandboxId)
+            return
+        }
+        throw UnsupportedOperationException("This adapter does not support pause optimization")
+    }
+
+    /**
      * Resumes a paused sandbox.
      *
      * @param sandboxId Unique identifier of the sandbox

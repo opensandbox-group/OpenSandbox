@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.SandboxesApi
+import com.alibaba.opensandbox.sandbox.api.models.PauseSandboxRequest
 import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
@@ -82,6 +83,35 @@ class SandboxesAdapterTest {
     fun tearDown() {
         mockWebServer.shutdown()
         httpClientProvider.close()
+    }
+
+    @Test
+    fun `pause keeps the default body empty and sends optimize only when true`() {
+        repeat(3) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        sandboxesAdapter.pauseSandbox("sandbox-1")
+        sandboxesAdapter.pauseSandbox("sandbox-1", false)
+        sandboxesAdapter.pauseSandbox("sandbox-1", true)
+        assertEquals("", mockWebServer.takeRequest().body.readUtf8())
+        assertEquals("", mockWebServer.takeRequest().body.readUtf8())
+        assertEquals("""{"optimize":true}""", mockWebServer.takeRequest().body.readUtf8())
+    }
+
+    @Test
+    fun `generated pause client sends an optional optimize body`() {
+        repeat(4) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        val api = SandboxesApi(mockWebServer.url("/v1").toString())
+
+        api.sandboxesSandboxIdPausePost("sandbox-1")
+        api.sandboxesSandboxIdPausePost("sandbox-1", PauseSandboxRequest(optimize = true))
+        api.sandboxesSandboxIdPausePost("sandbox-1", PauseSandboxRequest(optimize = false))
+        api.sandboxesSandboxIdPausePost("sandbox-1", PauseSandboxRequest(optimize = null))
+
+        for (expectedBody in listOf("", """{"optimize":true}""", """{"optimize":false}""", """{"optimize":null}""")) {
+            val request = mockWebServer.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/v1/sandboxes/sandbox-1/pause", request.path)
+            assertEquals(expectedBody, request.body.readUtf8())
+        }
     }
 
     @Test
