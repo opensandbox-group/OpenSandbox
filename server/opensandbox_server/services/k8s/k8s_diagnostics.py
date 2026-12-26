@@ -23,6 +23,8 @@ are mixed into KubernetesSandboxService.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException, status
@@ -40,6 +42,7 @@ from opensandbox_server.services.diagnostics import (
 )
 from opensandbox_server.services.k8s.workload_access import _get_owned_workload_or_404
 from opensandbox_server.services.k8s.error_helpers import _build_k8s_api_error
+from opensandbox_server.services.k8s.status_helpers import IMAGE_PULL_CONDITION_REASONS
 from opensandbox_server.services.k8s.workload_mapper import _build_sandbox_from_workload
 
 if TYPE_CHECKING:
@@ -329,61 +332,161 @@ def _clip(text: Any, limit: int = _STARTUP_DETAIL_MAX_ITEM_CHARS) -> str:
     return value if len(value) <= limit else value[: limit - 3] + "..."
 
 
-def _describe_reason(reason: Any, message: Any) -> str:
-    text = _clip(reason or "Unknown")
-    if message:
-        text += f" ({_clip(message)})"
-    return text
+# A termination message can contain log output (FallbackToLogsOnError).
+# Event and waiting messages can include probe output, URLs and Secret data.
+_STARTUP_REASONS = {
+    "BackOff",
+    "Completed",
+    "ContainerCannotRun",
+    "ContainerCreating",
+    "ContainerStatusUnknown",
+    "CrashLoopBackOff",
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "DeadlineExceeded",
+    "ErrImageNeverPull",
+    "ErrImagePull",
+    "Error",
+    "Evicted",
+    "Failed",
+    "FailedAttachVolume",
+    "FailedCreate",
+    "FailedCreatePodSandBox",
+    "FailedMount",
+    "FailedScheduling",
+    "FailedToRetrieveImagePullSecret",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "NodeLost",
+    "OOMKilled",
+    "OutOfcpu",
+    "OutOfmemory",
+    "PodInitializing",
+    "RunContainerError",
+    "StartError",
+    "Unhealthy",
+    "Unschedulable",
+}
+_STARTUP_READ_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _request_timeout(deadline: float) -> tuple[float, float]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    # The Python Kubernetes client ignores a single float timeout.
+    return min(0.5, remaining / 2), min(1.0, remaining / 2)
 
 
 def _pod_status_details(pod: Any) -> list[str]:
-    """Summarize why a Pod is not ready from its status alone."""
+    """Summarize structured Pod state without forwarding free-form messages."""
     details: list[str] = []
     pod_status = getattr(pod, "status", None)
     if pod_status is None:
         return details
-    for cond in getattr(pod_status, "conditions", None) or []:
-        if getattr(cond, "type", None) == "PodScheduled" and getattr(cond, "status", None) == "False":
-            details.append(
-                "not scheduled: " + _describe_reason(cond.reason, cond.message)
-            )
+    containers = getattr(pod_status, "container_statuses", None) or []
+    main_running = any(
+        cs.name == DEFAULT_LOG_CONTAINER and getattr(cs.state, "running", None) for cs in containers
+    )
+    # Native sidecars remain part of Pod readiness after ordinary init has finished.
+    init_sidecars = {
+        container.name
+        for container in getattr(getattr(pod, "spec", None), "init_containers", None) or []
+        if getattr(container, "restart_policy", None) == "Always"
+    }
     for kind, statuses in (
+        ("container", sorted(containers, key=lambda cs: cs.name != DEFAULT_LOG_CONTAINER)),
         ("init container", getattr(pod_status, "init_container_statuses", None)),
-        ("container", getattr(pod_status, "container_statuses", None)),
     ):
         for cs in statuses or []:
-            state = getattr(cs, "state", None)
-            waiting = getattr(state, "waiting", None) if state else None
-            terminated = getattr(state, "terminated", None) if state else None
-            if waiting is not None and getattr(waiting, "reason", None):
-                details.append(
-                    f"{kind} {cs.name} waiting: "
-                    + _describe_reason(waiting.reason, waiting.message)
-                )
-            elif terminated is not None and (
-                getattr(terminated, "exit_code", 0) or kind == "container"
-            ):
-                details.append(
-                    f"{kind} {cs.name} terminated (exit={terminated.exit_code}): "
-                    + _describe_reason(terminated.reason, terminated.message)
-                )
+            if kind == "init container" and main_running and cs.name not in init_sidecars:
+                continue
+            waiting = getattr(cs.state, "waiting", None)
+            terminated = getattr(cs.state, "terminated", None)
+            action = "terminated"
+            if waiting is not None:
+                if waiting.reason in _STARTUP_REASONS:
+                    details.append(f"{kind} {cs.name} waiting: {waiting.reason}")
+                # A running container may already have recovered from a previous exit.
+                if getattr(cs, "restart_count", 0):
+                    terminated = getattr(getattr(cs, "last_state", None), "terminated", None)
+                    action = "previously terminated"
+            if terminated is None or not isinstance(terminated.exit_code, int):
+                continue
+            if not terminated.exit_code and kind == "init container":
+                continue
+            reason = terminated.reason if terminated.reason in _STARTUP_REASONS else "Unknown"
+            result = f"exit={terminated.exit_code}"
+            if isinstance(getattr(terminated, "signal", None), int) and terminated.signal:
+                result += f", signal={terminated.signal}"
+            details.append(f"{kind} {cs.name} {action} ({result}): {reason}")
+
+    for cond in getattr(pod_status, "conditions", None) or []:
+        if cond.type == "PodScheduled" and cond.status == "False":
+            reason = cond.reason if cond.reason in _STARTUP_REASONS else "Unknown"
+            resource = next(
+                (
+                    r
+                    for r in ("cpu", "memory", "ephemeral-storage")
+                    if f"Insufficient {r}" in (cond.message or "")
+                ),
+                None,
+            )
+            suffix = f" (Insufficient {resource})" if resource else ""
+            details.append(f"not scheduled: {reason}{suffix}")
+    if getattr(pod_status, "reason", None) in _STARTUP_REASONS:
+        details.append(f"pod reason: {pod_status.reason}")
     return details
 
 
+def _image_pull_reason(workload: dict[str, Any]) -> str | None:
+    # A Pending controller condition can survive a Pod replacement.
+    for cond in (workload.get("status") or {}).get("conditions") or []:
+        if (
+            cond.get("type") == "Progressing"
+            and cond.get("status") == "True"
+            and cond.get("reason") in IMAGE_PULL_CONDITION_REASONS
+        ):
+            return cond["reason"]
+    return None
+
+
+def _warning_summary(event: Any) -> str | None:
+    if event.reason not in _STARTUP_REASONS:
+        return None
+    text = f"event {event.reason}"
+    message = event.message or ""
+    if event.reason == "Unhealthy":
+        for probe in ("Startup", "Readiness", "Liveness"):
+            if message.startswith(f"{probe} probe failed"):
+                return f"{text} ({probe} probe failed)"
+    if event.reason == "FailedCreate" and "exceeded quota" in message.lower():
+        return f"{text} (exceeded quota)"
+    if event.reason == "Failed" and message.startswith("Failed to pull image"):
+        return f"{text} (Failed to pull image)"
+    return text
+
+
 class K8sStartupDiagnosticsMixin:
-    """Best-effort details for sandboxes that did not become ready in time."""
+    """Best-effort details for sandboxes that did not become ready."""
 
     k8s_client: "K8sClient"
 
-    def _warning_events_for(self, namespace: str, name: str) -> list[str]:
-        core_v1 = self.k8s_client.get_core_v1_api()
-        resp = core_v1.list_namespaced_event(
-            namespace=namespace,
-            field_selector=f"involvedObject.name={name},type=Warning",
-            limit=50,
-        )
-        events = list(getattr(resp, "items", None) or [])
-        # Latest first; repeated events are folded by reason and message.
+    def _warning_events_for(
+        self, namespace: str, name: str, uid: str, deadline: float
+    ) -> list[str]:
+        try:
+            timeout = _request_timeout(deadline)
+            resp = self.k8s_client.get_core_v1_api(retry=False).list_namespaced_event(
+                namespace=namespace,
+                field_selector=f"involvedObject.name={name},involvedObject.uid={uid},type=Warning",
+                limit=50,
+                _request_timeout=timeout,
+            )
+            events = list(resp.items or [])
+        except Exception:
+            # Missing events permission must not discard a known exit code.
+            return []
         events.sort(
             key=lambda ev: str(
                 getattr(ev, "last_timestamp", None)
@@ -393,67 +496,73 @@ class K8sStartupDiagnosticsMixin:
             ),
             reverse=True,
         )
-        seen: set[tuple[str, str]] = set()
         lines: list[str] = []
         for ev in events:
-            key = (str(ev.reason or ""), str(ev.message or ""))
-            if key in seen:
+            ref = getattr(ev, "involved_object", None)
+            if not ref or (ref.namespace, ref.name, ref.uid) != (namespace, name, uid):
                 continue
-            seen.add(key)
-            lines.append("event " + _describe_reason(ev.reason, ev.message))
-            if len(lines) >= _STARTUP_DETAIL_MAX_EVENTS:
-                break
+            line = _warning_summary(ev)
+            if line and line not in lines:
+                lines.append(line)
+                if len(lines) >= _STARTUP_DETAIL_MAX_EVENTS:
+                    break
         return lines
 
     def collect_startup_failure_details(
         self,
         sandbox_id: str,
         namespace: str,
-        workload: Any = None,
+        workload: dict[str, Any],
+        deadline: float,
+        *,
+        include_empty: bool = True,
     ) -> str:
-        """Describe why a sandbox's Pod has not started.
-
-        Reads Pod status (scheduling, container waiting/terminated reasons)
-        and recent Warning events for the Pod, or for the workload when no
-        Pod exists yet. Kubernetes API errors are raised to the caller, which
-        must treat them as non-fatal.
-        """
-        pods = list(
-            self.k8s_client.list_pods(
+        """Read only Pods controlled by this instance of the workload."""
+        # Keep the slot until the blocking call finishes even if asyncio timed out.
+        if not _STARTUP_READ_SLOTS.acquire(blocking=False):
+            return ""
+        try:
+            metadata = workload["metadata"]
+            name, uid = metadata["name"], metadata["uid"]
+            pods = self.k8s_client.list_pods(
                 namespace=namespace,
                 label_selector=f"{SANDBOX_ID_LABEL}={sandbox_id}",
+                limit=_STARTUP_DETAIL_MAX_PODS,
+                request_timeout=_request_timeout(deadline),
             )
-            or []
-        )
-        if not pods:
-            # Pool-allocated pods don't carry the sandbox ID label.
-            workload_provider = getattr(self, "workload_provider", None)
-            pods = [
-                pod
-                for name in _allocated_pods_from_provider(workload_provider, workload)
-                if (pod := self.k8s_client.read_pod(namespace, name)) is not None
-            ]
-
-        parts: list[str] = []
-        if not pods:
-            parts.append("no pod found for sandbox")
-            metadata = workload.get("metadata") if isinstance(workload, dict) else None
-            workload_name = metadata.get("name") if isinstance(metadata, dict) else None
-            if workload_name:
-                events = self._warning_events_for(namespace, workload_name)
+            parts: list[str] = []
+            if not pods:
+                if include_empty:
+                    parts.append("no pod found for sandbox")
+                if pull_reason := _image_pull_reason(workload):
+                    parts.append(f"workload {name}: {pull_reason}")
+            has_eligible_pod = False
+            for pod in pods[:_STARTUP_DETAIL_MAX_PODS]:
+                md = pod.metadata
+                if (
+                    md.namespace != namespace
+                    or not md.uid
+                    or getattr(md, "deletion_timestamp", None)
+                    or not any(
+                        ref.controller and ref.name == name and ref.uid == uid
+                        for ref in md.owner_references or []
+                    )
+                ):
+                    continue
+                has_eligible_pod = True
+                details = _pod_status_details(pod)
+                details.extend(self._warning_events_for(namespace, md.name, md.uid, deadline))
+                if details:
+                    parts.append(f"pod {md.name}: " + "; ".join(map(_clip, details)))
+                elif include_empty:
+                    parts.append(f"pod {md.name}: no failure reason reported")
+            if not has_eligible_pod:
+                events = self._warning_events_for(namespace, name, uid, deadline)
                 if events:
-                    parts.append(f"workload {workload_name}: " + "; ".join(events))
-        for pod in pods[:_STARTUP_DETAIL_MAX_PODS]:
-            pod_name = pod.metadata.name
-            details = _pod_status_details(pod)
-            details.extend(
-                self._warning_events_for(pod.metadata.namespace or namespace, pod_name)
-            )
-            if details:
-                parts.append(f"pod {pod_name}: " + "; ".join(details))
-            else:
-                parts.append(f"pod {pod_name}: no failure reason reported")
-        return _clip(" | ".join(parts), _STARTUP_DETAIL_MAX_CHARS)
+                    parts.append(f"workload {name}: " + "; ".join(events))
+            return _clip(" | ".join(parts), _STARTUP_DETAIL_MAX_CHARS)
+        finally:
+            _STARTUP_READ_SLOTS.release()
 
 
 def _map_pod_log_error(pod_name: str, container: str, exc: ApiException) -> HTTPException:

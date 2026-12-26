@@ -148,7 +148,8 @@ _CLUSTER_LOOKUP_FORBIDDEN_BACKOFF_SECONDS = 600.0
 _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 
 
-#: Upper bound on the extra time a create timeout spends reading Pod details.
+# A terminal failure should not pay the full readiness-timeout diagnostic budget.
+_EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS = 1.0
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
 # Waits between attempts of one API call during managed-PVC cleanup.
@@ -192,6 +193,10 @@ def _call_pvc_cleanup_api(
 def _pvc_uid(pvc: Any) -> Optional[str]:
     uid = getattr(getattr(pvc, "metadata", None), "uid", None)
     return uid if isinstance(uid, str) and uid else None
+
+
+class _WorkloadReplaced(Exception):
+    """The original workload is gone and a name-based rollback would target its replacement."""
 
 
 def _deleted_before_ready_error(sandbox_id: str, detail: Optional[str] = None) -> HTTPException:
@@ -514,7 +519,7 @@ class KubernetesSandboxService(
         timeout_seconds: int = 60,
         poll_interval_seconds: float = 1.0,
         pool_acquisition_timeout_seconds: float | None = None,
-        workload_created: bool = False,
+        created_workload: dict[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """
         Wait until the workload reports Running (or pool-Allocated), raising
@@ -523,9 +528,8 @@ class KubernetesSandboxService(
         Args:
             pool_acquisition_timeout_seconds: Maximum cumulative time to wait
                 while the controller reports exhausted Pool capacity
-            workload_created: The workload is known to exist already, so a
-                not-found read means it was deleted, not that it is not
-                visible yet
+            created_workload: Name and UID returned by create. A subsequent
+                not-found read means this workload was deleted.
 
         Raises:
             HTTPException: If timeout or Pod fails
@@ -553,7 +557,7 @@ class KubernetesSandboxService(
 
         pending_workload: Dict[str, Any] | None = None
         last_workload: Any = None
-        workload_seen = workload_created
+        workload_seen = created_workload is not None
         reading_workload = True
         workload_identity: tuple[str, str] | None = None
 
@@ -644,6 +648,14 @@ class KubernetesSandboxService(
                         logger.debug(f"Workload not found yet for sandbox {sandbox_id}")
                         await wait_for_change()
                         continue
+                    if (
+                        created_workload
+                        and created_workload.get("uid")
+                        and workload_identity is not None
+                        and workload_identity[0] == created_workload.get("name")
+                        and workload_identity[1] != created_workload["uid"]
+                    ):
+                        raise _WorkloadReplaced
                     if isinstance(self.workload_provider, AgentSandboxProvider) and last_workload:
                         # A delayed LIST can follow a newer direct GET. The older
                         # object's Ready condition may match its own generation.
@@ -683,8 +695,14 @@ class KubernetesSandboxService(
                         if unschedulable_status is not None:
                             status_info = _normalize_create_status(unschedulable_status)
                     current_state = status_info["state"]
-                    current_reason = status_info["reason"]
-                    current_message = status_info["message"]
+                    current_reason = status_info.get("reason")
+                    current_message = status_info.get("message")
+                    if current_state in ("Failed", "Terminated"):
+                        current_reason = (current_reason or "").strip()
+                        current_message = (current_message or "").strip()
+                        if current_state == "Failed" and "sample detail=Pod " in current_message:
+                            # The controller can append application output after the exit summary.
+                            current_message = current_message.partition(": ")[0]
 
                     if current_state != last_state or current_message != last_message:
                         logger.info(
@@ -707,20 +725,35 @@ class KubernetesSandboxService(
                             },
                         )
                     if current_state == "Failed":
+                        message = (
+                            f"Sandbox {sandbox_id} failed: "
+                            f"{current_message or current_reason or 'no failure details'}"
+                        )
                         error_code = SandboxErrorCodes.K8S_POD_FAILED
                         if (
                             isinstance(self.workload_provider, AgentSandboxProvider)
                             and current_reason == AgentSandboxProvider.INVALID_CONFIGURATION_REASON
                         ):
                             error_code = SandboxErrorCodes.K8S_INVALID_CONFIGURATION
+                        elif not current_message or status_info.get("message_is_fallback"):
+                            if current_message and current_reason in (
+                                "PodDisrupted",
+                                "ContainerFailed",
+                                "InitContainerFailed",
+                            ):
+                                message += f" ({current_reason})"
+                            details = await self._startup_failure_details(
+                                sandbox_id, workload, created_workload, early_failure=True
+                            )
+                            if details:
+                                message = (
+                                    f"{message.removesuffix('.')}. Pod startup details: {details}"
+                                )
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
                                 "code": error_code,
-                                "message": (
-                                    f"Sandbox {sandbox_id} failed: "
-                                    f"{current_message or current_reason or 'no failure details'}"
-                                ),
+                                "message": message,
                             },
                         )
                     if current_state == "Stopping":
@@ -730,15 +763,16 @@ class KubernetesSandboxService(
                     if current_state == "Terminated":
                         # expireTime can pass while the CR is still readable.
                         # That is already final; do not poll until POD_READY_TIMEOUT.
+                        terminal_detail = current_reason or current_message or current_state
+                        if current_reason and current_message:
+                            terminal_detail += f" ({current_message})"
                         raise HTTPException(
                             status_code=status.HTTP_409_CONFLICT,
                             detail={
                                 "code": SandboxErrorCodes.INVALID_PARAMETER,
                                 "message": (
                                     f"Sandbox {sandbox_id} reached a terminal state "
-                                    f"before it was ready: "
-                                    f"{current_reason or current_state}"
-                                    + (f" ({current_message})" if current_message else "")
+                                    f"before it was ready: {terminal_detail}"
                                 ),
                             },
                         )
@@ -774,7 +808,7 @@ class KubernetesSandboxService(
                             pool_acquisition_timeout_seconds
                         )
 
-                except HTTPException:
+                except (HTTPException, _WorkloadReplaced):
                     raise
                 except Exception as e:
                     logger.warning(
@@ -803,7 +837,7 @@ class KubernetesSandboxService(
             # the Pod and with it the only place users could see why it never
             # started. Capture that reason now so it reaches the caller.
             startup_details = await self._startup_failure_details(
-                sandbox_id, last_workload
+                sandbox_id, last_workload, created_workload
             )
             if startup_details:
                 message += f". Pod startup details: {startup_details}"
@@ -821,27 +855,52 @@ class KubernetesSandboxService(
                 unsubscribe()
 
     async def _startup_failure_details(
-        self, sandbox_id: str, workload: Any
+        self,
+        sandbox_id: str,
+        workload: Any,
+        created_workload: dict[str, Any] | None,
+        *,
+        early_failure: bool = False,
     ) -> Optional[str]:
-        """Best-effort Pod failure reason for a create timeout.
-
-        Never raises, and is bounded by ``_STARTUP_DETAILS_TIMEOUT_SECONDS``:
-        a failed or slow lookup must not change the timeout error or hold up
-        the rollback that follows it.
-        """
+        """Bound the lookup before rollback and preserve the original create error."""
         try:
+            namespace = self._resolve_namespace()
+            metadata = workload.get("metadata") if isinstance(workload, dict) else None
+            if (
+                not metadata
+                or not created_workload
+                or not created_workload.get("name")
+                or not created_workload.get("uid")
+                or metadata.get("uid") != created_workload["uid"]
+                or metadata.get("name") != created_workload.get("name")
+                or metadata.get("namespace") != namespace
+                or metadata.get("deletionTimestamp")
+                # A warm Pod's lifecycle and events span multiple tasks.
+                or (workload.get("spec") or {}).get("poolRef")
+            ):
+                return None
+            expires_at = self.workload_provider.get_expiration(workload)
+            if isinstance(expires_at, datetime) and expires_at <= datetime.now(timezone.utc):
+                return None
+            budget = (
+                _EARLY_FAILURE_DETAILS_TIMEOUT_SECONDS
+                if early_failure
+                else _STARTUP_DETAILS_TIMEOUT_SECONDS
+            )
             return await asyncio.wait_for(
                 asyncio.to_thread(
                     self.collect_startup_failure_details,
                     sandbox_id,
-                    self._resolve_namespace(),
+                    namespace,
                     workload,
+                    time.monotonic() + budget,
+                    include_empty=not early_failure,
                 ),
-                timeout=_STARTUP_DETAILS_TIMEOUT_SECONDS,
+                timeout=budget,
             )
         except Exception as exc:
             logger.warning(
-                f"Could not collect startup details for sandbox {sandbox_id}: {exc}"
+                f"Could not collect startup details for sandbox {sandbox_id}: {type(exc).__name__}"
             )
             return None
 
@@ -1438,7 +1497,7 @@ class KubernetesSandboxService(
                     timeout_seconds=kubernetes_config.sandbox_create_timeout_seconds,
                     poll_interval_seconds=kubernetes_config.sandbox_create_poll_interval_seconds,
                     pool_acquisition_timeout_seconds=kubernetes_config.pool_acquisition_timeout_seconds,
-                    workload_created=True,
+                    created_workload=workload_info,
                 )
 
                 raw_status = await asyncio.to_thread(
@@ -1481,6 +1540,9 @@ class KubernetesSandboxService(
                     self._publish_pool_history_shape(pool_manifest)
                 return response
 
+            except _WorkloadReplaced:
+                # Leave PVC reclamation to their original owner references.
+                raise _deleted_before_ready_error(sandbox_id) from None
             except BaseException as e:
                 if workload_left_alive:
                     logger.error(f"Creation failed, cleaning up sandbox {sandbox_id}: {e}")
@@ -1503,20 +1565,26 @@ class KubernetesSandboxService(
                 },
             ) from e
         except Exception as e:
+            # Admission errors can echo rejected spec fields in the response body.
+            description = (
+                str(ApiException(status=e.status, reason=e.reason))
+                if isinstance(e, ApiException)
+                else str(e)
+            )
             if _is_namespace_not_found(e):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail={
                         "code": SandboxErrorCodes.INVALID_PARAMETER,
-                        "message": f"Namespace not found: {e}",
+                        "message": f"Namespace not found: {description}",
                     },
                 ) from e
-            logger.error(f"Error creating sandbox: {e}")
+            logger.error(f"Error creating sandbox: {description}")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={
                     "code": SandboxErrorCodes.K8S_API_ERROR,
-                    "message": f"Failed to create sandbox: {str(e)}",
+                    "message": f"Failed to create sandbox: {description}",
                 },
             ) from e
         finally:

@@ -1579,7 +1579,7 @@ class TestWaitForSandboxReady:
                 "test-sandbox-id",
                 timeout_seconds=600,
                 poll_interval_seconds=1,
-                workload_created=True,
+                created_workload={"name": "test-sandbox-id", "uid": "abc-123"},
             )
 
         assert exc_info.value.status_code == 409
@@ -2022,7 +2022,14 @@ def _pending_status():
 
 def _waiting_pod(name="sbx-pod-0", namespace="test-namespace"):
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name, namespace=namespace),
+        metadata=SimpleNamespace(
+            name=name,
+            namespace=namespace,
+            uid="pod-uid",
+            owner_references=[
+                SimpleNamespace(name="test-sandbox-123", uid="abc-123", controller=True)
+            ],
+        ),
         status=SimpleNamespace(
             conditions=[
                 SimpleNamespace(
@@ -2057,8 +2064,9 @@ def _waiting_pod(name="sbx-pod-0", namespace="test-namespace"):
     )
 
 
-def _warning_event(reason, message, ts):
+def _warning_event(reason, message, ts, name="sbx-pod-0", uid="pod-uid"):
     return SimpleNamespace(
+        involved_object=SimpleNamespace(namespace="test-namespace", name=name, uid=uid),
         reason=reason,
         message=message,
         last_timestamp=ts,
@@ -2071,6 +2079,7 @@ class TestCreateTimeoutStartupDetails:
     """Pod failure reasons are captured before the timed-out workload is deleted (#2417)."""
 
     async def _wait_timeout(self, k8s_service, mock_workload) -> HTTPException:
+        mock_workload["metadata"]["namespace"] = "test-namespace"
         k8s_service.workload_provider.get_workload.return_value = mock_workload
         k8s_service.workload_provider.get_status.return_value = _pending_status()
         # A tiny real timeout: these tests assert on the timeout error's
@@ -2078,7 +2087,10 @@ class TestCreateTimeoutStartupDetails:
         # timers that a fake monotonic clock would freeze.
         with pytest.raises(HTTPException) as exc_info:
             await k8s_service._wait_for_sandbox_ready(
-                "test-sandbox-123", timeout_seconds=0.05, poll_interval_seconds=0.01
+                "test-sandbox-123",
+                timeout_seconds=0.05,
+                poll_interval_seconds=0.01,
+                created_workload={"name": "test-sandbox-123", "uid": "abc-123"},
             )
         return exc_info.value
 
@@ -2102,25 +2114,76 @@ class TestCreateTimeoutStartupDetails:
         message = detail["message"]
         assert message.startswith("Timeout waiting for sandbox test-sandbox-123 to be Running with IP.")
         assert "Pod startup details: pod sbx-pod-0:" in message
-        assert "not scheduled: Unschedulable (0/3 nodes are available: 3 Insufficient cpu.)" in message
-        assert 'container sandbox waiting: ImagePullBackOff (Back-off pulling image "registry.invalid/app:v1")' in message
+        assert "not scheduled: Unschedulable (Insufficient cpu)" in message
+        assert "container sandbox waiting: ImagePullBackOff" in message
+        assert "registry.invalid" not in message
         # A completed init container is not a failure reason.
         assert "execd-installer" not in message
         # Newest event first; duplicates folded.
         assert message.index("event FailedScheduling") < message.index("event Failed (")
         assert message.count("Failed to pull image") == 1
-        k8s_service.k8s_client.list_pods.assert_called_once_with(
-            namespace="test-namespace",
-            label_selector="opensandbox.io/id=test-sandbox-123",
-        )
+        k8s_service.k8s_client.list_pods.assert_called_once()
+        kwargs = k8s_service.k8s_client.list_pods.call_args.kwargs
+        assert kwargs["namespace"] == "test-namespace"
+        assert kwargs["label_selector"] == "opensandbox.io/id=test-sandbox-123"
+        assert kwargs["limit"] == 3
+        assert all(0 < value <= 5 for value in kwargs["request_timeout"])
         _, kwargs = core_v1.list_namespaced_event.call_args
-        assert kwargs["field_selector"] == "involvedObject.name=sbx-pod-0,type=Warning"
+        assert kwargs["field_selector"] == (
+            "involvedObject.name=sbx-pod-0,involvedObject.uid=pod-uid,type=Warning"
+        )
+        assert all(0 < value <= 5 for value in kwargs["_request_timeout"])
 
     @pytest.mark.asyncio
-    async def test_timeout_reports_missing_pod_with_workload_events(
+    async def test_timeout_reports_restarting_init_sidecar_while_main_runs(
         self, k8s_service, mock_workload
     ):
-        k8s_service.k8s_client.list_pods.return_value = []
+        pod = _waiting_pod()
+        pod.spec = SimpleNamespace(
+            init_containers=[
+                SimpleNamespace(name="installer", restart_policy=None),
+                SimpleNamespace(name="proxy", restart_policy="Always"),
+            ]
+        )
+        pod.status.conditions = []
+        pod.status.container_statuses[0].state = SimpleNamespace(running=SimpleNamespace())
+        pod.status.init_container_statuses = [
+            SimpleNamespace(
+                name="proxy",
+                state=SimpleNamespace(waiting=SimpleNamespace(reason="CrashLoopBackOff")),
+                restart_count=2,
+                last_state=SimpleNamespace(
+                    terminated=SimpleNamespace(exit_code=137, signal=9, reason="OOMKilled")
+                ),
+            ),
+            SimpleNamespace(
+                name="installer",
+                state=SimpleNamespace(terminated=SimpleNamespace(exit_code=1, reason="Error")),
+            ),
+        ]
+        k8s_service.k8s_client.list_pods.return_value = [pod]
+        core = k8s_service.k8s_client.get_core_v1_api.return_value
+        core.list_namespaced_event.side_effect = ApiException(status=403)
+
+        exc = await self._wait_timeout(k8s_service, mock_workload)
+
+        assert exc.status_code == 504
+        message = cast(dict[str, str], exc.detail)["message"]
+        assert "init container proxy waiting: CrashLoopBackOff" in message
+        assert (
+            "init container proxy previously terminated (exit=137, signal=9): OOMKilled" in message
+        )
+        assert "installer" not in message
+        assert "container sandbox" not in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminating", [False, True], ids=["empty", "terminating"])
+    async def test_timeout_reports_missing_pod_with_workload_events(
+        self, k8s_service, mock_workload, terminating
+    ):
+        old_pod = _waiting_pod()
+        old_pod.metadata.deletion_timestamp = "2026-10-27T00:59:59Z"
+        k8s_service.k8s_client.list_pods.return_value = [old_pod] if terminating else []
         core_v1 = k8s_service.k8s_client.get_core_v1_api.return_value
         core_v1.list_namespaced_event.return_value = SimpleNamespace(
             items=[
@@ -2128,6 +2191,8 @@ class TestCreateTimeoutStartupDetails:
                     "FailedCreate",
                     'pods "sbx-pod-0" is forbidden: exceeded quota',
                     "2026-10-27T01:00:00Z",
+                    name="test-sandbox-123",
+                    uid="abc-123",
                 )
             ]
         )
@@ -2136,14 +2201,43 @@ class TestCreateTimeoutStartupDetails:
 
         assert exc.status_code == 504
         message = cast(dict[str, str], exc.detail)["message"]
-        assert "Pod startup details: no pod found for sandbox" in message
-        assert (
-            'workload test-sandbox-123: event FailedCreate (pods "sbx-pod-0" is forbidden: exceeded quota)'
-            in message
-        )
+        if not terminating:
+            assert "Pod startup details: no pod found for sandbox" in message
+        assert "ImagePullBackOff" not in message
+        assert "sbx-pod-0" not in message
+        assert "workload test-sandbox-123: event FailedCreate (exceeded quota)" in message
         k8s_service.k8s_client.read_pod.assert_not_called()
+        core_v1.list_namespaced_event.assert_called_once()
         _, kwargs = core_v1.list_namespaced_event.call_args
-        assert kwargs["field_selector"] == "involvedObject.name=test-sandbox-123,type=Warning"
+        assert kwargs["field_selector"] == (
+            "involvedObject.name=test-sandbox-123,involvedObject.uid=abc-123,type=Warning"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pool", [False, True])
+    async def test_pending_timeout_without_current_pod(self, k8s_service, mock_workload, pool):
+        client = k8s_service.k8s_client
+        client.list_pods.return_value = []
+        if pool:
+            mock_workload["spec"]["poolRef"] = "warm"
+            k8s_service.workload_provider.get_allocated_pod_names.return_value = ["shared-pod"]
+        else:
+            mock_workload["status"]["conditions"] = [
+                {"type": "Progressing", "status": "True", "reason": "ErrImagePull"}
+            ]
+
+        exc = await self._wait_timeout(k8s_service, mock_workload)
+
+        assert exc.status_code == 504
+        message = cast(dict[str, str], exc.detail)["message"]
+        assert "Last state: Pending" in message
+        if pool:
+            assert "Pod startup details" not in message
+            client.list_pods.assert_not_called()
+            client.get_core_v1_api.assert_not_called()
+        else:
+            assert "workload test-sandbox-123: ErrImagePull" in message
+        client.read_pod.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_timeout_message_unchanged_when_detail_lookup_fails(
@@ -2190,6 +2284,7 @@ class TestCreateTimeoutStartupDetails:
     async def test_create_collects_details_before_deleting_workload(
         self, k8s_service, create_sandbox_request, mock_workload
     ):
+        mock_workload["metadata"]["namespace"] = "test-namespace"
         calls: list[str] = []
         k8s_service.workload_provider.create_workload.return_value = {
             "name": "test-sandbox-123",

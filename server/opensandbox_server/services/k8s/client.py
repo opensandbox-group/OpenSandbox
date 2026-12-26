@@ -86,10 +86,18 @@ class K8sClient:
         except Exception as e:
             raise Exception(f"Failed to load Kubernetes configuration: {e}") from e
 
-    def get_core_v1_api(self) -> CoreV1Api:
+    def get_core_v1_api(self, *, retry: bool = True) -> CoreV1Api:
+        if not retry:
+            return self._core_v1_api_without_retries
         if self._core_v1_api is None:
             self._core_v1_api = client.CoreV1Api()
         return self._core_v1_api
+
+    @cached_property
+    def _core_v1_api_without_retries(self) -> CoreV1Api:
+        cfg = client.Configuration.get_default_copy()
+        cfg.retries = 0  # pyright: ignore[reportAttributeAccessIssue]  # SDK infers None.
+        return client.CoreV1Api(client.ApiClient(cfg))
 
     def get_custom_objects_api(self) -> CustomObjectsApi:
         if self._custom_objects_api is None:
@@ -585,13 +593,25 @@ class K8sClient:
         self,
         namespace: str,
         label_selector: str = "",
+        *,
+        limit: int | None = None,
+        request_timeout: tuple[float, float] | None = None,
     ) -> List[Any]:
         """List pods in a namespace, returning the items list."""
+        options: dict[str, Any] = {}
+        if limit is not None:
+            options["limit"] = limit
+        if request_timeout is not None:
+            options["_request_timeout"] = request_timeout
         if self._read_limiter:
-            self._read_limiter.acquire()
-        resp = self.get_core_v1_api().list_namespaced_pod(
+            if request_timeout is None:
+                self._read_limiter.acquire()
+            elif not self._read_limiter.try_acquire():
+                raise TimeoutError("Pod read rate limited")
+        resp = self.get_core_v1_api(retry=request_timeout is None).list_namespaced_pod(
             namespace=namespace,
             label_selector=label_selector,
+            **options,
         )
         return resp.items
 
