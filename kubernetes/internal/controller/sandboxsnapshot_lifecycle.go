@@ -60,7 +60,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	if r.SnapshotRegistry == "" {
 		msg := "snapshot-registry not configured in controller manager"
 		log.Error(nil, msg)
-		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "RegistryNotConfigured", msg)
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "RegistryNotConfigured", msg)
 	}
 
 	bs := &sandboxv1alpha1.BatchSandbox{}
@@ -72,7 +72,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 			return ctrl.Result{}, fmt.Errorf("get source BatchSandbox %s: %w", snapshot.Spec.SandboxName, err)
 		}
 		msg := fmt.Sprintf("failed to get BatchSandbox %s: %v", snapshot.Spec.SandboxName, err)
-		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "BatchSandboxLookupFailed", msg)
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "BatchSandboxLookupFailed", msg)
 	}
 
 	pod, err := r.findPodForSandbox(ctx, bs, snapshot.Namespace)
@@ -81,12 +81,12 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	}
 	if pod == nil {
 		msg := fmt.Sprintf("source pod not found: no running pod found for BatchSandbox %s", bs.Name)
-		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "SourcePodNotFound", msg)
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "SourcePodNotFound", msg)
 	}
 	workloadContract, err := snapshotcontract.ContractFromPod(pod)
 	if err != nil {
 		msg := fmt.Sprintf("invalid checkpoint contract: %v", err)
-		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidCheckpointContract", msg)
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "InvalidCheckpointContract", msg)
 	}
 	snapshotFormat := sandboxv1alpha1.SandboxSnapshotFormatRootfsV1
 	if workloadContract.Provider == snapshotcontract.ProviderQEMU {
@@ -103,14 +103,11 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 
 	if len(sourceContainers) == 0 {
 		msg := fmt.Sprintf("no containers found in BatchSandbox %s template", bs.Name)
-		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "NoContainers", msg)
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "NoContainers", msg)
 	}
 	containers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
 	if err != nil {
-		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotImage", err.Error()); statusErr != nil {
-			return ctrl.Result{}, fmt.Errorf("persist snapshot image validation failure: %w", statusErr)
-		}
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "InvalidSnapshotImage", err.Error())
 	}
 
 	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, snapshotFormat, containers); err != nil {
@@ -124,7 +121,7 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 	job, err := r.buildCommitJob(snapshot, string(pod.UID), vmStateImageURI, workloadContract)
 	if err != nil {
 		msg := fmt.Sprintf("failed to build commit job: %v", err)
-		return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "BuildCommitJobFailed", msg)
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "BuildCommitJobFailed", msg)
 	}
 
 	if err := r.Create(ctx, job); err != nil {
@@ -135,6 +132,8 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 
 	log.Info("Created commit job", "job", job.Name)
 	r.Recorder.Eventf(snapshot, corev1.EventTypeNormal, "CreatedJob", "Created commit job: %s", job.Name)
+	// The Job exists now, so the 1s requeue re-enters handlePending, finds it,
+	// and persists Committing on the next pass; a failed write here is retried there.
 	_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, "Committing", "Commit job created")
 
 	return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -173,12 +172,26 @@ func (r *SandboxSnapshotReconciler) handleCommitting(ctx context.Context, snapsh
 			log.Error(err, "Failed to create best-effort unpause job")
 		}
 		r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "JobFailed", "Commit job failed")
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "CommitJobFailed", message)
-		return ctrl.Result{}, nil
+		return ctrl.Result{}, r.failSnapshotStatus(ctx, snapshot, "CommitJobFailed", message)
 	}
 
 	log.Info("Commit job still running", "job", jobName)
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+}
+
+// failSnapshotStatus persists a terminal Failed phase and wraps a write error
+// with the failure reason so a failed status write stays diagnosable and is
+// retried by controller-runtime.
+func (r *SandboxSnapshotReconciler) failSnapshotStatus(
+	ctx context.Context,
+	snapshot *sandboxv1alpha1.SandboxSnapshot,
+	reason string,
+	message string,
+) error {
+	if err := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, reason, message); err != nil {
+		return fmt.Errorf("persist %s status: %w", reason, err)
+	}
+	return nil
 }
 
 func findJobCondition(conditions []batchv1.JobCondition, conditionType batchv1.JobConditionType) *batchv1.JobCondition {

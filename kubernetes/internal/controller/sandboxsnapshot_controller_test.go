@@ -537,7 +537,8 @@ func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t 
 }
 
 // Exercise the controller's work queue with real status writes and a one-shot
-// failure at each source lookup or validation status write. No test code requeues the snapshots.
+// failure at each source lookup, validation status write, or failed commit
+// status write. No test code requeues the snapshots.
 func TestSnapshotSourceLookup(t *testing.T) {
 	env := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
@@ -561,7 +562,7 @@ func TestSnapshotSourceLookup(t *testing.T) {
 	cases := []struct{ name, failReason string }{
 		{"sandbox", ""}, {"allocated", ""}, {"list", ""}, {"fallback", ""},
 		{"missing-sandbox", "BatchSandboxLookupFailed"}, {"missing-pod", "SourcePodNotFound"},
-		{"invalid-contract", "InvalidCheckpointContract"},
+		{"invalid-contract", "InvalidCheckpointContract"}, {"commit-failed", "CommitJobFailed"},
 	}
 	// Seed acknowledged Pending snapshots before starting the manager. This
 	// keeps finalizer and generation updates from masking a missing retry.
@@ -594,6 +595,36 @@ func TestSnapshotSourceLookup(t *testing.T) {
 			Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
 		}
 		require.NoError(t, live.Create(ctx, snap))
+		if tc.name == "commit-failed" {
+			// A failed commit Job drives handleCommitting straight to the
+			// CommitJobFailed status write, independent of source resolution.
+			failedJob := &batchv1.Job{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.name + "-commit", Namespace: bs.Namespace},
+				Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers:    []corev1.Container{{Name: commitJobContainerName, Image: "image-committer"}},
+				}}},
+			}
+			require.NoError(t, live.Create(ctx, failedJob))
+			failedJob.Status.Conditions = []batchv1.JobCondition{{
+				Type:    batchv1.JobFailed,
+				Status:  corev1.ConditionTrue,
+				Reason:  "BackoffLimitExceeded",
+				Message: "commit job failed",
+			}}
+			require.NoError(t, live.Status().Update(ctx, failedJob))
+			// Source fields let the first pass create the best-effort unpause
+			// Job; the retry must find it and not create a second one.
+			snap.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseCommitting
+			snap.Status.ObservedGeneration = snap.Generation
+			snap.Status.SourcePodName = "source-pod"
+			snap.Status.SourceNodeName = "node-a"
+			snap.Status.Containers = []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "main", ImageURI: "registry/test-main:tag"},
+			}
+			require.NoError(t, live.Status().Update(ctx, snap))
+			continue
+		}
 		snap.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhasePending
 		snap.Status.ObservedGeneration = snap.Generation
 		require.NoError(t, live.Status().Update(ctx, snap))
@@ -601,10 +632,13 @@ func TestSnapshotSourceLookup(t *testing.T) {
 
 	var sandboxReads, allocatedReads, listReads, fallbackReads atomic.Int32
 	readErr := apierrors.NewServiceUnavailable("temporary source read failure")
-	var validationWrites atomic.Int32
+	var validationWrites, commitFailedWrites atomic.Int32
 	faults := interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 			if name == "status" && obj.GetName() == "invalid-contract" && validationWrites.Add(1) == 1 {
+				return apierrors.NewServiceUnavailable("temporary status write failure")
+			}
+			if name == "status" && obj.GetName() == "commit-failed" && commitFailedWrites.Add(1) == 1 {
 				return apierrors.NewServiceUnavailable("temporary status write failure")
 			}
 			return c.SubResource(name).Update(ctx, obj, opts...)
@@ -663,9 +697,14 @@ func TestSnapshotSourceLookup(t *testing.T) {
 				}
 				require.Equal(check, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snap.Status.Phase)
 			}, 15*time.Second, 100*time.Millisecond)
+			switch tc.name {
+			case "invalid-contract":
+				require.GreaterOrEqual(t, validationWrites.Load(), int32(2))
+			case "commit-failed":
+				require.GreaterOrEqual(t, commitFailedWrites.Load(), int32(2))
+			}
 		})
 	}
-	require.GreaterOrEqual(t, validationWrites.Load(), int32(2))
 	for _, reads := range []*atomic.Int32{&sandboxReads, &allocatedReads, &listReads, &fallbackReads} {
 		require.GreaterOrEqual(t, reads.Load(), int32(2), "expected the injected failure and a subsequent read")
 	}
@@ -675,7 +714,7 @@ func TestSnapshotSourceLookup(t *testing.T) {
 	for _, job := range jobs.Items {
 		names = append(names, job.Name)
 	}
-	require.ElementsMatch(t, []string{"sandbox-commit", "allocated-commit", "list-commit", "fallback-commit"}, names)
+	require.ElementsMatch(t, []string{"sandbox-commit", "allocated-commit", "list-commit", "fallback-commit", "commit-failed-commit", "commit-failed-unpause"}, names)
 }
 
 func TestSandboxSnapshotHandlePending_MissingRegistrySetsFailedCondition(t *testing.T) {
