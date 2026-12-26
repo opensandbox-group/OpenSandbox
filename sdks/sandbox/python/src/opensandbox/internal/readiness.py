@@ -62,6 +62,11 @@ def is_readiness_auth_error(error: Exception) -> bool:
     return isinstance(error, SandboxApiException) and error.status_code in (401, 403)
 
 
+def validate_resume_timeout(timeout: timedelta) -> None:
+    if timeout <= timedelta(0):
+        raise InvalidArgumentException(f"Resume timeout must be positive, got: {timeout}")
+
+
 def validate_polling_interval(interval: timedelta) -> None:
     # asyncio.sleep() returns immediately for negative delays (hammering the
     # health endpoint until the deadline) while time.sleep() raises ValueError.
