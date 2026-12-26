@@ -446,6 +446,18 @@ func TestDialGatewayUsesCustomResolveHost(t *testing.T) {
 	_ = sandbox.Close()
 }
 
+func dialTestAddrs(ctx context.Context, timeout time.Duration, ips []netip.Addr, port int,
+	dial func(context.Context, string) (net.Conn, error),
+) (net.Conn, error) {
+	deadline := time.Now().Add(timeout)
+	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
+	return dialResolvedAddrs(ctx, deadline, ips, port, dial, func(_ context.Context, conn net.Conn) (net.Conn, error) {
+		return conn, nil
+	})
+}
+
 func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	c1, c2 := net.Pipe()
 	t.Cleanup(func() {
@@ -457,7 +469,7 @@ func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	defer cancel()
 
 	var attempted []string
-	conn, err := dialResolvedAddrs(
+	conn, err := dialTestAddrs(
 		ctx,
 		5*time.Second,
 		[]netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")},
@@ -481,7 +493,7 @@ func TestDialResolvedAddrsSharesDeadlineAcrossAddresses(t *testing.T) {
 	parentCtx, parentCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer parentCancel()
 	start := time.Now()
-	_, err = dialResolvedAddrs(
+	_, err = dialTestAddrs(
 		parentCtx,
 		120*time.Millisecond,
 		[]netip.Addr{netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("198.51.100.2")},
@@ -504,22 +516,32 @@ func TestDialResolvedAddrsStaggersFamilies(t *testing.T) {
 	)
 	dialErr := errors.New("dial failed")
 	for _, tc := range []struct {
-		name        string
-		candidates  []string
-		blackholes  []string
-		winner      string
-		budget      time.Duration
-		holdPrimary bool
-		wantOrder   []string
-		wantErr     error
+		name         string
+		candidates   []string
+		blackholes   []string
+		winner       string
+		budget       time.Duration
+		winnerDelay  time.Duration
+		holdPrimary  bool
+		wantOrder    []string
+		quickRefusal bool
+		wantErr      error
 	}{
 		{
 			name: "primary succeeds", candidates: []string{primary, backup}, winner: primary,
 			budget: time.Second, wantOrder: []string{primary},
 		},
 		{
-			name: "primary fails immediately", candidates: []string{primary, next4, backup}, winner: backup,
-			budget: time.Second, wantOrder: []string{primary, backup},
+			name: "fast refusal opens both slots", candidates: []string{primary, next4, backup}, winner: next4,
+			budget: 1400 * time.Millisecond, blackholes: []string{backup}, wantOrder: []string{primary, backup, next4}, quickRefusal: true,
+		},
+		{
+			name: "last available candidate keeps shared budget", candidates: []string{primary, next4, backup}, winner: backup,
+			budget: 1400 * time.Millisecond, winnerDelay: 900 * time.Millisecond, wantOrder: []string{primary, backup, next4}, quickRefusal: true,
+		},
+		{
+			name: "starting the last candidate releases earlier slices", candidates: []string{primary, next4, backup, next6}, winner: backup,
+			budget: 1400 * time.Millisecond, winnerDelay: 900 * time.Millisecond, wantOrder: []string{primary, backup, next4, next6}, quickRefusal: true,
 		},
 		{
 			name: "short parent deadline", candidates: []string{primary, backup}, winner: backup,
@@ -535,8 +557,8 @@ func TestDialResolvedAddrsStaggersFamilies(t *testing.T) {
 			wantErr: context.DeadlineExceeded,
 		},
 		{
-			name: "IPv6 first preserves the remaining order", candidates: []string{backup, next6, primary, next4},
-			budget: time.Second, wantOrder: []string{backup, primary, next6, next4}, wantErr: dialErr,
+			name: "IPv6 first preserves the remaining order", candidates: []string{backup, next6, primary, next4}, winner: next4,
+			budget: 1600 * time.Millisecond, blackholes: []string{backup}, wantOrder: []string{backup, primary, next6, next4},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -554,22 +576,17 @@ func TestDialResolvedAddrsStaggersFamilies(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), tc.budget)
 			defer cancel()
 			deadline, _ := ctx.Deadline()
-			type attemptTiming struct {
-				started  time.Time
-				deadline time.Time
-			}
 			var mu sync.Mutex
 			var order []string
-			timings := make(map[string]attemptTiming)
+			started := make(map[string]time.Time)
 			var active, peak int
 			backupStarted := make(chan struct{}, 1)
-			conn, err := dialResolvedAddrs(ctx, 5*time.Second, ips, 3128, func(attemptCtx context.Context, addr string) (net.Conn, error) {
-				attemptDeadline, _ := attemptCtx.Deadline()
+			conn, err := dialTestAddrs(ctx, 5*time.Second, ips, 3128, func(attemptCtx context.Context, addr string) (net.Conn, error) {
 				mu.Lock()
 				active++
 				peak = max(peak, active)
 				order = append(order, addr)
-				timings[addr] = attemptTiming{time.Now(), attemptDeadline}
+				started[addr] = time.Now()
 				mu.Unlock()
 				defer func() {
 					mu.Lock()
@@ -584,9 +601,26 @@ func TestDialResolvedAddrsStaggersFamilies(t *testing.T) {
 					}
 					return nil, dialErr
 				}
+				if tc.quickRefusal && addr == backup {
+					backupStarted <- struct{}{}
+				}
 				if addr == tc.winner {
 					if tc.holdPrimary {
 						backupStarted <- struct{}{}
+					}
+					if tc.quickRefusal && addr == next4 {
+						select {
+						case <-backupStarted:
+						case <-attemptCtx.Done():
+							return nil, attemptCtx.Err()
+						}
+					}
+					if tc.winnerDelay > 0 {
+						select {
+						case <-time.After(tc.winnerDelay):
+						case <-attemptCtx.Done():
+							return nil, attemptCtx.Err()
+						}
 					}
 					return winner, nil
 				}
@@ -613,27 +647,28 @@ func TestDialResolvedAddrsStaggersFamilies(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			require.Equal(t, snapshot, ips)
-			require.Equal(t, tc.wantOrder, order)
-			require.LessOrEqual(t, peak, 2)
-			for i, addr := range order {
-				attempt := timings[addr]
-				require.True(t, attempt.started.Before(deadline), "attempt to %s started after the total deadline", addr)
-				share := deadline.Sub(attempt.started) / time.Duration(len(ips)-i)
-				require.WithinDuration(t, attempt.started.Add(share), attempt.deadline, 15*time.Millisecond)
+			if tc.quickRefusal {
+				// Once the slots open, their workers can enter the dialer in either order.
+				require.ElementsMatch(t, tc.wantOrder, order)
+				require.Equal(t, tc.wantOrder[0], order[0])
+			} else {
+				require.Equal(t, tc.wantOrder, order)
 			}
-			if tc.name == "primary fails immediately" {
-				require.Less(t, timings[backup].started.Sub(timings[primary].started), gatewayFallbackDelay)
+			require.LessOrEqual(t, peak, 2)
+			for addr, start := range started {
+				require.True(t, start.Before(deadline), "attempt to %s started after the total deadline", addr)
+			}
+			if tc.quickRefusal {
+				require.Less(t, started[backup].Sub(started[primary]), gatewayFallbackDelay)
+				require.Less(t, started[next4].Sub(started[primary]), gatewayFallbackDelay)
 			}
 			if tc.holdPrimary {
 				require.Equal(t, 2, peak)
-				require.GreaterOrEqual(t, timings[backup].started.Sub(timings[primary].started), tc.budget/2-15*time.Millisecond)
+				require.GreaterOrEqual(t, started[backup].Sub(started[primary]), tc.budget/2-15*time.Millisecond)
 			}
-			if len(tc.blackholes) > 0 {
+			if len(tc.blackholes) > 0 && !tc.quickRefusal {
 				require.Equal(t, 2, peak)
-				require.GreaterOrEqual(t, timings[backup].started.Sub(timings[primary].started), gatewayFallbackDelay-15*time.Millisecond)
-			}
-			if tc.winner == next4 {
-				require.True(t, timings[next4].started.Before(timings[backup].deadline), "the first vacancy must start the third candidate")
+				require.GreaterOrEqual(t, started[tc.wantOrder[1]].Sub(started[tc.wantOrder[0]]), gatewayFallbackDelay-15*time.Millisecond)
 			}
 		})
 	}
@@ -661,7 +696,7 @@ func TestDialResolvedAddrsConnectionOwnership(t *testing.T) {
 			}
 			done := make(chan dialResult, 1)
 			go func() {
-				conn, err := dialResolvedAddrs(ctx, 3*time.Second, ips, 3128, func(attemptCtx context.Context, addr string) (net.Conn, error) {
+				conn, err := dialTestAddrs(ctx, 3*time.Second, ips, 3128, func(attemptCtx context.Context, addr string) (net.Conn, error) {
 					started <- attemptCtx
 					<-release
 					if addr == "198.51.100.1:3128" {

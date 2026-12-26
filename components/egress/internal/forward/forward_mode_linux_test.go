@@ -19,11 +19,17 @@ package forward
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -176,13 +182,15 @@ type forwardGatewayFixture struct {
 	target      string
 	gatewayPort int
 	peerNS      string
+	roots       *x509.CertPool
+	badTLS      chan error
 	a, aaaa     atomic.Int32
 	nftUpdates  atomic.Int32
 	connects    atomic.Int32
 	nftGate     atomic.Pointer[forwardGatewayNftGate]
 }
 
-func newForwardGatewayFixture(t *testing.T, dnsRelease <-chan struct{}) *forwardGatewayFixture {
+func newForwardGatewayFixture(t *testing.T, dnsRelease <-chan struct{}, https bool) *forwardGatewayFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -225,8 +233,29 @@ add rule inet %[1]s output ip6 daddr %[3]s tcp dport %[4]d tcp flags & (syn | ac
 			_, _ = io.CopyN(conn, origin, 1)
 		}
 	}
-	for _, gateway := range gateways {
-		go serveForwardGatewayTestTCP(gateway, handleGateway)
+	if https {
+		good := forwardGatewayTestCertificate(t, strings.TrimSuffix(gatewayTestName, "."))
+		bad := forwardGatewayTestCertificate(t, "other-gateway.example")
+		f.roots = x509.NewCertPool()
+		f.roots.AddCert(good.Leaf)
+		f.roots.AddCert(bad.Leaf)
+		f.badTLS = make(chan error, 2)
+		go serveForwardGatewayTestTCP(tls.NewListener(gateways[0], &tls.Config{Certificates: []tls.Certificate{good}}), handleGateway)
+		go serveForwardGatewayTestTCP(tls.NewListener(gateways[1], &tls.Config{Certificates: []tls.Certificate{bad}}), func(conn net.Conn) {
+			err := conn.(*tls.Conn).Handshake()
+			select {
+			case f.badTLS <- err:
+			case <-ctx.Done():
+				return
+			}
+			if err == nil {
+				handleGateway(conn)
+			}
+		})
+	} else {
+		for _, gateway := range gateways {
+			go serveForwardGatewayTestTCP(gateway, handleGateway)
+		}
 	}
 
 	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
@@ -281,6 +310,24 @@ add rule inet %[1]s output ip6 daddr %[3]s tcp dport %[4]d tcp flags & (syn | ac
 	})
 	require.Equal(t, []string{strings.TrimSuffix(gatewayTestName, ".")}, f.names)
 	return f
+}
+
+func forwardGatewayTestCertificate(t *testing.T, host string) tls.Certificate {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{host},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, public, private)
+	require.NoError(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: private, Leaf: leaf}
 }
 
 func serveForwardGatewayTestTCP(ln net.Listener, handle func(net.Conn)) {
@@ -370,15 +417,19 @@ func (f *forwardGatewayFixture) requireLeases(t *testing.T) {
 	}
 }
 
-func (f *forwardGatewayFixture) startForwarder(t *testing.T, coalesce bool, waiting chan<- struct{}) {
+func (f *forwardGatewayFixture) startForwarder(t *testing.T, coalesce bool, waiting chan<- struct{}) *forwarder.Forwarder {
 	t.Helper()
 	authorize := forwardGatewayAuthorizer(f.manager)
 	resolve := shared.NewForwardHostResolver(nil, f.names, f.proxy.ResolveInfra, authorize)
 	if coalesce {
 		resolve = newForwardGatewayResolver(f.ctx, nil, f.names, f.proxy.ResolveInfra, authorize)
 	}
+	scheme := "http"
+	if f.roots != nil {
+		scheme = "https"
+	}
 	fwd, err := forwarder.New(forwarder.Config{
-		Scheme: "http", Host: gatewayTestName, Port: f.gatewayPort,
+		Scheme: scheme, Host: gatewayTestName, Port: f.gatewayPort, RootCAs: f.roots,
 		Identity: forwarder.Identity{SandboxID: "forward-gateway-test"}, Authorization: "Bearer fixture",
 		Mark: constants.ForwarderMarkValue,
 		ResolveHost: func(ctx context.Context, host string) ([]netip.Addr, error) {
@@ -394,6 +445,7 @@ func (f *forwardGatewayFixture) startForwarder(t *testing.T, coalesce bool, wait
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() { _ = fwd.Serve(ln) }()
 	require.NoError(t, iptables.SetupForwardRedirect(ln.Addr().(*net.TCPAddr).Port))
+	return fwd
 }
 
 type forwardGatewayDialResult struct {
@@ -441,7 +493,7 @@ func (f *forwardGatewayFixture) dialEcho() forwardGatewayDialResult {
 func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 	runForwardGatewayInNetNS(t, func(t *testing.T) {
 		dnsRelease := make(chan struct{})
-		f := newForwardGatewayFixture(t, dnsRelease)
+		f := newForwardGatewayFixture(t, dnsRelease, false)
 		waiting := make(chan struct{}, gatewayTestSize)
 		f.startForwarder(t, true, waiting)
 		admit := &forwardGatewayNftGate{entered: make(chan struct{}, gatewayTestSize), release: make(chan struct{})}
@@ -500,7 +552,7 @@ func TestForwardGatewayDialKernelPrivateNS(t *testing.T) {
 
 func TestForwardGatewayStaggeredDialKernelPrivateNS(t *testing.T) {
 	runForwardGatewayInNetNS(t, func(t *testing.T) {
-		f := newForwardGatewayFixture(t, nil)
+		f := newForwardGatewayFixture(t, nil, false)
 		f.dropIPv4SYNs(t)
 		f.startForwarder(t, true, nil)
 		clients := f.dialBurst(gatewayTestSize)
@@ -514,6 +566,40 @@ func TestForwardGatewayStaggeredDialKernelPrivateNS(t *testing.T) {
 		require.NoError(t, err, "%s", out)
 		require.Contains(t, string(out), "packets ")
 		require.NotContains(t, string(out), "packets 0 bytes 0")
+	})
+}
+
+func TestForwardGatewayTLSFallbackKernelPrivateNS(t *testing.T) {
+	runForwardGatewayInNetNS(t, func(t *testing.T) {
+		f := newForwardGatewayFixture(t, nil, true)
+		fwd := f.startForwarder(t, true, nil)
+		unblockIPv4 := func() {
+			t.Helper()
+			// Force the IPv6 TCP connection and certificate rejection to happen first.
+			require.Error(t, awaitForwardGatewayTestValue(t, f.badTLS))
+			out, err := exec.CommandContext(f.ctx, "nsenter", "--net="+f.peerNS, "nft", "delete", "table", "inet", gatewayTestTable).CombinedOutput()
+			require.NoError(t, err, "%s", out)
+		}
+
+		f.dropIPv4SYNs(t)
+		var health gatewayHealth
+		probeCtx, stopProbe := context.WithCancel(f.ctx)
+		defer stopProbe()
+		go health.run(probeCtx, fwd.ProbeGateway)
+		unblockIPv4()
+		require.Eventually(t, func() bool { return !errors.Is(health.err(), errGatewayNotProbed) }, gatewayProbeTimeout, 5*time.Millisecond)
+		stopProbe()
+		rec := httptest.NewRecorder()
+		forwardHTTPHandler(health.err).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+		require.Equal(t, http.StatusOK, rec.Code, "%v", health.err())
+		require.Zero(t, f.connects.Load())
+
+		f.dropIPv4SYNs(t)
+		clients := f.dialBurst(1)
+		unblockIPv4()
+		require.NoError(t, awaitForwardGatewayTestValue(t, clients).err)
+		require.EqualValues(t, 1, f.connects.Load())
+		f.requireNoGatewaySockets(t)
 	})
 }
 
@@ -550,7 +636,7 @@ func (sample *forwardGatewayLatencySample) percentile(p int) time.Duration {
 // Run with scripts/ci-nft-go-test.sh ./internal/forward TestForwardGatewayDialTailLatencyKernelPrivateNS.
 func TestForwardGatewayDialTailLatencyKernelPrivateNS(t *testing.T) {
 	runForwardGatewayInNetNS(t, func(t *testing.T) {
-		f := newForwardGatewayFixture(t, nil)
+		f := newForwardGatewayFixture(t, nil, false)
 		for round := range 6 {
 			order := []bool{false, true}
 			if round%2 == 1 {
@@ -581,7 +667,7 @@ func TestForwardGatewayDialTailLatencyKernelPrivateNS(t *testing.T) {
 // two network conditions for both the serial baseline and the staggered dialer.
 func TestForwardGatewayStaggeredDialTailLatencyKernelPrivateNS(t *testing.T) {
 	runForwardGatewayInNetNS(t, func(t *testing.T) {
-		f := newForwardGatewayFixture(t, nil)
+		f := newForwardGatewayFixture(t, nil, false)
 		f.startForwarder(t, true, nil)
 		for _, scenario := range []struct {
 			name          string
