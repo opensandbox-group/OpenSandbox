@@ -874,6 +874,9 @@ class KubernetesSandboxService(
             request.network_policy,
             self.app_config.secure_runtime,
             egress_required=is_egress_forward_mode(self.app_config.egress),
+            metadata_isolation_required=(
+                self.app_config.kubernetes.metadata_isolation_required
+            ),
         )
 
     def _ensure_image_auth_support(self, request: CreateSandboxRequest) -> None:

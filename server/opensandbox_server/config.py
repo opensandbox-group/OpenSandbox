@@ -780,6 +780,14 @@ class ProxyConfig(BaseModel):
 
 
 class KubernetesRuntimeConfig(BaseModel):
+    metadata_isolation_required: bool = Field(
+        default=False,
+        description=(
+            "Fail closed when the selected Kubernetes secure runtime cannot provide "
+            "the configured metadata isolation boundary. Currently gVisor requires "
+            "an upstream-compatible metadata control and is rejected when this is true."
+        ),
+    )
     metadata_sync_pods: bool = Field(
         default=False,
         description=(

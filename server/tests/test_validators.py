@@ -784,6 +784,19 @@ class TestEgressRuntimeCompatibility:
     def test_allows_gvisor_without_network_policy(self):
         ensure_egress_runtime_compatible(None, self._secure_runtime("gvisor"))
 
+    def test_metadata_isolation_required_rejects_gvisor(self):
+        with pytest.raises(HTTPException) as exc_info:
+            ensure_egress_runtime_compatible(
+                None, self._secure_runtime("gvisor"), metadata_isolation_required=True
+            )
+        assert exc_info.value.status_code == 400
+        assert "metadata isolation is required" in exc_info.value.detail["message"]
+
+    def test_metadata_isolation_required_allows_kata(self):
+        ensure_egress_runtime_compatible(
+            None, self._secure_runtime("kata"), metadata_isolation_required=True
+        )
+
     def test_rejects_template_gvisor_with_network_policy(self):
         with pytest.raises(HTTPException) as exc_info:
             ensure_egress_runtime_compatible(
