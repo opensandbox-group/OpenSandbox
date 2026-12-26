@@ -739,6 +739,83 @@ test("an acquire from a retired run cannot consume idle from a restarted run", a
   await pool.shutdown(false);
 });
 
+test("graceful shutdown cleans up live IDs removed by an in-flight reap", async (t) => {
+  const fixture = createPoolFixture();
+  const store = new InMemoryPoolStateStore();
+  const poolName = "reap-drain";
+  await store.setIdleEntryTtl(poolName, 30);
+  await store.putIdle(poolName, "near-expiry");
+  await store.setIdleEntryTtl(poolName, 300);
+  await store.putIdle(poolName, "healthy");
+
+  const removed = deferred();
+  const resume = deferred();
+  const reap = store.reapExpiredIdleWithMinTtl.bind(store);
+  store.reapExpiredIdleWithMinTtl = async (...args) => {
+    const result = await reap(...args);
+    if (result.discardedAliveSandboxIds.length) {
+      removed.resolve();
+      await resume.promise;
+    }
+    return result;
+  };
+  const pool = SandboxPool.create({
+    poolName, maxIdle: 2, stateStore: store, acquireMinRemainingTtlSeconds: 60,
+    idleTimeoutSeconds: 300, connectionConfig: fixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+    sandboxCreator: fixture.sandboxCreator,
+  });
+  t.after(async () => {
+    resume.resolve();
+    await pool.shutdown(false);
+  });
+  await pool.start();
+  await within(removed.promise);
+  const stopping = pool.shutdown(true);
+  resume.resolve();
+  await within(stopping);
+
+  assert.deepEqual(fixture.calls.filter((c) => c.method === "kill"), [
+    { method: "kill", sandboxId: "near-expiry" },
+  ]);
+  assert.equal(await store.tryTakeIdle(poolName), "healthy");
+  assert.equal(fixture.created.length, 0);
+});
+
+test("graceful shutdown waits for the current shrink without taking another ID", async (t) => {
+  const fixture = createPoolFixture();
+  const store = new InMemoryPoolStateStore();
+  const poolName = "shrink-drain";
+  const started = deferred();
+  const finish = deferred();
+  const deleted = [];
+  fixture.sandboxes.deleteSandbox = async (id) => {
+    started.resolve();
+    await finish.promise;
+    deleted.push(id);
+  };
+  await store.setIdleEntryTtl(poolName, 300);
+  for (const id of ["a", "b", "c"]) await store.putIdle(poolName, id);
+  const pool = SandboxPool.create({
+    poolName, maxIdle: 1, stateStore: store, connectionConfig: fixture.connectionConfig,
+    creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+    sandboxCreator: fixture.sandboxCreator,
+  });
+  t.after(async () => {
+    finish.resolve();
+    await pool.shutdown(false);
+  });
+  await pool.start();
+  await within(started.promise);
+  const stopping = pool.shutdown(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await pool.snapshot()).lifecycleState, PoolLifecycleState.DRAINING);
+  finish.resolve();
+  await within(stopping);
+  assert.deepEqual(deleted, ["a"]);
+  assert.equal((await store.snapshotCounters(poolName)).idleCount, 2);
+});
+
 test("forced shutdown does not wait for a creator that ignores cancellation", async () => {
   const fixture = createPoolFixture();
   let creatorStarted;
