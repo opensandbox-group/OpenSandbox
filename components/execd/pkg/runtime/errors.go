@@ -24,6 +24,10 @@ var ErrContextNotFound = errors.New("context not found")
 // ErrCommandNotFound indicates that no command is tracked under the given ID.
 var ErrCommandNotFound = errors.New("command not found")
 
+// ErrCommandNotBackground indicates that a command's log was requested but the
+// command runs in the foreground, whose output is streamed instead.
+var ErrCommandNotBackground = errors.New("command is not running in background")
+
 // ErrUidModeUnavailable indicates that the requested isolation uid mode did
 // not pass the startup capability probe in the current environment.
 var ErrUidModeUnavailable = errors.New("requested uid mode is unavailable")

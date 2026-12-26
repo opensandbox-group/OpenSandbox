@@ -166,7 +166,7 @@ async def test_get_logs_returns_large_output_intact(server) -> None:
     ("tool_name", "message"),
     [
         ("command_get_status", "command not found: cmd-missing"),
-        ("command_get_logs", "command cmd-missing is not running in background"),
+        ("command_get_logs", "command is not running in background: cmd-missing"),
     ],
 )
 async def test_sdk_errors_become_tool_errors(server, tool_name, message) -> None:

@@ -16,6 +16,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -166,6 +167,37 @@ func TestGetBackgroundCommandOutput_UnknownIDReturnsNotFound(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeCommandNotFound, resp.Code)
 	require.Contains(t, resp.Message, "command not found")
+}
+
+func TestGetBackgroundCommandOutput_MapsRuntimeErrors(t *testing.T) {
+	cases := map[string]struct {
+		err      error
+		wantCode int
+		wantErr  model.ErrorCode
+	}{
+		"not found":      {fmt.Errorf("%w: cmd-1", runtime.ErrCommandNotFound), http.StatusNotFound, model.ErrorCodeCommandNotFound},
+		"not background": {fmt.Errorf("%w: cmd-1", runtime.ErrCommandNotBackground), http.StatusBadRequest, model.ErrorCodeInvalidRequest},
+		"read failure":   {errors.New("error read file: input/output error"), http.StatusInternalServerError, model.ErrorCodeRuntimeError},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			previous := codeRunner
+			codeRunner = &fakeCodeRunner{seekBackgroundOutput: func(string, int64) ([]byte, int64, error) {
+				return nil, -1, tc.err
+			}}
+			t.Cleanup(func() { codeRunner = previous })
+
+			ctrl, w := setupCommandController(http.MethodGet, "/command/cmd-1/logs")
+			ctrl.ctx.Params = gin.Params{{Key: "id", Value: "cmd-1"}}
+
+			ctrl.GetBackgroundCommandOutput()
+
+			require.Equal(t, tc.wantCode, w.Code)
+			var resp model.ErrorResponse
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+			require.Equal(t, tc.wantErr, resp.Code)
+		})
+	}
 }
 
 func TestGetCommandStatus_UnknownIDReturnsNotFound(t *testing.T) {
