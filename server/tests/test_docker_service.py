@@ -5998,6 +5998,56 @@ class TestDockerVolumeValidation:
         assert service._ossfs_mount_ref_counts[mount_key] == 1
         mock_run.assert_not_called()
 
+    def test_restored_expiration_keeps_shared_ossfs_mounted_until_last_delete(self, mock_docker):
+        mount_key = "/mnt/ossfs/bucket-test-3/task-001"
+        mount_labels = {SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps([mount_key])}
+        expires_at = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        expiring = _mock_container(
+            "a", extra_labels={**mount_labels, SANDBOX_EXPIRES_AT_LABEL: expires_at.isoformat()}
+        )
+        manual = _mock_container(
+            "b", extra_labels={**mount_labels, SANDBOX_MANUAL_CLEANUP_LABEL: "true"}
+        )
+        containers = mock_docker.from_env.return_value.containers
+        containers.list.return_value = []
+        service = DockerSandboxService(config=_app_config())
+        summaries = [
+            MagicMock(id="id-a", attrs=expiring.attrs["Config"]),
+            MagicMock(id="id-b", attrs=manual.attrs["Config"]),
+        ]
+        containers.list.side_effect = lambda **kw: summaries if kw.get("sparse") else []
+        containers.get.side_effect = {"sandbox-a": expiring, "sandbox-b": manual}.__getitem__
+
+        refs_at_start = []
+
+        def record_start():
+            refs_at_start.append(service._ossfs_mount_ref_counts.get(mount_key, 0))
+
+        with (
+            patch.object(docker_service, "datetime", wraps=datetime) as clock,
+            patch.object(threading.Timer, "start", side_effect=record_start),
+            patch("os.path.ismount", return_value=True),
+            patch.object(service, "_unmount_ossfs_path") as unmount,
+        ):
+            clock.now.return_value = expires_at - timedelta(seconds=1)
+            service._restore_existing_sandboxes()
+            # Every timer must see both owners, including the one without a deadline.
+            assert refs_at_start and all(count == 2 for count in refs_at_start)
+
+            # The callback can run as soon as the scheduler releases the lifecycle lock.
+            clock.now.return_value = expires_at
+            service._expiration_timers["a"].function()
+
+            expiring.remove.assert_called_once_with(force=True)
+            manual.remove.assert_not_called()
+            assert service._ossfs_mount_ref_counts[mount_key] == 1
+            unmount.assert_not_called()
+
+            service.delete_sandbox("b")
+            manual.remove.assert_called_once_with(force=True)
+            assert mount_key not in service._ossfs_mount_ref_counts
+            unmount.assert_called_once_with(mount_key)
+
     def test_restore_manual_cleanup_sandbox_rebuilds_ossfs_refs(self, mock_docker):
         mount_key = "/mnt/ossfs/bucket-manual/data"
         container = MagicMock()
