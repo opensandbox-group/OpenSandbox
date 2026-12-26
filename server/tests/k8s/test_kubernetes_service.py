@@ -1418,7 +1418,7 @@ class TestWaitForSandboxReady:
             "last_transition_at": datetime.now(timezone.utc),
         }
 
-        with pytest.raises(HTTPException) as exc_info:
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
             await k8s_service._wait_for_sandbox_ready(
                 "test-sandbox-id", timeout_seconds=0.5, poll_interval_seconds=0.01
             )
