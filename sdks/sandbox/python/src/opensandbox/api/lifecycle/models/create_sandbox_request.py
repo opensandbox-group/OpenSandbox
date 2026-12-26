@@ -91,8 +91,10 @@ class CreateSandboxRequest:
                 Mutually exclusive with `image` and `snapshotId`; in template mode
                 the workload shape is fixed by the template's golden image, so
                 `entrypoint`, `resourceLimits`, `resourceRequests`,
-                `platform`, `secureAccess` and
+                `platform`, and
                 lifecycle hooks are rejected (400), and `timeout` is required.
+                `secureAccess` is accepted when ingress gateway mode and
+                `[ingress.secure_access]` signing keys are configured.
                 `volumes` is accepted where the target backend supports it
                 (`Volume.pvc` on volume-enabled Firecracker pools using templates
                 built with VirtIO-PCI support, provided `mountPath` does not overlap
@@ -212,8 +214,10 @@ class CreateSandboxRequest:
                 is strongly recommended; default-allow remains temporarily supported for
                 backward compatibility and emits a security warning.
             secure_access (bool | Unset): Opts the sandbox into secured access for endpoint access.
-                This is currently supported only for Kubernetes sandboxes exposed
-                through ingress gateway mode. When enabled, the server provisions
+                Supported for Kubernetes pod sandboxes and Fast Sandbox (`fsb-`)
+                sandboxes (image, template, and snapshot creates) exposed through
+                ingress gateway mode (Fast Sandbox also requires `[ingress.secure_access]`
+                signing keys). When enabled, the server provisions
                 the required request headers and returns them with
                 endpoint responses. Clients must include those endpoint headers when
                 calling the sandbox. When omitted or false, endpoints remain

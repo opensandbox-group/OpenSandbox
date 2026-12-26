@@ -39,6 +39,10 @@ type parsedRoute struct {
 	// signedRoute reports that the route came from the signed four-segment URI
 	// format, so four leading segments must be stripped from the request path.
 	signedRoute bool
+
+	// signedScope reports that the route came from a pre-verified expiring
+	// Fast Sandbox scope token (f2.).
+	signedScope bool
 }
 
 // parseHostRoute parses a header-mode route from a host value

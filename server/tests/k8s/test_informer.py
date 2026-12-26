@@ -236,6 +236,22 @@ class TestWorkloadInformerPendingWrites:
         assert informer.list_if_synced() == [_obj("other", "1")]
         assert informer._pending_writes == {}
 
+    def test_delayed_delete_does_not_confirm_same_name_recreation(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(_obj("foo", "old"), other)
+        informer.track_delete("foo", {"kind": "Status", "status": "Success"})
+        replacement = _obj("foo", "new")
+        informer.track_write(replacement)
+
+        # Both API calls returned before the watch caught up with the delete.
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "deleted")})
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+
+        informer._handle_event({"type": "ADDED", "object": replacement})
+        assert informer.get_if_synced("foo") is replacement
+        assert informer.list_if_synced() == [other, replacement]
+
     def test_pending_delete_of_absent_object_does_not_block_list(self):
         informer = self._synced_informer(_obj("other", "1"))
         informer._handle_event({"type": "ADDED", "object": _obj("foo", "2")})

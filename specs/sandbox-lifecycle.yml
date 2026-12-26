@@ -1389,8 +1389,10 @@ paths:
             Optional. When set, the server **issues a signed** access route (OSEP-0011). The value
             is **Linux / Unix epoch seconds** — a decimal `uint64` count of **whole seconds** since
             the Unix epoch (`1970-01-01 00:00:00` UTC, same as POSIX / `time(2)`), not
-            milliseconds. Normalized to `expires_b36` for the four-segment route token. Omit to
-            get the unsigned/legacy response shape. Cannot be combined with `use_server_proxy=true`.
+            milliseconds. Normalized to `expires_b36` for the four-segment OSEP-0011 route token
+            (Pod sandboxes and Fast Sandbox wildcard mode) or the expiring `f2.` signed route scope
+            (Fast Sandbox header and URI modes). Omit to get the non-expiring route response shape.
+            Cannot be combined with `use_server_proxy=true`.
           schema:
             type: string
             pattern: '^(0|[1-9][0-9]*)$'
@@ -2478,8 +2480,10 @@ components:
             Mutually exclusive with `image` and `snapshotId`; in template mode
             the workload shape is fixed by the template's golden image, so
             `entrypoint`, `resourceLimits`, `resourceRequests`,
-            `platform`, `secureAccess` and
+            `platform`, and
             lifecycle hooks are rejected (400), and `timeout` is required.
+            `secureAccess` is accepted when ingress gateway mode and
+            `[ingress.secure_access]` signing keys are configured.
             `volumes` is accepted where the target backend supports it
             (`Volume.pvc` on volume-enabled Firecracker pools using templates
             built with VirtIO-PCI support, provided `mountPath` does not overlap
@@ -2654,8 +2658,10 @@ components:
           default: false
           description: |
             Opts the sandbox into secured access for endpoint access.
-            This is currently supported only for Kubernetes sandboxes exposed
-            through ingress gateway mode. When enabled, the server provisions
+            Supported for Kubernetes pod sandboxes and Fast Sandbox (`fsb-`)
+            sandboxes (image, template, and snapshot creates) exposed through
+            ingress gateway mode (Fast Sandbox also requires `[ingress.secure_access]`
+            signing keys). When enabled, the server provisions
             the required request headers and returns them with
             endpoint responses. Clients must include those endpoint headers when
             calling the sandbox. When omitted or false, endpoints remain

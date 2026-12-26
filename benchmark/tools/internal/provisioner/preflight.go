@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,10 +32,15 @@ import (
 	"github.com/opensandbox-group/OpenSandbox/benchmark/tools/internal/report"
 )
 
-const preflightProbeContainerName = "probe"
+const (
+	preflightProbeContainerName        = "probe"
+	highDensitySandboxesPerPodWarnMin  = 500
+	lowPodPidsMaxWarnCeiling           = 16384
+	recommendedHighDensityPodPidsLimit = 65536
+)
 
 // Preflight inspects cluster nodes via the K8s API and launches short-lived
-// node probe pods to verify KVM, cgroup v2, ublk_drv, StateRoot reflink,
+// node probe pods to verify KVM, cgroup v2, Pod pids.max, ublk_drv, StateRoot reflink,
 // spill directory availability, and CPU family/model/stepping homogeneity.
 func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.BenchmarkProfile, opts Options) (*PreflightResult, error) {
 	if prof == nil {
@@ -93,6 +99,10 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 	fp.ClusterArch = normalizeArch(candidates[0].Status.NodeInfo.Architecture)
 	spillDir := prof.Stack.FastSandbox.Pool.SpillDir
 	probeImage := resolveProbeImage(prof)
+	maxSandboxesPerPod := prof.Stack.FastSandbox.Pool.MaxSandboxesPerPod
+	if maxSandboxesPerPod <= 0 {
+		maxSandboxesPerPod = profile.DefaultMaxSandboxesPerPod
+	}
 
 	cpuIdentities := make(map[string][]string)
 	for _, node := range candidates {
@@ -117,6 +127,7 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 		info.StateRootFS = probeOut.stateRootFS
 		info.ReflinkSupported = probeOut.reflinkSupported
 		info.SpillDirAvailable = probeOut.spillDirAvailable
+		info.PodPidsMax = probeOut.podPidsMax
 		info.CPUIdentity = probeOut.cpuIdentity
 		if info.CPUIdentity != "" {
 			cpuIdentities[info.CPUIdentity] = append(cpuIdentities[info.CPUIdentity], node.Name)
@@ -140,6 +151,14 @@ func (p *OverlayBDProvisioner) Preflight(ctx context.Context, prof *profile.Benc
 		}
 		if spillDir != "" && !probeOut.spillDirAvailable {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("configured FAST_SANDBOX_SNAPSHOT_SPILL_DIR is unavailable on node %q", node.Name))
+		}
+		if maxSandboxesPerPod >= highDensitySandboxesPerPodWarnMin &&
+			probeOut.podPidsLimit > 0 &&
+			probeOut.podPidsLimit <= lowPodPidsMaxWarnCeiling {
+			res.Warnings = append(res.Warnings, fmt.Sprintf(
+				"node %q Pod cgroup pids.max is %d while maxSandboxesPerPod=%d; high-density Fastlet Pods share the Pod PID limit across all microVMs and sidecars (raise kubelet podPidsLimit to >= %d or -1)",
+				node.Name, probeOut.podPidsLimit, maxSandboxesPerPod, recommendedHighDensityPodPidsLimit,
+			))
 		}
 	}
 
@@ -169,6 +188,8 @@ type nodeProbeResult struct {
 	reflinkSupported  bool
 	spillDirAvailable bool
 	cpuIdentity       string
+	podPidsMax        string
+	podPidsLimit      int64
 }
 
 func (p *OverlayBDProvisioner) runNodePreflightProbe(
@@ -239,6 +260,34 @@ MODEL=$(awk -F: '/^model[ \t]*:/{gsub(/^[ \t]+/,"",$2); print $2; exit}' /host-p
 STEPPING=$(awk -F: '/^stepping/{gsub(/^[ \t]+/,"",$2); print $2; exit}' /host-proc/cpuinfo 2>/dev/null || true)
 CPU_IDENTITY="${VENDOR}:${FAMILY}:${MODEL}:${STEPPING}"
 
+POD_PIDS_MAX=""
+if [ -n "${POD_UID:-}" ]; then
+  CG_ROOT=/host-sys/fs/cgroup
+  if [ ! -f "${CG_ROOT}/cgroup.controllers" ] && [ -d "${CG_ROOT}/pids" ]; then
+    CG_ROOT=/host-sys/fs/cgroup/pids
+  fi
+  SYS_UID=$(echo "${POD_UID}" | tr '-' '_')
+  POD_CG=""
+  for CAND in \
+    "${CG_ROOT}/kubepods/pod${POD_UID}" \
+    "${CG_ROOT}/kubepods/burstable/pod${POD_UID}" \
+    "${CG_ROOT}/kubepods/besteffort/pod${POD_UID}" \
+    "${CG_ROOT}/kubepods.slice/kubepods-pod${SYS_UID}.slice" \
+    "${CG_ROOT}/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod${SYS_UID}.slice" \
+    "${CG_ROOT}/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod${SYS_UID}.slice"; do
+    if [ -d "${CAND}" ]; then
+      POD_CG="${CAND}"
+      break
+    fi
+  done
+  if [ -z "${POD_CG}" ] && [ -d "${CG_ROOT}" ]; then
+    POD_CG=$(find "${CG_ROOT}" -maxdepth 5 -type d \( -name "pod${POD_UID}" -o -name "*-pod${SYS_UID}.slice" \) 2>/dev/null | head -n 1 || true)
+  fi
+  if [ -n "${POD_CG}" ] && [ -r "${POD_CG}/pids.max" ]; then
+    POD_PIDS_MAX=$(tr -d ' \t\r\n' < "${POD_CG}/pids.max" 2>/dev/null || true)
+  fi
+fi
+
 echo "KVM_READY=${KVM_READY}"
 echo "CGROUP_V2=${CGROUP_V2}"
 echo "PSI_READY=${PSI_READY}"
@@ -247,6 +296,7 @@ echo "STATEROOT_FS=${STATEROOT_FS}"
 echo "REFLINK_SUPPORTED=${REFLINK_SUPPORTED}"
 echo "SPILL_DIR_AVAILABLE=${SPILL_DIR_AVAILABLE}"
 echo "CPU_IDENTITY=${CPU_IDENTITY}"
+echo "POD_PIDS_MAX=${POD_PIDS_MAX}"
 `, spillDir)
 
 	dirType := corev1.HostPathDirectory
@@ -296,6 +346,16 @@ echo "CPU_IDENTITY=${CPU_IDENTITY}"
 					Name:    preflightProbeContainerName,
 					Image:   image,
 					Command: []string{"sh", "-c", script},
+					Env: []corev1.EnvVar{
+						{
+							Name: "POD_UID",
+							ValueFrom: &corev1.EnvVarSource{
+								FieldRef: &corev1.ObjectFieldSelector{
+									FieldPath: "metadata.uid",
+								},
+							},
+						},
+					},
 					SecurityContext: &corev1.SecurityContext{
 						Privileged: boolPtr(true),
 					},
@@ -334,6 +394,13 @@ func parseNodeProbeOutput(raw string) *nodeProbeResult {
 		case "CPU_IDENTITY":
 			if v != ":::" {
 				res.cpuIdentity = v
+			}
+		case "POD_PIDS_MAX":
+			if v == "max" {
+				res.podPidsMax = "max"
+			} else if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+				res.podPidsMax = strconv.FormatInt(n, 10)
+				res.podPidsLimit = n
 			}
 		}
 	}

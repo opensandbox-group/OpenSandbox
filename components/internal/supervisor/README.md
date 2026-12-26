@@ -17,6 +17,8 @@ ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
             "--pre-start=/opt/opensandbox-egress/cleanup.sh", \
             "--name=egress", \
             "--grace-period=20s", \
+            "--no-retry-exit-codes=78", \
+            "--failure-marker=/opt/opensandbox/state/egress.failed", \
             "--", \
             "/opt/opensandbox-egress/egress"]
 ```
@@ -28,6 +30,7 @@ ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
 | `--pre-start` | _(none)_ | Executable to run before each worker launch (repeatable). No shell expansion; wrap in a script if needed. |
 | `--post-exit` | _(none)_ | Executable to run after each worker exit (repeatable). Receives `WORKER_*` env vars. Failures are logged, not fatal. |
 | `--event-log` | stderr | Path to JSONL event log file. Supports rotation via lumberjack. |
+| `--termination-log` | `/dev/termination-log` | Path to container termination message file (empty disables writes). |
 | `--backoff-min` | `1s` | Minimum restart backoff. |
 | `--backoff-max` | `30s` | Maximum restart backoff (exponential growth capped here). |
 | `--backoff-jitter` | `0.1` | Jitter fraction (±10%). Set to `0` to disable. |
@@ -35,6 +38,8 @@ ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
 | `--burst-window` | `5m` | Sliding window for crashloop detection. |
 | `--burst-max` | `10` | Maximum launches allowed within `burst-window` before the breaker trips. |
 | `--on-burst-exit` | `true` | `true`: supervisor exits non-zero when burst budget trips (lets kubelet react). `false`: keep retrying indefinitely. |
+| `--no-retry-exit-codes` | _(none)_ | Comma-separated worker exit codes (`0..255`) that stop supervision immediately without retries (repeatable). |
+| `--failure-marker` | _(none)_ | Optional file path written atomically when supervision stops due to `burst_exit` or a non-retryable exit code. |
 | `--grace-period` | `10s` | Time between SIGTERM and SIGKILL when shutting the worker down. |
 | `--pre-start-timeout` | `30s` | Timeout for each pre-start hook execution. |
 | `--post-exit-timeout` | `30s` | Timeout for each post-exit hook execution. |
@@ -113,6 +118,7 @@ One JSONL record per lifecycle event, written to stderr by default or to the fil
 | `backoff` | Sleeping before next restart | `sleep_ms`, `next_attempt` |
 | `stable` | Worker uptime exceeded `stable-after`; backoff reset | `pid`, `gen`, `duration_ms`, `reset_backoff` |
 | `burst_exit` | Crashloop budget exceeded | `attempts`, `window` |
+| `no_retry_exit` | Worker exited with a configured non-retryable code | `pid`, `gen`, `attempt`, `exit_code`, `reason` |
 | `shutdown` | Supervisor shutting down | `reason` |
 
 ### Example Events

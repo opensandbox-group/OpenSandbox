@@ -3,8 +3,8 @@ title: Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tra
 authors:
   - "@Pangjiping"
 creation-date: 2026-11-24
-last-updated: 2026-11-27
-status: implementing
+last-updated: 2026-12-26
+status: implemented
 ---
 
 # OSEP-0034: Standalone Go Benchmark Harness (benchmark/tools) and End-to-End OTel Tracing for Fast Sandbox (OverlayBD)

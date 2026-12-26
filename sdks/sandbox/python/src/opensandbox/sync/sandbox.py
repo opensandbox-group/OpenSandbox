@@ -634,6 +634,7 @@ class SandboxSync:
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
         volumes: list[Volume] | None = None,
+        secure_access: bool = False,
         connection_config: ConnectionConfigSync | None = None,
         health_check: Callable[["SandboxSync"], bool] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -669,6 +670,7 @@ class SandboxSync:
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
             volumes: Optional persistent ``Volume.pvc`` mounts (experimental,
                 requires a volume-enabled Firecracker pool and VirtIO-PCI template).
+            secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom sync health check function
             health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
@@ -711,6 +713,7 @@ class SandboxSync:
                 idle_policy=idle_policy,
                 env=env,
                 volumes=volumes,
+                secure_access=secure_access,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )

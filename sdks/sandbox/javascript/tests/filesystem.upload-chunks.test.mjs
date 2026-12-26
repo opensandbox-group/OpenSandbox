@@ -14,6 +14,8 @@
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import { createReadStream } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
 
@@ -82,6 +84,45 @@ function reusedReadableStream() {
   }, { highWaterMark: 0 });
 }
 
+async function* reusedArrayBuffer() {
+  const view = new Uint8Array(2);
+  yield view.fill(65).buffer;
+  yield view.fill(66).buffer;
+}
+
+function reusedArrayBufferStream() {
+  const chunks = reusedArrayBuffer();
+  return new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await chunks.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+  }, { highWaterMark: 0 });
+}
+
+async function* otherViews() {
+  const { buffer } = new Uint8Array([0, 65, 65, 66, 66, 0]);
+  yield new DataView(buffer, 1, 1);
+  yield new Uint8ClampedArray(buffer, 2, 1);
+  yield new Uint16Array(buffer.slice(3, 5));
+}
+
+async function* textChunks() {
+  yield "héllo ";
+  yield "w0rld\n";
+}
+
+function textReadableStream() {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue("héllo ");
+      controller.enqueue("w0rld\n");
+      controller.close();
+    },
+  });
+}
+
 // Node's test runner isolates files in separate processes and runs these tests
 // serially. Only "browser" hides process to select the non-Node fallback; it
 // exercises the real adapter and multipart body, not an actual browser engine.
@@ -90,6 +131,8 @@ for (const kind of ["browser", "isolated", "node"]) {
     ["Uint8Array subview", () => reuseBuffer(new Uint8Array(4).subarray(1, 3))],
     ["Buffer subview", () => reuseBuffer(Buffer.alloc(4).subarray(1, 3))],
     ["ReadableStream", reusedReadableStream],
+    ["ArrayBuffer", reusedArrayBuffer],
+    ["ArrayBuffer in a ReadableStream", reusedArrayBufferStream],
   ]) {
     test(`${kind} upload snapshots a reused ${name}`, async () => {
       const { upload, uploads } = await createUploader(kind);
@@ -99,6 +142,45 @@ for (const kind of ["browser", "isolated", "node"]) {
         ? "/v1/isolated/session/session-1/files/upload" : "/files/upload");
       assert.equal(uploads[0].metadata.path, "/tmp/chunks.bin");
       assert.deepEqual(uploads[0].bytes, new Uint8Array([65, 65, 66, 66]));
+    });
+  }
+
+  for (const [name, source] of [
+    ["async iterable", textChunks],
+    ["ReadableStream", textReadableStream],
+  ]) {
+    test(`${kind} upload encodes text chunks as UTF-8 (${name})`, async () => {
+      const { upload, uploads } = await createUploader(kind);
+      await upload(source());
+      assert.equal(Buffer.from(uploads[0].bytes).toString(), "héllo w0rld\n");
+    });
+  }
+
+  // This file has multibyte characters. With 1 byte at a time, they are split.
+  for (const highWaterMark of [undefined, 1]) {
+    test(`${kind} upload copies a file read as UTF-8 text (highWaterMark ${highWaterMark})`, async () => {
+      const { upload, uploads } = await createUploader(kind);
+      const file = new URL(import.meta.url);
+      await upload(createReadStream(file, { encoding: "utf8", highWaterMark }));
+      assert.ok(Buffer.from(uploads[0].bytes).equals(await readFile(file)));
+    });
+  }
+
+  test(`${kind} upload takes the bytes of other views`, async () => {
+    const { upload, uploads } = await createUploader(kind);
+    await upload(otherViews());
+    assert.deepEqual(uploads[0].bytes, new Uint8Array([65, 65, 66, 66]));
+  });
+
+  for (const [type, chunk] of [["Blob", new Blob(["abc"])], ["Array", [65, 66]], ["Object", {}]]) {
+    test(`${kind} upload rejects a chunk of type ${type}`, async () => {
+      const { upload, uploads } = await createUploader(kind);
+      async function* source() {
+        yield new Uint8Array([65]);
+        yield chunk;
+      }
+      await assert.rejects(() => upload(source()), new RegExp(`stream chunk of type ${type}`));
+      assert.deepEqual(uploads, []);
     });
   }
 

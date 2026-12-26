@@ -140,6 +140,15 @@ def test_allow_443_deny_all_with_vault_keeps_https_working(
             ),
             '"Status":0',
         )
+        _assert_no_mitm_h2_resource_leak(
+            sandbox,
+            (
+                "'https://cloudflare-dns.com/dns-query?name=example.com&type=A'"
+                " --resolve cloudflare-dns.com:443:1.1.1.1"
+                " --header 'accept: application/dns-json'"
+            ),
+            '"Status":0',
+        )
     finally:
         _close_sandbox(cfg, sandbox)
 
@@ -240,3 +249,83 @@ def _assert_https_via_mitm(sandbox: SandboxSync, url_and_args: str, expect: str)
         last = str(result.error) if result.error else f"exit={result.exit_code} stdout={stdout!r}"
         time.sleep(5)
     pytest.fail(f"HTTPS through the MITM did not succeed: {last}")
+
+
+_SIDECAR_MITM_RESOURCE_PROBE = """python3 - <<'PY'
+import json, os, pathlib, time
+
+deadline = time.monotonic() + 8.0
+last = {}
+while time.monotonic() < deadline:
+    pid = None
+    for entry in pathlib.Path('/proc').iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            args = [x.decode('utf-8', 'replace') for x in (entry / 'cmdline').read_bytes().split(b'\\0') if x]
+            status = (entry / 'status').read_text(encoding='utf-8')
+        except OSError:
+            continue
+        if any(pathlib.Path(a).name == 'mitmdump' for a in args[:2]) and 'State:\\tZ' not in status:
+            pid = int(entry.name)
+            break
+    if pid is None:
+        raise SystemExit('mitmdump process not found')
+    fd_dir = pathlib.Path(f'/proc/{pid}/fd')
+    entries = os.listdir(fd_dir)
+    inodes = set()
+    for name in entries:
+        try:
+            target = os.readlink(fd_dir / name)
+        except OSError:
+            continue
+        if target.startswith('socket:[') and target.endswith(']'):
+            inodes.add(target[8:-1])
+    downstream, upstream = [], []
+    for table in (f'/proc/{pid}/net/tcp', f'/proc/{pid}/net/tcp6'):
+        try:
+            rows = pathlib.Path(table).read_text(encoding='utf-8').splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            parts = row.split()
+            if len(parts) <= 9 or parts[9] not in inodes:
+                continue
+            lport = int(parts[1].split(':')[1], 16)
+            rport = int(parts[2].split(':')[1], 16)
+            st = parts[3].upper()
+            if lport == 18081 and st != '0A':
+                downstream.append(st)
+            if rport == 443:
+                upstream.append(st)
+    last = {'pid': pid, 'fds': len(entries), 'downstream': downstream, 'upstream': upstream}
+    if not downstream and not upstream:
+        print(json.dumps(last))
+        raise SystemExit(0)
+    time.sleep(0.1)
+print(json.dumps(last))
+PY"""
+
+
+def _assert_no_mitm_h2_resource_leak(
+    sandbox: SandboxSync, url_and_args: str, expect: str
+) -> None:
+    """Verify repeated HTTP/2 sessions leave zero CLOSE_WAIT/ESTABLISHED sockets or FD leaks in mitmdump."""
+    import json
+
+    _assert_https_via_mitm(sandbox, f"--http2 {url_and_args}", expect)
+    baseline = json.loads(_sidecar_exec(sandbox.id, _SIDECAR_MITM_RESOURCE_PROBE).strip().splitlines()[-1])
+    assert baseline["downstream"] == [], f"leaked downstream :18081 sockets after warmup: {baseline}"
+    assert baseline["upstream"] == [], f"leaked upstream :443 sockets after warmup: {baseline}"
+
+    rounds = 6
+    for _ in range(rounds):
+        _assert_https_via_mitm(sandbox, f"--http2 {url_and_args}", expect)
+
+    after = json.loads(_sidecar_exec(sandbox.id, _SIDECAR_MITM_RESOURCE_PROBE).strip().splitlines()[-1])
+    assert after["pid"] == baseline["pid"], f"mitmdump restarted across H2 burst: {baseline} -> {after}"
+    assert after["downstream"] == [], f"mitmdump leaked client CLOSE_WAIT/active sockets: {after}"
+    assert after["upstream"] == [], f"mitmdump leaked upstream :443 H2 sockets: {after}"
+    assert after["fds"] <= baseline["fds"] + 1, (
+        f"mitmdump open FD count grew across {rounds} HTTP/2 sessions: {baseline} -> {after}"
+    )
