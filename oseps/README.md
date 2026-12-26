@@ -45,3 +45,4 @@ This is the complete list of OpenSandbox Enhancement Proposals:
 | [OSEP-0037](0037-shared-filesystem-virtio-blk-volumes-for-fast-sandbox.md) | Shared-Filesystem virtio-blk Volumes for Fast Sandbox | implementing | 2026-12-22 |
 | [OSEP-0038](0038-openkruise-agents-workload-provider.md) | OpenKruise Agents Workload Provider | draft | 2026-12-10 |
 | [OSEP-0039](0039-pre-pause-memory-reclaim-for-fast-sandbox.md) | Opt-In Pre-Pause Memory Reclaim for Fast Sandbox | provisional | 2026-12-22 |
+| [OSEP-0045](0045-runtime-prewarming-for-native-kubernetes-pools.md) | Runtime Prewarming for Native Kubernetes Pools | draft | 2026-12-18 |
