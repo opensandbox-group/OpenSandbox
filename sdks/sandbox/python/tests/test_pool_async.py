@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, cast
 
 import httpx
@@ -1611,6 +1611,110 @@ def _create_pool(
         ),
         sandbox_factory=FakeAsyncSandbox,  # type: ignore[arg-type]
     )
+
+
+@pytest.mark.parametrize("operation", ["take", "reap"])
+async def test_async_graceful_shutdown_drains_pending_store_reply(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    removed = asyncio.Event()
+    reply = asyncio.Event()
+
+    # Model Redis executing the script before the caller receives its result.
+    class DelayedStore(InMemoryAsyncPoolStateStore):
+        async def try_take_idle(self, pool_name: str) -> str | None:
+            result = await super().try_take_idle(pool_name)
+            if result is not None:
+                removed.set()
+                await reply.wait()
+            return result
+
+        async def reap_expired_idle_min_ttl(
+            self, pool_name: str, now: datetime, min_remaining_ttl: timedelta
+        ) -> tuple[str, ...]:
+            result = await super().reap_expired_idle_min_ttl(
+                pool_name, now, min_remaining_ttl
+            )
+            if result:
+                removed.set()
+                await reply.wait()
+            return result
+
+    store = DelayedStore()
+    if operation == "reap":
+        await store.set_idle_entry_ttl("pool", timedelta(seconds=10))
+    await store.put_idle("pool", "removed")
+    await store.set_idle_entry_ttl("pool", timedelta(minutes=10))
+    await store.put_idle("pool", "retained")
+    manager = FakeAsyncManager()
+    pool = _create_pool(max_idle=1, store=store, manager=manager)
+    drain = pool._await_in_flight_drain
+
+    async def release_reply(timeout: timedelta) -> bool:
+        reply.set()
+        return await drain(timeout)
+
+    monkeypatch.setattr(pool, "_await_in_flight_drain", release_reply)
+    await pool.start()
+    try:
+        await asyncio.wait_for(removed.wait(), timeout=2)
+        assert (await store.snapshot_counters("pool")).idle_count == 1
+    finally:
+        await asyncio.wait_for(pool.shutdown(graceful=True), timeout=2)
+
+    assert manager.killed == ["removed"]
+    assert manager.closed
+    assert await store.try_take_idle("pool") == "retained"
+
+
+@pytest.mark.parametrize("finish_delete", [True, False], ids=["completed", "timed-out"])
+async def test_async_graceful_shutdown_drains_in_progress_shrink_delete(
+    monkeypatch: pytest.MonkeyPatch, finish_delete: bool
+) -> None:
+    store = InMemoryAsyncPoolStateStore()
+    for sandbox_id in ("a", "b"):
+        await store.put_idle("pool", sandbox_id)
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    events: list[str] = []
+
+    class BlockingManager(FakeAsyncManager):
+        async def kill_sandbox(self, sandbox_id: str) -> None:
+            started.set()
+            try:
+                await resume.wait()
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
+            events.append("deleted")
+
+        async def close(self) -> None:
+            events.append("closed")
+
+    pool = _create_pool(max_idle=1, store=store, manager=BlockingManager())
+    drain = pool._await_in_flight_drain
+
+    async def observe_drain(timeout: timedelta) -> bool:
+        # Only allow the DELETE to finish once graceful draining has begun.
+        events.append("draining")
+        if finish_delete:
+            resume.set()
+        drained = await drain(timeout)
+        events.append("drained" if drained else "timeout")
+        return drained
+
+    monkeypatch.setattr(pool, "_await_in_flight_drain", observe_drain)
+    await pool.start()
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert len(await store.snapshot_idle_entries("pool")) == 1
+    finally:
+        await asyncio.wait_for(pool.shutdown(graceful=True), timeout=2)
+
+    if finish_delete:
+        assert events == ["draining", "deleted", "drained", "closed"]
+    else:
+        assert events == ["draining", "timeout", "cancelled", "closed"]
 
 
 async def test_async_graceful_shutdown_superseded_by_start_keeps_new_run_intact(
