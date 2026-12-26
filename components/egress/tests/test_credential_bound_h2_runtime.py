@@ -49,6 +49,8 @@ REPO = HERE.parents[2]
 MITMSCRIPTS = HERE.parent / "mitmscripts"
 OBSERVER = HERE / "fixtures/h2_production_observer.py"
 PINS = {"mitmproxy": "11.0.2", "h2": "4.1.0", "hyperframe": "6.0.1"}
+PY312_PINS = {"mitmproxy": "12.3.2", "h2": "4.4.1", "hyperframe": "6.1.0"}
+RUNTIME_PINS = PY312_PINS if sys.version_info[:2] == (3, 12) else PINS
 BOUND = "bound.example.com"
 SECRET_ONE = "runtime-live-secret-one"
 SECRET_TWO = "runtime-rotated-secret-two"
@@ -1344,7 +1346,7 @@ def fingerprint():
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=REPO, text=True).strip()
     versions = {}
-    for name in PINS:
+    for name in RUNTIME_PINS:
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -1358,16 +1360,16 @@ def fingerprint():
                               for path in paths if path.exists()},
             "python": sys.version, "python_executable": sys.executable,
             "platform": platform.platform(), "machine": platform.machine(),
-            "dependencies": versions, "required_dependencies": PINS}
+            "dependencies": versions, "required_dependencies": RUNTIME_PINS}
 
 
 def preflight(metadata):
-    if sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 10), (3, 11)):
-        raise Blocked("H2 adapter requires CPython 3.10 or 3.11; eager-task runtimes are unsupported")
+    if sys.implementation.name != "cpython" or sys.version_info[:2] not in ((3, 10), (3, 11), (3, 12)):
+        raise Blocked("H2 adapter requires a pinned CPython 3.10, 3.11 or 3.12 runtime")
     executable = Path(sys.executable).parent / "mitmdump"
     if not executable.is_file():
         raise Blocked("mitmdump must exist beside this pinned venv Python; no install attempted")
-    if metadata["dependencies"] != PINS:
+    if metadata["dependencies"] != RUNTIME_PINS:
         raise Blocked("pinned mitmproxy/h2/hyperframe dependencies do not match")
     if not hasattr(socket, "AF_UNIX"):
         raise Blocked("authenticated AF_UNIX revision IPC is unavailable")

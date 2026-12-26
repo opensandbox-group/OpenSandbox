@@ -1,0 +1,8 @@
+# Isolated CPython 3.12 compatibility candidate.
+# Includes the fix for GHSA-527g-3w9m-29hv released in mitmproxy 12.2.2.
+mitmproxy==12.3.2
+h2==4.4.1
+hyperframe==6.1.0
+h11==0.16.0
+tornado==6.6.1
+cryptography==50.0.2

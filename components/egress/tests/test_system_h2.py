@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import sys
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -209,6 +211,69 @@ class SystemH2Hooks(unittest.TestCase):
         flow.request.data.host = "203.0.113.42"
         self.adapter.observe(flow, sid, headers)
         return flow
+
+    @contextmanager
+    def _pending_connect(self):
+        asyncio.get_running_loop().set_task_factory(asyncio.eager_task_factory)
+        server = connection.Server(address=("127.0.0.1", 443))
+        data = SimpleNamespace(client=self.client, server=server)
+        with (
+            patch.object(self.runtime, "server_connect") as connect,
+            patch.object(self.runtime, "_block_h2_cleanup") as block,
+        ):
+            task = asyncio.create_task(system.server_connect(data))
+            self.assertFalse(task.done())
+            connect.assert_not_called()
+            yield task, data, connect, block
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), "eager task runtime")
+    def test_connect_resumes_in_registered_task(self):
+        async def exercise():
+            with self._pending_connect() as (task, data, connect, block):
+                connect.side_effect = lambda _: self.assertIs(asyncio.current_task(), task)
+                await task
+                connect.assert_called_once_with(data)
+                block.assert_not_called()
+                self.assertIsNone(data.server.error)
+
+        asyncio.run(exercise())
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), "eager task runtime")
+    def test_connect_revalidates_binding_after_registration(self):
+        async def exercise(change):
+            with self._pending_connect() as (task, data, connect, block):
+                with change:
+                    await task
+                connect.assert_not_called()
+                block.assert_called_once_with(self.adapter)
+                self.assertIsNotNone(data.server.error)
+
+        for target, name in (
+            (system, "_live_runtime"),
+            (self.runtime, "adapter"),
+            (self.adapter, "token"),
+        ):
+            with self.subTest(name=name):
+                asyncio.run(exercise(patch.object(target, name, object())))
+        asyncio.run(exercise(patch.object(self.runtime, "token_for", return_value=None)))
+
+    @unittest.skipUnless(sys.version_info[:2] == (3, 12), "eager task runtime")
+    def test_cancel_during_registration_skips_connect(self):
+        async def exercise():
+            with self._pending_connect() as (task, _, connect, block):
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                connect.assert_not_called()
+                block.assert_not_called()
+
+        asyncio.run(exercise())
+        # Cancelling one dial must preserve the client's existing TLS admission.
+        self.assertIs(self.runtime.token_for(self.client), self.token)
+        self.assertIs(self.runtime.h2_for(self.client), self.adapter)
+        self.assertEqual(self.runtime.registry.count, 1)
+        self.assertEqual(self.runtime.registry.request_count, 0)
+        self.assertFalse(self.runtime._h2_transports)
 
     def test_exchange_awaits_resolve_on_admitted_h2_stream(self):
         revision = install(self.receiver, epoch=2, exchange=True)
@@ -430,7 +495,8 @@ class SystemH2Hooks(unittest.TestCase):
         data = SimpleNamespace(layer=None, context=SimpleNamespace(
             client=self.client, server=SimpleNamespace(via=None),
             options=SimpleNamespace(connection_strategy="lazy")))
-        with patch("credential_bound_h2.sys.version_info", (3, 12, 0)):
+        version = (3, 12, 0) if importlib.metadata.version("mitmproxy") == "11.0.2" else (3, 13, 0)
+        with patch("credential_bound_h2.sys.version_info", version):
             system.next_layer(data)
         self.assertEqual(self.runtime.closed, [self.client])
         self.assertIsNone(data.layer)
