@@ -55,6 +55,9 @@ const (
 	envDumpEndMarker   = "__ENV_DUMP_END__"
 	exitMarkerPrefix   = "__EXIT_CODE__:"
 	pwdMarkerPrefix    = "__PWD__:"
+	// startPwdMarkerPrefix reports the directory the run started in, after the
+	// wrapper's cd, in the same form as pwdMarkerPrefix.
+	startPwdMarkerPrefix = "__START_PWD__:"
 )
 
 func (c *Controller) createBashSession(req *CreateContextRequest) (string, error) {
@@ -364,7 +367,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	stopGroupKill := killProcessGroupOnDone(ctx, terminateRun)
 	defer stopGroupKill()
 
-	envLines, pwdLine, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
+	envLines, startPwdLine, pwdLine, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
 
 	waitErr := mp.Wait()
 	stopGroupKill()
@@ -390,11 +393,14 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	if !terminated.Load() {
 		updatedEnv := parseExportDump(envLines)
 		s.mu.Lock()
+		// Apply only what this run changed relative to the state it started
+		// from, so an overlapping run that finished earlier keeps its changes.
+		// A cwd override still moves the session to the run's final directory.
 		if s.started {
 			if len(updatedEnv) > 0 {
-				s.env = updatedEnv
+				s.env = mergeRunEnv(s.env, envSnapshot, updatedEnv)
 			}
-			if pwdLine != "" {
+			if pwdLine != "" && (request.Cwd != "" || pwdLine != startPwdLine) {
 				s.cwd = pwdLine
 			}
 		}
@@ -405,13 +411,15 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 }
 
 // scanBashSessionOutput streams user stdout fragments to onStdout while
-// extracting the wrapper script's env dump, working directory, and exit code.
-func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string, *int, error) {
+// extracting the wrapper script's env dump, starting and final working
+// directories, and exit code.
+func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string, string, *int, error) {
 	var (
-		envLines []string
-		pwdLine  string
-		exitCode *int
-		inEnv    bool
+		envLines     []string
+		startPwdLine string
+		pwdLine      string
+		exitCode     *int
+		inEnv        bool
 	)
 	// Env-dump records are reassembled from raw fragment bytes and only
 	// finalized on LF: values may contain literal CR bytes (dash quotes them
@@ -459,6 +467,9 @@ func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string
 		case strings.HasPrefix(content, pwdMarkerPrefix):
 			pwdLine = strings.TrimPrefix(content, pwdMarkerPrefix)
 			return
+		case strings.HasPrefix(content, startPwdMarkerPrefix):
+			startPwdLine = strings.TrimPrefix(content, startPwdMarkerPrefix)
+			return
 		}
 		if inEnv {
 			envRecord.WriteString(fragment)
@@ -489,7 +500,7 @@ func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string
 		envLines = nil
 	}
 
-	return envLines, pwdLine, exitCode, scanErr
+	return envLines, startPwdLine, pwdLine, exitCode, scanErr
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
@@ -644,6 +655,7 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 		b.WriteString(shellEscape(cwd))
 		b.WriteString(" || exit\n")
 	}
+	b.WriteString("__START_PWD__=\"$(pwd)\"\n")
 
 	b.WriteString(command)
 	if !strings.HasSuffix(command, "\n") {
@@ -654,6 +666,7 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 	b.WriteString("printf \"%s\\n\" \"" + envDumpStartMarker + "\"\n")
 	b.WriteString("export -p\n")
 	b.WriteString("printf \"%s\\n\" \"" + envDumpEndMarker + "\"\n")
+	b.WriteString("printf \"" + startPwdMarkerPrefix + "%s\\n\" \"$__START_PWD__\"\n")
 	b.WriteString("printf \"" + pwdMarkerPrefix + "%s\\n\" \"$(pwd)\"\n")
 	b.WriteString("printf \"" + exitMarkerPrefix + "%s\\n\" \"$__USER_EXIT_CODE__\"\n")
 	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
@@ -819,6 +832,26 @@ func copyEnvMap(src map[string]string) map[string]string {
 		dst[k] = v
 	}
 	return dst
+}
+
+// mergeRunEnv applies the changes a run made to its starting environment
+// (before -> after) on top of the session's current environment: variables
+// the run set or modified are written, variables it unset are removed, and
+// everything else keeps its current value. When no other run changed the
+// session in between (current equals before), the result equals after.
+func mergeRunEnv(current, before, after map[string]string) map[string]string {
+	merged := copyEnvMap(current)
+	for k, v := range after {
+		if old, ok := before[k]; !ok || old != v {
+			merged[k] = v
+		}
+	}
+	for k := range before {
+		if _, ok := after[k]; !ok {
+			delete(merged, k)
+		}
+	}
+	return merged
 }
 
 func splitEnvPair(kv string) (string, string, bool) {
