@@ -24,11 +24,12 @@ export function isReadinessAuthError(error: unknown): boolean {
 }
 
 export function validatePollingInterval(interval: number): void {
-  // setTimeout() runs a negative delay immediately, which would hammer the
-  // endpoint until the deadline. The Python SDK rejects the same values.
-  if (interval < 0) {
+  // setTimeout() runs a zero or negative delay immediately, which would
+  // hammer the endpoint until the deadline. The Python and Kotlin SDKs
+  // likewise require a positive interval.
+  if (interval <= 0) {
     throw new InvalidArgumentException({
-      message: `Ready polling interval must not be negative, got: ${interval}`,
+      message: `Ready polling interval must be positive, got: ${interval}`,
     });
   }
 }

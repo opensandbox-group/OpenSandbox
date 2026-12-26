@@ -547,7 +547,7 @@ export class Sandbox {
     if (opts.inheritSnapshotResources && !snapshotId) {
       throw new Error("inheritSnapshotResources requires a snapshot ID");
     }
-    if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
+    if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
     if (opts.lifecycle?.idlePolicy) {
@@ -802,7 +802,7 @@ export class Sandbox {
         `timeoutSeconds must be a finite number, got ${opts.timeoutSeconds}`
       );
     }
-    if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
+    if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
     if (opts.idlePolicy) {

@@ -96,24 +96,29 @@ const operations = {
 };
 
 for (const [name, run] of Object.entries(operations)) {
-  test(`Sandbox.${name} rejects a negative health check polling interval before any request`, async () => {
-    const { adapterFactory, calls } = createAdapterFactory();
+  for (const interval of [-1, 0]) {
+    test(`Sandbox.${name} rejects a non-positive health check polling interval (${interval}) before any request`, async () => {
+      const { adapterFactory, calls } = createAdapterFactory();
 
-    await assert.rejects(run(adapterFactory, -1), InvalidArgumentException);
-    assert.deepEqual(calls, []);
-  });
+      await assert.rejects(run(adapterFactory, interval), InvalidArgumentException);
+      assert.deepEqual(calls, []);
+    });
+  }
 }
 
-test("Sandbox.create ignores the polling interval when the health check is skipped", async () => {
+test("Sandbox.create validates the polling interval even when the health check is skipped", async () => {
   const { adapterFactory, calls } = createAdapterFactory();
 
-  await Sandbox.create({
-    adapterFactory,
-    connectionConfig: connectionConfig(),
-    image: "python:3.12",
-    skipHealthCheck: true,
-    healthCheckPollingInterval: -1,
-  });
+  await assert.rejects(
+    Sandbox.create({
+      adapterFactory,
+      connectionConfig: connectionConfig(),
+      image: "python:3.12",
+      skipHealthCheck: true,
+      healthCheckPollingInterval: -1,
+    }),
+    InvalidArgumentException,
+  );
 
-  assert.deepEqual(calls, ["createSandbox", "getSandboxEndpoint", "getSandboxEndpoint"]);
+  assert.deepEqual(calls, []);
 });

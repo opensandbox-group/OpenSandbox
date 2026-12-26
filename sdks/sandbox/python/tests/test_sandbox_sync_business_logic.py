@@ -193,7 +193,7 @@ def test_sync_check_ready_timeout_message_omits_network_configuration_hints() ->
     )
 
     with pytest.raises(SandboxReadyTimeoutException) as exc_info:
-        sbx.check_ready(timeout=timedelta(seconds=0.01), polling_interval=timedelta(seconds=0))
+        sbx.check_ready(timeout=timedelta(seconds=0.01), polling_interval=timedelta(milliseconds=1))
 
     message = str(exc_info.value)
     assert "ConnectionConfig(domain=10.0.0.2:8080, use_server_proxy=False)" in message
