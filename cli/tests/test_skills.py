@@ -497,6 +497,32 @@ class TestSkillsCommands:
         assert dest.read_text(encoding="utf-8") == installed
         assert dest.stat().st_mtime_ns == mtime
 
+    def test_reinstall_append_target_replaces_stale_block_before_a_current_copy(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        args = [
+            "skills", "install", "sandbox-troubleshooting",
+            "--target", "copilot", "--scope", "project", "-o", "json",
+        ]
+        assert runner.invoke(cli, args).exit_code == 0
+        dest = tmp_path / ".github" / "copilot-instructions.md"
+        current = dest.read_text(encoding="utf-8")
+        stale = (
+            "<!-- BEGIN opensandbox-sandbox-troubleshooting -->\n"
+            "stale guidance\n"
+            "<!-- END opensandbox-sandbox-troubleshooting -->\n"
+        )
+        dest.write_text(f"{stale}\n{current}", encoding="utf-8")
+
+        result = runner.invoke(cli, args)
+
+        assert result.exit_code == 0
+        assert json.loads(result.output)["operations"][0]["status"] == "updated"
+        assert "stale guidance" not in dest.read_text(encoding="utf-8")
+
     def test_append_target_ignores_reversed_markers_without_duplicating_text(
         self,
         runner: CliRunner,

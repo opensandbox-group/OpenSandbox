@@ -319,6 +319,19 @@ def _has_marked_block(existing: str, skill: SkillSpec) -> bool:
     return start != -1 and existing.find(end, start + len(begin)) != -1
 
 
+def _first_marked_block(existing: str, skill: SkillSpec) -> str | None:
+    """Return the block that _remove_marked_block would remove."""
+    begin = _marker_begin(skill)
+    end = _marker_end(skill)
+    start = existing.find(begin)
+    if start == -1:
+        return None
+    end_idx = existing.find(end, start + len(begin))
+    if end_idx == -1:
+        return None
+    return existing[start : end_idx + len(end)]
+
+
 def _remove_marked_block(existing: str, skill: SkillSpec) -> str:
     begin = _marker_begin(skill)
     end = _marker_end(skill)
@@ -387,7 +400,7 @@ def _install_append(name: str, scope: str, skill: SkillSpec, content: str) -> tu
     had_block = _has_marked_block(existing, skill)
     marked_block = _build_marked_block(skill, content)
     # Re-appending an unchanged block would only move it to the end of the file.
-    if had_block and marked_block.rstrip("\n") in existing:
+    if _first_marked_block(existing, skill) == marked_block.rstrip("\n"):
         return "already_present", dest
     cleaned = _remove_marked_block(existing, skill).rstrip("\n")
     new_content = f"{cleaned}\n\n{marked_block}" if cleaned else marked_block
