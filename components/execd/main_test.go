@@ -57,7 +57,7 @@ func TestStartLifecycleReportsStartupStatus(t *testing.T) {
 				TimeoutSeconds: test.timeoutSeconds,
 			}}
 
-			manager, err := startLifecycle(context.Background(), cfg, statusFile)
+			manager, err := startLifecycle(context.Background(), cfg, statusFile, lifecycle.NewStartup())
 			if (err != nil) != test.wantError {
 				t.Fatalf("startLifecycle() error = %v, wantError %v", err, test.wantError)
 			}
@@ -104,7 +104,7 @@ func TestStartLifecycleCancellationStatus(t *testing.T) {
 			}}}
 			result := make(chan error, 1)
 			go func() {
-				_, err := startLifecycle(ctx, cfg, statusFile)
+				_, err := startLifecycle(ctx, cfg, statusFile, lifecycle.NewStartup())
 				result <- err
 			}()
 

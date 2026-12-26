@@ -338,6 +338,13 @@ func (p *DefaultSandboxPool) Acquire(ctx context.Context, opts AcquireOptions) (
 				go p.killDiscardedAliveSandboxes(pendingKill)
 				return nil, &PoolNotRunningError{PoolName: p.config.PoolName, State: currentState}
 			}
+			// The rejected idle is disposed of above, but neither another idle nor a
+			// direct create can fix rejected credentials, so surface the probe's
+			// verdict instead of spending the retry budget.
+			if isReadinessAuthError(connectErr) {
+				go p.killDiscardedAliveSandboxes(pendingKill)
+				return nil, connectErr
+			}
 			// A destroy may have landed since the preflight check. Stop retrying rather
 			// than pop further idle IDs out from under the drain.
 			if err := p.ensureNamespaceActiveForAcquire(ctx, policy); err != nil {

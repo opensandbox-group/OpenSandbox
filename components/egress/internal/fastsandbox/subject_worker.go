@@ -200,7 +200,8 @@ func (s *fastSandboxPolicyServer) awaitSubjectReadyACK(ctx context.Context, subj
 		s.mu.Lock()
 		d := s.subjectDrain
 		if d == nil || d.readyWait <= 0 || !s.fenceMatchesLocked(subj, fence) || s.pendingPolicies[subj] == nil ||
-			!s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || s.subjectSnapshotAcknowledgedLocked(subj, fence) {
+			!s.subjectVaultAuthoritativeLocked(subj) || d.snapshotFailures[subj] || d.installFailed[subj] ||
+			s.subjectSnapshotAcknowledgedLocked(subj, fence) {
 			s.mu.Unlock()
 			return
 		}
@@ -255,19 +256,44 @@ func (s *fastSandboxPolicyServer) publishSubjectProcess(client *revision.Subject
 	d.installFailed = make(map[subject.Subject]bool)
 	d.queue = subjectIntentQueue{} // old process intents cannot apply to the new sequence owner
 	d.degraded = make(map[string]bool)
-	subjects := make([]subject.Subject, 0, len(d.fences))
-	for subj := range d.fences {
-		subjects = append(subjects, subj)
+	type replaySubject struct {
+		subj     subject.Subject
+		mirrored bool
+		install  bool
 	}
-	sort.Slice(subjects, func(i, j int) bool { return subjects[i] < subjects[j] })
-	for _, subj := range subjects {
+	subjects := make([]replaySubject, 0, len(d.fences))
+	for subj := range d.fences {
+		mirrored := d.snapshots[subj] != nil
+		subjects = append(subjects, replaySubject{
+			subj:     subj,
+			mirrored: mirrored,
+			install:  mirrored && s.subjectVaultAuthoritativeLocked(subj),
+		})
+	}
+	// Give scarce slots to subjects we can install now. A retained snapshot
+	// can be installed after Vault recovery, so keep it ahead of bare registrations.
+	oversubscribed := len(subjects) > handoff.MaxSubjects
+	sort.Slice(subjects, func(i, j int) bool {
+		a, b := subjects[i], subjects[j]
+		if oversubscribed {
+			if a.install != b.install {
+				return a.install
+			}
+			if a.mirrored != b.mirrored {
+				return a.mirrored
+			}
+		}
+		return a.subj < b.subj
+	})
+	for _, item := range subjects {
+		subj := item.subj
 		prior := d.queue.fifo.Back()
 		s.recordSubjectIntentLocked(subj, d.fences[subj], false)
 		if entry := d.queue.fifo.Back(); entry != nil && entry != prior {
 			entry.Value.(*fastSandboxSubjectIntent).replay = true
 		}
-		if snapshot := d.snapshots[subj]; snapshot != nil && s.subjectVaultAuthoritativeLocked(subj) {
-			d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: d.fences[subj], target: mustSubjectTarget(subj, d.fences[subj]), epoch: d.current, snapshot: snapshot, registration: d.registrations[subj], replay: true})
+		if item.install {
+			d.enqueueInstallLocked(fastSandboxSubjectIntent{subj: subj, fence: d.fences[subj], target: mustSubjectTarget(subj, d.fences[subj]), epoch: d.current, snapshot: d.snapshots[subj], registration: d.registrations[subj], replay: true})
 		}
 	}
 	d.signal()
@@ -324,13 +350,14 @@ func (s *fastSandboxPolicyServer) recordSubjectIntentLocked(subj subject.Subject
 			delete(d.acked, subj)
 			delete(d.snapshotFailures, subj)
 			delete(d.revertPending, subj)
-			d.wakeACKWaitersLocked(subj)
 		}
 		delete(d.installFailed, subj)
 		d.fences[subj] = fence
 		d.nextRegistration++
 		registration = d.nextRegistration
 		d.registrations[subj] = registration
+		// Even a same-fence SET retires writes waiting on the old registration.
+		d.wakeACKWaitersLocked(subj)
 	}
 	intent := fastSandboxSubjectIntent{subj: subj, fence: fence, target: target, unload: unload, epoch: d.current, registration: registration}
 	if !unload {
@@ -471,6 +498,7 @@ func (d *fastSandboxSubjectDrain) markSnapshotFailureLocked(subj subject.Subject
 		d.snapshotFailures = make(map[subject.Subject]bool)
 	}
 	d.snapshotFailures[subj] = true
+	d.wakeACKWaitersLocked(subj)
 	d.degradeLocked(reason)
 }
 
