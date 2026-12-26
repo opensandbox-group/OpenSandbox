@@ -357,6 +357,52 @@ class TestK8sClient:
         api.get_namespaced_custom_object.assert_called_once()
         api.list_namespaced_custom_object.assert_called_once()
 
+    @pytest.mark.parametrize("with_uid", [True, False])
+    @pytest.mark.parametrize("delete_last", [True, False])
+    def test_repeated_recreation_waits_for_last_delete(
+        self, k8s_runtime_config, with_uid, delete_last
+    ):
+        c = self._make_client(k8s_runtime_config)
+        api = c._custom_objects_api
+        args = ("g", "v1", "ns", "foos")
+        versions = [
+            {"metadata": {"name": "foo", "uid": uid, "resourceVersion": f"create-{uid}"}}
+            for uid in ("first", "second", "third", "last")
+        ]
+        informer = self._attach_real_informer(c, [versions[0]])
+        for index, obj in enumerate(versions):
+            if index:
+                api.create_namespaced_custom_object.return_value = obj
+                c.create_custom_object(*args, {"metadata": {"name": "foo"}})
+            if delete_last or obj is not versions[-1]:
+                details = {"name": "foo"}
+                if with_uid:
+                    details["uid"] = obj["metadata"]["uid"]
+                api.delete_namespaced_custom_object.return_value = {
+                    "kind": "Status",
+                    "status": "Success",
+                    "details": details,
+                }
+                c.delete_custom_object(*args, "foo")
+
+        for old, new in zip(versions, versions[1:]):
+            deleted = {**old["metadata"], "resourceVersion": "delete-" + old["metadata"]["uid"]}
+            informer._handle_event({"type": "DELETED", "object": {"metadata": deleted}})
+            assert informer.list_if_synced() is None
+            informer._handle_event({"type": "ADDED", "object": new})
+            if delete_last or new is not versions[-1]:
+                assert informer.get_if_synced("foo") is None
+                assert informer.list_if_synced() is None
+        if delete_last:
+            deleted = {**versions[-1]["metadata"], "resourceVersion": "delete-last"}
+            informer._handle_event({"type": "DELETED", "object": {"metadata": deleted}})
+            assert c.list_custom_objects(*args) == []
+        else:
+            assert c.get_custom_object(*args, "foo") is versions[-1]
+            assert c.list_custom_objects(*args) == [versions[-1]]
+        api.get_namespaced_custom_object.assert_not_called()
+        api.list_namespaced_custom_object.assert_not_called()
+
     def test_delete_then_late_patch_response_waits_for_watch(self, k8s_runtime_config):
         """A delayed patch response after delete cannot become cache state."""
         c = self._make_client(k8s_runtime_config)
@@ -403,6 +449,58 @@ class TestK8sClient:
         )
         assert informer.list_if_synced() == []
         assert informer._invalidation_generation == 0
+
+    def test_external_write_bypasses_only_target_and_live_get_promotes_to_watch_rv(
+        self, k8s_runtime_config
+    ):
+        c = self._make_client(k8s_runtime_config)
+        old = {"metadata": {"name": "foo", "resourceVersion": "rv:1"}}
+        other = {"metadata": {"name": "other", "resourceVersion": "rv:other"}}
+        informer = self._attach_real_informer(c, [old, other])
+        live = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        c._custom_objects_api.get_namespaced_custom_object.return_value = live
+
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "foo")
+
+        # Other objects remain cached; foo goes live and promotes the external write to rv:2.
+        assert c.get_custom_object("g", "v1", "ns", "foos", "other") is other
+        c._custom_objects_api.get_namespaced_custom_object.assert_not_called()
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is live
+        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
+        assert informer._cache["foo"] is old
+        assert informer._invalidation_generation == 0
+
+        # Once WATCH delivers rv:2, foo returns to cache hits.
+        watched = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        informer._handle_event({"type": "MODIFIED", "object": watched})
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is watched
+        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
+
+    def test_live_list_promotes_pending_external_writes(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        other = {"metadata": {"name": "other", "resourceVersion": "rv:other"}}
+        informer = self._attach_real_informer(c, [other])
+        added = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        informer._handle_event({"type": "ADDED", "object": added})
+
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "foo")
+        c._custom_objects_api.list_namespaced_custom_object.return_value = {
+            "items": [added, other]
+        }
+
+        assert c.list_custom_objects("g", "v1", "ns", "foos") == [added, other]
+        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
+        # rv:2 was already observed by WATCH, so subsequent reads/lists hit cache.
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is added
+        assert len(c.list_custom_objects("g", "v1", "ns", "foos")) == 2
+        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
+
+    def test_track_custom_object_helpers_skip_when_no_informer(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        c.track_custom_object_write("g", "v1", "foos", "ns", {"metadata": {"name": "x", "resourceVersion": "1"}})
+        c.track_custom_object_delete("g", "v1", "foos", "ns", "x")
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "x")
+        assert c._informers == {}
 
     def test_stopped_informer_is_not_restarted_for_read(self, k8s_runtime_config):
         c = self._make_client(k8s_runtime_config)

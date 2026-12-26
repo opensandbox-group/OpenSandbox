@@ -19,6 +19,7 @@ import math
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Any, Callable, Deque, Dict, List, Optional
 
 from kubernetes import watch
@@ -35,8 +36,60 @@ _SHORT_WATCH_SECONDS = 1.0
 # Per-object resourceVersions applied since the last LIST, kept so a write
 # response that arrives after its own WATCH event is recognised as observed.
 _OBSERVED_RESOURCE_VERSIONS_PER_OBJECT = 16
-# Pending-write token for a delete whose response does not carry the object.
-_DELETED = object()
+
+
+def _object_uid(obj: Optional[Dict[str, Any]]) -> Optional[str]:
+    metadata = obj.get("metadata") if obj else None
+    return metadata.get("uid") if isinstance(metadata, dict) else None
+
+
+def _replaced_uid(previous: Dict[str, Any], current: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Only a transition away from a known UID proves which object is older."""
+    previous_uid = _object_uid(previous)
+    current_uid = _object_uid(current)
+    if current is None or (current_uid and current_uid != previous_uid):
+        return previous_uid
+    return None
+
+
+@dataclass(eq=False, slots=True)
+class _PendingExternalWrite:
+    """A distinct mutation that needs more than resourceVersion equality to confirm."""
+
+    expected_uid: Optional[str]
+    confirm: Optional[Callable[[Dict[str, Any]], bool]]
+    # A live 404 can arrive while an older GET is still in flight. Keep the
+    # absence's sequence separate from the original write order.
+    absent_at: int = 0
+
+    def matches(self, obj: Dict[str, Any], *, live: bool = False) -> bool:
+        if self.expected_uid:
+            uid = _object_uid(obj)
+            if not uid:
+                return False
+            if uid != self.expected_uid:
+                # Only a live read started after the write proves this UID is newer.
+                return live
+        if self.absent_at:
+            # A later live read can identify a replacement even without a target UID.
+            # WATCH alone cannot tell whether an ADDED predates the absence.
+            return live and not self.expected_uid
+        if self.confirm is None:
+            return live
+        try:
+            return bool(self.confirm(obj))
+        except Exception:
+            return False
+
+
+def _is_confirmed_external_write(
+    token: Any, obj: Optional[Dict[str, Any]], deleted_uid: Optional[str] = None
+) -> bool:
+    if not isinstance(token, _PendingExternalWrite):
+        return False
+    if token.expected_uid and token.expected_uid == deleted_uid:
+        return True
+    return obj is not None and token.matches(obj)
 
 
 class WorkloadInformer:
@@ -84,9 +137,13 @@ class WorkloadInformer:
         self._has_synced = False
         self._last_contact_at: Optional[float] = None
         self._invalidation_generation = 0
-        # name -> {resourceVersion or _DELETED: write sequence number}
+        # name -> {resourceVersion or _PendingExternalWrite: write sequence number}
         self._pending_writes: Dict[str, Dict[Any, int]] = {}
         self._observed_resource_versions: Dict[str, Deque[str]] = {}
+        # A WATCH deletion can precede the RPC response, even across a same-name ADDED.
+        self._last_deleted_uid: Dict[str, str] = {}
+        # With no UID, a DELETED may still predate an untracked recreation.
+        self._anonymous_deletions: Dict[str, int] = {}
         self._write_sequence = 0
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -138,7 +195,10 @@ class WorkloadInformer:
         for name, tokens in self._pending_writes.items():
             # A pending delete of an object already absent from the cache
             # cannot make a snapshot stale.
-            if name in self._cache or any(token is not _DELETED for token in tokens):
+            if name in self._cache or any(
+                not isinstance(token, _PendingExternalWrite) or not token.absent_at
+                for token in tokens
+            ):
                 return True
         return False
 
@@ -201,6 +261,12 @@ class WorkloadInformer:
             self._invalidation_generation += 1
             self._has_synced = False
 
+    @property
+    def write_sequence(self) -> int:
+        """Order live reads against tracked writes and observed absences."""
+        with self._lock:
+            return self._write_sequence
+
     def track_write(self, response: Any) -> None:
         """Bypass the cache for one object until WATCH or LIST reflects a write.
 
@@ -219,30 +285,184 @@ class WorkloadInformer:
     def track_delete(self, name: str, response: Any) -> None:
         """Bypass the cache for one object until WATCH or LIST reflects a delete.
 
-        A delete that returns the object (for example one held by finalizers)
-        is confirmed by its resourceVersion; any other response waits for the
-        object's DELETED event.
+        A returned object can be confirmed by its resourceVersion. Kubernetes
+        Status responses may identify the deleted object via details.uid.
         """
-        metadata = response.get("metadata") if isinstance(response, dict) else None
-        if (
-            isinstance(metadata, dict)
-            and metadata.get("name") == name
-            and metadata.get("resourceVersion")
-        ):
-            self._add_pending_write(name, metadata["resourceVersion"])
-        else:
-            self._add_pending_write(name, _DELETED)
+        obj = response if isinstance(response, dict) else {}
+        metadata = obj.get("metadata")
+        details = obj.get("details")
+        uid = _object_uid(obj)
+        version = None
+        if isinstance(metadata, dict) and metadata.get("name") == name:
+            version = metadata.get("resourceVersion")
+        if not uid and isinstance(details, dict) and details.get("name", name) == name:
+            uid = details.get("uid")
+        self._add_pending_write(name, version, deleted_uid=uid)
 
-    def _add_pending_write(self, name: str, token: Any) -> None:
+    def track_external_write(
+        self,
+        name: str,
+        *,
+        expected_uid: Optional[str] = None,
+        confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        pre_delete_resource_version: Optional[str] = None,
+    ) -> None:
+        """Bypass the cache for one object after an external write lacking resourceVersion.
+
+        Other objects stay cached and in-flight LIST resyncs are not aborted.
+        When ``confirm`` is provided, a cached or incoming WATCH/LIST object
+        satisfying ``confirm(obj)`` clears the pending write immediately.
+        While synced, a live GET/LIST can pin the observed ``resourceVersion``
+        if there is no predicate or the object satisfies it. A full resync
+        started after the write clears it unconditionally.
+
+        Pass the target UID when known. A different UID in the cache could
+        predate the write, so only an observed deletion supersedes the target.
+        The exact pre-delete resourceVersion also proves a subsequent absence.
+        """
+        if not name:
+            self.invalidate()
+            return
+        with self._lock:
+            self._write_sequence += 1
+            # A LIST resets the version history. If we saw the exact pre-delete
+            # version since then and the object is gone, WATCH already removed it.
+            # Absence alone could just mean WATCH hasn't delivered ADDED yet.
+            if (
+                pre_delete_resource_version
+                and name not in self._cache
+                and pre_delete_resource_version in self._observed_resource_versions.get(name, ())
+            ):
+                return
+            token = _PendingExternalWrite(expected_uid, confirm)
+            if _is_confirmed_external_write(
+                token, self._cache.get(name), self._last_deleted_uid.get(name)
+            ):
+                return
+            self._pending_writes.setdefault(name, {})[token] = self._write_sequence
+
+    def observe_live_get(
+        self,
+        name: str,
+        obj: Optional[Dict[str, Any]],
+        read_write_sequence: int,
+    ) -> None:
+        """Refine pending external writes for ``name`` using a live API GET result.
+
+        Never writes ``obj`` into ``_cache`` or advances ``_resource_version``.
+        Only external writes recorded at or before ``read_write_sequence`` are
+        promoted to the returned ``resourceVersion`` or marked absent on 404.
+        A live replacement supersedes the old UID. For the same UID the
+        confirmation predicate still gates promotion.
+        """
+        with self._lock:
+            self._promote_external_writes_locked(name, obj, read_write_sequence)
+
+    def observe_live_list(
+        self,
+        items: List[Dict[str, Any]],
+        read_write_sequence: int,
+        *,
+        complete: bool = False,
+    ) -> None:
+        """Refine pending external writes using a live API LIST result.
+
+        When ``complete`` is True (no label selector), pending external writes
+        for names absent from ``items`` are marked absent.
+        """
+        with self._lock:
+            external_names = [
+                name
+                for name, tokens in self._pending_writes.items()
+                if any(
+                    isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence
+                    for token, seq in tokens.items()
+                )
+            ]
+            if not external_names:
+                return
+            needed = set(external_names)
+            items_by_name: Dict[str, Dict[str, Any]] = {}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_name = (item.get("metadata") or {}).get("name")
+                if item_name in needed:
+                    items_by_name[item_name] = item
+            for name in external_names:
+                if name in items_by_name:
+                    self._promote_external_writes_locked(
+                        name, items_by_name[name], read_write_sequence
+                    )
+                elif complete:
+                    self._promote_external_writes_locked(name, None, read_write_sequence)
+
+    def _promote_external_writes_locked(
+        self,
+        name: str,
+        obj: Optional[Dict[str, Any]],
+        read_write_sequence: int,
+    ) -> None:
+        """Promote satisfied external writes to a concrete token. Caller must hold ``_lock``."""
+        # An in-flight LIST can skip this version and start WATCH past it.
+        # Keep the predicate so the newer snapshot can confirm the write.
+        if obj is not None and not self._has_synced:
+            return
+        tokens = self._pending_writes.get(name)
+        if not tokens:
+            return
+        if obj is None:
+            for token, seq in tokens.items():
+                if isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence:
+                    self._write_sequence += 1
+                    token.absent_at = self._write_sequence
+            return
+        metadata = obj.get("metadata") if isinstance(obj, dict) else None
+        replacement = metadata.get("resourceVersion") if isinstance(metadata, dict) else None
+        if not replacement:
+            return
+        max_seq = 0
+        for token, seq in list(tokens.items()):
+            if not isinstance(token, _PendingExternalWrite) or seq > read_write_sequence:
+                continue
+            if token.absent_at > read_write_sequence or not token.matches(obj, live=True):
+                continue
+            del tokens[token]
+            max_seq = max(max_seq, seq)
+        if max_seq and replacement not in self._observed_resource_versions.get(name, ()):
+            tokens[replacement] = max(tokens.get(replacement, 0), max_seq)
+        if not tokens:
+            del self._pending_writes[name]
+
+    def _add_pending_write(
+        self, name: str, resource_version: Optional[str], *, deleted_uid: Optional[str] = None
+    ) -> None:
         with self._lock:
             self._write_sequence += 1
             # The WATCH event may have been applied before the write returned;
             # a no-op patch returns the resourceVersion already cached.
-            if token in self._observed_resource_versions.get(name, ()):
+            if resource_version and resource_version in self._observed_resource_versions.get(name, ()):
                 return
+            if deleted_uid and deleted_uid == self._last_deleted_uid.get(name):
+                return
+            token: str | _PendingExternalWrite
+            if not resource_version:
+                token = _PendingExternalWrite(deleted_uid, None, absent_at=self._write_sequence)
+            elif deleted_uid:
+                token = _PendingExternalWrite(
+                    deleted_uid, lambda cr: cr["metadata"].get("resourceVersion") == resource_version
+                )
+            else:
+                token = resource_version
             self._pending_writes.setdefault(name, {})[token] = self._write_sequence
 
-    def _confirm_pending_write(self, name: str, resource_version: Optional[str], deleted: bool) -> None:
+    def _confirm_pending_write(
+        self,
+        name: str,
+        resource_version: Optional[str],
+        deleted: bool,
+        obj: Optional[Dict[str, Any]] = None,
+    ) -> None:
         """Drop pending writes that a WATCH event reflects. Caller must hold ``_lock``."""
         if resource_version:
             observed = self._observed_resource_versions.get(name)
@@ -251,14 +471,36 @@ class WorkloadInformer:
                 self._observed_resource_versions[name] = observed
             observed.append(resource_version)
         tokens = self._pending_writes.get(name)
-        if tokens is None:
+        if not deleted:
+            # An untracked ADDED may be the object that the anonymous delete
+            # actually targeted. Require a live read before publishing it.
+            absence = self._anonymous_deletions.pop(name, None)
+            if absence and not tokens:
+                guard = _PendingExternalWrite(None, None, absent_at=absence)
+                self._pending_writes[name] = {guard: absence}
+                return
+        if not tokens:
             return
-        if deleted:
-            # A same-name create can return before the old DELETED arrives.
-            # Keep unmatched versions pending until their watch event or a LIST.
-            tokens.pop(_DELETED, None)
+        pending_count = len(tokens)
         if resource_version:
             tokens.pop(resource_version, None)
+        for token in list(tokens):
+            if _is_confirmed_external_write(
+                token, None if deleted else obj, self._last_deleted_uid.get(name)
+            ):
+                del tokens[token]
+        if deleted and name not in self._cache and len(tokens) == pending_count:
+            # Only an otherwise unmatched DELETED can consume one anonymous
+            # deletion. Never skip an earlier outstanding create or UID fence.
+            first = min(tokens, key=tokens.__getitem__)
+            if (
+                isinstance(first, _PendingExternalWrite)
+                and first.absent_at
+                and not first.expected_uid
+            ):
+                if len(tokens) == 1:
+                    self._anonymous_deletions[name] = first.absent_at
+                del tokens[first]
         if not tokens:
             del self._pending_writes[name]
 
@@ -372,26 +614,45 @@ class WorkloadInformer:
             if self._invalidation_generation != start_generation:
                 return False
 
+            # A relist can skip the DELETED event of an object we had cached.
+            self._last_deleted_uid = {
+                name: uid
+                for name, old in self._cache.items()
+                if (uid := _replaced_uid(old, new_cache.get(name)))
+            }
             self._cache = new_cache
             self._resource_version = resource_version
             self._has_synced = True
             self._last_contact_at = time.monotonic()
             self._observed_resource_versions = {}
+            self._anonymous_deletions.clear()
             for name, item in new_cache.items():
                 item_resource_version = item.get("metadata", {}).get("resourceVersion")
                 if item_resource_version:
                     observed = deque(maxlen=_OBSERVED_RESOURCE_VERSIONS_PER_OBJECT)
                     observed.append(item_resource_version)
                     self._observed_resource_versions[name] = observed
-            # A LIST that started after a write returned reflects it. Writes that
-            # returned during the LIST stay pending unless the snapshot shows them.
+            # A LIST covers previously completed writes, but a live absence
+            # observed during the LIST can supersede an item in its snapshot.
             pending_writes: Dict[str, Dict[Any, int]] = {}
             for name, tokens in self._pending_writes.items():
                 observed_tokens = self._observed_resource_versions.get(name, ())
+                item = new_cache.get(name)
                 remaining = {
                     token: sequence
                     for token, sequence in tokens.items()
-                    if sequence > start_write_sequence and token not in observed_tokens
+                    if (
+                        sequence > start_write_sequence
+                        or (
+                            item is not None
+                            and isinstance(token, _PendingExternalWrite)
+                            and token.absent_at > start_write_sequence
+                        )
+                    )
+                    and token not in observed_tokens
+                    and not _is_confirmed_external_write(
+                        token, item, self._last_deleted_uid.get(name)
+                    )
                 }
                 if remaining:
                     pending_writes[name] = remaining
@@ -459,12 +720,22 @@ class WorkloadInformer:
 
         event_type = event.get("type")
         with self._lock:
+            previous = self._cache.get(name)
             if event_type == "DELETED":
-                self._cache.pop(name, None)
+                uid = metadata.get("uid")
+                if uid:
+                    self._last_deleted_uid[name] = uid
+                if not uid or _object_uid(previous) in (None, uid):
+                    self._cache.pop(name, None)
             else:
+                if event_type == "ADDED" and previous is not None:
+                    if replaced := _replaced_uid(previous, obj):
+                        self._last_deleted_uid[name] = replaced
                 self._cache[name] = obj
             resource_version = metadata.get("resourceVersion")
-            self._confirm_pending_write(name, resource_version, deleted=event_type == "DELETED")
+            self._confirm_pending_write(
+                name, resource_version, deleted=event_type == "DELETED", obj=obj
+            )
             if resource_version:
                 # resourceVersion is opaque. Watch stream order, not numeric
                 # comparison, determines the last consumed cursor.

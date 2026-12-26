@@ -386,3 +386,64 @@ def test_snapshot_volumes_capability_fails_closed(spec_extra, expected_runtime, 
     snapshot = PoolSnapshot.from_cr(pool)
     assert snapshot.runtime == expected_runtime
     assert snapshot.volumes_enabled is expected_volumes
+
+
+def test_sandbox_cr_reader_per_object_tracking_preserves_other_cached_sandboxes(pool_api):
+    sbx_a = {
+        "metadata": {
+            "name": "fsb-a",
+            "namespace": NAMESPACE,
+            "uid": "uid-a",
+            "generation": 1,
+            "resourceVersion": "10",
+        }
+    }
+    sbx_b = {
+        "metadata": {
+            "name": "fsb-b",
+            "namespace": NAMESPACE,
+            "uid": "uid-b",
+            "generation": 1,
+            "resourceVersion": "11",
+        }
+    }
+    pool_api.pools[(NAMESPACE, "fsb-a")] = sbx_a
+    pool_api.pools[(NAMESPACE, "fsb-b")] = sbx_b
+    reader = SandboxCRReader(KubernetesRuntimeConfig(), client=pool_api.client)
+
+    assert reader.get(NAMESPACE, "fsb-a")["metadata"]["uid"] == "uid-a"
+    informer = pool_api.client._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", NAMESPACE
+    )
+    assert informer._full_resync() is True
+    reads_after_sync = _reads(pool_api)
+
+    # Mutating fsb-b hides only fsb-b; fsb-a remains an O(1) cache hit.
+    pool_api.pools[(NAMESPACE, "fsb-b")] = {
+        "metadata": {
+            "name": "fsb-b",
+            "namespace": NAMESPACE,
+            "uid": "uid-b",
+            "generation": 2,
+            "resourceVersion": "12",
+        }
+    }
+    reader.track_external_write(
+        NAMESPACE,
+        "fsb-b",
+        confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+    )
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    assert reader.get(NAMESPACE, "fsb-a")["metadata"]["uid"] == "uid-a"
+    assert _reads(pool_api) == reads_after_sync
+
+    # fsb-b misses cache once and gets fresh generation=2 from live API.
+    assert reader.get(NAMESPACE, "fsb-b")["metadata"]["generation"] == 2
+    assert _reads(pool_api) == reads_after_sync + 1
+
+    # Deleting fsb-b still keeps fsb-a cached.
+    reader.track_delete(NAMESPACE, "fsb-b")
+    assert reader.get(NAMESPACE, "fsb-a")["metadata"]["uid"] == "uid-a"
+    assert _reads(pool_api) == reads_after_sync + 1
+    assert informer._invalidation_generation == 0

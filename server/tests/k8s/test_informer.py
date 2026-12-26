@@ -161,8 +161,11 @@ class TestWorkloadInformerInvalidation:
         assert informer._invalidation_generation == 1
 
 
-def _obj(name: str, resource_version: str) -> dict:
-    return {"metadata": {"name": name, "resourceVersion": resource_version}}
+def _obj(name: str, resource_version: str, *, uid: str = "") -> dict:
+    metadata = {"name": name, "resourceVersion": resource_version}
+    if uid:
+        metadata["uid"] = uid
+    return {"metadata": metadata}
 
 
 class TestWorkloadInformerPendingWrites:
@@ -252,6 +255,152 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") is replacement
         assert informer.list_if_synced() == [other, replacement]
 
+    @pytest.mark.parametrize("old_delete", ["status", "version", "external", "untracked"])
+    def test_delayed_delete_cannot_release_a_later_delete(self, old_delete):
+        other = _obj("other", "unrelated")
+        informer = self._synced_informer(_obj("foo", "a", uid="old"), other)
+        new = _obj("foo", "c", uid="new")
+        status = {"kind": "Status", "status": "Success"}
+        gone = _obj("foo", "b", uid="old")
+        if old_delete == "status":
+            informer.track_delete("foo", status)
+        elif old_delete == "version":
+            informer.track_delete("foo", gone)
+        elif old_delete == "external":
+            informer.track_external_write("foo", expected_uid="old", confirm=lambda cr: False)
+        informer.track_write(new)
+        read_seq = informer.write_sequence
+        informer.track_delete("foo", status)
+
+        if old_delete != "status":
+            # A delayed GET cannot confirm a later delete, nor can a filtered LIST miss.
+            informer.observe_live_get("foo", new, read_seq)
+            informer.observe_live_list([], informer.write_sequence, complete=False)
+        informer._handle_event({"type": "DELETED", "object": gone})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == [other]
+        assert informer._pending_writes == {}
+        assert informer._invalidation_generation == 0
+
+    @pytest.mark.parametrize("absence", ["get", "list"])
+    def test_live_absence_preserves_each_same_name_delete(self, absence):
+        informer = self._synced_informer(_obj("foo", "a", uid="old"))
+        new = _obj("foo", "c", uid="new")
+        informer.track_external_write("foo")
+        informer.track_write(new)
+        informer.track_external_write("foo")
+        if absence == "get":
+            informer.observe_live_get("foo", None, informer.write_sequence)
+        else:
+            informer.observe_live_list([], informer.write_sequence, complete=True)
+
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("earlier_read", ["get", "resync"])
+    def test_live_absence_cannot_be_reversed_by_an_earlier_read(self, earlier_read):
+        old = _obj("foo", "a")
+        informer = self._synced_informer(old)
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+
+        def list_fn():
+            informer.observe_live_get("foo", None, read_seq)
+            return {"items": [old], "metadata": {"resourceVersion": "snapshot"}}
+
+        if earlier_read == "resync":
+            informer.list_fn = list_fn
+            assert informer._full_resync()
+        else:
+            informer.observe_live_get("foo", None, read_seq)
+            informer.observe_live_get("foo", old, read_seq)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b")})
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("snapshot", ["old", "new", "absent"])
+    def test_delete_resync_only_clears_writes_covered_by_the_snapshot(self, snapshot):
+        old = _obj("foo", "a", uid="old")
+        new = _obj("foo", "c", uid="new")
+        informer = self._synced_informer(old)
+
+        def recreate():
+            informer.track_delete("foo", None)
+            informer.track_write(new)
+
+        if snapshot != "old":
+            recreate()
+        if snapshot == "absent":
+            informer.track_delete("foo", None)
+
+        def list_fn():
+            if snapshot == "old":
+                recreate()
+            if snapshot != "absent":
+                informer.track_delete("foo", None)
+            items = {"old": [old], "new": [new], "absent": []}[snapshot]
+            return {"items": items, "metadata": {"resourceVersion": "snapshot"}}
+
+        informer.list_fn = list_fn
+        assert informer._full_resync()
+        if snapshot == "old":
+            informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+            informer._handle_event({"type": "ADDED", "object": new})
+        if snapshot != "absent":
+            assert informer.get_if_synced("foo") is None
+            assert informer.list_if_synced() is None
+            informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer._pending_writes == {}
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("identity", ["metadata", "details"])
+    def test_repeated_delete_with_uid_only_matches_that_uid(self, identity):
+        informer = self._synced_informer(_obj("foo", "a", uid="old"))
+        response = {identity: {"name": "foo", "uid": "new"}}
+        informer.track_delete("foo", response)
+        informer.track_delete("foo", response)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        assert informer.list_if_synced() == []
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "c", uid="new")})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer._pending_writes == {}
+        informer.track_delete("foo", response)  # RPC returned after its WATCH event.
+        assert informer._pending_writes == {}
+
+    @pytest.mark.parametrize("recovery", ["get", "list", "resync"])
+    def test_ambiguous_duplicate_delete_recovers_on_authoritative_read(self, recovery):
+        informer = self._synced_informer(_obj("foo", "a"))
+        informer.track_delete("foo", None)
+        informer.track_delete("foo", None)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b")})
+        assert informer.list_if_synced() == []
+        new = _obj("foo", "c")
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        if recovery == "get":
+            informer.observe_live_get("foo", new, informer.write_sequence)
+        elif recovery == "list":
+            informer.observe_live_list([new], informer.write_sequence, complete=True)
+        else:
+            informer.list_fn = lambda: {"items": [new], "metadata": {"resourceVersion": "d"}}
+            assert informer._full_resync()
+        assert informer.get_if_synced("foo") is new
+        assert informer.list_if_synced() == [new]
+        assert informer._pending_writes == {}
+
     def test_pending_delete_of_absent_object_does_not_block_list(self):
         informer = self._synced_informer(_obj("other", "1"))
         informer._handle_event({"type": "ADDED", "object": _obj("foo", "2")})
@@ -267,9 +416,23 @@ class TestWorkloadInformerPendingWrites:
         assert informer.get_if_synced("foo") is None
         assert informer.list_if_synced() is None
 
-    def test_delete_returning_object_is_confirmed_by_resource_version(self):
+    def test_anonymous_delete_with_untracked_recreation_needs_live_confirmation(self):
+        informer = self._synced_informer(_obj("foo", "a", uid="old"))
+        # A different writer removed old and created new. Only delete(new) is local.
+        informer.track_delete("foo", None)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "b", uid="old")})
+        assert informer.list_if_synced() == []
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "c", uid="new")})
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "d", uid="new")})
+        assert informer.list_if_synced() == []
+        assert informer._pending_writes == {}
+
+    @pytest.mark.parametrize("uid", ["", "foo-uid"])
+    def test_delete_returning_object_is_confirmed_by_resource_version(self, uid):
         informer = self._synced_informer(_obj("foo", "1"))
-        terminating = _obj("foo", "2")
+        terminating = _obj("foo", "2", uid=uid)
         terminating["metadata"]["deletionTimestamp"] = "2026-10-09T07:00:00Z"
 
         informer.track_delete("foo", terminating)
@@ -374,6 +537,510 @@ class TestWorkloadInformerPendingWrites:
         assert list_fn.call_count == 1
         assert streams == ["42", "w1", "w2", "w3", "w4"]
         assert all(published)
+
+    def test_external_write_hides_only_target_object_until_confirm_matches(self):
+        other = _obj("other", "1")
+        initial = {"metadata": {"name": "foo", "resourceVersion": "1", "uid": "u1", "generation": 1}}
+        informer = self._synced_informer(initial, other)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: cr["metadata"].get("uid") == "u1"
+            and cr["metadata"].get("generation", 0) >= 2,
+        )
+
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") is other
+        assert informer.list_if_synced() is None
+        assert informer._has_synced is True
+        assert informer._invalidation_generation == 0
+
+        # A watch event that does not yet satisfy confirm keeps foo pending.
+        stale_gen = {"metadata": {"name": "foo", "resourceVersion": "2", "uid": "u1", "generation": 1}}
+        informer._handle_event({"type": "MODIFIED", "object": stale_gen})
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") is other
+
+        confirmed = {"metadata": {"name": "foo", "resourceVersion": "3", "uid": "u1", "generation": 2}}
+        informer._handle_event({"type": "MODIFIED", "object": confirmed})
+        assert informer.get_if_synced("foo") is confirmed
+        assert informer.list_if_synced() is not None
+
+    def test_external_write_already_confirmed_in_cache_does_not_block(self):
+        cached = {"metadata": {"name": "foo", "resourceVersion": "3", "uid": "u1", "generation": 2}}
+        informer = self._synced_informer(cached)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: cr["metadata"].get("uid") == "u1"
+            and cr["metadata"].get("generation", 0) >= 2,
+        )
+
+        assert informer.get_if_synced("foo") is cached
+        assert informer.list_if_synced() == [cached]
+        assert informer._pending_writes == {}
+
+    def test_early_external_delete_does_not_mask_a_pending_recreate(self):
+        informer = self._synced_informer(_obj("foo", "old"))
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "gone")})
+        informer.track_external_write("foo", confirm=lambda cr: cr["metadata"]["uid"] == "new")
+        informer.track_external_write("foo", pre_delete_resource_version="old")
+
+        assert informer.list_if_synced() is None
+        recreated = _obj("foo", "recreated")
+        recreated["metadata"]["uid"] = "new"
+        informer._handle_event({"type": "ADDED", "object": recreated})
+        assert informer.list_if_synced() == [recreated]
+
+    def test_absence_cannot_confirm_external_delete_of_unseen_version(self):
+        informer = self._synced_informer(_obj("foo", "old"))
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "gone")})
+        # A live GET found a new object before its ADDED event reached the cache.
+        informer.track_external_write("foo", expected_uid="u2", pre_delete_resource_version="new")
+
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "new", uid="u2")})
+        assert informer.get_if_synced("foo") is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "deleted", uid="u2")})
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("register_delete", ["before", "between", "after"])
+    def test_recreation_confirms_only_the_deleted_uid(self, register_delete):
+        other = _obj("other", "1")
+        old = _obj("foo", "original", uid="old")
+        new = _obj("foo", "created", uid="new")
+        informer = self._synced_informer(old, other)
+
+        def track_delete():
+            informer.track_external_write(
+                "foo",
+                expected_uid="old",
+                pre_delete_resource_version="original",
+                confirm=lambda cr: bool(cr["metadata"].get("deletionTimestamp")),
+            )
+
+        if register_delete == "before":
+            track_delete()
+        informer.track_external_write("foo", expected_uid="new", confirm=lambda cr: True)
+        informer.track_external_write("foo", expected_uid="new", confirm=lambda cr: "ready" in cr)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "gone", uid="old")})
+        if register_delete == "between":
+            track_delete()
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+
+        informer._handle_event({"type": "ADDED", "object": new})
+        if register_delete == "after":
+            track_delete()
+        assert informer.get_if_synced("foo") is None
+        ready = {**_obj("foo", "ready", uid="new"), "ready": True}
+        informer._handle_event({"type": "MODIFIED", "object": ready})
+        assert informer.list_if_synced() == [other, ready]
+        assert informer._pending_writes == {}
+
+    @pytest.mark.parametrize("live_read", ["get", "list"])
+    def test_live_replacement_clears_late_delete_after_history_reset(self, live_read):
+        new = _obj("foo", "2", uid="new")
+        informer = self._synced_informer(new)
+        informer.track_external_write(
+            "foo", expected_uid="old", pre_delete_resource_version="unseen", confirm=lambda cr: False
+        )
+        seq = informer.write_sequence
+        assert informer.list_if_synced() is None
+        if live_read == "get":
+            informer.observe_live_get("foo", new, seq)
+        else:
+            informer.observe_live_list([new], seq, complete=True)
+        assert informer.get_if_synced("foo") is new
+        assert informer.list_if_synced() == [new]
+        assert informer._pending_writes == {}
+
+    @pytest.mark.parametrize("live_read", ["get", "list"])
+    def test_live_replacement_pins_rv_without_releasing_a_newer_write(self, live_read):
+        # WATCH is behind both the deletion and the recreation.
+        informer = self._synced_informer(_obj("foo", "1", uid="older"))
+        informer.track_external_write(
+            "foo",
+            expected_uid="old",
+            pre_delete_resource_version="unseen",
+            confirm=lambda cr: False,
+        )
+        assert informer.list_if_synced() is None
+        seq = informer.write_sequence
+        informer.track_external_write("foo", expected_uid="new", confirm=lambda cr: "ready" in cr)
+        new = _obj("foo", "2", uid="new")
+        if live_read == "get":
+            informer.observe_live_get("foo", new, seq)
+        else:
+            informer.observe_live_list([new], seq, complete=True)
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "gone", uid="older")})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.get_if_synced("foo") is None
+        ready = {**_obj("foo", "3", uid="new"), "ready": True}
+        informer._handle_event({"type": "MODIFIED", "object": ready})
+        assert informer.list_if_synced() == [ready]
+
+    def test_live_absence_waits_for_the_right_deleted_uid(self):
+        informer = self._synced_informer(_obj("foo", "1", uid="old"))
+        informer.track_external_write("foo", expected_uid="new")
+        informer.observe_live_get("foo", None, informer.write_sequence)
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "2", uid="old")})
+        assert informer.list_if_synced() == []
+        informer._handle_event({"type": "ADDED", "object": _obj("foo", "3", uid="new")})
+        assert informer.list_if_synced() is None
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "4", uid="new")})
+        assert informer.list_if_synced() == []
+        assert informer._pending_writes == {}
+
+    def test_delete_cannot_confirm_an_unidentified_external_write(self):
+        informer = self._synced_informer(_obj("foo", "1", uid="old"))
+        informer.track_external_write("foo")
+        informer._handle_event({"type": "DELETED", "object": _obj("foo", "2", uid="old")})
+        assert informer.list_if_synced() is None
+        informer.observe_live_list([], informer.write_sequence, complete=True)
+        assert informer.list_if_synced() == []
+
+    @pytest.mark.parametrize("source", ["added", "relist"])
+    def test_replacement_supersedes_only_previously_cached_uid(self, source):
+        old = _obj("foo", "1", uid="old")
+        new = _obj("foo", "2", uid="new")
+        informer = self._synced_informer(old)
+
+        def record_writes():
+            informer.track_external_write("foo", expected_uid="old", confirm=lambda cr: False)
+            informer.track_external_write(
+                "foo", expected_uid="new", confirm=lambda cr: "ready" in cr
+            )
+
+        def list_fn():
+            record_writes()
+            return {"metadata": {"resourceVersion": "snapshot"}, "items": [new]}
+
+        if source == "relist":
+            informer.list_fn = list_fn
+            assert informer._full_resync()
+        else:
+            record_writes()
+            informer._handle_event({"type": "ADDED", "object": new})
+        assert informer.list_if_synced() is None
+        ready = {**_obj("foo", "3", uid="new"), "ready": True}
+        informer._handle_event({"type": "MODIFIED", "object": ready})
+        assert informer.list_if_synced() == [ready]
+
+    def test_external_write_failing_confirm_predicate_stays_pending(self):
+        informer = self._synced_informer(_obj("foo", "1"), _obj("other", "1"))
+
+        def broken(_cr):
+            raise RuntimeError("malformed")
+
+        informer.track_external_write("foo", confirm=broken)
+        informer._handle_event({"type": "MODIFIED", "object": _obj("foo", "2")})
+
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") == _obj("other", "1")
+        assert informer._has_synced is True
+
+    def test_external_write_empty_name_falls_back_to_invalidate(self):
+        informer = self._synced_informer(_obj("foo", "1"))
+
+        informer.track_external_write("")
+
+        assert informer.list_if_synced() is None
+        assert informer._has_synced is False
+        assert informer._invalidation_generation == 1
+
+    def test_observe_live_get_promotes_external_write_without_mutating_cache(self):
+        old = _obj("foo", "1")
+        other = _obj("other", "1")
+        informer = self._synced_informer(old, other)
+
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+        live = _obj("foo", "2")
+
+        informer.observe_live_get("foo", live, read_seq)
+        # Cache stays LIST/WATCH-owned; foo stays bypassed until WATCH delivers rv "2".
+        assert informer._cache["foo"] is old
+        assert informer._resource_version == "42"
+        assert informer.get_if_synced("foo") is None
+        assert informer.get_if_synced("other") is other
+
+        informer._handle_event({"type": "MODIFIED", "object": live})
+        assert informer.get_if_synced("foo") is live
+        assert informer.list_if_synced() is not None
+
+    def test_observe_live_get_clears_immediately_when_watch_already_observed_rv(self):
+        informer = self._synced_informer(_obj("foo", "1"))
+        watched = _obj("foo", "2")
+        informer._handle_event({"type": "MODIFIED", "object": watched})
+
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+        informer.observe_live_get("foo", _obj("foo", "2"), read_seq)
+
+        assert informer.get_if_synced("foo") is watched
+        assert informer.list_if_synced() == [watched]
+
+    def test_observe_live_get_preserves_newer_concurrent_write(self):
+        informer = self._synced_informer(_obj("foo", "1"))
+        informer.track_external_write("foo")
+        read_seq = informer.write_sequence
+        # A second write lands after the live GET started.
+        informer.track_external_write("foo")
+
+        informer.observe_live_get("foo", _obj("foo", "2"), read_seq)
+        informer._handle_event({"type": "MODIFIED", "object": _obj("foo", "2")})
+
+        # Second write is still pending.
+        assert informer.get_if_synced("foo") is None
+
+    def test_observe_live_get_404_promotes_absent_external_write_to_deleted(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(other)
+        informer.track_external_write("gone")
+        assert informer.list_if_synced() is None
+
+        informer.observe_live_get("gone", None, informer.write_sequence)
+
+        assert informer.get_if_synced("gone") is None
+        assert informer.list_if_synced() == [other]
+
+    def test_observe_live_list_complete_vs_filtered_promotes_external_writes(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(_obj("foo", "1"), other)
+        informer._handle_event({"type": "MODIFIED", "object": _obj("foo", "2")})
+
+        informer.track_external_write("foo")
+        informer.track_external_write("absent")
+        read_seq = informer.write_sequence
+
+        # Filtered list promotes present items but does not assume absent items are deleted.
+        informer.observe_live_list([_obj("foo", "2")], read_seq, complete=False)
+        assert informer.get_if_synced("foo") == _obj("foo", "2")
+        assert informer.list_if_synced() is None
+
+        # A complete list proves absence, unblocking list_if_synced().
+        informer.observe_live_list([_obj("foo", "2"), other], read_seq, complete=True)
+        assert informer.list_if_synced() is not None
+
+    def test_observe_live_get_does_not_promote_unconfirmed_external_write(self):
+        old = {
+            "metadata": {"name": "foo", "resourceVersion": "1", "generation": 1},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Paused"}},
+        }
+        other = _obj("other", "1")
+        informer = self._synced_informer(old, other)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: (cr.get("status") or {}).get("observedGeneration", 0) >= 2
+            and ((cr.get("status") or {}).get("runtime") or {}).get("state") == "Resuming",
+        )
+        read_seq = informer.write_sequence
+
+        spec_only = {
+            "metadata": {"name": "foo", "resourceVersion": "2-spec", "generation": 2},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Paused"}},
+        }
+        informer._handle_event({"type": "MODIFIED", "object": spec_only})
+        assert informer.get_if_synced("foo") is None
+
+        # Live GET observing the intermediate spec-only CR must keep the confirm barrier.
+        informer.observe_live_get("foo", spec_only, read_seq)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+        assert informer.get_if_synced("other") is other
+
+        # Once a live GET observes a confirmed CR, promotion pins its resourceVersion.
+        confirmed = {
+            "metadata": {"name": "foo", "resourceVersion": "3-status", "generation": 2},
+            "status": {"observedGeneration": 2, "runtime": {"state": "Resuming"}},
+        }
+        informer.observe_live_get("foo", confirmed, read_seq)
+        assert informer.get_if_synced("foo") is None
+        assert informer._cache["foo"] == spec_only
+
+        informer._handle_event({"type": "MODIFIED", "object": confirmed})
+        assert informer.get_if_synced("foo") == confirmed
+        assert informer.list_if_synced() is not None
+
+    def test_observe_live_get_404_promotes_confirmed_external_write_to_deleted(self):
+        other = _obj("other", "1")
+        informer = self._synced_informer(other)
+        informer.track_external_write(
+            "gone",
+            confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+        )
+        assert informer.list_if_synced() is None
+
+        informer.observe_live_get("gone", None, informer.write_sequence)
+
+        assert informer.get_if_synced("gone") is None
+        assert informer.list_if_synced() == [other]
+
+    def test_observe_live_list_does_not_promote_unconfirmed_external_write(self):
+        old = {
+            "metadata": {"name": "foo", "resourceVersion": "1", "generation": 1},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Ready"}},
+        }
+        other = _obj("other", "1")
+        informer = self._synced_informer(old, other)
+
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: (cr.get("status") or {}).get("observedGeneration", 0) >= 2,
+        )
+        read_seq = informer.write_sequence
+
+        spec_only = {
+            "metadata": {"name": "foo", "resourceVersion": "2-spec", "generation": 2},
+            "status": {"observedGeneration": 1, "runtime": {"state": "Ready"}},
+        }
+        informer._handle_event({"type": "MODIFIED", "object": spec_only})
+
+        # Complete list carrying the unconfirmed spec-only CR must keep the confirm barrier.
+        informer.observe_live_list([spec_only, other], read_seq, complete=True)
+        assert informer.get_if_synced("foo") is None
+        assert informer.list_if_synced() is None
+
+        # A confirmed item promotes to its resourceVersion.
+        confirmed = {
+            "metadata": {"name": "foo", "resourceVersion": "3-status", "generation": 2},
+            "status": {"observedGeneration": 2, "runtime": {"state": "Pausing"}},
+        }
+        informer.observe_live_list([confirmed, other], read_seq, complete=True)
+        assert informer.get_if_synced("foo") is None
+        informer._handle_event({"type": "MODIFIED", "object": confirmed})
+        assert informer.get_if_synced("foo") == confirmed
+        assert informer.list_if_synced() is not None
+
+    @pytest.mark.parametrize("live_read", ["get", "list"])
+    def test_live_read_during_resync_preserves_confirmation_for_newer_snapshot(self, live_read):
+        publishing = {**_obj("foo", "2-publishing"), "state": "Publishing"}
+        paused = {**_obj("foo", "3-paused"), "state": "Paused"}
+
+        def list_fn():
+            # Both operations finish after the resync starts but before its snapshot.
+            informer.track_external_write(
+                "foo", confirm=lambda cr: cr["state"] in ("Publishing", "Paused")
+            )
+            if live_read == "get":
+                informer.observe_live_get("foo", publishing, informer.write_sequence)
+            else:
+                informer.observe_live_list([publishing], informer.write_sequence, complete=True)
+            return {"metadata": {"resourceVersion": "4"}, "items": [paused]}
+
+        informer = _make_informer(list_fn=list_fn)
+        assert informer._full_resync()
+        # WATCH starts at the LIST cursor and will never replay "2-publishing".
+        assert informer.get_if_synced("foo") is paused
+        assert informer.list_if_synced() == [paused]
+
+    def test_external_write_during_list_does_not_abort_resync(self):
+        list_started = threading.Event()
+        release_list = threading.Event()
+        snapshot = {
+            "metadata": {"resourceVersion": "50"},
+            "items": [
+                {"metadata": {"name": "foo", "resourceVersion": "2", "uid": "u1", "generation": 2}},
+                {"metadata": {"name": "bar", "resourceVersion": "1", "uid": "u2", "generation": 1}},
+            ],
+        }
+
+        def list_fn():
+            list_started.set()
+            assert release_list.wait(timeout=2)
+            return snapshot
+
+        informer = _make_informer(list_fn=list_fn)
+        result = []
+        thread = threading.Thread(target=lambda: result.append(informer._full_resync()))
+
+        thread.start()
+        assert list_started.wait(timeout=2)
+        informer.track_external_write(
+            "foo",
+            confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+        )
+        informer.track_external_write(
+            "bar",
+            confirm=lambda cr: cr["metadata"].get("generation", 0) >= 2,
+        )
+        release_list.set()
+        thread.join(timeout=2)
+
+        assert result == [True]
+        assert informer._invalidation_generation == 0
+        assert informer._has_synced is True
+        assert informer.get_if_synced("foo") == snapshot["items"][0]
+        assert informer.get_if_synced("bar") is None
+
+    def test_steady_external_writes_and_deletes_do_not_trigger_relist(self):
+        list_fn = MagicMock(return_value=_list_response("other"))
+        informer = WorkloadInformer(
+            list_fn=list_fn,
+            enable_watch=True,
+            resync_period_seconds=300,
+            watch_timeout_seconds=1,
+        )
+        streams = []
+        other_hits = []
+        fake_watch = MagicMock()
+
+        def stream(*args, **kwargs):
+            streams.append(kwargs["resource_version"])
+            step = len(streams)
+            name = f"fsb-{step}"
+            try:
+                informer.track_external_write(
+                    name,
+                    confirm=lambda cr, s=step: cr["metadata"].get("generation", 0) >= 1
+                    and cr["metadata"].get("uid") == f"uid-{s}",
+                )
+                other_hits.append(informer.get_if_synced("other") is not None)
+                yield {
+                    "type": "ADDED",
+                    "object": {
+                        "metadata": {
+                            "name": name,
+                            "resourceVersion": f"add-{step}",
+                            "uid": f"uid-{step}",
+                            "generation": 1,
+                        }
+                    },
+                }
+                informer.track_delete(name, None)
+                other_hits.append(informer.get_if_synced("other") is not None)
+                yield {
+                    "type": "DELETED",
+                    "object": {
+                        "metadata": {
+                            "name": name,
+                            "resourceVersion": f"del-{step}",
+                            "uid": f"uid-{step}",
+                            "generation": 1,
+                        }
+                    },
+                }
+            except Exception:
+                informer.stop()
+                raise
+            if step == 4:
+                informer.stop()
+
+        fake_watch.stream.side_effect = stream
+
+        with patch(
+            "opensandbox_server.services.k8s.informer.watch.Watch",
+            return_value=fake_watch,
+        ):
+            informer._run()
+
+        assert list_fn.call_count == 1
+        assert informer._invalidation_generation == 0
+        assert all(other_hits)
 
 
 class TestWorkloadInformerHandleEvent:
