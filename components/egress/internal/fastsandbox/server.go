@@ -95,6 +95,10 @@ type fastSandboxPolicyServer struct {
 	subjSandbox map[subject.Subject]string
 	// Mirror the registered fence under mu to reject pre-reads made stale by rebinds without nesting registry locks.
 	subjFence map[subject.Subject]subject.Fencing
+	// Each registration and abort advances only that subject's minimum
+	// export epoch. Other subjects keep accepting their in-flight exports.
+	checkpointEpoch  uint64
+	checkpointFences map[subject.Subject]checkpointFence
 	// Set once during attach, then read-only; nil outside experimental subject mode.
 	subjectDrain *fastSandboxSubjectDrain
 
@@ -171,6 +175,8 @@ func newFastSandboxPolicyServer(ctx context.Context, reg *subject.MemoryRegistry
 		subjAtt:          make(map[subject.Subject]actionhandler.NetworkAttachment),
 		subjSandbox:      make(map[subject.Subject]string),
 		subjFence:        make(map[subject.Subject]subject.Fencing),
+		checkpointEpoch:  1,
+		checkpointFences: make(map[subject.Subject]checkpointFence),
 		gatewayDNSRefs:   make(map[subject.Subject]netip.Addr),
 		dnsRedirectApply: iptables.ReplaceGatewayDNSRedirects,
 		mitmEntries:      make(map[subject.Subject]iptables.MitmRedirectEntry),
@@ -913,6 +919,7 @@ func (s *fastSandboxPolicyServer) detachSubjectMemoryStateLocked(subj subject.Su
 	delete(s.vaults, subj)
 	delete(s.policies, subj)
 	delete(s.subjFence, subj)
+	delete(s.checkpointFences, subj)
 	delete(s.pendingPolicies, subj)
 	delete(s.subjAtt, subj)
 	delete(s.subjSandbox, subj)
@@ -1189,6 +1196,10 @@ func (s *fastSandboxPolicyServer) sandboxIDForSubject(subj subject.Subject) stri
 // recordRegisteredFence publishes relay bookkeeping after registration succeeds.
 func (s *fastSandboxPolicyServer) recordRegisteredFence(subj subject.Subject, fence subject.Fencing) {
 	s.mu.Lock()
+	if s.subjFence[subj] != fence {
+		s.checkpointEpoch++
+		s.checkpointFences[subj] = checkpointFence{minEpoch: s.checkpointEpoch}
+	}
 	s.subjFence[subj] = fence
 	s.recordSubjectIntentLocked(subj, fence, false)
 	s.mu.Unlock()

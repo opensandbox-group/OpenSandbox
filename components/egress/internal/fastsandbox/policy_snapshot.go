@@ -66,6 +66,9 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// policyCommitMu → s.mu, see selectRelayPolicy).
 	regFence, registered := s.reg.Fence(subj)
 	if !registered {
+		if env.Snapshot.Checkpoint != nil {
+			return s.unregisteredExport(&s.policyFiles.subjectStateDir, subj, env.Snapshot)
+		}
 		log.Infof("policy export: subject %s not registered; no policy to carry, checkpoint proceeds without it", subj)
 		return http.StatusOK, nil
 	}
@@ -75,6 +78,10 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// but has not committed yet is either flushed before the snapshot (the
 	// copy carries its write) or blocked until phase 3.
 	unlockCommit := s.lockSubjectCommit(subj)
+	if err := s.checkExportSeal(&s.policyFiles.subjectStateDir, subj, fence, env.Snapshot); err != nil {
+		unlockCommit()
+		return exportSealStatus(err), err
+	}
 	snap, status, err := s.policyExportSourceImage(subj, fence, regFence, registered)
 	unlockCommit()
 	if err != nil {
@@ -106,6 +113,9 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	regFence, registered = s.reg.Fence(subj)
 	unlockCommit = s.lockSubjectCommit(subj)
 	defer unlockCommit()
+	if err := s.checkExportSeal(&s.policyFiles.subjectStateDir, subj, fence, env.Snapshot); err != nil {
+		return exportSealStatus(err), err
+	}
 	live, status, err := s.policyExportSourceImage(subj, fence, regFence, registered)
 	if err != nil {
 		return status, err
@@ -126,7 +136,7 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// Durable seal first (under lockSubjectCommit, outside s.mu): a restart
 	// before REMOVE_BINDING must reload the entry sealed, or relay writes
 	// would stale the taken bundle.
-	if err := s.policyFiles.seal(subj); err != nil {
+	if err := s.policyFiles.writeCheckpointSeal(subj, fence, env.Snapshot.Checkpoint); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("policy seal marker: %w", err)
 	}
 	s.mu.Lock()
@@ -278,6 +288,9 @@ func (s *fastSandboxPolicyServer) applyPolicyImport(env *actionhandler.Envelope)
 	s.mu.RUnlock()
 	if known && !registered {
 		return http.StatusConflict, fmt.Errorf("stale policy import (fence mismatch) for subject %s", subj)
+	}
+	if status, err := s.checkImportSeal(&pp.subjectStateDir, subj, fence); err != nil {
+		return status, err
 	}
 	if fs, fsErr := pp.storeFor(subj); fsErr == nil {
 		if cur, snapErr := fs.Snapshot(); snapErr == nil && cur.Exists() {

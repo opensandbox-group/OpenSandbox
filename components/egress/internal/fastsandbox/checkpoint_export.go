@@ -1,0 +1,261 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package fastsandbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/actionhandler"
+	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
+)
+
+// The marker path already identifies the subject and the state kind. A
+// checkpoint owns the seal even if the bundle contains no file of this kind.
+type checkpointSeal struct {
+	Fence      subject.Fencing                `json:"fence"`
+	Checkpoint actionhandler.CheckpointExport `json:"checkpoint"`
+}
+
+// If unlink succeeds but syncing the directory fails, the on-disk owner
+// is gone. Retain that exact proof until the same operation confirms removal.
+type checkpointFence struct {
+	minEpoch      uint64
+	vault, policy *checkpointSeal
+}
+
+var errSealConflict = errors.New("checkpoint seal belongs to another export")
+
+// A nil owner means an unsealed source or a legacy marker. Legacy markers
+// may only be released by the existing import or teardown paths.
+func (p *subjectStateDir) readSeal(subj subject.Subject) (owner *checkpointSeal, sealed bool, err error) {
+	path, err := p.markerFor(subj)
+	if err != nil {
+		return nil, false, err
+	}
+	data, err := readBoundedBundle(path, constants.MaxPolicyBodyBytes, errors.New("checkpoint seal too large"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if string(data) == "sealed" {
+		return nil, true, nil
+	}
+	var seal checkpointSeal
+	if json.Unmarshal(data, &seal) != nil || seal.Checkpoint.UID == "" || seal.Checkpoint.Epoch == 0 ||
+		seal.Checkpoint.HandlerInstanceID == "" || seal.Fence.RuntimeInstanceID == "" || seal.Fence.AttachmentID == "" {
+		return nil, true, errors.New("unrecognized checkpoint seal")
+	}
+	return &seal, true, nil
+}
+
+// An import transfers an incarnation. A replay on the original live source
+// must not release a later pause, even when the file revision is unchanged.
+func (s *fastSandboxPolicyServer) checkImportSeal(p *subjectStateDir, subj subject.Subject, fence subject.Fencing) (int, error) {
+	s.mu.RLock()
+	guard := s.checkpointFences[subj]
+	s.mu.RUnlock()
+	if guard.vault != nil || guard.policy != nil {
+		return http.StatusServiceUnavailable, errors.New("checkpoint abort is unconfirmed")
+	}
+	owner, _, err := p.readSeal(subj)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if owner != nil && owner.Fence == fence {
+		return http.StatusConflict, errSealConflict
+	}
+	return 0, nil
+}
+
+// Removing a live binding leaves the subject registered. Only an
+// unregistered subject with no local state can skip a negotiated export.
+// A later registration will have a strictly newer minimum epoch.
+func (s *fastSandboxPolicyServer) unregisteredExport(p *subjectStateDir, subj subject.Subject, t *actionhandler.SnapshotTransfer) (int, error) {
+	c := t.Checkpoint
+	unlock := s.lockSubjectCommit(subj)
+	defer unlock()
+	s.mu.RLock()
+	_, registered := s.subjFence[subj]
+	stale := registered || s.subjectRebindingLocked(subj) || c.HandlerInstanceID != s.instanceID || c.Epoch > s.checkpointEpoch
+	s.mu.RUnlock()
+	_, sealed, err := p.readSeal(subj)
+	if err != nil {
+		return http.StatusServiceUnavailable, err
+	}
+	if stale || sealed {
+		return http.StatusConflict, errSealConflict
+	}
+	path, err := p.pathFor(subj)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return http.StatusServiceUnavailable, errors.New("checkpoint export awaits subject registration")
+	}
+	if _, err := os.Lstat(t.Path); !errors.Is(err, os.ErrNotExist) {
+		return http.StatusConflict, errors.New("unregistered export requires an empty staging path")
+	}
+	return http.StatusOK, nil
+}
+
+func exportSealStatus(err error) int {
+	if errors.Is(err, errSealConflict) {
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
+}
+
+// Called under the subject commit lock on both sides of the unlocked bundle
+// copy. In particular, a timed-out export may still be copying when its abort
+// arrives. It must not re-seal the source after the abort was acknowledged.
+func (s *fastSandboxPolicyServer) checkExportSeal(p *subjectStateDir, subj subject.Subject, fence subject.Fencing, t *actionhandler.SnapshotTransfer) error {
+	if !t.Sealed() {
+		return nil
+	}
+	s.mu.RLock()
+	guard := s.checkpointFences[subj]
+	epoch := s.checkpointEpoch
+	s.mu.RUnlock()
+	if guard.vault != nil || guard.policy != nil {
+		return errSealConflict
+	}
+	if c := t.Checkpoint; c != nil && (c.HandlerInstanceID != s.instanceID || c.Epoch < guard.minEpoch || c.Epoch > epoch) {
+		return errSealConflict
+	}
+	owner, sealed, err := p.readSeal(subj)
+	if err != nil || !sealed {
+		return err
+	}
+	if owner == nil && t.Checkpoint == nil {
+		return nil
+	}
+	if owner == nil || t.Checkpoint == nil || owner.Fence != fence || owner.Checkpoint != *t.Checkpoint {
+		return errSealConflict
+	}
+	return nil
+}
+
+func (p *subjectStateDir) writeCheckpointSeal(subj subject.Subject, fence subject.Fencing, checkpoint *actionhandler.CheckpointExport) error {
+	if checkpoint == nil {
+		return p.seal(subj)
+	}
+	path, err := p.markerFor(subj)
+	if err != nil {
+		return err
+	}
+	file, err := policy.NewAtomicPolicyFile(path)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(checkpointSeal{Fence: fence, Checkpoint: *checkpoint})
+	if err != nil {
+		return err
+	}
+	if state, err := file.SaveRaw(data); err != nil || state != policy.FileCommitted {
+		return fmt.Errorf("checkpoint seal write unconfirmed (%v): %v", state, err)
+	}
+	return nil
+}
+
+func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envelope) (int, error) {
+	subj := subject.FromSandboxUID(env.Sandbox.UID)
+	fence := subject.FromRevision(env)
+	c := *env.Snapshot.Checkpoint
+	unlock := s.lockSubjectCommit(subj)
+	defer unlock()
+
+	vault := env.Operation == actionhandler.OperationVaultAbortExport
+	var dir *subjectStateDir
+	var sealed bool
+	s.mu.RLock()
+	current, registered := s.subjFence[subj]
+	guard := s.checkpointFences[subj]
+	epoch := s.checkpointEpoch
+	pending := &guard.policy
+	rebinding := s.subjectRebindingLocked(subj)
+	if vault && s.vaultFiles != nil {
+		pending = &guard.vault
+		dir = &s.vaultFiles.subjectStateDir
+		sealed = s.vaultSealedLocked(subj)
+	} else if !vault && s.policyFiles != nil {
+		dir = &s.policyFiles.subjectStateDir
+		sealed = s.policies[subj] != nil && s.policies[subj].sealed
+	}
+	s.mu.RUnlock()
+	if dir == nil || rebinding || s.vaultRecoveryActive() || s.policyRecoveryActive() {
+		return http.StatusServiceUnavailable, errors.New("checkpoint abort unavailable during recovery or without persistence")
+	}
+	if (registered && current != fence) || (c.HandlerInstanceID == s.instanceID && c.Epoch > epoch) {
+		return http.StatusConflict, errSealConflict
+	}
+
+	owner, exists, err := dir.readSeal(subj)
+	if err != nil {
+		return http.StatusServiceUnavailable, err
+	}
+	if !exists && *pending != nil {
+		owner = *pending
+	}
+	if (exists || sealed || owner != nil) && (owner == nil || owner.Fence != fence || owner.Checkpoint != c) {
+		return http.StatusConflict, errSealConflict
+	}
+	// Confirm absence even on retry after an uncertain unlink. No bundle
+	// path, revision change or new policy publication participates in abort.
+	path, err := dir.markerFor(subj)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+	file, err := dir.newFile(path)
+	if err != nil {
+		return http.StatusServiceUnavailable, err
+	}
+	if state, err := file.Restore(policy.NewFileSnapshot(path, nil, false)); err != nil || state != policy.FileCommitted {
+		if registered && owner != nil {
+			*pending = owner
+			s.mu.Lock()
+			s.checkpointFences[subj] = guard
+			s.mu.Unlock()
+		}
+		return http.StatusServiceUnavailable, errors.New("checkpoint seal removal unconfirmed")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if registered {
+		*pending = nil
+		if c.HandlerInstanceID == s.instanceID {
+			guard.minEpoch = max(guard.minEpoch, c.Epoch+1)
+			s.checkpointEpoch = max(s.checkpointEpoch, guard.minEpoch)
+		}
+		s.checkpointFences[subj] = guard
+	}
+	if vault {
+		if entry, ok := s.vaults[subj]; ok && entry.sealed {
+			entry.sealed = false
+			s.setSubjectVaultEntryLocked(subj, entry)
+		}
+	} else if entry := s.policies[subj]; entry != nil {
+		entry.sealed = false
+	}
+	return http.StatusOK, nil
+}

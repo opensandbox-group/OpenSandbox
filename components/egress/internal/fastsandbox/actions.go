@@ -76,6 +76,9 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 	if recovery || policyRecovery {
 		ready = false
 	}
+	s.mu.RLock()
+	epoch := s.checkpointEpoch
+	s.mu.RUnlock()
 	resp := actionhandler.StatusResponse{
 		APIVersion: constants.ActionsAPIVersion,
 		Ready:      ready,
@@ -88,11 +91,12 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 		// Capability signal for the Fastlet's policy transfer: without policy
 		// persistence there is no recorded policy to hand off, so the
 		// transfer degrades (skips) rather than failing the checkpoint.
-		PolicyTransfer:      s.policyFiles != nil,
-		PolicyRecovery:      policyRecovery,
-		DegradedPolicies:    s.degradedPolicyUIDs(),
-		DegradedVaults:      degraded,
-		TemplateStateExport: true,
+		PolicyTransfer:        s.policyFiles != nil,
+		PolicyRecovery:        policyRecovery,
+		DegradedPolicies:      s.degradedPolicyUIDs(),
+		DegradedVaults:        degraded,
+		TemplateStateExport:   true,
+		CheckpointExportEpoch: epoch,
 	}
 	if s.mitmGate != nil {
 		resp.MitmCaFingerprint = s.mitmGate.CAFingerprint()
@@ -143,6 +147,8 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actionhandler.Envelope) (int, error) {
 	var pol *policy.NetworkPolicy
 	switch env.Operation {
+	case actionhandler.OperationVaultAbortExport, actionhandler.OperationPolicyAbortExport:
+		return s.abortCheckpointExport(env)
 	case actionhandler.OperationVaultExport:
 		return s.applyVaultExport(env)
 	case actionhandler.OperationVaultImport:

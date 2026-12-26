@@ -176,3 +176,25 @@ func TestStatusResponseJSON(t *testing.T) {
 	assert.Contains(t, string(raw), `"mitmCaDown":true`)
 	assert.Contains(t, string(raw), `"mitmCaError":"pinned CA unavailable"`)
 }
+
+func TestCheckpointExportValidation(t *testing.T) {
+	env, err := ParseEnvelope([]byte(validEnvelopeJSON()))
+	require.NoError(t, err)
+	env.Binding = nil
+	c := &CheckpointExport{UID: "a", Epoch: 1, HandlerInstanceID: "egress-1"}
+	env.Operation = OperationVaultAbortExport
+	for _, invalid := range []*CheckpointExport{nil, {}, {UID: "a", Epoch: 1}, {UID: "a", HandlerInstanceID: "b"}, {Epoch: 1, HandlerInstanceID: "b"}} {
+		env.Snapshot = &SnapshotTransfer{Checkpoint: invalid}
+		require.Error(t, env.Validate())
+	}
+	env.Snapshot = &SnapshotTransfer{Checkpoint: c}
+	require.NoError(t, env.Validate())
+	env.Snapshot.Path = "/bundle/vault.json"
+	require.Error(t, env.Validate())
+	env.Operation = OperationVaultImport
+	require.Error(t, env.Validate())
+	env.Operation = OperationVaultExport
+	require.NoError(t, env.Validate())
+	env.Snapshot.Seal = new(bool)
+	require.Error(t, env.Validate())
+}

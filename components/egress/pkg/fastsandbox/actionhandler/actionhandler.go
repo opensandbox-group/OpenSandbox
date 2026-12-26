@@ -35,6 +35,7 @@ package actionhandler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"path/filepath"
@@ -59,8 +60,10 @@ const (
 	OperationVaultImport Operation = "VAULT_IMPORT"
 	// PolicyExport/Import carry the recorded policy across pause/resume
 	// with the same contract as the vault transfer.
-	OperationPolicyExport Operation = "POLICY_EXPORT"
-	OperationPolicyImport Operation = "POLICY_IMPORT"
+	OperationPolicyExport      Operation = "POLICY_EXPORT"
+	OperationPolicyImport      Operation = "POLICY_IMPORT"
+	OperationVaultAbortExport  Operation = "VAULT_ABORT_EXPORT"
+	OperationPolicyAbortExport Operation = "POLICY_ABORT_EXPORT"
 )
 
 // Lifecycle Hook names (v1). Unknown Hook names are rejected: the Handler
@@ -111,11 +114,20 @@ type Hook struct {
 	Sequence uint64 `json:"sequence"`
 }
 
+// CheckpointExport binds the seal to one checkpoint. Echo the epoch
+// and Handler instance from the same status probe for both state kinds.
+type CheckpointExport struct {
+	UID               string `json:"uid"`
+	Epoch             uint64 `json:"epoch"`
+	HandlerInstanceID string `json:"handlerInstanceId"`
+}
+
 // SnapshotTransfer names the driver-provided staging file for one subject's
 // state snapshot (vault / recorded policy): the export target, or the bundle
 // source at restore.
 type SnapshotTransfer struct {
-	Path string `json:"path"`
+	Path       string            `json:"path,omitempty"`
+	Checkpoint *CheckpointExport `json:"checkpoint,omitempty"`
 	// Seal selects the export semantics. Absent/nil = sealed (the
 	// checkpoint flow: the subject is locked out of the copied state until
 	// an import or teardown re-owns it). Seal=false = seal-free carry —
@@ -210,6 +222,21 @@ func (e *Envelope) Validate() error {
 	if e.Sandbox.UID == "" {
 		return fmt.Errorf("sandbox.uid is required")
 	}
+	if t := e.Snapshot; t != nil && t.Checkpoint != nil {
+		c := t.Checkpoint
+		if strings.TrimSpace(c.UID) == "" || c.Epoch == 0 || strings.TrimSpace(c.HandlerInstanceID) == "" {
+			return errors.New("incomplete snapshot checkpoint identity")
+		}
+		switch e.Operation {
+		case OperationVaultExport, OperationPolicyExport:
+			if !t.Sealed() {
+				return errors.New("template export cannot own a checkpoint seal")
+			}
+		case OperationVaultAbortExport, OperationPolicyAbortExport:
+		default:
+			return errors.New("unexpected snapshot checkpoint identity")
+		}
+	}
 	switch e.Operation {
 	case OperationSetBinding:
 		if e.Binding == nil {
@@ -231,6 +258,10 @@ func (e *Envelope) Validate() error {
 		case HookRuntimeReady, HookDataPlaneReady:
 		default:
 			return fmt.Errorf("unknown lifecycle hook %q", e.Hook.Name)
+		}
+	case OperationVaultAbortExport, OperationPolicyAbortExport:
+		if e.Snapshot == nil || e.Snapshot.Checkpoint == nil || e.Snapshot.Path != "" || e.Snapshot.Seal != nil {
+			return errors.New("abort requires only a snapshot checkpoint identity")
 		}
 	case OperationRemoveBinding:
 		// no payload required; terminal cleanup is identified by the sandbox ref
@@ -317,6 +348,8 @@ type StatusResponse struct {
 	// closed for them; a relay write heals).
 	PolicyRecovery   bool     `json:"policyRecovery,omitempty"`
 	DegradedPolicies []string `json:"degradedPolicies,omitempty"`
+	// Nonzero when the Handler supports checkpoint-owned seals and aborts.
+	CheckpointExportEpoch uint64 `json:"checkpointExportEpoch,omitempty"`
 	// TemplateStateExport reports that this Handler supports the
 	// seal-free template state carry (SnapshotTransfer.Seal=false exports
 	// keep the source live; imports land for the next registration).
