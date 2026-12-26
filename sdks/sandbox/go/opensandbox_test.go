@@ -934,6 +934,67 @@ func TestGetFileInfo(t *testing.T) {
 	}
 }
 
+func TestFileTransferPreservesAPIError(t *testing.T) {
+	serveError := func(t *testing.T, status int, code, message string) *Sandbox {
+		t.Helper()
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("read request body: %v", err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Request-ID", "req-transfer")
+			if status == http.StatusRequestedRangeNotSatisfiable {
+				w.Header().Set("Content-Range", "bytes */10")
+			}
+			w.WriteHeader(status)
+			if err := json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message}); err != nil {
+				t.Errorf("write error response: %v", err)
+			}
+		})
+		return &Sandbox{execd: client}
+	}
+	checkError := func(t *testing.T, err error, status int, code, message string) {
+		t.Helper()
+		var apiErr *APIError
+		require.ErrorAs(t, err, &apiErr)
+		require.Equal(t, status, apiErr.StatusCode)
+		require.Equal(t, ErrorResponse{Code: code, Message: message}, apiErr.Response)
+		require.Equal(t, "req-transfer", apiErr.RequestID)
+	}
+
+	t.Run("upload to directory", func(t *testing.T) {
+		const message = "error opening destination file /workspace. not a regular file"
+		sb := serveError(t, http.StatusBadRequest, "INVALID_FILE_METADATA", message)
+		err := sb.UploadFile(context.Background(), strings.NewReader("data"), UploadFileOptions{
+			Metadata: FileMetadata{Path: "/workspace"},
+		})
+		checkError(t, err, http.StatusBadRequest, "INVALID_FILE_METADATA", message)
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		const message = "file not found. open /missing: no such file or directory"
+		sb := serveError(t, http.StatusNotFound, "FILE_NOT_FOUND", message)
+		body, err := sb.DownloadFile(context.Background(), "/missing", "")
+		if body != nil {
+			require.NoError(t, body.Close())
+			t.Fatal("error response was returned as file content")
+		}
+		checkError(t, err, http.StatusNotFound, "FILE_NOT_FOUND", message)
+	})
+
+	t.Run("unsatisfiable range", func(t *testing.T) {
+		const message = "requested range not satisfiable: bytes=99-"
+		sb := serveError(t, http.StatusRequestedRangeNotSatisfiable, "UNKNOWN", message)
+		resp, err := sb.DownloadFileResponse(context.Background(), "/data", "bytes=99-")
+		if resp != nil {
+			require.NoError(t, resp.Body.Close())
+			t.Fatal("error response was returned as a download")
+		}
+		checkError(t, err, http.StatusRequestedRangeNotSatisfiable, "UNKNOWN", message)
+	})
+}
+
 func TestUploadFile(t *testing.T) {
 	tmpFile, err := os.CreateTemp("", "opensandbox-test-*")
 	require.NoError(t, err)
