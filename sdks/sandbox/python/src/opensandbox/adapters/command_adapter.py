@@ -233,6 +233,7 @@ class CommandsAdapter(Commands):
         execution = await self._run_command(command, opts, handlers)
         if not background:
             require_command_terminal(execution)
+            execution._command_output = "command"
         return execution
 
     async def _run_command(
@@ -401,6 +402,7 @@ class CommandsAdapter(Commands):
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
         require_command_terminal(execution)
+        execution._command_output = "session"
         return execution
 
     async def delete_session(self, session_id: str) -> None:
