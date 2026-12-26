@@ -29,6 +29,11 @@ SECURE_ACCESS_HEADER = "OpenSandbox-Secure-Access"
 EXECD_ACCESS_TOKEN_HEADER = "X-EXECD-ACCESS-TOKEN"
 INGRESS_ROUTE_HEADER = "OpenSandbox-Ingress-To"
 
+SHORT_SIGNED_TTL_SECONDS = 8
+SHORT_SIGNED_MIN_REMAINING_SECONDS = 3.0
+SHORT_SIGNED_MAX_MINT_ATTEMPTS = 3
+SHORT_SIGNED_EXPIRY_GRACE_SECONDS = 1.5
+
 
 def header_value(headers: dict[str, str] | None, name: str) -> str | None:
     if not headers:
@@ -65,8 +70,10 @@ def signed_route_token(endpoint: Any) -> str:
     if "://" in raw:
         raw = raw.split("://", 1)[1]
     if "/" in raw:
-        return raw.split("/", 1)[1]
-    return raw
+        route_path = raw.split("/", 1)[1].strip("/")
+        if route_path:
+            return route_path
+    return raw.rstrip("/")
 
 
 def _flip_first_char(value: str, primary: str, alternate: str) -> str:
@@ -75,22 +82,27 @@ def _flip_first_char(value: str, primary: str, alternate: str) -> str:
     return replacement + value[1:]
 
 
+def _tamper_signed_host_route(route_value: str, *, require_domain: bool = False) -> str:
+    if route_value.startswith("f2."):
+        parts = route_value.split(".")
+        assert len(parts) >= 7, f"unexpected f2 route scope: {route_value!r}"
+        parts[6] = _flip_first_char(parts[6], "A", "B")
+        return ".".join(parts)
+    label, sep, rest = route_value.partition(".")
+    if require_domain:
+        assert sep and rest, f"unexpected wildcard signed endpoint: {route_value!r}"
+    prefix, dash, sig = label.rpartition("-")
+    assert dash and sig, f"unexpected signed host route: {route_value!r}"
+    tampered_label = f"{prefix}-{_flip_first_char(sig, '0', '1')}"
+    return f"{tampered_label}{sep}{rest}" if sep else tampered_label
+
+
 def tamper_signed_endpoint(endpoint: Any) -> tuple[str, dict[str, str]]:
     """Return a (endpoint_str, headers) pair with a corrupted route signature."""
     base_headers = strip_headers(endpoint.headers, SECURE_ACCESS_HEADER)
     route_hdr = header_value(base_headers, INGRESS_ROUTE_HEADER)
     if route_hdr:
-        if route_hdr.startswith("f2."):
-            parts = route_hdr.split(".")
-            assert len(parts) == 7, f"unexpected f2 route scope: {route_hdr!r}"
-            parts[6] = _flip_first_char(parts[6], "A", "B")
-            tampered_route = ".".join(parts)
-        else:
-            label, sep, rest = route_hdr.partition(".")
-            prefix, dash, sig = label.rpartition("-")
-            assert dash and sig, f"unexpected signed host route: {route_hdr!r}"
-            tampered_label = f"{prefix}-{_flip_first_char(sig, '0', '1')}"
-            tampered_route = f"{tampered_label}{sep}{rest}" if sep else tampered_label
+        tampered_route = _tamper_signed_host_route(route_hdr)
         tampered_headers = strip_headers(base_headers, INGRESS_ROUTE_HEADER)
         tampered_headers[INGRESS_ROUTE_HEADER] = tampered_route
         return endpoint.endpoint, tampered_headers
@@ -101,7 +113,11 @@ def tamper_signed_endpoint(endpoint: Any) -> tuple[str, dict[str, str]]:
         scheme, raw = raw.split("://", 1)
         scheme_prefix = f"{scheme}://"
     host, slash, route_path = raw.partition("/")
-    assert slash and route_path, f"unexpected URI-mode signed endpoint: {endpoint.endpoint!r}"
+    route_path = route_path.strip("/")
+    if not route_path:
+        tampered_host = _tamper_signed_host_route(host, require_domain=True)
+        return f"{scheme_prefix}{tampered_host}", base_headers
+
     if route_path.startswith("f2."):
         scope, scope_slash, tail = route_path.partition("/")
         parts = scope.split(".")
@@ -257,17 +273,37 @@ def assert_secure_access_sync(
             sandbox.get_signed_endpoint(44772, int(time.time()) - 60)
         assert exc_info.value.status_code == 400
 
-        # Short-lived signed endpoint works before expiry and fails (401) after expiry
-        short_exp = int(time.time()) + 3
-        short_ep = sandbox.get_signed_endpoint(44772, short_exp)
-        short_url = endpoint_url(short_ep.endpoint, "/ping", protocol)
-        short_headers = dict(short_ep.headers or {})
-        if time.time() < short_exp:
-            before_exp = client.get(short_url, headers=short_headers)
+        # Short-lived signed endpoint works before expiry and fails (401) after expiry.
+        # Re-mint if request queueing/retries consume the headroom before the 200 probe.
+        short_exp: int | None = None
+        short_url = ""
+        short_headers: dict[str, str] = {}
+        for attempt in range(SHORT_SIGNED_MAX_MINT_ATTEMPTS):
+            has_more = attempt + 1 < SHORT_SIGNED_MAX_MINT_ATTEMPTS
+            candidate_exp = int(time.time()) + SHORT_SIGNED_TTL_SECONDS
+            try:
+                short_ep = sandbox.get_signed_endpoint(44772, candidate_exp)
+            except SandboxApiException as exc:
+                if exc.status_code == 400 and time.time() >= candidate_exp - 1 and has_more:
+                    continue
+                raise
+            if candidate_exp - time.time() < SHORT_SIGNED_MIN_REMAINING_SECONDS and has_more:
+                continue
+            candidate_url = endpoint_url(short_ep.endpoint, "/ping", protocol)
+            candidate_headers = dict(short_ep.headers or {})
+            before_exp = client.get(candidate_url, headers=candidate_headers)
+            if before_exp.status_code == 200:
+                short_exp = candidate_exp
+                short_url = candidate_url
+                short_headers = candidate_headers
+                break
+            if before_exp.status_code == 401 and time.time() >= candidate_exp - 1 and has_more:
+                continue
             assert before_exp.status_code == 200, (
                 f"short-lived signed endpoint failed before expiry: HTTP {before_exp.status_code}"
             )
-        sleep_for = short_exp + 1.5 - time.time()
+        assert short_exp is not None, "failed to probe short-lived signed endpoint before expiry"
+        sleep_for = short_exp + SHORT_SIGNED_EXPIRY_GRACE_SECONDS - time.time()
         if sleep_for > 0:
             time.sleep(sleep_for)
         after_exp = client.get(short_url, headers=short_headers)
@@ -369,16 +405,35 @@ async def assert_secure_access_async(
             await sandbox.get_signed_endpoint(44772, int(time.time()) - 60)
         assert exc_info.value.status_code == 400
 
-        short_exp = int(time.time()) + 3
-        short_ep = await sandbox.get_signed_endpoint(44772, short_exp)
-        short_url = endpoint_url(short_ep.endpoint, "/ping", protocol)
-        short_headers = dict(short_ep.headers or {})
-        if time.time() < short_exp:
-            before_exp = await client.get(short_url, headers=short_headers)
+        short_exp: int | None = None
+        short_url = ""
+        short_headers: dict[str, str] = {}
+        for attempt in range(SHORT_SIGNED_MAX_MINT_ATTEMPTS):
+            has_more = attempt + 1 < SHORT_SIGNED_MAX_MINT_ATTEMPTS
+            candidate_exp = int(time.time()) + SHORT_SIGNED_TTL_SECONDS
+            try:
+                short_ep = await sandbox.get_signed_endpoint(44772, candidate_exp)
+            except SandboxApiException as exc:
+                if exc.status_code == 400 and time.time() >= candidate_exp - 1 and has_more:
+                    continue
+                raise
+            if candidate_exp - time.time() < SHORT_SIGNED_MIN_REMAINING_SECONDS and has_more:
+                continue
+            candidate_url = endpoint_url(short_ep.endpoint, "/ping", protocol)
+            candidate_headers = dict(short_ep.headers or {})
+            before_exp = await client.get(candidate_url, headers=candidate_headers)
+            if before_exp.status_code == 200:
+                short_exp = candidate_exp
+                short_url = candidate_url
+                short_headers = candidate_headers
+                break
+            if before_exp.status_code == 401 and time.time() >= candidate_exp - 1 and has_more:
+                continue
             assert before_exp.status_code == 200, (
                 f"short-lived signed endpoint failed before expiry: HTTP {before_exp.status_code}"
             )
-        sleep_for = short_exp + 1.5 - time.time()
+        assert short_exp is not None, "failed to probe short-lived signed endpoint before expiry"
+        sleep_for = short_exp + SHORT_SIGNED_EXPIRY_GRACE_SECONDS - time.time()
         if sleep_for > 0:
             await asyncio.sleep(sleep_for)
         after_exp = await client.get(short_url, headers=short_headers)
