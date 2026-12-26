@@ -32,6 +32,7 @@ import (
 type checkpointSeal struct {
 	Fence      subject.Fencing                `json:"fence"`
 	Checkpoint actionhandler.CheckpointExport `json:"checkpoint"`
+	Fileless   bool                           `json:"fileless,omitempty"`
 }
 
 // If unlink succeeds but syncing the directory fails, the on-disk owner
@@ -66,6 +67,54 @@ func (p *subjectStateDir) readSeal(subj subject.Subject) (owner *checkpointSeal,
 		return nil, nil, errors.New("unrecognized checkpoint seal")
 	}
 	return &seal, data, nil
+}
+
+// A live binding removal purges Policy, so it must wait for cancellation
+// just like a relay write. A new attachment can retire an empty export:
+// Fastlet has no bundle file for that kind and will never send IMPORT.
+// The subject commit lock spans this check and registration.
+func (s *fastSandboxPolicyServer) checkBindingSeals(subj subject.Subject, fence subject.Fencing, removal bool) error {
+	s.mu.RLock()
+	pp, vp := s.policyFiles, s.vaultFiles
+	guard := s.checkpointFences[subj]
+	s.mu.RUnlock()
+	if guard.policy != nil || guard.vault != nil {
+		return errors.New("checkpoint abort is unconfirmed")
+	}
+	if pp != nil {
+		if err := pp.checkBindingSeal(subj, fence, removal, s.requirePolicyRecoveryLocked); err != nil {
+			return err
+		}
+	}
+	if vp != nil {
+		return vp.checkBindingSeal(subj, fence, false, s.requireVaultRecoveryLocked)
+	}
+	return nil
+}
+
+func (p *subjectStateDir) checkBindingSeal(subj subject.Subject, fence subject.Fencing, purge bool, requireRecovery func(string)) error {
+	owner, marker, err := p.readSeal(subj)
+	if err != nil && !purge {
+		// Nothing is released here, so registration keeps its own handling of
+		// unreadable storage: enforcement installs and the state degrades.
+		return nil
+	}
+	if err != nil || owner == nil {
+		return err
+	}
+	if owner.Fileless && owner.Fence != fence {
+		path, err := p.pathFor(subj)
+		if err == nil {
+			_, err = os.Lstat(path)
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return p.unsealForImport(subj, marker, requireRecovery)
+		}
+	}
+	if purge {
+		return errSealConflict
+	}
+	return nil
 }
 
 // An import transfers an incarnation. A replay on the original live source
@@ -159,11 +208,11 @@ func (s *fastSandboxPolicyServer) checkExportSeal(p *subjectStateDir, subj subje
 	return nil
 }
 
-func (p *subjectStateDir) writeCheckpointSeal(subj subject.Subject, fence subject.Fencing, checkpoint *actionhandler.CheckpointExport) error {
+func (p *subjectStateDir) writeCheckpointSeal(subj subject.Subject, fence subject.Fencing, checkpoint *actionhandler.CheckpointExport, fileless bool) error {
 	if checkpoint == nil {
 		return p.seal(subj)
 	}
-	data, err := json.Marshal(checkpointSeal{Fence: fence, Checkpoint: *checkpoint})
+	data, err := json.Marshal(checkpointSeal{Fence: fence, Checkpoint: *checkpoint, Fileless: fileless})
 	if err != nil {
 		return err
 	}

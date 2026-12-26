@@ -146,7 +146,7 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	// Durable seal first (under lockSubjectCommit, outside s.mu): a restart
 	// before REMOVE_BINDING must reload the entry sealed, or relay writes
 	// would stale the taken bundle.
-	if err := s.vaultFiles.writeCheckpointSeal(subj, fence, env.Snapshot.Checkpoint); err != nil {
+	if err := s.vaultFiles.writeCheckpointSeal(subj, fence, env.Snapshot.Checkpoint, !snap.Exists()); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault seal marker: %w", err)
 	}
 	var lazyProbe lazyVaultDiskProbe

@@ -136,7 +136,7 @@ func (s *fastSandboxPolicyServer) applyPolicyExport(env *actionhandler.Envelope)
 	// Durable seal first (under lockSubjectCommit, outside s.mu): a restart
 	// before REMOVE_BINDING must reload the entry sealed, or relay writes
 	// would stale the taken bundle.
-	if err := s.policyFiles.writeCheckpointSeal(subj, fence, env.Snapshot.Checkpoint); err != nil {
+	if err := s.policyFiles.writeCheckpointSeal(subj, fence, env.Snapshot.Checkpoint, !snap.Exists()); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("policy seal marker: %w", err)
 	}
 	s.mu.Lock()

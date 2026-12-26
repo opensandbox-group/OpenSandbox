@@ -190,11 +190,11 @@ func TestCheckpointExportEpochIsSubjectLocal(t *testing.T) {
 func TestCheckpointExportImportRestoresPolicyOwner(t *testing.T) {
 	s, reg, nft := fastSandboxTestServer(t)
 	mutationPersistence(t, s)
-	// A restart can recover a file-less seal before a new attachment imports.
+	// A missing state file does not prove that the earlier export was empty.
 	subj := subject.FromSandboxUID(testUID)
 	previous := subject.Fencing{RuntimeInstanceID: snapshotResumeR, AttachmentID: snapshotResumeA}
 	c := actionhandler.CheckpointExport{UID: "pause", Epoch: 1, HandlerInstanceID: "previous"}
-	require.NoError(t, s.policyFiles.writeCheckpointSeal(subj, previous, &c))
+	require.NoError(t, s.policyFiles.writeCheckpointSeal(subj, previous, &c, false))
 	marker, err := s.policyFiles.markerFor(subj)
 	require.NoError(t, err)
 	before, err := os.ReadFile(marker)
@@ -266,5 +266,66 @@ func TestCheckpointExportImportRequiresConfirmedRemoval(t *testing.T) {
 			require.Equal(t, 200, doAction(t, next, request).Code)
 			require.NoFileExists(t, marker)
 		})
+	}
+}
+
+func TestCheckpointExportLiveRemovalKeepsSeal(t *testing.T) {
+	s, reg, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	path := filepath.Join(t.TempDir(), "policy.json")
+	c := actionhandler.CheckpointExport{UID: "pause", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+	checkpointAction(t, s, "POLICY_EXPORT", path, c, 200)
+	source := filepath.Join(s.policyFiles.dir, testUID+".json")
+	before, err := os.ReadFile(source + ".sealed")
+	require.NoError(t, err)
+	remove := bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, nil)
+	require.Equal(t, 409, doAction(t, s, remove).Code)
+	require.Equal(t, 409, doPolicy(t, s, "GET", testUID, "", "").Code)
+	after, err := os.ReadFile(source + ".sealed")
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.FileExists(t, source)
+
+	restarted, _, _ := fastSandboxTestServer(t)
+	restarted.SetPolicyFiles(s.policyFiles)
+	require.Equal(t, 409, doAction(t, restarted, remove).Code)
+	other := c
+	other.UID = "other"
+	checkpointAction(t, restarted, "POLICY_ABORT_EXPORT", "", other, 409)
+	checkpointAction(t, restarted, "POLICY_ABORT_EXPORT", "", c, 200)
+	require.Equal(t, 200, doAction(t, restarted, remove).Code)
+	require.NoFileExists(t, source)
+}
+
+func TestCheckpointExportFilelessRestart(t *testing.T) {
+	s, reg, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, nil)).Code)
+	c := actionhandler.CheckpointExport{UID: "pause", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+	for _, kind := range []string{"VAULT", "POLICY"} {
+		path := filepath.Join(t.TempDir(), "missing.json")
+		checkpointAction(t, s, kind+"_EXPORT", path, c, 200)
+		require.NoFileExists(t, path)
+	}
+	// Same-attachment replay still protects both kinds until the source retires.
+	same, _, _ := fastSandboxTestServer(t)
+	same.SetPolicyFiles(s.policyFiles)
+	same.SetVaultFiles(s.vaultFiles)
+	require.Equal(t, 200, doAction(t, same, bindBody(t, testUID, testIP, testFenceR, testFenceA, 3, vaultAllowPolicy())).Code)
+	require.Equal(t, 409, doPolicy(t, same, "GET", testUID, "", "").Code)
+	require.Equal(t, 409, doVault(t, same, "GET", testUID, "", "").Code)
+	// A lost terminal REMOVE and a restart leave no live registration. With
+	// no bundle for either kind the successor receives no IMPORT.
+	next, _, _ := fastSandboxTestServer(t)
+	next.SetPolicyFiles(s.policyFiles)
+	next.SetVaultFiles(s.vaultFiles)
+	require.Equal(t, 200, doAction(t, next, bindBody(t, testUID, testIP, snapshotResumeR, snapshotResumeA, 1, vaultAllowPolicy())).Code)
+	require.Equal(t, 200, doPolicy(t, next, "GET", testUID, "", "").Code)
+	require.Equal(t, 404, doVault(t, next, "GET", testUID, "", "").Code)
+	require.Equal(t, 201, doVault(t, next, "POST", testUID, vaultCredential(), "").Code)
+	for _, dir := range []string{next.policyFiles.dir, next.vaultFiles.dir} {
+		require.NoFileExists(t, filepath.Join(dir, testUID+".json.sealed"))
 	}
 }

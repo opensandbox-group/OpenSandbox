@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"net/http"
@@ -365,6 +366,14 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		}
 		if err := s.reg.UnsetPolicy(subj); err != nil {
 			return http.StatusInternalServerError, err
+		}
+	}
+	if !registered || env.Binding.IsRemoval() {
+		if err := s.checkBindingSeals(subj, fence, env.Binding.IsRemoval()); err != nil {
+			if errors.Is(err, errSealConflict) {
+				return http.StatusConflict, err
+			}
+			return http.StatusServiceUnavailable, err
 		}
 	}
 	if !env.Binding.IsRemoval() {
