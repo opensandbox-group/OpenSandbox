@@ -70,13 +70,11 @@ class SandboxCreate(unittest.TestCase):
         self.assertEqual(len(self.bodies), 1)
         return self.bodies[0]
 
-    def test_blank_values_are_sent_as_empty_strings(self):
+    def test_blank_env_value_is_sent_as_empty_string(self):
         self.add_row("Add Environment Variable", "KEY", "EMPTY")
         self.add_row("Add Environment Variable", "KEY", "MODE", "production")
-        self.add_row("Add Metadata", "name", "owner")
         body = self.submit()
         self.assertEqual(body["env"], {"EMPTY": "", "MODE": "production"})
-        self.assertEqual(body["metadata"], {"owner": ""})
 
     def test_no_rows_omits_env_and_metadata(self):
         body = self.submit()

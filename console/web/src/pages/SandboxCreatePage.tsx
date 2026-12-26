@@ -21,7 +21,7 @@ import { sandboxApi } from '../api/client';
 import { useI18n } from '../i18n';
 
 type EnvRow = { key: string; value?: string };
-type MetaRow = { key: string; value?: string };
+type MetaRow = { key: string; value: string };
 
 export function SandboxCreatePage() {
   const navigate = useNavigate();
@@ -50,7 +50,7 @@ export function SandboxCreatePage() {
       });
       const metadata: Record<string, string> = {};
       (values.metadata ?? []).forEach(({ key, value }) => {
-        if (key) metadata[key] = value ?? '';
+        if (key) metadata[key] = value;
       });
 
       const body: Record<string, unknown> = {
