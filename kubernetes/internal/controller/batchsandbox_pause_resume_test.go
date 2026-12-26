@@ -350,6 +350,123 @@ func TestDispatchPauseResume_Case2_PauseFalse(t *testing.T) {
 	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhaseResuming, updated.Status.Phase)
 }
 
+func TestDispatchPauseResume_PauseFalseOnLiveSandboxDoesNotResume(t *testing.T) {
+	// spec.pause stays false after a resume, so any later generation bump (the
+	// resume's own template rewrite, or renew-expiration updating expireTime)
+	// leaves gen > pauseObservedGen with pause=false. A sandbox that is not
+	// paused has nothing to resume.
+	for _, phase := range []sandboxv1alpha1.BatchSandboxPhase{
+		sandboxv1alpha1.BatchSandboxPhaseSucceed,
+		sandboxv1alpha1.BatchSandboxPhasePending,
+	} {
+		t.Run(string(phase), func(t *testing.T) {
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "test-bs",
+					Namespace:  "default",
+					Generation: 5,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Pause:    ptr.To(false),
+					Replicas: ptr.To(int32(1)),
+					Template: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "main", Image: "img"}},
+						},
+					},
+				},
+				Status: sandboxv1alpha1.BatchSandboxStatus{
+					PauseObservedGeneration: 4,
+					Phase:                   phase,
+				},
+			}
+			r := newTestReconciler(bs)
+			result, handled, err := r.dispatchPauseResume(context.Background(), bs)
+			require.NoError(t, err)
+			assert.False(t, handled, "a live sandbox must continue through the normal flow")
+			assert.Equal(t, ctrl.Result{}, result)
+
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-bs"}, updated))
+			assert.Equal(t, phase, updated.Status.Phase)
+		})
+	}
+}
+
+func TestReconcile_RenewAfterResumeKeepsLiveSandboxRunning(t *testing.T) {
+	// A resumed sandbox whose generation moves again while its Pod is briefly
+	// unready (the -pause snapshot is already deleted) must not be sent back
+	// through Resuming and rolled back to Paused with SnapshotNotFound.
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "test-bs",
+			Namespace:  "default",
+			Generation: 5,
+			UID:        "test-uid",
+		},
+		Spec: sandboxv1alpha1.BatchSandboxSpec{
+			Pause:    ptr.To(false),
+			Replicas: ptr.To(int32(1)),
+			Template: &corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "main", Image: "registry/test-bs-main:snap-gen1"}},
+				},
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{
+			PauseObservedGeneration: 4,
+			Phase:                   sandboxv1alpha1.BatchSandboxPhaseSucceed,
+		},
+	}
+	unreadyPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-bs-0",
+			Namespace: "default",
+			Labels: map[string]string{
+				labelBatchSandboxNameKey:     "test-bs",
+				labelBatchSandboxPodIndexKey: "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       "test-bs",
+				UID:        "test-uid",
+				Controller: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "main", Image: "registry/test-bs-main:snap-gen1"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+			},
+		},
+	}
+	r := newTestReconciler(bs, unreadyPod)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "test-bs"}}
+
+	for i := 0; i < 2; i++ {
+		_, err := r.Reconcile(context.Background(), req)
+		require.NoError(t, err)
+
+		updated := &sandboxv1alpha1.BatchSandbox{}
+		require.NoError(t, r.Get(context.Background(), req.NamespacedName, updated))
+		assert.NotEqual(t, sandboxv1alpha1.BatchSandboxPhaseResuming, updated.Status.Phase, "reconcile %d", i)
+		assert.NotEqual(t, sandboxv1alpha1.BatchSandboxPhasePaused, updated.Status.Phase, "reconcile %d", i)
+		for _, cond := range updated.Status.Conditions {
+			if cond.Type == sandboxv1alpha1.BatchSandboxConditionResumeFailed {
+				assert.NotEqual(t, sandboxv1alpha1.ConditionTrue, cond.Status, "reconcile %d", i)
+			}
+		}
+	}
+
+	updated := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(context.Background(), req.NamespacedName, updated))
+	assert.Equal(t, int64(5), updated.Status.PauseObservedGeneration)
+}
+
 func TestDispatchPauseResume_Case3_PauseNil_ACKOnly(t *testing.T) {
 	// gen > pauseObservedGen, pause=nil → no dedicated ACK API call, continue normal flow (handled=false).
 	// The ACK is deferred to persistRuntimeView in the main reconcile loop.
@@ -4282,6 +4399,62 @@ func TestBuildRuntimeView_ImagePullProgressOnlyMovesUp(t *testing.T) {
 				Status:     *view.status,
 			}, []*corev1.Pod{pod})
 			assert.Equal(t, view.status.Conditions, again.status.Conditions)
+		})
+	}
+}
+
+func TestBatchSandboxResume_PreservesExcludedEgressSidecarImage(t *testing.T) {
+	ctx := context.Background()
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pooled=%t", pooled), func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
+			bs.Spec.Pause = ptr.To(true)
+			bs.Spec.Replicas = ptr.To(int32(1))
+			bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePausing
+			bs.Status.PauseObservedGeneration = bs.Generation
+			egress := corev1.Container{
+				Name:  "egress",
+				Image: "registry.internal/egress@sha256:" + strings.Repeat("b", 64),
+				Env:   []corev1.EnvVar{{Name: "OPENSANDBOX_EGRESS_MODE", Value: "dns+nft"}},
+			}
+			bs.Spec.Template.Spec.Containers[1] = egress
+			pod.Spec.Containers = bs.Spec.Template.Spec.Containers
+			snapshot.Name = internalPauseSnapshotName(bs.Name)
+			snapshot.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       bs.Name,
+				UID:        bs.UID,
+				Controller: ptr.To(true),
+			}}
+			pod.OwnerReferences = snapshot.OwnerReferences
+			if pooled {
+				useSnapshotPool(bs, pod)
+			}
+
+			digest := "sha256:" + strings.Repeat("a", 64)
+			commitFilteredSnapshot(t, bs, pod, snapshot, digest)
+			r := newTestReconciler(bs, pod, snapshot)
+			require.NoError(t, r.completePause(ctx, bs))
+
+			key := client.ObjectKeyFromObject(bs)
+			resuming := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, key, resuming))
+			resuming.Spec.Pause = ptr.To(false)
+			require.NoError(t, r.Update(ctx, resuming))
+			_, err := r.handleResume(ctx, resuming)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, resuming))
+			_, err = r.continueResume(ctx, resuming)
+			require.NoError(t, err)
+
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, key, updated))
+			assert.Empty(t, updated.Spec.PoolRef)
+			require.NotNil(t, updated.Spec.Template)
+			require.Len(t, updated.Spec.Template.Spec.Containers, 2)
+			assert.Equal(t, "registry.internal/snapshots/workload-sandbox@"+digest, updated.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, egress, updated.Spec.Template.Spec.Containers[1])
 		})
 	}
 }

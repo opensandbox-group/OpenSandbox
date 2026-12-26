@@ -20,11 +20,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
@@ -597,16 +599,42 @@ func (c *IsolatedSessionController) ListDirectory() {
 		depth = parsedDepth
 	}
 
+	// Only a directory is listed, as on GET /directories/list.
+	info, err := mv.Stat(path)
+	if err != nil {
+		c.respondListError(path, err)
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		c.respondListError(path, isolation.ErrSymlinkDenied)
+		return
+	}
+	if !info.IsDir() {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a directory: %s", path))
+		return
+	}
+
 	entries, err := c.listIsolatedDir(mv, path, depth)
 	if err != nil {
-		if os.IsNotExist(err) {
-			c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
-		} else {
-			c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
-		}
+		c.respondListError(path, err)
 		return
 	}
 	c.RespondSuccess(entries)
+}
+
+// respondListError answers a failure to list path the way GET
+// /directories/list does. A path below a file does not exist.
+func (c *IsolatedSessionController) respondListError(path string, err error) {
+	switch {
+	case errors.Is(err, isolation.ErrSymlinkDenied):
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is a symbolic link, refusing to traverse: %s", path))
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		c.RespondError(http.StatusNotFound, model.ErrorCodeFileNotFound, err.Error())
+	default:
+		c.RespondError(http.StatusInternalServerError, model.ErrorCodeRuntimeError, err.Error())
+	}
 }
 
 func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxDepth int) ([]model.FileInfo, error) {
@@ -644,20 +672,12 @@ func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxD
 }
 
 func buildIsolatedFileInfo(path string, info os.FileInfo) model.FileInfo {
-	ft := "file"
-	mode := info.Mode()
-	if mode&os.ModeSymlink != 0 {
-		ft = "symlink"
-	} else if info.IsDir() {
-		ft = "directory"
-	}
-
-	modeStr := strconv.FormatInt(int64(mode.Perm()), 8)
+	modeStr := strconv.FormatInt(int64(info.Mode().Perm()), 8)
 	modeInt, _ := strconv.Atoi(modeStr)
 
 	return model.FileInfo{
 		Path:       path,
-		Type:       ft,
+		Type:       fileType(info),
 		Size:       info.Size(),
 		ModifiedAt: info.ModTime(),
 		Permission: model.Permission{

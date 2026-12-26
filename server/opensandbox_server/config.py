@@ -475,12 +475,18 @@ class SecureAccessConfig(BaseModel):
         return self
 
     def get_active_secret_bytes(self) -> bytes:
+        secret = self.get_secret_bytes(self.active_key)
+        if secret is None:
+            raise RuntimeError(
+                f"active_key {self.active_key!r} not in keys list"
+            )
+        return secret
+
+    def get_secret_bytes(self, key_id: str) -> Optional[bytes]:
         for k in self.keys:
-            if k.key_id == self.active_key:
+            if k.key_id == key_id:
                 return k.get_secret_bytes()
-        raise RuntimeError(
-            f"active_key {self.active_key!r} not in keys list"
-        )
+        return None
 
 
 class GatewayRouteModeConfig(BaseModel):
@@ -932,6 +938,15 @@ class KubernetesRuntimeConfig(BaseModel):
         description=(
             "Secret entry holding the CA certificate when "
             "kubernetes.template_mitm_ca_secret is set."
+        ),
+    )
+    template_pci_enabled: bool = Field(
+        default=False,
+        description=(
+            "When true, stamp metadata.annotations['sandbox.fast.io/pci-enabled'] = 'true' "
+            "on server-created SandboxTemplate CRs (OverlayBD/OCI and Native) to opt into "
+            "VirtIO-PCI builds for OSEP-0037 volumes. Default false preserves existing "
+            "MMIO behavior."
         ),
     )
     egress_signing_key_secrets: list[str] = Field(

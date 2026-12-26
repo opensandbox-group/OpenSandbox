@@ -97,6 +97,11 @@ def emit(value):
     print(json.dumps(value, separators=(",", ":")), flush=True)
 
 
+def maxrss_kib(usage):
+    # Darwin reports ru_maxrss in bytes. Linux already reports KiB.
+    return usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+
+
 class CountMap(dict):
     visits = 0
 
@@ -263,7 +268,7 @@ def ipc_child():
             elif op == "metrics":
                 usage = resource.getrusage(resource.RUSAGE_SELF)
                 emit({"cpu_ns": int((usage.ru_utime+usage.ru_stime)*1e9),
-                      "maxrss_kib": usage.ru_maxrss, "drops": fault["drops"], "blocks": fault["blocks"]})
+                      "maxrss_kib": maxrss_kib(usage), "drops": fault["drops"], "blocks": fault["blocks"]})
             else:
                 raise ValueError("invalid benchmark control")
     finally:
@@ -322,7 +327,7 @@ def main():
                             emit({"kind": "reader", "subjects": n, "bindings": bindings,
                                   "repeat": repeat, "changing": changing, **result})
                 emit({"kind": "usage", "subjects": n, "bindings": bindings,
-                      "maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                      "maxrss_kib": maxrss_kib(resource.getrusage(resource.RUSAGE_SELF)),
                       "load": os.getloadavg()})
         finally:
             owner.close()

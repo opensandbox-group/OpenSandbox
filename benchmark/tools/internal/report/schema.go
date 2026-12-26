@@ -74,6 +74,7 @@ type NodeInfo struct {
 	StateRootFS       string `json:"stateroot_fs,omitempty"`
 	ReflinkSupported  bool   `json:"reflink_supported"`
 	SpillDirAvailable bool   `json:"spill_dir_available"`
+	PodPidsMax        string `json:"pod_pids_max,omitempty"`
 }
 
 type ErrorSample struct {

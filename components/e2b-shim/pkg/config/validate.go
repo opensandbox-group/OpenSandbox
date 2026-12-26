@@ -225,6 +225,7 @@ func (c *Config) validateTemplates() error {
 			{"native_template_id", t.NativeTemplateID},
 			{"revision", t.Revision},
 			{"expected_envd_version", t.ExpectedEnvdVersion},
+			{"default_user", t.DefaultUser},
 		} {
 			if f.v == "" {
 				errs = append(errs, fmt.Errorf("%s.%s: must not be empty", at, f.name))

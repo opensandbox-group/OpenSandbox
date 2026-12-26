@@ -385,12 +385,14 @@ class SandboxModelConverter:
         network_policy: NetworkPolicy | None,
         extensions: dict[str, str] | None,
         idle_policy: IdlePolicy | None = None,
+        env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
+        secure_access: bool = False,
     ) -> CreateSandboxRequest:
-        """Convert template-mode parameters to API CreateSandboxRequest.
-
-        Template mode fixes the workload shape on the server; the exception
-        is ``lifecycle.idlePolicy`` (OSEP-0024, control-plane state).
-        """
+        """Convert template-mode parameters; the server validates runtime-init capability."""
+        from opensandbox.api.lifecycle.models.create_sandbox_request_env import (
+            CreateSandboxRequestEnv,
+        )
         from opensandbox.api.lifecycle.models.create_sandbox_request_extensions import (
             CreateSandboxRequestExtensions,
         )
@@ -413,8 +415,15 @@ class SandboxModelConverter:
                 {"idlePolicy": idle_policy.model_dump(by_alias=True, exclude_none=True)}
             )
 
+        api_volumes = UNSET
+        if volumes is not None and len(volumes) > 0:
+            api_volumes = [
+                SandboxModelConverter.to_api_volume(v) for v in volumes
+            ]
+
         request = CreateSandboxRequest(
             template_id=template_id,
+            env=CreateSandboxRequestEnv.from_dict(env) if env else UNSET,
             metadata=(
                 CreateSandboxRequestMetadata.from_dict(metadata)
                 if metadata
@@ -428,7 +437,9 @@ class SandboxModelConverter:
                 if extensions
                 else UNSET
             ),
+            volumes=api_volumes,
             lifecycle=api_lifecycle,
+            secure_access=secure_access,
         )
         request.timeout = int(timeout.total_seconds())
         return request

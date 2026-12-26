@@ -17,9 +17,12 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, cast
@@ -99,6 +102,7 @@ class FakeFastPathClient:
         self.sandbox_uid = SANDBOX_UID
         # Per-sandbox limits reported by SandboxInfo.resources.
         self.sandbox_limits: tuple[str, str] | None = None
+        self.sandbox_volumes: list = []
 
     def get_sandbox(self, namespace: str, sandbox_name: str, *, expected_uid: str = ""):
         self.get_sandbox_calls.append((namespace, sandbox_name))
@@ -123,14 +127,15 @@ class FakeFastPathClient:
         class _Info:
             ready = True
 
-            def __init__(self, limits):
+            def __init__(self, limits, volumes):
                 self.resources = _Resources(_Limits(*limits)) if limits else None
+                self.volumes = volumes
 
         class _Response:
             def __init__(self, sandbox):
                 self.sandbox = sandbox
 
-        return _Response(_Info(self.sandbox_limits))
+        return _Response(_Info(self.sandbox_limits, self.sandbox_volumes))
 
     def create_sandbox_snapshot(self, request):
         if self.create_error is not None:
@@ -307,6 +312,7 @@ async def _restore_snapshot(
     k8s.get_cached_custom_object.return_value = None
     k8s.get_custom_object.return_value = {
         "spec": {
+            "actionHandlers": [{"name": "runtime-init"}],
             "sandboxResources": {
                 "mode": "ResourceAware",
                 "cpu": "1",
@@ -374,6 +380,242 @@ def test_create_snapshot_submits_intent_without_waiting() -> None:
     assert request.sandbox.namespaced_name.name == SANDBOX_ID
     assert request.sandbox.expected_uid == SANDBOX_UID
     assert request.metadata[SNAPSHOT_ID_METADATA_KEY] == SNAPSHOT_ID
+
+
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+@pytest.mark.parametrize("image", ["native-template", "oci://registry/template@sha256:abc"])
+@pytest.mark.parametrize(
+    "payload, expected_envs, expected_auth",
+    [
+        (None, {}, False),
+        ({}, {}, False),
+        ({"envs": {}}, {}, False),
+        (
+            {"envs": {"GREETING": "你好 café", "EMPTY": ""}},
+            {"GREETING": "你好 café", "EMPTY": ""},
+            False,
+        ),
+        ({"accessTokenHash": "old-hash"}, {}, True),
+        ({"accessTokenVerifier": "old-verifier"}, {}, True),
+        ({"accessTokenHash": None}, {}, True),
+        (
+            {
+                "envs": {"A": "1"},
+                "accessTokenHash": "old-hash",
+                "accessTokenVerifier": "old-verifier",
+                "accessToken": "old-raw-token",
+            },
+            {"A": "1"},
+            True,
+        ),
+    ],
+)
+def test_create_captures_runtime_init_without_credentials(
+    mode, image, payload, expected_envs, expected_auth
+) -> None:
+    runtime, fastpath, k8s = _runtime()
+    source = _sandbox_cr(image)
+    if payload is not None:
+        source["spec"]["actionBindings"] = [
+            {"handler": "runtime-init", "input": json.dumps(payload, ensure_ascii=False)}
+        ]
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+    original = deepcopy(source)
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, mode=mode)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.runtime_envs == expected_envs
+    assert status.execd_auth_enabled is expected_auth
+    assert len(k8s.custom_object_reads) == 1
+    assert source == original
+    request = fastpath.create_requests[0]
+    assert dict(request.metadata) == {SNAPSHOT_ID_METADATA_KEY: SNAPSHOT_ID}
+    serialized = json.dumps(asdict(status)) + str(request)
+    for secret in ("old-hash", "old-verifier", "old-raw-token", "accessToken"):
+        assert secret not in serialized
+
+
+@pytest.mark.parametrize(
+    "binding",
+    [
+        {"handler": "runtime-init", "input": "private-payload-not-json"},
+        {"handler": "runtime-init", "input": "[]"},
+        {"handler": "runtime-init", "input": "null"},
+        {"handler": "runtime-init", "input": '"private-payload"'},
+        {"handler": "runtime-init", "input": '{"envs": null}'},
+        {"handler": "runtime-init", "input": '{"envs": []}'},
+        {"handler": "runtime-init", "input": '{"envs": "private-payload"}'},
+        {"handler": "runtime-init", "input": '{"envs": {"SECRET": 123}}'},
+        {"handler": "runtime-init", "input": '{"envs": {"SECRET": false}}'},
+        {"handler": "runtime-init", "input": '{"envs": {"SECRET": null}}'},
+        {"handler": "runtime-init", "input": {"envs": {}}},
+        {"handler": "runtime-init"},
+        {},
+        None,
+    ],
+)
+def test_invalid_runtime_init_fails_before_snapshot_rpc(binding, caplog) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["actionBindings"] = [binding]
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
+    assert fastpath.get_sandbox_calls == []
+    assert "private-payload" not in (status.message or "") + caplog.text
+    assert "SECRET" not in (status.message or "") + caplog.text
+
+
+@pytest.mark.parametrize(
+    "bindings",
+    [
+        None, {}, "invalid",
+        [
+            {"handler": "runtime-init", "input": "{}"},
+            {"handler": "runtime-init", "input": "{}"},
+        ],
+    ],
+)
+def test_invalid_action_bindings_fail_before_snapshot_rpc(bindings) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["actionBindings"] = bindings
+
+    assert runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID).state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
+
+
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+def test_create_captures_spec_envs_execd_access_token_without_replaying_startup_envs(mode) -> None:
+    runtime, fastpath, k8s = _runtime()
+    source = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "APP_MODE", "value": "prod"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:secret-verifier-digest"},
+        ],
+    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, mode=mode)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {}
+    serialized = json.dumps(asdict(status)) + str(fastpath.create_requests[0])
+    assert "EXECD_ACCESS_TOKEN" not in serialized
+    assert "secret-verifier-digest" not in serialized
+
+
+def test_create_preserves_runtime_init_envs_and_spec_execd_auth() -> None:
+    runtime, _fastpath, k8s = _runtime()
+    source = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "SPEC_ONLY", "value": "yes"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:spec-verifier"},
+        ],
+        actionBindings=[
+            {
+                "handler": "runtime-init",
+                "input": json.dumps({"envs": {"INIT_ONLY": "1"}}),
+            }
+        ],
+    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {"INIT_ONLY": "1"}
+
+
+@pytest.mark.parametrize(
+    "envs",
+    [
+        None,
+        {},
+        "invalid",
+        ["not-a-dict"],
+        [{}],
+        [{"name": "", "value": "x"}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": 123}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": None}],
+        [{"name": "EXECD_ACCESS_TOKEN", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}],
+    ],
+)
+def test_invalid_spec_envs_fail_before_snapshot_rpc(envs) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["envs"] = envs
+
+    assert runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID).state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
+
+
+def test_snapshot_of_image_secure_access_sandbox_with_startup_envs_restores_with_runtime_init() -> None:
+    from opensandbox_server.api.schema import ImageSpec
+    from opensandbox_server.services.fast_sandbox.create_mapping import (
+        UnsupportedFieldError,
+        map_create_request,
+    )
+
+    runtime, _fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "APP", "value": "1"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:source-verifier"},
+        ],
+    )
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {}
+
+    restore_without_init = CreateSandboxRequest.model_validate(
+        {"snapshotId": SNAPSHOT_ID, "timeout": 600, "entrypoint": ["/bin/sh"]}
+    )
+    restore_without_init.image = ImageSpec(uri="snapshot-image")
+    restore_without_init._resolved_snapshot_runtime_envs = status.runtime_envs
+    restore_without_init._resolved_snapshot_execd_auth_enabled = status.execd_auth_enabled
+    with pytest.raises(UnsupportedFieldError, match="rebind execd credentials"):
+        map_create_request(
+            restore_without_init,
+            sandbox_id="fsb-restored-1",
+            namespace="default",
+            fastpath_resource_pool="default-pool",
+        )
+
+    restore_with_init = CreateSandboxRequest.model_validate(
+        {
+            "snapshotId": SNAPSHOT_ID,
+            "timeout": 600,
+            "entrypoint": ["/bin/sh"],
+            "env": {"EXTRA": "2"},
+            "extensions": {"bootstrap.execd.runtime-init": "enable"},
+        }
+    )
+    restore_with_init.image = ImageSpec(uri="snapshot-image")
+    restore_with_init._resolved_snapshot_runtime_envs = status.runtime_envs
+    restore_with_init._resolved_snapshot_execd_auth_enabled = status.execd_auth_enabled
+    mapped = map_create_request(
+        restore_with_init,
+        sandbox_id="fsb-restored-2",
+        namespace="default",
+        fastpath_resource_pool="default-pool",
+        execd_access_token_verifier="sha256:v1:fresh-verifier",
+    )
+    runtime_init = next(b for b in mapped.action_bindings if b.handler == "runtime-init")
+    payload = json.loads(runtime_init.input)
+    assert payload["envs"] == {"EXTRA": "2"}
+    assert payload["accessTokenVerifier"] == "sha256:v1:fresh-verifier"
+    assert "source-verifier" not in runtime_init.input
+    assert "EXECD_ENVS" not in runtime_init.input
 
 
 @pytest.mark.asyncio
@@ -572,7 +814,7 @@ async def test_full_snapshot_without_overrides_restores_with_pool_defaults(
         with closing(sqlite3.connect(repo.db_path)) as conn, conn:
             conn.execute(
                 "UPDATE snapshots SET restore_config = ? WHERE id = ?",
-                ('{"image": "legacy-template", "backend": "fsb"}', snapshot_id),
+                ('{"image": "legacy-template", "backend": "fsb", "runtime_envs": {}}', snapshot_id),
             )
     else:
         created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
@@ -601,6 +843,7 @@ async def test_unfinished_full_snapshot_recovers_source_limits_when_it_becomes_r
         SnapshotRecord(
             id=SNAPSHOT_ID,
             source_sandbox_id=SANDBOX_ID,
+            restore_config=SnapshotRestoreConfig(runtime_envs={}),
         )
     )
     snapshot_name = build_public_snapshot_name(SNAPSHOT_ID)
@@ -612,7 +855,6 @@ async def test_unfinished_full_snapshot_recovers_source_limits_when_it_becomes_r
         fastpath.create_error = FastPathConflict("ALREADY_EXISTS", "snapshot intent already exists")
     service.recover_unfinished_snapshots()
     assert service.get_snapshot(SNAPSHOT_ID).status.state == SnapshotState.CREATING.value
-
     fastpath.sandbox_limits = ("2", "1Gi")
     _publish_full_snapshot(fastpath, SNAPSHOT_ID)
 
@@ -787,6 +1029,25 @@ def test_preflight_accepts_rootfs_only_for_oci_source() -> None:
     runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="rootfsOnly")
 
 
+def test_preflight_rejects_full_snapshot_for_volume_attached_sandbox() -> None:
+    fastpath = FakeFastPathClient()
+    fastpath.sandbox_volumes = [
+        pb2.SandboxVolume(
+            name="ws",
+            claim_name="ws-claim",
+            size_bytes=64 * 1024 * 1024,
+            mounts=[pb2.SandboxVolumeMount(mount_path="/workspace")],
+        )
+    ]
+    runtime, _, _ = _runtime(fastpath=fastpath)
+
+    with pytest.raises(SnapshotRuntimePreflightError, match="attached volumes"):
+        runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="full")
+
+    # RootfsOnly remains allowed on volume-attached sandboxes.
+    runtime.preflight_create_snapshot(SANDBOX_ID, namespace="default", mode="rootfsOnly")
+
+
 def test_create_snapshot_passes_rootfs_only_mode() -> None:
     fastpath = FakeFastPathClient()
     fastpath.sandbox_limits = ("2", "1Gi")
@@ -865,7 +1126,7 @@ def test_inspect_treats_unspecified_mode_as_unknown() -> None:
     assert status.mode is None
 
 
-def test_create_snapshot_unreadable_sandbox_cr_fails_without_rpc() -> None:
+def test_create_snapshot_unreadable_sandbox_cr_fails_without_rpc(caplog) -> None:
     fastpath = FakeFastPathClient()
     k8s = WatchRecordingK8sClient()
     k8s.sandbox_cr_error = KeyError("api unavailable")
@@ -875,7 +1136,8 @@ def test_create_snapshot_unreadable_sandbox_cr_fails_without_rpc() -> None:
 
     assert status.state == SnapshotState.FAILED
     assert status.reason == "snapshot_runtime_create_failed"
-    assert "image could not be read" in (status.message or "")
+    assert "configuration could not be read" in (status.message or "")
+    assert "api unavailable" not in (status.message or "") + caplog.text
     assert fastpath.create_requests == []
 
 
@@ -1059,6 +1321,77 @@ def test_close_stops_informers_when_client_supports_it() -> None:
     runtime.close()
 
     assert k8s.stopped == 1
+
+
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+@pytest.mark.parametrize("image", ["native-template", "oci://registry/template@sha256:abc"])
+@pytest.mark.parametrize("envs", [{}, {"GREETING": "你好 café", "EMPTY": ""}])
+@pytest.mark.parametrize("auth_enabled", [False, True])
+def test_ready_preserves_captured_config_after_source_deletion(
+    tmp_path, mode, image, envs, auth_enabled
+) -> None:
+    runtime, fastpath, k8s = _runtime()
+    payload = {"envs": envs}
+    if auth_enabled:
+        payload.update(
+            accessTokenHash="old-hash", accessTokenVerifier="old-verifier",
+            accessToken="old-raw-token",
+        )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        image,
+        actionBindings=[{"handler": "runtime-init", "input": json.dumps(payload)}],
+        resources={"limits": {"cpu": "2", "memory": "1Gi"}},
+    )
+    fastpath.sandbox_limits = ("2", "1Gi")
+
+    class _SandboxService:
+        @staticmethod
+        def get_sandbox(sandbox_id: str):
+            return {"id": sandbox_id, "status": {"state": "Running"}}
+
+    repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    service = PersistedSnapshotService(repo, _SandboxService(), snapshot_runtime=runtime)
+    try:
+        created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(mode=mode))
+        stored = repo.get(created.id)
+        assert stored.status.state == SnapshotState.CREATING
+        assert stored.restore_config.runtime_envs == envs
+        assert stored.restore_config.execd_auth_enabled is auth_enabled
+        with repo._connect() as conn:
+            metadata = conn.execute("SELECT restore_config FROM snapshots").fetchone()[0]
+        for secret in ("old-hash", "old-verifier", "old-raw-token", "accessToken"):
+            assert secret not in metadata
+
+        k8s.sandbox_crs.clear()
+        k8s.sandbox_cr_error = KeyError("source deleted")
+        fastpath.get_sandbox_error = FastPathNotFound("NOT_FOUND", "source deleted")
+        snapshot_name = build_public_snapshot_name(created.id)
+        restore_image = (
+            "oci://registry/snapshot@sha256:def" if image.startswith("oci://") else snapshot_name
+        )
+        fastpath.get_by_name[("default", snapshot_name)] = _Response(
+            _Info(
+                pb2.SNAPSHOT_PHASE_SUCCEEDED,
+                template_name="" if image.startswith("oci://") else restore_image,
+                manifest_ref=restore_image if image.startswith("oci://") else "",
+                mode=(
+                    pb2.SNAPSHOT_MODE_ROOTFS_ONLY
+                    if mode == "rootfsOnly" else pb2.SNAPSHOT_MODE_FULL
+                ),
+            )
+        )
+        status = runtime.inspect_snapshot(created.id, source_sandbox_id=SANDBOX_ID)
+        assert status.state == SnapshotState.READY
+        assert status.runtime_envs is None
+        assert service.get_snapshot(created.id).status.state == "Ready"
+        ready = repo.get(created.id)
+        assert ready.restore_config.runtime_envs == envs
+        assert ready.restore_config.execd_auth_enabled is auth_enabled
+        assert ready.restore_config.limits == {"cpu": "2", "memory": "1Gi"}
+        assert ready.restore_config.image == restore_image
+        assert len(k8s.custom_object_reads) == 1
+    finally:
+        service.close()
 
 
 def test_inspect_ready_attaches_source_limits_for_retry() -> None:

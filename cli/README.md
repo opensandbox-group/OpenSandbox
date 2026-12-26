@@ -160,13 +160,19 @@ Create with Credential Vault proxy enabled:
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
 ```
 
+Create with secured endpoint access (gateway mode; supported for on-demand Kubernetes and Fast Sandbox; not supported for Docker or `extensions.poolRef`):
+
+```bash
+osb sandbox create --image python:3.12 --secure-access -o json
+```
+
 Create from a template (golden image):
 
 ```bash
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--env`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--metadata`, `--extension`, and `--network-policy-file` may accompany it. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
 
 Create from a snapshot:
 
@@ -205,7 +211,7 @@ osb sandbox create -f sandbox-request.json -o json
 
 - Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool); `timeout` is integer seconds, or `null` for manual cleanup.
 - Supported fields: `image`, `templateId`, `snapshotId`, `platform`, `timeout`, `resourceLimits`, `resourceRequests`, `env`, `metadata`, `extensions`, `entrypoint`, `networkPolicy`, `credentialProxy`, `secureAccess`, `volumes`, `lifecycle`.
-- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required).
+- `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `env`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required). Non-empty `env` requires `extensions["bootstrap.execd.runtime-init"] = "enable"` and has the same runtime override semantics as `--env`; an empty object is accepted without the extension.
 
 ### Manage templates
 
@@ -257,8 +263,11 @@ osb sandbox list -o json
 osb sandbox list --state running --state paused
 osb sandbox get <sandbox-id> -o json
 osb sandbox metrics <sandbox-id>
+osb sandbox metrics <sandbox-id> -o raw
 osb sandbox metrics <sandbox-id> --watch -o raw
 ```
+
+With `-o raw`, a snapshot and each `--watch` sample print the same one-line CPU/memory summary. Use `-o json` for every metrics field.
 
 ### Pause a sandbox
 
@@ -312,6 +321,8 @@ osb command session delete <sandbox-id> <session-id> -o json
 ### Open an interactive terminal
 
 `osb terminal` attaches your current terminal to a real PTY inside the sandbox (colors, `stty`, and resize all behave like a local shell). Exit the remote shell (or press Ctrl-D) to leave; the remote exit code becomes the command's exit code.
+
+If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
 
 ```bash
 osb terminal <sandbox-id>
@@ -522,6 +533,8 @@ For scripts or agents, use structured output:
 ```bash
 osb skills install sandbox-lifecycle --target codex --scope project -o json
 ```
+
+If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged` and exits with status 1. Skills installed by a CLI release that did not write the marker are reported the same way; run the install once with `--force` to replace them.
 
 ## Configuration Model
 

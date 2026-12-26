@@ -281,6 +281,9 @@ class PersistedSnapshotService(SnapshotService):
 
         if runtime_status.resource_limits:
             record.restore_config.limits = dict(runtime_status.resource_limits)
+        if runtime_status.runtime_envs is not None:
+            record.restore_config.runtime_envs = dict(runtime_status.runtime_envs)
+        record.restore_config.execd_auth_enabled = runtime_status.execd_auth_enabled
         if runtime_status.pool_ref:
             record.restore_config.pool_ref = runtime_status.pool_ref
         record.restore_config.create_source = runtime_status.create_source
@@ -1075,6 +1078,8 @@ class PersistedSnapshotService(SnapshotService):
                         if is_bound_full
                         else record.restore_config.limits or runtime_status.resource_limits
                     ),
+                    runtime_envs=record.restore_config.runtime_envs,
+                    execd_auth_enabled=record.restore_config.execd_auth_enabled,
                     create_source=(
                         record.restore_config.create_source
                         if runtime_status.reason == SNAPSHOT_PUBLISHING_REASON

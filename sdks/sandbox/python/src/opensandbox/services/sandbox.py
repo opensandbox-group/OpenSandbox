@@ -109,13 +109,21 @@ class Sandboxes(Protocol):
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        env: dict[str, str] | None = None,
+        volumes: list[Volume] | None = None,
+        secure_access: bool = False,
     ) -> SandboxCreateResponse:
         """
         Create a sandbox from a ``Succeeded`` fsb template.
 
-        Template mode fixes the workload shape on the server: only metadata,
+        Template mode fixes the workload shape on the server: only env, metadata,
         network policy, extensions and the control-plane ``idle_policy``
         may accompany the template id, and the timeout is required.
+        Without ``env`` or ``extensions["bootstrap.execd.runtime-init"] = "enable"``,
+        template creates remain compatible with legacy pools. Passing ``env``
+        requires that opt-in extension on a runtime-init-capable pool. Env
+        affects only new standard commands and bash/PTY sessions without
+        restarting the entrypoint.
 
         Args:
             template_id: Succeeded fsb template to create the sandbox from
@@ -124,6 +132,9 @@ class Sandboxes(Protocol):
             network_policy: Optional outbound network policy (egress)
             extensions: Opaque extension parameters passed through to the server as-is
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only)
+            env: Runtime environment overrides for new commands/sessions
+            volumes: Optional persistent ``Volume.pvc`` mounts
+            secure_access: Whether to enable secured access for sandbox endpoints
 
         Returns:
             Sandbox create response

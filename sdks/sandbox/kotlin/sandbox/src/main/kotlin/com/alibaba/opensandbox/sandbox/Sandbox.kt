@@ -473,6 +473,9 @@ class Sandbox internal constructor(
          * @param metadata Metadata for the sandbox
          * @param networkPolicy Optional outbound network policy (egress)
          * @param extensions Optional extension parameters for server-side customized behaviors
+         * @param idlePolicy Optional idle behavior (OSEP-0024, fast-sandbox only)
+         * @param env Runtime environment overrides for new commands/sessions
+         * @param secureAccess Whether to enable secured access for sandbox endpoints
          * @param connectionConfig Connection configuration
          * @param healthCheck Custom health check function (optional)
          * @param healthCheckPollingInterval Polling interval for readiness/health check
@@ -488,6 +491,8 @@ class Sandbox internal constructor(
             networkPolicy: NetworkPolicy?,
             extensions: Map<String, String>,
             idlePolicy: IdlePolicy?,
+            env: Map<String, String>,
+            secureAccess: Boolean,
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)?,
             healthCheckPollingInterval: Duration,
@@ -514,6 +519,8 @@ class Sandbox internal constructor(
                                 networkPolicy = networkPolicy,
                                 extensions = extensions,
                                 idlePolicy = idlePolicy,
+                                env = env,
+                                secureAccess = secureAccess,
                             )
                         createdSandboxId = response.id
                         InitializationResult.NewSandbox(response.id)
@@ -1808,10 +1815,14 @@ class Sandbox internal constructor(
     /**
      * Fluent launcher for creating sandbox instances from fsb golden-image templates.
      *
-     * Template mode fixes the workload shape on the server: only metadata,
-     * network policy and extensions may accompany the template id. Workload-shaping
-     * options (image, entrypoint, env, resources, volumes, platform, lifecycle,
-     * credential proxy) are not available, and the sandbox [timeout] is required.
+     * Template mode fixes the workload shape on the server. Metadata, network policy,
+     * extensions, idle policy and env may accompany the template id. Without env or
+     * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates remain
+     * compatible with legacy pools. Passing env requires that opt-in extension on a
+     * runtime-init-capable pool. Env applies only to new standard commands and bash/PTY
+     * sessions; it does not restart the entrypoint or change running processes.
+     * Workload-shaping options (image, entrypoint, resources, volumes, platform,
+     * lifecycle hooks, credential proxy) are not available, and [timeout] is required.
      *
      * ## Basic Usage
      *
@@ -1828,6 +1839,8 @@ class Sandbox internal constructor(
          */
         private var templateId: String? = null
 
+        private val env = mutableMapOf<String, String>()
+
         /**
          * Metadata
          */
@@ -1838,6 +1851,7 @@ class Sandbox internal constructor(
          */
         private var networkPolicy: NetworkPolicy? = null
         private var idlePolicy: IdlePolicy? = null
+        private var secureAccess: Boolean = false
 
         /**
          * Optional extension parameters for server-side custom behaviors.
@@ -1889,6 +1903,32 @@ class Sandbox internal constructor(
                 )
             }
             this.templateId = templateId
+            return this
+        }
+
+        /** Env affects only new commands/sessions without restarting the entrypoint. */
+        fun env(
+            key: String,
+            value: String,
+        ): TemplateLauncher {
+            if (key.isBlank()) {
+                throw InvalidArgumentException(
+                    message = "Environment variable key cannot be blank",
+                )
+            }
+            env[key] = value
+            return this
+        }
+
+        /** Adds environment variables with the same runtime-init semantics as [env]. */
+        fun env(env: Map<String, String>): TemplateLauncher {
+            this.env.putAll(env)
+            return this
+        }
+
+        /** Configures environment variables with the same runtime-init semantics as [env]. */
+        fun env(configure: MutableMap<String, String>.() -> Unit): TemplateLauncher {
+            env.configure()
             return this
         }
 
@@ -1961,6 +2001,15 @@ class Sandbox internal constructor(
             val builder = NetworkPolicy.builder()
             builder.configure()
             this.networkPolicy = builder.build()
+            return this
+        }
+
+        /**
+         * Enables secured access for sandbox endpoints.
+         */
+        @JvmOverloads
+        fun secureAccess(enabled: Boolean = true): TemplateLauncher {
+            this.secureAccess = enabled
             return this
         }
 
@@ -2089,6 +2138,8 @@ class Sandbox internal constructor(
                 networkPolicy = networkPolicy,
                 extensions = extensions,
                 idlePolicy = idlePolicy,
+                env = env,
+                secureAccess = secureAccess,
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 healthCheckPollingInterval = healthCheckPollingInterval,

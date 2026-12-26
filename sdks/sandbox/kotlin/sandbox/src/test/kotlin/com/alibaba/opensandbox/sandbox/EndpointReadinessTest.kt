@@ -17,6 +17,7 @@
 package com.alibaba.opensandbox.sandbox
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxError
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
@@ -87,6 +88,14 @@ class EndpointReadinessTest {
         code: String = "KUBERNETES::POD_IP_NOT_AVAILABLE",
         status: Int = 404,
     ) = SandboxApiException("starting", statusCode = status, error = SandboxError(code))
+
+    @Test
+    fun `resumer rejects non-positive readiness timeouts before resume`() {
+        for (timeout in listOf(Duration.ZERO, Duration.ofSeconds(-1))) {
+            val resumer = Sandbox.resumer().sandboxId("sb").timeout(Duration.ofSeconds(60)).skipHealthCheck()
+            assertThrows(InvalidArgumentException::class.java) { resumer.resumeTimeout(timeout) }
+        }
+    }
 
     @Test
     fun `connect and resume wait for egress without refetching execd`() {

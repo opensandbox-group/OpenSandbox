@@ -8,6 +8,7 @@ Long-form docs for the published site: [Developer Console guide](../docs/guides/
 
 | Path | Description |
 |------|-------------|
+| [docs/PR-STACK-upstream.md](./docs/PR-STACK-upstream.md) | Plan for splitting extended console work into upstream PRs |
 | [bff/](./bff/) | FastAPI BFF |
 | [web/](./web/) | Vite + React + Ant Design |
 | [k8s/](./k8s/) | Example manifests (adjust for your cluster) |

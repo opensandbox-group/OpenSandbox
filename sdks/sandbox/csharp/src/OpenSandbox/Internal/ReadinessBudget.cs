@@ -35,6 +35,9 @@ internal sealed class ReadinessBudget : IDisposable
         _source.CancelAfter(_timeout > TimeSpan.Zero ? _timeout : TimeSpan.Zero);
     }
 
+    internal static bool IsReadinessAuthError(Exception error) =>
+        error is SandboxApiException { StatusCode: 401 or 403 };
+
     internal void HealthContext(string context)
     {
         _context = context;

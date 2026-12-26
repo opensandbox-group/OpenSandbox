@@ -53,7 +53,8 @@ class PoolSnapshot:
 
     ``is_resource_aware`` and ``resources`` are the OSEP-0026 pool-mode gate and
     default profile; ``action_handlers`` lists ``spec.actionHandlers[].name`` in
-    declaration order.
+    declaration order; ``runtime`` and ``volumes_enabled`` expose OSEP-0037
+    volume capability discovery.
     """
 
     name: str
@@ -61,6 +62,8 @@ class PoolSnapshot:
     is_resource_aware: bool
     resources: dict[str, str]
     action_handlers: tuple[str, ...]
+    runtime: str = ""
+    volumes_enabled: bool = False
 
     @classmethod
     def from_cr(cls, pool: dict) -> "PoolSnapshot":
@@ -90,7 +93,37 @@ class PoolSnapshot:
             action_handlers=tuple(
                 handler["name"] for handler in spec.get("actionHandlers") or []
             ),
+            runtime=str(spec.get("runtime") or "").strip(),
+            volumes_enabled=_fastlet_declares_volume_mount_path(spec),
         )
+
+
+_VOLUME_MOUNT_PATH_ENV = "FAST_SANDBOX_VOLUME_MOUNT_PATH"
+
+
+def _fastlet_declares_volume_mount_path(spec: dict) -> bool:
+    fastlet_template = spec.get("fastletTemplate")
+    if not isinstance(fastlet_template, dict):
+        return False
+    pod_spec = fastlet_template.get("spec")
+    if not isinstance(pod_spec, dict):
+        return False
+    containers = pod_spec.get("containers")
+    if not isinstance(containers, list):
+        return False
+    for container in containers:
+        if not isinstance(container, dict) or container.get("name") != "fastlet":
+            continue
+        envs = container.get("env")
+        if not isinstance(envs, list):
+            continue
+        for env in envs:
+            if not isinstance(env, dict) or env.get("name") != _VOLUME_MOUNT_PATH_ENV:
+                continue
+            value = env.get("value")
+            if (isinstance(value, str) and value.strip()) or env.get("valueFrom"):
+                return True
+    return False
 
 
 class PoolCRReader:
@@ -171,6 +204,17 @@ class SandboxCRReader:
             if self._client is None:
                 self._client = K8sClient(self._config)
             return self._client
+
+    def get_cached(self, namespace: str, sandbox_id: str) -> Optional[dict]:
+        """Return a Sandbox CR from an already-synced informer cache, or None.
+
+        Does not lazily initialize a K8sClient, start an informer, or hit the
+        API server, so callers can invoke it directly on an asyncio event loop.
+        """
+        client = self._client
+        if client is None:
+            return None
+        return client.get_cached_custom_object(GROUP, VERSION, namespace, PLURAL, sandbox_id)
 
     def get(self, namespace: str, sandbox_id: str) -> dict:
         try:

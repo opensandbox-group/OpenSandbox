@@ -648,10 +648,13 @@ class Sandbox:
         *,
         timeout: timedelta,
         ready_timeout: timedelta = timedelta(seconds=30),
+        env: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
+        secure_access: bool = False,
         connection_config: ConnectionConfig | None = None,
         health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -661,22 +664,33 @@ class Sandbox:
         Create a new sandbox from a ``Succeeded`` fsb template.
 
         Template mode fixes the workload shape on the server: the entrypoint,
-        env, resources, volumes, platform and lifecycle hooks of the sandbox come
-        from the template's golden image and cannot be overridden here. Only
-        metadata, network policy, extensions and the control-plane
-        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``) may accompany the
-        template id, and the timeout is required.
+        resources, platform and lifecycle hooks of the sandbox come from the
+        template's golden image and cannot be overridden here. Only env,
+        metadata, network policy, extensions, the control-plane
+        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``), and optional
+        ``Volume.pvc`` ``volumes`` (experimental, on volume-enabled VirtIO-PCI
+        Firecracker pools) may accompany the template id, and the timeout is
+        required. Without ``env`` or
+        ``extensions["bootstrap.execd.runtime-init"] = "enable"``, template
+        creates remain compatible with legacy pools. Passing ``env`` requires
+        that opt-in extension on a runtime-init-capable pool.
 
         Args:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManager.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
             ready_timeout: Total budget for endpoint publication and health checks.
+            env: Runtime environment overrides for new standard commands and
+                bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
+                does not restart the entrypoint.
             metadata: Custom metadata for the sandbox
             network_policy: Optional outbound network policy (egress).
             extensions: Opaque extension parameters passed through to the server as-is.
                 Prefer namespaced keys (e.g. ``storage.id``).
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
+            volumes: Optional persistent ``Volume.pvc`` mounts (experimental,
+                requires a volume-enabled Firecracker pool and VirtIO-PCI template).
+            secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom async health check function
             health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
@@ -715,6 +729,9 @@ class Sandbox:
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                env=env,
+                volumes=volumes,
+                secure_access=secure_access,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )
@@ -901,24 +918,25 @@ class Sandbox:
                 create_duration_ms=int((time.monotonic() - create_started) * 1000),
                 success=False,
             )
-            if sandbox_id and sandbox_service:
-                try:
-                    logger.warning(
-                        f"Sandbox creation failed during initialization. Attempting to terminate zombie sandbox: {sandbox_id}"
-                    )
-                    await sandbox_service.kill_sandbox(sandbox_id)
-                except Exception as cleanup_ex:
-                    logger.error(
-                        f"Failed to clean up sandbox {sandbox_id} after creation failure",
-                        exc_info=cleanup_ex,
-                    )
-
-            await cls._cleanup_failed_init(
-                sandbox,
-                created_services,
-                config,
-                f"sandbox {sandbox_id or 'uninitialized'}",
-            )
+            try:
+                if sandbox_id and sandbox_service:
+                    try:
+                        logger.warning(
+                            f"Sandbox creation failed during initialization. Attempting to terminate zombie sandbox: {sandbox_id}"
+                        )
+                        await sandbox_service.kill_sandbox(sandbox_id)
+                    except Exception as cleanup_ex:
+                        logger.error(
+                            f"Failed to clean up sandbox {sandbox_id} after creation failure",
+                            exc_info=cleanup_ex,
+                        )
+            finally:
+                await cls._cleanup_failed_init(
+                    sandbox,
+                    created_services,
+                    config,
+                    f"sandbox {sandbox_id or 'uninitialized'}",
+                )
             if isinstance(e, asyncio.CancelledError):
                 raise
             if isinstance(e, SandboxException):

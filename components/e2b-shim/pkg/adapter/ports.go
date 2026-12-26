@@ -36,6 +36,7 @@ const (
 // All formatting, marshaling, and logging paths redact Endpoint, AccessToken, and EnvVars.
 type EnvdInitRequest struct {
 	SandboxID, AccessToken, ExpectedEnvdVersion string
+	DefaultUser                                 string
 	Endpoint                                    *native.Endpoint
 	EnvVars                                     map[string]string
 }
@@ -74,7 +75,8 @@ type EnvdInitResult struct {
 }
 
 // EnvdInitializer performs private envd /init after native readiness. A successful
-// result must confirm authenticated readiness and the measured envd version.
+// result must confirm authenticated readiness, the measured envd version and that
+// envd uses DefaultUser for requests that name no user.
 type EnvdInitializer interface {
 	Initialize(ctx context.Context, req EnvdInitRequest) (*EnvdInitResult, error)
 }

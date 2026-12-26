@@ -109,7 +109,7 @@ typeCheckingMode = "standard"
 pythonVersion = "3.10"
 pythonPlatform = "All"
 
-include = ["src"]
+include = ["src", "tests/test_code_protocol_typing.py"]
 
 exclude = [
     "**/node_modules",

@@ -37,7 +37,13 @@ export interface Codes {
 
   run(
     code: string,
-    opts?: { context?: CodeContext; language?: SupportedLanguage; handlers?: ExecutionHandlers; signal?: AbortSignal },
+    opts?: {
+      context?: CodeContext;
+      language?: SupportedLanguage;
+      handlers?: ExecutionHandlers;
+      signal?: AbortSignal;
+      cancelOnDisconnect?: boolean;
+    },
   ): Promise<Execution>;
 
   runStream(

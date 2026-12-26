@@ -101,6 +101,96 @@ class SandboxesCompatibilityTest {
     }
 
     @Test
+    fun `empty env delegates to an implementation of the previous template signature`() {
+        val sandboxes = LegacyTemplateSandboxes()
+
+        val response =
+            sandboxes.createSandboxFromTemplate(
+                templateId = "tpl-1",
+                timeout = Duration.ofSeconds(60),
+                env = emptyMap(),
+            )
+        assertEquals("legacy-template-sandbox", response.id)
+
+        val error =
+            assertThrows(UnsupportedOperationException::class.java) {
+                sandboxes.createSandboxFromTemplate(
+                    templateId = "tpl-1",
+                    timeout = Duration.ofSeconds(60),
+                    env = mapOf("APP_MODE" to "test"),
+                )
+            }
+        assertTrue(error.message!!.contains("Template environment overrides are not supported"))
+    }
+
+    @Test
+    fun `false secureAccess delegates to an implementation of the previous template signature`() {
+        val sandboxes = LegacyTemplateSandboxes()
+
+        val response =
+            sandboxes.createSandboxFromTemplate(
+                templateId = "tpl-1",
+                timeout = Duration.ofSeconds(60),
+                secureAccess = false,
+            )
+        assertEquals("legacy-template-sandbox", response.id)
+
+        val error =
+            assertThrows(UnsupportedOperationException::class.java) {
+                sandboxes.createSandboxFromTemplate(
+                    templateId = "tpl-1",
+                    timeout = Duration.ofSeconds(60),
+                    secureAccess = true,
+                )
+            }
+        assertTrue(error.message!!.contains("Secure access for template-based sandbox creation is not supported"))
+    }
+
+    @Test
+    fun `seven-parameter template default-argument bridge remains binary compatible`() {
+        val sandboxes = LegacyTemplateSandboxes()
+        val bridgeParamTypes =
+            arrayOf(
+                Sandboxes::class.java,
+                String::class.java,
+                Duration::class.java,
+                Map::class.java,
+                NetworkPolicy::class.java,
+                Map::class.java,
+                IdlePolicy::class.java,
+                Map::class.java,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            )
+        val bridgeOwner =
+            try {
+                Class.forName("${Sandboxes::class.java.name}\$DefaultImpls")
+            } catch (_: ClassNotFoundException) {
+                Sandboxes::class.java
+            }
+        val bridge =
+            runCatching { bridgeOwner.getDeclaredMethod("createSandboxFromTemplate\$default", *bridgeParamTypes) }
+                .getOrElse { Sandboxes::class.java.getDeclaredMethod("createSandboxFromTemplate\$default", *bridgeParamTypes) }
+
+        // Bitmask 0b0111100 (60): default metadata, networkPolicy, extensions, idlePolicy; pass env explicitly.
+        val response =
+            bridge.invoke(
+                null,
+                sandboxes,
+                "tpl-1",
+                Duration.ofSeconds(60),
+                null,
+                null,
+                null,
+                null,
+                emptyMap<String, String>(),
+                60,
+                null,
+            ) as SandboxCreateResponse
+        assertEquals("legacy-template-sandbox", response.id)
+    }
+
+    @Test
     fun `default credential proxy overload rejects unsupported non-null config`() {
         val sandboxes = LegacySandboxes()
 

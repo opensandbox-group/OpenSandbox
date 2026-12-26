@@ -70,6 +70,9 @@ class SnapshotRestoreConfig:
     backend: str | None = None
     # Source sandbox's per-sandbox limits, replayed on restore.
     limits: dict[str, str] | None = None
+    # None denotes legacy/unknown configuration; {} is a captured empty env.
+    runtime_envs: dict[str, str] | None = None
+    execd_auth_enabled: bool = False
     # Persisted alongside captured source metadata while a submission can replay.
     create_source: SnapshotCreateSource | None = None
     # Published runtime manifest URI (immutable oci://...@sha256:... or native s3://...).
