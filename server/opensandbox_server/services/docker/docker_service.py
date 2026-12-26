@@ -30,6 +30,7 @@ from weakref import WeakValueDictionary
 import docker
 from docker.errors import APIError, DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import RequestException
 
 from opensandbox_server.extensions import (
     ACCESS_RENEW_EXTEND_SECONDS_METADATA_KEY,
@@ -303,7 +304,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Sandbox {sandbox_id} not found.",
                 },
             ) from exc
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={
@@ -481,39 +482,66 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             mount_keys = []
 
+        managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
+        try:
+            parsed_managed_volumes = json.loads(managed_volumes_raw)
+            if isinstance(parsed_managed_volumes, list):
+                managed_volumes = [
+                    vol for vol in parsed_managed_volumes if isinstance(vol, str) and vol
+                ]
+            else:
+                managed_volumes = []
+        except (TypeError, json.JSONDecodeError):
+            managed_volumes = []
+
         try:
             state = container.attrs.get("State", {})
             if state.get("Running", False):
                 container.kill()
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             logger.warning(f"Failed to stop expired sandbox {sandbox_id}: {exc}")
 
         try:
             container.remove(force=True)
-        except DockerException as exc:
+        except DockerNotFound:
+            # Another owner may already have released this container's OSSFS
+            # references (e.g. create rollback, which does not take the
+            # lifecycle lock, or another replica), so skip releasing them: a
+            # leaked reference only defers unmount (including on an out-of-band
+            # `docker rm`), while a second release can unmount a shared path
+            # another sandbox still uses.
+            skipped_mount_keys = mount_keys or list(fallback_mount_keys or [])
+            if skipped_mount_keys:
+                logger.warning(
+                    f"Expired sandbox {sandbox_id} disappeared before removal; "
+                    f"skipping OSSFS mount release for {skipped_mount_keys} "
+                    "to avoid double-release"
+                )
+            self._cleanup_deleted_sandbox_resources(
+                sandbox_id,
+                labels=labels,
+                mount_keys=[],
+                managed_volumes=managed_volumes,
+                release_fallback=False,
+            )
+            return
+        except (DockerException, RequestException) as exc:
             logger.warning(f"Failed to remove expired sandbox {sandbox_id}: {exc}")
             # Re-read ownership on retry: a concurrent DELETE may already
             # have released the mount references captured by this callback.
             self._schedule_expiration(
-                sandbox_id, datetime.now(timezone.utc) + timedelta(seconds=30),
+                sandbox_id,
+                datetime.now(timezone.utc) + timedelta(seconds=30),
                 update_expiration=False,
             )
             return
 
-        managed_volumes_raw = labels.get(SANDBOX_MANAGED_VOLUMES_LABEL, "[]")
-        try:
-            managed_volumes: list[str] = json.loads(managed_volumes_raw)
-        except (TypeError, json.JSONDecodeError):
-            managed_volumes = []
-
-        self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_egress_sidecar(sandbox_id)
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
-        self._metadata_store.delete(sandbox_id)
+        self._cleanup_deleted_sandbox_resources(
+            sandbox_id,
+            labels=labels,
+            mount_keys=mount_keys,
+            managed_volumes=managed_volumes,
+        )
 
     def _restore_existing_sandboxes(self) -> None:
         """Rebuild expiration timers and mount references from Docker list labels.
@@ -1265,7 +1293,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 filters={"label": [SANDBOX_ID_LABEL]},
                 trunc=False,
             )
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail={
@@ -1386,12 +1414,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         labels: Optional[Dict[str, str]] = None,
         mount_keys: Optional[list[str]] = None,
         managed_volumes: Optional[list[str]] = None,
+        release_fallback: bool = True,
     ) -> None:
         """Release sandbox resources after its container is gone.
 
-        ``mount_keys=None`` means the container was not found, so only OSSFS
-        references cached by a pending expiration retry are released; that
-        retry is cancelled here and would otherwise never release them.
+        ``mount_keys=None`` with ``release_fallback=True`` releases only OSSFS
+        references cached by a pending expiration retry (that retry is
+        cancelled here and would otherwise never release them). Pass
+        ``release_fallback=False`` to discard cached fallback references
+        without releasing OSSFS mounts.
         """
         with self._expiration_lock:
             fallback_mount_keys = self._expiration_fallback_mount_keys.pop(sandbox_id, None)
@@ -1401,7 +1432,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             self._jwks_invalidator(sandbox_id)
         self._cleanup_windows_oem_volume(sandbox_id, labels)
         if mount_keys is None:
-            mount_keys = fallback_mount_keys or []
+            mount_keys = (fallback_mount_keys or []) if release_fallback else []
         if mount_keys:
             self._release_ossfs_mounts(mount_keys)
         if managed_volumes is not None:
@@ -1460,6 +1491,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     labels=labels,
                     mount_keys=[],
                     managed_volumes=managed_volumes,
+                    release_fallback=False,
                 )
             self._raise_if_lifecycle_race(sandbox_id, exc, "delete")
             raise HTTPException(
