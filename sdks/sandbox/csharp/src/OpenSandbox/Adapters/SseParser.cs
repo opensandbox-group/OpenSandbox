@@ -48,63 +48,34 @@ internal static class SseParser
     {
         await EnsureSuccessAsync(response, fallbackErrorMessage, cancellationToken).ConfigureAwait(false);
 
-        var dataLines = new List<string>();
-
-        await foreach (var line in ReadLinesAsync(response, cancellationToken).ConfigureAwait(false))
+        await foreach (var payload in ReadPayloadsAsync(response, cancellationToken).ConfigureAwait(false))
         {
-            var trimmedLine = line.Trim();
-
-            if (string.IsNullOrEmpty(trimmedLine))
+            var parsed = TryParseJson<T>(payload);
+            if (parsed != null)
             {
-                foreach (var flushed in FlushDataLines<T>(dataLines))
-                {
-                    yield return flushed;
-                }
+                yield return parsed;
                 continue;
             }
 
-            // Skip SSE comments without terminating an in-progress multi-line event.
-            if (trimmedLine.StartsWith(":", StringComparison.Ordinal))
-                continue;
-
-            // Skip SSE metadata lines without terminating an in-progress multi-line event.
-            if (IsSseMetadataField(trimmedLine))
-                continue;
-
-            if (TryExtractSseDataLine(line, trimmedLine, out var dataValue))
+            // Permissive recovery for non-blank-delimited streams where an unclosed malformed
+            // `data:` line buffered valid single-line JSON events behind it until the next
+            // blank line or EOF. FilesystemWatchReader consumes ReadPayloadsAsync directly
+            // and keeps strict decoding.
+            if (payload.IndexOf('\n') >= 0)
             {
-                // Fast-path complete single-line JSON `data: {...}` frames so live streams
-                // without trailing blank lines dispatch immediately while multi-line `data:`
-                // fragments buffer until the event boundary (blank line or EOF).
-                if (dataLines.Count == 0 && !string.IsNullOrWhiteSpace(dataValue))
+                foreach (var candidate in payload.Split('\n'))
                 {
-                    var immediate = TryParseJson<T>(dataValue);
-                    if (immediate != null)
+                    if (string.IsNullOrWhiteSpace(candidate))
                     {
-                        yield return immediate;
                         continue;
                     }
+                    var recovered = TryParseJson<T>(candidate);
+                    if (recovered != null)
+                    {
+                        yield return recovered;
+                    }
                 }
-
-                dataLines.Add(dataValue);
-                continue;
             }
-
-            foreach (var flushed in FlushDataLines<T>(dataLines))
-            {
-                yield return flushed;
-            }
-
-            var parsedEvent = TryParseJson<T>(trimmedLine);
-            if (parsedEvent != null)
-            {
-                yield return parsedEvent;
-            }
-        }
-
-        foreach (var flushed in FlushDataLines<T>(dataLines))
-        {
-            yield return flushed;
         }
     }
 
@@ -171,28 +142,62 @@ internal static class SseParser
     }
 
     /// <summary>
-    /// Reads the JSON payload of each line: the text after <c>data:</c> in SSE
-    /// frames, or the whole line in newline-delimited JSON. Comments, other SSE
-    /// fields and blank lines are skipped.
+    /// Reads one JSON event payload per SSE or NDJSON event. Complete single-line
+    /// <c>data:</c> objects and bare NDJSON lines are yielded immediately; a
+    /// <c>data:</c> line that opens an unclosed JSON object buffers subsequent
+    /// <c>data:</c> lines and yields them joined with <c>\n</c> at the next blank
+    /// line, bare line, or EOF. Comments and other SSE fields are skipped without
+    /// terminating an in-progress multi-line event.
     /// </summary>
     public static async IAsyncEnumerable<string> ReadPayloadsAsync(
         HttpResponseMessage response,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        var dataLines = new List<string>();
+
         await foreach (var line in ReadLinesAsync(response, cancellationToken).ConfigureAwait(false))
         {
             var trimmedLine = line.Trim();
-            if (string.IsNullOrEmpty(trimmedLine) ||
-                trimmedLine.StartsWith(":", StringComparison.Ordinal) ||
-                IsSseMetadataField(trimmedLine))
+
+            if (string.IsNullOrEmpty(trimmedLine))
+            {
+                var flushed = FlushDataPayload(dataLines);
+                if (flushed != null)
+                    yield return flushed;
+                continue;
+            }
+
+            // Skip SSE comments without terminating an in-progress multi-line event.
+            if (trimmedLine.StartsWith(":", StringComparison.Ordinal))
                 continue;
 
-            var payload = TryExtractSseDataLine(line, trimmedLine, out var dataValue)
-                ? dataValue.Trim()
-                : trimmedLine;
-            if (payload.Length > 0)
-                yield return payload;
+            // Skip SSE metadata lines without terminating an in-progress multi-line event.
+            if (IsSseMetadataField(trimmedLine))
+                continue;
+
+            if (TryExtractSseDataLine(line, trimmedLine, out var dataValue))
+            {
+                if (dataLines.Count > 0 || OpensUnclosedObject(dataValue))
+                {
+                    dataLines.Add(dataValue);
+                    continue;
+                }
+
+                if (!string.IsNullOrWhiteSpace(dataValue))
+                    yield return dataValue;
+                continue;
+            }
+
+            var pending = FlushDataPayload(dataLines);
+            if (pending != null)
+                yield return pending;
+
+            yield return trimmedLine;
         }
+
+        var trailing = FlushDataPayload(dataLines);
+        if (trailing != null)
+            yield return trailing;
     }
 
     private static async IAsyncEnumerable<string> ReadLinesAsync(
@@ -263,40 +268,77 @@ internal static class SseParser
         return false;
     }
 
-    private static IEnumerable<T> FlushDataLines<T>(List<string> dataLines)
+    /// <summary>
+    /// Whether a <c>data:</c> value opens a JSON object and leaves its brackets open,
+    /// so its event continues on later <c>data:</c> lines. Brackets inside strings are
+    /// ignored, and returning to depth 0 stops early so malformed closed objects such as
+    /// <c>{"type":]}</c> or <c>{"a":1} {</c> are not buffered across later events.
+    /// </summary>
+    internal static bool OpensUnclosedObject(string data)
+    {
+        var start = 0;
+        while (start < data.Length && char.IsWhiteSpace(data[start]))
+        {
+            start++;
+        }
+
+        if (start >= data.Length || data[start] != '{')
+        {
+            return false;
+        }
+
+        var depth = 0;
+        var inString = false;
+        var escaped = false;
+        for (var i = start; i < data.Length; i++)
+        {
+            var ch = data[i];
+            if (escaped)
+            {
+                escaped = false;
+            }
+            else if (inString)
+            {
+                if (ch == '\\')
+                {
+                    escaped = true;
+                }
+                else if (ch == '"')
+                {
+                    inString = false;
+                }
+            }
+            else if (ch == '"')
+            {
+                inString = true;
+            }
+            else if (ch is '{' or '[')
+            {
+                depth++;
+            }
+            else if (ch is '}' or ']')
+            {
+                depth--;
+                if (depth <= 0)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return depth > 0;
+    }
+
+    private static string? FlushDataPayload(List<string> dataLines)
     {
         if (dataLines.Count == 0)
         {
-            yield break;
+            return null;
         }
 
         var joined = string.Join("\n", dataLines);
-        if (!string.IsNullOrWhiteSpace(joined))
-        {
-            var parsedJoined = TryParseJson<T>(joined);
-            if (parsedJoined != null)
-            {
-                dataLines.Clear();
-                yield return parsedJoined;
-                yield break;
-            }
-        }
-
-        // Fallback for non-blank-delimited streams containing malformed lines followed by valid JSON lines.
-        foreach (var candidate in dataLines)
-        {
-            if (string.IsNullOrWhiteSpace(candidate))
-            {
-                continue;
-            }
-            var parsedCandidate = TryParseJson<T>(candidate);
-            if (parsedCandidate != null)
-            {
-                yield return parsedCandidate;
-            }
-        }
-
         dataLines.Clear();
+        return string.IsNullOrWhiteSpace(joined) ? null : joined;
     }
 
     private static T? TryParseJson<T>(string json)
