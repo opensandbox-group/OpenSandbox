@@ -530,3 +530,26 @@ func TestInMemoryStore_RemoveThenReinsertPreservesFIFO(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkInMemoryStoreReapUnchanged(b *testing.B) {
+	for _, size := range []int{16, 1024} {
+		b.Run(fmt.Sprintf("idle=%d", size), func(b *testing.B) {
+			store := NewInMemoryPoolStateStore()
+			ctx := context.Background()
+			const pool = "bench"
+			now := time.Now()
+			for i := 0; i < size; i++ {
+				if err := store.PutIdle(ctx, pool, fmt.Sprint(i)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := store.ReapExpiredIdle(ctx, pool, now); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
