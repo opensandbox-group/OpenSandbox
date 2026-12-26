@@ -78,7 +78,7 @@ func TestFileOwnershipRoundTripsUnmappedIDs(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	info, err := GetFileInfo(path)
+	info, err := GetFileInfo(path, false, false)
 	require.NoError(t, err)
 	require.Equal(t, "40123", info.Owner)
 	require.Equal(t, "40124", info.Group)
