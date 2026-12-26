@@ -17,9 +17,14 @@ package log
 import (
 	"context"
 	"os"
+	"strings"
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
+
+// EnvTerminationLog optionally overrides the termination message file path
+// written by Fatalf (default /dev/termination-log; empty value disables writes).
+const EnvTerminationLog = "OPENSANDBOX_EGRESS_TERMINATION_LOG"
 
 // Logger is the package-global sink used by egress; WithLogger is called from main after OTel/fields setup.
 var Logger slogger.Logger = slogger.MustNew(slogger.Config{Level: "info"}).Named("opensandbox.egress")
@@ -51,5 +56,17 @@ func Errorf(template string, args ...any) {
 func Fatalf(template string, args ...any) {
 	Logger.Errorf(template, args...)
 	_ = Logger.Sync()
+	writeFatalTerminationLog(template, args...)
 	os.Exit(1)
+}
+
+func terminationLogPath() string {
+	if v, ok := os.LookupEnv(EnvTerminationLog); ok {
+		return strings.TrimSpace(v)
+	}
+	return slogger.DefaultTerminationLogPath
+}
+
+func writeFatalTerminationLog(template string, args ...any) {
+	slogger.WriteTerminationLog(terminationLogPath(), slogger.FormatMessage(template, args...))
 }

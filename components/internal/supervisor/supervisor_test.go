@@ -23,12 +23,16 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/alibaba/opensandbox/internal/logger"
 )
 
 // The test binary re-execs itself to act as a fake child process. The mode
@@ -62,6 +66,31 @@ func TestMain(m *testing.M) {
 	case "write-stdout":
 		fmt.Println("hello from child")
 		os.Exit(0)
+	case "write-termlog-exit1":
+		msg := os.Getenv("CHILD_TERMLOG_MSG")
+		if os.Getenv("CHILD_TERMLOG_OVERSIZED") == "1" {
+			msg = "fatal policy: " + strings.Repeat("x", logger.MaxTerminationLogBytes)
+		}
+		logger.WriteTerminationLog(os.Getenv("CHILD_TERMLOG_PATH"), msg)
+		os.Exit(1)
+	case "write-termlog-once-then-hang":
+		marker := os.Getenv("CHILD_MARKER_PATH")
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
+			_ = os.WriteFile(marker, []byte("1"), 0o644)
+			logger.WriteTerminationLog(os.Getenv("CHILD_TERMLOG_PATH"), "transient attempt 1 error")
+			os.Exit(1)
+		}
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, syscall.SIGTERM)
+		if ready := os.Getenv("CHILD_READY_PATH"); ready != "" {
+			_ = os.WriteFile(ready, []byte("1"), 0o644)
+		}
+		<-c
+		os.Exit(0)
+	case "self-sigkill":
+		_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		time.Sleep(time.Second)
+		os.Exit(1)
 	default:
 		os.Exit(99)
 	}
@@ -381,5 +410,200 @@ func TestSanity(t *testing.T) {
 	_, err := strconv.Atoi("1")
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRun_BurstExitPreservesWorkerTerminationLog(t *testing.T) {
+	var buf bytes.Buffer
+	termLog := filepath.Join(t.TempDir(), "termination-log")
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-exit1",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_TERMLOG_MSG=failed to load initial egress policy: invalid CIDR",
+	)
+	spec.TerminationLog = termLog
+	spec.BurstMax = 3
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := Run(ctx, spec)
+	if !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	got := logger.ReadTerminationLog(termLog)
+	want := "supervisor: crashloop budget exceeded; last error: failed to load initial egress policy: invalid CIDR"
+	if got != want {
+		t.Fatalf("termination log = %q, want %q", got, want)
+	}
+}
+
+func TestRun_BurstExitCapsWrappedWorkerTerminationLogTo4096(t *testing.T) {
+	var buf bytes.Buffer
+	termLog := filepath.Join(t.TempDir(), "termination-log")
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-exit1",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_TERMLOG_OVERSIZED=1",
+	)
+	spec.TerminationLog = termLog
+	spec.BurstMax = 2
+	spec.BurstWindow = 5 * time.Second
+	true_ := true
+	spec.OnBurstExit = &true_
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := Run(ctx, spec); !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	raw, err := os.ReadFile(termLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > logger.MaxTerminationLogBytes {
+		t.Fatalf("len(raw) = %d, want <= %d", len(raw), logger.MaxTerminationLogBytes)
+	}
+	if !utf8.Valid(raw) {
+		t.Fatal("termination log is not valid UTF-8")
+	}
+	if !strings.HasPrefix(string(raw), "supervisor: crashloop budget exceeded; last error: fatal policy: xxx") {
+		t.Fatalf("unexpected prefix: %q", string(raw[:80]))
+	}
+	if !strings.HasSuffix(string(raw), "...") {
+		t.Fatalf("expected ellipsis suffix, got %q", string(raw[len(raw)-10:]))
+	}
+}
+
+func TestRun_BurstExitPopulatesSummaryWhenTerminationLogEmpty(t *testing.T) {
+	cases := []struct {
+		name       string
+		configure  func(s *Spec)
+		wantSubstr []string
+	}{
+		{
+			name: "worker exit code without termination message",
+			configure: func(s *Spec) {
+				s.Cmd, s.Args, s.Env = childCmd("exit1")
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", "exit_code=1", "reason=crashed"},
+		},
+		{
+			name: "worker killed by signal",
+			configure: func(s *Spec) {
+				s.Cmd, s.Args, s.Env = childCmd("self-sigkill")
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", "signal=killed", "reason=signaled"},
+		},
+		{
+			name: "worker launch failed",
+			configure: func(s *Spec) {
+				s.Cmd = filepath.Join(t.TempDir(), "does-not-exist-binary")
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", "reason=launch_failed"},
+		},
+		{
+			name: "pre-start hook failed",
+			configure: func(s *Spec) {
+				s.Cmd, s.Args, s.Env = childCmd("exit0")
+				s.PreStart = []Hook{{Argv: []string{"/bin/false"}}}
+			},
+			wantSubstr: []string{"supervisor: crashloop budget exceeded;", `prestart hook "/bin/false"`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			termLog := filepath.Join(t.TempDir(), "termination-log")
+			spec := baseSpec(&buf, newFakeClock())
+			tc.configure(&spec)
+			spec.TerminationLog = termLog
+			spec.BurstMax = 2
+			spec.BurstWindow = 5 * time.Second
+			true_ := true
+			spec.OnBurstExit = &true_
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := Run(ctx, spec); !errors.Is(err, ErrBurstExceeded) {
+				t.Fatalf("want ErrBurstExceeded, got %v", err)
+			}
+
+			got := logger.ReadTerminationLog(termLog)
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(got, sub) {
+					t.Errorf("termination log %q missing %q", got, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_ClearsStaleWorkerTerminationLogOnNextLaunch(t *testing.T) {
+	var buf bytes.Buffer
+	dir := t.TempDir()
+	termLog := filepath.Join(dir, "termination-log")
+	marker := filepath.Join(dir, "attempt1.done")
+	ready := filepath.Join(dir, "attempt2.ready")
+
+	spec := baseSpec(&buf, newFakeClock())
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"write-termlog-once-then-hang",
+		"CHILD_TERMLOG_PATH="+termLog,
+		"CHILD_MARKER_PATH="+marker,
+		"CHILD_READY_PATH="+ready,
+	)
+	spec.TerminationLog = termLog
+	spec.GracePeriod = 2 * time.Second
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(ready); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	if err := Run(ctx, spec); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if got := logger.ReadTerminationLog(termLog); got != "" {
+		t.Fatalf("expected stale termination log to be cleared on healthy restart, got %q", got)
+	}
+}
+
+func TestRun_MissingOrUnwritableTerminationLogDoesNotFail(t *testing.T) {
+	dir := t.TempDir()
+	for _, path := range []string{
+		filepath.Join(dir, "missing-parent", "termination-log"),
+		dir,
+	} {
+		var buf bytes.Buffer
+		spec := baseSpec(&buf, newFakeClock())
+		spec.Cmd, spec.Args, spec.Env = childCmd("exit1")
+		spec.TerminationLog = path
+		spec.BurstMax = 2
+		spec.BurstWindow = 5 * time.Second
+		true_ := true
+		spec.OnBurstExit = &true_
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := Run(ctx, spec)
+		cancel()
+		if !errors.Is(err, ErrBurstExceeded) {
+			t.Fatalf("path=%q: want ErrBurstExceeded, got %v", path, err)
+		}
 	}
 }

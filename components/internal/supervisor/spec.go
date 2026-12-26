@@ -53,6 +53,9 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 )
 
+// DefaultTerminationLogPath is the default container termination message path.
+const DefaultTerminationLogPath = logger.DefaultTerminationLogPath
+
 // Hook describes an auxiliary process invoked around the worker lifecycle.
 // Argv[0] is the executable; remaining entries are arguments. Hooks are
 // invoked directly (no shell); wrap in a shell script if expansion is needed.
@@ -103,6 +106,12 @@ type Spec struct {
 
 	// EventLog receives one JSON object per line. nil => os.Stderr.
 	EventLog io.Writer
+
+	// TerminationLog is the path to a Kubernetes-style termination message
+	// file (e.g. /dev/termination-log). When non-empty, Run clears stale
+	// content before launching each worker and preserves or populates a
+	// concise failure summary on ErrBurstExceeded. Empty disables handling.
+	TerminationLog string
 
 	// WorkerStdout / WorkerStderr forward the worker's standard streams.
 	// nil defaults to the supervisor's own streams.
