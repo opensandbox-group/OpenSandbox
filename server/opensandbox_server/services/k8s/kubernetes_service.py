@@ -131,6 +131,7 @@ from opensandbox_server.tenants.context import (
     get_current_tenant,
     get_observed_namespace,
     get_resolved_sandbox_ns,
+    is_admin_context,
     remember_resolved_sandbox_ns,
 )
 from opensandbox_server.tenants.provider import TenantProvider
@@ -386,11 +387,28 @@ class KubernetesSandboxService(
         """Try to locate a sandbox across all known namespaces.
 
         Used as fallback when ContextVar has no tenant context (background
-        renew workers, proxy path). Returns the namespace or None.
+        renew workers, proxy path, read-only admin lookups). Returns the
+        namespace or None.
         """
-        workload = self.workload_provider.get_workload(
-            sandbox_id=sandbox_id, namespace=self.namespace
-        )
+        try:
+            workload = self.workload_provider.get_workload(
+                sandbox_id=sandbox_id, namespace=self.namespace
+            )
+        except ApiException as exc:
+            if (
+                is_admin_context()
+                and self._tenant_provider is not None
+                and exc.status in (403, 404)
+            ):
+                logger.warning(
+                    "Skipping default namespace '%s' during admin sandbox lookup for '%s' (HTTP %s)",
+                    self.namespace,
+                    sandbox_id,
+                    exc.status,
+                )
+                workload = None
+            else:
+                raise
         if workload:
             return self.namespace
 
@@ -506,6 +524,8 @@ class KubernetesSandboxService(
         if found:
             remember_resolved_sandbox_ns(sandbox_id, found)
             return found
+        if is_admin_context() and self._tenant_provider is not None:
+            raise _build_sandbox_not_found_error(sandbox_id)
         return self.namespace
 
     async def _wait_for_sandbox_ready(
@@ -1562,6 +1582,54 @@ class KubernetesSandboxService(
             logger.error(f"Error getting sandbox {sandbox_id}: {e}")
             raise _build_k8s_api_error("get sandbox", e) from e
 
+    def _list_admin_namespaces(self) -> list[str]:
+        """Return deduplicated namespaces visible to an admin request."""
+        namespaces: list[str] = []
+        seen: set[str] = set()
+        if self.namespace:
+            namespaces.append(self.namespace)
+            seen.add(self.namespace)
+        if self._tenant_provider is not None:
+            for entry in self._tenant_provider.list_tenants():
+                if entry.namespace not in seen:
+                    seen.add(entry.namespace)
+                    namespaces.append(entry.namespace)
+        return namespaces
+
+    def _list_admin_workloads(self, label_selector: str) -> list[Any]:
+        """Aggregate workloads across all tenant namespaces for an admin context."""
+        assert self._tenant_provider is not None
+        if not getattr(self._tenant_provider, "supports_enumeration", True):
+            try:
+                return self.workload_provider.list_workloads_all_namespaces(label_selector)
+            except ApiException as exc:
+                if exc.status != 403:
+                    raise
+                logger.warning(
+                    "Cluster-wide admin sandbox list denied (HTTP 403); falling back to "
+                    "known tenant namespaces only."
+                )
+
+        workloads: list[Any] = []
+        for ns in self._list_admin_namespaces():
+            try:
+                workloads.extend(
+                    self.workload_provider.list_workloads(
+                        namespace=ns,
+                        label_selector=label_selector,
+                    )
+                )
+            except ApiException as exc:
+                if exc.status in (403, 404):
+                    logger.warning(
+                        "Skipping namespace '%s' during admin sandbox list (HTTP %s)",
+                        ns,
+                        exc.status,
+                    )
+                    continue
+                raise
+        return workloads
+
     def list_sandbox_objects(
         self,
         metadata: Optional[Dict[str, str]] = None,
@@ -1569,6 +1637,12 @@ class KubernetesSandboxService(
     ) -> list[Sandbox]:
         if label_selector is None:
             label_selector = build_sandbox_label_selector(metadata)
+        if is_admin_context() and self._tenant_provider is not None:
+            workloads = self._list_admin_workloads(label_selector)
+            return [
+                _build_sandbox_from_workload(workload, self.workload_provider)
+                for workload in workloads
+            ]
         workloads = self.workload_provider.list_workloads(
             namespace=self._resolve_namespace(),
             label_selector=label_selector,

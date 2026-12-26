@@ -20,6 +20,7 @@ from typing import Optional, Tuple
 from opensandbox_server.tenants.models import TenantEntry
 
 _current_tenant: ContextVar[Optional[TenantEntry]] = ContextVar("current_tenant", default=None)
+_is_admin: ContextVar[bool] = ContextVar("is_admin", default=False)
 
 # Namespace resolved for a sandbox id in the current execution flow only.
 _resolved_sandbox_ns: ContextVar[Optional[Tuple[str, str]]] = ContextVar(
@@ -38,6 +39,14 @@ def get_current_tenant() -> Optional[TenantEntry]:
 
 def set_current_tenant(tenant: Optional[TenantEntry]) -> None:
     _current_tenant.set(tenant)
+
+
+def is_admin_context() -> bool:
+    return _is_admin.get()
+
+
+def set_admin_context(is_admin: bool) -> None:
+    _is_admin.set(is_admin)
 
 
 def get_resolved_sandbox_ns(sandbox_id: str) -> Optional[str]:
