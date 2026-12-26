@@ -420,7 +420,7 @@ class SandboxPool internal constructor(
                             failure.message,
                         )
                         ensureAcquireRunActive(run)
-                        ensurePoolNamespaceActive()
+                        ensurePoolNamespaceActiveForAcquire(policy)
                         continue
                     } finally {
                         if (restoreInterrupt) {
