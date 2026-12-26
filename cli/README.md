@@ -298,9 +298,10 @@ Tracked background execution:
 osb command run <sandbox-id> --background -o json -- sh -c "sleep 10; echo done"
 osb command status <sandbox-id> <execution-id> -o json
 osb command logs <sandbox-id> <execution-id> -o json
+osb command wait <sandbox-id> <execution-id> --timeout 5m -o raw
 ```
 
-Background start errors or a stream ending before startup confirmation make the CLI exit non-zero without success metadata. After a successful start, use `command status` and `command logs` to check the process's eventual result.
+Background start errors or a stream ending before startup confirmation make the CLI exit non-zero without success metadata. After a successful start, use `command status` and `command logs` for one-time checks, or `command wait` to follow the combined output and return the remote exit code. Pass the last saved byte offset with `--cursor` to resume reading. A local wait timeout (exit 124) or Ctrl+C (exit 130) leaves the remote command alone.
 
 By default each payload word after `--` is quoted as a single shell token and the tokens are joined into one shell command line that the sandbox's shell runs. Shell syntax such as pipelines or redirection must therefore ride inside an explicit word (`-- sh -c 'echo hi > /tmp/x'`); an unquoted `$VAR` is expanded by your own terminal before the CLI sees it, while a quoted one reaches the sandbox shell literally. Add `--argv` to pass the arguments to the executable as a literal argv list (no shell) when values such as `$HOME`, quotes, embedded spaces, or empty strings must reach the process unchanged. `--argv` needs a sandbox image whose execd accepts argv requests:
 
