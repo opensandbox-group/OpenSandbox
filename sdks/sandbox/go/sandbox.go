@@ -133,6 +133,7 @@ type Sandbox struct {
 	egress    *EgressClient
 	origin    SandboxOrigin
 	mu        sync.Mutex
+	egressMu  sync.Mutex
 }
 
 // ID returns the sandbox identifier.
@@ -802,8 +803,9 @@ func (s *Sandbox) resolveExecd(ctx context.Context) error {
 }
 
 func (s *Sandbox) resolveEgress(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// The endpoint request can call Origin through a custom HTTP transport.
+	s.egressMu.Lock()
+	defer s.egressMu.Unlock()
 	if s.egress != nil {
 		return nil
 	}
