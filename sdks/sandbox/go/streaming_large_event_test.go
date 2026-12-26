@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,4 +46,62 @@ func TestStreaming_LargeEventLine(t *testing.T) {
 	require.True(t, strings.Contains(events[0].Data, text), "stdout payload must be delivered intact")
 	require.Equal(t, "execution_complete", events[1].Event)
 	require.Equal(t, `{"type":"execution_complete","timestamp":2,"execution_time":1}`, events[1].Data)
+}
+
+func TestStreamSSE_FragmentedLineAfterCRLF(t *testing.T) {
+	text := strings.Repeat("x", 128*1024)
+	body := io.MultiReader(
+		strings.NewReader("event: stdout\r"),
+		strings.NewReader("\ndata: "+text[:1024]),
+		strings.NewReader(text[1024:]+"\r\n\r"),
+		strings.NewReader("\ndata: done"),
+	)
+	var events []StreamEvent
+	err := streamSSE(context.Background(), &http.Response{Body: io.NopCloser(body)}, func(e StreamEvent) error {
+		events = append(events, e)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []StreamEvent{{Event: "stdout", Data: text}, {Data: "done"}}, events)
+}
+
+type sseChunkReader struct {
+	reader *strings.Reader
+}
+
+func (r sseChunkReader) Read(p []byte) (int, error) {
+	if len(p) > 4096 {
+		p = p[:4096]
+	}
+	return r.reader.Read(p)
+}
+
+func BenchmarkStreamSSEFragmentedLine(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"64KiB", 64 << 10},
+		{"256KiB", 256 << 10},
+		{"1MiB", 1 << 20},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			payload := "data: " + strings.Repeat("a", tc.size) + "\n\n"
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				resp := &http.Response{Body: io.NopCloser(sseChunkReader{strings.NewReader(payload)})}
+				err := streamSSE(context.Background(), resp, func(e StreamEvent) error {
+					if len(e.Data) != tc.size {
+						b.Fatalf("got %d bytes, want %d", len(e.Data), tc.size)
+					}
+					return nil
+				})
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
