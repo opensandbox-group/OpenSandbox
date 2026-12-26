@@ -97,7 +97,7 @@ The Ingress Gateway checks inbound requests in fixed order and strips authentica
 
 ## Server and Gateway Configuration (Administrators)
 
-Static header tokens work whenever `[ingress] mode = "gateway"` is enabled. Signed short-lived URLs additionally require at least one HMAC signing key shared between the Lifecycle Server and the Ingress Gateway:
+For Kubernetes Pod sandboxes, static header tokens work whenever `[ingress] mode = "gateway"` is enabled. For Fast Sandbox (`fsb-`) static header tokens — and for signed short-lived URLs on any backend — at least one HMAC signing key shared between the Lifecycle Server and the Ingress Gateway is also required:
 
 ```toml
 [ingress]

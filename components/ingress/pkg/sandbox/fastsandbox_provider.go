@@ -480,14 +480,14 @@ func (p *FastSandboxProvider) endpointInfo(response *fastpathv2.ResolveEndpointR
 	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(response.GetAnnotations())
 	if parseErr != nil {
 		return nil, &fastPathResolutionError{
-			public: errors.New("FastPath returned invalid secure-access annotation"),
+			public: fmt.Errorf("%w: FastPath returned invalid secure-access annotation", ErrResolutionUnavailable),
 			cause:  parseErr,
 		}
 	}
 	sandboxUID := strings.TrimSpace(response.GetSandboxUid())
 	if secureRequired && sandboxUID == "" {
 		return nil, &fastPathResolutionError{
-			public: errors.New("FastPath returned incomplete secure-access metadata"),
+			public: fmt.Errorf("%w: FastPath returned incomplete secure-access metadata", ErrResolutionUnavailable),
 			cause:  fmt.Errorf("FastPath %s set with empty sandbox_uid", AnnotationSecureAccess),
 		}
 	}

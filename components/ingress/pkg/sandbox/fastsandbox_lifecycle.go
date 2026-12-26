@@ -71,6 +71,7 @@ type SandboxProbe struct {
 	SandboxUID           string
 	SecureAccessRequired bool
 	SecureAccessKeyID    string
+	SecureAccessErr      error
 }
 
 func (p SandboxProbe) NotReadyError() error {
@@ -223,14 +224,19 @@ func ParseSecureAccessAnnotation(annotations map[string]string) (required bool, 
 // paused family (Pausing/Paused/Resuming) is uniformly wakeable; stopping,
 // stopped, and expired retained CRs are terminal.
 func ClassifySandboxInfo(info *fastpathv2.SandboxInfo) SandboxProbe {
-	secureRequired, secureKeyID, _ := ParseSecureAccessAnnotation(info.GetAnnotations())
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(info.GetAnnotations())
+	sandboxUID := strings.TrimSpace(info.GetIdentity().GetUid())
+	if parseErr == nil && secureRequired && sandboxUID == "" {
+		parseErr = fmt.Errorf("FastPath %s set with empty sandbox_uid", AnnotationSecureAccess)
+	}
 	probe := SandboxProbe{
 		RuntimeState:         info.GetRuntime().GetState(),
 		DataPlaneState:       info.GetDataPlane().GetState(),
 		CheckpointID:         info.GetCheckpoint().GetCheckpointId(),
-		SandboxUID:           strings.TrimSpace(info.GetIdentity().GetUid()),
+		SandboxUID:           sandboxUID,
 		SecureAccessRequired: secureRequired,
 		SecureAccessKeyID:    secureKeyID,
+		SecureAccessErr:      parseErr,
 	}
 	switch probe.RuntimeState {
 	case fastpathv2.RuntimeState_RUNTIME_STATE_READY,

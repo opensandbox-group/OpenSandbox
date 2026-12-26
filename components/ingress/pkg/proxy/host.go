@@ -86,6 +86,9 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 		// Resume invalidates cached routes, so resolve again after a successful wake.
 		if p.waker != nil && pr.routeKind == sandbox.RouteKindFastSandbox && errors.Is(err, sandbox.ErrSandboxNotReady) {
 			wakeErr := p.waker.WakeWithAuth(r.Context(), target, func(probe sandbox.SandboxProbe) error {
+				if probe.SecureAccessErr != nil {
+					return fmt.Errorf("%w: %v", signature.ErrVerifierNotConfigured, probe.SecureAccessErr)
+				}
 				_, authErr := p.verifySandboxAccess(pr, r, probe.SecureAccessRequired, "", probe.SecureAccessKeyID, probe.SandboxUID)
 				return authErr
 			})

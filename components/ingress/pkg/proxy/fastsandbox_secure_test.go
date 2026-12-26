@@ -326,3 +326,132 @@ func TestFastSandboxSecureAccessBlocksPreAuthWake(t *testing.T) {
 	require.Equal(t, int32(1), fp.resumeCalls.Load())
 	require.Equal(t, int32(1), pol.calls.Load())
 }
+
+func TestFastSandboxMalformedAnnotationFailsClosedBeforeWake(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	secret := []byte("secret-key-a-32-bytes-0123456789")
+	keys := map[string][]byte{"a": secret}
+	sigVerifier := &signature.Verifier{Keys: keys}
+	scopeVerifier := &routescope.Verifier{Keys: keys}
+
+	fp := &fakeSecureFastPath{
+		upstreamURL: upstream.URL,
+		sandboxUID:  "uid-fsb-bad-ann",
+		annotations: map[string]string{sandbox.AnnotationSecureAccess: "v2:k1"},
+	}
+	fp.paused.Store(true)
+
+	provider := sandbox.NewFastSandboxProviderWithResolver(fp, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	pol := &countingPolicy{}
+	waker, err := wake.NewWaker(wake.Config{ParkBudget: time.Second, ParkMax: 8, RestoreMax: 4}, provider, nil, pol)
+	require.NoError(t, err)
+
+	p := NewProxy(provider, ModeHeader, nil, sigVerifier, scopeVerifier, WithWaker(waker), WithFastSandboxNamespace("tenant-a"))
+
+	// Even with a valid f2 signed scope, a malformed/unknown annotation version must fail closed (503) before waking.
+	f2Valid := mintTestF2(secret, "a", "tenant-a", "fsb-bad-ann", 8080, uint64(time.Now().Add(time.Hour).Unix()))
+	req := httptest.NewRequest(http.MethodGet, "http://gateway.test/ping", nil)
+	req.Header.Set(SandboxIngress, f2Valid)
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Equal(t, int32(0), fp.resumeCalls.Load())
+	require.Equal(t, int32(0), pol.calls.Load())
+}
+
+type convergingFastPath struct {
+	*fakeSecureFastPath
+	converging atomic.Bool
+	probeReady chan struct{}
+}
+
+func (c *convergingFastPath) ResolveEndpoint(ctx context.Context, req *fastpathv2.ResolveEndpointRequest, opts ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+	if c.converging.Load() {
+		return nil, status.Error(codes.Unavailable, "assignment is not ready")
+	}
+	return c.fakeSecureFastPath.ResolveEndpoint(ctx, req, opts...)
+}
+
+func (c *convergingFastPath) GetSandbox(ctx context.Context, req *fastpathv2.GetSandboxRequest, opts ...grpc.CallOption) (*fastpathv2.GetSandboxResponse, error) {
+	ns := req.GetSandbox().GetNamespacedName().GetNamespace()
+	name := req.GetSandbox().GetNamespacedName().GetName()
+	if c.converging.Load() {
+		select {
+		case c.probeReady <- struct{}{}:
+		default:
+		}
+		return &fastpathv2.GetSandboxResponse{
+			Sandbox: &fastpathv2.SandboxInfo{
+				Identity:    &fastpathv2.SandboxIdentity{Uid: c.sandboxUID, Namespace: ns, Name: name},
+				Runtime:     &fastpathv2.RuntimeInfo{State: fastpathv2.RuntimeState_RUNTIME_STATE_CREATING},
+				DataPlane:   &fastpathv2.DataPlaneInfo{State: fastpathv2.DataPlaneState_DATA_PLANE_STATE_PENDING},
+				State:       fastpathv2.SandboxState_SANDBOX_STATE_RUNNING,
+				Annotations: c.annotations,
+			},
+		}, nil
+	}
+	return c.fakeSecureFastPath.GetSandbox(ctx, req, opts...)
+}
+
+func TestFastSandboxConvergingRejectsUnauthBeforeParkingSlot(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	secret := []byte("secret-key-a-32-bytes-0123456789")
+	keys := map[string][]byte{"a": secret}
+	sigVerifier := &signature.Verifier{Keys: keys}
+	scopeVerifier := &routescope.Verifier{Keys: keys}
+
+	baseFP := &fakeSecureFastPath{
+		upstreamURL: upstream.URL,
+		sandboxUID:  "uid-fsb-conv",
+		annotations: map[string]string{sandbox.AnnotationSecureAccess: "v1:a"},
+	}
+	fp := &convergingFastPath{
+		fakeSecureFastPath: baseFP,
+		probeReady:         make(chan struct{}, 1),
+	}
+	fp.converging.Store(true)
+
+	provider := sandbox.NewFastSandboxProviderWithResolver(fp, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	// ParkMax=1: the single authorized converging starter holds the only slot.
+	waker, err := wake.NewWaker(wake.Config{ParkBudget: 2 * time.Second, ParkMax: 1, RestoreMax: 1, RetryInterval: 20 * time.Millisecond}, provider, nil, wake.AllowAll())
+	require.NoError(t, err)
+
+	p := NewProxy(provider, ModeHeader, nil, sigVerifier, scopeVerifier, WithWaker(waker), WithFastSandboxNamespace("tenant-a"))
+	expectedStatic, err := sigVerifier.DeriveFastSandboxStaticToken("a", "tenant-a", "fsb-conv", "uid-fsb-conv")
+	require.NoError(t, err)
+	f1Token := mintTestF1(secret, "a", "tenant-a", "fsb-conv", 8080)
+
+	// Start an authorized request that enters Converging and holds the sole parkingLot slot.
+	authDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "http://gateway.test/ping", nil)
+		req.Header.Set(SandboxIngress, f1Token)
+		req.Header.Set(signature.OpenSandboxSecureAccessCanonical, expectedStatic)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		authDone <- rec.Code
+	}()
+
+	<-fp.probeReady
+	// Wait briefly until the starter parks in waitConverging.
+	time.Sleep(30 * time.Millisecond)
+
+	// Unauthenticated request joining the converging flight must immediately get 401 (not 503 parking-lot-full and not wait).
+	unauthReq := httptest.NewRequest(http.MethodGet, "http://gateway.test/ping", nil)
+	unauthReq.Header.Set(SandboxIngress, f1Token)
+	unauthRec := httptest.NewRecorder()
+	p.ServeHTTP(unauthRec, unauthReq)
+	require.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+	// Unblock convergence so the authorized caller completes cleanly.
+	fp.converging.Store(false)
+	require.Equal(t, http.StatusOK, <-authDone)
+}
