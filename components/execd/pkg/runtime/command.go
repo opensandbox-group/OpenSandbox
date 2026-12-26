@@ -404,7 +404,6 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 // runBackgroundCommand executes shell commands in detached mode.
 func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.CancelFunc, request *ExecuteCodeRequest) error {
 	session := c.newCommandID(request)
-	request.Hooks.OnExecuteInit(session)
 
 	pipe, err := c.combinedOutputDescriptor(session)
 	if err != nil {
@@ -474,14 +473,13 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		kernel.running = false
 		c.storeCommandKernel(session, kernel)
 		c.markCommandFinished(session, 255, startErr.Error())
+		request.Hooks.OnExecuteInit(session)
 		return fmt.Errorf("failed to start commands: %w", startErr)
 	}
 
-	// Register the kernel synchronously so that GetCommandStatus callers
-	// can find the session immediately after Execute returns. Previously
-	// this happened inside the goroutine, creating a race where the HTTP
-	// handler could return before the kernel was stored.
 	done := make(chan struct{})
+	// Register the kernel before the init event reports the session, so a
+	// client can query or interrupt it right away.
 	kernel.pid = cmd.Process.Pid
 	kernel.managed = mp
 	kernel.waitDone = done
@@ -541,6 +539,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		}
 	})
 
+	request.Hooks.OnExecuteInit(session)
 	request.Hooks.OnExecuteComplete(time.Since(startAt))
 	return nil
 }

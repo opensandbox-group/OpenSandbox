@@ -36,7 +36,6 @@ import (
 // runCommand executes shell commands and streams their output on Windows.
 func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest) error {
 	session := c.newCommandID(request)
-	request.Hooks.OnExecuteInit(session)
 
 	stdout, stderr, err := c.stdLogDescriptor(session)
 	if err != nil {
@@ -86,6 +85,15 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if err != nil {
 		close(done)
 		wg.Wait()
+		// Recorded as finished, so the id the init event reports has a status.
+		c.storeCommandKernel(session, &commandKernel{
+			stdoutPath: stdoutPath,
+			stderrPath: stderrPath,
+			startedAt:  startAt,
+			content:    request.commandContent(),
+		})
+		c.markCommandFinished(session, 255, err.Error())
+		request.Hooks.OnExecuteInit(session)
 		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "CommandExecError", EValue: err.Error()})
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
 		return nil
@@ -103,8 +111,15 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	}
 	c.storeCommandKernel(session, kernel)
 
-	err = cmd.Wait()
-	close(done)
+	err = errors.New("command wait did not complete")
+	safego.Go(func() {
+		defer close(done)
+		// Observe exit independently of blocked init or output callbacks.
+		err = cmd.Wait()
+	})
+
+	request.Hooks.OnExecuteInit(session)
+	<-done
 	wg.Wait()
 	if err == nil {
 		c.markCommandFinished(session, 0, "")
@@ -150,7 +165,6 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 // runBackgroundCommand executes shell commands in detached mode on Windows.
 func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.CancelFunc, request *ExecuteCodeRequest) error {
 	session := c.newCommandID(request)
-	request.Hooks.OnExecuteInit(session)
 
 	pipe, err := c.combinedOutputDescriptor(session)
 	if err != nil {
@@ -178,13 +192,21 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 	}
 
 	// Start the process synchronously so that the command kernel can be
-	// registered before Execute returns. This lets GetCommandStatus
-	// callers find the session immediately.
+	// registered before the init event reports the session.
 	err = cmd.Start()
 	if err != nil {
 		log.ErrorWithCommandID(session, "command: start failed: %v", err)
 		pipe.Close() // best-effort
 		cancel()
+		c.storeCommandKernel(session, &commandKernel{
+			stdoutPath:   stdoutPath,
+			stderrPath:   stderrPath,
+			startedAt:    startAt,
+			content:      request.commandContent(),
+			isBackground: true,
+		})
+		c.markCommandFinished(session, 255, err.Error())
+		request.Hooks.OnExecuteInit(session)
 		return fmt.Errorf("failed to start commands: %w", err)
 	}
 
@@ -219,6 +241,7 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		c.markCommandFinished(session, 0, "")
 	})
 
+	request.Hooks.OnExecuteInit(session)
 	request.Hooks.OnExecuteComplete(time.Since(startAt))
 	return nil
 }

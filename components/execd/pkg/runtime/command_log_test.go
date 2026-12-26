@@ -21,7 +21,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -209,11 +208,7 @@ func TestCommandFailureCompatibility(t *testing.T) {
 		require.NotEmpty(t, allocated)
 		if preparation {
 			require.Error(t, err)
-			if goruntime.GOOS == "windows" {
-				require.Equal(t, allocated, initialized)
-			} else {
-				require.Empty(t, initialized)
-			}
+			require.Empty(t, initialized)
 		} else {
 			require.NoError(t, err)
 			require.Equal(t, allocated, initialized)
