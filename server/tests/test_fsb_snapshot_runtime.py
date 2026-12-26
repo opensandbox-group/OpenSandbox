@@ -487,13 +487,13 @@ def test_invalid_action_bindings_fail_before_snapshot_rpc(bindings) -> None:
 
 
 @pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
-def test_create_captures_spec_envs_execd_access_token_without_leaking_verifier(mode) -> None:
+def test_create_captures_spec_envs_execd_access_token_without_replaying_startup_envs(mode) -> None:
     runtime, fastpath, k8s = _runtime()
     source = _sandbox_cr(
         "alpine:3.19",
         envs=[
             {"name": "APP_MODE", "value": "prod"},
-            {"name": "EMPTY_VAR"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
             {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:secret-verifier-digest"},
         ],
     )
@@ -503,25 +503,25 @@ def test_create_captures_spec_envs_execd_access_token_without_leaking_verifier(m
 
     assert status.state == SnapshotState.CREATING
     assert status.execd_auth_enabled is True
-    assert status.runtime_envs == {"APP_MODE": "prod", "EMPTY_VAR": ""}
+    assert status.runtime_envs == {}
     serialized = json.dumps(asdict(status)) + str(fastpath.create_requests[0])
     assert "EXECD_ACCESS_TOKEN" not in serialized
     assert "secret-verifier-digest" not in serialized
 
 
-def test_create_merges_spec_envs_with_runtime_init_and_strips_execd_token() -> None:
+def test_create_preserves_runtime_init_envs_and_spec_execd_auth() -> None:
     runtime, _fastpath, k8s = _runtime()
     source = _sandbox_cr(
         "alpine:3.19",
         envs=[
-            {"name": "SHARED", "value": "from-spec"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
             {"name": "SPEC_ONLY", "value": "yes"},
             {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:spec-verifier"},
         ],
         actionBindings=[
             {
                 "handler": "runtime-init",
-                "input": json.dumps({"envs": {"SHARED": "from-runtime-init", "INIT_ONLY": "1"}}),
+                "input": json.dumps({"envs": {"INIT_ONLY": "1"}}),
             }
         ],
     )
@@ -531,11 +531,7 @@ def test_create_merges_spec_envs_with_runtime_init_and_strips_execd_token() -> N
 
     assert status.state == SnapshotState.CREATING
     assert status.execd_auth_enabled is True
-    assert status.runtime_envs == {
-        "SHARED": "from-runtime-init",
-        "SPEC_ONLY": "yes",
-        "INIT_ONLY": "1",
-    }
+    assert status.runtime_envs == {"INIT_ONLY": "1"}
 
 
 @pytest.mark.parametrize(
@@ -547,8 +543,8 @@ def test_create_merges_spec_envs_with_runtime_init_and_strips_execd_token() -> N
         ["not-a-dict"],
         [{}],
         [{"name": "", "value": "x"}],
-        [{"name": "FOO", "value": 123}],
-        [{"name": "FOO", "value": None}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": 123}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": None}],
         [{"name": "EXECD_ACCESS_TOKEN", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}],
     ],
 )
@@ -560,7 +556,7 @@ def test_invalid_spec_envs_fail_before_snapshot_rpc(envs) -> None:
     assert fastpath.create_requests == []
 
 
-def test_snapshot_of_image_secure_access_sandbox_requires_runtime_init_rebind_on_restore() -> None:
+def test_snapshot_of_image_secure_access_sandbox_with_startup_envs_restores_with_runtime_init() -> None:
     from opensandbox_server.api.schema import ImageSpec
     from opensandbox_server.services.fast_sandbox.create_mapping import (
         UnsupportedFieldError,
@@ -572,13 +568,14 @@ def test_snapshot_of_image_secure_access_sandbox_requires_runtime_init_rebind_on
         "alpine:3.19",
         envs=[
             {"name": "APP", "value": "1"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
             {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:source-verifier"},
         ],
     )
 
     status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
     assert status.execd_auth_enabled is True
-    assert status.runtime_envs == {"APP": "1"}
+    assert status.runtime_envs == {}
 
     restore_without_init = CreateSandboxRequest.model_validate(
         {"snapshotId": SNAPSHOT_ID, "timeout": 600, "entrypoint": ["/bin/sh"]}
@@ -615,9 +612,10 @@ def test_snapshot_of_image_secure_access_sandbox_requires_runtime_init_rebind_on
     )
     runtime_init = next(b for b in mapped.action_bindings if b.handler == "runtime-init")
     payload = json.loads(runtime_init.input)
-    assert payload["envs"] == {"APP": "1", "EXTRA": "2"}
+    assert payload["envs"] == {"EXTRA": "2"}
     assert payload["accessTokenVerifier"] == "sha256:v1:fresh-verifier"
     assert "source-verifier" not in runtime_init.input
+    assert "EXECD_ENVS" not in runtime_init.input
 
 
 @pytest.mark.asyncio

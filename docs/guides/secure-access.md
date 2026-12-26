@@ -15,7 +15,7 @@ Secure Access enforces **inbound** authentication on sandbox endpoints (HTTP and
 | Backend / Mode | `secureAccess: true` | Notes |
 |---|---|---|
 | **Kubernetes Pod (`BatchSandbox` / `agent-sandbox`, on-demand)** | Supported | Requires `[ingress] mode = "gateway"` (signed URLs also require `[ingress.secure_access]` keys). |
-| **Fast Sandbox (`fsb-`, image / template / snapshot)** | Supported | Requires `[ingress] mode = "gateway"` with `[ingress.secure_access]` keys shared with Ingress Gateway; Header/URI modes use expiring `f2.` signed scopes, Wildcard uses OSEP-0011 signed labels. Guest `execd` token auth is layered automatically when `[execd].auth_signing_key_file` is configured. |
+| **Fast Sandbox (`fsb-`, image / template / snapshot)** | Supported | Requires `[ingress] mode = "gateway"` with `[ingress.secure_access]` keys shared with Ingress Gateway; Header/URI modes use expiring `f2.` signed scopes, Wildcard uses OSEP-0011 signed labels. When `[execd].auth_signing_key_file` is configured, guest `execd` token auth is layered automatically for `image` creates, and for `templateId` creates or `snapshotId` restores when `extensions["bootstrap.execd.runtime-init"] = "enable"` is passed on a `runtime-init`-capable pool (template creates without `runtime-init` are accepted with ingress protection only). |
 | **Kubernetes `extensions.poolRef` (pre-warmed `Pool`)** | Rejected (`400`) | Pre-created pool Pods cannot receive per-sandbox `EXECD_ACCESS_TOKEN` at startup. |
 | **Docker** | Rejected (`400`) | Not supported via per-sandbox `secureAccess: true`. |
 
@@ -25,7 +25,7 @@ Secure Access enforces **inbound** authentication on sandbox endpoints (HTTP and
 
 ### 1. Create a sandbox with `secureAccess`
 
-When `secureAccess` is enabled, `getEndpoint(port)` returns the static `OpenSandbox-Secure-Access` token in `endpoint.headers` (and SDKs automatically attach `X-EXECD-ACCESS-TOKEN` to all `execd` command/file calls, blocking unauthenticated peer Pods from reaching `execd` directly). To hand out a shareable browser or webhook URL without exposing the static token, call `getSignedEndpoint(port, expiresUnixSeconds)` (epoch **seconds**, not milliseconds):
+When `secureAccess` is enabled, `getEndpoint(port)` returns the static `OpenSandbox-Secure-Access` token in `endpoint.headers` (and when guest `execd` authentication is active—always on Kubernetes Pods, on Fast Sandbox `image` creates with `[execd].auth_signing_key_file`, and on Fast Sandbox `templateId`/`snapshotId` creates that also enable `bootstrap.execd.runtime-init` on a `runtime-init`-capable pool—`getEndpoint(44772)` also returns `X-EXECD-ACCESS-TOKEN` so SDKs authenticate `execd` command/file calls directly). To hand out a shareable browser or webhook URL without exposing the static token, call `getSignedEndpoint(port, expiresUnixSeconds)` (epoch **seconds**, not milliseconds):
 
 ::: code-group
 
@@ -118,7 +118,7 @@ key = "<raw-base64-encoded-secret>"
 ```
 
 - **Helm & Kubernetes Secrets**: Configure `server.gateway.secureAccess` (or `server.gateway.secureAccess.existingSecret`) on the `opensandbox-server` chart, or inject `OPENSANDBOX_SECURE_ACCESS_KEYS` (`a=<base64>[,b=...]`) and `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` (`a`) via environment variables (and `--secure-access-keys` on `opensandbox-ingress-gateway`).
-- **Zero-downtime key rotation**: Append a new `key_id` entry to both Server and Gateway, deploy, then switch `active_key` to the new ID. Keep the retired key entry until all previously issued signed URLs have expired.
+- **Zero-downtime key rotation**: Append a new `key_id` entry to both Server and Gateway, deploy, then switch `active_key` to the new ID. Keep the retired key entry until both all previously issued signed URLs have expired and all secure Fast Sandboxes created with that key (pinned in `opensandbox.io/secure-access`) have terminated; removing it earlier causes `503` on endpoint lookup and existing static-token requests.
 
 ## Troubleshooting
 

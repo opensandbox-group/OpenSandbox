@@ -431,25 +431,23 @@ class FastSandboxSnapshotRuntime:
             return None
         runtime_envs: dict[str, str] = {}
         execd_auth_enabled = False
+        # Only inspect spec.envs for EXECD_ACCESS_TOKEN auth state; startup-only
+        # envs (e.g. EXECD_ENVS) must not be replayed into runtime-init inputs.
         for item in raw_spec_envs:
             if not isinstance(item, dict):
                 return None
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 return None
-            is_execd_token = name.strip().upper() == EXECD_ACCESS_TOKEN_ENV
-            if item.get("valueFrom") is not None:
-                if is_execd_token:
-                    return None
+            if name.strip().upper() != EXECD_ACCESS_TOKEN_ENV:
                 continue
+            if item.get("valueFrom") is not None:
+                return None
             value = item.get("value", "")
             if not isinstance(value, str):
                 return None
-            if is_execd_token:
-                if value:
-                    execd_auth_enabled = True
-                continue
-            runtime_envs[name] = value
+            if value:
+                execd_auth_enabled = True
 
         bindings = spec.get("actionBindings", [])
         if not isinstance(bindings, list):
