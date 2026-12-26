@@ -35,6 +35,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 
+from opensandbox_server.services.constants import SnapshotErrorCodes
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathError,
@@ -620,10 +621,21 @@ class FastSandboxSnapshotRuntime:
                         self._retain_artifact_reprobe_at = (
                             time.monotonic() + _RETAIN_ARTIFACT_CACHE_SECONDS
                         )
-                else:
-                    raise RuntimeError(
-                        f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                    # Deleting an already retired CR succeeds without removing
+                    # the OCI manifests. Keep the row for a later retry.
+                    raise HTTPException(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        detail={
+                            "code": SnapshotErrorCodes.UNSUPPORTED_RUNTIME,
+                            "message": (
+                                "FastPath cannot delete OCI snapshot manifests. "
+                                "Retry when DeleteSnapshotManifest is available."
+                            ),
+                        },
                     ) from exc
+                raise RuntimeError(
+                    f"Failed to delete fsb snapshot manifest {manifest_ref}: {exc}"
+                ) from exc
             else:
                 with self._retain_artifact_lock:
                     self._peer_supports_retain_artifact = True

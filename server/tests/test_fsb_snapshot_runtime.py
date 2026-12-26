@@ -1532,6 +1532,32 @@ def test_sync_failed_response_cleans_up_or_falls_back_to_persisted_row() -> None
     assert fallback.state == SnapshotState.CREATING and fallback.reason == "snapshot_runtime_submitted"
 
 
+@pytest.mark.parametrize("old_peer", [True, False])
+def test_oci_snapshot_rolls_back_when_metadata_insert_fails(
+    snapshot_stack: _SnapshotStack, monkeypatch: pytest.MonkeyPatch, old_peer: bool
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base", poolRef="pool-oci"
+    )
+    manifest_ref = "oci://registry.example.com/snapshots@sha256:" + "a" * 64
+    fastpath.create_response = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref, snapshot_id="pair-1")
+    )
+    fastpath.manifest_delete_unimplemented = old_peer
+    monkeypatch.setattr(repo, "create", Mock(side_effect=sqlite3.OperationalError("insert failed")))
+
+    with pytest.raises(sqlite3.OperationalError, match="insert failed"):
+        service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="rollback"))
+
+    snapshot_name = fastpath.create_requests[0].request_id
+    if old_peer:
+        assert fastpath.deleted == [("default", snapshot_name)]
+    else:
+        assert fastpath.deleted_manifests == [("default", "pool-oci", manifest_ref, "pair-1", "")]
+        assert fastpath.deleted == []
+
+
 def test_rootfs_only_snapshot_requires_uid_and_fences_recreated_sandbox(
     snapshot_stack: _SnapshotStack,
 ) -> None:
@@ -1936,7 +1962,55 @@ def test_retire_cr_edge_cases_and_manifest_delete_generic_errors() -> None:
         )
 
 
-def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and_falls_back(
+@pytest.mark.parametrize("image_only", [False, True], ids=["manifest-ref", "image-fallback"])
+def test_oci_delete_after_cr_retirement_keeps_manifest_for_retry(
+    snapshot_stack: _SnapshotStack,
+    image_only: bool,
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    digest = "c" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base@sha256:" + "1" * 64, poolRef="pool-oci"
+    )
+    created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="retired-cr"))
+    creating = repo.get(created.id)
+    assert creating is not None
+    service._complete_snapshot(
+        creating,
+        SnapshotRuntimeStatus(
+            state=SnapshotState.READY,
+            image=manifest_ref,
+            manifest_ref=None if image_only else manifest_ref,
+            artifact_digest=digest,
+            fsb_snapshot_id="pair-1",
+        ),
+    )
+    assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+    assert fastpath.retired_crs == [("default", build_public_snapshot_name(created.id))]
+    fastpath.manifest_delete_unimplemented = True
+
+    with pytest.raises(HTTPException) as exc:
+        service.delete_snapshot(created.id)
+    assert exc.value.status_code == 500
+    assert cast(dict[str, str], exc.value.detail)["code"] == "SNAPSHOT::UNSUPPORTED_RUNTIME"
+    pending = repo.get(created.id)
+    assert pending is not None and pending.status.state == SnapshotState.DELETING
+
+    # A watch that read the Creating row can finish after the failed delete.
+    service._converge_from_runtime(creating)
+    service.recover_unfinished_snapshots()
+    assert repo.get(created.id) == pending
+    assert fastpath.deleted == []
+    assert fastpath.deleted_manifests == []
+
+    fastpath.manifest_delete_unimplemented = False
+    service.delete_snapshot(created.id)
+    assert fastpath.deleted_manifests == [("default", "pool-oci", manifest_ref, "pair-1", digest)]
+    assert repo.get(created.id) is None
+
+
+def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and_retries(
     tmp_path: Path,
 ) -> None:
     digest = "f" * 64
@@ -1973,11 +2047,14 @@ def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and
         assert fastpath.retired_crs == []
         assert fastpath.deleted == []
 
-        # Delete falls back cleanly to legacy DeleteSandboxSnapshot(retain_artifact=False).
-        service.delete_snapshot(created.id)
-        assert repo.get(created.id) is None
+        # An existing CR also cannot confirm synchronous manifest deletion.
+        with pytest.raises(HTTPException) as exc:
+            service.delete_snapshot(created.id)
+        assert exc.value.status_code == 500
+        pending = repo.get(created.id)
+        assert pending is not None and pending.status.state == SnapshotState.DELETING
         assert fastpath.deleted_manifests == []
-        assert fastpath.deleted == [("default", snap_name)]
+        assert fastpath.deleted == []
 
         # Once FastPath upgrades and the negative cache expires, CR retirement activates.
         fastpath.manifest_delete_unimplemented = False
@@ -1997,6 +2074,12 @@ def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and
         )
         assert service.get_snapshot(created_after.id).status.state == SnapshotState.READY.value
         assert fastpath.retired_crs == [("default", snap_name_after)]
+
+        service.recover_unfinished_snapshots()
+        assert repo.get(created.id) is None
+        assert fastpath.deleted_manifests == [
+            ("default", "pool-oci", manifest_ref, "pair-old-peer", digest)
+        ]
     finally:
         service.close()
 
