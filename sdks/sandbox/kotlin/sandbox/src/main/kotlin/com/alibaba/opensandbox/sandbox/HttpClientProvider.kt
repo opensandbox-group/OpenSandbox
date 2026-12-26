@@ -190,9 +190,12 @@ class HttpClientProvider(
      * so it sees the key again on a later hop, and the guard must get the last word on a
      * hop that leaves the origin. The other way round, server-proxy mode would attach the
      * key after the guard has run.
+     *
+     * Both are removed before they are added again, so a repeated call on a builder that
+     * already carries them leaves exactly one of each.
      */
     private fun OkHttpClient.Builder.addDataPlaneApiKeyInterceptor(): OkHttpClient.Builder {
-        networkInterceptors().removeAll { it is ProtectedHeadersRedirectInterceptor }
+        networkInterceptors().removeAll { it is DataPlaneApiKeyInterceptor || it is ProtectedHeadersRedirectInterceptor }
         addNetworkInterceptor(DataPlaneApiKeyInterceptor(config.useServerProxy, config.getApiKey()))
         addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
         return this
@@ -288,8 +291,14 @@ class HttpClientProvider(
         }
     }
 
-    // A network interceptor, so it sees the headers every application interceptor has
-    // settled on, including the endpoint headers that adapters add to cloned clients.
+    /**
+     * A network interceptor, so it sees the headers every application interceptor has settled
+     * on, including the endpoint headers that adapters add to cloned clients.
+     *
+     * Only for a client whose every call goes to a sandbox. It must not be installed on a
+     * client that also makes control-plane calls: in direct mode it would strip the key that
+     * [AuthenticationInterceptor] attached to them.
+     */
     private class DataPlaneApiKeyInterceptor(
         private val useServerProxy: Boolean,
         private val apiKey: String,

@@ -24,6 +24,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.util.concurrent.TimeUnit
@@ -59,12 +60,15 @@ class DataPlaneApiKeyTest {
     ) {
         HttpClientProvider(builder.build()).use { provider ->
             val endpoint = SandboxEndpoint(endpoint = "${server.hostName}:${server.port}", headers = endpointHeaders)
-            HealthAdapter(provider, endpoint).ping("sandbox-id")
+            // HealthAdapter.ping reports a failed request as false instead of throwing, so a
+            // broken interceptor would otherwise be indistinguishable from a dropped key.
+            assertTrue(HealthAdapter(provider, endpoint).ping("sandbox-id"), "the health request did not succeed")
         }
     }
 
     private fun recordedKeys(webServer: MockWebServer = server): List<String> {
-        val recorded = webServer.takeRequest(5, TimeUnit.SECONDS) ?: return emptyList()
+        // No request means no evidence: an absent key counts only once a request has arrived.
+        val recorded = requireNotNull(webServer.takeRequest(5, TimeUnit.SECONDS)) { "no request reached the server" }
         return recorded.headers.values("OPEN-SANDBOX-API-KEY")
     }
 
