@@ -110,6 +110,8 @@ from opensandbox_server.services.k8s.workload_access import (
     _delete_workload_or_404,
     _enforce_tenant_ownership,
     _get_owned_workload_or_404,
+    _get_owned_workload_with_source,
+    _refresh_owned_workload,
     _workload_labels,
 )
 from opensandbox_server.services.sandbox_service import SandboxService
@@ -2126,21 +2128,25 @@ class KubernetesSandboxService(
                 )
 
         try:
-            ns = self._resolve_namespace_for_lookup(sandbox_id)
-            workload = _get_owned_workload_or_404(
-                self.workload_provider,
-                ns,
-                sandbox_id,
+            # Namespace discovery itself probes the workload. Skip it in single-tenant mode.
+            ns = (
+                self._resolve_namespace()
+                if self._tenant_provider is None
+                else self._resolve_namespace_for_lookup(sandbox_id)
             )
-
+            provider = self.workload_provider
             if expires is not None:
+                workload = _get_owned_workload_or_404(provider, ns, sandbox_id)
                 endpoint = self._build_signed_endpoint(sandbox_id, port, expires)
-            elif resolve_internal:
-                endpoint = self.workload_provider.get_internal_endpoint(
-                    workload, port, sandbox_id
-                )
             else:
-                endpoint = self.workload_provider.get_endpoint_info(workload, port, sandbox_id)
+                workload, from_cache = _get_owned_workload_with_source(provider, ns, sandbox_id)
+                resolve = (
+                    provider.get_internal_endpoint if resolve_internal else provider.get_endpoint_info
+                )
+                endpoint = resolve(workload, port, sandbox_id)
+                if from_cache and endpoint is None:
+                    workload = _refresh_owned_workload(provider, ns, sandbox_id, workload)
+                    endpoint = resolve(workload, port, sandbox_id)
 
             if not endpoint:
                 raise HTTPException(

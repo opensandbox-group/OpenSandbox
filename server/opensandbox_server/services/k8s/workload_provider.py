@@ -83,6 +83,32 @@ class WorkloadProvider(ABC):
     plural: str
     expiration_field: Optional[str] = None
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for base in cls.__mro__:
+            if "get_workload_with_source" in base.__dict__:
+                return
+            if "get_workload" not in base.__dict__:
+                continue
+
+            # Bind the first getter (including mixins) so super() cannot re-enter a child override.
+            _getter = base.__dict__["get_workload"]
+            desc_get = getattr(type(_getter), "__get__", None)
+
+            def authoritative_read(
+                self: "WorkloadProvider", sandbox_id: str, namespace: str, *,
+                allow_informer_start: bool = True,
+            ) -> tuple[Any, bool]:
+                bound = desc_get(_getter, self, type(self)) if desc_get is not None else _getter
+                if allow_informer_start:
+                    return bound(sandbox_id=sandbox_id, namespace=namespace), False
+                return bound(
+                    sandbox_id=sandbox_id, namespace=namespace, allow_informer_start=False
+                ), False
+
+            cls.get_workload_with_source = authoritative_read
+            return
+
     def __init__(
         self,
         k8s_client: Optional["K8sClient"] = None,
@@ -138,7 +164,22 @@ class WorkloadProvider(ABC):
     ) -> Optional[Any]:
         """Get workload by sandbox ID; returns None when not found."""
         pass
-    
+
+    def get_workload_with_source(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+    ) -> tuple[Any, bool]:
+        """Return (workload, from_cache). Custom reads are authoritative by default.
+
+        Providers reporting a cache hit must support ``get_live_workload_by_name``
+        for the returned CRD's exact metadata.name.
+        """
+        # Older providers only accept sandbox_id and namespace.
+        if allow_informer_start:
+            return self.get_workload(sandbox_id=sandbox_id, namespace=namespace), False
+        return self.get_workload(
+            sandbox_id=sandbox_id, namespace=namespace, allow_informer_start=False
+        ), False
+
     @abstractmethod
     def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
         """Delete a workload resource, raising ApiException on failure.

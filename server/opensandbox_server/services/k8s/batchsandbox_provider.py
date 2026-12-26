@@ -21,7 +21,7 @@ import json
 import shlex
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Dict, List, Any, Mapping, Optional
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Any, Mapping, Optional
 
 from fastapi import HTTPException, status
 
@@ -99,6 +99,8 @@ from opensandbox_server.services.k8s.provider_common import (
     _container_to_dict,
     _extract_platform_unschedulable_message_from_pod,
     _workload_platform_constraint_scope,
+    read_crd_workload_with_source,
+    read_live_crd_workload_by_name,
 )
 from opensandbox_server.services.k8s.status_helpers import (
     IMAGE_PULL_CONDITION_REASONS,
@@ -1032,6 +1034,12 @@ class BatchSandboxProvider(WorkloadProvider):
         }
 
 
+    def _resource_name_candidates(self, sandbox_id: str) -> Iterator[str]:
+        yield sandbox_id
+        legacy_name = self.legacy_resource_name(sandbox_id)
+        if legacy_name != sandbox_id:
+            yield legacy_name
+
     def subscribe_workload(
         self, sandbox_id: str, namespace: str, callback: Callable[[str, Dict[str, Any]], None]
     ) -> Optional[Callable[[], None]]:
@@ -1040,41 +1048,30 @@ class BatchSandboxProvider(WorkloadProvider):
             version=self.version,
             namespace=namespace,
             plural=self.plural,
-            names=[sandbox_id, self.legacy_resource_name(sandbox_id)],
+            names=list(self._resource_name_candidates(sandbox_id)),
             callback=callback,
         )
 
     def get_workload(
-        self,
-        sandbox_id: str,
-        namespace: str,
-        *,
-        allow_informer_start: bool = True,
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
     ) -> Optional[Dict[str, Any]]:
-        workload = self.k8s_client.get_custom_object(
-            group=self.group,
-            version=self.version,
-            namespace=namespace,
-            plural=self.plural,
-            name=sandbox_id,
+        # A subclass calling super().get_workload() must not re-enter its fallback.
+        workload, _ = BatchSandboxProvider.get_workload_with_source(
+            self, sandbox_id, namespace, allow_informer_start=allow_informer_start
+        )
+        return workload
+
+    def get_workload_with_source(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        return read_crd_workload_with_source(
+            self, namespace, self._resource_name_candidates(sandbox_id),
             allow_informer_start=allow_informer_start,
         )
-        if workload:
-            return workload
 
-        legacy_name = self.legacy_resource_name(sandbox_id)
-        if legacy_name != sandbox_id:
-            return self.k8s_client.get_custom_object(
-                group=self.group,
-                version=self.version,
-                namespace=namespace,
-                plural=self.plural,
-                name=legacy_name,
-                allow_informer_start=allow_informer_start,
-            )
+    def get_live_workload_by_name(self, name: str, namespace: str) -> Optional[Dict[str, Any]]:
+        return read_live_crd_workload_by_name(self, name, namespace)
 
-        return None
-    
     @staticmethod
     def _deletion_propagation_policy(batchsandbox: Dict[str, Any]) -> str:
         # Keep executor and main containers alive until the task cleanup finalizer
