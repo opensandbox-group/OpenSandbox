@@ -817,7 +817,7 @@ func getSandboxAllocation(obj kclient.Object) (*sandboxAllocation, error) {
 
 func getPoolAllocation(pool *sandboxv1alpha1.Pool) (*poolAllocation, error) {
 	store := newInMemoryAllocationStore()
-	if err := store.Recover(ctx, k8sClient); err != nil {
+	if err := store.RecoverPool(ctx, k8sClient, pool.Namespace, pool.Name); err != nil {
 		return nil, err
 	}
 	return store.GetAllocation(ctx, pool)

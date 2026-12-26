@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
 func TestInMemoryAllocationStore_GetAllocation_Empty(t *testing.T) {
@@ -194,13 +195,16 @@ func TestInMemoryAllocationStore_Recover(t *testing.T) {
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox1, sandbox2, sandbox3).
 		Build()
 
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
+	assert.NoError(t, err)
+	err = store.RecoverPool(ctx, client, "default", "pool2")
 	assert.NoError(t, err)
 
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod1"])
@@ -254,13 +258,14 @@ func TestInMemoryAllocationStore_Recover_ReleaseOnlyOwnPods(t *testing.T) {
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox2, sandbox1).
 		Build()
 
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
 	assert.NoError(t, err)
 
 	assert.Equal(t, "sandbox2", store.pools["default/pool1"].data["pod1"])
@@ -319,13 +324,14 @@ func TestInMemoryAllocationStore_Recover_ReleasePodReassignedMultipleTimes(t *te
 
 	client := fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox3, sandbox2, sandbox1).
 		Build()
 
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
 	assert.NoError(t, err)
 
 	assert.Equal(t, "sandbox3", store.pools["default/pool1"].data["pod1"])
@@ -359,10 +365,11 @@ func TestInMemoryAllocationStore_Recover_ClearsExisting(t *testing.T) {
 
 	client = fake.NewClientBuilder().
 		WithScheme(scheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
 		WithObjects(sandbox).
 		Build()
 
-	err := store.Recover(ctx, client)
+	err := store.RecoverPool(ctx, client, "default", "pool1")
 	assert.NoError(t, err)
 
 	_, exists := store.pools["default/pool1"].data["old-pod"]
