@@ -19,6 +19,7 @@ import {
   PoolEmptyException,
   PoolNotRunningException,
   PoolStateStoreUnavailableException,
+  SandboxApiException,
   SandboxReadyTimeoutException,
 } from "./core/exceptions.js";
 import { subscribeAbort } from "./internal/abort.js";
@@ -31,6 +32,8 @@ import {
   PoolDestroyState,
   PoolState,
   PooledSandboxCreateReason,
+  PooledSandboxDestroyReason,
+  PooledSandboxKillOutcome,
   type IdleEntry,
   type PoolCreationSpec,
   type PoolHealthCheck,
@@ -54,6 +57,7 @@ interface ResolvedPoolOptions {
   connectionConfig: ConnectionConfig;
   creationSpec: PoolCreationSpec;
   sandboxCreator?: SandboxPoolOptions["sandboxCreator"];
+  sandboxDestroyer?: SandboxPoolOptions["sandboxDestroyer"];
   stateStore: PoolStateStore;
   ownerId: string;
   warmupCreateQps: number;
@@ -183,6 +187,12 @@ function policyCreates(policy: AcquirePolicy): boolean {
   return policy === AcquirePolicy.DIRECT_CREATE || policy === AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE;
 }
 
+function classifyKillError(error: unknown): PooledSandboxKillOutcome {
+  return error instanceof SandboxApiException && error.statusCode === 404
+    ? PooledSandboxKillOutcome.NOT_FOUND
+    : PooledSandboxKillOutcome.FAILED;
+}
+
 function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
@@ -292,6 +302,7 @@ export class SandboxPool {
           : new ConnectionConfig(options.connectionConfig),
       creationSpec,
       sandboxCreator: options.sandboxCreator,
+      sandboxDestroyer: options.sandboxDestroyer,
       stateStore: options.stateStore ?? new InMemoryPoolStateStore(),
       ownerId: options.ownerId?.trim() ?? makeOwnerId(),
       warmupCreateQps: options.warmupCreateQps ?? 10,
@@ -441,7 +452,10 @@ export class SandboxPool {
           lastError = cause;
           break;
         }
-        void this.killSandboxIds(result.discardedAliveSandboxIds).catch(() => undefined);
+        void this.killSandboxIds(
+          result.discardedAliveSandboxIds,
+          PooledSandboxDestroyReason.ACQUIRE_STALE,
+        ).catch(() => undefined);
         if (!result.sandboxId) break;
         attempted = true;
         let sandbox: Sandbox | undefined;
@@ -464,8 +478,14 @@ export class SandboxPool {
           }
         } catch (cause) {
           lastError = cause;
-          await sandbox?.close().catch(() => undefined);
-          void this.killSandboxId(result.sandboxId).catch(() => undefined);
+          const reason = options.signal?.aborted
+            ? PooledSandboxDestroyReason.ACQUIRE_ROLLBACK
+            : PooledSandboxDestroyReason.ACQUIRE_UNHEALTHY;
+          if (sandbox) {
+            this.disposeSandboxInBackground(sandbox, reason);
+          } else {
+            void this.killSandboxId(result.sandboxId, reason).catch(() => undefined);
+          }
           if (options.signal?.aborted) throw options.signal.reason;
           this.options.logger?.warn?.("pool idle sandbox connect or health check failed", {
             poolName: this.options.poolName,
@@ -484,7 +504,7 @@ export class SandboxPool {
           await this.renewAcquired(sandbox, options.sandboxTimeoutSeconds);
           await this.ensureAcquireStillRunning(generation);
         } catch (cause) {
-          await this.killAndClose(sandbox);
+          await this.killAndClose(sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK);
           throw cause;
         }
         return sandbox;
@@ -516,7 +536,7 @@ export class SandboxPool {
         options.signal?.throwIfAborted();
         return sandbox;
       } catch (cause) {
-        await this.killAndClose(sandbox);
+        await this.killAndClose(sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK);
         throw cause;
       }
     } finally {
@@ -560,7 +580,7 @@ export class SandboxPool {
         Array.from({ length: Math.min(concurrency, sandboxIds.length) }, async () => {
           while (next < sandboxIds.length) {
             const sandboxId = sandboxIds[next++];
-            await this.killSandboxId(sandboxId!);
+            await this.killSandboxId(sandboxId!, PooledSandboxDestroyReason.RELEASE_ALL_IDLE);
           }
         }),
       );
@@ -692,7 +712,10 @@ export class SandboxPool {
       this.options.acquireMinRemainingTtlSeconds,
     );
     if (!isCurrentRun()) return;
-    await this.killSandboxIds(reaped.discardedAliveSandboxIds);
+    await this.killSandboxIds(
+      reaped.discardedAliveSandboxIds,
+      PooledSandboxDestroyReason.RECONCILE_EXPIRED,
+    );
     if (!isCurrentRun()) return;
 
     const maxIdle = (await stateStore.getMaxIdle(poolName)) ?? this.options.maxIdle;
@@ -700,7 +723,7 @@ export class SandboxPool {
     while (idleCount > maxIdle && isCurrentRun()) {
       const sandboxId = await stateStore.tryTakeIdle(poolName);
       if (!sandboxId) break;
-      await this.killSandboxId(sandboxId);
+      await this.killSandboxId(sandboxId, PooledSandboxDestroyReason.RECONCILE_EXCESS);
       idleCount -= 1;
     }
     if (!isCurrentRun()) return;
@@ -838,7 +861,9 @@ export class SandboxPool {
           return true;
         });
         if (!didCommit) {
-          await this.killAndClose(sandbox);
+          const uncommitted = sandbox;
+          sandbox = undefined;
+          await this.killAndClose(uncommitted, PooledSandboxDestroyReason.WARMUP_ROLLBACK);
           return;
         }
         committed = true;
@@ -853,7 +878,9 @@ export class SandboxPool {
         lease.release = undefined;
       }
     } catch (cause) {
-      if (sandbox && !committed) await this.killAndClose(sandbox);
+      if (sandbox && !committed) {
+        await this.killAndClose(sandbox, PooledSandboxDestroyReason.WARMUP_ROLLBACK);
+      }
       throw cause;
     } finally {
       this.inFlightOperations -= 1;
@@ -1011,41 +1038,130 @@ export class SandboxPool {
     await sandbox.renew(timeoutSeconds);
   }
 
-  private async killSandboxIds(sandboxIds: string[]): Promise<void> {
+  private async killSandboxIds(
+    sandboxIds: string[],
+    reason: PooledSandboxDestroyReason,
+  ): Promise<void> {
     if (sandboxIds.length === 0) return;
     this.inFlightOperations += 1;
     try {
       const pooledManager = this.manager;
-      let manager: SandboxManager;
+      let manager: SandboxManager | undefined;
       try {
         manager = pooledManager ?? this.createManager();
       } catch (error) {
-        this.options.logger?.warn?.("failed to create manager for pooled sandbox cleanup", { error });
-        return;
+        this.options.logger?.warn?.("failed to create manager for pooled sandbox cleanup", {
+          poolName: this.options.poolName,
+          reason,
+          error,
+        });
       }
       try {
         for (const sandboxId of sandboxIds) {
-          try {
-            await manager.killSandbox(sandboxId);
-          } catch (error) {
-            this.options.logger?.warn?.("failed to kill pooled sandbox", { sandboxId, error });
+          let killOutcome = PooledSandboxKillOutcome.FAILED;
+          if (manager) {
+            try {
+              await manager.killSandbox(sandboxId);
+              killOutcome = PooledSandboxKillOutcome.KILLED;
+            } catch (error) {
+              killOutcome = classifyKillError(error);
+              this.options.logger?.warn?.("failed to kill pooled sandbox", {
+                poolName: this.options.poolName,
+                sandboxId,
+                reason,
+                error,
+              });
+            }
           }
+          this.notifySandboxDestroyer(sandboxId, reason, killOutcome);
         }
       } finally {
-        if (!pooledManager) await manager.close().catch(() => undefined);
+        if (manager && !pooledManager) await manager.close().catch(() => undefined);
       }
     } finally {
       this.inFlightOperations -= 1;
     }
   }
 
-  private async killSandboxId(sandboxId: string): Promise<void> {
-    await this.killSandboxIds([sandboxId]);
+  private async killSandboxId(
+    sandboxId: string,
+    reason: PooledSandboxDestroyReason,
+  ): Promise<void> {
+    await this.killSandboxIds([sandboxId], reason);
   }
 
-  private async killAndClose(sandbox: Sandbox): Promise<void> {
-    await sandbox.kill().catch(() => undefined);
-    await sandbox.close().catch(() => undefined);
+  private disposeSandboxInBackground(
+    sandbox: Sandbox,
+    reason: PooledSandboxDestroyReason,
+  ): void {
+    this.inFlightOperations += 1;
+    void this.killAndClose(sandbox, reason)
+      .catch(() => undefined)
+      .finally(() => {
+        this.inFlightOperations -= 1;
+      });
+  }
+
+  private async killAndClose(
+    sandbox: Sandbox,
+    reason: PooledSandboxDestroyReason,
+  ): Promise<void> {
+    const sandboxId = String(sandbox.id);
+    try {
+      let killOutcome: PooledSandboxKillOutcome;
+      try {
+        await sandbox.kill();
+        killOutcome = PooledSandboxKillOutcome.KILLED;
+      } catch (error) {
+        killOutcome = classifyKillError(error);
+        this.options.logger?.warn?.("failed to kill pooled sandbox", {
+          poolName: this.options.poolName,
+          sandboxId,
+          reason,
+          error,
+        });
+      }
+      this.notifySandboxDestroyer(sandboxId, reason, killOutcome, sandbox);
+    } finally {
+      try {
+        await sandbox.close();
+      } catch {
+        // Best-effort local transport cleanup.
+      }
+    }
+  }
+
+  private notifySandboxDestroyer(
+    sandboxId: string,
+    reason: PooledSandboxDestroyReason,
+    killOutcome: PooledSandboxKillOutcome,
+    sandbox?: Sandbox,
+  ): void {
+    const destroyer = this.options.sandboxDestroyer;
+    if (!destroyer) return;
+    const logFailure = (error: unknown) => {
+      this.options.logger?.warn?.("pooled sandbox destroyer failed", {
+        poolName: this.options.poolName,
+        ownerId: this.options.ownerId,
+        sandboxId,
+        reason,
+        killOutcome,
+        error,
+      });
+    };
+    try {
+      const result = destroyer({
+        poolName: this.options.poolName,
+        ownerId: this.options.ownerId,
+        sandboxId,
+        reason,
+        killOutcome,
+        ...(sandbox !== undefined ? { sandbox } : {}),
+      });
+      void Promise.resolve(result).catch(logFailure);
+    } catch (error) {
+      logFailure(error);
+    }
   }
 
   private async ensureAcquireStillRunning(generation: number): Promise<void> {

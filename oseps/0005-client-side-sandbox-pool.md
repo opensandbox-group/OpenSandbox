@@ -29,6 +29,7 @@ status: implemented
   - [State Store Abstraction](#state-store-abstraction)
   - [Pool and Sandbox Lifecycle](#pool-and-sandbox-lifecycle)
     - [Lifecycle operation pseudocode](#lifecycle-operation-pseudocode)
+    - [Unclaimed Sandbox Teardown Hook (`sandboxDestroyer`)](#unclaimed-sandbox-teardown-hook-sandboxdestroyer)
   - [Acquire Flow and Method Semantics](#acquire-flow-and-method-semantics)
     - [Acquire pseudocode](#acquire-pseudocode)
     - [Acquire sequence (simplified)](#acquire-sequence-simplified)
@@ -306,6 +307,8 @@ Configuration keys:
 - `primaryLockTtl` (optional): lock TTL for distributed primary ownership.
 - `emptyBehavior` (optional): behavior when idle buffer is empty (`DIRECT_CREATE` or `FAIL_FAST`).
 - `stateStore` (required): injected implementation of `PoolStateStore`.
+- `sandboxCreator` (optional): custom factory hook overriding default sandbox creation while keeping pool warmup, idle membership, renewal, and cleanup semantics intact.
+- `sandboxDestroyer` (optional): symmetric best-effort teardown hook paired with `sandboxCreator`, invoked when the pool or `SandboxPoolManager` discards an unclaimed sandbox.
 
 Default derivation (when omitted):
 - `warmupConcurrency = max(1, ceil(maxIdle * 0.2))`
@@ -459,6 +462,27 @@ stateDiagram-v2
     Retiring --> Terminated
     Terminated --> [*]
 ```
+
+#### Unclaimed Sandbox Teardown Hook (`sandboxDestroyer`)
+
+To support callers whose `sandboxCreator` provisions external per-slot resources (for example, externally managed persistent volumes with `deleteOnSandboxTermination: false`), `SandboxPool` and `SandboxPoolManager` expose an optional, backward-compatible `sandboxDestroyer` hook symmetric with `sandboxCreator`.
+
+Contract semantics (normative):
+
+- **Zero breaking changes**: `sandboxDestroyer` is optional and decoupled from `PoolStateStore`; neither `PoolStateStore` nor `acquire() -> Sandbox` changes signature. Omitting `sandboxDestroyer` preserves existing behavior.
+- **Trigger timing (kill before detached destroyer)**: The pool or pool manager always performs its own best-effort remote `kill` first so container termination and external mount detachment begin before caller cleanup (and callers cannot accidentally leak containers by forgetting to kill). Once the kill attempt settles — whether it succeeds or fails (for example, 404 or transient API error) — `sandboxDestroyer` is invoked best-effort and detached (fire-and-forget, not awaited by the pool). On local rollback paths, `sandbox.close()` proceeds immediately in `finally` without waiting for async work in `sandboxDestroyer`; callers needing to await external cleanup before process exit can track their own promises inside the callback. In `SandboxPoolManager.destroy()`, if an in-flight kill aborts due to `drainTimeout`, `destroy()` fails immediately with `PoolDestroyIncompleteException` without exceeding the drain deadline.
+- **Minimal context**: `{ poolName, ownerId, sandboxId, reason, killOutcome, sandbox? }`. `killOutcome` reports the outcome of the pool's remote kill attempt: `KILLED` (deletion accepted by server; runtime cleanup may still finish asynchronously), `NOT_FOUND` (HTTP 404; sandbox record already absent), or `FAILED` (kill could not be confirmed — non-404 API error, network error, custom kill failure, or temporary manager initialization failure). On `KILLED` or `NOT_FOUND`, callers can generally proceed with external resource cleanup; on `FAILED`, the sandbox may still be running so callers should defer destructive cleanup of attached external resources (such as RWO volumes) or rely on out-of-band GC. `sandbox` is provided on local rollback/failure paths where the pool already holds a connected `Sandbox` handle, and omitted on ID-only reap/drain paths.
+- **Discard reasons**: Covers every unclaimed slot discard path:
+  - `RECONCILE_EXPIRED`: near-expiry idle sandbox reaped during reconcile.
+  - `RECONCILE_EXCESS`: excess idle sandbox shrunk above `maxIdle` during reconcile.
+  - `ACQUIRE_STALE`: near-expiry idle sandbox skipped during `acquire`.
+  - `ACQUIRE_UNHEALTHY`: idle candidate discarded during `acquire` after connect or readiness check failed.
+  - `ACQUIRE_ROLLBACK`: unclaimed sandbox rolled back during `acquire` (post-claim renew or lifecycle check failure, caller abort, or direct-create fallback failure).
+  - `WARMUP_ROLLBACK`: warmup sandbox rolled back before committing to the idle buffer (readiness, preparer, post-prepare check, renew, leadership loss, or shutdown/abort).
+  - `RELEASE_ALL_IDLE`: idle sandbox explicitly drained via `releaseAllIdle()`.
+  - `POOL_DESTROY`: idle sandbox drained during `SandboxPoolManager.destroy()`.
+- **Non-blocking isolation**: Because `sandboxDestroyer` runs detached once remote kill settles, a slow or never-settling callback MUST NEVER wedge or stall pool state transitions (`reconcile`, `acquire`, `warmup`, `releaseAllIdle`, `shutdown`, `destroy`), prevent remaining sandboxes from being cleaned up, hold open local transports (`sandbox.close()`), or push `SandboxPoolManager.destroy()` past `drainTimeout`. Any synchronous throw or asynchronous rejection from `sandboxDestroyer` MUST be caught and logged as a warning, with zero unhandled rejections, and MUST NEVER overwrite or mask original lifecycle or business exceptions.
+- **Best-effort scope**: `sandboxDestroyer` only fires for unclaimed sandboxes actively discarded by the pool or pool manager. Acquired sandboxes are caller-owned, and idle entries that expire after their full server-side TTL or while all client replicas are unavailable still rely on out-of-band external resource GC.
 
 ### Acquire Flow and Method Semantics
 
@@ -806,6 +830,7 @@ Test plan includes:
 - Acquire fallback tests: idle connect failure triggers stale-id cleanup and direct-create fallback path.
 - Replenish boundedness tests: leader-only create path respects `warmupConcurrency` and allows small best-effort overshoot under concurrent acquire/reconcile races.
 - Fault-injection tests for backend creation failures and timeouts.
+- Teardown hook (`sandboxDestroyer`) tests covering every unclaimed discard reason, kill-before-destroyer ordering, `killOutcome` classification (`KILLED` / `NOT_FOUND` / `FAILED` including failed/404 kills and manager init failure), local handle vs. ID-only context, non-blocking detached execution for slow/never-settling callbacks, and exception isolation for synchronous throws and asynchronous rejections.
 - Integration tests in local and remote environments.
 - Compatibility tests for non-pool SDK usage.
 - Soak tests for leak/retire correctness.
