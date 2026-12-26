@@ -19,7 +19,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
+	"io"
+	"net"
 	"path/filepath"
 	"strings"
 	"time"
@@ -30,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -148,17 +152,21 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 func (r *SandboxSnapshotReconciler) handleCommitting(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
+	recovery := findSnapshotRecovery(snapshot)
 	jobName := r.getJobName(snapshot)
 	job := &batchv1.Job{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: jobName}, job); err != nil {
 		if errors.IsNotFound(err) {
+			if recovery != nil {
+				return r.reconcileSourceRecovery(ctx, snapshot, "", recovery)
+			}
 			log.Info("Commit job not found, re-creating", "job", jobName)
 			return r.handlePending(ctx, snapshot)
 		}
 		return ctrl.Result{}, err
 	}
 
-	if job.Status.Succeeded > 0 {
+	if recovery == nil && job.Status.Succeeded > 0 {
 		log.Info("Commit job succeeded", "job", jobName)
 		if err := r.updateSnapshotStatusFromSucceededCommitJob(ctx, snapshot, job); err != nil {
 			return ctrl.Result{}, err
@@ -168,21 +176,89 @@ func (r *SandboxSnapshotReconciler) handleCommitting(ctx context.Context, snapsh
 	}
 
 	if failedCond := findJobCondition(job.Status.Conditions, batchv1.JobFailed); failedCond != nil {
-		message := "Commit job failed"
-		if failedCond.Message != "" {
-			message = failedCond.Message
+		if recovery == nil {
+			message := failedCond.Message
+			if message == "" {
+				message = "Commit job failed"
+			}
+			// Remember the failed commit before creating recovery work. Job TTL can
+			// remove both Jobs before the controller observes their final state.
+			snapshot = snapshot.DeepCopy()
+			snapshot.Status.SourceRecoveryPodUID = imageCommitterEnvValue(job, "SOURCE_POD_UID")
+			markSnapshotRecovery(&snapshot.Status, message)
+			if err := r.Status().Update(ctx, snapshot); err != nil {
+				return ctrl.Result{}, err
+			}
+			recovery = findSnapshotRecovery(snapshot)
 		}
-		log.Info("Commit job failed", "job", jobName, "message", message)
-		if err := r.ensureUnpauseJob(ctx, snapshot, imageCommitterEnvValue(job, "SOURCE_POD_UID")); err != nil {
-			log.Error(err, "Failed to create best-effort unpause job")
-		}
-		r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "JobFailed", "Commit job failed")
-		_ = r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "CommitJobFailed", message)
-		return ctrl.Result{}, nil
+		return r.reconcileSourceRecovery(ctx, snapshot, imageCommitterEnvValue(job, "SOURCE_POD_UID"), recovery)
+	}
+	if recovery != nil {
+		return r.reconcileSourceRecovery(ctx, snapshot, "", recovery)
 	}
 
 	log.Info("Commit job still running", "job", jobName)
 	return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+}
+
+func (r *SandboxSnapshotReconciler) reconcileSourceRecovery(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID string, recovery *sandboxv1alpha1.SandboxSnapshotCondition) (ctrl.Result, error) {
+	message := recovery.Message
+	if sourcePodUID == "" {
+		sourcePodUID = snapshot.Status.SourceRecoveryPodUID
+	}
+	job, err := r.ensureUnpauseJob(ctx, snapshot, sourcePodUID, recovery.Reason == sourceRecoverySubmitted)
+	var failed *batchv1.JobCondition
+	if err == nil && job != nil {
+		failed = findJobCondition(job.Status.Conditions, batchv1.JobFailed)
+		if failed == nil {
+			// FailureTarget can precede Failed while Kubernetes waits for Pods to terminate.
+			failed = findJobCondition(job.Status.Conditions, batchv1.JobFailureTarget)
+		}
+		if recovery.Reason == sourceRecoveryPending {
+			snapshot = snapshot.DeepCopy()
+			findSnapshotRecovery(snapshot).Reason = sourceRecoverySubmitted
+			if err := r.Status().Update(ctx, snapshot); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		// Do not let TTL remove the Job before its existence is recorded.
+		if job.Spec.TTLSecondsAfterFinished == nil {
+			before := job.DeepCopy()
+			job.Spec.TTLSecondsAfterFinished = ptrToInt32(int32(defaultTTLSecondsAfterFinished))
+			if err := r.Patch(ctx, job, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	switch {
+	case errors.IsAlreadyExists(err):
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	case err != nil:
+		if isRetryableUnpauseJobError(err) &&
+			recovery.LastTransitionTime != nil && time.Since(recovery.LastTransitionTime.Time) < r.getCommitJobTimeout() {
+			return ctrl.Result{}, err
+		}
+		message += "; source unpause recovery failed: " + err.Error()
+	case job == nil:
+		// There was no source to recover, or it has already expired.
+	case failed != nil:
+		message += "; source recovery failed"
+		if failed.Message != "" {
+			message += ": " + failed.Message
+		}
+	case findJobCondition(job.Status.Conditions, batchv1.JobComplete) == nil:
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	r.Recorder.Eventf(snapshot, corev1.EventTypeWarning, "JobFailed", "%s", message)
+	return ctrl.Result{}, r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "CommitJobFailed", message)
+}
+
+func isRetryableUnpauseJobError(err error) bool {
+	var netErr net.Error
+	return errors.IsTimeout(err) || errors.IsServerTimeout(err) || errors.IsServiceUnavailable(err) ||
+		errors.IsInternalError(err) || errors.IsTooManyRequests(err) || stderrors.Is(err, io.EOF) ||
+		stderrors.Is(err, io.ErrUnexpectedEOF) || utilnet.IsConnectionReset(err) ||
+		(stderrors.As(err, &netErr) && netErr.Timeout())
 }
 
 func findJobCondition(conditions []batchv1.JobCondition, conditionType batchv1.JobConditionType) *batchv1.JobCondition {
@@ -669,34 +745,45 @@ func mergeLocalObjectReferences(base, required []corev1.LocalObjectReference) []
 	return result
 }
 
-func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID string) error {
+func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID string, submitted bool) (*batchv1.Job, error) {
 	if snapshot.Status.SourcePodName == "" || snapshot.Status.SourceNodeName == "" || len(snapshot.Status.Containers) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	jobName := r.getUnpauseJobName(snapshot)
 	existingJob := &batchv1.Job{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: jobName}, existingJob); err == nil {
-		return nil
+	jobKey := types.NamespacedName{Namespace: snapshot.Namespace, Name: jobName}
+	err := r.Get(ctx, jobKey, existingJob)
+	if errors.IsNotFound(err) && r.APIReader != nil {
+		err = r.APIReader.Get(ctx, jobKey, existingJob)
+	}
+	if err == nil {
+		if !metav1.IsControlledBy(existingJob, snapshot) {
+			return nil, fmt.Errorf("recovery Job is not owned by this snapshot")
+		}
+		return existingJob, nil
 	} else if !errors.IsNotFound(err) {
-		return err
+		return nil, err
+	}
+	if submitted || sourcePodUID == "" {
+		return nil, fmt.Errorf("recovery Job is no longer available")
 	}
 
 	workloadContract := snapshotcontract.WorkloadContract{Provider: snapshotcontract.ProviderRootfs}
 	if snapshot.Status.Format == sandboxv1alpha1.SandboxSnapshotFormatQEMUV1 {
 		pod := &corev1.Pod{}
 		if err := r.Get(ctx, types.NamespacedName{Namespace: snapshot.Namespace, Name: snapshot.Status.SourcePodName}, pod); err != nil {
-			return fmt.Errorf("get source Pod for QEMU recovery: %w", err)
+			return nil, fmt.Errorf("get source Pod for QEMU recovery: %w", err)
 		}
 		var err error
 		workloadContract, err = snapshotcontract.ContractFromPod(pod)
 		if err != nil {
-			return fmt.Errorf("resolve QEMU recovery contract: %w", err)
+			return nil, fmt.Errorf("resolve QEMU recovery contract: %w", err)
 		}
 	}
 	job, err := r.buildUnpauseJob(snapshot, workloadContract)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Propagate the source Pod UID from the commit job so image-committer can
 	// do secure container matching on unpause, consistent with the commit path.
@@ -711,7 +798,15 @@ func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapsh
 			}
 		}
 	}
-	return r.Create(ctx, job)
+	if err := r.Create(ctx, job); err != nil {
+		if r.APIReader != nil && isRetryableUnpauseJobError(err) {
+			if r.APIReader.Get(ctx, jobKey, existingJob) == nil && metav1.IsControlledBy(existingJob, snapshot) {
+				return existingJob, nil
+			}
+		}
+		return nil, err
+	}
+	return job, nil
 }
 
 func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.SandboxSnapshot, contracts ...snapshotcontract.WorkloadContract) (*batchv1.Job, error) {
@@ -751,9 +846,8 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 			},
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit:            ptrToInt32(0),
-			TTLSecondsAfterFinished: ptrToInt32(int32(defaultTTLSecondsAfterFinished)),
-			ActiveDeadlineSeconds:   ptrToInt64(int64(r.getCommitJobTimeout().Seconds())),
+			BackoffLimit:          ptrToInt32(2),
+			ActiveDeadlineSeconds: ptrToInt64(int64(r.getCommitJobTimeout().Seconds())),
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
 					RestartPolicy:    corev1.RestartPolicyNever,
