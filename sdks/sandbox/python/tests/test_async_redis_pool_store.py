@@ -15,19 +15,28 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from test_redis_pool_store import _FakeRedis
 
+from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import (
     PoolDestroyedException,
     PoolStateStoreUnavailableException,
 )
-from opensandbox.pool_redis import AsyncRedisPoolStateStore
+from opensandbox.pool import PoolCreationSpec, SandboxPoolAsync
+from opensandbox.pool_redis import AsyncRedisPoolStateStore, RedisPoolStateStore
 from opensandbox.pool_types import PoolDestroyState
 
 
@@ -165,6 +174,92 @@ async def test_async_redis_store_max_idle_is_shared(
     assert await store.get_max_idle("pool") == 7
     await store.set_max_idle("pool", 0)
     assert await store.get_max_idle("pool") == 0
+
+
+@pytest.fixture()
+def redis_socket() -> Iterator[str]:
+    executable = shutil.which("redis-server")
+    if not executable:
+        pytest.skip("redis-server is required to exercise the warmup Lua script")
+
+    # Keep the Unix socket path short even on macOS. Never use a shared Redis.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = f"{directory}/redis.sock"
+        with subprocess.Popen(
+            [executable, "--port", "0", "--unixsocket", path, "--save", ""],
+            cwd=directory,
+        ) as server:
+            try:
+                deadline = time.monotonic() + 5
+                with Redis(unix_socket_path=path) as client:
+                    while True:
+                        try:
+                            client.ping()
+                            break
+                        except RedisConnectionError:
+                            if server.poll() is not None or time.monotonic() >= deadline:
+                                raise
+                            time.sleep(0.01)
+                yield path
+            finally:
+                server.terminate()
+
+
+@pytest.mark.asyncio
+async def test_redis_warmup_counts_expired_entries_until_reaped(redis_socket: str) -> None:
+    with Redis(unix_socket_path=redis_socket) as client:
+        async with AsyncRedis(unix_socket_path=redis_socket) as async_client:
+            store = RedisPoolStateStore(client)
+            remote = AsyncRedisPoolStateStore(async_client)
+            store.set_max_idle("pool", 1)
+            assert store.try_put_idle_for_warmup("pool", "first")
+            assert not await remote.try_put_idle_for_warmup("pool", "late")
+
+            # Expire the entry without reaping it or relying on wall-clock sleeps.
+            client.hset(store._idle_expires_key("pool"), "first", "0")
+            assert not store.try_put_idle_for_warmup("pool", "late")
+            assert not await remote.try_put_idle_for_warmup("pool", "late")
+            assert store.snapshot_counters("pool").idle_count == 1
+
+            store.reap_expired_idle("pool", datetime.now(timezone.utc))
+            assert await remote.try_put_idle_for_warmup("pool", "late")
+            assert store.try_take_idle("pool") == "late"
+            assert store.try_take_idle("pool") is None
+
+
+@pytest.mark.asyncio
+async def test_async_redis_warmup_dropped_after_remote_resize_to_zero(
+    async_redis_store: tuple[AsyncRedisPoolStateStore, Any, str],
+) -> None:
+    store, client, prefix = async_redis_store
+    remote = AsyncRedisPoolStateStore(client, prefix)
+    closed = asyncio.Event()
+    sandbox = AsyncMock(id="late")
+    sandbox.is_healthy.return_value = True
+    sandbox.close.side_effect = closed.set
+
+    async def shrink_during_warmup(_: Any) -> None:
+        await remote.set_max_idle("pool", 0)
+
+    pool = SandboxPoolAsync(
+        pool_name="pool",
+        max_idle=1,
+        state_store=store,
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        sandbox_manager_factory=AsyncMock(),
+        sandbox_creator=AsyncMock(return_value=sandbox),
+        warmup_sandbox_preparer=shrink_during_warmup,
+    )
+    await pool.start()
+    try:
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        sandbox.kill.assert_awaited_once()
+        assert (await pool.snapshot()).failure_count == 0
+        assert (await remote.snapshot_counters("pool")).idle_count == 0
+        assert await remote.try_take_idle("pool") is None
+    finally:
+        await pool.shutdown(False)
 
 
 @pytest.mark.asyncio

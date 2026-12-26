@@ -19,6 +19,7 @@
 import json
 import logging
 from datetime import timedelta
+from typing import Literal
 
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.exceptions import (
@@ -29,6 +30,8 @@ from opensandbox.exceptions import (
 from opensandbox.models.execd import Execution, RunCommandOpts
 
 logger = logging.getLogger(__name__)
+
+CommandStreamMode = Literal["foreground", "background", "session"]
 
 
 def resolve_run_in_session_timeout(timeout: timedelta | None) -> int | None:
@@ -89,13 +92,39 @@ def build_run_in_session_request_body(
     )
 
 
-def decode_sse_event_data(data: str) -> EventNode | None:
+def decode_sse_event_data(
+    data: str, mode: CommandStreamMode
+) -> tuple[EventNode, bool] | None:
+    """Decode an event and indicate whether to close the response after dispatch.
+
+    For foreground commands, a terminal frame with an explicit integer
+    ``execution_complete.exit_code`` of zero or a nonzero integer ``error.exit_code``
+    must be the last frame. The SDK closes the stream immediately
+    after dispatching it and discards any later output. If the exit code is
+    missing or ``null``, the SDK keeps draining the stream for legacy output.
+    """
     if not data.strip():
         return None
 
     try:
         event_dict = json.loads(data)
-        return EventNode(**event_dict)
+        node = EventNode(**event_dict)
     except Exception as e:
         logger.error(f"Failed to parse SSE event data: {data}", exc_info=e)
         return None
+
+    if mode == "background":
+        return node, node.type == "execution_complete"
+
+    # Older servers may send output after a terminal event. Only trust an
+    # explicit integer on the wire, before any coercion or legacy inference.
+    if mode == "foreground":
+        if node.type == "execution_complete":
+            code = event_dict.get("exit_code")
+            return node, type(code) is int and code == 0
+        if node.type == "error" and node.error is not None:
+            raw_error = event_dict.get("error")
+            if isinstance(raw_error, dict):
+                code = raw_error.get("exit_code")
+                return node, type(code) is int and code != 0
+    return node, False

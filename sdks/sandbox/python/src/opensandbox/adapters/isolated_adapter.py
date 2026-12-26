@@ -370,9 +370,10 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
 
                 dispatcher = ExecutionEventDispatcher(execution, handlers)
                 async for event in aiter_sse_events(response):
-                    event_node = decode_sse_event_data(event.data)
-                    if event_node is None:
+                    decoded = decode_sse_event_data(event.data, "session")
+                    if decoded is None:
                         continue
+                    event_node, _ = decoded
                     await dispatcher.dispatch(event_node)
 
             require_command_terminal(execution)

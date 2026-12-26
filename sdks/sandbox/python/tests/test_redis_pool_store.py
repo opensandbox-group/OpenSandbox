@@ -14,18 +14,22 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 
+from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
     PoolDestroyedException,
     PoolStateStoreUnavailableException,
 )
+from opensandbox.pool import PoolCreationSpec, SandboxPoolSync
 from opensandbox.pool_redis import RedisPoolStateStore
 from opensandbox.pool_types import PoolDestroyState
 
@@ -169,6 +173,42 @@ def test_redis_store_max_idle_is_shared(
     assert store.get_max_idle("pool") == 0
 
 
+def test_redis_warmup_dropped_when_last_slot_is_taken(
+    redis_store: tuple[RedisPoolStateStore, Any, str],
+) -> None:
+    store, client, prefix = redis_store
+    remote = RedisPoolStateStore(client, prefix)
+    closed = threading.Event()
+    sandbox = Mock(id="late")
+    sandbox.is_healthy.return_value = True
+    sandbox.close.side_effect = closed.set
+
+    def fill_during_warmup(_: Any) -> None:
+        remote.put_idle("pool", "first")
+        assert remote.try_put_idle_for_warmup("pool", "first")
+
+    pool = SandboxPoolSync(
+        pool_name="pool",
+        max_idle=1,
+        state_store=store,
+        connection_config=ConnectionConfigSync(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        sandbox_manager_factory=Mock(),
+        sandbox_creator=Mock(return_value=sandbox),
+        warmup_sandbox_preparer=fill_during_warmup,
+    )
+    pool.start()
+    try:
+        assert closed.wait(timeout=2)
+        sandbox.kill.assert_called_once()
+        assert pool.snapshot().failure_count == 0
+        assert remote.snapshot_counters("pool").idle_count == 1
+        assert remote.try_take_idle("pool") == "first"
+        assert remote.try_take_idle("pool") is None
+    finally:
+        pool.shutdown(False)
+
+
 def test_redis_store_destroy_fences_writes_and_preserves_tombstone(
     redis_store: tuple[RedisPoolStateStore, Any, str],
 ) -> None:
@@ -296,13 +336,16 @@ class _FakeRedis(Redis):
         self._hashes: dict[str, dict[str, str]] = {}
 
     def eval(self, script: str, numkeys: int, *args: Any) -> Any:
-        del numkeys
         if "LPOP" in script:
             min_remaining_ttl_ms = int(args[2]) if len(args) >= 3 else 0
             return self._take_idle(args[0], args[1], min_remaining_ttl_ms)
         if "RPUSH" in script:
+            assert numkeys in (4, 5)
             return self._put_idle(
-                args[0], args[1], args[2], args[3], args[4], int(args[5])
+                *args[:4],
+                args[numkeys],
+                int(args[numkeys + 1]),
+                max_idle_key=args[4] if numkeys == 5 else None,
             )
         if "SET" in script and "NX" in script:
             return int(self._acquire_lock(args[0], args[1], args[2], int(args[3])))
@@ -416,6 +459,8 @@ class _FakeRedis(Redis):
         idle_ttl_key: str,
         sandbox_id: str,
         default_ttl_ms: int,
+        *,
+        max_idle_key: str | None,
     ) -> int:
         if self.get(destroy_state_key) is not None:
             return -1
@@ -431,6 +476,9 @@ class _FakeRedis(Redis):
         current = expires.get(sandbox_id)
         if current is not None and int(current) > now:
             return 0
+        max_idle = self.get(max_idle_key) if max_idle_key is not None else None
+        if max_idle is not None and len(expires) + (current is None) > int(max_idle):
+            return -2
         if current is not None:
             self.lrem(list_key, 0, sandbox_id)
         self._lists.setdefault(list_key, []).append(sandbox_id)
