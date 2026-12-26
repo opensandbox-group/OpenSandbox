@@ -28,6 +28,7 @@ import okhttp3.ConnectionPool
 import okhttp3.Headers
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 import org.slf4j.LoggerFactory
@@ -84,6 +85,7 @@ class HttpClientProvider(
     private val httpClientLazy =
         lazy {
             rootClientLazy.value.newBuilder()
+                .addDataPlaneApiKeyInterceptor()
                 .applyStandardTimeouts()
                 .addRetryInterceptor()
                 .addLoggingInterceptor()
@@ -171,12 +173,33 @@ class HttpClientProvider(
                 .writeTimeout(config.requestTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .callTimeout(0, TimeUnit.MILLISECONDS)
                 .addInterceptor(ExtraHeadersInterceptor(getSseHeaders()))
+                .addDataPlaneApiKeyInterceptor()
                 .addStreamingRetryInterceptor()
                 .addLoggingInterceptor()
                 .build()
         }
 
     val sseClient: OkHttpClient by sseClientLazy
+
+    /**
+     * Puts [DataPlaneApiKeyInterceptor] ahead of [ProtectedHeadersRedirectInterceptor] on a
+     * client that talks to a sandbox.
+     *
+     * Both are network interceptors, so OkHttp runs them on every redirect hop. The key
+     * interceptor has to go first: each hop is rebuilt from the application-level request,
+     * so it sees the key again on a later hop, and the guard must get the last word on a
+     * hop that leaves the origin. The other way round, server-proxy mode would attach the
+     * key after the guard has run.
+     *
+     * Both are removed before they are added again, so a repeated call on a builder that
+     * already carries them leaves exactly one of each.
+     */
+    private fun OkHttpClient.Builder.addDataPlaneApiKeyInterceptor(): OkHttpClient.Builder {
+        networkInterceptors().removeAll { it is DataPlaneApiKeyInterceptor || it is ProtectedHeadersRedirectInterceptor }
+        addNetworkInterceptor(DataPlaneApiKeyInterceptor(config.useServerProxy, config.getApiKey()))
+        addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
+        return this
+    }
 
     /**
      * Installs [RetryInterceptor] and disables OkHttp's built-in connection
@@ -265,6 +288,47 @@ class HttpClientProvider(
                     .header("OPEN-SANDBOX-API-KEY", apiKey)
                     .build(),
             )
+        }
+    }
+
+    /**
+     * A network interceptor, so it sees the headers every application interceptor has settled
+     * on, including the endpoint headers that adapters add to cloned clients.
+     *
+     * Only for a client whose every call goes to a sandbox. It must not be installed on a
+     * client that also makes control-plane calls: in direct mode it would strip the key that
+     * [AuthenticationInterceptor] attached to them.
+     */
+    private class DataPlaneApiKeyInterceptor(
+        private val useServerProxy: Boolean,
+        private val apiKey: String,
+    ) : Interceptor {
+        override fun intercept(chain: Interceptor.Chain): Response {
+            val request = chain.request()
+            if (!useServerProxy) {
+                // Direct requests terminate inside the sandbox, which performs no auth:
+                // the tenant key must not travel there, whoever supplied it.
+                return chain.proceed(withoutApiKey(request))
+            }
+            // An endpoint-scoped or explicit key wins, whatever its casing.
+            if (request.header("OPEN-SANDBOX-API-KEY") != null || apiKey.isBlank()) {
+                return chain.proceed(request)
+            }
+            return chain.proceed(
+                request.newBuilder()
+                    .header("OPEN-SANDBOX-API-KEY", apiKey)
+                    .build(),
+            )
+        }
+
+        private fun withoutApiKey(request: Request): Request {
+            val names = request.headers.names().filter { it.equals("OPEN-SANDBOX-API-KEY", ignoreCase = true) }
+            if (names.isEmpty()) {
+                return request
+            }
+            val builder = request.newBuilder()
+            names.forEach { builder.removeHeader(it) }
+            return builder.build()
         }
     }
 
