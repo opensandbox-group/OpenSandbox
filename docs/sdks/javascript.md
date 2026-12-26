@@ -155,6 +155,8 @@ while (true) {
 }
 ```
 
+Pass `cancelOnDisconnect: true` in `RunCommandOpts` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations & Volumes
@@ -180,7 +182,7 @@ for await (const event of sandbox.files.watch!("/workspace", { recursive: true }
 }
 ```
 
-For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
+For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). For large files, pass a stream such as `fs.createReadStream(path)`. Don't set an encoding on it: text chunks are always written as UTF-8, so `"latin1"` or `"base64"` would change the file. To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
 
 ### Administration & Metrics (`SandboxManager`)
 

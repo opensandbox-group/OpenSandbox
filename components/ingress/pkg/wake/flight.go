@@ -225,7 +225,8 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				return false
 			case probeErr == nil:
 				*checkpointID = probe.CheckpointID
-			case errors.Is(probeErr, sandbox.ErrSandboxNotFound):
+			case errors.Is(probeErr, sandbox.ErrSandboxNotFound),
+				errors.Is(probeErr, sandbox.ErrSandboxLifecycleRejected):
 				f.finish(probeErr)
 				return false
 			default:

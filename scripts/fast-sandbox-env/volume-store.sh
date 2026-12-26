@@ -24,11 +24,11 @@ VOLUME_STORE_DRIVER="${VOLUME_STORE_DRIVER:-auto}"
 # Active runtime driver during in-place `VOLUME_STORE_DRIVER=all` hot-switching.
 VOLUME_STORE_ACTIVE_DRIVER="${VOLUME_STORE_ACTIVE_DRIVER:-}"
 # Preserve whether the caller explicitly pinned VOLUME_STORE_MOUNT_PATH so
-# self-hosted per-node drivers (nfs4, juicefs, all) can default to a mount path
-# under a dedicated parent (/var/lib/fast-sandbox-volumes/store) without
-# colliding with Kind's /var/lib/fast-sandbox StateRoot bind mount.
+# all hostPath drivers default to a child mountpoint under a dedicated parent
+# (/var/lib/fast-sandbox-volumes/store) outside /var/lib/fast-sandbox StateRoot,
+# allowing HostToContainer propagation of host remounts into running Pods.
 VOLUME_STORE_MOUNT_PATH_EXPLICIT="${VOLUME_STORE_MOUNT_PATH:-}"
-VOLUME_STORE_MOUNT_PATH="${VOLUME_STORE_MOUNT_PATH:-/var/lib/fast-sandbox/volumes}"
+VOLUME_STORE_MOUNT_PATH="${VOLUME_STORE_MOUNT_PATH:-/var/lib/fast-sandbox-volumes/store}"
 VOLUME_STORE_HOST_PATH="${VOLUME_STORE_HOST_PATH:-/var/lib/fast-sandbox-volumes}"
 VOLUME_STORE_PER_NODE_MOUNT="${VOLUME_STORE_PER_NODE_MOUNT:-auto}"
 VOLUME_STORE_PER_NODE_CONTAINER_ROOT="${VOLUME_STORE_PER_NODE_CONTAINER_ROOT:-/var/lib/fast-sandbox-volumes}"

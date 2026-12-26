@@ -373,6 +373,25 @@ func TestFilesystemControllerSearchFilesMatchesLiteralBang(t *testing.T) {
 	require.Equal(t, bang, files[0].Path)
 }
 
+func TestFilesystemControllerSearchFilesNegatedGroupKeepsRestOfPattern(t *testing.T) {
+	tmpDir := t.TempDir()
+	mainPy := filepath.Join(tmpDir, "main.py")
+	for _, name := range []string{"main.py", "test_main.py", "README.md"} {
+		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, name), []byte(name), 0o644))
+	}
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("!(test_*).py"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var files []model.FileInfo
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	require.Len(t, files, 1)
+	require.Equal(t, mainPy, files[0].Path)
+}
+
 func TestFilesystemControllerSearchFilesRejectsUnclosedNegation(t *testing.T) {
 	tmpDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "alpha.txt"), []byte("alpha"), 0o644))

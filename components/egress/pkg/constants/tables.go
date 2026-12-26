@@ -26,3 +26,9 @@ const (
 	NftTableGatewayDNS      = "opensandbox_gateway_dns"
 	NftTableGatewayMitm     = "opensandbox_gateway_mitm"
 )
+
+// Timed DNS lease sets in NftTableSidecar.
+const (
+	NftSetDynamicAllowV4 = "dyn_allow_v4"
+	NftSetDynamicAllowV6 = "dyn_allow_v6"
+)

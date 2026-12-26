@@ -50,3 +50,26 @@ func TestTimeoutsRejectValuesThatOverflowDuration(t *testing.T) {
 	require.Positive(t, time.Duration(maxMs)*time.Millisecond)
 	require.Positive(t, time.Duration(maxSeconds)*time.Second)
 }
+
+// The idle GC converts idle_timeout_seconds the same way; 18446744074 s wraps
+// to about 290 ms, so a session asked to idle for centuries is reaped at the
+// next sweep. Zero and negative values keep meaning "no idle timeout".
+func TestIdleTimeoutRejectsValuesThatOverflowDuration(t *testing.T) {
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+
+	create := func(s int) error {
+		return (&CreateIsolatedSessionRequest{
+			Workspace:          &WorkspaceSpec{Path: "/workspace"},
+			IdleTimeoutSeconds: s,
+		}).Validate()
+	}
+	require.NoError(t, create(0))
+	require.NoError(t, create(-1))
+	require.NoError(t, create(int(maxSeconds)))
+	require.Error(t, create(int(maxSeconds+1)))
+	wraps := 18446744074
+	require.Error(t, create(wraps))
+
+	require.Positive(t, time.Duration(maxSeconds)*time.Second)
+	require.Equal(t, 290448384*time.Nanosecond, time.Duration(wraps)*time.Second)
+}

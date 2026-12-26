@@ -81,21 +81,9 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 		SandboxID: pr.sandboxID,
 		Port:      pr.port,
 	}
-	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	endpoint, status, err := p.resolveEndpointWithWake(r, pr, target)
 	if err != nil {
-		// Resume invalidates cached routes, so resolve again after a successful wake.
-		if p.waker != nil && pr.routeKind == sandbox.RouteKindFastSandbox && errors.Is(err, sandbox.ErrSandboxNotReady) {
-			if wakeErr := p.waker.Wake(r.Context(), target); wakeErr == nil {
-				endpoint, err = p.resolveEndpoint(r.Context(), target)
-			} else if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
-				return nil, httpStatusForWakeErr(wakeErr), wakeErr
-			} else {
-				return nil, httpStatusForWakeErr(wakeErr), &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
-			}
-		}
-		if err != nil {
-			return nil, providerErrHTTPStatus(err), err
-		}
+		return nil, status, err
 	}
 
 	need := endpoint.AccessVerificationRequired()
@@ -112,19 +100,15 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 		}
 	}
 
-	present, accessTok := signature.SecureAccessHeaderInfo(r)
-	if err := signature.CheckIngressSecureAccess(signature.IngressAccessInput{
-		Secure:                    need,
-		ExpectedAccessToken:       endpoint.SecureAccessToken,
-		SecureAccessHeaderPresent: present,
-		RequestedAccessToken:      accessTok,
-		ExpiresB36:                pr.expiresB36,
-		Signature:                 pr.signature,
-		SandboxID:                 pr.sandboxID,
-		Port:                      pr.port,
-		Verifier:                  p.secure,
-	}); err != nil {
-		return nil, ingressRouteErrHTTPStatus(err), err
+	if authStatus, authErr := p.verifySandboxAccess(
+		pr,
+		r,
+		need,
+		endpoint.SecureAccessToken,
+		endpoint.SecureAccessKeyID,
+		endpoint.SandboxUID,
+	); authErr != nil {
+		return nil, authStatus, authErr
 	}
 
 	return &sandboxHost{
@@ -169,9 +153,8 @@ func (p *Proxy) parseRequestedHeaderRoute(r *http.Request) (parsedRoute, int, er
 	// Fast Sandbox IDs are lowercase Kubernetes names, including labels copied from Host.
 	if fastSandboxID := strings.ToLower(pr.sandboxID); strings.HasPrefix(fastSandboxID, "fsb-") {
 		pr.sandboxID = fastSandboxID
-		// Unsigned labels use the fixed namespace; signed labels must use scope verification.
-		if p.fastSandboxNamespace == "" || pr.signature != "" {
-			return parsedRoute{}, 0, fmt.Errorf("%w: unsigned Fast Sandbox routes require --fast-sandbox-namespace and an unsigned route label", routescope.ErrUnauthorized)
+		if p.fastSandboxNamespace == "" {
+			return parsedRoute{}, 0, fmt.Errorf("%w: Fast Sandbox Host routes require --fast-sandbox-namespace", routescope.ErrUnauthorized)
 		}
 		pr.routeKind = sandbox.RouteKindFastSandbox
 		pr.namespace = p.fastSandboxNamespace
@@ -234,12 +217,92 @@ func (p *Proxy) parseFastSandboxScope(token, requestURI string) (parsedRoute, er
 		return parsedRoute{}, err
 	}
 	return parsedRoute{
-		routeKind:  sandbox.RouteKindFastSandbox,
-		namespace:  scope.Namespace,
-		sandboxID:  scope.SandboxID,
-		port:       scope.Port,
-		requestURI: requestURI,
+		routeKind:   sandbox.RouteKindFastSandbox,
+		namespace:   scope.Namespace,
+		sandboxID:   scope.SandboxID,
+		port:        scope.Port,
+		expiresB36:  scope.ExpiresB36,
+		signedScope: scope.SignedAccess,
+		requestURI:  requestURI,
 	}, nil
+}
+
+func (p *Proxy) resolveEndpointWithWake(
+	r *http.Request,
+	pr parsedRoute,
+	target sandbox.EndpointTarget,
+) (*sandbox.EndpointInfo, int, error) {
+	endpoint, err := p.resolveEndpoint(r.Context(), target)
+	if err == nil {
+		return endpoint, 0, nil
+	}
+	// Resume invalidates cached routes, so resolve again after a successful wake.
+	if p.waker != nil && pr.routeKind == sandbox.RouteKindFastSandbox && errors.Is(err, sandbox.ErrSandboxNotReady) {
+		wakeErr := p.waker.WakeWithAuth(r.Context(), target, func(probe sandbox.SandboxProbe) error {
+			if probe.SecureAccessErr != nil {
+				return fmt.Errorf("%w: %w", signature.ErrVerifierNotConfigured, probe.SecureAccessErr)
+			}
+			_, authErr := p.verifySandboxAccess(pr, r, probe.SecureAccessRequired, "", probe.SecureAccessKeyID, probe.SandboxUID)
+			return authErr
+		})
+		if wakeErr == nil {
+			endpoint, err = p.resolveEndpoint(r.Context(), target)
+			if err == nil {
+				return endpoint, 0, nil
+			}
+		} else if isIngressAccessErr(wakeErr) {
+			return nil, ingressRouteErrHTTPStatus(wakeErr), wakeErr
+		} else if errors.Is(wakeErr, wake.ErrSandboxNotWakeable) {
+			return nil, httpStatusForWakeErr(wakeErr), wakeErr
+		} else {
+			return nil, httpStatusForWakeErr(wakeErr), &wakeGateError{target: target, err: fmt.Errorf("wake sandbox: %w", wakeErr)}
+		}
+	}
+	return nil, providerErrHTTPStatus(err), err
+}
+
+func (p *Proxy) verifySandboxAccess(
+	pr parsedRoute,
+	r *http.Request,
+	required bool,
+	expectedToken string,
+	keyID string,
+	sandboxUID string,
+) (int, error) {
+	if !required {
+		return 0, nil
+	}
+	present, accessTok := signature.SecureAccessHeaderInfo(r)
+	if present && expectedToken == "" && pr.routeKind == sandbox.RouteKindFastSandbox {
+		derived, err := p.secure.DeriveFastSandboxStaticToken(keyID, pr.namespace, pr.sandboxID, sandboxUID)
+		if err != nil {
+			return ingressRouteErrHTTPStatus(err), err
+		}
+		expectedToken = derived
+	}
+	if err := signature.CheckIngressSecureAccess(signature.IngressAccessInput{
+		Secure:                    required,
+		ExpectedAccessToken:       expectedToken,
+		SecureAccessHeaderPresent: present,
+		RequestedAccessToken:      accessTok,
+		ExpiresB36:                pr.expiresB36,
+		Signature:                 pr.signature,
+		PreVerifiedSignedRoute:    pr.signedScope,
+		SandboxID:                 pr.sandboxID,
+		Port:                      pr.port,
+		Verifier:                  p.secure,
+	}); err != nil {
+		return ingressRouteErrHTTPStatus(err), err
+	}
+	return 0, nil
+}
+
+func isIngressAccessErr(err error) bool {
+	return errors.Is(err, signature.ErrSecureHeaderMismatch) ||
+		errors.Is(err, signature.ErrSignatureRequired) ||
+		errors.Is(err, signature.ErrUnauthorized) ||
+		errors.Is(err, signature.ErrAccessExpired) ||
+		errors.Is(err, signature.ErrVerifierNotConfigured)
 }
 
 func (p *Proxy) parseTargetHostByHeader(r *http.Request) string {

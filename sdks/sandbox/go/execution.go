@@ -177,7 +177,8 @@ func decodeResults(raw map[string]json.RawMessage) map[string]string {
 	results := make(map[string]string, len(raw)+1)
 	for key, value := range raw {
 		var text string
-		if err := json.Unmarshal(value, &text); err != nil {
+		// Unmarshaling JSON null into a string succeeds without assigning to it.
+		if string(value) == "null" || json.Unmarshal(value, &text) != nil {
 			text = string(value)
 		}
 		results[key] = text

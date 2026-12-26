@@ -22,7 +22,7 @@ opensandbox-controller:
     # -- Pause/Resume snapshot configuration.
     snapshot:
       # -- Image used for commit operations.
-      imageCommitterImage: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.2-rc.1
+      imageCommitterImage: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.2-rc.2
       # -- PodTemplateSpec overlay for image-committer commit Job Pods.
       imageCommitterPodTemplate: {}
       # -- Timeout duration for commit jobs.
@@ -31,6 +31,8 @@ opensandbox-controller:
       registry: ""
       # -- Go named-field template for snapshot image URIs. Empty preserves default naming.
       imageURITemplate: ""
+      # -- Container names excluded from SandboxSnapshot commits (`--snapshot-exclude-containers`, e.g. `["egress"]`). An empty list excludes nothing.
+      excludeContainers: []
       # -- Use insecure registry mode when pushing snapshot images.
       registryInsecure: false
       # -- Secret name used by commit Jobs to push snapshot images.

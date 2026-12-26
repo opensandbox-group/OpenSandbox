@@ -44,6 +44,7 @@ from opensandbox_server.api.schema import (
     Snapshot,
     SnapshotFilter,
 )
+from opensandbox_server.services.composite_service import resolve_public_endpoint
 from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
     OPEN_SANDBOX_INGRESS_HEADER,
@@ -512,7 +513,7 @@ def delete_snapshot(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox_endpoint(
+async def get_sandbox_endpoint(
     request: Request,
     sandbox_id: str,
     port: int,
@@ -567,7 +568,7 @@ def get_sandbox_endpoint(
                 },
             )
 
-    endpoint = sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
+    endpoint = await resolve_public_endpoint(sandbox_service, sandbox_id, port, expires)
 
     if use_server_proxy:
         # Prefer configured external address when available (it is the full

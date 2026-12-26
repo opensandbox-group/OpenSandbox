@@ -32,6 +32,8 @@ const (
 
 	// AnnotationAccessToken marks a sandbox that requires signed ingress routes when non-empty.
 	AnnotationAccessToken = "opensandbox.io/secure-access-token"
+	// AnnotationSecureAccess stores stateless secure-access metadata ("v1:<key_id>") on Fast Sandbox CRs.
+	AnnotationSecureAccess = "opensandbox.io/secure-access"
 )
 
 func (t ProviderType) String() string { return string(t) }

@@ -38,9 +38,20 @@ type EndpointInfo struct {
 	// ExpiresAt bounds provider caches for short-lived upstream credentials.
 	ExpiresAt time.Time
 
-	// SecureAccessToken is the trimmed annotation opensandbox.io/secure-access-token value.
-	// Empty means secure access is not required.
+	// SecureAccessToken is the trimmed annotation opensandbox.io/secure-access-token value
+	// (or derived static token for Fast Sandbox). Empty means no pre-populated token.
 	SecureAccessToken string
+
+	// SecureAccessRequired explicitly marks sandboxes that require secure access
+	// verification even when static token derivation happens at request check time.
+	SecureAccessRequired bool
+
+	// SecureAccessKeyID identifies the signing key used to derive the static token
+	// for Fast Sandbox endpoints.
+	SecureAccessKeyID string
+
+	// SandboxUID is the immutable sandbox UID returned by FastPath.
+	SandboxUID string
 
 	// FromCache reports whether this endpoint was served from a local provider
 	// cache rather than a fresh control-plane lookup.
@@ -48,5 +59,5 @@ type EndpointInfo struct {
 }
 
 func (i EndpointInfo) AccessVerificationRequired() bool {
-	return strings.TrimSpace(i.SecureAccessToken) != ""
+	return i.SecureAccessRequired || strings.TrimSpace(i.SecureAccessToken) != ""
 }

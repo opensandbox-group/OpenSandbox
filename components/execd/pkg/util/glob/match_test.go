@@ -217,6 +217,43 @@ var matchTests = []MatchTest{
 	{"a!b(c)", "a!b(c)", true, true, nil, false, false, true, true, 0, 0},
 	{"a!b(c)", "ac", false, false, nil, false, false, true, true, 0, 0},
 	{"\\!(a", "!(a", true, true, nil, false, false, true, !onWindows, 0, 0},
+	{"!(test_*).py", "main.py", true, false, nil, false, false, false, true, 0, 0},
+	{"!(test_*).py", "README.md", false, false, nil, false, false, false, true, 0, 0},
+	{"!(test_*).py", "test_a.py", false, false, nil, false, false, false, true, 0, 0},
+	{"!(a).txt", "b.txt", true, false, nil, false, false, false, true, 0, 0},
+	{"!(a).txt", "b.go", false, false, nil, false, false, false, true, 0, 0},
+	{"!(a).txt", "a.txt", false, false, nil, false, false, false, true, 0, 0},
+	{"*.!(go)", "main.py", true, false, nil, false, false, false, true, 0, 0},
+	{"*.!(go)", "main.go", false, false, nil, false, false, false, true, 0, 0},
+	{"*.!(go)", "main.", true, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/app/x.go", true, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/app/x.txt", false, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/vendor/x.go", false, false, nil, false, false, false, true, 0, 0},
+	{"src/!(vendor)/*.go", "src/app/sub/x.go", false, false, nil, false, false, false, true, 0, 0},
+	{"!(*{,a})*.txt", "main.txt", false, false, nil, false, false, false, true, 0, 0},
+	{"!(*{,a})", "", false, false, nil, false, false, false, true, 0, 0},
+	{"!(**{,a})x", "x", false, false, nil, false, false, false, true, 0, 0},
+	{"!(b*{,a})x", "x", true, false, nil, false, false, false, true, 0, 0},
+	{"!(b*{,a})x", "bx", false, false, nil, false, false, false, true, 0, 0},
+	{"a*{,b}", "a", true, false, nil, false, false, false, true, 0, 0},
+	{"!(a)!(a)z", "bbz", true, false, nil, false, false, false, true, 0, 0},
+	{"!(a)!(a)z", "bbb", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**/z", "xb/y/z", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**", "xb", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)*", "xb", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a)**/z", "xb/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x/!(a)/**/z", "x/b/y/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}/z", "xb/y/z", false, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}", "xb", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}", "xz", true, false, nil, false, false, false, true, 0, 0},
+	{"x!(a){**,z}/z", "xb/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x{**,z}", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"x{,}**", "x/y", false, false, nil, false, false, false, true, 0, 0},
+	{"{**,z}/z", "a/b/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x/{**,z}/z", "x/a/b/z", true, false, nil, false, false, false, true, 0, 0},
+	{"x/!(a)/{**,z}/z", "x/b/c/d/z", true, false, nil, false, false, false, true, 0, 0},
 }
 
 func TestValidatePattern(t *testing.T) {
@@ -320,4 +357,19 @@ func compareErrors(a, b error) bool {
 		return b == nil
 	}
 	return b != nil
+}
+
+func TestNegatedGroupsBoundedWork(t *testing.T) {
+	// Consecutive negated groups followed by a suffix that cannot match used
+	// to enumerate every partition of the name (12 groups: seconds of CPU).
+	pattern := strings.Repeat("!(a)", 12) + "z"
+	name := strings.Repeat("b", 20)
+	state := newMatchState()
+	ok, err := state.doMatchWithSeparator(pattern, name, '/', true, -1, -1, -1, -1, 0, 0, true)
+	if ok || err != nil {
+		t.Fatalf("match(%#q, %#q) = %v, %v want false, nil", pattern, name, ok, err)
+	}
+	if state.calls > 20000 {
+		t.Fatalf("match(%#q, %#q) took %d matcher calls, want <= 20000", pattern, name, state.calls)
+	}
 }

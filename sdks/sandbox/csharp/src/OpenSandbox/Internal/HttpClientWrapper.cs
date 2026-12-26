@@ -590,7 +590,10 @@ internal sealed class HttpClientWrapper
     /// always safe), until the sandbox is <c>Running</c> or the policy budget is exhausted;
     /// exhaustion throws <see cref="SandboxWakeTimeoutException"/> while the
     /// server-side resume continues in the background. Every other response —
-    /// including a bare 503 — is returned untouched. A resent request that is
+    /// including a bare 503 — is returned untouched. That also holds for a
+    /// marked answer received after a redirect, for every method including
+    /// GET and HEAD: the marker only covers the last hop, and an earlier one
+    /// may already have run the request. A resent request that is
     /// still unanswered at the overall deadline fails with a
     /// <see cref="TaskCanceledException"/> instead, because the sandbox may
     /// already have received it. <paramref name="sender"/>
@@ -619,7 +622,10 @@ internal sealed class HttpClientWrapper
             var response = attempts > 0 && _wakeRetry.OverallDeadline is { } deadline
                 ? await SendWithinWakeDeadlineAsync(sender, request, deadline, stopwatch.Elapsed, cancellationToken).ConfigureAwait(false)
                 : await sender(request, cancellationToken).ConfigureAwait(false);
-            if (!IsWakeTimeoutResponse(response))
+            // ProtectedRedirectHandler follows a redirect by retargeting the same request and
+            // marks it. Comparing URIs would miss a redirect that ends on a URI equal to the
+            // one the request was built with.
+            if (!IsWakeTimeoutResponse(response) || ProtectedRedirectHandler.WasRedirected(request))
             {
                 return response;
             }

@@ -401,6 +401,60 @@ func TestCreateSandboxFromTemplate(t *testing.T) {
 	}
 }
 
+func TestCreateSandboxFromTemplate_SecureAccess(t *testing.T) {
+	var received *CreateSandboxRequest
+	var mu sync.Mutex
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			var req CreateSandboxRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			mu.Lock()
+			received = &req
+			mu.Unlock()
+			jsonResponse(w, http.StatusCreated, SandboxInfo{
+				ID:        "fsb-sec",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/fsb-sec":
+			jsonResponse(w, http.StatusOK, SandboxInfo{
+				ID:        "fsb-sec",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/endpoints/"):
+			jsonResponse(w, http.StatusOK, Endpoint{Endpoint: srv.URL})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := ConnectionConfig{Domain: srv.URL, DisableMetrics: true}
+	sb, err := CreateSandboxFromTemplate(context.Background(), cfg, "tpl-abc", SandboxFromTemplateOptions{
+		TimeoutSeconds:  120,
+		SecureAccess:    true,
+		SkipHealthCheck: true,
+	})
+	require.NoErrorf(t, err, "CreateSandboxFromTemplate with SecureAccess")
+	if sb.ID() != "fsb-sec" {
+		assert.Fail(t, fmt.Sprintf("ID = %q, want %q", sb.ID(), "fsb-sec"))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if received == nil {
+		require.FailNow(t, "expected a create request")
+	}
+	if received.TemplateID != "tpl-abc" {
+		assert.Fail(t, fmt.Sprintf("TemplateID = %q, want %q", received.TemplateID, "tpl-abc"))
+	}
+	if !received.SecureAccess {
+		assert.Fail(t, "expected SecureAccess to be true")
+	}
+}
+
 func TestCreateSandboxFromTemplate_Validation(t *testing.T) {
 	var invalid *InvalidArgumentError
 	_, err := CreateSandboxFromTemplate(context.Background(), ConnectionConfig{}, "", SandboxFromTemplateOptions{TimeoutSeconds: 60})

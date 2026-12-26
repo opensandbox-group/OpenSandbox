@@ -48,6 +48,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/lifecycle/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get lifecycle hook status
+         * @description Reports the lifecycle startup state and the results of the `preStart` and
+         *     `periodic` hooks. The status is kept in memory and covers the current execd
+         *     process only, so it starts over when the container restarts.
+         *
+         *     `/ping` can already succeed while startup is `pending` or `running`. This
+         *     endpoint is served during that time and while the runtime waits to be
+         *     initialized.
+         */
+        get: operations["getLifecycleStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/code/contexts": {
         parameters: {
             query?: never;
@@ -1367,6 +1393,12 @@ export interface components {
              *     print(result)
              */
             code: string;
+            /**
+             * @description When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
         };
         /** @description Execute exactly one of command (shell text) or argv (native arguments). */
         RunCommandRequest: {
@@ -1395,6 +1427,12 @@ export interface components {
              * @example false
              */
             background: boolean;
+            /**
+             * @description When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
             /**
              * Format: int64
              * @description Maximum allowed execution time in milliseconds before the command is forcefully terminated by the server. If omitted, the server will not enforce any timeout.
@@ -1992,6 +2030,71 @@ export interface components {
         ListIsolatedSessionsResponse: {
             sessions: components["schemas"]["IsolatedSessionSummary"][];
         };
+        LifecycleStatus: {
+            startup: components["schemas"]["LifecycleStartupStatus"];
+            preStart?: components["schemas"]["LifecycleHookStatus"];
+            /** @description Periodic hooks in their configured order; omitted when there are none */
+            periodic?: components["schemas"]["PeriodicLifecycleHookStatus"][];
+        };
+        LifecycleStartupStatus: {
+            /**
+             * @description `running` while the `preStart` hook runs, then `succeeded` or `failed`.
+             *     Without a `preStart` hook, startup goes from `pending` to `succeeded`.
+             * @example succeeded
+             * @enum {string}
+             */
+            state: "pending" | "running" | "succeeded" | "failed";
+        };
+        /** @description Most recent finished run of a hook; omitted for `preStart` until it has finished */
+        LifecycleHookStatus: {
+            /**
+             * Format: date-time
+             * @description Start time of the most recent finished run; omitted before the first one finishes
+             * @example 2026-12-22T09:08:05Z
+             */
+            lastRunAt?: string;
+            /**
+             * @description Exit code of that run. Omitted when there is none because the command could
+             *     not be started or was killed, for example on timeout.
+             * @example 0
+             */
+            lastExitCode?: number;
+            /**
+             * @description Number of failed runs since the last successful one
+             * @example 0
+             */
+            consecutiveFailures: number;
+        };
+        PeriodicLifecycleHookStatus: {
+            /**
+             * @description Name of the periodic hook
+             * @example checkpoint
+             */
+            name: string;
+            /**
+             * Format: date-time
+             * @description Start time of the most recent finished run; omitted before the first one finishes
+             * @example 2026-12-22T09:08:05Z
+             */
+            lastRunAt?: string;
+            /**
+             * @description Exit code of that run. Omitted when there is none because the command could
+             *     not be started or was killed, for example on timeout.
+             * @example 0
+             */
+            lastExitCode?: number;
+            /**
+             * @description Number of failed runs since the last successful one
+             * @example 0
+             */
+            consecutiveFailures: number;
+            /**
+             * Format: date-time
+             * @description Next scheduled run; omitted once the hook has been disabled
+             * @example 2026-12-22T09:13:05Z
+             */
+            nextRunAt?: string;
+        };
         CapabilitiesResponse: {
             available?: boolean;
             isolator?: string;
@@ -2123,6 +2226,26 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getLifecycleStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current lifecycle status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifecycleStatus"];
+                };
             };
         };
     };
