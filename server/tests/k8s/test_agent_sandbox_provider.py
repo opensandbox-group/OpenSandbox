@@ -1968,3 +1968,40 @@ class TestAgentSandboxProviderEgress:
         assert provider.create_pool_service("test-ns") is None
         assert provider.get_allocation({}) is None
         assert provider.get_allocated_pod_names({}) == []
+
+    def test_create_workload_keeps_secure_access_annotation_on_cr_only(
+        self, mock_k8s_client
+    ):
+        from opensandbox_server.services.constants import (
+            SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+            SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
+        )
+
+        mock_k8s_client.create_custom_object.return_value = {
+            "metadata": {"name": "sandbox-1234", "uid": "uid-agent-sec"}
+        }
+        provider = AgentSandboxProvider(mock_k8s_client)
+        provider.create_workload(
+            sandbox_id="1234",
+            namespace="test-ns",
+            image_spec=ImageSpec(uri="python:3.11"),
+            entrypoint=["sleep", "infinity"],
+            env={"EXECD_ACCESS_TOKEN": "fallback-tok"},
+            resource_limits={"cpu": "500m", "memory": "512Mi"},
+            labels={"opensandbox.io/id": "1234"},
+            annotations={
+                SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                "custom.example.com/keep": "yes",
+            },
+            expires_at=None,
+            execd_image="ghcr.io/opensandbox/execd:test",
+        )
+
+        body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
+        cr_annotations = body["metadata"]["annotations"]
+        pod_metadata = body["spec"]["podTemplate"]["metadata"]
+        pod_annotations = pod_metadata.get("annotations") or {}
+        assert cr_annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] == "v1:a"
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in cr_annotations
+        assert SANDBOX_SECURE_ACCESS_ANNOTATION_KEY not in pod_annotations
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in pod_annotations
