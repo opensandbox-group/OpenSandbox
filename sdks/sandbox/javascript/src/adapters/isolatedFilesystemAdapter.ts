@@ -215,7 +215,10 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
   async deleteFiles(paths: string[]): Promise<void> {
     const { error, response } = await this.client.DELETE(
       "/v1/isolated/session/{sessionId}/files",
-      { params: { path: { sessionId: this.sessionId }, query: { path: paths } } },
+      {
+        params: { path: { sessionId: this.sessionId }, query: { path: paths } },
+        parseAs: "text",
+      },
     );
     throwOnOpenApiFetchError({ error, response }, "Delete files failed");
   }
@@ -232,6 +235,7 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       {
         params: { path: { sessionId: this.sessionId } },
         body: map as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Create directories failed");
@@ -240,7 +244,10 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
   async deleteDirectories(paths: string[]): Promise<void> {
     const { error, response } = await this.client.DELETE(
       "/v1/isolated/session/{sessionId}/directories",
-      { params: { path: { sessionId: this.sessionId }, query: { path: paths } } },
+      {
+        params: { path: { sessionId: this.sessionId }, query: { path: paths } },
+        parseAs: "text",
+      },
     );
     throwOnOpenApiFetchError({ error, response }, "Delete directories failed");
   }
@@ -269,6 +276,7 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       {
         params: { path: { sessionId: this.sessionId } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Set permissions failed");
@@ -281,6 +289,7 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       {
         params: { path: { sessionId: this.sessionId } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Move files failed");
