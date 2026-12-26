@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/config"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/types"
@@ -556,6 +557,80 @@ func TestProcessExecutor_PreStartHookFailure(t *testing.T) {
 	assert.NotNil(t, err, "PID file should not exist when preStart hook fails")
 }
 
+func TestProcessExecutor_PreStartHookOutlivesCanceledRequest(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+	dir := t.TempDir()
+	hookStarted := filepath.Join(dir, "started")
+	hookRelease := filepath.Join(dir, "release")
+
+	task := &types.Task{
+		Name: "prestart-canceled-request",
+		Process: &api.Process{
+			Command: []string{"true"},
+			Lifecycle: &api.ProcessLifecycle{
+				PreStart: &api.LifecycleHandler{
+					Exec: &api.ExecAction{
+						Command: []string{"/bin/sh", "-c", fmt.Sprintf(
+							"touch %s; while [ ! -e %s ]; do sleep 0.02; done", hookStarted, hookRelease)},
+					},
+					TimeoutSeconds: ptr.To(int64(10)),
+				},
+			},
+		},
+	}
+	taskDir, err := utils.SafeJoin(pExecutor.rootDir, task.Name)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(taskDir, 0755))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startErr := make(chan error, 1)
+	go func() { startErr <- executor.Start(ctx, task) }()
+
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(hookStarted)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "hook should start")
+	cancel()
+	select {
+	case err := <-startErr:
+		t.Fatalf("Start returned before the hook finished: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.NoError(t, os.WriteFile(hookRelease, nil, 0644))
+
+	require.NoError(t, <-startErr)
+	require.FileExists(t, filepath.Join(taskDir, pidFile), "main process should start after the hook")
+}
+
+func TestExecLifecycleHook_DefaultTimeout(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+	task := &types.Task{Name: "hook-default-timeout"}
+
+	for _, timeoutSeconds := range []*int64{nil, ptr.To(int64(0))} {
+		hook := &api.LifecycleHandler{
+			Exec:           &api.ExecAction{Command: []string{"sleep", "30"}},
+			TimeoutSeconds: timeoutSeconds,
+		}
+		err := pExecutor.execLifecycleHook(context.Background(), task, hook, time.Second)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "timed out after 1s")
+	}
+
+	hook := &api.LifecycleHandler{
+		Exec:           &api.ExecAction{Command: []string{"sleep", "0.3"}},
+		TimeoutSeconds: ptr.To(int64(10)),
+	}
+	require.NoError(t, pExecutor.execLifecycleHook(context.Background(), task, hook, 50*time.Millisecond),
+		"timeoutSeconds should replace the default")
+}
+
 func TestProcessExecutor_PostStopHook(t *testing.T) {
 	skipIfBinaryMissing(t, "sh")
 
@@ -916,7 +991,7 @@ func TestProcessExecutor_LifecycleHookOutputIsBounded(t *testing.T) {
 		Exec: &api.ExecAction{Command: []string{"/bin/sh", "-c", script}},
 	}
 
-	err := pExecutor.execLifecycleHook(context.Background(), task, hook)
+	err := pExecutor.execLifecycleHook(context.Background(), task, hook, 0)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "BEGIN_MARKER")
 	assert.Contains(t, err.Error(), "END_MARKER")
