@@ -21,6 +21,7 @@ import com.alibaba.opensandbox.sandbox.domain.pool.PoolConfig
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolCreationSpec
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolState
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolStateStore
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyReason
 import com.alibaba.opensandbox.sandbox.domain.pool.StoreCounters
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -126,6 +127,28 @@ class PoolReconcilerStateTest {
     }
 
     @Test
+    fun `reconcile reports expired and excess discards separately`() {
+        val store = InMemoryPoolStateStore()
+        store.setIdleEntryTtl("pool", Duration.ofSeconds(5))
+        store.putIdle("pool", "near-expiry")
+        store.setIdleEntryTtl("pool", Duration.ofHours(2))
+        store.putIdle("pool", "excess")
+        val config = buildConfig("owner", 0, store, "pool")
+        val events = mutableListOf<Pair<String, PooledSandboxDestroyReason>>()
+        PoolReconciler.runReconcileTick(
+            config = config,
+            stateStore = store,
+            onDiscardSandbox = { id, reason -> events.add(id to reason) },
+            warmingCount = 0,
+            submitWarmups = { error("unexpected warmup") },
+        )
+        assertEquals(
+            listOf("near-expiry" to PooledSandboxDestroyReason.RECONCILE_EXPIRED, "excess" to PooledSandboxDestroyReason.RECONCILE_EXCESS),
+            events,
+        )
+    }
+
+    @Test
     fun `reconcile shrinks excess idle when current node is primary`() {
         val stateStore = ShrinkStore(idleIds = listOf("id-1", "id-2", "id-3", "id-4", "id-5"))
         val config =
@@ -145,7 +168,10 @@ class PoolReconcilerStateTest {
         PoolReconciler.runReconcileTick(
             config = config,
             stateStore = stateStore,
-            onDiscardSandbox = { discarded += it },
+            onDiscardSandbox = { id, reason ->
+                assertEquals(PooledSandboxDestroyReason.RECONCILE_EXCESS, reason)
+                discarded += id
+            },
             warmingCount = 0,
             submitWarmups = { submitted.addAndGet(it) },
         )
@@ -165,7 +191,10 @@ class PoolReconcilerStateTest {
         PoolReconciler.runReconcileTick(
             config = config,
             stateStore = stateStore,
-            onDiscardSandbox = { discarded += it },
+            onDiscardSandbox = { id, reason ->
+                assertEquals(PooledSandboxDestroyReason.RECONCILE_EXCESS, reason)
+                discarded += id
+            },
             warmingCount = 0,
             submitWarmups = { error("secondary must not submit warmups: $it") },
         )
@@ -193,7 +222,10 @@ class PoolReconcilerStateTest {
         PoolReconciler.runReconcileTick(
             config = config,
             stateStore = stateStore,
-            onDiscardSandbox = { discarded += it },
+            onDiscardSandbox = { id, reason ->
+                assertEquals(PooledSandboxDestroyReason.RECONCILE_EXCESS, reason)
+                discarded += id
+            },
             warmingCount = 0,
             submitWarmups = { error("shrink must not submit warmups: $it") },
         )

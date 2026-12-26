@@ -209,6 +209,7 @@ class Sandbox internal constructor(
             skipHealthCheck: Boolean,
             execdPort: Int = DEFAULT_EXECD_PORT,
             origin: String = SandboxOrigin.UNKNOWN,
+            onCreateRollback: ((String, Throwable?) -> Unit)? = null,
             initAction: (Sandboxes) -> InitializationResult,
         ): Sandbox {
             logger.info("Starting {} operation", operationName)
@@ -306,6 +307,7 @@ class Sandbox internal constructor(
                 try {
                     val cleanupSandboxService = sandboxService ?: initializationSandboxService
                     if (initResult is InitializationResult.NewSandbox && cleanupSandboxService != null) {
+                        var killFailure: Throwable? = null
                         try {
                             logger.warn(
                                 "Sandbox creation failed during initialization. Attempting to terminate zombie sandbox: {}",
@@ -313,12 +315,15 @@ class Sandbox internal constructor(
                             )
                             cleanupSandboxService.killSandbox(initResult.id)
                         } catch (cleanupFailure: Throwable) {
+                            killFailure = cleanupFailure
                             logger.error(
                                 "Failed to clean up sandbox {} after creation failure",
                                 initResult.id,
                                 cleanupFailure,
                             )
                             failure.addSuppressed(cleanupFailure)
+                        } finally {
+                            onCreateRollback?.invoke(initResult.id, killFailure)
                         }
                     }
 
@@ -398,6 +403,7 @@ class Sandbox internal constructor(
             volumes: List<Volume>?,
             resourceRequests: Map<String, String>? = null,
             lifecycle: SandboxLifecycle? = null,
+            onCreateRollback: ((String, Throwable?) -> Unit)? = null,
         ): Sandbox {
             val timeoutLabel = if (timeout != null) "${timeout.seconds}s" else "manual-cleanup"
             val startupSource = imageSpec?.image ?: snapshotId
@@ -409,6 +415,7 @@ class Sandbox internal constructor(
                         operationName = "create sandbox with startup source $startupSource (timeout: $timeoutLabel)",
                         connectionConfig = connectionConfig,
                         initializationConnectionConfig = initializationConnectionConfig,
+                        onCreateRollback = onCreateRollback,
                         healthCheck = healthCheck,
                         timeout = readyTimeout,
                         healthCheckPollingInterval = healthCheckPollingInterval,
@@ -1020,6 +1027,8 @@ class Sandbox internal constructor(
      * ```
      */
     class Builder internal constructor() {
+        internal var onCreateRollback: ((String, Throwable?) -> Unit)? = null
+
         /**
          * Image config
          */
@@ -1642,6 +1651,7 @@ class Sandbox internal constructor(
                 extensions = extensions,
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 initializationConnectionConfig = initializationConnectionConfig,
+                onCreateRollback = onCreateRollback,
                 healthCheckPollingInterval = healthCheckPollingInterval,
                 healthCheck = healthCheck,
                 skipHealthCheck = skipHealthCheck,

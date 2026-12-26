@@ -17,7 +17,11 @@
 package com.alibaba.opensandbox.sandbox.pool
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.pool.PoolCreationSpec
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyContext
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyReason
+import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxKillOutcome
 import com.alibaba.opensandbox.sandbox.infrastructure.pool.InMemoryPoolStateStore
 import okhttp3.ConnectionPool
 import okhttp3.mockwebserver.Dispatcher
@@ -28,10 +32,12 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.time.Duration
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -94,6 +100,41 @@ class SandboxPoolSharedConnectionTest {
                 .disableMetrics()
         userPool?.let { builder.connectionPool(it) }
         return builder.build()
+    }
+
+    @Test
+    fun `failed direct creation reports the original SDK rollback without a second delete`() {
+        val events = LinkedBlockingQueue<PooledSandboxDestroyContext>()
+        val pool =
+            SandboxPool.builder()
+                .poolName("pool")
+                .ownerId("owner")
+                .maxIdle(0)
+                .stateStore(InMemoryPoolStateStore())
+                .connectionConfig(connectionConfig())
+                .creationSpec(PoolCreationSpec.builder().image("ubuntu").build())
+                .acquireReadyTimeout(Duration.ofMillis(300))
+                .acquireHealthCheck { false }
+                .sandboxDestroyer { events.add(it) }
+                .build()
+        pool.start()
+        try {
+            assertThrows(SandboxException::class.java) { pool.acquire() }
+            assertEquals(
+                PooledSandboxDestroyContext(
+                    "pool",
+                    "owner",
+                    "sbx-1",
+                    PooledSandboxDestroyReason.ACQUIRE_ROLLBACK,
+                    PooledSandboxKillOutcome.KILLED,
+                ),
+                events.poll(5, TimeUnit.SECONDS),
+            )
+            val requests = List(lifecycle.requestCount) { lifecycle.takeRequest() }
+            assertEquals(1, requests.count { it.method == "DELETE" })
+        } finally {
+            pool.shutdown(false)
+        }
     }
 
     private fun buildPool(
