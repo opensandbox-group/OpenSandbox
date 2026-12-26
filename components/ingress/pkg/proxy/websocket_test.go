@@ -236,6 +236,34 @@ func Test_WebSocketProxy_SetCookieForwarded(t *testing.T) {
 	assert.True(t, found, "Set-Cookie from backend handshake must reach the client; got %v", resp.Cookies())
 }
 
+func Test_WebSocketProxy_ForwardedProto(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		incoming http.Header
+		want     string
+	}{
+		{"set by the TLS proxy in front", http.Header{xForwardedProto: {"https"}}, "https"},
+		{"not set", http.Header{}, "http"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got := make(chan []string, 1)
+			backendMux := http.NewServeMux()
+			backendMux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+				got <- r.Header.Values(xForwardedProto)
+				w.WriteHeader(http.StatusForbidden)
+			})
+			proxyURL, backendPort := startProxyForBehaviorTest(t, backendMux)
+
+			header := test.incoming.Clone()
+			header.Set(SandboxIngress, "test-sandbox-"+strconv.Itoa(backendPort))
+			//nolint:bodyclose // Dial closes the response body.
+			_, _, err := websocket.Dial(context.Background(), proxyURL+"/ws", &websocket.DialOptions{HTTPHeader: header})
+			require.Error(t, err)
+			require.Equal(t, []string{test.want}, <-got)
+		})
+	}
+}
+
 func Test_WebSocketProxy_CloseCodePreserved(t *testing.T) {
 	backendMux := http.NewServeMux()
 	backendMux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
