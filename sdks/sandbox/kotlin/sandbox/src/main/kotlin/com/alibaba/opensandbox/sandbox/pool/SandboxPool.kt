@@ -42,10 +42,12 @@ import com.alibaba.opensandbox.sandbox.infrastructure.pool.ReconcileState
 import com.alibaba.opensandbox.sandbox.internal.PoolTracer
 import com.alibaba.opensandbox.sandbox.internal.WarmupTrace
 import com.alibaba.opensandbox.sandbox.internal.isCausedByInterruption
+import io.opentelemetry.context.Context
 import okhttp3.ConnectionPool
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.DelayQueue
 import java.util.concurrent.Delayed
@@ -535,6 +537,8 @@ class SandboxPool internal constructor(
      * If the pool is not running, a temporary [SandboxManager] is created on demand so remote idle sandboxes can
      * still be killed. Failure to create that manager does not prevent draining idle IDs from the store.
      *
+     * Interruption stops the drain after the current kill attempt and preserves the caller's interrupt flag.
+     *
      * @return Number of idle sandboxes that were taken from the store and scheduled for best-effort kill.
      */
     fun releaseAllIdle(): Int {
@@ -542,8 +546,12 @@ class SandboxPool internal constructor(
         var count = 0
         var temporaryManager: SandboxManager? = null
         var killUnavailableLogged = false
+        val worker =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "sandbox-pool-release-$poolName").apply { isDaemon = true }
+            }
         try {
-            while (true) {
+            while (!Thread.currentThread().isInterrupted) {
                 val sandboxId = stateStore.tryTakeIdle(poolName) ?: break
                 count++
                 try {
@@ -565,7 +573,10 @@ class SandboxPool internal constructor(
                     if (manager == null) {
                         continue
                     }
-                    manager.killSandbox(sandboxId)
+                    // The store no longer owns this ID. Isolate the kill from caller
+                    // interruption and join it before taking another ID or closing the manager.
+                    val kill = Context.current().wrap(Runnable { manager.killSandbox(sandboxId) })
+                    CompletableFuture.runAsync(kill, worker).join()
                 } catch (e: Exception) {
                     logger.warn(
                         "releaseAllIdle: failed to kill sandbox (best-effort): pool_name={} sandbox_id={} error={}",
@@ -576,6 +587,7 @@ class SandboxPool internal constructor(
                 }
             }
         } finally {
+            worker.shutdown()
             temporaryManager?.close()
         }
         if (count > 0) {
