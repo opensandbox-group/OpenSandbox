@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.lifecycle import LifecycleClient, bind_http_client
+from app.origin import OriginCheckMiddleware
 from app.routes import admin, auth, pools, sandboxes, shell, snapshots
 
 
@@ -63,6 +64,7 @@ async def version() -> dict:
 
 
 settings = get_settings()
+app.add_middleware(OriginCheckMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
