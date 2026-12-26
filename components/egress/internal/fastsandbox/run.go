@@ -31,6 +31,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/firewall/fastsandboxnft"
@@ -130,6 +131,25 @@ func Run(ctx context.Context, cfg config.Config, upstreamSpec *mitmproxy.Upstrea
 	// Both persisters use <uid>.json and seal markers; aliased directories would corrupt each other's state.
 	if vaultDir != "" && policyDir != "" && sameStateDir(vaultDir, policyDir) {
 		log.Fatalf("fast-sandbox policy persistence: OPENSANDBOX_EGRESS_POLICY_DIR must differ from OPENSANDBOX_EGRESS_VAULT_DIR (both resolve to %s)", policyDir)
+	}
+
+	// A configured keyring file must load and validate cleanly at startup
+	// (fail-closed; never silently fall back to plaintext).
+	if cfg.FastSandbox.VaultKeyringFile != "" {
+		keyringWatcher, err := credentialvault.NewKeyringWatcher(cfg.FastSandbox.VaultKeyringFile)
+		if err != nil {
+			log.Fatalf("fast-sandbox vault keyring: %v", err)
+		}
+		fastSandboxSrv.SetVaultKeyring(keyringWatcher)
+		keyringWatcher.Start(ctx, credentialvault.DefaultVaultKeyringReloadInterval)
+		kr := keyringWatcher.Current()
+		if vaultDir == "" {
+			log.Warnf("fast-sandbox vault keyring loaded from %s (activeKid=%s, keys=%d), but %s is unset; vault persistence is disabled so at-rest sealing is inactive",
+				cfg.FastSandbox.VaultKeyringFile, kr.ActiveKid(), len(kr.KeyIDs()), constants.EnvEgressVaultDir)
+		} else {
+			log.Infof("fast-sandbox vault at-rest encryption enabled from %s (activeKid=%s, keys=%d)",
+				cfg.FastSandbox.VaultKeyringFile, kr.ActiveKid(), len(kr.KeyIDs()))
+		}
 	}
 
 	// A configured but unusable vault directory must fail startup rather than silently break acknowledged durability.

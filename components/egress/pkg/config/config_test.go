@@ -38,19 +38,20 @@ func TestAllEnvSpecsUniqueAndComplete(t *testing.T) {
 
 func TestLoadAndDefaults(t *testing.T) {
 	env := map[string]string{
-		constants.EnvEgressProfile:         constants.ProfileFastSandbox,
-		constants.EnvEgressMode:            constants.PolicyDnsNft,
-		constants.EnvEgressLogLevel:        "debug",
-		constants.EnvMitmproxyTransparent:  "true",
-		constants.EnvMitmproxyPort:         "19000",
-		constants.EnvMitmproxyScript:       "/a.py, /b.py",
-		constants.EnvMaxEgressRules:        "512",
-		constants.EnvRevisionTLSCapacity:   "2048",
-		constants.EnvFSBInterceptionMode:   "all",
-		constants.EnvScanConfig:            `{"mode":"quarantine"}`,
-		constants.EnvUpstreamProxy:         "http://127.0.0.1:8888",
-		constants.EnvUpstreamProxyAuth:     "Basic secret",
-		constants.EnvCredentialProxySocket: "/tmp/custom.sock",
+		constants.EnvEgressProfile:          constants.ProfileFastSandbox,
+		constants.EnvEgressMode:             constants.PolicyDnsNft,
+		constants.EnvEgressLogLevel:         "debug",
+		constants.EnvMitmproxyTransparent:   "true",
+		constants.EnvMitmproxyPort:          "19000",
+		constants.EnvMitmproxyScript:        "/a.py, /b.py",
+		constants.EnvMaxEgressRules:         "512",
+		constants.EnvRevisionTLSCapacity:    "2048",
+		constants.EnvFSBInterceptionMode:    "all",
+		constants.EnvScanConfig:             `{"mode":"quarantine"}`,
+		constants.EnvUpstreamProxy:          "http://127.0.0.1:8888",
+		constants.EnvUpstreamProxyAuth:      "Basic secret",
+		constants.EnvCredentialProxySocket:  "/tmp/custom.sock",
+		constants.EnvEgressVaultKeyringFile: "/etc/opensandbox/vault-keyring/keyring.json",
 	}
 	lookup := func(k string) (string, bool) {
 		v, ok := env[k]
@@ -73,6 +74,7 @@ func TestLoadAndDefaults(t *testing.T) {
 	require.Equal(t, "all", cfg.FastSandbox.InterceptionMode)
 	require.True(t, cfg.FastSandbox.InterceptionModeSet)
 	require.Equal(t, "/tmp/custom.sock", cfg.Vault.ProxySocket)
+	require.Equal(t, "/etc/opensandbox/vault-keyring/keyring.json", cfg.FastSandbox.VaultKeyringFile)
 	require.Equal(t, "Basic secret", cfg.UpstreamProxy.Auth)
 	require.Equal(t, []string{constants.TelemetryMarkHex, constants.ContainmentMarkHex}, ScanControlMarks(lookup))
 }

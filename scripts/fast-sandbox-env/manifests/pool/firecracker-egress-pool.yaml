@@ -31,6 +31,7 @@
 # Tokens rendered by integration-env.sh (pool stage, into $WORK/gen):
 #   "@FASTLET_IMAGE@"  "@EGRESS_IMAGE@"  "@POOL_MIN@"  "@POOL_MAX@"
 #   "@MITM_CA_SECRET@"  the pool-pinned MITM CA Secret (seed mount)
+#   "@VAULT_KEYRING_SECRET@"  the pool-scoped vault KEK keyring Secret (OSEP-0040)
 #   # @WARM_IMAGES@  -> warmImages block when WARM_IMAGES=1
 #   # @OCI_FASTLET_ENV@ / # @OCI_FASTLET_MOUNTS@ / # @OCI_FASTLET_VOLUMES@
 #   -> the fastlet OCI env item + shared mounts/volumes when OCI_STACK=1
@@ -86,6 +87,11 @@ spec:
         # keep the vault memory-only (lost on egress restart).
         - name: OPENSANDBOX_EGRESS_VAULT_DIR
           value: /var/lib/opensandbox-egress/vault
+        # Vault at-rest encryption keyring (OSEP-0040): hot-reloaded from the
+        # read-only Secret directory mount below (never subPath, so kubelet's
+        # atomic ..data symlink swap triggers zero-downtime key rotation).
+        - name: OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE
+          value: /var/egress/vault-keyring/keyring.json
         # Policy persistence: REQUIRED for the fast-sandbox profile — the
         # egress fails startup without it. One per-subject policy file under
         # this directory backs the /policy/{uid} relay ack (persist → apply
@@ -105,9 +111,8 @@ spec:
 # @EGRESS_INTERCEPTION_ENV@
         volumeMounts:
         - name: egress-vault
-          # Plaintext v1 posture: the vault volume joins the credential
-          # trust surface. Swap to `medium: Memory` (tmpfs) to keep the
-          # per-subject vault files off node disk.
+          # Vault files under /vault/ are AEAD-sealed at rest (OSEP-0040)
+          # using the keyring mounted at /var/egress/vault-keyring.
           mountPath: /var/lib/opensandbox-egress
         # Vault bundle handoff (OSEP-0022): the envelope carries the
         # driver's staging path under the runtime state root; mount the
@@ -122,6 +127,11 @@ spec:
         # upstream presents a certificate signed by it).
         - name: mitm-ca-seed
           mountPath: /var/egress/mitm-ca-seed
+          readOnly: true
+        # Vault KEK keyring (OSEP-0040): directory mount (never subPath) so
+        # kubelet updates ..data atomically on Secret rotation.
+        - name: vault-keyring
+          mountPath: /var/egress/vault-keyring
           readOnly: true
         # Operator network security rule files; hot-reloaded every minute.
         # ConfigMap below is optional (absent = no rules). Baseline:
@@ -152,9 +162,9 @@ spec:
         hostPath:
           path: /run/fast-sandbox/firecracker
           type: DirectoryOrCreate
-      # Pod-scoped vault volume (OSEP-0022 stage 2): survives an egress
-      # container crash/restart (the reload path), dies with the Pod.
-      # medium: Memory would keep the plaintext v1 files off node disk.
+      # Pod-scoped vault volume (OSEP-0022 stage 2, OSEP-0040 sealed):
+      # survives an egress container crash/restart (the reload path), dies
+      # with the Pod.
       - name: egress-vault
         emptyDir: {}
       # Operator network security rule files for the egress container above
@@ -179,6 +189,14 @@ spec:
             path: tls.crt
           - key: tls.key
             path: tls.key
+      # Pool-scoped vault KEK keyring (OSEP-0040): mounted read-only (0400,
+      # readable by egress root and isolated from the unprivileged mitmproxy
+      # child) so local vault files and exported snapshot bundles are
+      # AEAD-sealed at rest.
+      - name: vault-keyring
+        secret:
+          secretName: "@VAULT_KEYRING_SECRET@"
+          defaultMode: 0400
       nodeSelector:
         fast-sandbox.io/firecracker-node: "true"
 # @VOLUME_STORE_NODE_SELECTOR@

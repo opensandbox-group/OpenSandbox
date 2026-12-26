@@ -12,16 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Egress-held vault persistence (OSEP-0022 stage 2): one file per subject
-// under <egress-volume>/vault/, so an egress restart recovers locally — no
-// server re-push exists or is needed.
-//
-// TODO(encryption-at-rest): template-borne vault blobs are stored as-is.
-// When encryption lands it protects the store-side reader only — CLONE
-// ISOLATION is determined by KEY SCOPING (per-tenant/pool keys), so design
-// the key hierarchy with the template-distribution flow in mind. Ordering is persist → apply → ack
-// (acked ⇒ durable and applied), reusing the policy-persistence machinery's
-// three-state classification, snapshot restore, and recovery latch.
+// Egress-held vault persistence (OSEP-0022 stage 2, OSEP-0040 at-rest sealing):
+// one file per subject under <egress-volume>/vault/, so an egress restart
+// recovers locally — no server re-push exists or is needed. When a vault
+// keyring is configured, files are AEAD-sealed in memory under scope "local"
+// before hitting disk. Ordering is persist → apply → ack (acked ⇒ durable and
+// applied), reusing the policy-persistence machinery's three-state
+// classification, snapshot restore, and recovery latch.
 package fastsandbox
 
 import (
@@ -34,6 +31,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
+	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 // vaultRecoveryState is the recovery latch payload.
@@ -62,13 +60,15 @@ func (p *vaultPersistence) purge(subj subject.Subject) error {
 }
 
 type lazyVaultDiskProbe struct {
-	checked           bool
-	sealed            bool
-	degraded          string
-	vaultStateUnknown bool
+	checked             bool
+	sealed              bool
+	degraded            string
+	vaultStateUnknown   bool
+	allowLifecyclePurge bool
+	localKeyID          string
 }
 
-func probeLazyVaultDiskState(vp *vaultPersistence, subj subject.Subject) lazyVaultDiskProbe {
+func probeLazyVaultDiskState(vp *vaultPersistence, kw *credentialvault.KeyringWatcher, subj subject.Subject) lazyVaultDiskProbe {
 	if vp == nil {
 		return lazyVaultDiskProbe{}
 	}
@@ -91,11 +91,18 @@ func probeLazyVaultDiskState(vp *vaultPersistence, subj subject.Subject) lazyVau
 	if !snapshot.Exists() {
 		return out
 	}
-	vf, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
+	vf, _, openMeta, decodeErr := openVaultDataWithWatcher(snapshot.Data(), kw, credentialvault.VaultScopeLocal, vaultFileUID(subj))
 	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion {
+		if openMeta.Sealed {
+			out.localKeyID = openMeta.Kid
+		} else {
+			out.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+		}
 		return out
 	}
 	out.vaultStateUnknown = true
+	out.allowLifecyclePurge = isSealedVaultDecodeError(decodeErr)
+	out.localKeyID = credentialvault.InspectVaultFileKeyID(snapshot.Data())
 	out.degraded = "unreadable or unsupported vault file schema"
 	return out
 }
@@ -109,6 +116,8 @@ func applyLazyVaultDiskProbe(entry *vaultEntry, probe lazyVaultDiskProbe) {
 	}
 	entry.degraded = probe.degraded
 	entry.vaultStateUnknown = probe.vaultStateUnknown
+	entry.allowLifecyclePurge = probe.allowLifecyclePurge
+	entry.localKeyID = probe.localKeyID
 }
 
 // inspectLazyVaultStateLocked discovers only whether a lazy vault must stay
@@ -119,7 +128,7 @@ func (s *fastSandboxPolicyServer) inspectLazyVaultStateLocked(subj subject.Subje
 	if s.vaultFiles == nil {
 		return
 	}
-	probe := probeLazyVaultDiskState(s.vaultFiles, subj)
+	probe := probeLazyVaultDiskState(s.vaultFiles, s.vaultKeyringWatcher(), subj)
 	probe.sealed = entry.sealed
 	applyLazyVaultDiskProbe(entry, probe)
 }
@@ -130,6 +139,379 @@ func (s *fastSandboxPolicyServer) SetVaultFiles(vp *vaultPersistence) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.vaultFiles = vp
+}
+
+// SetVaultKeyring wires the optional hot-reloading KEK keyring (OSEP-0040);
+// nil preserves Plaintext v1 behavior. When activeKid rotates, live subjects'
+// local vault files are asynchronously re-sealed under the new active key;
+// when any keyring update adds or fixes keys, degraded sealed subjects attempt
+// in-place self-healing without an egress restart.
+func (s *fastSandboxPolicyServer) SetVaultKeyring(kw *credentialvault.KeyringWatcher) {
+	if kw != nil {
+		kw.SetOnKeyringChange(s.onVaultKeyringChanged)
+	}
+	s.vaultKeyring.Store(kw)
+}
+
+func (s *fastSandboxPolicyServer) onVaultKeyringChanged(kr *credentialvault.Keyring, activeKeyChanged bool) {
+	if kr == nil {
+		return
+	}
+	if activeKeyChanged {
+		s.scheduleLiveVaultReseal(kr)
+	}
+	if s.hasHealableDegradedVaults() {
+		s.scheduleHealDegradedVaults()
+	}
+}
+
+func (s *fastSandboxPolicyServer) hasHealableDegradedVaults() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, entry := range s.vaults {
+		if entry.vaultStateUnknown && entry.allowLifecyclePurge {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *fastSandboxPolicyServer) scheduleHealDegradedVaults() {
+	if s.currentVaultKeyring() == nil {
+		return
+	}
+	safego.Go(func() {
+		s.healDegradedVaults()
+	})
+}
+
+// healDegradedVaults re-attempts rehydrateVaultReload for subjects degraded by
+// sealed-envelope decode failures (e.g., ErrUnknownVaultKeyID or wrong key
+// material) after a live keyring hot-reload restores the missing/corrected key.
+func (s *fastSandboxPolicyServer) healDegradedVaults() {
+	if s.vaultRecoveryActive() || s.currentVaultKeyring() == nil {
+		return
+	}
+	s.vaultResealMu.Lock()
+	defer s.vaultResealMu.Unlock()
+
+	s.mu.RLock()
+	if s.vaultFiles == nil {
+		s.mu.RUnlock()
+		return
+	}
+	subjects := make([]subject.Subject, 0)
+	for subj, entry := range s.vaults {
+		if entry.vaultStateUnknown && entry.allowLifecyclePurge {
+			subjects = append(subjects, subj)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, subj := range subjects {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return
+		}
+		if s.vaultRecoveryActive() || s.currentVaultKeyring() == nil {
+			return
+		}
+		s.healDegradedVaultSubject(subj)
+	}
+}
+
+func (s *fastSandboxPolicyServer) healDegradedVaultSubject(subj subject.Subject) {
+	if s.subjectRebinding(subj) {
+		return
+	}
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
+
+	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return
+	}
+	pol := s.vaultValidationPolicy(subj)
+	s.mu.RLock()
+	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {
+		s.mu.RUnlock()
+		return
+	}
+	entry, ok := s.vaults[subj]
+	if !ok || entry.fence != fence || !entry.vaultStateUnknown || !entry.allowLifecyclePurge {
+		s.mu.RUnlock()
+		return
+	}
+	pEntry := s.policies[subj]
+	policyDegraded := pEntry != nil && pEntry.degraded != ""
+	s.mu.RUnlock()
+
+	s.rehydrateVaultReload(subj, fence, pol, policyDegraded)
+
+	s.mu.Lock()
+	if cur, live := s.vaults[subj]; live && cur.fence == fence && !cur.vaultStateUnknown && cur.degraded == "" {
+		s.recordSubjectSnapshotLocked(subj, fence)
+		log.Infof("subject %s: degraded vault self-healed after keyring hot-reload", subj)
+	}
+	s.mu.Unlock()
+}
+
+func (s *fastSandboxPolicyServer) vaultKeyringWatcher() *credentialvault.KeyringWatcher {
+	return s.vaultKeyring.Load()
+}
+
+func (s *fastSandboxPolicyServer) currentVaultKeyring() *credentialvault.Keyring {
+	kw := s.vaultKeyringWatcher()
+	if kw == nil {
+		return nil
+	}
+	return kw.Current()
+}
+
+func (s *fastSandboxPolicyServer) vaultKeyringCachedReloadError() string {
+	kw := s.vaultKeyringWatcher()
+	if kw == nil {
+		return ""
+	}
+	return kw.CachedReloadError()
+}
+
+func (s *fastSandboxPolicyServer) scheduleLiveVaultReseal(_ *credentialvault.Keyring) {
+	if s.currentVaultKeyring() == nil {
+		return
+	}
+	safego.Go(func() {
+		s.resealLiveVaults()
+	})
+}
+
+func (s *fastSandboxPolicyServer) scheduleSubjectVaultReseal(subj subject.Subject) {
+	if s.currentVaultKeyring() == nil {
+		return
+	}
+	safego.Go(func() {
+		s.resealSingleVault(subj)
+	})
+}
+
+// resealLiveVaults re-seals all healthy, unsealed live subjects' local vault
+// files under the latest activeKid so long-lived sandboxes migrate off
+// retiring keys before Step 3 key retirement.
+func (s *fastSandboxPolicyServer) resealLiveVaults() {
+	if s.vaultRecoveryActive() {
+		return
+	}
+	s.vaultResealMu.Lock()
+	defer s.vaultResealMu.Unlock()
+
+	if s.currentVaultKeyring() == nil {
+		return
+	}
+	s.mu.RLock()
+	vp := s.vaultFiles
+	if vp == nil {
+		s.mu.RUnlock()
+		return
+	}
+	subjects := make([]subject.Subject, 0, len(s.vaults))
+	for subj, entry := range s.vaults {
+		if entry.store != nil && entry.degraded == "" && !entry.vaultStateUnknown && !entry.sealed && s.vaultExportsInFlight[subj] == 0 {
+			subjects = append(subjects, subj)
+		}
+	}
+	s.mu.RUnlock()
+
+	for _, subj := range subjects {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return
+		}
+		if s.vaultRecoveryActive() {
+			return
+		}
+		s.resealSubjectVault(vp, subj)
+	}
+}
+
+func (s *fastSandboxPolicyServer) resealSingleVault(subj subject.Subject) {
+	if s.vaultRecoveryActive() {
+		return
+	}
+	s.vaultResealMu.Lock()
+	defer s.vaultResealMu.Unlock()
+
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return
+	}
+	if s.vaultRecoveryActive() || s.currentVaultKeyring() == nil {
+		return
+	}
+	s.mu.RLock()
+	vp := s.vaultFiles
+	s.mu.RUnlock()
+	if vp == nil {
+		return
+	}
+	s.resealSubjectVault(vp, subj)
+}
+
+func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj subject.Subject) {
+	if s.subjectRebinding(subj) {
+		return
+	}
+	unlockCommit := s.lockSubjectCommit(subj)
+	defer unlockCommit()
+
+	// Re-read the active keyring inside the per-subject commit lock so a
+	// lagging rotation goroutine can never downgrade a file back to an older
+	// activeKid after a subsequent rotation has already occurred.
+	kr := s.currentVaultKeyring()
+	if kr == nil || s.vaultRecoveryActive() {
+		return
+	}
+	activeKid := kr.ActiveKid()
+
+	fence, registered := s.reg.Fence(subj)
+	if !registered {
+		return
+	}
+	s.mu.RLock()
+	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) || s.vaultExportsInFlight[subj] > 0 {
+		s.mu.RUnlock()
+		return
+	}
+	entry, ok := s.vaults[subj]
+	if !ok || entry.fence != fence || entry.store == nil || entry.degraded != "" || entry.vaultStateUnknown || entry.sealed {
+		s.mu.RUnlock()
+		return
+	}
+	full, fullErr := entry.store.Full()
+	s.mu.RUnlock()
+	if fullErr != nil || vp.isSealed(subj) {
+		return
+	}
+
+	fs, err := vp.storeFor(subj)
+	if err != nil {
+		log.Warnf("subject %s: live vault re-seal skipped (store unavailable): %v", subj, err)
+		return
+	}
+	snap, err := fs.Snapshot()
+	if err != nil || !snap.Exists() {
+		return
+	}
+	if credentialvault.IsSealedWith(snap.Data(), activeKid, credentialvault.VaultScopeLocal) {
+		s.mu.Lock()
+		s.setVaultLocalKeyIDLocked(subj, fence, activeKid)
+		s.mu.Unlock()
+		return
+	}
+	payload, err := credentialvault.SealVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, full.Revision, credentialvault.VaultFileBody{
+		Credentials: full.Credentials,
+		Bindings:    full.Bindings,
+	}, kr, credentialvault.VaultScopeLocal, vaultFileUID(subj))
+	if err != nil {
+		log.Warnf("subject %s: live vault re-seal encode failed: %v", subj, err)
+		return
+	}
+	if err := s.persistVaultCandidate(
+		vp,
+		subj,
+		func(store vaultFileStore) (policy.FileMutationState, error) {
+			return store.SaveRaw(payload)
+		},
+		func() error {
+			s.mu.Lock()
+			s.setVaultLocalKeyIDLocked(subj, fence, activeKid)
+			s.mu.Unlock()
+			return nil
+		},
+	); err != nil {
+		log.Warnf("subject %s: live vault re-seal persist failed: %v", subj, err)
+		return
+	}
+	log.Infof("subject %s: local vault file re-sealed under activeKid=%s (revision %d)", subj, activeKid, full.Revision)
+}
+
+func (s *fastSandboxPolicyServer) encodeLocalVaultPayload(subj subject.Subject, fence subject.Fencing, revision int64, body credentialvault.VaultFileBody) ([]byte, string, error) {
+	plain, err := credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, revision, body)
+	if err != nil {
+		return nil, "", err
+	}
+	if kr := s.currentVaultKeyring(); kr != nil {
+		sealed, sealErr := credentialvault.SealVaultBytes(plain, kr, credentialvault.VaultScopeLocal, vaultFileUID(subj))
+		if sealErr != nil {
+			return nil, "", sealErr
+		}
+		return sealed, kr.ActiveKid(), nil
+	}
+	return plain, credentialvault.VaultLocalKeyIDPlaintext, nil
+}
+
+func (s *fastSandboxPolicyServer) setVaultLocalKeyIDLocked(subj subject.Subject, fence subject.Fencing, localKeyID string) {
+	if e, ok := s.vaults[subj]; ok && e.fence == fence {
+		e.localKeyID = localKeyID
+		s.setSubjectVaultEntryLocked(subj, e)
+	}
+}
+
+func (s *fastSandboxPolicyServer) vaultLocalKeyIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.vaults) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.vaults))
+	for _, e := range s.vaults {
+		if e.localKeyID != "" {
+			seen[e.localKeyID] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for kid := range seen {
+		out = append(out, kid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *fastSandboxPolicyServer) openVaultData(data []byte, expectedScope, sandboxUID string) (credentialvault.VaultFile, credentialvault.VaultFileBody, credentialvault.OpenVaultMeta, error) {
+	return openVaultDataWithWatcher(data, s.vaultKeyringWatcher(), expectedScope, sandboxUID)
+}
+
+func openVaultDataWithWatcher(data []byte, kw *credentialvault.KeyringWatcher, expectedScope, sandboxUID string) (credentialvault.VaultFile, credentialvault.VaultFileBody, credentialvault.OpenVaultMeta, error) {
+	var kr *credentialvault.Keyring
+	if kw != nil {
+		kr = kw.Current()
+	}
+	vf, body, meta, err := credentialvault.OpenVaultFile(data, kr, expectedScope, sandboxUID)
+	if err != nil && kw != nil && errors.Is(err, credentialvault.ErrUnknownVaultKeyID) {
+		// Force an immediate re-read in case kubelet just swapped the Secret
+		// volume symlink before the background ticker ran.
+		if refreshed, reloadErr := kw.ReloadNow(); reloadErr == nil && refreshed != nil && refreshed != kr {
+			return credentialvault.OpenVaultFile(data, refreshed, expectedScope, sandboxUID)
+		}
+	}
+	return vf, body, meta, err
+}
+
+// isSealedVaultDecodeError reports errors opening a sealed vault envelope
+// whose framing is valid but whose key, authentication tag, or AAD scope/UID
+// does not match this egress instance.
+func isSealedVaultDecodeError(err error) bool {
+	return errors.Is(err, credentialvault.ErrUnknownVaultKeyID) ||
+		errors.Is(err, credentialvault.ErrVaultDecryptFailed) ||
+		errors.Is(err, credentialvault.ErrVaultScopeMismatch)
+}
+
+// isPreservedVaultFileError reports errors where an unreadable local vault
+// file must be preserved on disk rather than quarantined or overwritten.
+func isPreservedVaultFileError(err error) bool {
+	return errors.Is(err, credentialvault.ErrUnsupportedFileVersion) ||
+		errors.Is(err, credentialvault.ErrUnsupportedVaultFormat) ||
+		errors.Is(err, credentialvault.ErrVaultKeyringUnconfigured) ||
+		isSealedVaultDecodeError(err)
 }
 
 // purgeVaultFile removes the subject's persisted slice (rebind or terminal
@@ -151,7 +533,7 @@ func (s *fastSandboxPolicyServer) purgeVaultFile(subj subject.Subject) error {
 
 // vaultPurgeMemoryStatusLocked checks in-memory vault entry protection under s.mu.
 func (s *fastSandboxPolicyServer) vaultPurgeMemoryStatusLocked(subj subject.Subject) (int, error) {
-	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown {
+	if entry, ok := s.vaults[subj]; ok && entry.vaultStateUnknown && !entry.allowLifecyclePurge {
 		return http.StatusServiceUnavailable, errors.New("vault state is unknown; refusing lifecycle purge")
 	}
 	return 0, nil
@@ -179,12 +561,15 @@ func (s *fastSandboxPolicyServer) vaultPurgeStatus(subj subject.Subject) (int, e
 	if !snapshot.Exists() {
 		return 0, nil
 	}
-	_, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
-	if errors.Is(decodeErr, credentialvault.ErrUnsupportedFileVersion) {
-		return http.StatusServiceUnavailable, errors.New("vault file schema is unknown; refusing lifecycle purge")
+	_, _, _, decodeErr := s.openVaultData(snapshot.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
+	if errors.Is(decodeErr, credentialvault.ErrUnsupportedFileVersion) ||
+		errors.Is(decodeErr, credentialvault.ErrUnsupportedVaultFormat) ||
+		errors.Is(decodeErr, credentialvault.ErrVaultKeyringUnconfigured) {
+		return http.StatusServiceUnavailable, errors.New("vault file schema is unknown or sealed without keyring; refusing lifecycle purge")
 	}
 	// Corrupt v1 files retain the pre-existing terminal cleanup behavior.
-	// Unknown/higher schema versions (including reserved v2) are preserved.
+	// Unknown/higher schema versions (including reserved v2) and sealed files
+	// without a configured keyring are preserved.
 	return 0, nil
 }
 
@@ -277,10 +662,13 @@ func (s *fastSandboxPolicyServer) vaultRecoveryActive() bool {
 }
 
 // clearVaultDegradedLocked clears the subject's degraded mark after a
-// successful relay write — a corrupt-file subject recovers without recreation.
+// successful relay write — a corrupt-file or retired-key subject recovers
+// without recreation.
 func (s *fastSandboxPolicyServer) clearVaultDegradedLocked(subj subject.Subject) {
 	if e, ok := s.vaults[subj]; ok {
 		e.degraded = ""
+		e.vaultStateUnknown = false
+		e.allowLifecyclePurge = false
 		s.setSubjectVaultEntryLocked(subj, e)
 	}
 }
@@ -364,6 +752,8 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		s.mu.Unlock()
 		return
 	}
+	reloadedOK := false
+	var reloadedMeta credentialvault.OpenVaultMeta
 	snap, err := fs.Snapshot()
 	switch {
 	case err != nil:
@@ -373,13 +763,16 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 	case !snap.Exists():
 		// Fresh subject has nothing persisted to recover.
 	default:
-		vf, body, decErr := credentialvault.DecodeVaultFile(snap.Data())
+		vf, body, openMeta, decErr := s.openVaultData(snap.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
 		switch {
-		case decErr != nil && errors.Is(decErr, credentialvault.ErrUnsupportedFileVersion):
-			// A newer/unsupported schema (including reserved version 2) must
+		case decErr != nil && isPreservedVaultFileError(decErr):
+			// A newer/unsupported schema (including reserved version 2) or a
+			// sealed file whose keyring, key, tag, or AAD does not match must
 			// remain preserved on disk; never quarantine or expose it as absent.
-			entry.degraded = fmt.Sprintf("vault file version not readable by this egress: %v", decErr)
+			entry.degraded = fmt.Sprintf("vault file not readable by this egress: %v", decErr)
 			entry.vaultStateUnknown = true
+			entry.allowLifecyclePurge = isSealedVaultDecodeError(decErr)
+			entry.localKeyID = credentialvault.InspectVaultFileKeyID(snap.Data())
 			log.Warnf("subject %s: %s (file preserved)", subj, entry.degraded)
 		case decErr != nil:
 			// Structurally corrupt: quarantine so the degradation cannot
@@ -394,13 +787,31 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			// WITHOUT quarantining the file — a policy/vault relay write
 			// heals the slice.
 			entry.degraded = "held degraded: the recorded policy is degraded at this restart"
+			if openMeta.Sealed {
+				entry.localKeyID = openMeta.Kid
+			} else {
+				entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+			}
 			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
 		case (subject.Fencing{RuntimeInstanceID: vf.Incarnation, AttachmentID: vf.AttachmentID}).Matches(fence):
 			if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
 				entry.degraded = fmt.Sprintf("vault file reload rejected: %v", err)
+				if openMeta.Sealed {
+					entry.localKeyID = openMeta.Kid
+				} else {
+					entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+				}
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
 			} else {
-				log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
+				reloadedOK = true
+				reloadedMeta = openMeta
+				if openMeta.Sealed {
+					entry.localKeyID = openMeta.Kid
+					log.Infof("subject %s: vault reloaded from file (sealed, kid=%s, version %d, revision %d, incarnation %s)", subj, openMeta.Kid, vf.Version, vf.Revision, vf.Incarnation)
+				} else {
+					entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
+					log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
+				}
 			}
 		default:
 			if _, delErr := fs.Delete(); delErr != nil {
@@ -417,11 +828,23 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		entry.sealed = true
 		log.Infof("subject %s: seal restored from marker (exported bundle pending)", subj)
 	}
+	installed := false
 	s.mu.Lock()
 	if cur, live := s.vaults[subj]; !live || cur.fence != fence || cur.vaultStateUnknown {
 		s.setSubjectVaultEntryLocked(subj, entry)
+		installed = true
 	}
 	s.mu.Unlock()
+
+	// If a live (unsealed) subject was reloaded from an older/retiring kid
+	// (e.g., pre-registration VAULT_IMPORT followed by key rotation, or restart
+	// after rotation) or from legacy Plaintext v1 after encryption was enabled,
+	// asynchronously re-seal its local file under the current activeKid.
+	if installed && reloadedOK && !entry.sealed {
+		if kr := s.currentVaultKeyring(); kr != nil && (!reloadedMeta.Sealed || reloadedMeta.Kid != kr.ActiveKid()) {
+			s.scheduleSubjectVaultReseal(subj)
+		}
+	}
 }
 
 // quarantineVaultFile unlinks a file that can never load again. Best effort:

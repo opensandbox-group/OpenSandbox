@@ -99,6 +99,9 @@ MITM_ECHO_CONTAINER="${MITM_ECHO_CONTAINER:-fast-sandbox-env-mitm-echo}"
 MITM_ECHO_DOMAIN="${MITM_ECHO_DOMAIN:-echo.test}"
 MITM_ECHO_PORT=443
 MITM_ECHO_IP=""
+VAULT_KEYRING_SECRET="${VAULT_KEYRING_SECRET:-opensandbox-egress-vault-keyring-v1}"
+VAULT_KEYRING_INITIAL_KID="${VAULT_KEYRING_INITIAL_KID:-pool-kek-v1}"
+VAULT_KEYRING_DIR="$WORK/vault-keyring"
 
 # --- stage: vault lifecycle (OSEP-0022: egress-held vault over the relay)
 
@@ -117,22 +120,193 @@ vault_revision_is() { # <expected-revision>
 	[[ "$(printf '%s' "$out" | jq -r '.revision // empty')" == "$1" ]]
 }
 
+pool_pods() {
+	kubectl -n "$RESOURCE_NS" get pods \
+		-l "app=sandbox-fastlet,fast-sandbox.io/pool=$POOL_NAME" \
+		-o jsonpath='{.items[*].metadata.name}' 2>/dev/null
+}
+
+egress_containers_ready() {
+	local pods pod
+	pods="$(pool_pods)"
+	[[ -n "$pods" ]] || return 1
+	for pod in $pods; do
+		kubectl -n "$RESOURCE_NS" get pod "$pod" -o jsonpath='{range .status.containerStatuses[*]}{.name}{"="}{.ready}{" "}{end}' 2>/dev/null \
+			| grep -q 'egress=true' || return 1
+	done
+}
+
+egress_vault_keyring_matches() { # [expected-active-kid] [required-kid]
+	local want_active="${1:-}" want_present="${2:-}"
+	local pods pod out healthz
+	pods="$(pool_pods)" || return 1
+	[[ -n "$pods" ]] || return 1
+	for pod in $pods; do
+		out="$(kubectl -n "$RESOURCE_NS" exec "$pod" -c egress -- \
+			curl -fsS -m 5 "http://127.0.0.1:18080/_fastlet/v1/actions/status" 2>/dev/null)" || return 1
+		printf '%s' "$out" | jq -e \
+			--arg active "$want_active" \
+			--arg present "$want_present" '
+			.vaultActiveKid as $cur |
+			.ready == true and
+			.vaultTransfer == true and
+			.scopedStateTransfer == true and
+			.vaultSealed == true and
+			($cur | type == "string" and length > 0) and
+			(.vaultKeyIds | type == "array" and index($cur) != null) and
+			((.vaultKeyringReloadError // "") == "") and
+			($active == "" or $cur == $active) and
+			($present == "" or (.vaultKeyIds | index($present) != null))
+		' >/dev/null 2>&1 || return 1
+		healthz="$(kubectl -n "$RESOURCE_NS" exec "$pod" -c egress -- \
+			curl -fsS -m 5 "http://127.0.0.1:18080/healthz" 2>/dev/null)" || return 1
+		printf '%s' "$healthz" | jq -e '(.vaultKeyringReloadError // "") == ""' >/dev/null 2>&1 || return 1
+	done
+}
+
+egress_vault_sealed_ready() {
+	egress_vault_keyring_matches "" ""
+}
+
+vault_assert_sealed_envelope() { # <raw-bytes> <expected-scope> <expected-kid> <forbidden-secret>
+	local raw="$1" scope="$2" kid="$3" secret="$4"
+	[[ -n "$raw" ]] || return 1
+	printf '%s' "$raw" | jq -e --arg scope "$scope" --arg kid "$kid" '
+		.v == 2 and
+		.format == "opensandbox.vault.sealed.v1" and
+		.alg == "AES-256-GCM" and
+		.scope == $scope and
+		.kid == $kid and
+		(.wrappedDek | type == "string" and length > 0) and
+		(.dekNonce | type == "string" and length > 0) and
+		(.nonce | type == "string" and length > 0) and
+		(.ciphertext | type == "string" and length > 0)
+	' >/dev/null 2>&1 || return 1
+	if [[ -n "$secret" ]] && printf '%s' "$raw" | grep -qF "$secret"; then
+		return 1
+	fi
+	if printf '%s' "$raw" | grep -qF '"credentials"'; then
+		return 1
+	fi
+	if printf '%s' "$raw" | grep -qF 'X-Api-Key'; then
+		return 1
+	fi
+	return 0
+}
+
+vault_local_file_is_sealed() { # <sandbox-uid> <expected-kid> <forbidden-secret>
+	local uid="$1" kid="$2" secret="$3"
+	local pods pod raw found=0
+	pods="$(pool_pods)" || return 1
+	[[ -n "$pods" ]] || return 1
+	for pod in $pods; do
+		raw="$(kubectl -n "$RESOURCE_NS" exec "$pod" -c egress -- \
+			cat "/var/lib/opensandbox-egress/vault/$uid.json" 2>/dev/null)" || continue
+		[[ -n "$raw" ]] || continue
+		vault_assert_sealed_envelope "$raw" "local" "$kid" "$secret" || return 1
+		found=$((found + 1))
+	done
+	[[ "$found" -ge 1 ]]
+}
+
+vault_checkpoint_bundle() { # <sandbox-id> -> vault.json bytes from S3 checkpoint
+	local ref key
+	ref="$(kubectl -n "$RESOURCE_NS" get sandbox "$1" -o jsonpath='{.status.runtime.checkpoint.manifestRef}' 2>/dev/null)" || return 1
+	[[ "$ref" == "s3://$RUSTFS_BUCKET/"* ]] || return 1
+	key="${ref#s3://$RUSTFS_BUCKET/}"
+	key="${key%/*}/vault.json"
+	rc cat "chain/$RUSTFS_BUCKET/$key" 2>/dev/null
+}
+
+vault_template_snapshot_bundle() { # <snapshot-id> -> vault.json bytes from S3 template snapshot
+	local cr ref key
+	cr="osb-snap-$(printf '%s' "$1" | tr -d '-')"
+	ref="$(kubectl -n "$RESOURCE_NS" get sandboxsnapshot "$cr" -o jsonpath='{.status.manifestRef}' 2>/dev/null)" || return 1
+	[[ "$ref" == "s3://$RUSTFS_BUCKET/"* ]] || return 1
+	key="${ref#s3://$RUSTFS_BUCKET/}"
+	key="${key%/*}/vault.json"
+	rc cat "chain/$RUSTFS_BUCKET/$key" 2>/dev/null
+}
+
+vault_egress_restart_total() {
+	local pods pod count total=0
+	pods="$(pool_pods)" || return 1
+	[[ -n "$pods" ]] || return 1
+	for pod in $pods; do
+		count="$(kubectl -n "$RESOURCE_NS" get pod "$pod" \
+			-o jsonpath='{.status.containerStatuses[?(@.name=="egress")].restartCount}' 2>/dev/null)" || return 1
+		[[ "$count" =~ ^[0-9]+$ ]] || return 1
+		total=$((total + count))
+	done
+	printf '%s' "$total"
+}
+
+vault_keyring_apply_secret() { # <keyring-json>
+	local json="$1" tmp
+	mkdir -p "$GEN_DIR"
+	tmp="$(mktemp "$GEN_DIR/vault-keyring.XXXXXX")"
+	chmod 0600 "$tmp"
+	printf '%s' "$json" > "$tmp"
+	if ! kubectl -n "$RESOURCE_NS" create secret generic "$VAULT_KEYRING_SECRET" \
+		--from-file=keyring.json="$tmp" \
+		--dry-run=client -o yaml | kubectl apply -f - >/dev/null; then
+		rm -f "$tmp"
+		return 1
+	fi
+	if [[ -d "$VAULT_KEYRING_DIR" ]]; then
+		cp "$tmp" "$VAULT_KEYRING_DIR/keyring.json"
+		chmod 0600 "$VAULT_KEYRING_DIR/keyring.json"
+	fi
+	rm -f "$tmp"
+}
+
+vault_snapshot_ready() { # <snapshot-id>
+	[[ "$(osb_api snapshot get "$1" -o json 2>/dev/null | jq -r '.status.state // empty')" == "Ready" ]]
+}
+
+vault_snapshot_published() { # <snapshot-id>
+	local out state reason
+	out="$(server_api GET "/snapshots/$1" 2>/dev/null)" || return 1
+	state="$(printf '%s' "$out" | jq -r '.status.state // empty')"
+	reason="$(printf '%s' "$out" | jq -r '.status.reason // empty')"
+	[[ "$state" == "Failed" || ( "$state" == "Ready" && "$reason" != "snapshot_runtime_publishing" ) ]]
+}
+
 vault_lifecycle_verify() {
-	local created vault_body ack rev sandbox_uid
+	local template_id="${1:-$TEMPLATE_ID}"
+	local created vault_body ack rev sandbox_uid source_id
+	local vault_secret="sekrit-vault-e2e"
+	local keyring_json initial_kid next_kid next_key step1_json step2_json
+	local checkpoint_ref checkpoint_bundle restarts_before restarts_after
+	local snap_out vault_snap_id snap_state snap_cr snap_ref snap_bundle
+	local clone_created clone_id clone_uid
 	# The pause here publishes a checkpoint set (vault + policy bundles):
 	# drop stale ones from earlier runs before this verify adds its own.
 	prune_artifact_store
-	log "verify (vault): creating a sandbox via the opensandbox CLI (templateId=$TEMPLATE_ID)"
+
+	# 0) OSEP-0040 pre-check: every pool egress container reports sealed vault
+	#    storage + scoped state transfer + the Secret's activeKid.
+	keyring_json="$(kubectl -n "$RESOURCE_NS" get secret "$VAULT_KEYRING_SECRET" \
+		-o jsonpath='{.data.keyring\.json}' 2>/dev/null | base64 -d)" \
+		|| fail "vault verify: Secret $VAULT_KEYRING_SECRET missing or unreadable (run up first)"
+	initial_kid="$(printf '%s' "$keyring_json" | jq -r '.activeKid // empty')"
+	[[ -n "$initial_kid" ]] || fail "vault verify: Secret $VAULT_KEYRING_SECRET has no activeKid"
+	wait_for "pool egress containers sealed with activeKid=$initial_kid (OSEP-0040)" 60 \
+		egress_vault_keyring_matches "$initial_kid" "$initial_kid"
+	pass "egress vault encryption active across pool (activeKid=$initial_kid)"
+
+	log "verify (vault): creating a sandbox via the opensandbox CLI (templateId=$template_id)"
 	# The policy rides the create: a policy-less create produces no egress
 	# binding at all, so the subject would never register.
 	jq -n '{defaultAction: "deny", egress: [{action: "allow", target: "ext.test"}]}' \
 		> "$GEN_DIR/vault-policy.json"
-	created="$(osb_api sandbox create --template "$TEMPLATE_ID" --timeout 1h \
+	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
 		--metadata origin=fast-sandbox-env-vault \
 		--network-policy-file "$GEN_DIR/vault-policy.json" \
 		--skip-health-check -o json 2>/dev/null)" \
 		|| fail "vault verify: sandbox create failed"
-	VERIFY_ID="$(printf '%s' "$created" | jq -r '.id')"
+	source_id="$(printf '%s' "$created" | jq -r '.id')"
+	VERIFY_ID="$source_id"
 	wait_for "vault sandbox Running" 150 sandbox_running
 	sandbox_uid="$(kubectl -n "$RESOURCE_NS" get sandbox "$VERIFY_ID" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
 	[[ -n "$sandbox_uid" ]] || fail "vault verify: sandbox CR carried no uid"
@@ -142,13 +316,18 @@ vault_lifecycle_verify() {
 	wait_for "vault subject registered on egress" 120 \
 		vault_log_contains "subject s-$sandbox_uid: data-plane-ready, policy active"
 
-	# 1) create-only: ack carries the revision; duplicate POST is 409.
-	vault_body="$(jq -n '{credentials: [{name: "tok", source: {type: "inline", value: "sekrit-vault-e2e"}}], bindings: [{name: "ext", match: {hosts: ["ext.test"]}, auth: {type: "apiKey", name: "X-Api-Key", credential: "tok"}}]}')"
+	# 1) create-only: ack carries the revision; duplicate POST is 409;
+	#    on-disk local vault file is AEAD-sealed with zero plaintext.
+	vault_body="$(jq -n --arg v "$vault_secret" \
+		'{credentials: [{name: "tok", source: {type: "inline", value: $v}}], bindings: [{name: "ext", match: {hosts: ["ext.test"]}, auth: {type: "apiKey", name: "X-Api-Key", credential: "tok"}}]}')"
 	ack="$(server_api POST "/sandboxes/$VERIFY_ID/credential-vault" "$vault_body")" \
 		|| fail "vault verify: POST credential-vault failed"
 	rev="$(printf '%s' "$ack" | jq -r '.revision // empty')"
 	[[ "$rev" =~ ^[0-9]+$ ]] || fail "vault verify: create ack carried no revision: $(printf '%s' "$ack" | head -c 200)"
 	pass "vault created over the relay (ack revision $rev)"
+	vault_local_file_is_sealed "$sandbox_uid" "$initial_kid" "$vault_secret" \
+		|| fail "vault verify: local vault file for $sandbox_uid is not AEAD-sealed (scope=local, kid=$initial_kid, no plaintext)"
+	pass "local vault file sealed at rest (scope=local, kid=$initial_kid, zero plaintext)"
 	if server_api POST "/sandboxes/$VERIFY_ID/credential-vault" "$vault_body" >/dev/null 2>&1; then
 		fail "vault verify: duplicate POST succeeded (create-only must 409)"
 	fi
@@ -156,25 +335,68 @@ vault_lifecycle_verify() {
 		|| fail "vault verify: duplicate POST was not 409"
 	pass "duplicate POST rejected (create-only 409)"
 
-	# 2) pause/resume carries the real vault: export -> bundle -> import,
-	#    with the relay GET reporting the same revision.
+	# 2) pause/resume carries the sealed vault: export -> bundle -> import,
+	#    with S3 checkpoint vault.json verified sealed (scope=checkpoint) on
+	#    s3:// lanes and relay GET reporting the same revision after resume.
 	osb_api sandbox pause "$VERIFY_ID" >/dev/null 2>&1 || fail "vault verify: pause failed"
 	wait_for "vault sandbox Paused (checkpoint durable)" 240 sandbox_paused
 	wait_for "vault exported into the checkpoint bundle" 120 \
 		vault_log_contains "subject s-$sandbox_uid: vault exported to snapshot bundle"
+	checkpoint_ref="$(kubectl -n "$RESOURCE_NS" get sandbox "$VERIFY_ID" -o jsonpath='{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
+	if [[ "$checkpoint_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		checkpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")" \
+			|| fail "vault verify: failed to read checkpoint vault.json from $checkpoint_ref"
+		vault_assert_sealed_envelope "$checkpoint_bundle" "checkpoint" "$initial_kid" "$vault_secret" \
+			|| fail "vault verify: checkpoint vault.json is not AEAD-sealed (scope=checkpoint, kid=$initial_kid, no plaintext)"
+		pass "checkpoint vault.json sealed at rest (scope=checkpoint, kid=$initial_kid, zero plaintext)"
+	else
+		log "verify (vault): checkpoint manifestRef is ${checkpoint_ref:-absent} (non-s3); verifying sealed import/reload on resume"
+	fi
 	pass "pause exported the vault bundle (subject sealed)"
 	osb_api sandbox resume "$VERIFY_ID" --skip-health-check >/dev/null 2>&1 || fail "vault verify: resume failed"
 	wait_for "vault sandbox Running (restored)" 240 sandbox_running
 	# The pause's REMOVE_BINDING purges the subject, so the restore import
-	# lands through the unregistered branch and the file reloads at the
-	# SET_BINDING replay (the reload line carries the restored revision).
-	wait_for "vault bundle reloaded at re-registration" 120 \
-		vault_log_contains "subject s-$sandbox_uid: vault reloaded from file"
+	# lands through the unregistered branch with explicit scope=checkpoint
+	# and the file reloads at the SET_BINDING replay.
+	wait_for "checkpoint sealed vault bundle imported with scope=checkpoint (kid=$initial_kid)" 120 \
+		vault_log_contains "subject s-$sandbox_uid: sealed vault bundle landed for the next registration (kid=$initial_kid, scope=checkpoint,"
+	wait_for "vault bundle reloaded from sealed file at re-registration (kid=$initial_kid)" 120 \
+		vault_log_contains "subject s-$sandbox_uid: vault reloaded from file (sealed, kid=$initial_kid,"
 	wait_for "vault revision preserved across pause/resume" 120 vault_revision_is "$rev"
-	pass "vault survived pause/resume (revision $rev preserved)"
+	wait_for "restored local vault file sealed at rest (scope=local, kid=$initial_kid)" 30 \
+		vault_local_file_is_sealed "$sandbox_uid" "$initial_kid" "$vault_secret"
+	pass "vault survived pause/resume (sealed kid=$initial_kid, revision $rev preserved)"
 
-	# 3) egress-restart recovery: crash the worker (fresh instanceId ->
-	#    SET_BINDING replay -> vault file reload by incarnation).
+	# 3) OSEP-0040 live zero-downtime key rotation (Step 1 pre-distribute ->
+	#    Step 2 active cutover -> proactive live local file re-seal). Both
+	#    keys stay in the Secret so subsequent stages remain race-free.
+	next_kid="pool-kek-rot-$(openssl rand -hex 4)"
+	next_key="$(openssl rand -base64 32 | tr -d '\n')"
+	[[ -n "$next_key" ]] || fail "vault verify: failed to generate rotation key"
+	restarts_before="$(vault_egress_restart_total)" \
+		|| fail "vault verify: failed to read egress restart counts before rotation"
+	step1_json="$(printf '%s' "$keyring_json" | jq -c --arg kid "$next_kid" --arg key "$next_key" \
+		'.keys[$kid] = $key')"
+	vault_keyring_apply_secret "$step1_json" \
+		|| fail "vault verify: failed to apply keyring Step 1 pre-distribution Secret"
+	wait_for "vault keyring Step 1 pre-distributed ($next_kid loaded, activeKid=$initial_kid)" 90 \
+		egress_vault_keyring_matches "$initial_kid" "$next_kid"
+	step2_json="$(printf '%s' "$step1_json" | jq -c --arg kid "$next_kid" '.activeKid = $kid')"
+	vault_keyring_apply_secret "$step2_json" \
+		|| fail "vault verify: failed to apply keyring Step 2 cutover Secret"
+	wait_for "vault keyring Step 2 active cutover (activeKid=$next_kid, $initial_kid retained)" 90 \
+		egress_vault_keyring_matches "$next_kid" "$initial_kid"
+	restarts_after="$(vault_egress_restart_total)" \
+		|| fail "vault verify: failed to read egress restart counts after rotation"
+	[[ "$restarts_after" == "$restarts_before" ]] \
+		|| fail "vault verify: egress restarted during live keyring rotation ($restarts_before -> $restarts_after)"
+	wait_for "live local vault file proactively re-sealed under $next_kid" 30 \
+		vault_local_file_is_sealed "$sandbox_uid" "$next_kid" "$vault_secret"
+	wait_for "vault revision intact after live keyring rotation" 30 vault_revision_is "$rev"
+	pass "live keyring rotation ($initial_kid -> $next_kid): zero restarts, live local vault file re-sealed"
+
+	# 4) egress-restart recovery: crash the worker (fresh instanceId ->
+	#    SET_BINDING replay -> sealed vault file reload under rotated kid).
 	local pod restarted=0
 	for pod in $(pool_pods); do
 		if kubectl -n "$RESOURCE_NS" exec "$pod" -c egress -- sh -c 'command -v pkill >/dev/null' 2>/dev/null; then
@@ -186,11 +408,69 @@ vault_lifecycle_verify() {
 	done
 	if [[ "$restarted" == 1 ]]; then
 		wait_for "pool egress containers back up" 180 egress_containers_ready
-		wait_for "vault reloaded after egress restart" 240 vault_revision_is "$rev"
-		pass "vault reloaded after egress restart (revision $rev preserved)"
+		wait_for "restarted egress loaded rotated keyring ($next_kid)" 60 \
+			egress_vault_keyring_matches "$next_kid" "$initial_kid"
+		wait_for "vault reloaded from sealed file after egress restart (kid=$next_kid)" 120 \
+			vault_log_contains "subject s-$sandbox_uid: vault reloaded from file (sealed, kid=$next_kid,"
+		wait_for "vault revision preserved after egress restart" 240 vault_revision_is "$rev"
+		pass "vault reloaded from sealed file after egress restart (kid=$next_kid, revision $rev preserved)"
 	fi
 
-	# 4) delete + re-create.
+	# 5) template snapshot carry (OSEP-0040 scope=template): seal-free export
+	#    keeps source live, S3 vault.json is sealed with scope=template, and a
+	#    clone sandbox with a distinct UID inherits the sealed vault.
+	snap_out="$(osb_api snapshot create "$source_id" --name env-vault-seal -o json 2>/dev/null)" \
+		|| fail "vault verify: template snapshot create failed for $source_id"
+	vault_snap_id="$(printf '%s' "$snap_out" | jq -r '.id // empty')"
+	[[ -n "$vault_snap_id" && "$vault_snap_id" != "null" ]] \
+		|| fail "vault verify: template snapshot create carried no id"
+	snap_state="$(printf '%s' "$snap_out" | jq -r '.status // empty')"
+	if [[ "$snap_state" != "Ready" ]]; then
+		wait_for "vault template snapshot $vault_snap_id Ready" 300 vault_snapshot_ready "$vault_snap_id"
+	fi
+	wait_for "vault template snapshot $vault_snap_id published" 300 vault_snapshot_published "$vault_snap_id"
+	wait_for "template snapshot exported vault seal-free" 120 \
+		vault_log_contains "subject s-$sandbox_uid: vault exported to snapshot bundle, seal-free (template carry)"
+	wait_for "source sandbox Running after template snapshot" 120 sandbox_running
+	snap_cr="osb-snap-$(printf '%s' "$vault_snap_id" | tr -d '-')"
+	snap_ref="$(kubectl -n "$RESOURCE_NS" get sandboxsnapshot "$snap_cr" -o jsonpath='{.status.manifestRef}' 2>/dev/null || true)"
+	if [[ "$snap_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		snap_bundle="$(vault_template_snapshot_bundle "$vault_snap_id")" \
+			|| fail "vault verify: failed to read template snapshot vault.json from $snap_ref"
+		vault_assert_sealed_envelope "$snap_bundle" "template" "$next_kid" "$vault_secret" \
+			|| fail "vault verify: template snapshot vault.json is not AEAD-sealed (scope=template, kid=$next_kid, no plaintext)"
+		pass "template snapshot vault.json sealed at rest (scope=template, kid=$next_kid, zero plaintext)"
+	else
+		log "verify (vault): template snapshot manifestRef is ${snap_ref:-absent} (non-s3); verifying cross-UID sealed import on clone"
+	fi
+	clone_created="$(osb_api sandbox create --snapshot-id "$vault_snap_id" --timeout 1h \
+		--resource cpu=1 --resource memory=512Mi --resource pids=128 \
+		--skip-health-check -o json 2>/dev/null)" \
+		|| fail "vault verify: clone create from snapshot $vault_snap_id failed"
+	clone_id="$(printf '%s' "$clone_created" | jq -r '.id // empty')"
+	[[ -n "$clone_id" && "$clone_id" != "null" ]] \
+		|| fail "vault verify: clone create carried no id"
+	VERIFY_ID="$clone_id"
+	wait_for "vault template clone Running" 300 sandbox_running
+	clone_uid="$(kubectl -n "$RESOURCE_NS" get sandbox "$clone_id" -o jsonpath='{.metadata.uid}' 2>/dev/null)"
+	[[ -n "$clone_uid" && "$clone_uid" != "$sandbox_uid" ]] \
+		|| fail "vault verify: clone UID invalid or reused source UID ($clone_uid vs $sandbox_uid)"
+	wait_for "clone imported sealed template bundle with scope=template (kid=$next_kid)" 120 \
+		vault_log_contains "subject s-$clone_uid: sealed vault bundle landed for the next registration (kid=$next_kid, scope=template,"
+	wait_for "clone loaded sealed vault from template bundle (kid=$next_kid)" 120 \
+		vault_log_contains "subject s-$clone_uid: vault reloaded from file (sealed, kid=$next_kid,"
+	wait_for "clone inherited vault revision $rev" 120 vault_revision_is "$rev"
+	wait_for "clone local vault file sealed at rest (scope=local, kid=$next_kid)" 30 \
+		vault_local_file_is_sealed "$clone_uid" "$next_kid" "$vault_secret"
+	pass "template snapshot clone inherited sealed vault across UIDs ($sandbox_uid -> $clone_uid, kid=$next_kid, rev=$rev)"
+	osb_api sandbox kill "$clone_id" >/dev/null 2>&1 \
+		|| log "verify cleanup: kill clone $clone_id failed"
+	wait_for "vault template clone deleted" 120 verify_sandbox_gone
+	osb_api snapshot delete "$vault_snap_id" >/dev/null 2>&1 \
+		|| log "verify cleanup: snapshot delete $vault_snap_id failed"
+	VERIFY_ID="$source_id"
+
+	# 6) delete + re-create under the rotated active key.
 	server_api DELETE "/sandboxes/$VERIFY_ID/credential-vault" >/dev/null \
 		|| fail "vault verify: DELETE failed"
 	[[ "$(server_api_status GET "/sandboxes/$VERIFY_ID/credential-vault")" == "404" ]] \
@@ -200,7 +480,9 @@ vault_lifecycle_verify() {
 		|| fail "vault verify: re-create after DELETE failed"
 	rev="$(printf '%s' "$ack" | jq -r '.revision // empty')"
 	[[ "$rev" == "1" ]] || fail "vault verify: fresh vault revision is $rev, expected 1"
-	pass "vault re-created (fresh revision $rev)"
+	vault_local_file_is_sealed "$sandbox_uid" "$next_kid" "$vault_secret" \
+		|| fail "vault verify: re-created local vault file not sealed under rotated key $next_kid"
+	pass "vault re-created and sealed under rotated key ($next_kid, fresh revision $rev)"
 
 	osb_api sandbox kill "$VERIFY_ID" >/dev/null 2>&1 \
 		|| log "verify cleanup: kill failed; remove $VERIFY_ID manually"

@@ -155,7 +155,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		vp := s.vaultFiles
 		s.mu.RUnlock()
 		if needLazyProbe {
-			lazyProbe = probeLazyVaultDiskState(vp, subj)
+			lazyProbe = probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 		}
 		s.mu.Lock()
 		if s.subjectRebindingLocked(subj) {
@@ -199,7 +199,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		}
 		degraded := false
 		if entry, ok := s.vaults[subj]; ok {
-			if entry.vaultStateUnknown {
+			if entry.vaultStateUnknown && !(r.Method == http.MethodDelete && entry.allowLifecyclePurge) {
 				s.mu.Unlock()
 				return func() { http.Error(w, "vault state is unknown; refusing mutation", http.StatusServiceUnavailable) }
 			}
@@ -271,14 +271,17 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		// Persistence enabled: encode the candidate — stamped with the owning
 		// runtime fence — then run the commit protocol outside s.mu (the
 		// subject commit stripe serializes all writers for this subject).
-		var payload []byte
+		var (
+			payload    []byte
+			localKeyID string
+		)
 		if candidate != nil && candidate.Exists() {
 			full, fullErr := candidate.Full()
 			if fullErr != nil {
 				log.Errorf("subject %s: vault candidate read failed: %v", subj, fullErr)
 				return func() { http.Error(w, "vault persistence failure", http.StatusInternalServerError) }
 			}
-			payload, err = credentialvault.EncodeVaultFile(fence.RuntimeInstanceID, fence.AttachmentID, full.Revision, credentialvault.VaultFileBody{
+			payload, localKeyID, err = s.encodeLocalVaultPayload(subj, fence, full.Revision, credentialvault.VaultFileBody{
 				Credentials: full.Credentials,
 				Bindings:    full.Bindings,
 			})
@@ -311,6 +314,7 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 					}
 				}
 				s.clearVaultDegradedLocked(subj)
+				s.setVaultLocalKeyIDLocked(subj, fence, localKeyID)
 				if r.Method == http.MethodDelete {
 					resp = s.vaultWriteResponseLocked(w, r, subj, fence, func() { w.WriteHeader(http.StatusNoContent) })
 				} else {
@@ -525,7 +529,7 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 	s.mu.RLock()
 	vp := s.vaultFiles
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
