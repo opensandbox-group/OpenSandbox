@@ -647,11 +647,10 @@ else
   mkdir -p /var/lib/mitmproxy/.mitmproxy
   cp -f "${SCRIPT_DIR}/../mitmproxy/config.yaml" /var/lib/mitmproxy/.mitmproxy/config.yaml
   mkdir -p /var/egress/mitmscripts
-  cp -f "${SCRIPT_DIR}/../mitmscripts/system.py" /var/egress/mitmscripts/system.py
-  # Test 13 chains through an upstream proxy: the egress passes the bundled
-  # upstream addon to mitmdump by absolute path when
-  # OPENSANDBOX_EGRESS_UPSTREAM_PROXY is set, so it must exist here too.
-  cp -f "${SCRIPT_DIR}/../mitmscripts/upstream_proxy.py" /var/egress/mitmscripts/upstream_proxy.py
+  # Install the complete mitmscripts bundle (matching components/egress/Dockerfile)
+  # so H2 adapters (credential_bound_h2.py) and helper modules are active under smoke.
+  cp -f "${SCRIPT_DIR}/../mitmscripts/"*.py /var/egress/mitmscripts/
+  chmod -R a+rX /var/egress/mitmscripts
   chown -R mitmproxy:mitmproxy /var/lib/mitmproxy
 
   kill "${EGRESS_PID}" 2>/dev/null
@@ -781,6 +780,95 @@ else
   out="$(ip netns exec osb-sandbox-b curl -sk -m 5 -H 'Host: alt.test' https://10.99.0.2/)"
   echo "${out}" | grep -qi "client=10.99.0.1" || fail "subject b https request did not traverse the shared mitm; got: ${out}"
   pass "HTTPS data plane (TLS interception, per-subject dispatch)"
+
+  # HTTP/2 transparent-MITM resource-leak check: under connection_strategy=lazy,
+  # curl --http2 negotiates ALPN h2 with mitmdump (UpstreamFailureH2Server).
+  # Verify the H2 adapter loaded cleanly and repeated client disconnects leave
+  # zero CLOSE_WAIT (:18081) sockets, zero orphaned (:443) upstream sockets,
+  # and no FD/thread growth on mitmdump.
+  if grep -q "H2 upstream-failure adapter unavailable" "${EGRESS_LOG}" 2>/dev/null; then
+    fail "UpstreamFailureH2Server failed to load in mitmdump (see ${EGRESS_LOG})"
+  fi
+  mitm_h2_probe() {
+    python3 - "$1" "$2" <<'PY'
+import json, os, pathlib, sys, time
+
+expected_pid = int(sys.argv[1]) if sys.argv[1] else 0
+max_fds = int(sys.argv[2]) if sys.argv[2] else 0
+deadline = time.monotonic() + 5.0
+last = {}
+while time.monotonic() < deadline:
+    pid = None
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            args = [x.decode("utf-8", "replace") for x in (entry / "cmdline").read_bytes().split(b"\0") if x]
+            status = (entry / "status").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if any(pathlib.Path(a).name == "mitmdump" for a in args[:2]) and "State:\tZ" not in status:
+            pid = int(entry.name)
+            break
+    if pid is None:
+        raise SystemExit("mitmdump process not found")
+    if expected_pid and pid != expected_pid:
+        raise SystemExit(f"mitmdump restarted unexpectedly ({expected_pid} -> {pid})")
+    fd_dir = pathlib.Path(f"/proc/{pid}/fd")
+    entries = os.listdir(fd_dir)
+    inodes = set()
+    for name in entries:
+        try:
+            target = os.readlink(fd_dir / name)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            inodes.add(target[8:-1])
+    downstream, upstream = [], []
+    for table in (f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"):
+        try:
+            rows = pathlib.Path(table).read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            parts = row.split()
+            if len(parts) <= 9 or parts[9] not in inodes:
+                continue
+            lport = int(parts[1].split(":")[1], 16)
+            rport = int(parts[2].split(":")[1], 16)
+            st = parts[3].upper()
+            if lport == 18081 and st != "0A":
+                downstream.append(st)
+            if rport == 443:
+                upstream.append(st)
+    threads = 0
+    for line in pathlib.Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+        if line.startswith("Threads:"):
+            threads = int(line.split()[1])
+            break
+    last = {"pid": pid, "fds": len(entries), "threads": threads, "downstream": downstream, "upstream": upstream}
+    if not downstream and not upstream and (not max_fds or len(entries) <= max_fds):
+        print(json.dumps(last))
+        raise SystemExit(0)
+    time.sleep(0.05)
+print(json.dumps(last))
+raise SystemExit(f"mitmdump resource leak detected: {last} (max_fds={max_fds})")
+PY
+  }
+  out="$(ip netns exec osb-sandbox-a curl --http2 -sk -m 5 -w ' proto=%{http_version}' -H 'Host: ext.test' https://10.99.0.2/)"
+  echo "${out}" | grep -qi "client=10.99.0.1" || fail "warmup H2 https request did not traverse shared mitm; got: ${out}"
+  echo "${out}" | grep -q "proto=2" || fail "expected curl --http2 to negotiate HTTP/2 with mitmdump; got: ${out}"
+  base_json="$(mitm_h2_probe "" "")" || fail "mitmdump failed to drain after warmup H2 request: ${base_json}"
+  base_pid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["pid"])' "${base_json}")"
+  base_fds="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["fds"])' "${base_json}")"
+  for i in $(seq 1 10); do
+    out="$(ip netns exec osb-sandbox-a curl --http2 -sk -m 5 -w ' proto=%{http_version}' -H 'Host: ext.test' "https://10.99.0.2/?h2=${i}")"
+    echo "${out}" | grep -qi "client=10.99.0.1" || fail "H2 request #${i} did not traverse shared mitm; got: ${out}"
+    echo "${out}" | grep -q "proto=2" || fail "H2 request #${i} did not negotiate HTTP/2; got: ${out}"
+  done
+  after_json="$(mitm_h2_probe "${base_pid}" "$((base_fds + 1))")" \
+    || fail "mitmdump leaked sockets/FDs across 10 closed HTTP/2 sessions (baseline=${base_json}, after=${after_json})"
+  pass "HTTP/2 client disconnect resource cleanup (10 H2 sessions, 0 CLOSE_WAIT, FDs stable: ${after_json})"
 
   # Interception-set precision: :8080 is outside {80,443}, so it must go
   # DIRECT (client=10.10.0.5, the sandbox IP).
