@@ -40,6 +40,10 @@ const (
 	stdoutFile = "stdout.log"
 	stderrFile = "stderr.log"
 
+	// defaultPreStartTimeout matches how long the scheduler waits for a preStart
+	// hook without timeoutSeconds.
+	defaultPreStartTimeout = 30 * time.Minute
+
 	lifecycleHookOutputHeadBytes = 8 * 1024
 	lifecycleHookOutputTailBytes = 8 * 1024
 	lifecycleHookOutputMarker    = "\n... output truncated; showing first 8 KiB and last 8 KiB ...\n"
@@ -76,7 +80,9 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 	// Execute preStart lifecycle hook if present
 	if task.Process != nil && task.Process.Lifecycle != nil && task.Process.Lifecycle.PreStart != nil {
 		klog.InfoS("Executing preStart lifecycle hook", "task", task.Name)
-		if err := e.execLifecycleHook(ctx, task, task.Process.Lifecycle.PreStart); err != nil {
+		hookCtx, cancel := preStartContext(ctx, task.Process.Lifecycle.PreStart)
+		defer cancel()
+		if err := e.execLifecycleHook(hookCtx, task, task.Process.Lifecycle.PreStart); err != nil {
 			return &types.StartError{
 				Reason:  types.ReasonPreStartHookFailed,
 				Message: fmt.Sprintf("preStart hook failed: %v", err),
@@ -141,6 +147,18 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 	}
 
 	return e.executeCommand(task, cmd, pidPath)
+}
+
+// preStartContext returns the context a preStart hook runs in. The hook must
+// outlive the request that starts the task: a controller restart drops the
+// connection, and a killed hook fails the task for good. The task manager holds
+// its lock while the hook runs, so a hook without its own timeout gets a default.
+func preStartContext(ctx context.Context, hook *api.LifecycleHandler) (context.Context, context.CancelFunc) {
+	ctx = context.WithoutCancel(ctx)
+	if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, defaultPreStartTimeout)
 }
 
 // executeCommand handles log setup and process starting.
