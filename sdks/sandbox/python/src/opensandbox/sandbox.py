@@ -24,6 +24,8 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, TypeVar
 
+import anyio
+
 from opensandbox._httpx import aclose_services
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.config import ConnectionConfig
@@ -70,6 +72,9 @@ from opensandbox.services import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Bounds each shielded rollback call after a failed or cancelled create.
+_ROLLBACK_TIMEOUT_SECONDS = 30
 
 _T = TypeVar("_T")
 
@@ -924,19 +929,24 @@ class Sandbox:
                         logger.warning(
                             f"Sandbox creation failed during initialization. Attempting to terminate zombie sandbox: {sandbox_id}"
                         )
-                        await sandbox_service.kill_sandbox(sandbox_id)
+                        # An anyio cancel scope (MCP, Starlette, ...) cancels
+                        # every await until it exits, so an unshielded kill
+                        # would never be sent.
+                        with anyio.fail_after(_ROLLBACK_TIMEOUT_SECONDS, shield=True):
+                            await sandbox_service.kill_sandbox(sandbox_id)
                     except Exception as cleanup_ex:
                         logger.error(
                             f"Failed to clean up sandbox {sandbox_id} after creation failure",
                             exc_info=cleanup_ex,
                         )
             finally:
-                await cls._cleanup_failed_init(
-                    sandbox,
-                    created_services,
-                    config,
-                    f"sandbox {sandbox_id or 'uninitialized'}",
-                )
+                with anyio.move_on_after(_ROLLBACK_TIMEOUT_SECONDS, shield=True):
+                    await cls._cleanup_failed_init(
+                        sandbox,
+                        created_services,
+                        config,
+                        f"sandbox {sandbox_id or 'uninitialized'}",
+                    )
             if isinstance(e, asyncio.CancelledError):
                 raise
             if isinstance(e, SandboxException):

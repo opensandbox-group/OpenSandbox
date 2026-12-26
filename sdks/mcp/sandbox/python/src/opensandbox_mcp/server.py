@@ -18,11 +18,13 @@ import asyncio
 import codecs
 import contextlib
 import functools
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+import anyio
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from opensandbox import Sandbox, SandboxManager
@@ -55,6 +57,11 @@ from opensandbox.models.sandboxes import (
 )
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger(__name__)
+
+# Bounds each shielded rollback call, which the client can no longer cancel.
+_ROLLBACK_TIMEOUT_SECONDS = 30
+
 
 @dataclass
 class ServerState:
@@ -78,7 +85,10 @@ class ServerState:
             return self.sandboxes.get(sandbox_id)
 
     async def remove(self, sandbox_id: str) -> Sandbox | None:
+        """Unregister a sandbox about to be killed, failing in-flight connects to it."""
         async with self.lock:
+            self.kill_epochs[sandbox_id] = self.kill_epochs.get(sandbox_id, 0) + 1
+            self.connecting.pop(sandbox_id, None)
             return self.sandboxes.pop(sandbox_id, None)
 
     async def aclose(self) -> None:
@@ -374,8 +384,8 @@ def register_tools(
                 skip_health_check=skip_health_check,
                 connection_config=connection_config,
             )
-        await state.add(sandbox)
         try:
+            await state.add(sandbox)
             if ctx:
                 await ctx.report_progress(
                     progress=0.8, total=1.0, message="Fetching sandbox info"
@@ -384,13 +394,24 @@ def register_tools(
             if ctx:
                 await ctx.report_progress(progress=1.0, total=1.0, message="Done")
         except BaseException:
-            removed = await state.remove(sandbox.id)
-            target = removed or sandbox
-            try:
-                await target.kill()
-            finally:
-                with contextlib.suppress(Exception):
-                    await target.close()
+            # MCP 2.x cancels tool calls via an anyio cancel scope; shield
+            # rollback so remove/kill/close complete instead of leaking the sandbox.
+            with anyio.CancelScope(shield=True):
+                removed = await state.remove(sandbox.id)
+                target = removed or sandbox
+                try:
+                    with anyio.fail_after(_ROLLBACK_TIMEOUT_SECONDS):
+                        await target.kill()
+                except Exception:
+                    logger.warning(
+                        "Failed to kill sandbox %s during create rollback",
+                        target.id,
+                        exc_info=True,
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        with anyio.move_on_after(_ROLLBACK_TIMEOUT_SECONDS):
+                            await target.close()
             raise
         return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
@@ -448,7 +469,8 @@ def register_tools(
             info = await sandbox.get_info()
         except BaseException as exc:
             with contextlib.suppress(Exception):
-                await sandbox.close()
+                with anyio.move_on_after(_ROLLBACK_TIMEOUT_SECONDS, shield=True):
+                    await sandbox.close()
             # Kill check 2: a kill can make get_info() itself fail; it still
             # deserves the killed error rather than the API failure.
             async with state.lock:
@@ -485,10 +507,7 @@ def register_tools(
         Returns:
             {"status": "killed"} when successful.
         """
-        async with state.lock:
-            state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
-            state.connecting.pop(sandbox_id, None)
-            sandbox = state.sandboxes.pop(sandbox_id, None)
+        sandbox = await state.remove(sandbox_id)
         if sandbox is None:
             manager = await SandboxManager.create(
                 connection_config=_borrowed_config(state)
