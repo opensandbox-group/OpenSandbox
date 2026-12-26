@@ -20,9 +20,12 @@ import (
 	"fmt"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/alibaba/opensandbox/internal/logger"
 )
 
 // ErrBurstExceeded is returned by Run when the crashloop budget is exhausted
@@ -42,9 +45,10 @@ func Run(ctx context.Context, spec Spec) error {
 	starts := newBurstTracker(spec.BurstMax, spec.BurstWindow, spec.Clock.Now)
 
 	var (
-		gen     uint64
-		attempt int
-		backoff time.Duration
+		gen         uint64
+		attempt     int
+		backoff     time.Duration
+		lastFailure string
 	)
 
 	shutdown := func() error {
@@ -63,8 +67,10 @@ func Run(ctx context.Context, spec Spec) error {
 		// Pre-start hooks. Failure aborts the launch, counts toward burst.
 		if hookErr := runHooks(ctx, spec.PreStart, spec.PreStartTimeout, spec.Env, ew, EventPreStart); hookErr != nil {
 			spec.Logger.Warnf("supervisor: pre-start hook failed: %v", hookErr)
+			lastFailure = hookErr.Error()
 			starts.record()
 			if exitOnBurst(starts, spec, ew, attempt) {
+				WriteTerminationSummary(spec.TerminationLog, fmt.Sprintf("%s; %s", ErrBurstExceeded.Error(), lastFailure))
 				return ErrBurstExceeded
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
@@ -73,6 +79,11 @@ func Run(ctx context.Context, spec Spec) error {
 			}
 			continue
 		}
+
+		// Clear any stale termination message from a previous worker exit right
+		// before starting a fresh worker process so recovered runs do not retain
+		// old errors and retries never accumulate bytes.
+		logger.ClearTerminationLog(spec.TerminationLog)
 
 		// Launch worker. Worker run-duration is measured in wall-clock time
 		// because the child is a real process; fake clocks (used in tests
@@ -89,6 +100,7 @@ func Run(ctx context.Context, spec Spec) error {
 
 		if err := cmd.Start(); err != nil {
 			spec.Logger.Errorf("supervisor: launch failed: %v", err)
+			lastFailure = fmt.Sprintf("reason=launch_failed, error=%v", err)
 			_ = ew.emit(Event{
 				Event:   EventExit,
 				Gen:     curGen,
@@ -97,6 +109,7 @@ func Run(ctx context.Context, spec Spec) error {
 				Error:   err.Error(),
 			})
 			if exitOnBurst(starts, spec, ew, attempt) {
+				writeBurstTerminationLog(spec.TerminationLog, lastFailure)
 				return ErrBurstExceeded
 			}
 			backoff = sleepBackoff(ctx, spec, ew, backoff, attempt+1)
@@ -126,6 +139,7 @@ func Run(ctx context.Context, spec Spec) error {
 		runDur := time.Since(runStart)
 
 		exitCode, sigName, reason := classifyExit(cmd, waitErr, ctx.Err() != nil)
+		lastFailure = formatExitSummary(exitCode, sigName, reason)
 		spec.Logger.Infof("supervisor: worker exited (pid=%d, gen=%d, dur=%s, code=%d, signal=%s, reason=%s)",
 			pid, curGen, runDur, exitCode, sigName, reason)
 		_ = ew.emit(Event{
@@ -175,6 +189,7 @@ func Run(ctx context.Context, spec Spec) error {
 		}
 
 		if exitOnBurst(starts, spec, ew, attempt) {
+			writeBurstTerminationLog(spec.TerminationLog, lastFailure)
 			return ErrBurstExceeded
 		}
 
@@ -234,6 +249,41 @@ func classifyExit(cmd *exec.Cmd, waitErr error, ctxCancelled bool) (exitCode int
 		reason = "crashed"
 	}
 	return
+}
+
+func formatExitSummary(exitCode int, sigName, reason string) string {
+	if sigName != "" {
+		return fmt.Sprintf("exit_code=%d, signal=%s, reason=%s", exitCode, sigName, reason)
+	}
+	return fmt.Sprintf("exit_code=%d, reason=%s", exitCode, reason)
+}
+
+func writeBurstTerminationLog(path, lastFailure string) {
+	if path == "" {
+		return
+	}
+	if logger.ReadTerminationLog(path) != "" {
+		WriteTerminationSummary(path, ErrBurstExceeded.Error())
+		return
+	}
+	msg := ErrBurstExceeded.Error()
+	if lastFailure != "" {
+		msg = fmt.Sprintf("%s; %s", msg, lastFailure)
+	}
+	logger.WriteTerminationLog(path, msg)
+}
+
+// WriteTerminationSummary preserves any non-empty worker termination message at
+// path (wrapping it with summary) or writes summary directly when path is empty.
+func WriteTerminationSummary(path, summary string) {
+	if path == "" || strings.TrimSpace(summary) == "" {
+		return
+	}
+	if existing := logger.ReadTerminationLog(path); existing != "" {
+		logger.WriteTerminationLog(path, fmt.Sprintf("%s; last error: %s", summary, existing))
+		return
+	}
+	logger.WriteTerminationLog(path, summary)
 }
 
 // runHooks invokes each hook sequentially. The first non-zero exit (or

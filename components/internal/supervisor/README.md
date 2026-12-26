@@ -28,6 +28,7 @@ ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
 | `--pre-start` | _(none)_ | Executable to run before each worker launch (repeatable). No shell expansion; wrap in a script if needed. |
 | `--post-exit` | _(none)_ | Executable to run after each worker exit (repeatable). Receives `WORKER_*` env vars. Failures are logged, not fatal. |
 | `--event-log` | stderr | Path to JSONL event log file. Supports rotation via lumberjack. |
+| `--termination-log` | `/dev/termination-log` | Path to container termination message file (empty disables writes). |
 | `--backoff-min` | `1s` | Minimum restart backoff. |
 | `--backoff-max` | `30s` | Maximum restart backoff (exponential growth capped here). |
 | `--backoff-jitter` | `0.1` | Jitter fraction (±10%). Set to `0` to disable. |

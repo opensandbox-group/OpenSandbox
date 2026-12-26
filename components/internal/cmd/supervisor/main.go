@@ -50,27 +50,29 @@ func main() {
 	version.EchoVersion("OpenSandbox Supervisor")
 
 	var (
-		preStart      multiFlag
-		postExit      multiFlag
-		eventLog      string
-		backoffMin    time.Duration
-		backoffMax    time.Duration
-		backoffJitter float64
-		stableAfter   time.Duration
-		burstWindow   time.Duration
-		burstMax      int
-		onBurst       bool
-		grace         time.Duration
-		preTimeout    time.Duration
-		postTimeout   time.Duration
-		name          string
-		logLevel      string
+		preStart       multiFlag
+		postExit       multiFlag
+		eventLog       string
+		terminationLog string
+		backoffMin     time.Duration
+		backoffMax     time.Duration
+		backoffJitter  float64
+		stableAfter    time.Duration
+		burstWindow    time.Duration
+		burstMax       int
+		onBurst        bool
+		grace          time.Duration
+		preTimeout     time.Duration
+		postTimeout    time.Duration
+		name           string
+		logLevel       string
 	)
 
 	fs := flag.NewFlagSet("opensandbox-supervisor", flag.ExitOnError)
 	fs.Var(&preStart, "pre-start", "Executable to run before each worker launch (repeatable). No shell expansion; wrap in a script if needed.")
 	fs.Var(&postExit, "post-exit", "Executable to run after each worker exit (repeatable). Receives WORKER_* env. Failures are logged, not fatal.")
 	fs.StringVar(&eventLog, "event-log", "", "Path to JSONL event log. Empty = stderr.")
+	fs.StringVar(&terminationLog, "termination-log", supervisor.DefaultTerminationLogPath, "Path to container termination message file. Empty disables writes.")
 	fs.DurationVar(&backoffMin, "backoff-min", time.Second, "Minimum restart backoff.")
 	fs.DurationVar(&backoffMax, "backoff-max", 30*time.Second, "Maximum restart backoff (exponential capped here).")
 	fs.Float64Var(&backoffJitter, "backoff-jitter", 0.1, "Backoff jitter fraction (0 disables, e.g. 0.1 = ±10%). Negative clamped to 0.")
@@ -90,8 +92,10 @@ func main() {
 		os.Exit(2)
 	}
 	if len(workerArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "opensandbox-supervisor: missing worker command after `--`")
+		const msg = "opensandbox-supervisor: missing worker command after `--`"
+		fmt.Fprintln(os.Stderr, msg)
 		fs.Usage()
+		supervisor.WriteTerminationSummary(terminationLog, "supervisor: missing worker command after `--`")
 		os.Exit(2)
 	}
 
@@ -101,6 +105,7 @@ func main() {
 	eventWriter, closer, err := openEventLog(eventLog)
 	if err != nil {
 		log.Errorf("event log: %v", err)
+		supervisor.WriteTerminationSummary(terminationLog, fmt.Sprintf("supervisor: event log: %v", err))
 		os.Exit(2)
 	}
 	defer closer()
@@ -122,6 +127,7 @@ func main() {
 		PreStartTimeout: preTimeout,
 		PostExitTimeout: postTimeout,
 		EventLog:        eventWriter,
+		TerminationLog:  terminationLog,
 		Logger:          log,
 	}
 	if spec.Name == "" {
@@ -141,6 +147,7 @@ func main() {
 		os.Exit(1)
 	default:
 		log.Errorf("supervisor: %v", err)
+		supervisor.WriteTerminationSummary(terminationLog, fmt.Sprintf("supervisor: %v", err))
 		os.Exit(2)
 	}
 }
