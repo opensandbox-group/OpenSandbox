@@ -84,12 +84,14 @@ message SandboxInfo {
   int64 applied_generation = 2;
   RuntimeInfo runtime = 3;
   DataPlaneInfo data_plane = 4;
-  // Tags 5 (infra_components) and 6 (action_bindings) exist in the upstream
-  // schema; reserved so a future subset field cannot silently claim them.
-  reserved 5, 6;
+  // Tags 5 (infra_components), 6 (action_bindings), and 10..14 (resources,
+  // expiry, paused_retention, volumes) exist in the upstream schema; reserved
+  // so a future subset field cannot silently claim them.
+  reserved 5, 6, 10, 11, 12, 13, 14;
   bool ready = 7;
   SandboxState state = 8;
   CheckpointInfo checkpoint = 9;
+  map<string, string> annotations = 15;
 }
 
 message GetSandboxRequest {
@@ -146,4 +148,5 @@ message ResolveEndpointResponse {
   map<string, string> required_headers = 4;
   int64 route_generation = 5;
   int64 expires_at_unix_seconds = 6;
+  map<string, string> annotations = 7;
 }

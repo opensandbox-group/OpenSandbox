@@ -2932,8 +2932,10 @@ VOLUMES
 			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"' "$vs_mount_path")"
 			vs_volumes="$(printf '      - name: volume-store\n        persistentVolumeClaim:\n          claimName: "%s"' "$VOLUME_STORE_EXISTING_CLAIM")"
 		else
-			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"\n          mountPropagation: HostToContainer' "$vs_mount_path")"
-			vs_volumes="$(printf '      - name: volume-store\n        hostPath:\n          path: "%s"\n          type: DirectoryOrCreate' "$vs_mount_path")"
+			local vs_host_parent
+			vs_host_parent="$(dirname "$vs_mount_path")"
+			vs_mounts="$(printf '        - name: volume-store\n          mountPath: "%s"\n          mountPropagation: HostToContainer' "$vs_host_parent")"
+			vs_volumes="$(printf '      - name: volume-store\n        hostPath:\n          path: "%s"\n          type: DirectoryOrCreate' "$vs_host_parent")"
 		fi
 		vs_selector='        fast-sandbox.io/volume-store-ready: "true"'
 		vs_env="$vs_env" vs_mounts="$vs_mounts" vs_volumes="$vs_volumes" vs_selector="$vs_selector" awk '

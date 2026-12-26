@@ -3,8 +3,8 @@ title: Filesystem Watch API
 authors:
   - "@acodercat"
 creation-date: 2026-12-03
-last-updated: 2026-12-08
-status: provisional
+last-updated: 2026-12-26
+status: implementing
 ---
 
 # OSEP-0036: Filesystem Watch API

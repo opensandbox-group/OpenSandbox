@@ -146,6 +146,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.last_relay: pb2.InvokeHandlerActionRequest | None = None
         self.relay_history: list[pb2.InvokeHandlerActionRequest] = []
         self.support_policy_patch = True
+        self.drop_annotations = False
 
     @property
     def pool_is_resource_aware(self) -> bool:
@@ -210,11 +211,19 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
                 "resourceVersion": "1",
                 "creationTimestamp": datetime.now(timezone.utc).isoformat(),
                 "labels": {METADATA_PREFIX + key: value for key, value in request.metadata.items()},
+                **(
+                    {"annotations": dict(request.annotations)}
+                    if not self.drop_annotations and request.annotations
+                    else {}
+                ),
             },
             "spec": {
                 "image": request.image,
                 "command": list(request.command),
                 "poolRef": request.pool_ref,
+                "envs": [
+                    {"name": k, "value": v} for k, v in sorted(request.envs.items())
+                ],
                 "actionBindings": [
                     {"handler": b.handler, "input": b.input} for b in request.action_bindings
                 ],
@@ -248,6 +257,8 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
                     pass
         self.policy_records[request.request_id] = {"revision": 1, "policy": seed}
         info = self._info(request.request_id, uid, request.namespace)
+        if not self.drop_annotations and request.annotations:
+            info.annotations.update(request.annotations)
         if self.create_pending:
             info.runtime.state = pb2.RUNTIME_STATE_CREATING
             info.data_plane.state = pb2.DATA_PLANE_STATE_PENDING
@@ -1902,7 +1913,8 @@ def test_create_rollback_recovers_cache_on_live_read(persisted_fsb, monkeypatch,
     informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
     assert informer._full_resync() is True
 
-    async def delete_async(namespace, name):
+    async def delete_async(namespace, name, *, expected_uid):
+        assert expected_uid == ""
         if delete_failed:
             raise FastPathUnavailable("UNAVAILABLE", "rollback failed")
         cr = fake.crs[(namespace, name)]
@@ -2903,14 +2915,20 @@ def _gateway_config(mode="header"):
 @pytest.mark.parametrize("composite", [False, True], ids=["direct", "composite"])
 async def test_fsb_endpoint_does_not_wait_for_a_worker(http_fsb, monkeypatch, composite):
     client, fake, fsb = http_fsb
+    fsb._app_config.ingress = _gateway_config("header")
     fake.crs[("ns-1", "fsb-123")] = {
-        "metadata": {"namespace": "ns-1", "name": "fsb-123"},
+        "metadata": {"namespace": "ns-1", "name": "fsb-123", "uid": "uid-fsb-123"},
         "spec": {},
     }
-    fsb._app_config.ingress = _gateway_config("header")
     if composite:
         service = CompositeSandboxService(Mock(spec=KubernetesSandboxService), fsb)
         monkeypatch.setattr(lifecycle, "sandbox_service", service)
+
+    # The execd port needs the Sandbox CR. In steady state it is in the informer's cache.
+    informer = fsb._kubernetes_client()._get_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
 
     # Reserve the only token. Neither the lookup nor FastAPI response validation
     # should need a worker. The timeout only bounds a regression.
@@ -2930,6 +2948,54 @@ async def test_fsb_endpoint_does_not_wait_for_a_worker(http_fsb, monkeypatch, co
     assert response.status_code == 200
     assert response.headers["OPEN-SANDBOX-ORIGIN"] == "template"
     assert response.json() == fsb.get_endpoint("fsb-123", 44772).model_dump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("composite", [False, True], ids=["direct", "composite"])
+async def test_fsb_execd_endpoint_reads_the_api_server_off_the_event_loop(
+    http_fsb, monkeypatch, composite
+):
+    """Without a cached Sandbox CR, a slow API server must not hold up other requests."""
+    client, fake, fsb = http_fsb
+    fsb._app_config.ingress = _gateway_config("header")
+    if composite:
+        service = CompositeSandboxService(Mock(spec=KubernetesSandboxService), fsb)
+        monkeypatch.setattr(lifecycle, "sandbox_service", service)
+    fake.crs[("tenant-a", "fsb-123")] = {
+        "metadata": {"namespace": "tenant-a", "name": "fsb-123"}, "spec": {},
+    }
+    api = _annotation_api(fsb)
+    get_cr = api.get_namespaced_custom_object.side_effect
+    readers = []
+
+    def read(**kwargs):
+        readers.append(threading.get_ident())
+        return get_cr(**kwargs)
+
+    api.get_namespaced_custom_object.side_effect = read
+    previous = get_current_tenant()
+    set_current_tenant(TenantEntry(name="tenant-a", namespace="tenant-a"))
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+        ) as session:
+            found = await session.get("/v1/sandboxes/fsb-123/endpoints/44772")
+            missing = await session.get("/v1/sandboxes/fsb-456/endpoints/44772")
+            user_port = await session.get("/v1/sandboxes/fsb-123/endpoints/8080")
+            missing_user_port = await session.get("/v1/sandboxes/fsb-456/endpoints/8080")
+            assert len(readers) == 4
+            assert threading.get_ident() not in readers
+        assert found.json() == fsb.get_endpoint("fsb-123", 44772).model_dump()
+        assert user_port.json() == fsb.get_endpoint("fsb-123", 8080).model_dump()
+    finally:
+        set_current_tenant(previous)
+
+    assert [r.status_code for r in (found, missing, user_port, missing_user_port)] == [
+        200,
+        404,
+        200,
+        404,
+    ]
 
 
 @pytest.mark.asyncio
@@ -3174,8 +3240,12 @@ def test_template_endpoint_rejects_server_proxy(token_template, monkeypatch):
 
 @pytest.mark.parametrize("port", [8080, 18080])
 def test_endpoint_binds_port_and_default_namespace(http_fsb, port):
-    client, _, service = http_fsb
+    client, fake, service = http_fsb
     service._app_config.ingress = _gateway_config()
+    fake.crs[("ns-1", "fsb-123")] = {
+        "metadata": {"namespace": "ns-1", "name": "fsb-123", "uid": "uid-fsb-123"},
+        "spec": {},
+    }
     response = client.get(f"/v1/sandboxes/fsb-123/endpoints/{port}")
     assert response.status_code == 200
     scope = response.json()["headers"]["OpenSandbox-Ingress-To"]
@@ -3183,21 +3253,30 @@ def test_endpoint_binds_port_and_default_namespace(http_fsb, port):
 
 
 @pytest.mark.parametrize(
-    "invalid", ["no_gateway", "no_keys", "expires", "port", "identity"]
+    "invalid", ["no_gateway", "no_keys", "expired", "negative_expires", "port", "identity"]
 )
 def test_endpoint_rejects_unsupported_or_invalid_routes(http_fsb, invalid):
-    _, _, service = http_fsb
+    _, fake, service = http_fsb
     config = service._app_config
     config.ingress = _gateway_config()
+    fake.crs[("ns-1", "fsb-123")] = {
+        "metadata": {"namespace": "ns-1", "name": "fsb-123", "uid": "uid-fsb-123"},
+        "spec": {},
+    }
     if invalid == "no_gateway":
         config.ingress = None
     elif invalid == "no_keys":
         config.ingress.secure_access = None
+    expires_arg = None
+    if invalid == "expired":
+        expires_arg = 1
+    elif invalid == "negative_expires":
+        expires_arg = -5
     with pytest.raises(HTTPException) as exc_info:
         service.get_endpoint(
             "bad\nidentity" if invalid == "identity" else "fsb-123",
             0 if invalid == "port" else 44772,
-            expires=2_000_000_000 if invalid == "expires" else None,
+            expires=expires_arg,
         )
     assert exc_info.value.status_code == 400
 
@@ -3245,12 +3324,229 @@ def test_wildcard_endpoint_accepts_maximum_dns_label(http_fsb):
     assert not endpoint.headers
 
 
-def test_wildcard_endpoint_rejects_expires(http_fsb):
-    _, _, service = http_fsb
+def test_wildcard_endpoint_supports_signed_expires_and_enforces_dns_limit(http_fsb):
+    import time
+
+    _, fake, service = http_fsb
     service._app_config.ingress = _gateway_config("wildcard")
+    sandbox_id = service.generate_sandbox_id()
+    fake.crs[("ns-1", sandbox_id)] = {
+        "metadata": {
+            "namespace": "ns-1",
+            "name": sandbox_id,
+            "uid": f"uid-{sandbox_id}",
+            "annotations": {"opensandbox.io/secure-access": "v1:k"},
+        },
+        "spec": {},
+    }
+    expires = int(time.time()) + 3600
+    endpoint = service.get_endpoint(sandbox_id, 44772, expires=expires)
+    label = endpoint.endpoint.split(".")[0]
+    assert len(label) <= 63
+    assert label.startswith(f"{sandbox_id}-44772-")
+    assert not endpoint.headers
+
+    # Missing secure_access keys rejects signed wildcard routes.
+    service._app_config.ingress.secure_access = None
     with pytest.raises(HTTPException) as exc_info:
-        service.get_endpoint("fsb-123", 44772, expires=2_000_000_000)
+        service.get_endpoint(sandbox_id, 44772, expires=expires)
     assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize("route_mode", ["header", "uri", "wildcard"])
+def test_fsb_secure_access_create_and_endpoint_lifecycle(http_fsb, route_mode):
+    import time
+    from opensandbox_server.services.constants import OPEN_SANDBOX_SECURE_ACCESS_HEADER
+    from opensandbox_server.services.fast_sandbox.endpoint import derive_static_secure_access_token
+
+    client, fake, service = http_fsb
+    service._app_config.ingress = _gateway_config(route_mode)
+
+    create_resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["sleep", "600"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "secureAccess": True,
+        },
+    )
+    assert create_resp.status_code == 202, create_resp.text
+    sandbox_id = create_resp.json()["id"]
+    assert fake.last_create.annotations["opensandbox.io/secure-access"] == "v1:k"
+
+    expected_static = derive_static_secure_access_token(
+        service._app_config.ingress.secure_access, "k", "ns-1", sandbox_id, f"uid-{sandbox_id}"
+    )
+
+    ep_resp = client.get(f"/v1/sandboxes/{sandbox_id}/endpoints/8080")
+    assert ep_resp.status_code == 200, ep_resp.text
+    ep_body = ep_resp.json()
+    assert ep_body["headers"][OPEN_SANDBOX_SECURE_ACCESS_HEADER] == expected_static
+    if route_mode == "header":
+        assert ep_body["headers"]["OpenSandbox-Ingress-To"].startswith("f1.")
+    elif route_mode == "uri":
+        assert "/f1." in ep_body["endpoint"]
+
+    expires = int(time.time()) + 3600
+    signed_resp = client.get(f"/v1/sandboxes/{sandbox_id}/endpoints/8080?expires={expires}")
+    assert signed_resp.status_code == 200, signed_resp.text
+    signed_body = signed_resp.json()
+    assert OPEN_SANDBOX_SECURE_ACCESS_HEADER not in (signed_body.get("headers") or {})
+    if route_mode == "header":
+        assert signed_body["headers"]["OpenSandbox-Ingress-To"].startswith("f2.")
+    elif route_mode == "uri":
+        assert "/f2." in signed_body["endpoint"]
+    else:
+        assert signed_body["endpoint"].startswith(f"{sandbox_id}-8080-")
+
+
+def test_fsb_secure_access_rolls_back_when_fastpath_drops_annotations(http_fsb):
+    client, fake, service = http_fsb
+    service._app_config.ingress = _gateway_config("header")
+    fake.drop_annotations = True
+    informer = service._kubernetes_client()._get_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
+
+    resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["sleep", "600"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "secureAccess": True,
+        },
+    )
+    assert resp.status_code == 503
+    assert fake.last_delete is not None
+    assert fake.crs == {}
+    sandbox_id = fake.last_create.request_id
+    uid = f"uid-{sandbox_id}"
+    assert fake.last_delete.sandbox.expected_uid == uid
+    assert informer.list_if_synced() is None
+    informer._handle_event({
+        "type": "DELETED",
+        "object": {"metadata": {"name": sandbox_id, "uid": uid, "resourceVersion": "gone"}},
+    })
+    assert informer.list_if_synced() == []
+    assert informer._pending_writes == {}
+
+
+def test_fsb_secure_access_requires_gateway_and_keys(http_fsb):
+    client, _, service = http_fsb
+    service._app_config.ingress = None
+    resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["sleep", "600"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "secureAccess": True,
+        },
+    )
+    assert resp.status_code == 400
+
+
+def test_fsb_secure_access_image_injects_execd_token_when_signing_configured(
+    http_fsb, snapshot_token_manager
+):
+    from opensandbox_server.services.constants import OPEN_SANDBOX_SECURE_ACCESS_HEADER
+
+    client, fake, service = http_fsb
+    service._app_config.ingress = _gateway_config("header")
+
+    resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["sleep", "600"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "secureAccess": True,
+        },
+    )
+    assert resp.status_code == 202, resp.text
+    sandbox_id = resp.json()["id"]
+    verifier = fake.last_create.envs["EXECD_ACCESS_TOKEN"]
+    assert verifier.startswith("sha256:")
+
+    ep = client.get(f"/v1/sandboxes/{sandbox_id}/endpoints/44772")
+    assert ep.status_code == 200, ep.text
+    headers = ep.json()["headers"]
+    assert headers[OPEN_SANDBOX_SECURE_ACCESS_HEADER]
+    assert headers[OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER] == snapshot_token_manager.resolve_raw_token(verifier)
+
+
+def test_fsb_secure_access_template_create_allowed_without_runtime_init(http_fsb, template_artifact):
+    from opensandbox_server.services.constants import OPEN_SANDBOX_SECURE_ACCESS_HEADER
+
+    client, fake, service = http_fsb
+    service._app_config.ingress = _gateway_config("header")
+    fake.pools[_DEFAULT_POOL] = _pool_cr(handlers=("egress",))
+
+    resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "templateId": template_artifact["templateId"],
+            "timeout": 3600,
+            "secureAccess": True,
+        },
+    )
+    assert resp.status_code == 202, resp.text
+    sandbox_id = resp.json()["id"]
+    assert fake.last_create.annotations["opensandbox.io/secure-access"] == "v1:k"
+
+    ep = client.get(f"/v1/sandboxes/{sandbox_id}/endpoints/8080")
+    assert ep.status_code == 200, ep.text
+    assert ep.json()["headers"][OPEN_SANDBOX_SECURE_ACCESS_HEADER]
+
+
+def test_fsb_secure_access_missing_key_id_or_malformed_annotation_fails_closed_503(http_fsb):
+    client, fake, service = http_fsb
+    service._app_config.ingress = _gateway_config("header")
+    fake.crs[("ns-1", "fsb-retired")] = {
+        "metadata": {
+            "namespace": "ns-1",
+            "name": "fsb-retired",
+            "uid": "uid-retired",
+            "annotations": {"opensandbox.io/secure-access": "v1:z"},
+        },
+        "spec": {},
+    }
+    resp = client.get("/v1/sandboxes/fsb-retired/endpoints/8080")
+    assert resp.status_code == 503
+
+    fake.crs[("ns-1", "fsb-bad-ann")] = {
+        "metadata": {
+            "namespace": "ns-1",
+            "name": "fsb-bad-ann",
+            "uid": "uid-bad",
+            "annotations": {"opensandbox.io/secure-access": "corrupted"},
+        },
+        "spec": {},
+    }
+    resp = client.get("/v1/sandboxes/fsb-bad-ann/endpoints/8080")
+    assert resp.status_code == 503
+
+
+def test_fsb_secure_access_cross_language_vectors():
+    from opensandbox_server.services.fast_sandbox.endpoint import (
+        build_endpoint,
+        derive_static_secure_access_token,
+    )
+
+    ingress = _gateway_config("header")
+    ep = build_endpoint(ingress, "tenant-a", "fsb-123", 8080, expires=2_000_000_000, now_unix=1_900_000_000)
+    assert ep.headers["OpenSandbox-Ingress-To"] == "f2.dGVuYW50LWE.ZnNiLTEyMw.8080.x2qxvk.k.vDooo0Snt9WTqZ9IP2jzmQ"
+    static_tok = derive_static_secure_access_token(
+        ingress.secure_access, "k", "tenant-a", "fsb-123", "uid-fsb-123"
+    )
+    assert static_tok == "JN9oY5RMZ2rCn5Gh_K7ol-29JG1-crKS"
 
 
 def test_fsb_snapshot_operations_rejected(http_fsb):

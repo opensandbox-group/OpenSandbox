@@ -914,14 +914,20 @@ class PVC(BaseModel):
 
     - Kubernetes: maps to a PersistentVolumeClaim in the same namespace.
     - Docker: maps to a Docker named volume (created via ``docker volume create``).
+    - Fast Sandbox (experimental — configuration and API semantics may change):
+      maps to a shared-filesystem sparse ``ext4`` disk image attached over
+      Firecracker ``virtio-blk`` (VirtIO-PCI) in the sandbox's namespace on
+      volume-enabled Firecracker pools.
     """
 
     claim_name: str = Field(
         ...,
         description=(
             "Name of the volume on the target platform. "
-            "In Kubernetes this is the PVC name; in Docker this is the named volume name. "
-            "Must be a valid DNS subdomain (dots allowed)."
+            "In Kubernetes this is the PVC name; in Docker this is the named volume name; "
+            "in fast-sandbox this is the namespace-scoped volume claim name. "
+            "Must be a valid DNS subdomain (dots allowed), except on fast-sandbox where "
+            "claimName must be a single DNS label (no dots, max 63 chars)."
         ),
         pattern=DNS_SUBDOMAIN_PATTERN,
         max_length=253,
@@ -931,7 +937,8 @@ class PVC(BaseModel):
         default=True,
         description=(
             "When true, the volume is automatically created if it does not exist. "
-            "When false, referencing a non-existent volume fails with an error."
+            "When false, referencing a non-existent volume fails with an error "
+            "(404 VOLUME::PVC_NOT_FOUND on fast-sandbox)."
         ),
     )
     delete_on_sandbox_termination: bool = Field(
@@ -941,33 +948,44 @@ class PVC(BaseModel):
             "deleted. Only applies to volumes that were created by the server "
             "on this request; pre-existing volumes are never removed. For "
             "Kubernetes, the resulting PVC delete then triggers the bound PV's "
-            "StorageClass reclaim policy (Retain/Delete)."
+            "StorageClass reclaim policy (Retain/Delete). For fast-sandbox, "
+            "the volume image is deleted on termination when no active "
+            "ReadOnlyMany readers remain."
         ),
     )
 
-    # Provisioning hints — used only when auto-creating a new volume.
-    # Ignored if the volume already exists on the platform.
+    # Provisioning hints — used when auto-creating a new volume (and validated on fast-sandbox).
     storage_class: Optional[str] = Field(
         default=None,
         description=(
-            "Kubernetes StorageClass name for auto-created PVCs. "
-            "None means use the cluster default. Ignored for Docker volumes."
+            "Storage class or durability tier hint for platform-managed volumes. "
+            "For Kubernetes auto-created PVCs, specifies the Kubernetes StorageClass name "
+            "(None uses the cluster default). For fast-sandbox volumes, None, '', or 'fsb-blk' "
+            "selects the default page-cache tier (explicit FIFREEZE/syncfs and host fdatasync "
+            "at Pause and termination boundaries) and 'fsb-blk-sync' selects per-flush Writeback "
+            "mode; other values return 400. Ignored for Docker volumes."
         ),
     )
     storage: Optional[str] = Field(
         default=None,
         description=(
-            "Storage capacity request for auto-created PVCs (e.g. '1Gi', '10Gi'). "
-            "Defaults to server-side configured value when omitted. "
-            "Ignored for Docker volumes."
+            "Storage capacity request for auto-created volumes (e.g. '1Gi', '10Gi'). "
+            "Defaults to server-side configured value when omitted. On fast-sandbox, must be "
+            "between '64Mi' and '1024Gi' in whole MiB increments; capacity is immutable once "
+            "provisioned, and requesting a larger size than an existing volume returns 400 "
+            "(VOLUME::CAPACITY_MISMATCH). Ignored for Docker volumes."
         ),
         pattern=r"^\d+(\.\d+)?(Ki|Mi|Gi|Ti|Pi|Ei)?$",
     )
     access_modes: Optional[List[str]] = Field(
         default=None,
         description=(
-            "Access modes for auto-created PVCs (e.g. ['ReadWriteOnce']). "
-            "Defaults to ['ReadWriteOnce'] when omitted. Ignored for Docker volumes."
+            "Access modes for the volume (e.g. ['ReadWriteOnce']). "
+            "Defaults to ['ReadWriteOnce'] when omitted. On fast-sandbox, 'ReadWriteOnce' "
+            "(exclusive writer) and 'ReadOnlyMany' (concurrent read-only mounts; requires "
+            "Volume.readOnly=true) are supported, 'ReadWriteMany' is rejected with 400, and "
+            "conflicting active or paused claims return 409 (VOLUME::IN_USE). "
+            "Ignored for Docker volumes."
         ),
     )
 
@@ -1059,7 +1077,10 @@ class Volume(BaseModel):
     )
     pvc: Optional[PVC] = Field(
         default=None,
-        description="Platform-managed named volume backend (PVC in Kubernetes, named volume in Docker).",
+        description=(
+            "Platform-managed named volume backend (PVC in Kubernetes, named volume in Docker, "
+            "shared-filesystem virtio-blk image in fast-sandbox)."
+        ),
     )
     ossfs: Optional[OSSFS] = Field(
         default=None,
@@ -1067,7 +1088,12 @@ class Volume(BaseModel):
     )
     mount_path: str = Field(
         ...,
-        description="Absolute path inside the container where the volume is mounted.",
+        description=(
+            "Absolute path inside the container where the volume is mounted. "
+            "On fast-sandbox, '/' and reserved system prefixes ('/proc', '/sys', '/dev', "
+            "'/run', '/opt/opensandbox', '/.fast') are rejected with 400, and on golden-template "
+            "creates mountPath must not overlap an active process working directory."
+        ),
         pattern=r"^/.*",
     )
     read_only: bool = Field(
@@ -1155,7 +1181,9 @@ class CreateSandboxRequest(BaseModel):
             "guest, and captured runtime env metadata). Authenticated snapshots require "
             "this opt-in and server signing configuration. The new identity and merged "
             "runtime env apply to new standard commands and bash/PTY sessions; existing "
-            "processes and restored sessions are preserved."
+            "processes and restored sessions are preserved. On fast-sandbox restores, "
+            "volumes (Volume.pvc on volume-enabled Firecracker pools) is accepted for "
+            "rootfsOnly snapshots and rejected with 400 for full snapshots."
         ),
     )
     platform: Optional[PlatformSpec] = Field(
@@ -1232,7 +1260,7 @@ class CreateSandboxRequest(BaseModel):
         default=False,
         description=(
             "Opts the sandbox into secured access for endpoint access. "
-            "Currently supported only for Kubernetes sandboxes exposed through ingress gateway mode. "
+            "Supported for Kubernetes pod sandboxes and fast-sandbox (fsb-) sandboxes exposed through ingress gateway mode. "
             "When enabled, the server provisions the required request headers and returns them with endpoint responses."
         ),
     )
@@ -1240,7 +1268,9 @@ class CreateSandboxRequest(BaseModel):
         default=None,
         description=(
             "Storage mounts for the sandbox. Each volume entry specifies a named backend-specific "
-            "storage source and common mount settings. Exactly one backend type must be specified per volume entry."
+            "storage source and common mount settings. Exactly one backend type must be specified per volume entry. "
+            "On fast-sandbox (templateId and rootfsOnly snapshotId creates), up to 8 unique Volume.pvc claims "
+            "may be attached per sandbox; host and ossfs are rejected with 400."
         ),
     )
     extensions: Optional[Dict[str, str]] = Field(
@@ -1255,9 +1285,11 @@ class CreateSandboxRequest(BaseModel):
             "exclusive with image and snapshotId; in template mode the workload "
             "shape is fixed by the template's golden image, so entrypoint, "
             "resourceLimits, resourceRequests, platform, "
-            "secureAccess and lifecycle hooks are rejected. volumes is accepted "
+            "and lifecycle hooks are rejected. secureAccess and volumes are accepted "
             "when supported by the target pool (Volume.pvc on volume-enabled "
-            "Firecracker pools; host/ossfs remain rejected). credentialProxy is "
+            "Firecracker pools using templates built with VirtIO-PCI support, "
+            "provided mountPath does not overlap an active process working "
+            "directory in the golden image; host/ossfs remain rejected). credentialProxy is "
             "accepted and ignored at create time (configured post-create via the "
             "Credential Vault API). lifecycle.idlePolicy is allowed (control-plane "
             "state, not workload shape). timeout is required. Set "
@@ -1290,7 +1322,6 @@ class CreateSandboxRequest(BaseModel):
                 "resourceLimits": self.resource_limits is not None,
                 "resourceRequests": self.resource_requests is not None,
                 "platform": self.platform is not None,
-                "secureAccess": self.secure_access,
                 "lifecycle": self.lifecycle is not None and self.lifecycle.has_hooks,
             }
             present = [name for name, is_set in conflicts.items() if is_set]
@@ -1513,11 +1544,13 @@ class CreateSnapshotRequest(BaseModel):
             "What the snapshot persists. 'full' (default) is the most "
             "complete capture the runtime supports: on the fast-sandbox "
             "backend that includes memory and process state (restoring "
-            "resumes in place); Docker and Kubernetes snapshots capture the "
+            "resumes in place; rejected with 409 when the sandbox has "
+            "attached volumes); Docker and Kubernetes snapshots capture the "
             "filesystem only and do not restore running processes. "
-            "'rootfsOnly' captures only the writable filesystem; restoring "
-            "boots a fresh sandbox from the disk, so the entrypoint re-runs "
-            "and resume takes seconds instead of milliseconds. 'rootfsOnly' "
+            "'rootfsOnly' captures only the writable filesystem (external "
+            "mounted volumes are excluded and follow their own lifecycle); "
+            "restoring boots a fresh sandbox from the disk, so the entrypoint "
+            "re-runs and resume takes seconds instead of milliseconds. 'rootfsOnly' "
             "requires the fast-sandbox backend; other backends reject it "
             "before any capture starts, and an unqualified fast-sandbox "
             "node fails the snapshot instead of silently producing a "

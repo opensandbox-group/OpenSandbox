@@ -19,6 +19,7 @@ import (
 	"fmt"
 	stdlog "log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,7 @@ const (
 	jupyterReplyFinalizeEnv    = "EXECD_JUPYTER_REPLY_FINALIZE_TIMEOUT"
 	jupyterExecuteAckEnv       = "EXECD_JUPYTER_EXECUTE_ACKNOWLEDGMENT_TIMEOUT"
 	isolationConfigEnv         = "EXECD_ISOLATION_CONFIG"
+	commandOutputDirEnv        = "EXECD_COMMAND_OUTPUT_DIR"
 	runtimeInitEnv             = "EXECD_RUNTIME_INIT"
 	initAuthEnv                = "EXECD_INIT_AUTH"
 	sseLegacyCompatEnv         = "EXECD_SSE_LEGACY_COMPAT"
@@ -85,41 +87,9 @@ func InitFlags() {
 		ApiGracefulShutdownTimeout = duration
 	}
 
-	if idlePollInterval := os.Getenv(jupyterIdlePollIntervalEnv); idlePollInterval != "" {
-		duration, err := time.ParseDuration(idlePollInterval)
-		if err != nil {
-			stdlog.Panicf("Failed to parse jupyter idle poll interval from env: %v", err)
-		}
-		if duration <= 0 {
-			stdlog.Printf("Invalid %s=%s; fallback to default %s", jupyterIdlePollIntervalEnv, idlePollInterval, JupyterIdlePollInterval)
-		} else {
-			JupyterIdlePollInterval = duration
-		}
-	}
-
-	if replyFinalize := os.Getenv(jupyterReplyFinalizeEnv); replyFinalize != "" {
-		duration, err := time.ParseDuration(replyFinalize)
-		if err != nil {
-			stdlog.Panicf("Failed to parse jupyter reply finalize timeout from env: %v", err)
-		}
-		if duration <= 0 {
-			stdlog.Printf("Invalid %s=%s; fallback to default %s", jupyterReplyFinalizeEnv, replyFinalize, JupyterReplyFinalizeTimeout)
-		} else {
-			JupyterReplyFinalizeTimeout = duration
-		}
-	}
-
-	if executeAck := os.Getenv(jupyterExecuteAckEnv); executeAck != "" {
-		duration, err := time.ParseDuration(executeAck)
-		if err != nil {
-			stdlog.Panicf("Failed to parse jupyter execute acknowledgment timeout from env: %v", err)
-		}
-		if duration <= 0 {
-			stdlog.Printf("Invalid %s=%s; fallback to default %s", jupyterExecuteAckEnv, executeAck, JupyterExecuteAcknowledgmentTimeout)
-		} else {
-			JupyterExecuteAcknowledgmentTimeout = duration
-		}
-	}
+	loadPositiveDurationEnv(jupyterIdlePollIntervalEnv, &JupyterIdlePollInterval, "jupyter idle poll interval")
+	loadPositiveDurationEnv(jupyterReplyFinalizeEnv, &JupyterReplyFinalizeTimeout, "jupyter reply finalize timeout")
+	loadPositiveDurationEnv(jupyterExecuteAckEnv, &JupyterExecuteAcknowledgmentTimeout, "jupyter execute acknowledgment timeout")
 
 	flag.DurationVar(&ApiGracefulShutdownTimeout, "graceful-shutdown-timeout", ApiGracefulShutdownTimeout, "API graceful shutdown timeout duration (default: 200ms)")
 	flag.DurationVar(&JupyterIdlePollInterval, "jupyter-idle-poll-interval", JupyterIdlePollInterval, "Polling interval after Jupyter idle status before closing stream (default: 100ms)")
@@ -130,6 +100,7 @@ func InitFlags() {
 		IsolationConfigPath = v
 	}
 	flag.StringVar(&IsolationConfigPath, "isolation-config", IsolationConfigPath, "Path to isolation TOML config file (default: built-in defaults)")
+	flag.StringVar(&CommandOutputDir, "command-output-dir", os.Getenv(commandOutputDirEnv), "Absolute path to a private command output directory (default: opensandbox-execd under the system temp directory)")
 
 	// Init mode must be enabled explicitly; bootstrap.sh passes it together
 	// with EXECD_INIT so the shell's exec/background decision stays in lockstep.
@@ -156,23 +127,48 @@ func InitFlags() {
 	intFlag(&WatchQueueSize, "watch-queue-size", watchQueueSizeEnv, 1, "Events a filesystem watch stream holds for a slow client before reporting an overflow")
 
 	flag.Parse()
-	if JupyterIdlePollInterval <= 0 {
-		stdlog.Printf("Invalid --jupyter-idle-poll-interval=%s; fallback to default %s", JupyterIdlePollInterval, 100*time.Millisecond)
-		JupyterIdlePollInterval = 100 * time.Millisecond
-	}
-	if JupyterReplyFinalizeTimeout <= 0 {
-		stdlog.Printf("Invalid --jupyter-reply-finalize-timeout=%s; fallback to default %s", JupyterReplyFinalizeTimeout, 2*time.Second)
-		JupyterReplyFinalizeTimeout = 2 * time.Second
-	}
-	if JupyterExecuteAcknowledgmentTimeout <= 0 {
-		stdlog.Printf("Invalid --jupyter-execute-acknowledgment-timeout=%s; fallback to default %s", JupyterExecuteAcknowledgmentTimeout, 5*time.Second)
-		JupyterExecuteAcknowledgmentTimeout = 5 * time.Second
-	}
+	normalizeCommandOutputDir()
+	sanitizePositiveDuration("jupyter-idle-poll-interval", &JupyterIdlePollInterval, 100*time.Millisecond)
+	sanitizePositiveDuration("jupyter-reply-finalize-timeout", &JupyterReplyFinalizeTimeout, 2*time.Second)
+	sanitizePositiveDuration("jupyter-execute-acknowledgment-timeout", &JupyterExecuteAcknowledgmentTimeout, 5*time.Second)
 
 	warnDeprecatedPlaintextAccessToken()
 
 	log.Info("jupyter: server host=%s", JupyterServerHost)
 	log.Info("jupyter: server token=%s", log.MaskToken(JupyterServerToken))
+}
+
+func loadPositiveDurationEnv(envName string, target *time.Duration, label string) {
+	raw := os.Getenv(envName)
+	if raw == "" {
+		return
+	}
+	duration, err := time.ParseDuration(raw)
+	if err != nil {
+		stdlog.Panicf("Failed to parse %s from env: %v", label, err)
+	}
+	if duration <= 0 {
+		stdlog.Printf("Invalid %s=%s; fallback to default %s", envName, raw, *target)
+		return
+	}
+	*target = duration
+}
+
+func normalizeCommandOutputDir() {
+	if CommandOutputDir == "" {
+		return
+	}
+	if !filepath.IsAbs(CommandOutputDir) {
+		stdlog.Panicf("Invalid --command-output-dir or %s: expected an absolute path", commandOutputDirEnv)
+	}
+	CommandOutputDir = filepath.Clean(CommandOutputDir)
+}
+
+func sanitizePositiveDuration(flagName string, target *time.Duration, fallback time.Duration) {
+	if *target <= 0 {
+		stdlog.Printf("Invalid --%s=%s; fallback to default %s", flagName, *target, fallback)
+		*target = fallback
+	}
 }
 
 func loadJupyterConnectionEnv() {

@@ -28,6 +28,10 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 )
 
+// answerReadyScript lets a script that stands in for the session shell confirm
+// the interrupt trap, which start waits for.
+const answerReadyScript = `read -r trap; read -r ready; eval "$ready"; `
+
 func TestExitedSessionIsCleanedBeforeIdleGC(t *testing.T) {
 	exitMarker := filepath.Join(t.TempDir(), "exit")
 	lifecycle := newLifecycleHarness()
@@ -37,7 +41,7 @@ func TestExitedSessionIsCleanedBeforeIdleGC(t *testing.T) {
 			cmd.Args = []string{
 				cmd.Path,
 				"-c",
-				`while [ ! -f "$OPENSANDBOX_TEST_EXIT_MARKER" ]; do :; done`,
+				answerReadyScript + `while [ ! -f "$OPENSANDBOX_TEST_EXIT_MARKER" ]; do :; done`,
 			}
 			cmd.Env = append(
 				os.Environ(),
@@ -106,7 +110,7 @@ func TestIsolatedRunnerCloseStopsAdmissionAndCleansActiveSessions(
 		configure: func(cmd *exec.Cmd) {
 			// exec avoids leaving a child process behind when the direct-process
 			// signal hook terminates the workload.
-			cmd.Args = []string{cmd.Path, "-c", "exec sleep 30"}
+			cmd.Args = []string{cmd.Path, "-c", answerReadyScript + "exec sleep 30"}
 		},
 	}
 	pins := &lifecycleNamespacePins{}

@@ -38,5 +38,5 @@ Fast Sandbox integrates OpenSandbox with the [fast-sandbox](https://github.com/o
 | [Networking](/architecture/fast-sandbox/networking) | Signed `f1.` inbound route scopes and multi-subject outbound egress + Credential Vault |
 | [Pause, Resume, and Snapshots](/architecture/fast-sandbox/checkpoints) | Full memory+VMstate checkpoints vs. portable `rootfsOnly` snapshots |
 | [High Availability](/architecture/fast-sandbox/ha) | Single-control-plane trade-off, CRD-first durability, and crash recovery |
-| [Storage](/architecture/fast-sandbox/storage) | Content-addressed S3/OCI artifacts, private XFS reflink caches, and DART peer delivery |
+| [Storage](/architecture/fast-sandbox/storage) | Content-addressed S3/OCI artifacts, private XFS reflink caches, DART peer delivery, and shared-filesystem `virtio-blk` volumes |
 | [Firecracker](/architecture/fast-sandbox/firecracker) | MicroVM pod topology, host readiness checks, and per-VM network isolation |

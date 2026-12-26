@@ -132,7 +132,7 @@ Use these options deliberately:
 - `--ready-timeout`: increase this when the image or workload needs more startup time
 - `--skip-health-check`: use only when the user explicitly wants object creation without waiting for readiness; do not use it to mask startup problems
 - `--credential-proxy`: enable Credential Vault transparent proxy support; requires `--network-policy-file`
-- `--secure-access`: enable secured access for sandbox endpoints in on-demand Kubernetes gateway mode; not supported for Fast Sandbox (`--template`), Docker, or `extensions.poolRef`
+- `--secure-access`: enable secured access for sandbox endpoints in gateway mode (supported for on-demand Kubernetes and Fast Sandbox, including `--template`; not supported for Docker or `extensions.poolRef`)
 - `--template <tpl-id>`: create from a `Succeeded` template; mutually exclusive with `--image` and `--snapshot-id`; requires an explicit `--timeout`
 - `--snapshot-id <snap-id>`: restore a sandbox from a snapshot; mutually exclusive with `--image` and `--template`
 - `--inherit-snapshot-resources`: with `--snapshot-id`, omit the SDK's default limits when the backend supports inheriting the snapshot's resources.
@@ -163,7 +163,7 @@ Create a sandbox from a succeeded template:
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, `--credential-proxy`, and `--secure-access` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, and `--network-policy-file` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint.
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint.
 
 Snapshots capture a sandbox so new sandboxes can be restored from it. What is captured depends on the runtime and `--mode`:
 
