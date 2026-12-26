@@ -116,7 +116,7 @@ def _invoke(
     manager: MagicMock | None = None,
     sandbox: MagicMock | None = None,
     output_format: str = "json",
-    input: str | None = None,
+    input: str | bytes | None = None,
 ) -> Result:
     """Invoke CLI with mocked ClientContext."""
     mock_ctx = _build_mock_client_context(
@@ -1674,6 +1674,34 @@ class TestFileWrite:
             "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
+    @pytest.mark.parametrize(
+        "data", ["café 中文 😀\n".encode(), b"a\r\nb\rc\n", b"\x89PNG\r\n\x1a\n\xff"]
+    )
+    def test_write_keeps_piped_bytes(self, data: bytes) -> None:
+        mock_sb = MagicMock()
+        # The Windows ANSI code page of a Chinese system.
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["file", "write", "sb-1", "/tmp/test.txt"],
+            sandbox=mock_sb,
+            input=data,
+        )
+        assert result.exit_code == 0
+        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="utf-8")
+
+    def test_write_converts_piped_utf8_to_encoding(self) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            CliRunner(charset="cp1252"),
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "gbk"],
+            sandbox=mock_sb,
+            input="中文\n".encode(),
+        )
+        assert result.exit_code == 0
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", "中文\n", encoding="gbk"
+        )
+
 
 class TestFileTransfer:
     def test_upload_streams_file_object(self, runner: CliRunner, tmp_path: Path) -> None:
@@ -2179,6 +2207,25 @@ bindings: []
         assert "runtime-secret" not in result.output
         data = json.loads(result.output)
         assert data["revision"] == 2
+
+    @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+    def test_create_decodes_stdin_as_utf8(self, bom: bytes) -> None:
+        mock_sb = MagicMock()
+        mock_sb.credential_vault.create.return_value.model_dump.return_value = {"revision": 1}
+        credentials = [{"name": "token", "source": {"value": "pässword"}}]
+        payload = json.dumps({"credentials": credentials, "bindings": []}, ensure_ascii=False)
+
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["credential-vault", "create", "sb-1", "--file", "-", "-o", "json"],
+            sandbox=mock_sb,
+            input=bom + payload.encode(),
+        )
+
+        assert result.exit_code == 0
+        mock_sb.credential_vault.create.assert_called_once_with(
+            credentials=credentials, bindings=[]
+        )
 
     def test_delete_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()

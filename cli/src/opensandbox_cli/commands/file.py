@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import stat
 import sys
@@ -105,11 +106,18 @@ def file_write(
 ) -> None:
     """Write content to a file in the sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    file_content = content
-    if file_content is None:
-        if sys.stdin.isatty():
-            click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
+    file_content: str | bytes
+    if content is not None:
+        file_content = content
+    elif sys.stdin.isatty():
+        click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
         file_content = sys.stdin.read()
+    else:
+        # On Windows sys.stdin decodes piped UTF-8 with the ANSI code page and
+        # rewrites line endings, so take the bytes as they are.
+        piped = sys.stdin.buffer.read()
+        utf8 = codecs.lookup(encoding).name == "utf-8"
+        file_content = piped if utf8 else piped.decode("utf-8")
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,9 @@ def _read_payload(payload_file: str) -> dict[str, Any]:
     """Read a JSON/YAML object from a file path, FIFO, or stdin."""
     try:
         if payload_file == "-":
-            raw = click.get_text_stream("stdin").read()
+            # UTF-8 like the file branch; the text stream uses the ANSI code
+            # page on Windows.
+            raw = sys.stdin.buffer.read().decode("utf-8")
         else:
             path = Path(payload_file)
             if path.is_dir():
