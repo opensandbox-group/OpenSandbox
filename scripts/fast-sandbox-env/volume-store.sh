@@ -39,11 +39,16 @@ VOLUME_STORE_LOOP_FILE="${VOLUME_STORE_LOOP_FILE:-$WORK/volume-store.img}"
 # physical clones on NFSv4.0/4.1, which lack wire SEEK_DATA).
 VOLUME_STORE_LOOP_SIZE="${VOLUME_STORE_LOOP_SIZE:-48G}"
 
-# Self-hosted Tier 2 NFSv4 profile (nfs-kernel-server / nfs-utils on loopback).
-# Note: single-host loopback NFSv4 validates mount admission, SEEK_DATA sparse
-# seed cloning, F_OFD_SETLK fencing, COMMIT durability, and -o nosharecache
-# cross-node cache isolation, but cannot replace a two-host check for real
-# NFSv4.0 hard-panic lease grace periods (45-90s) or cross-network disconnects.
+# Self-hosted Tier 2 NFSv4 profile (nfs-kernel-server / nfs-utils on host).
+# control-plane mounts over 127.0.0.1 in the host netns, while worker mounts
+# inside a dedicated netns + veth pair with its own /sys/fs/nfs/net/nfs_client/
+# identifier so nfsd registers two distinct NFSv4 client IDs (required for true
+# NFSv4.1+ CB_RECALL delegation semantics; `-o nosharecache` alone in one netns
+# splits superblocks but still shares one nfs_client/clientid).
+# Note: single-host NFSv4 validates mount admission, SEEK_DATA sparse seed
+# cloning, F_OFD_SETLK fencing, COMMIT durability, and cross-client delegation
+# recalls, but cannot replace a two-host check for real NFSv4.0 hard-panic
+# lease grace periods (45-90s) or cross-network disconnects.
 VOLUME_STORE_NFS_EXPORT_PATH="${VOLUME_STORE_NFS_EXPORT_PATH:-/var/lib/fast-sandbox-nfs-export}"
 VOLUME_STORE_NFS_VERS="${VOLUME_STORE_NFS_VERS:-4.0}"
 VOLUME_STORE_NFS_VERSIONS="${VOLUME_STORE_NFS_VERSIONS:-4.0,4.1}"
@@ -51,6 +56,13 @@ VOLUME_STORE_NFS_TRY_42="${VOLUME_STORE_NFS_TRY_42:-1}"
 VOLUME_STORE_NFS_EXPORTS_FILE="${VOLUME_STORE_NFS_EXPORTS_FILE:-/etc/exports.d/fast-sandbox-env.exports}"
 VOLUME_STORE_NFS_FSID="${VOLUME_STORE_NFS_FSID:-3701}"
 VOLUME_STORE_NFS_STATE_FILE="$WORK/nfs4-state"
+VOLUME_STORE_NFS_WORKER_NETNS="${VOLUME_STORE_NFS_WORKER_NETNS:-fsb-nfs4-worker}"
+VOLUME_STORE_NFS_WORKER_HOST_VETH="${VOLUME_STORE_NFS_WORKER_HOST_VETH:-fsb-nfs4-h}"
+VOLUME_STORE_NFS_WORKER_PEER_VETH="${VOLUME_STORE_NFS_WORKER_PEER_VETH:-fsb-nfs4-w}"
+VOLUME_STORE_NFS_WORKER_HOST_IP="${VOLUME_STORE_NFS_WORKER_HOST_IP:-198.18.37.1}"
+VOLUME_STORE_NFS_WORKER_CLIENT_IP="${VOLUME_STORE_NFS_WORKER_CLIENT_IP:-198.18.37.2}"
+VOLUME_STORE_NFS_WORKER_PREFIX_LEN="${VOLUME_STORE_NFS_WORKER_PREFIX_LEN:-30}"
+VOLUME_STORE_NFS_WORKER_CLIENT_ID="${VOLUME_STORE_NFS_WORKER_CLIENT_ID:-fast-sandbox-env-worker}"
 
 # Self-hosted Tier 3 JuiceFS CE profile (ephemeral Redis + existing RustFS S3
 # bucket, two independent host FUSE mount processes with distinct --cache-dir
@@ -162,7 +174,7 @@ volume_store_juicefs_is_self_hosted() {
 
 # Per-node host mounts bind $VOLUME_STORE_HOST_PATH/<role> -> parent containerPath
 # with Kind propagation=HostToContainer so each Kind node sees an independent
-# mount (e.g. NFSv4 -o nosharecache, dual JuiceFS FUSE clients, or `all`
+# mount (e.g. netns-isolated NFSv4 clients, dual JuiceFS FUSE clients, or `all`
 # in-place driver hot-switching) and host-side remounts propagate live.
 volume_store_uses_per_node_mounts() {
 	[[ "$VOLUME_STORE" == "1" && -z "$VOLUME_STORE_EXISTING_CLAIM" ]] || return 1
@@ -198,18 +210,29 @@ effective_volume_store_mount_leaf() {
 }
 
 volume_store_nfs4_exports_line() {
-	printf '%s 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=%s)\n' \
-		"$VOLUME_STORE_NFS_EXPORT_PATH" "$VOLUME_STORE_NFS_FSID"
+	local opts="rw,sync,no_root_squash,no_subtree_check,fsid=${VOLUME_STORE_NFS_FSID}"
+	printf '%s 127.0.0.1(%s) %s(%s)\n' \
+		"$VOLUME_STORE_NFS_EXPORT_PATH" "$opts" \
+		"$VOLUME_STORE_NFS_WORKER_CLIENT_IP" "$opts"
 }
 
-volume_store_nfs4_mount_opts() { # <vers> <is_secondary:0|1> [extra_opts]
-	local vers="$1" is_secondary="${2:-0}" extra="${3:-}" opts=""
+volume_store_nfs4_server_addr() { # <role>
+	if [[ "$1" == "worker" ]]; then
+		printf '%s' "$VOLUME_STORE_NFS_WORKER_HOST_IP"
+	else
+		printf '127.0.0.1'
+	fi
+}
+
+volume_store_nfs4_worker_netns_path() {
+	printf '/var/run/netns/%s' "$VOLUME_STORE_NFS_WORKER_NETNS"
+}
+
+volume_store_nfs4_mount_opts() { # <vers> [extra_opts]
+	local vers="$1" extra="${2:-}" opts=""
 	opts="vers=${vers}"
 	if [[ "$vers" == "3" ]]; then
 		opts+=",nolock"
-	fi
-	if [[ "$is_secondary" == "1" ]]; then
-		opts+=",nosharecache"
 	fi
 	opts+=",hard,timeo=600,retrans=2"
 	if [[ -n "$extra" ]]; then
@@ -436,17 +459,137 @@ volume_store_nfs4_detect_service() {
 	return 1
 }
 
+volume_store_nfs4_ensure_worker_netns() {
+	command -v ip >/dev/null 2>&1 || die "ip (iproute2) is required for NFSv4 worker netns isolation"
+	command -v nsenter >/dev/null 2>&1 || die "nsenter (util-linux) is required for NFSv4 worker netns isolation"
+	sudo_ modprobe nfs 2>/dev/null || true
+	sudo_ modprobe nfsv4 2>/dev/null || true
+
+	local ns="$VOLUME_STORE_NFS_WORKER_NETNS"
+	local host_veth="$VOLUME_STORE_NFS_WORKER_HOST_VETH"
+	local peer_veth="$VOLUME_STORE_NFS_WORKER_PEER_VETH"
+	local host_ip="$VOLUME_STORE_NFS_WORKER_HOST_IP"
+	local client_ip="$VOLUME_STORE_NFS_WORKER_CLIENT_IP"
+	local prefix="$VOLUME_STORE_NFS_WORKER_PREFIX_LEN"
+	local client_id="$VOLUME_STORE_NFS_WORKER_CLIENT_ID"
+
+	local ready="0"
+	if [[ -e "$(volume_store_nfs4_worker_netns_path)" ]] \
+		&& ip -o -4 addr show dev "$host_veth" 2>/dev/null | grep -Fq "${host_ip}/${prefix}" \
+		&& sudo_ ip -n "$ns" -o -4 addr show dev "$peer_veth" 2>/dev/null | grep -Fq "${client_ip}/${prefix}"; then
+		ready="1"
+	fi
+
+	if [[ "$ready" != "1" ]]; then
+		sudo_ ip link del "$host_veth" 2>/dev/null || true
+		sudo_ ip netns del "$ns" 2>/dev/null || true
+		sudo_ ip netns add "$ns" || die "ip netns add $ns failed"
+		sudo_ ip link add "$host_veth" type veth peer name "$peer_veth" \
+			|| die "failed to create veth pair $host_veth <-> $peer_veth"
+		sudo_ ip link set "$peer_veth" netns "$ns" \
+			|| die "failed to move $peer_veth into netns $ns"
+		sudo_ ip addr add "${host_ip}/${prefix}" dev "$host_veth" \
+			|| die "failed to assign ${host_ip}/${prefix} to $host_veth"
+		sudo_ ip link set "$host_veth" up \
+			|| die "failed to bring up $host_veth"
+		sudo_ ip -n "$ns" link set lo up \
+			|| die "failed to bring up lo in netns $ns"
+		sudo_ ip -n "$ns" addr add "${client_ip}/${prefix}" dev "$peer_veth" \
+			|| die "failed to assign ${client_ip}/${prefix} to $peer_veth in netns $ns"
+		sudo_ ip -n "$ns" link set "$peer_veth" up \
+			|| die "failed to bring up $peer_veth in netns $ns"
+	fi
+
+	# Set a distinct per-netns NFSv4 client identifier so worker sends a
+	# different co_ownerid than the host netns (control-plane), even though
+	# both share the host UTS hostname.
+	sudo_ ip netns exec "$ns" bash -c '
+		set -euo pipefail
+		[[ -w /sys/fs/nfs/net/nfs_client/identifier ]] \
+			|| { echo "missing writable /sys/fs/nfs/net/nfs_client/identifier" >&2; exit 1; }
+		printf "%s\n" "$1" > /sys/fs/nfs/net/nfs_client/identifier
+	' _ "$client_id" \
+		|| die "failed to set /sys/fs/nfs/net/nfs_client/identifier=$client_id in netns $ns"
+	local got_id host_id=""
+	got_id="$(sudo_ ip netns exec "$ns" cat /sys/fs/nfs/net/nfs_client/identifier 2>/dev/null || true)"
+	[[ "$got_id" == "$client_id" ]] \
+		|| die "expected worker netns nfs_client/identifier='$client_id', got '$got_id'"
+	if [[ -r /sys/fs/nfs/net/nfs_client/identifier ]]; then
+		host_id="$(cat /sys/fs/nfs/net/nfs_client/identifier 2>/dev/null || true)"
+		[[ "$host_id" != "$client_id" ]] \
+			|| die "worker netns nfs_client/identifier collided with host root netns ($host_id)"
+	fi
+}
+
+volume_store_nfs4_teardown_worker_netns() {
+	if ip link show "$VOLUME_STORE_NFS_WORKER_HOST_VETH" >/dev/null 2>&1; then
+		sudo_ ip link del "$VOLUME_STORE_NFS_WORKER_HOST_VETH" 2>/dev/null || true
+	fi
+	if [[ -e "$(volume_store_nfs4_worker_netns_path)" ]]; then
+		log "removing self-hosted NFSv4 worker netns $VOLUME_STORE_NFS_WORKER_NETNS"
+		sudo_ ip netns del "$VOLUME_STORE_NFS_WORKER_NETNS" 2>/dev/null || true
+	fi
+}
+
+volume_store_nfs4_verify_multinode_isolation() { # <vers>
+	local vers="$1" cp_dev worker_dev
+	cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
+	worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
+	[[ "$cp_dev" != "$worker_dev" ]] \
+		|| die "expected distinct st_dev on vers=$vers across control-plane ($cp_dev) and worker ($worker_dev)"
+
+	if [[ "$vers" == 4.* && -d /proc/fs/nfsd/clients ]]; then
+		local minor="${vers#4.}" info_file info_text clid addr_line
+		local cp_clid="" worker_clid=""
+		while IFS= read -r info_file; do
+			[[ -n "$info_file" ]] || continue
+			info_text="$(sudo_ cat "$info_file" 2>/dev/null || true)"
+			printf '%s\n' "$info_text" | grep -Fxq "minor version: $minor" || continue
+			printf '%s\n' "$info_text" | grep -Fxq "status: confirmed" || continue
+			clid="$(printf '%s\n' "$info_text" | sed -n 's/^clientid: //p' | head -n 1)"
+			addr_line="$(printf '%s\n' "$info_text" | grep -m1 '^address: ' || true)"
+			if printf '%s\n' "$addr_line" | grep -Fq "127.0.0.1"; then
+				cp_clid="$clid"
+			fi
+			if printf '%s\n' "$addr_line" | grep -Fq "$VOLUME_STORE_NFS_WORKER_CLIENT_IP" \
+				&& printf '%s\n' "$info_text" | grep -Fq "$VOLUME_STORE_NFS_WORKER_CLIENT_ID"; then
+				worker_clid="$clid"
+			fi
+		done < <(sudo_ find /proc/fs/nfsd/clients -maxdepth 2 -name info 2>/dev/null)
+		[[ -n "$cp_clid" && -n "$worker_clid" && "$cp_clid" != "$worker_clid" ]] \
+			|| die "expected distinct confirmed nfsd clientids on vers=$vers (control-plane=${cp_clid:-missing}, worker=${worker_clid:-missing})"
+		log "nfs4 client isolation verified (vers=$vers): control-plane st_dev=$cp_dev clid=$cp_clid != worker st_dev=$worker_dev clid=$worker_clid ($VOLUME_STORE_NFS_WORKER_CLIENT_ID @ $VOLUME_STORE_NFS_WORKER_CLIENT_IP)"
+	else
+		log "nfs4 isolation verified (vers=$vers): control-plane st_dev=$cp_dev != worker st_dev=$worker_dev"
+	fi
+}
+
 volume_store_nfs4_mount_node() { # <role> <vers> [extra_opts]
-	local role="$1" vers="$2" extra="${3:-}" is_secondary="0" fstype="nfs4" opts mp
-	[[ "$role" == "worker" ]] && is_secondary="1"
+	local role="$1" vers="$2" extra="${3:-}" fstype="nfs4" opts mp server_addr
 	[[ "$vers" == "3" ]] && fstype="nfs"
 	volume_store_nfs4_ensure_rshared_root "$role"
 	volume_store_nfs4_unmount_node "$role"
 	mp="$(volume_store_nfs4_node_mountpoint "$role")"
 	sudo_ mkdir -p "$mp"
-	opts="$(volume_store_nfs4_mount_opts "$vers" "$is_secondary" "$extra")"
-	sudo_ mount -t "$fstype" -o "$opts" "127.0.0.1:${VOLUME_STORE_NFS_EXPORT_PATH}" "$mp" \
-		|| die "mount -t $fstype -o $opts 127.0.0.1:${VOLUME_STORE_NFS_EXPORT_PATH} $mp failed"
+	server_addr="$(volume_store_nfs4_server_addr "$role")"
+	opts="$(volume_store_nfs4_mount_opts "$vers" "$extra")"
+	if [[ "$role" == "worker" ]]; then
+		volume_store_nfs4_ensure_worker_netns
+		local netns_path
+		netns_path="$(volume_store_nfs4_worker_netns_path)"
+		# Enter only the worker netns (not its mount namespace) so the NFS
+		# mount lands in the host mount namespace and propagates into Kind via
+		# HostToContainer, while using worker's isolated struct nfs_net/clientid.
+		sudo_ nsenter --net="$netns_path" \
+			timeout 5 bash -c "exec 3<>/dev/tcp/${server_addr}/2049" 2>/dev/null \
+			|| die "worker netns ($VOLUME_STORE_NFS_WORKER_NETNS, $VOLUME_STORE_NFS_WORKER_CLIENT_IP) cannot reach nfsd at ${server_addr}:2049"
+		sudo_ nsenter --net="$netns_path" \
+			mount -t "$fstype" -o "$opts" "${server_addr}:${VOLUME_STORE_NFS_EXPORT_PATH}" "$mp" \
+			|| die "nsenter --net=$netns_path mount -t $fstype -o $opts ${server_addr}:${VOLUME_STORE_NFS_EXPORT_PATH} $mp failed"
+	else
+		sudo_ mount -t "$fstype" -o "$opts" "${server_addr}:${VOLUME_STORE_NFS_EXPORT_PATH}" "$mp" \
+			|| die "mount -t $fstype -o $opts ${server_addr}:${VOLUME_STORE_NFS_EXPORT_PATH} $mp failed"
+	fi
 	local got_fs got_opts
 	got_fs="$(findmnt -no FSTYPE --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
 	got_opts="$(findmnt -no OPTIONS --mountpoint "$mp" 2>/dev/null | tail -n 1 || true)"
@@ -514,14 +657,9 @@ volume_store_nfs4_up() {
 		volume_store_nfs4_mount_node "$role" "$VOLUME_STORE_NFS_VERS"
 	done < <(volume_store_nfs4_roles)
 	if [[ "$KIND_SINGLE" != "1" ]]; then
-		local cp_dev worker_dev
-		cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
-		worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
-		[[ "$cp_dev" != "$worker_dev" ]] \
-			|| die "expected distinct st_dev across control-plane ($cp_dev) and worker ($worker_dev) with -o nosharecache"
-		log "nfs4 nosharecache verified: control-plane st_dev=$cp_dev != worker st_dev=$worker_dev"
+		volume_store_nfs4_verify_multinode_isolation "$VOLUME_STORE_NFS_VERS"
 	fi
-	pass "volumeStore self-hosted nfs4 (vers=$VOLUME_STORE_NFS_VERS) ready (single-host loopback; multi-host hard-panic grace periods require two hosts)"
+	pass "volumeStore self-hosted nfs4 (vers=$VOLUME_STORE_NFS_VERS) ready (single-host netns-isolated clients; multi-host hard-panic grace periods require two hosts)"
 }
 
 # Tears down NFS mounts, export entry, started NFS service, and backing loop
@@ -533,6 +671,7 @@ volume_store_nfs4_teardown_mounts_and_server() {
 	for role in control-plane worker; do
 		volume_store_nfs4_unmount_node "$role"
 	done
+	volume_store_nfs4_teardown_worker_netns
 	if [[ -f "$VOLUME_STORE_NFS_EXPORTS_FILE" ]]; then
 		log "removing self-hosted NFS export $VOLUME_STORE_NFS_EXPORTS_FILE"
 		sudo_ rm -f "$VOLUME_STORE_NFS_EXPORTS_FILE"
@@ -851,11 +990,7 @@ volume_store_nfs4_switch_version() { # <vers>
 		volume_store_nfs4_mount_node "$role" "$vers"
 	done < <(volume_store_nfs4_roles)
 	if [[ "$KIND_SINGLE" != "1" ]]; then
-		local cp_dev worker_dev
-		cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
-		worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
-		[[ "$cp_dev" != "$worker_dev" ]] \
-			|| die "expected distinct st_dev on vers=$vers across control-plane ($cp_dev) and worker ($worker_dev)"
+		volume_store_nfs4_verify_multinode_isolation "$vers"
 	fi
 	for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
 		volume_store_nfs4_restart_runtime_node "$node"

@@ -274,27 +274,38 @@ class VolumeStoreRenderTest(unittest.TestCase):
 
     def test_nfs4_mount_options_and_exports_generation(self):
         cases = [
-            ("4.0", "0", "", "vers=4.0,hard,timeo=600,retrans=2"),
-            ("4.0", "1", "", "vers=4.0,nosharecache,hard,timeo=600,retrans=2"),
-            ("4.1", "1", "", "vers=4.1,nosharecache,hard,timeo=600,retrans=2"),
-            ("4.2", "1", "", "vers=4.2,nosharecache,hard,timeo=600,retrans=2"),
-            ("3", "1", "", "vers=3,nolock,nosharecache,hard,timeo=600,retrans=2"),
-            ("4.0", "1", "nocto", "vers=4.0,nosharecache,hard,timeo=600,retrans=2,nocto"),
+            ("4.0", "", "vers=4.0,hard,timeo=600,retrans=2"),
+            ("4.1", "", "vers=4.1,hard,timeo=600,retrans=2"),
+            ("4.2", "", "vers=4.2,hard,timeo=600,retrans=2"),
+            ("3", "", "vers=3,nolock,hard,timeo=600,retrans=2"),
+            ("4.0", "nocto", "vers=4.0,hard,timeo=600,retrans=2,nocto"),
             (
                 "4.0",
-                "1",
                 "local_lock=all",
-                "vers=4.0,nosharecache,hard,timeo=600,retrans=2,local_lock=all",
+                "vers=4.0,hard,timeo=600,retrans=2,local_lock=all",
             ),
         ]
-        for vers, secondary, extra, expected in cases:
-            with self.subTest(vers=vers, secondary=secondary, extra=extra):
+        for vers, extra, expected in cases:
+            with self.subTest(vers=vers, extra=extra):
                 out = self._run_sourced(
-                    f'volume_store_nfs4_mount_opts "{vers}" "{secondary}" "{extra}"',
+                    f'volume_store_nfs4_mount_opts "{vers}" "{extra}"',
                     VOLUME_STORE="1",
                     VOLUME_STORE_DRIVER="nfs4",
                 ).stdout
                 self.assertEqual(out, expected)
+
+        cp_addr = self._run_sourced(
+            'volume_store_nfs4_server_addr "control-plane"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        ).stdout
+        worker_addr = self._run_sourced(
+            'volume_store_nfs4_server_addr "worker"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        ).stdout
+        self.assertEqual(cp_addr, "127.0.0.1")
+        self.assertEqual(worker_addr, "198.18.37.1")
 
         exports = self._run_sourced(
             "volume_store_nfs4_exports_line",
@@ -305,7 +316,9 @@ class VolumeStoreRenderTest(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(
             exports,
-            "/var/lib/fast-sandbox-nfs-export 127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=3701)",
+            "/var/lib/fast-sandbox-nfs-export "
+            "127.0.0.1(rw,sync,no_root_squash,no_subtree_check,fsid=3701) "
+            "198.18.37.2(rw,sync,no_root_squash,no_subtree_check,fsid=3701)",
         )
 
     def test_per_node_mount_path_colliding_with_stateroot_is_rejected(self):
