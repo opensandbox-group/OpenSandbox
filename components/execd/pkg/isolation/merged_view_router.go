@@ -228,7 +228,8 @@ func (m *MultiMergedView) RemoveAll(path string) error {
 
 // rejectMountRootRemoval mirrors mountpoint semantics: a bind-style mount
 // root (caller bind, hosted /tmp) must not be unlinked under a live mount.
-// Overlay views keep their historical behavior.
+// Workspace routes are served by a MergedView, which refuses its own root in
+// removablePath.
 func rejectMountRootRemoval(rt *overlayRoute, path string) error {
 	if rt.root != "" && rt.root != rt.prefix && filepath.Clean(path) == rt.prefix {
 		return fmt.Errorf("cannot remove mount root %q", rt.prefix)

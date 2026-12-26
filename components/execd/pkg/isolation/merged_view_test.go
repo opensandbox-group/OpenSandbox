@@ -16,6 +16,7 @@ package isolation
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -129,6 +130,36 @@ func TestMergedView_RemoveAll(t *testing.T) {
 
 	_, err := os.Stat(filepath.Join(mv.UpperDir, "subdir"))
 	assert.True(t, os.IsNotExist(err))
+}
+
+// The workspace root is the overlay upper dir or the bind source of a live
+// mount, so removing it would leave the session on a deleted directory.
+func TestMergedView_RemoveRejectsWorkspaceRoot(t *testing.T) {
+	removers := map[string]func(*MergedView, string) error{
+		"Remove":    (*MergedView).Remove,
+		"RemoveAll": (*MergedView).RemoveAll,
+	}
+	roots := map[string]func(*MergedView) string{
+		"empty":    func(*MergedView) string { return "" },
+		"dot":      func(*MergedView) string { return "." },
+		"absolute": func(mv *MergedView) string { return mv.LowerDir },
+	}
+	for _, mode := range []WorkspaceMode{WorkspaceRW, WorkspaceOverlay} {
+		for removerName, remove := range removers {
+			for rootName, root := range roots {
+				t.Run(fmt.Sprintf("%s/%s/%s", mode, removerName, rootName), func(t *testing.T) {
+					mv := newTestMergedView(t, mode)
+					require.NoError(t, os.WriteFile(filepath.Join(mv.LowerDir, "kept.txt"), []byte("x"), 0o644))
+					path := root(mv)
+
+					require.EqualError(t, remove(mv, path), fmt.Sprintf("cannot remove workspace root %q", path))
+					entries, err := os.ReadDir(mv.UpperDir)
+					require.NoError(t, err)
+					assert.Empty(t, entries)
+				})
+			}
+		}
+	}
 }
 
 func TestMergedView_MkdirAll(t *testing.T) {
