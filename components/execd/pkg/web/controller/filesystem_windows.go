@@ -475,18 +475,9 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		fileInfo, err := os.Stat(file)
-		if err != nil {
-			c.handleFileError(err)
-			return
-		}
-		mode := fileInfo.Mode()
-
 		contentStr := string(content)
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
-
-		err = os.WriteFile(file, []byte(newContent), mode)
-		if err != nil {
+		if err := writeReplacement(file, newContent); err != nil {
 			c.handleFileError(err)
 			return
 		}
@@ -503,4 +494,16 @@ func (c *FilesystemController) ReplaceContent() {
 	} else {
 		c.RespondSuccess(nil)
 	}
+}
+
+func replacementInfo(file *os.File) (os.FileInfo, bool, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	var data windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(file.Fd()), &data); err != nil {
+		return nil, false, err
+	}
+	return info, data.NumberOfLinks > 1, nil
 }

@@ -137,3 +137,79 @@ func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, work
 	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
 	return sessionID, workspace
 }
+
+func TestReplaceContentStagesThroughSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	link := filepath.Join(dir, "current")
+	require.NoError(t, os.WriteFile(target, []byte("old old"), 0o640))
+	require.NoError(t, os.Symlink("target", link))
+	before, err := os.Stat(target)
+	require.NoError(t, err)
+	body, err := json.Marshal(map[string]model.ReplaceFileContentItem{
+		link: {Old: "old", New: "new"},
+	})
+	require.NoError(t, err)
+	ctrl, rec := newFilesystemController(t, http.MethodPost, "/files/replace?verbose=true", body)
+
+	ctrl.ReplaceContent()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var results map[string]model.ReplaceFileContentResult
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &results))
+	require.Equal(t, 2, results[link].ReplacedCount)
+	dest, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, "target", dest)
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "new new", string(got))
+	after, err := os.Stat(target)
+	require.NoError(t, err)
+	require.Equal(t, before.Mode(), after.Mode())
+	require.False(t, os.SameFile(before, after))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestWriteReplacementRespectsReadOnlyFile(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "locked")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0o444))
+	if probe, err := os.OpenFile(target, os.O_WRONLY, 0); err == nil {
+		require.NoError(t, probe.Close())
+		t.Skip("process can write read-only files")
+	}
+
+	require.ErrorIs(t, writeReplacement(target, "new"), os.ErrPermission)
+
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestWriteReplacementWithoutDirectoryWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+	require.NoError(t, os.Chmod(dir, 0o555))
+	t.Cleanup(func() { require.NoError(t, os.Chmod(dir, 0o755)) })
+
+	require.NoError(t, writeReplacement(path, "new"))
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(got))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestReplacementNeedsInPlace(t *testing.T) {
+	for _, cause := range []error{unix.EPERM, unix.EACCES, unix.EBUSY} {
+		require.True(t, replacementNeedsInPlace(&os.LinkError{Op: "rename", Err: cause}))
+	}
+	for _, cause := range []error{unix.ENOSPC, unix.EIO, unix.EDQUOT} {
+		require.False(t, replacementNeedsInPlace(&os.LinkError{Op: "rename", Err: cause}))
+	}
+	require.True(t, replacementNeedsInPlace(&os.PathError{Op: "chown", Err: unix.EPERM}))
+	require.False(t, replacementNeedsInPlace(&os.PathError{Op: "write", Err: unix.EPERM}))
+}

@@ -252,6 +252,15 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 			fmt.Sprintf("error creating the upload staging file for %s. %v", resolvedTarget, err),
 		)
 	}
+	if err := commitStagedFile(tmp, resolvedTarget, existing, r, false); err != nil {
+		return uploadWriteError(resolvedTarget, err)
+	}
+	return nil
+}
+
+// commitStagedFile owns tmp and removes it on failure. Uploads preserve
+// ownership best-effort, but text edits must not change the owner.
+func commitStagedFile(tmp *os.File, resolvedTarget string, existing os.FileInfo, r io.Reader, requireOwner bool) error {
 	tmpName := tmp.Name()
 	committed := false
 	defer func() {
@@ -263,28 +272,31 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 	}()
 
 	if _, err := io.Copy(tmp, r); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 
-	if statErr == nil {
+	if existing != nil {
 		// Apply metadata after the content: writing and chown both clear
 		// setuid/setgid, so doing this before io.Copy silently dropped them.
 		if err := copyFileOwnership(tmp, existing); err != nil {
+			if requireOwner {
+				return err
+			}
 			log.Warn("upload: preserve owner/group of %s: %v", resolvedTarget, err)
 		}
 		if err := tmp.Chmod(uploadDestinationMode(existing.Mode())); err != nil {
-			return uploadWriteError(resolvedTarget, err)
+			return err
 		}
 	}
 
 	if err := tmp.Sync(); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 	if err := os.Rename(tmpName, resolvedTarget); err != nil {
-		return uploadWriteError(resolvedTarget, err)
+		return err
 	}
 	committed = true
 
