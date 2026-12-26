@@ -40,6 +40,7 @@ For [Credential Vault](/guides/credential-vault), raw secrets never enter Kubern
 - The lifecycle server pushes complete vault revisions synchronously over FastPath's tenant-authorized handler relay directly to the Fastlet's egress process.
 - Egress holds credentials in memory — backed by an optional fenced, pod-local `emptyDir` (`medium: Memory`) file so vault bindings survive egress container restarts without re-pushing, while automatically purging stale files if runtime incarnation fences mismatch.
 - Across **pause and resume**, egress exports and re-imports the subject's vault bundle alongside the checkpoint before `data-plane-ready`, preserving zero-secret authentication even when the microVM resumes on a different Fastlet node.
+- If the control plane abandons a pause before releasing the source VM, a compatible Fastlet cancels the matching Vault and Policy exports before thawing that VM. Cancellation preserves the local values and revisions, including the absence of a file. A completed checkpoint still follows the normal import path. Drain pending pauses before upgrading or downgrading either component. Upgrade egress first, then Fastlet. Legacy seals have no checkpoint identity and cannot be canceled this way.
 
 ### Interception mode
 

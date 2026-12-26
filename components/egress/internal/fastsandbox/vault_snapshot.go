@@ -79,12 +79,19 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	// s.mu, see handleVaultRelayWrite).
 	regFence, registered := s.reg.Fence(subj)
 	if !registered {
+		if env.Snapshot.Checkpoint != nil {
+			return s.unregisteredExport(&s.vaultFiles.subjectStateDir, subj, env.Snapshot)
+		}
 		log.Infof("vault export: subject %s not registered; no vault to carry, checkpoint proceeds without it", subj)
 		return http.StatusOK, nil
 	}
 
 	// Phase 1: guards + consistent source image, serialized with vault commits.
 	unlockCommit := s.lockSubjectCommit(subj)
+	if err := s.checkExportSeal(&s.vaultFiles.subjectStateDir, subj, fence, env.Snapshot); err != nil {
+		unlockCommit()
+		return exportSealStatus(err), err
+	}
 	snap, status, err := s.exportSourceImage(subj, fence, regFence, registered)
 	unlockCommit()
 	if err != nil {
@@ -116,6 +123,9 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	regFence, registered = s.reg.Fence(subj)
 	unlockCommit = s.lockSubjectCommit(subj)
 	defer unlockCommit()
+	if err := s.checkExportSeal(&s.vaultFiles.subjectStateDir, subj, fence, env.Snapshot); err != nil {
+		return exportSealStatus(err), err
+	}
 	live, status, err := s.exportSourceImage(subj, fence, regFence, registered)
 	if err != nil {
 		return status, err
@@ -136,7 +146,7 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	// Durable seal first (under lockSubjectCommit, outside s.mu): a restart
 	// before REMOVE_BINDING must reload the entry sealed, or relay writes
 	// would stale the taken bundle.
-	if err := s.vaultFiles.seal(subj); err != nil {
+	if err := s.vaultFiles.writeCheckpointSeal(subj, fence, env.Snapshot.Checkpoint, !snap.Exists()); err != nil {
 		return http.StatusInternalServerError, fmt.Errorf("vault seal marker: %w", err)
 	}
 	var lazyProbe lazyVaultDiskProbe
@@ -307,6 +317,10 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	if known && !registered {
 		return http.StatusConflict, fmt.Errorf("stale vault import (fence mismatch) for subject %s", subj)
 	}
+	marker, status, err := s.checkImportSeal(&vp.subjectStateDir, subj, fence)
+	if err != nil {
+		return status, err
+	}
 
 	// At-least-once delivery: never roll a newer local revision back. The
 	// guard requires the stored fence to match the envelope — a newer file
@@ -346,9 +360,9 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		func() error {
 			if !registered {
 				// Before SET_BINDING: registration reloads and validates.
-				return vp.unseal(subj)
+				return vp.unsealForImport(subj, marker, s.requireVaultRecoveryLocked)
 			}
-			return s.installImportedVault(subj, fence, vf, body, validation, vp)
+			return s.installImportedVault(subj, fence, vf, body, validation, vp, marker)
 		},
 	)
 	if err != nil {
@@ -374,14 +388,14 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 // outside s.mu and swapped atomically under s.mu.Lock so concurrent RLock
 // readers never observe uncommitted credentials and a failed unseal leaves the
 // live in-memory Store untouched when the file rolls back.
-func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence) error {
+func (s *fastSandboxPolicyServer) installImportedVault(subj subject.Subject, fence subject.Fencing, vf credentialvault.VaultFile, body credentialvault.VaultFileBody, validation *policy.NetworkPolicy, vp *vaultPersistence, marker []byte) error {
 	store := credentialvault.NewSubjectStore()
 	if err := store.Reload(vf.Revision, credentialvault.CreateRequest(body), validation); err != nil {
 		return err
 	}
 	// Unseal only after the store accepted — a failed apply rolls the file
 	// back and keeps both the seal and the previous in-memory Store intact.
-	if err := vp.unseal(subj); err != nil {
+	if err := vp.unsealForImport(subj, marker, s.requireVaultRecoveryLocked); err != nil {
 		return err
 	}
 	s.mu.Lock()

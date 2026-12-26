@@ -179,6 +179,7 @@ stateDiagram-v2
     active --> sealed: export (pause — bundle copy taken)
     sealed --> [*]: REMOVE_BINDING (purge memory + file)
     sealed --> active: import (resume — re-stamped incarnation)
+    sealed --> active: matching export canceled on live source
     absent --> [*]: REMOVE_BINDING (purge memory + file)
 ```
 
@@ -197,6 +198,10 @@ flowchart LR
 ```
 
 **Ordering invariant: export strictly precedes the runtime teardown** — `REMOVE_BINDING` purges the local file, so the bundle copy must exist first; the driver invokes export inside the pause flow, before teardown. **No server re-push exists or is needed** — egress self-persistence covers both recovery paths. A Handler without the `vaultTransfer` capability (an older build predating the vault operations, or one without vault persistence configured) makes the fastlet skip the transfer and pause without the vault: a capability gap degrades to the pre-transfer semantics instead of failing the checkpoint, and only a genuine transfer failure on a capable Handler fails it. An **unregistered subject** (a sandbox created without an egress binding — e.g. a template-backed create that never set a network policy — or after terminal cleanup) exports as a 200 no-op: there is no vault state to carry, so the checkpoint also proceeds without one; only a registered subject under a stale fence fails the export.
+
+**Abandoned pause on a live source.** When the Handler advertises a positive `checkpointExportEpoch`, Fastlet includes `snapshot.checkpoint` on sealed exports. The object identifies the checkpoint (`uid`), the `epoch` from that status response, and the exporting Handler's `handlerInstanceId`. The Handler raises a subject’s minimum accepted epoch on registration and cancellation. A late export cannot re-seal a canceled checkpoint or cross a new registration, even when the cancellation arrived before registration. Other subjects retain their own minimum epochs. After the control plane abandons a checkpoint or capture fails before publication, Fastlet sends `VAULT_ABORT_EXPORT` and `POLICY_ABORT_EXPORT` for the enabled transfers with that same object and no bundle path. Each action confirms that the matching seal has been released or was never taken. A different owner or a legacy seal fails closed. A duplicate abort cannot open a later pause. The source remains fenced until both outcomes are known. Template transfers do not participate.
+
+**Removed bindings and empty exports.** Removing a live binding purges Policy, so the Handler answers 409 while a checkpoint owns the Policy seal; Fastlet retries after the abort. A seal taken without a state file is released when a different attachment registers and the state file is still absent, because the bundle has no file of that kind to import. If a file exists by then, the seal stays. A removed binding can leave a Vault on the Handler. Fastlet therefore replays the acknowledged removal to a restarted Handler before it exports, and sends `REMOVE_BINDING` at teardown. Binding the subject again on the same attachment reloads the retained Vault.
 
 #### Vault Sealing (deferred)
 
