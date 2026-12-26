@@ -105,7 +105,7 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 		}
 	}()
 
-	results, err := c.startJupyterExecution(kernel, request.Code)
+	results, err := c.startJupyterExecution(ctx, kernel, request.Code)
 	if err != nil {
 		disconnect = true
 		return err
@@ -140,7 +140,9 @@ func (c *Controller) runJupyterCode(ctx context.Context, kernel *jupyterKernel, 
 // dialing on first use or reconnecting once if an idle socket dropped before
 // the request was sent. Ambiguous write failures are returned without replaying
 // the code; runJupyterCode disconnects so the next call dials a fresh socket.
-func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (chan *execute.ExecutionResult, error) {
+// Creating the kernel and dialing can take long enough for ctx to end, so it is
+// checked right before the code is sent.
+func (c *Controller) startJupyterExecution(ctx context.Context, kernel *jupyterKernel, code string) (chan *execute.ExecutionResult, error) {
 	reused := kernel.client.IsConnected()
 	if !reused {
 		if err := kernel.client.ConnectToKernel(kernel.kernelID); err != nil {
@@ -148,6 +150,9 @@ func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	results := make(chan *execute.ExecutionResult, 10)
 	err := kernel.client.ExecuteCodeStream(kernel.kernelID, code, results)
 	if err == nil {
@@ -159,6 +164,9 @@ func (c *Controller) startJupyterExecution(kernel *jupyterKernel, code string) (
 
 	kernel.client.DisconnectFromKernel()
 	if err := kernel.client.ConnectToKernel(kernel.kernelID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	results = make(chan *execute.ExecutionResult, 10)
