@@ -144,6 +144,82 @@ var _ = Describe("BatchSandbox Controller", func() {
 		waitForPhase(sandboxv1alpha1.BatchSandboxPhaseCompleted)
 	})
 
+	It("keeps a completed replica finished after its Pod is removed", func() {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "completion-retained-", Namespace: "default"},
+			Spec: sandboxv1alpha1.BatchSandboxSpec{
+				Replicas: ptr.To(int32(2)),
+				Template: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					RestartPolicy: corev1.RestartPolicyNever,
+					Containers:    []corev1.Container{{Name: "main", Image: "example.com"}},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, bs)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(k8sClient.Delete(ctx, bs)).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(bs.Namespace),
+				client.MatchingLabels{labelBatchSandboxNameKey: bs.Name}, client.GracePeriodSeconds(0))).To(Succeed())
+		})
+
+		podKey := func(index int) client.ObjectKey {
+			return client.ObjectKey{Namespace: bs.Namespace, Name: batchSandboxPodName(bs, index)}
+		}
+		waitForPod := func(index int) *corev1.Pod {
+			pod := &corev1.Pod{}
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, podKey(index), pod)).To(Succeed())
+				g.Expect(metav1.IsControlledBy(pod, bs)).To(BeTrue())
+			}, timeout, 100*time.Millisecond).Should(Succeed())
+			return pod
+		}
+		waitForPhase := func(phase sandboxv1alpha1.BatchSandboxPhase) {
+			Eventually(func(g Gomega) {
+				current := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bs), current)).To(Succeed())
+				g.Expect(current.Status.Phase).To(Equal(phase))
+			}, timeout, 100*time.Millisecond).Should(Succeed())
+		}
+		complete := func(pod *corev1.Pod) {
+			pod.Status = corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "main", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}},
+			}}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		}
+		ready := func(pod *corev1.Pod) {
+			pod.Status.Phase = corev1.PodRunning
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+		}
+
+		complete(waitForPod(0))
+		sibling := waitForPod(1)
+		ready(sibling)
+		waitForPhase(sandboxv1alpha1.BatchSandboxPhaseSucceed)
+		Eventually(func(g Gomega) {
+			current := &sandboxv1alpha1.BatchSandbox{}
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(bs), current)).To(Succeed())
+			g.Expect(current.Status.CompletedPodIndexes).To(ContainElement(int32(0)))
+		}, timeout, 100*time.Millisecond).Should(Succeed())
+
+		completedPod := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey(0), completedPod)).To(Succeed())
+		Expect(k8sClient.Delete(ctx, completedPod, client.GracePeriodSeconds(0))).To(Succeed())
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, podKey(0), &corev1.Pod{})
+			g.Expect(errors.IsNotFound(err)).To(BeTrue())
+		}, timeout, 100*time.Millisecond).Should(Succeed())
+		Consistently(func(g Gomega) {
+			err := k8sClient.Get(ctx, podKey(0), &corev1.Pod{})
+			g.Expect(errors.IsNotFound(err)).To(BeTrue(), "a completed replica must not be recreated")
+		}, 2*time.Second, 100*time.Millisecond).Should(Succeed())
+
+		latestSibling := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, podKey(1), latestSibling)).To(Succeed())
+		complete(latestSibling)
+		waitForPhase(sandboxv1alpha1.BatchSandboxPhaseCompleted)
+	})
+
 	// None Pooling Mode
 	Context("When create new batch sandbox, create pod base on pod template", func() {
 		const resourceBaseName = "test-batch-sandbox"
