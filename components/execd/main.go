@@ -99,6 +99,11 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 	flag.InitFlags()
 	log.Init(flag.ServerLogLevel)
 
+	if err := runtime.CheckProcessWaitSupport(flag.InitMode); err != nil {
+		log.Error("startup: %v", err)
+		return 1
+	}
+
 	isoCfg, err := isolation.LoadConfig(flag.IsolationConfigPath)
 	if err != nil {
 		log.Error("isolation: config: %v", err)
@@ -253,7 +258,7 @@ func run(startSampler func(context.Context) <-chan struct{}) int {
 		TemplateLifecycle:       lifecycleConfig,
 		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
 		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
-		WaitForResourceSnapshot: waitForResourceSnapshot,
+		TriggerResourceSnapshot: resources.TriggerSample,
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},
@@ -340,6 +345,7 @@ func runHTTPServer(
 			preStartCtx,
 			lifecycleConfig,
 			flag.LifecycleStartupStatusFile,
+			initManager.Startup(),
 		)
 		if startErr != nil {
 			return startErr
@@ -361,6 +367,7 @@ func startLifecycle(
 	ctx context.Context,
 	cfg *lifecycle.Config,
 	statusFile string,
+	startup *lifecycle.Startup,
 ) (*lifecycle.PeriodicManager, error) {
 	if cfg != nil && cfg.PreStart != nil {
 		if err := appendLifecycleStartupStatus(
@@ -369,19 +376,19 @@ func startLifecycle(
 		); err != nil {
 			return nil, err
 		}
-		if err := lifecycle.RunPreStart(ctx, cfg); err != nil {
-			reportErr := appendLifecycleStartupStatus(statusFile, "done 1")
-			if ctxErr := ctx.Err(); reportErr == nil && ctxErr != nil && errors.Is(err, ctxErr) {
-				return nil, errors.Join(
-					errStartupShutdown,
-					fmt.Errorf("lifecycle preStart: %w", err),
-				)
-			}
+	}
+	if err := startup.RunPreStart(ctx, cfg); err != nil {
+		reportErr := appendLifecycleStartupStatus(statusFile, "done 1")
+		if ctxErr := ctx.Err(); reportErr == nil && ctxErr != nil && errors.Is(err, ctxErr) {
 			return nil, errors.Join(
+				errStartupShutdown,
 				fmt.Errorf("lifecycle preStart: %w", err),
-				reportErr,
 			)
 		}
+		return nil, errors.Join(
+			fmt.Errorf("lifecycle preStart: %w", err),
+			reportErr,
+		)
 	}
 
 	periodicManager, err := lifecycle.StartPeriodic(cfg)

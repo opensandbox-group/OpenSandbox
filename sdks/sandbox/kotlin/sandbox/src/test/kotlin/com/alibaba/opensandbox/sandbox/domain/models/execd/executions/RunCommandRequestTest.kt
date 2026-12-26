@@ -44,4 +44,20 @@ class RunCommandRequestTest {
 
         assertEquals(Duration.ofSeconds(5), request.timeout)
     }
+
+    @Test
+    fun `builder defaults cancelOnDisconnect to false and accepts opt-in`() {
+        val defaultRequest =
+            RunCommandRequest.builder()
+                .command("echo hi")
+                .build()
+        val optInRequest =
+            RunCommandRequest.builder()
+                .command("echo hi")
+                .cancelOnDisconnect(true)
+                .build()
+
+        assertEquals(false, defaultRequest.cancelOnDisconnect)
+        assertEquals(true, optInRequest.cancelOnDisconnect)
+    }
 }

@@ -120,7 +120,104 @@ def vault_api(command: dict) -> dict:
         with_suppressed(connection.close)
 
 
+def perform_h2(request: dict) -> dict:
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    host = request["host"]
+    path = request.get("path", "/echo")
+    port = request.get("port", 443)
+    method = request.get("method", "GET")
+    trust = request.get("trust", "mitm")
+    host_header = request.get("host_header", host)
+    sni = request.get("sni", host)
+    no_sni = request.get("no_sni", False)
+    output: dict = {"host": host, "path": path, "method": method, "trust": trust, "protocol": "h2"}
+
+    raw = None
+    tls_sock = None
+    try:
+        context = trust_context(trust, None if no_sni else sni)
+        context.set_alpn_protocols(["h2"])
+        target_addr = socket.gethostbyname(host) if no_sni else host
+        raw = socket.create_connection((target_addr, port), timeout=10)
+        raw.settimeout(10)
+        tls_sock = context.wrap_socket(raw, server_hostname=None if no_sni else sni)
+        alpn = tls_sock.selected_alpn_protocol()
+        output["alpn"] = alpn
+        if alpn != "h2":
+            raise RuntimeError(f"expected ALPN h2, negotiated {alpn!r}")
+
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True))
+        conn.initiate_connection()
+        conn.send_headers(
+            1,
+            [
+                (":method", method),
+                (":scheme", "https"),
+                (":authority", host_header),
+                (":path", path),
+            ],
+            end_stream=True,
+        )
+        tls_sock.sendall(conn.data_to_send())
+
+        status = None
+        body_buf = bytearray()
+        ended = False
+        deadline = time.monotonic() + 10.0
+        while not ended and time.monotonic() < deadline:
+            tls_sock.settimeout(max(0.2, deadline - time.monotonic()))
+            chunk = tls_sock.recv(65535)
+            if not chunk:
+                break
+            for ev in conn.receive_data(chunk):
+                if isinstance(ev, h2.events.ResponseReceived):
+                    hdrs = {
+                        (k.decode("latin1") if isinstance(k, (bytes, bytearray)) else str(k)).lower():
+                        (v.decode("latin1") if isinstance(v, (bytes, bytearray)) else str(v))
+                        for k, v in ev.headers
+                    }
+                    status = int(hdrs[":status"])
+                elif isinstance(ev, h2.events.DataReceived):
+                    body_buf.extend(ev.data)
+                    if ev.flow_controlled_length:
+                        conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                elif isinstance(ev, h2.events.StreamEnded) and ev.stream_id == 1:
+                    ended = True
+            out = conn.data_to_send()
+            if out:
+                tls_sock.sendall(out)
+
+        if status is None or not ended:
+            raise ConnectionError("connection closed before complete HTTP/2 response")
+        output["status"] = status
+        body = body_buf.decode("utf-8", "replace")
+        try:
+            echoed = json.loads(body)
+            if "expected_private_token" in request:
+                output["private_token_matches"] = (
+                    echoed.get("private_token", "") == request["expected_private_token"]
+                )
+            echoed["authorization"] = mask(echoed.get("authorization", ""))
+            echoed["private_token"] = mask(echoed.get("private_token", ""))
+            output["echo"] = echoed
+        except ValueError:
+            output["body"] = body[:200]
+    except Exception as exc:  # noqa: BLE001 - every failure mode is evidence
+        output["error"] = type(exc).__name__ + ": " + str(exc)[:160]
+    finally:
+        for sock_obj in (tls_sock, raw):
+            if sock_obj is not None:
+                with_suppressed(sock_obj.close)
+    output["_connection"] = None
+    return output
+
+
 def perform_one(request: dict, connections: list) -> dict:
+    if request.get("protocol") == "h2":
+        return perform_h2(request)
     if request.get("ech_hello"):
         return perform_ech_hello(request)
     if request.get("raw") is not None:

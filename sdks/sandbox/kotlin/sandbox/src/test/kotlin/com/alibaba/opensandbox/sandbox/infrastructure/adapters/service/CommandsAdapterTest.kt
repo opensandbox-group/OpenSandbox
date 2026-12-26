@@ -31,6 +31,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunCommand
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunInSessionRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toCommandTimeoutMillis
+import com.alibaba.opensandbox.sandbox.transport.RetryPolicy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
@@ -104,6 +105,47 @@ class CommandsAdapterTest {
             val pool = httpClientProvider.sseClient.connectionPool
             assertEquals(pool.idleConnectionCount(), pool.connectionCount(), "response still holds a connection")
         }
+    }
+
+    @Test
+    fun `a retry deadline does not cut a long command stream short`() {
+        val address = "${mockWebServer.hostName}:${mockWebServer.port}"
+        val config =
+            ConnectionConfig.builder()
+                .domain(address)
+                .protocol("http")
+                .retryPolicy(RetryPolicy(overallDeadline = Duration.ofMillis(300)))
+                .build()
+        val body =
+            """data: {"timestamp":1,"type":"stdout","text":"working","execution_count":1}""" + "\n\n" +
+                """data: {"timestamp":2,"type":"execution_complete","execution_time":1}""" + "\n\n"
+        mockWebServer.enqueue(MockResponse().setBody(body).throttleBody(64, 400, TimeUnit.MILLISECONDS))
+
+        HttpClientProvider(config).use { provider ->
+            val result =
+                CommandsAdapter(provider, SandboxEndpoint(address))
+                    .run(RunCommandRequest.builder().command("sleep 1").build())
+
+            assertTrue(result.complete != null)
+        }
+    }
+
+    @Test
+    fun `run does not resend a stream start that was redirected before the wake answer`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(303).setHeader("Location", "/elsewhere"))
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setHeader("OpenSandbox-Wake", "expired")
+                .setHeader("Retry-After", "1"),
+        )
+
+        assertThrows<SandboxException> {
+            commandsAdapter.run(RunCommandRequest.builder().command("echo test").build())
+        }
+
+        // The marker only proves the redirected request was not forwarded.
+        assertEquals(2, mockWebServer.requestCount)
     }
 
     @Test
@@ -280,6 +322,22 @@ class CommandsAdapterTest {
 
         assertEquals("cmd-1", execution.id)
         assertEquals("hi", execution.logs.stdout.single().text)
+        assertEquals(0, execution.exitCode)
+    }
+
+    @Test
+    fun `run should join events whose data field spans several lines`() {
+        val stdout = "data: {\"type\":\"stdout\",\ndata: \"text\":\"你好\",\"timestamp\":2}"
+        val complete = "data: {\"type\":\"execution_complete\",\ndata: \"execution_time\":3,\"timestamp\":3}"
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("$stdout\n\n$complete\n\n"),
+        )
+
+        val execution = commandsAdapter.run(RunCommandRequest.builder().command("echo 你好").build())
+
+        assertEquals("你好", execution.logs.stdout.single().text)
         assertEquals(0, execution.exitCode)
     }
 

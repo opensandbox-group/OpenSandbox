@@ -90,6 +90,62 @@ func (i *siginfoWait) waitStatus() syscall.WaitStatus {
 	}
 }
 
+// CheckProcessWaitSupport checks the Linux wait operations needed at startup.
+func CheckProcessWaitSupport(initMode bool) error {
+	return checkProcessWaitSupport(initMode, unix.Waitid, unix.Wait4)
+}
+
+func checkProcessWaitSupport(
+	initMode bool,
+	waitid func(int, int, *unix.Siginfo, int, *unix.Rusage) error,
+	wait4 func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error),
+) error {
+	// Our own PID cannot be a child. PID-specific probes return
+	// ECHILD without blocking or consuming another child's exit status.
+	idType, id := unix.P_PID, os.Getpid()
+	options := unix.WEXITED | unix.WNOWAIT
+	if initMode {
+		idType, id = unix.P_ALL, 0
+		options |= unix.WNOHANG
+	}
+	if err := probeWait("waitid(WNOWAIT)", func() error {
+		var info unix.Siginfo
+		return waitid(idType, id, &info, options, nil)
+	}); err != nil {
+		return err
+	}
+
+	if initMode {
+		// The reaper also needs a consuming wait with different arguments.
+		if err := probeWait("waitid(P_PID) for init reaping", func() error {
+			var info unix.Siginfo
+			return waitid(unix.P_PID, os.Getpid(), &info, unix.WEXITED|unix.WNOHANG, nil)
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Go also uses wait4 to reap a child when exec fails, even with pidfds.
+	return probeWait("wait4", func() error {
+		var status unix.WaitStatus
+		_, err := wait4(os.Getpid(), &status, 0, nil)
+		return err
+	})
+}
+
+func probeWait(name string, call func() error) error {
+	for {
+		err := call()
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err == nil || errors.Is(err, unix.ECHILD) {
+			return nil
+		}
+		return fmt.Errorf("execd requires %s on Linux: %w", name, err)
+	}
+}
+
 func waitidObserve(info *siginfoWait) error {
 	_, _, errno := unix.Syscall6(unix.SYS_WAITID,
 		uintptr(unix.P_ALL), 0,
@@ -199,9 +255,7 @@ func (r *reaper) drain() {
 			// consuming wait, while the kernel still reserves the PID/PGID
 			// (isolated sessions rely on this to avoid signalling a recycled
 			// process group).
-			if mp.preReap != nil {
-				mp.preReap()
-			}
+			mp.runPreReapHooks()
 			ws, err := waitidConsume(pid)
 			if err != nil {
 				if errors.Is(err, unix.EINTR) {
@@ -239,6 +293,7 @@ type managedProcess struct {
 	stateMu     sync.Mutex
 	exited      bool
 	preReap     func()
+	beforeReap  func()
 	noHardening bool
 	noQoS       bool
 	entrypoint  bool
@@ -257,6 +312,15 @@ func (mp *managedProcess) pid() int {
 	return mp.cmd.Process.Pid
 }
 
+func (mp *managedProcess) runPreReapHooks() {
+	if mp.preReap != nil {
+		mp.preReap()
+	}
+	if mp.beforeReap != nil {
+		mp.beforeReap()
+	}
+}
+
 func (mp *managedProcess) deliver(ws syscall.WaitStatus) {
 	mp.once.Do(func() {
 		mp.ws = ws
@@ -267,12 +331,18 @@ func (mp *managedProcess) deliver(ws syscall.WaitStatus) {
 
 func (mp *managedProcess) Wait() error {
 	if initReaper == nil {
-		return waitCommandWithExitBarrier(mp.cmd, func(_ error) {
+		return waitCommandWithExitBarrier(mp.cmd, func(barrierErr error) {
 			// Success marks exit before reap. A failed barrier cannot prove
 			// ownership, so also disable signaling rather than risk PID reuse.
 			mp.stateMu.Lock()
 			mp.exited = true
 			mp.stateMu.Unlock()
+			// Run after mp.exited is visible so any Interrupt that delivered
+			// SIGTERM under mp.stateMu has already armed beforeReap, while the
+			// leader is still unreaped and still pins the numeric PGID.
+			if barrierErr == nil && mp.beforeReap != nil {
+				mp.beforeReap()
+			}
 		})
 	}
 	<-mp.done
@@ -324,6 +394,15 @@ type launchOption func(*managedProcess)
 func withPreReap(fn func()) launchOption {
 	return func(mp *managedProcess) {
 		mp.preReap = fn
+	}
+}
+
+// withBeforeReap registers a callback invoked right before the leader is
+// reaped in both --init mode (under initReaper.mu) and non-init mode (after
+// waitid WNOWAIT and mp.exited=true, before cmd.Wait reaps the child).
+func withBeforeReap(fn func()) launchOption {
+	return func(mp *managedProcess) {
+		mp.beforeReap = fn
 	}
 }
 

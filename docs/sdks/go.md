@@ -232,6 +232,10 @@ The loop drains pages until it reads an empty page at the saved cursor after obs
 
 A local deadline stops polling. The remote command retains its own timeout. Only call `client.InterruptCommand(ctx, commandID)` to request cancellation explicitly. If its response is lost, query status with a fresh context. The final status alone cannot tell you whether the interrupt took effect.
 
+Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open). Canceling `ctx` alone only closes the local SSE stream; the remote execution keeps running unless `CancelOnDisconnect` is set.
+
+`CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call `ExecuteCode` on the embedded sandbox with `RunCodeRequest{..., CancelOnDisconnect: true}`.
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations

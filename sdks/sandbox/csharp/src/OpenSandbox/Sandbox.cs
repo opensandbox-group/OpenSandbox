@@ -272,12 +272,17 @@ public sealed class Sandbox : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// Template mode fixes the workload shape on the server: the entrypoint,
-    /// env, resources, volumes, platform and lifecycle hooks of the sandbox
+    /// resources, volumes, platform and lifecycle hooks of the sandbox
     /// come from the template's golden image and cannot be overridden here.
-    /// Only metadata, network policy, extensions and the OSEP-0024 idle policy
+    /// Metadata, network policy, extensions, env and the OSEP-0024 idle policy
     /// (control-plane state, not workload shape) may accompany the template
-    /// id, and the timeout is required. The created sandbox routes egress
-    /// policy operations through the lifecycle control plane.
+    /// id, and the timeout is required. Without env or
+    /// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c>, template creates
+    /// remain compatible with legacy pools. Passing env requires
+    /// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c> on a
+    /// runtime-init-capable pool; env applies only to new standard commands and
+    /// bash/PTY sessions and does not restart the entrypoint. The created sandbox
+    /// routes egress policy operations through the lifecycle control plane.
     /// </remarks>
     /// <returns>The created sandbox.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when request options are invalid.</exception>
@@ -304,6 +309,7 @@ public sealed class Sandbox : IAsyncDisposable
         {
             TemplateId = options.TemplateId,
             Timeout = options.TimeoutSeconds,
+            Env = options.Env,
             Metadata = options.Metadata,
             NetworkPolicy = options.NetworkPolicy != null
                 ? new NetworkPolicy
@@ -681,6 +687,14 @@ public sealed class Sandbox : IAsyncDisposable
         }
     }
 
+    private static void ValidateResumeReadinessTimeout(int? readyTimeoutSeconds)
+    {
+        if (readyTimeoutSeconds is <= 0)
+        {
+            throw new InvalidArgumentException($"ReadyTimeoutSeconds must be positive when resuming a sandbox, got: {readyTimeoutSeconds}.");
+        }
+    }
+
     /// <summary>
     /// Resumes a paused sandbox by ID.
     /// </summary>
@@ -697,6 +711,8 @@ public sealed class Sandbox : IAsyncDisposable
         {
             throw new InvalidArgumentException("SandboxId must be specified.");
         }
+        ValidateResumeReadinessTimeout(options.ReadyTimeoutSeconds);
+
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -803,6 +819,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <param name="options">Optional resume options.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new sandbox instance with refreshed connections.</returns>
+    /// <exception cref="InvalidArgumentException">Thrown when the readiness timeout is not positive.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="SandboxException">Thrown when sandbox resume fails.</exception>
@@ -810,6 +827,7 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxResumeOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        ValidateResumeReadinessTimeout(options?.ReadyTimeoutSeconds);
         await _sandboxes.ResumeWithLifetimeAsync(Id, options?.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
 
         return await ConnectAsync(new SandboxConnectOptions
@@ -1060,6 +1078,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Waits until the sandbox is ready.
     /// </summary>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public async Task WaitUntilReadyAsync(
@@ -1085,6 +1104,11 @@ public sealed class Sandbox : IAsyncDisposable
             }
             catch (Exception error)
             {
+                // Custom checks retry until the deadline because application auth may still be starting up.
+                if (healthCheck == null && ReadinessBudget.IsReadinessAuthError(error))
+                {
+                    throw;
+                }
                 budget.Remaining();
                 budget.Record(error);
             }

@@ -229,10 +229,10 @@ public class IsolatedSessionsAdapterAttachTests
             if (request.Method == HttpMethod.Post &&
                 request.RequestUri!.PathAndQuery == "/v1/isolated/session/sess-old/run")
             {
-                // SSE stream with one complete event so RunAsync succeeds.
+                // SSE stream with one execution_complete event so RunAsync succeeds.
                 return new RouteResponse(
                     HttpStatusCode.OK,
-                    "event: complete\ndata: {\"type\":\"complete\"}\n\n",
+                    "data: {\"type\":\"execution_complete\",\"timestamp\":1}\n\n",
                     "text/event-stream");
             }
             return new RouteResponse(HttpStatusCode.InternalServerError, "wrong endpoint");

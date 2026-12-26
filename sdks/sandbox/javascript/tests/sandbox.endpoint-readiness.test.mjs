@@ -93,6 +93,40 @@ test("ordinary endpoint errors are returned unchanged without retry", async () =
   }
 });
 
+for (const statusCode of [401, 403]) {
+  test(`built-in ping fails fast on ${statusCode}`, async () => {
+    const error = new SandboxApiException({ message: "ping denied", statusCode });
+    let calls = 0;
+    const opts = options(async () => ({ endpoint: "localhost:44772", headers: {} }), { readyTimeoutSeconds: 1 });
+    opts.adapterFactory.createExecdStack = () => ({ health: { ping: async () => { calls++; throw error; } } });
+    await assert.rejects(Sandbox.connect(opts), e => e === error);
+    assert.equal(calls, 1);
+  });
+}
+
+test("custom health check retries 401 until the deadline", async () => {
+  const error = new SandboxApiException({ message: "service denied", statusCode: 401 });
+  let calls = 0;
+  const opts = options(async () => ({ endpoint: "localhost:44772", headers: {} }), {
+    healthCheck: async () => { calls++; throw error; },
+  });
+  await assert.rejects(Sandbox.connect(opts), e => e instanceof SandboxReadyTimeoutException && e.cause === error);
+  assert.ok(calls > 1);
+});
+
+test("built-in ping retries a transient 503", async () => {
+  let calls = 0;
+  const ping = async () => {
+    if (++calls === 1) throw new SandboxApiException({ message: "starting", statusCode: 503 });
+    return true;
+  };
+  const opts = options(async () => ({ endpoint: "localhost:44772", headers: {} }));
+  opts.adapterFactory.createExecdStack = () => ({ health: { ping } });
+  const sb = await Sandbox.connect(opts);
+  assert.equal(calls, 2);
+  await sb.close();
+});
+
 test("skip health still waits for endpoints and timeout retains last error", async () => {
   const error = unavailable();
   await assert.rejects(Sandbox.connect(options(async () => { throw error; }, { skipHealthCheck: true, readyTimeoutSeconds: 0.015 })),

@@ -521,9 +521,12 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		pol := s.pendingPolicies[subj]
 		acknowledged := s.subjectSnapshotAcknowledgedLocked(subj, fence)
 		var checkedEpoch *fastSandboxSubjectEpoch
-		var checkedACK fastSandboxSubjectACK
-		if d := s.subjectDrain; d != nil {
-			checkedEpoch, checkedACK = d.current, d.acked[subj]
+		var registration, authority, snapshotSeq uint64
+		if d := s.subjectDrain; d != nil && acknowledged {
+			checkedEpoch = d.current
+			registration = d.registrations[subj]
+			authority = d.authorityGenerations[subj]
+			snapshotSeq = d.snapshots[subj].seq
 		}
 		att = s.subjAtt[subj]
 		s.mu.Unlock()
@@ -543,13 +546,15 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		if err := s.applyPolicy(subj, pol); err != nil {
 			return http.StatusInternalServerError, fmt.Errorf("policy apply: %w", err)
 		}
-		// Child publication/detach and worker failures do not take policyCommitMu.
-		// Fence completion against the exact epoch, registration and digest that
-		// passed the gate; a replacement's ACK cannot complete this activation.
+		// A replay can overlap confirmation of the identical snapshot queued by
+		// the previous hook. Recheck the ACK against the same child, registration,
+		// authority and immutable snapshot even if the wire decision epoch advanced.
 		s.mu.Lock()
 		if checkedEpoch != nil {
 			d := s.subjectDrain
-			acknowledged = d != nil && d.current == checkedEpoch && d.acked[subj] == checkedACK && s.subjectSnapshotAcknowledgedLocked(subj, fence)
+			acknowledged = d != nil && d.current == checkedEpoch &&
+				d.registrations[subj] == registration && d.authorityGenerations[subj] == authority &&
+				s.subjectSnapshotAcknowledgedLocked(subj, fence) && d.snapshots[subj].seq == snapshotSeq
 		}
 		s.mu.Unlock()
 		if !acknowledged {

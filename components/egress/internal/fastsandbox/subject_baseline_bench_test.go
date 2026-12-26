@@ -216,7 +216,17 @@ func subjectBenchLaunch(tb testing.TB, n int) (*subjectBenchChild, mitmproxy.Sub
 	if err != nil {
 		tb.Fatal(err)
 	}
-	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(tb.TempDir(), "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
+	// Keep the Unix socket path short even with a long TMPDIR or sub-benchmark name.
+	dir, err := os.MkdirTemp("/tmp", "fsb-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			tb.Error(err)
+		}
+	})
+	h := mitmproxy.SubjectRevisionIPCConfig{SocketPath: filepath.Join(dir, "subject.sock"), SessionToken: token, ControlGeneration: "subject-benchmark", MaxSnapshotBytes: 262144, TLSAdmission: true}
 	cmd := exec.Command("python3", "../../tests/bench_subject_revision.py", "--ipc")
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
@@ -261,6 +271,21 @@ func subjectBenchWait(tb testing.TB, ch <-chan struct{}) {
 		tb.Fatal("worker ACK timed out")
 	}
 }
+
+// Rejection and retirement also wake ACK waiters. Verify the installed
+// snapshot outside the timed interval before reporting any measurements.
+func subjectBenchRequireACK(tb testing.TB, s *fastSandboxPolicyServer, i int, snap *fastSandboxSubjectSnapshot) {
+	tb.Helper()
+	subj := subject.Subject(subjectBenchTarget(i).SubjectKey)
+	s.mu.RLock()
+	ack, ok := s.subjectDrain.acked[subj]
+	failed := s.subjectDrain.installFailed[subj]
+	s.mu.RUnlock()
+	if failed || !ok || ack.snapshotSeq != snap.seq || ack.digest != snap.digest || ack.identity.VaultRevision != snap.vaultRevision {
+		tb.Fatalf("subject %d did not acknowledge snapshot %d (vault revision %d)", i, snap.seq, snap.vaultRevision)
+	}
+}
+
 func subjectBenchWatcher(s *fastSandboxPolicyServer, i int) <-chan struct{} {
 	subj := subject.Subject(subjectBenchTarget(i).SubjectKey)
 	ch := make(chan struct{})
@@ -291,12 +316,13 @@ func subjectBenchWorker(tb testing.TB, n int, bindings int) (*fastSandboxPolicyS
 	ch := subjectBenchWatcher(s, n-1)
 	go d.run(ctx, s)
 	subjectBenchWait(tb, ch)
+	subjectBenchRequireACK(tb, s, n-1, snap)
 	return s, child
 }
 func subjectBenchCPU() int64 {
 	var u syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &u)
-	return u.Utime.Sec*1e9 + u.Utime.Usec*1000 + u.Stime.Sec*1e9 + u.Stime.Usec*1000
+	return u.Utime.Nano() + u.Stime.Nano()
 }
 
 func BenchmarkSubjectWorkerIPC(b *testing.B) {
@@ -305,18 +331,22 @@ func BenchmarkSubjectWorkerIPC(b *testing.B) {
 			b.Run(fmt.Sprintf("N=%d/B=%d", n, bindings), func(b *testing.B) {
 				s, child := subjectBenchWorker(b, n, bindings)
 				d := s.subjectDrain
-				snap := subjectBenchSnapshot(b, bindings, 1)
+				template := subjectBenchSnapshot(b, bindings, 1)
 				var wall time.Duration
 				var cpu, pythonCPU float64
+				var mem runtime.MemStats
 				b.ResetTimer()
 				b.StopTimer()
 				for round := 0; round < b.N; round++ {
+					// Keep the payload fixed but distinguish this round from setup and prior ACKs.
+					snap := *template
+					snap.seq = uint64(round) + 1
 					before := child.exchange(b, map[string]any{"command": "metrics"})
 					s.mu.Lock()
 					waiters := make([]<-chan struct{}, n)
 					for i := 0; i < n; i++ {
 						waiters[i] = subjectBenchWatcher(s, i)
-						d.enqueueInstallLocked(subjectBenchIntent(d, i, snap))
+						d.enqueueInstallLocked(subjectBenchIntent(d, i, &snap))
 					}
 					startCPU := subjectBenchCPU()
 					start := time.Now()
@@ -331,14 +361,18 @@ func BenchmarkSubjectWorkerIPC(b *testing.B) {
 					cpu += float64(subjectBenchCPU() - startCPU)
 					after := child.exchange(b, map[string]any{"command": "metrics"})
 					pythonCPU += after["cpu_ns"].(float64) - before["cpu_ns"].(float64)
+					if round == b.N-1 {
+						runtime.ReadMemStats(&mem)
+					}
+					for i := range n {
+						subjectBenchRequireACK(b, s, i, &snap)
+					}
 					b.ReportMetric(after["maxrss_kib"].(float64), "python-maxrss-KiB")
 				}
 				b.ReportMetric(float64(n*b.N)/wall.Seconds(), "installs/s")
 				b.ReportMetric(float64(wall.Nanoseconds())/float64(n*b.N), "install-ns/op")
 				b.ReportMetric(cpu/float64(n*b.N), "go-cpu-ns/install")
 				b.ReportMetric(pythonCPU/float64(n*b.N), "python-cpu-ns/install")
-				var mem runtime.MemStats
-				runtime.ReadMemStats(&mem)
 				b.ReportMetric(float64(mem.HeapAlloc), "go-heap-B")
 			})
 		}
@@ -352,13 +386,13 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 				n := max(2, requested)
 				s, child := subjectBenchWorker(b, n, bindings)
 				d := s.subjectDrain
-				other := subject.Subject(subjectBenchTarget(1).SubjectKey)
 				ackLatencies := make([]time.Duration, 0, b.N)
 				var wait time.Duration
 				b.ResetTimer()
 				b.StopTimer()
 				for round := 0; round < b.N; round++ {
 					snap := subjectBenchSnapshot(b, bindings, int64(round+2))
+					snap.seq = uint64(round) + 1
 					child.exchange(b, map[string]any{"command": "arm"})
 					s.mu.Lock()
 					a, bch := subjectBenchWatcher(s, 0), subjectBenchWatcher(s, 1)
@@ -384,12 +418,8 @@ func BenchmarkSubjectReconcileBlocking(b *testing.B) {
 					b.StopTimer()
 					child.receive(b) // the control reply is independent of B's ACK
 					subjectBenchWait(b, a)
-					s.mu.Lock()
-					ack := d.acked[other]
-					s.mu.Unlock()
-					if ack.digest != snap.digest || ack.identity.VaultRevision != snap.vaultRevision {
-						b.Fatal("other subject did not acknowledge this round's snapshot")
-					}
+					subjectBenchRequireACK(b, s, 0, snap)
+					subjectBenchRequireACK(b, s, 1, snap)
 					ackLatencies = append(ackLatencies, ackedAt.Sub(enqueuedAt))
 					wait += ackedAt.Sub(start)
 					metrics := child.exchange(b, map[string]any{"command": "metrics"})
@@ -426,6 +456,55 @@ func TestSubjectBaselineQueueShape(t *testing.T) {
 			if intent.target != subjectBenchTarget(i) {
 				t.Fatal("coalescing changed another subject")
 			}
+		}
+	}
+}
+
+// Measure Go bookkeeping for one install/release pair with n existing subjects.
+// The applier counts full replacements but does not run nft.
+func BenchmarkSubjectGatewayDNSChurn(b *testing.B) {
+	for _, n := range subjectBenchSizes() {
+		for _, layout := range []string{"shared", "dedicated"} {
+			b.Run(fmt.Sprintf("N=%d/%s", n, layout), func(b *testing.B) {
+				ctx := b.Context()
+				s := newFastSandboxPolicyServer(ctx, nil, nil)
+				// The applier runs synchronously under gwMu on this benchmark goroutine.
+				calls := 0
+				s.dnsRedirectApply = func(context.Context, []netip.Addr, int) error {
+					calls++
+					return nil
+				}
+				gateway := netip.MustParseAddr("10.0.0.1")
+				// Direct seeding is safe only before the first reconcile builds the counts.
+				for i := range n {
+					s.gatewayDNSRefs[subject.Subject(subjectBenchTarget(i).SubjectKey)] = gateway
+					if layout == "dedicated" {
+						gateway = gateway.Next()
+					}
+				}
+				// Reconcile the seeded bindings once before timing warm updates.
+				const transient subject.Subject = "transient"
+				if err := s.releaseGatewayDNSRedirect(ctx, transient); err != nil {
+					b.Fatal(err)
+				}
+				calls = 0
+				b.ReportAllocs()
+				for b.Loop() {
+					if err := s.installGatewayDNSRedirect(ctx, transient, gateway); err != nil {
+						b.Fatal(err)
+					}
+					if err := s.releaseGatewayDNSRedirect(ctx, transient); err != nil {
+						b.Fatal(err)
+					}
+				}
+				want := 0
+				if layout == "dedicated" {
+					want = 2 * b.N
+				}
+				if calls != want || len(s.gatewayDNSRefs) != n {
+					b.Fatalf("got %d replacements and %d owners, want %d and %d", calls, len(s.gatewayDNSRefs), want, n)
+				}
+			})
 		}
 	}
 }

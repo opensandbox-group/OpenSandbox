@@ -82,3 +82,109 @@ resources instead of failing on a nil lookup.
 {{- $p2p := dig "p2p" (dict) (.Values.runtime | default dict) -}}
 {{- if hasKey $p2p "enabled" -}}{{ $p2p.enabled }}{{- else -}}true{{- end -}}
 {{- end -}}
+
+{{/*
+Whether opt-in shared-filesystem volumeStore is enabled. Safely defaults to
+false when the volumeStore map is absent or null (for example during
+`helm upgrade --reuse-values` from a pre-volumeStore release).
+*/}}
+{{- define "fast-sandbox.volumeStoreEnabled" -}}
+{{- $runtime := .Values.runtime | default dict -}}
+{{- $vs := index $runtime "volumeStore" -}}
+{{- if and (kindIs "map" $vs) $vs.enabled -}}true{{- else -}}false{{- end -}}
+{{- end -}}
+
+{{/*
+Effective volumeStore delivery mode: "csi-pvc" when existingClaim is non-empty,
+otherwise "hostpath".
+*/}}
+{{- define "fast-sandbox.volumeStoreDeliveryMode" -}}
+{{- $runtime := .Values.runtime | default dict -}}
+{{- $vs := index $runtime "volumeStore" -}}
+{{- $existingClaim := "" -}}
+{{- if and (kindIs "map" $vs) (hasKey $vs "existingClaim") -}}
+{{-   $existingClaim = trim (toString (default "" $vs.existingClaim)) -}}
+{{- end -}}
+{{- if ne $existingClaim "" -}}csi-pvc{{- else -}}hostpath{{- end -}}
+{{- end -}}
+
+{{/*
+Normalized runtime.volumeStore.mountPath (trimmed and cleaned).
+*/}}
+{{- define "fast-sandbox.volumeStoreMountPath" -}}
+{{- $runtime := .Values.runtime | default dict -}}
+{{- $vs := index $runtime "volumeStore" -}}
+{{- $raw := "" -}}
+{{- if and (kindIs "map" $vs) (hasKey $vs "mountPath") -}}
+{{-   $raw = trim (toString (default "" $vs.mountPath)) -}}
+{{- end -}}
+{{- if eq $raw "" -}}
+{{-   "" -}}
+{{- else -}}
+{{-   clean $raw -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Directory mounted into firecracker-agent and janitor Pods for
+runtime.volumeStore. In hostpath mode we mount the dedicated parent directory
+(dir(mountPath)) with HostToContainer propagation rather than bind-mounting
+the leaf mountpoint directly, because Linux rslave propagation only delivers
+host remount events beneath a mounted parent — bind-mounting a FUSE mountpoint
+directly traps already-running Pods on a dead superblock (ENOTCONN) after a
+host FUSE restart or remount. In csi-pvc mode the RWX PVC is mounted directly
+at mountPath.
+*/}}
+{{- define "fast-sandbox.volumeStoreHostMountPath" -}}
+{{- $mountPath := include "fast-sandbox.volumeStoreMountPath" . -}}
+{{- if eq (include "fast-sandbox.volumeStoreDeliveryMode" .) "hostpath" -}}
+{{-   dir $mountPath -}}
+{{- else -}}
+{{-   $mountPath -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validate runtime.volumeStore configuration when enabled. Fails template
+rendering cleanly on invalid mountPath, unknown driver, FUSE driver paired
+with existingClaim, or a hostPath parent directory that is "/" or overlaps
+runtime.stateRoot.
+*/}}
+{{- define "fast-sandbox.validateVolumeStore" -}}
+{{- if eq (include "fast-sandbox.volumeStoreEnabled" .) "true" -}}
+{{-   $runtime := .Values.runtime | default dict -}}
+{{-   $vs := index $runtime "volumeStore" -}}
+{{-   $rawMountPath := "" -}}
+{{-   if hasKey $vs "mountPath" -}}
+{{-     $rawMountPath = trim (toString (default "" $vs.mountPath)) -}}
+{{-   end -}}
+{{-   $mountPath := include "fast-sandbox.volumeStoreMountPath" . -}}
+{{-   if or (eq $rawMountPath "") (not (hasPrefix "/" $rawMountPath)) (contains ".." $rawMountPath) (eq $mountPath "/") -}}
+{{-     fail (printf "runtime.volumeStore.mountPath must be a non-empty absolute path without '..' (got %q)" $rawMountPath) -}}
+{{-   end -}}
+{{-   $driver := "auto" -}}
+{{-   if hasKey $vs "driver" -}}
+{{-     $driver = trim (toString (default "" $vs.driver)) -}}
+{{-   end -}}
+{{-   if not (has $driver (list "auto" "nfs4" "juicefs" "cephfs" "posix")) -}}
+{{-     fail (printf "runtime.volumeStore.driver must be one of auto, nfs4, juicefs, cephfs, posix (got %q)" $driver) -}}
+{{-   end -}}
+{{-   $existingClaim := "" -}}
+{{-   if hasKey $vs "existingClaim" -}}
+{{-     $existingClaim = trim (toString (default "" $vs.existingClaim)) -}}
+{{-   end -}}
+{{-   if and (ne $existingClaim "") (eq $driver "juicefs") -}}
+{{-     fail "runtime.volumeStore.existingClaim cannot be used with runtime.volumeStore.driver=juicefs (FUSE backends require host systemd mount with hostPath)" -}}
+{{-   end -}}
+{{-   if eq $existingClaim "" -}}
+{{-     $hostParent := dir $mountPath -}}
+{{-     $stateRoot := clean (trim (toString (default "/var/lib/fast-sandbox/firecracker" $runtime.stateRoot))) -}}
+{{-     if or (eq $hostParent "/") (eq $hostParent ".") -}}
+{{-       fail (printf "runtime.volumeStore.mountPath %q cannot live directly under '/' in hostPath mode; use a dedicated parent directory (for example \"/var/lib/fast-sandbox-volumes/store\") so HostToContainer propagates host remounts" $mountPath) -}}
+{{-     end -}}
+{{-     if or (eq $hostParent $stateRoot) (hasPrefix (printf "%s/" $hostParent) $stateRoot) (hasPrefix (printf "%s/" $stateRoot) $hostParent) -}}
+{{-       fail (printf "runtime.volumeStore.mountPath %q parent directory %q overlaps runtime.stateRoot %q; use a dedicated parent directory (for example \"/var/lib/fast-sandbox-volumes/store\") so hostPath HostToContainer mounts propagate host remounts without overlapping stateRoot" $mountPath $hostParent $stateRoot) -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- end -}}

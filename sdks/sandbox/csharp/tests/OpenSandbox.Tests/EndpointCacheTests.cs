@@ -283,4 +283,148 @@ public class EndpointCacheTests
         // ...but it must not repopulate the cache.
         Assert.Null(cache.Get(key));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PutAndGet_IsolateCachedEndpointFromCallerMutations(bool replace)
+    {
+        var cache = new EndpointCache(maxSize: 10, ttlSeconds: 60);
+        var key = new EndpointCacheKey("sb-1", 8080, false);
+        if (replace)
+        {
+            cache.Put(key, Ep("old"));
+        }
+
+        var originalHeaders = new Dictionary<string, string> { ["X-Route"] = "original" };
+        var original = new Endpoint
+        {
+            EndpointAddress = "host:8080",
+            Headers = originalHeaders,
+            Origin = "origin-a"
+        };
+        cache.Put(key, original);
+
+        // Mutate caller's input after Put (both properties and underlying dictionary).
+        original.EndpointAddress = "caller:8080";
+        originalHeaders["X-Route"] = "caller";
+        original.Origin = "caller-origin";
+
+        for (var i = 0; i < 2; i++)
+        {
+            var result = cache.Get(key);
+            Assert.NotNull(result);
+            Assert.NotSame(original, result);
+            Assert.Equal("host:8080", result!.EndpointAddress);
+            Assert.Equal("original", result.Headers["X-Route"]);
+            Assert.Equal("origin-a", result.Origin);
+
+            // Mutate returned endpoint and backing dictionary.
+            result.EndpointAddress = "mutated:8080";
+            result.Origin = "mutated-origin";
+            ((IDictionary<string, string>)result.Headers).Clear();
+            result.Headers = new Dictionary<string, string> { ["X-Route"] = "replaced" };
+        }
+    }
+
+    [Fact]
+    public async Task GetOrFetchAsync_IsolatesCacheHitAndConcurrentWaiters()
+    {
+        var cache = new EndpointCache(maxSize: 10, ttlSeconds: 60);
+        var key = new EndpointCacheKey("sb-1", 8080, false);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fetchedHeaders = new Dictionary<string, string> { ["X-Token"] = "secret" };
+        var fetched = new Endpoint
+        {
+            EndpointAddress = "result:8080",
+            Headers = fetchedHeaders,
+            Origin = "origin-1"
+        };
+        var fetchCount = 0;
+
+        async Task<Endpoint> Fetcher()
+        {
+            Interlocked.Increment(ref fetchCount);
+            await release.Task;
+            return fetched;
+        }
+
+        var tasks = Enumerable.Range(0, 5)
+            .Select(_ => cache.GetOrFetchAsync(key, Fetcher))
+            .ToArray();
+
+        release.TrySetResult(true);
+        var results = await Task.WhenAll(tasks);
+
+        // Even if the fetcher retains and mutates its object, waiters and cache stay intact.
+        fetched.EndpointAddress = "fetcher-mutated:8080";
+        fetchedHeaders["X-Token"] = "fetcher-mutated";
+        fetched.Origin = "fetcher-mutated";
+
+        Assert.Equal(1, fetchCount);
+        for (var i = 0; i < results.Length; i++)
+        {
+            var r = results[i];
+            Assert.NotSame(fetched, r);
+            Assert.Equal("result:8080", r.EndpointAddress);
+            Assert.Equal("secret", r.Headers["X-Token"]);
+            Assert.Equal("origin-1", r.Origin);
+
+            // Mutate this waiter's result; subsequent waiters in this loop must not observe it.
+            r.EndpointAddress = $"waiter-{i}:8080";
+            ((IDictionary<string, string>)r.Headers)["X-Token"] = $"waiter-{i}";
+            r.Origin = $"waiter-{i}";
+        }
+
+        // Subsequent cache-hit lookup via GetOrFetchAsync must still see the clean entry.
+        var cached = await cache.GetOrFetchAsync(key, Fetcher);
+        Assert.Equal(1, fetchCount);
+        Assert.Equal("result:8080", cached.EndpointAddress);
+        Assert.Equal("secret", cached.Headers["X-Token"]);
+        Assert.Equal("origin-1", cached.Origin);
+
+        // Mutating the cache-hit result must not poison the next cache hit.
+        cached.EndpointAddress = "hit-mutated:8080";
+        ((IDictionary<string, string>)cached.Headers).Clear();
+        cached.Origin = "hit-mutated";
+
+        var cachedAgain = await cache.GetOrFetchAsync(key, Fetcher);
+        Assert.Equal("result:8080", cachedAgain.EndpointAddress);
+        Assert.Equal("secret", cachedAgain.Headers["X-Token"]);
+        Assert.Equal("origin-1", cachedAgain.Origin);
+    }
+
+    [Fact]
+    public async Task GetOrFetchAsync_IsolatesConcurrentWaiters_WhenInvalidatedMidFetch()
+    {
+        var cache = new EndpointCache(maxSize: 10, ttlSeconds: 60);
+        var key = new EndpointCacheKey("sb-1", 8080, false);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task<Endpoint> Fetcher()
+        {
+            await release.Task;
+            return new Endpoint
+            {
+                EndpointAddress = "stale:8080",
+                Headers = new Dictionary<string, string> { ["X-Token"] = "v1" },
+                Origin = "origin-v1"
+            };
+        }
+
+        var t1 = cache.GetOrFetchAsync(key, Fetcher);
+        var t2 = cache.GetOrFetchAsync(key, Fetcher);
+        cache.Invalidate("sb-1");
+        release.TrySetResult(true);
+
+        var r1 = await t1;
+        var r2 = await t2;
+        Assert.NotSame(r1, r2);
+        r1.EndpointAddress = "changed";
+        ((IDictionary<string, string>)r1.Headers)["X-Token"] = "changed";
+
+        Assert.Equal("stale:8080", r2.EndpointAddress);
+        Assert.Equal("v1", r2.Headers["X-Token"]);
+        Assert.Null(cache.Get(key));
+    }
 }

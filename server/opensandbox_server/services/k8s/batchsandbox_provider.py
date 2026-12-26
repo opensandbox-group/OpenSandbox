@@ -38,6 +38,7 @@ from opensandbox_server.services.constants import (
     BATCHSANDBOX_NAME_LABEL,
     EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.helpers import (
@@ -629,7 +630,11 @@ class BatchSandboxProvider(WorkloadProvider):
             "template": {
                 "metadata": {
                     "labels": labels,
-                    "annotations": annotations or {},
+                    "annotations": {
+                        k: v
+                        for k, v in (annotations or {}).items()
+                        if k != SANDBOX_MANAGED_PVCS_ANNOTATION
+                    },
                 },
                 "spec": pod_spec,
             },
@@ -1076,7 +1081,7 @@ class BatchSandboxProvider(WorkloadProvider):
         # stops tasks and hooks, then deletes owned pods and waits for their removal.
         return "Background" if batchsandbox.get("spec", {}).get("taskTemplate") is not None else "Foreground"
 
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
         """Submit deletion of the BatchSandbox custom object and return.
 
         The Kubernetes delete request is accepted asynchronously: the
@@ -1098,6 +1103,7 @@ class BatchSandboxProvider(WorkloadProvider):
             grace_period_seconds=0,
             propagation_policy=self._deletion_propagation_policy(batchsandbox),
         )
+        return batchsandbox
 
     def list_workloads(self, namespace: str, label_selector: str) -> List[Dict[str, Any]]:
         return self.k8s_client.list_custom_objects(
@@ -1198,11 +1204,15 @@ class BatchSandboxProvider(WorkloadProvider):
         self.patch_workload(sandbox_id, namespace, {"spec": {"pause": None}})
         try:
             self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
-            return
+        except ValueError:
+            # patch_workload already translated a missing sandbox into a definitive failure.
+            raise
         except Exception as exc:
             current = self.get_workload(sandbox_id, namespace)
-            current_pause = None if not current else current.get("spec", {}).get("pause")
-            if current is not None and current_pause == target:
+            if current is None:
+                raise ValueError(f"Sandbox '{sandbox_id}' not found") from exc
+            current_pause = current.get("spec", {}).get("pause")
+            if current_pause == target:
                 logger.warning(
                     f"BatchSandbox {sandbox_id} retry bridge target patch raised "
                     f"{type(exc).__name__} but read-back confirmed spec.pause={target}"
@@ -1214,9 +1224,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 f"{type(exc).__name__} and current spec.pause={current_pause}; "
                 "retrying target patch once"
             )
-            retried = self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
-            if retried is None:
-                raise exc
+            self.patch_workload(sandbox_id, namespace, {"spec": {"pause": target}})
 
     def pause_sandbox(self, sandbox_id: str, namespace: str) -> None:
         """Pause a BatchSandbox by patching spec.pause=true.

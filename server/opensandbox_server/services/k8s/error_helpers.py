@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 
 from fastapi import HTTPException, status
+from kubernetes.client import ApiException
 
 from opensandbox_server.services.constants import SandboxErrorCodes
 
@@ -42,11 +43,13 @@ def _build_k8s_api_error(action: str, exc: Exception) -> HTTPException:
 
 
 def _is_not_found_error(exc: Exception) -> bool:
-    from kubernetes.client import ApiException
-
     if isinstance(exc, ApiException):
         return getattr(exc, "status", None) == 404
     return "not found" in str(exc).lower()
+
+
+def _is_retryable_api_error(exc: ApiException) -> bool:
+    return exc.status in (408, 429) or (isinstance(exc.status, int) and exc.status >= 500)
 
 
 def _build_quota_exceeded_error(message: str) -> HTTPException:
@@ -61,8 +64,6 @@ def _build_quota_exceeded_error(message: str) -> HTTPException:
 
 def _quota_rejection_message(exc: Exception) -> str | None:
     """Extract the K8s message when exc is a 403 quota admission rejection, else None."""
-    from kubernetes.client import ApiException
-
     if not isinstance(exc, ApiException) or getattr(exc, "status", None) != 403:
         return None
     body = str(getattr(exc, "body", "") or "")

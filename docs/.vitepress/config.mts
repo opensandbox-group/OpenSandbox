@@ -228,8 +228,13 @@ export default withMermaid(defineConfig({
               link: "/guides/qemu-vmstate-snapshots",
             },
             { text: "OCI Templates", link: "/guides/oci-templates" },
+            {
+              text: "Fast Sandbox Volumes",
+              link: "/guides/fast-sandbox-volumes",
+            },
             { text: "Lifecycle Hooks", link: "/guides/lifecycle-hooks" },
             { text: "Client Pool", link: "/guides/client-pool" },
+            { text: "Sandbox Extensions", link: "/guides/sandbox-extensions" },
           ],
         },
         {
@@ -267,6 +272,10 @@ export default withMermaid(defineConfig({
             {
               text: "Fast Sandbox System Authentication",
               link: "/guides/fast-sandbox-system-auth",
+            },
+            {
+              text: "Fast Sandbox Volume Store",
+              link: "/guides/fast-sandbox-volume-setup",
             },
             {
               text: "Sandbox Network Security",

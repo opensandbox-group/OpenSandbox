@@ -26,6 +26,7 @@ object CodeExecutionConverter {
         return ApiRunCodeRequest(
             code = this.code,
             context = this.context.toApiCodeContext(),
+            cancelOnDisconnect = this.cancelOnDisconnect.takeIf { it },
         )
     }
 

@@ -92,6 +92,47 @@ public class EndpointReadinessTests
         factory.Verify(f => f.CreateExecdStack(It.Is<CreateExecdStackOptions>(o => o.ExecdHeaders!["token"] == "new")), Times.Once);
     }
 
+    [Theory]
+    [InlineData(0, 60, true)]
+    [InlineData(-1, null, false)]
+    public async Task ResumeByIdRejectsInvalidReadinessTimeoutBeforeDispatch(int readyTimeout, int? lifetime, bool skipHealthCheck)
+    {
+        var sandboxes = new Mock<ISandboxes>();
+        sandboxes.As<IResumeSandboxWithTimeout>();
+        var options = new SandboxConnectOptions
+        {
+            SandboxId = "sb", AdapterFactory = Factory(sandboxes.Object).Object,
+            TimeoutSeconds = lifetime, ReadyTimeoutSeconds = readyTimeout, SkipHealthCheck = skipHealthCheck
+        };
+
+        var ex = await Assert.ThrowsAsync<InvalidArgumentException>(() => Sandbox.ResumeAsync(options));
+        Assert.Contains($"got: {readyTimeout}", ex.Message);
+        Assert.Empty(sandboxes.Invocations);
+    }
+
+    [Theory]
+    [InlineData(0, null, false)]
+    [InlineData(-1, 60, true)]
+    public async Task InstanceResumeRejectsInvalidReadinessTimeoutBeforeDispatch(int readyTimeout, int? lifetime, bool skipHealthCheck)
+    {
+        var sandboxes = new Mock<ISandboxes>();
+        sandboxes.As<IResumeSandboxWithTimeout>();
+        sandboxes.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+        await using var sandbox = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb", AdapterFactory = Factory(sandboxes.Object).Object, SkipHealthCheck = true
+        });
+        sandboxes.Invocations.Clear();
+
+        var ex = await Assert.ThrowsAsync<InvalidArgumentException>(() => sandbox.ResumeAsync(new SandboxResumeOptions
+        {
+            TimeoutSeconds = lifetime, ReadyTimeoutSeconds = readyTimeout, SkipHealthCheck = skipHealthCheck
+        }));
+        Assert.Contains($"got: {readyTimeout}", ex.Message);
+        Assert.Empty(sandboxes.Invocations);
+    }
+
     [Fact]
     public async Task ResumeForwardsTimeoutSecondsIndependentlyOfReadinessBudget()
     {
@@ -265,6 +306,209 @@ public class EndpointReadinessTests
                 ReadyTimeoutSeconds = 1, PollingIntervalMillis = 1, HealthCheck = Probe
             });
         Assert.Equal(2, attempts);
+    }
+
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task BuiltInReadinessFailsFastOnAuthErrorsAcrossEntryPoints(int statusCode)
+    {
+        var authError = new SandboxApiException(
+            $"HTTP {statusCode}",
+            statusCode: statusCode,
+            requestId: "req-auth",
+            error: new SandboxError("UNAUTHORIZED", "invalid token"));
+
+        // CreateAsync cleans up the created sandbox and rethrows the original auth error after 1 attempt.
+        var createLifecycle = new Mock<ISandboxes>();
+        createLifecycle.Setup(s => s.CreateSandboxAsync(It.IsAny<CreateSandboxRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CreateSandboxResponse
+            {
+                Id = "sb-create",
+                Status = new SandboxStatus { State = "Running" },
+                CreatedAt = DateTime.UtcNow,
+                Entrypoint = ["/bin/sh"],
+            });
+        createLifecycle.Setup(s => s.GetSandboxEndpointAsync("sb-create", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+        var createHealth = new Mock<IExecdHealth>();
+        createHealth.Setup(h => h.PingAsync(It.IsAny<CancellationToken>())).ThrowsAsync(authError);
+
+        var actualCreate = await Assert.ThrowsAsync<SandboxApiException>(() => Sandbox.CreateAsync(new SandboxCreateOptions
+        {
+            Image = "ubuntu:latest",
+            AdapterFactory = Factory(createLifecycle.Object, createHealth.Object).Object,
+            ReadyTimeoutSeconds = 10,
+            HealthCheckPollingInterval = 1,
+        }));
+        Assert.Same(authError, actualCreate);
+        createHealth.Verify(h => h.PingAsync(It.IsAny<CancellationToken>()), Times.Once);
+        createLifecycle.Verify(s => s.DeleteSandboxAsync("sb-create", It.IsAny<CancellationToken>()), Times.Once);
+
+        // CreateFromTemplateAsync cleans up and rethrows after 1 attempt.
+        var tplLifecycle = new Mock<ISandboxes>();
+        tplLifecycle.Setup(s => s.CreateSandboxAsync(It.IsAny<CreateSandboxRequest>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new CreateSandboxResponse
+            {
+                Id = "sb-tpl",
+                Status = new SandboxStatus { State = "Running" },
+                CreatedAt = DateTime.UtcNow,
+                Entrypoint = ["/bin/sh"],
+            });
+        tplLifecycle.Setup(s => s.GetSandboxEndpointAsync("sb-tpl", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772", Origin = SandboxOrigin.Template });
+        var tplHealth = new Mock<IExecdHealth>();
+        tplHealth.Setup(h => h.PingAsync(It.IsAny<CancellationToken>())).ThrowsAsync(authError);
+
+        var actualTpl = await Assert.ThrowsAsync<SandboxApiException>(() => Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTemplateOptions
+        {
+            TemplateId = "tpl-1",
+            TimeoutSeconds = 60,
+            AdapterFactory = Factory(tplLifecycle.Object, tplHealth.Object).Object,
+            ReadyTimeoutSeconds = 10,
+            HealthCheckPollingInterval = 1,
+        }));
+        Assert.Same(authError, actualTpl);
+        tplHealth.Verify(h => h.PingAsync(It.IsAny<CancellationToken>()), Times.Once);
+        tplLifecycle.Verify(s => s.DeleteSandboxAsync("sb-tpl", It.IsAny<CancellationToken>()), Times.Once);
+
+        // ConnectAsync and static ResumeAsync rethrow after 1 attempt.
+        var connectLifecycle = new Mock<ISandboxes>();
+        connectLifecycle.Setup(s => s.ResumeSandboxAsync("sb", It.IsAny<CancellationToken>())).Returns(Task.CompletedTask);
+        connectLifecycle.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+        var connectHealth = new Mock<IExecdHealth>();
+        connectHealth.Setup(h => h.PingAsync(It.IsAny<CancellationToken>())).ThrowsAsync(authError);
+
+        var actualConnect = await Assert.ThrowsAsync<SandboxApiException>(() => Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(connectLifecycle.Object, connectHealth.Object).Object,
+            ReadyTimeoutSeconds = 10,
+            HealthCheckPollingInterval = 1,
+        }));
+        Assert.Same(authError, actualConnect);
+        connectHealth.Verify(h => h.PingAsync(It.IsAny<CancellationToken>()), Times.Once);
+
+        connectHealth.Invocations.Clear();
+        var actualResume = await Assert.ThrowsAsync<SandboxApiException>(() => Sandbox.ResumeAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(connectLifecycle.Object, connectHealth.Object).Object,
+            ReadyTimeoutSeconds = 10,
+            HealthCheckPollingInterval = 1,
+        }));
+        Assert.Same(authError, actualResume);
+        connectHealth.Verify(h => h.PingAsync(It.IsAny<CancellationToken>()), Times.Once);
+
+        // WaitUntilReadyAsync and instance ResumeAsync rethrow after 1 attempt, while IsHealthyAsync still returns false.
+        await using var sandbox = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(connectLifecycle.Object, connectHealth.Object).Object,
+            SkipHealthCheck = true,
+        });
+
+        connectHealth.Invocations.Clear();
+        var actualWait = await Assert.ThrowsAsync<SandboxApiException>(() => sandbox.WaitUntilReadyAsync(new WaitUntilReadyOptions
+        {
+            ReadyTimeoutSeconds = 10,
+            PollingIntervalMillis = 1,
+        }));
+        Assert.Same(authError, actualWait);
+        connectHealth.Verify(h => h.PingAsync(It.IsAny<CancellationToken>()), Times.Once);
+
+        connectHealth.Invocations.Clear();
+        var actualInstanceResume = await Assert.ThrowsAsync<SandboxApiException>(() => sandbox.ResumeAsync(new SandboxResumeOptions
+        {
+            ReadyTimeoutSeconds = 10,
+            HealthCheckPollingInterval = 1,
+        }));
+        Assert.Same(authError, actualInstanceResume);
+        connectHealth.Verify(h => h.PingAsync(It.IsAny<CancellationToken>()), Times.Once);
+
+        Assert.False(await sandbox.IsHealthyAsync());
+    }
+
+    [Theory]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task CustomHealthCheckRetriesAuthErrorsUntilSuccessOrTimeout(int statusCode)
+    {
+        var authError = new SandboxApiException($"HTTP {statusCode}", statusCode: statusCode);
+        var lifecycle = new Mock<ISandboxes>();
+        lifecycle.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "localhost:44772" });
+
+        var attempts = 0;
+        await using var sandbox = await Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(lifecycle.Object).Object,
+            ReadyTimeoutSeconds = 5,
+            HealthCheckPollingInterval = 1,
+            HealthCheck = _ => ++attempts < 2 ? Task.FromException<bool>(authError) : Task.FromResult(true),
+        });
+        Assert.Equal(2, attempts);
+
+        var timeoutAttempts = 0;
+        var timeoutEx = await Assert.ThrowsAsync<SandboxReadyTimeoutException>(() => sandbox.WaitUntilReadyAsync(new WaitUntilReadyOptions
+        {
+            ReadyTimeoutSeconds = 1,
+            PollingIntervalMillis = 1,
+            HealthCheck = _ =>
+            {
+                timeoutAttempts++;
+                return Task.FromException<bool>(authError);
+            },
+        }));
+        Assert.True(timeoutAttempts > 1);
+        Assert.Same(authError, timeoutEx.InnerException);
+    }
+
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Unauthorized, 401)]
+    [InlineData(System.Net.HttpStatusCode.Forbidden, 403)]
+    public async Task HealthAdapterToSandboxReadinessFailsFastEndToEnd(System.Net.HttpStatusCode statusCode, int expectedStatus)
+    {
+        var calls = 0;
+        using var httpClient = new HttpClient(new AuthRejectHandler(statusCode, () => calls++));
+        var healthAdapter = new OpenSandbox.Adapters.HealthAdapter(new HttpClientWrapper(httpClient, "http://execd.test"));
+
+        var lifecycle = new Mock<ISandboxes>();
+        lifecycle.Setup(s => s.GetSandboxEndpointAsync("sb", It.IsAny<int>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Endpoint { EndpointAddress = "execd.test" });
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => Sandbox.ConnectAsync(new SandboxConnectOptions
+        {
+            SandboxId = "sb",
+            AdapterFactory = Factory(lifecycle.Object, healthAdapter).Object,
+            ReadyTimeoutSeconds = 10,
+            HealthCheckPollingInterval = 1,
+        }));
+        Assert.Equal(expectedStatus, ex.StatusCode);
+        Assert.Equal(1, calls);
+    }
+
+    private sealed class AuthRejectHandler : HttpMessageHandler
+    {
+        private readonly System.Net.HttpStatusCode _statusCode;
+        private readonly Action _onSend;
+
+        public AuthRejectHandler(System.Net.HttpStatusCode statusCode, Action onSend)
+        {
+            _statusCode = statusCode;
+            _onSend = onSend;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            _onSend();
+            return Task.FromResult(new HttpResponseMessage(_statusCode)
+            {
+                Content = new StringContent("""{"code":"UNAUTHORIZED","message":"denied"}""", System.Text.Encoding.UTF8, "application/json")
+            });
+        }
     }
 
 }
