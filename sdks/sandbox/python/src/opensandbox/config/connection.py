@@ -275,7 +275,11 @@ class ConnectionConfig(BaseModel):
 
     def get_domain(self) -> str:
         """Get domain from config or environment variable."""
-        return self.domain or os.getenv(self._ENV_DOMAIN, self._DEFAULT_DOMAIN)
+        return (
+            (self.domain or "").strip()
+            or os.getenv(self._ENV_DOMAIN, "").strip()
+            or self._DEFAULT_DOMAIN
+        )
 
     def get_base_url(self) -> str:
         """Get the full base URL for API requests."""
