@@ -376,11 +376,13 @@ func finishCreate(ctx context.Context, config ConnectionConfig, lc *LifecycleCli
 		origin:    origin,
 	}
 
-	if err := sb.waitForRunning(ctx, opts.readyTimeout); err != nil {
-		// Best-effort cleanup
-		_ = lc.DeleteSandbox(context.Background(), created.ID)
-		reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
-		return nil, err
+	if created.Status.State != StateRunning {
+		if err := sb.waitForRunning(ctx, opts.readyTimeout); err != nil {
+			// Best-effort cleanup
+			_ = lc.DeleteSandbox(context.Background(), created.ID)
+			reportSandboxCreateMetric(config, created.ID, startupSource, time.Since(started).Milliseconds(), false)
+			return nil, err
+		}
 	}
 
 	ready := ReadyOptions{
