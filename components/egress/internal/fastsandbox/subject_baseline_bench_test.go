@@ -216,9 +216,8 @@ func subjectBenchLaunch(tb testing.TB, n int) (*subjectBenchChild, mitmproxy.Sub
 	if err != nil {
 		tb.Fatal(err)
 	}
-	// TempDir includes the sub-benchmark name, which can exceed the Unix
-	// socket path limit under the default macOS temporary directory.
-	dir, err := os.MkdirTemp("", "fsb-")
+	// Keep the Unix socket path short even with a long TMPDIR or sub-benchmark name.
+	dir, err := os.MkdirTemp("/tmp", "fsb-")
 	if err != nil {
 		tb.Fatal(err)
 	}
