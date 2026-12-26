@@ -122,6 +122,30 @@ public class ProtectedRedirectHandlerTests
     }
 
     [Fact]
+    public async Task ReportsWhetherTheRequestWasRedirected()
+    {
+        using var redirected = new HttpRequestMessage(HttpMethod.Get, "http://example.test/start");
+        using var direct = new HttpRequestMessage(HttpMethod.Get, "http://example.test/direct");
+        using var declined = new HttpRequestMessage(HttpMethod.Get, "http://example.test/declined");
+        using var client = Client((request, _) => request.RequestUri!.AbsolutePath switch
+        {
+            "/start" => Task.FromResult(Redirect(308, "/final", new TrackingContent())),
+            "/declined" => Task.FromResult(Redirect(302, "ftp://other.test/file", new TrackingContent())),
+            _ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)),
+        });
+
+        Assert.False(ProtectedRedirectHandler.WasRedirected(redirected));
+        using var redirectedResponse = await client.SendAsync(redirected);
+        using var directResponse = await client.SendAsync(direct);
+        using var declinedResponse = await client.SendAsync(declined);
+
+        Assert.True(ProtectedRedirectHandler.WasRedirected(redirected));
+        Assert.False(ProtectedRedirectHandler.WasRedirected(direct));
+        // A redirect the handler declines is not followed, so the request was not retargeted.
+        Assert.False(ProtectedRedirectHandler.WasRedirected(declined));
+    }
+
+    [Fact]
     public async Task RedirectLimitReturnsLastResponseAndDisposesIntermediateResponses()
     {
         var contents = new List<TrackingContent>();
