@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import cast
 
 import pytest
+from pydantic import ValidationError
 
 from opensandbox.api.lifecycle.models.allocation_summary import AllocationSummary
 from opensandbox.api.lifecycle.models.create_sandbox_request import (
@@ -216,19 +217,12 @@ def test_sandbox_image_auth_rejects_blank_username_and_password() -> None:
         SandboxImageAuth(username="u", password=" ")
 
 
-def test_sandbox_filter_validations() -> None:
-    SandboxFilter(page=1, page_size=1)
-    with pytest.raises(ValueError):
-        SandboxFilter(page=-1)
-    with pytest.raises(ValueError):
-        SandboxFilter(page_size=0)
-
-
 @pytest.mark.parametrize("filter_type", [SandboxFilter, SnapshotFilter, TemplateFilter])
 @pytest.mark.parametrize("kwargs", [{"page": 0}, {"page": -1}, {"page_size": 0}, {"page_size": 201}])
 def test_list_filters_reject_out_of_range_pagination(filter_type, kwargs) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError) as exc:
         filter_type(**kwargs)
+    assert [error["loc"] for error in exc.value.errors()] == [tuple(kwargs)]
 
 
 @pytest.mark.parametrize("filter_type", [SandboxFilter, SnapshotFilter, TemplateFilter])

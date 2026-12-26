@@ -1010,9 +1010,9 @@ class SandboxFilter(BaseModel):
 
     @field_validator("page")
     @classmethod
-    def page_must_be_non_negative(cls, v: int | None) -> int | None:
+    def page_must_be_positive(cls, v: int | None) -> int | None:
         if v is not None and v < 1:
-            raise ValueError("Page must be positive")
+            raise ValueError("Page must be at least 1 (1-indexed)")
         return v
 
     model_config = ConfigDict(populate_by_name=True)
@@ -1048,9 +1048,9 @@ class SnapshotFilter(BaseModel):
 
     @field_validator("page")
     @classmethod
-    def snapshot_page_must_be_non_negative(cls, v: int | None) -> int | None:
+    def snapshot_page_must_be_positive(cls, v: int | None) -> int | None:
         if v is not None and v < 1:
-            raise ValueError("Page must be positive")
+            raise ValueError("Page must be at least 1 (1-indexed)")
         return v
 
     model_config = ConfigDict(populate_by_name=True)
