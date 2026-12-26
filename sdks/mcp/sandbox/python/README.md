@@ -109,7 +109,7 @@ Notes:
 
 ### Sandbox
 
-- `sandbox_create`: create a new sandbox and register it locally
+- `sandbox_create`: create and register a sandbox from exactly one of `image`, `template_id`, or `snapshot_id`
 - `sandbox_connect`: attach to an existing sandbox and register it locally
 - `sandbox_pause`: pause a running sandbox by ID and forget its local handle
 - `sandbox_resume`: resume a paused sandbox by ID and register it locally

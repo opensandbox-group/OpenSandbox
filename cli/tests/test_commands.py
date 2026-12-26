@@ -651,7 +651,6 @@ class TestSandboxCreate:
         ("--resource", "cpu=1"),
         ("--entrypoint", "sh"),
         ("--credential-proxy", None),
-        ("--secure-access", None),
         ("--snapshot-id", "snap-1"),
     ])
     def test_create_from_template_rejects_workload_flags_with_env(
@@ -674,13 +673,71 @@ class TestSandboxCreate:
         assert result.exit_code != 0
         assert "--timeout is required" in result.output
 
-    def test_create_from_template_rejects_secure_access(self, runner: CliRunner) -> None:
-        result = _invoke(
-            runner,
-            ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
-        )
+    def test_create_from_template_forwards_secure_access_flag_and_file(
+        self, runner: CliRunner, tmp_path: Path
+    ) -> None:
+        mock_sb = MagicMock()
+        mock_sb.id = "sb-tpl-sec"
+        mock_ctx = _build_mock_client_context(sandbox=mock_sb)
+
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
+        request_path = tmp_path / "template-secure-request.json"
+        request_path.write_text(json.dumps({
+            "templateId": "tpl_abc",
+            "timeout": 1800,
+            "secureAccess": True,
+        }))
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch("opensandbox.sync.sandbox.SandboxSync.create_from_template", return_value=mock_sb) as mock_create:
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "-o", "json", "-f", str(request_path)],
+                catch_exceptions=False,
+            )
+
+        assert result.exit_code == 0
+        mock_create.assert_called_once()
+        assert mock_create.call_args.kwargs["secure_access"] is True
+
+    def test_create_from_template_secure_access_errors_clearly_on_older_sdk(
+        self, runner: CliRunner
+    ) -> None:
+        def _legacy_create_from_template(
+            template_id, *, timeout, connection_config=None, skip_health_check=False
+        ):
+            raise AssertionError("should not be called")
+
+        mock_ctx = _build_mock_client_context()
+        with patch("opensandbox_cli.main.resolve_config") as mock_resolve, \
+             patch("opensandbox_cli.main.ClientContext", return_value=mock_ctx), \
+             patch(
+                 "opensandbox.sync.sandbox.SandboxSync.create_from_template",
+                 new=_legacy_create_from_template,
+             ):
+            mock_resolve.return_value = mock_ctx.resolved_config
+            result = runner.invoke(
+                cli,
+                ["sandbox", "create", "--template", "tpl_abc", "--timeout", "30m", "--secure-access"],
+            )
+
         assert result.exit_code != 0
-        assert "--secure-access cannot be combined with --template" in result.output
+        assert "does not support template 'secure_access'" in result.output
+        assert "Upgrade 'opensandbox'" in result.output
 
     @pytest.mark.parametrize(
         ("flags", "expected_resource_kwargs"),
@@ -878,7 +935,6 @@ class TestSandboxCreate:
         ("entrypoint", ["sh"]),
         ("platform", {"os": "linux", "arch": "amd64"}),
         ("credentialProxy", True),
-        ("secureAccess", True),
         ("lifecycle", {"preStart": {"command": ["echo", "hi"]}}),
         ("image", "python:3.12"),
         ("snapshotId", "snap-1"),

@@ -40,6 +40,7 @@ from tests.base_e2e_test import (
     create_connection_config_sync,
     get_sandbox_image,
     is_kubernetes_runtime,
+    is_secure_access_verifiable,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ class TestSandboxManagerE2ESync:
                 metadata={"tag": tag, "team": "t1", "env": "prod"},
                 env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms", "CASE": "mgr-s1"},
                 health_check_polling_interval=timedelta(milliseconds=500),
+                secure_access=is_secure_access_verifiable(),
             )
             s2 = SandboxSync.create(
                 image=SandboxImageSpec(get_sandbox_image()),
@@ -78,6 +80,7 @@ class TestSandboxManagerE2ESync:
                 metadata={"tag": tag, "team": "t1", "env": "dev"},
                 env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms", "CASE": "mgr-s2"},
                 health_check_polling_interval=timedelta(milliseconds=500),
+                secure_access=is_secure_access_verifiable(),
             )
             s3 = SandboxSync.create(
                 image=SandboxImageSpec(get_sandbox_image()),
@@ -88,6 +91,7 @@ class TestSandboxManagerE2ESync:
                 metadata={"tag": tag, "env": "prod"},
                 env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms", "CASE": "mgr-s3"},
                 health_check_polling_interval=timedelta(milliseconds=500),
+                secure_access=is_secure_access_verifiable(),
             )
 
             assert s1.is_healthy() is True
@@ -181,6 +185,7 @@ class TestSandboxManagerE2ESync:
                 metadata={"tag": tag, "team": "t1", "env": "prod"},
                 env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms", "CASE": "mgr-s1"},
                 health_check_polling_interval=timedelta(milliseconds=500),
+                secure_access=is_secure_access_verifiable(),
             )
             s2 = SandboxSync.create(
                 image=SandboxImageSpec(get_sandbox_image()),
@@ -191,6 +196,7 @@ class TestSandboxManagerE2ESync:
                 metadata={"tag": tag, "team": "t1", "env": "dev"},
                 env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms", "CASE": "mgr-s2"},
                 health_check_polling_interval=timedelta(milliseconds=500),
+                secure_access=is_secure_access_verifiable(),
             )
             s3 = SandboxSync.create(
                 image=SandboxImageSpec(get_sandbox_image()),
@@ -201,6 +207,7 @@ class TestSandboxManagerE2ESync:
                 metadata={"tag": tag, "env": "prod"},
                 env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms", "CASE": "mgr-s3"},
                 health_check_polling_interval=timedelta(milliseconds=500),
+                secure_access=is_secure_access_verifiable(),
             )
 
             assert s1.is_healthy() is True
