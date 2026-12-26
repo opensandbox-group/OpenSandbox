@@ -190,6 +190,50 @@ class IsolatedSessionsAdapterTest {
     }
 
     @Test
+    fun `capabilities maps network namespace availability per uid mode`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setBody(
+                    """
+                    {
+                      "available": true,
+                      "setpriv_available": true,
+                      "userns_available": true,
+                      "setpriv_net_available": false,
+                      "userns_net_available": true
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val capabilities = adapter.capabilities()
+
+        assertEquals(false, capabilities.setprivNetAvailable)
+        assertEquals(true, capabilities.usernsNetAvailable)
+    }
+
+    @Test
+    fun `capabilities reports no network namespace support when the server omits it`() {
+        mockWebServer.enqueue(
+            MockResponse()
+                .setBody(
+                    """
+                    {
+                      "available": true,
+                      "setpriv_available": true,
+                      "userns_available": true
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val capabilities = adapter.capabilities()
+
+        assertEquals(false, capabilities.setprivNetAvailable)
+        assertEquals(false, capabilities.usernsNetAvailable)
+    }
+
+    @Test
     fun `capabilities parses hardening status`() {
         mockWebServer.enqueue(
             MockResponse()
