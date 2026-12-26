@@ -19,12 +19,18 @@ import (
 	"os"
 	"strings"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
+	"github.com/alibaba/opensandbox/internal/supervisor"
 )
 
 // EnvTerminationLog optionally overrides the termination message file path
-// written by Fatalf (default /dev/termination-log; empty value disables writes).
+// written by Fatalf and ConfigFatalf (default /dev/termination-log; empty value disables writes).
 const EnvTerminationLog = "OPENSANDBOX_EGRESS_TERMINATION_LOG"
+
+// ExitCodeConfig is sysexits.h EX_CONFIG, returned on deterministic startup
+// configuration or policy validation failures that supervisor must not retry.
+const ExitCodeConfig = 78
 
 // Logger is the package-global sink used by egress; WithLogger is called from main after OTel/fields setup.
 var Logger slogger.Logger = slogger.MustNew(slogger.Config{Level: "info"}).Named("opensandbox.egress")
@@ -60,6 +66,18 @@ func Fatalf(template string, args ...any) {
 	os.Exit(1)
 }
 
+// ConfigFatalf logs a deterministic startup configuration error, records both
+// the termination log and the shared bootstrap failure marker on a best-effort
+// basis, and exits with ExitCodeConfig.
+func ConfigFatalf(template string, args ...any) {
+	Logger.Errorf(template, args...)
+	_ = Logger.Sync()
+	msg := slogger.FormatMessage(template, args...)
+	slogger.WriteTerminationLog(terminationLogPath(), msg)
+	WriteFailureMarker(msg)
+	os.Exit(ExitCodeConfig)
+}
+
 func terminationLogPath() string {
 	if v, ok := os.LookupEnv(EnvTerminationLog); ok {
 		return strings.TrimSpace(v)
@@ -69,4 +87,18 @@ func terminationLogPath() string {
 
 func writeFatalTerminationLog(template string, args ...any) {
 	slogger.WriteTerminationLog(terminationLogPath(), slogger.FormatMessage(template, args...))
+}
+
+var failureMarkerFile = constants.DefaultEgressFailureMarkerPath
+
+// PurgeStaleFailureMarker removes any previous failure marker from the shared
+// bootstrap volume so a new egress generation starts clean.
+func PurgeStaleFailureMarker() {
+	_ = supervisor.RemoveFailureMarker(failureMarkerFile)
+}
+
+// WriteFailureMarker records a concise terminal failure reason on the shared
+// bootstrap volume on a best-effort basis.
+func WriteFailureMarker(reason string) {
+	_ = supervisor.WriteFailureMarker(failureMarkerFile, reason)
 }

@@ -31,6 +31,9 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -46,12 +49,36 @@ type multiFlag []string
 func (m *multiFlag) String() string     { return fmt.Sprintf("%v", *m) }
 func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
 
+// intListFlag collects comma-separated (and repeatable) non-negative exit codes.
+type intListFlag []int
+
+func (f *intListFlag) String() string { return fmt.Sprintf("%v", *f) }
+
+func (f *intListFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		code, err := strconv.Atoi(part)
+		if err != nil || code < 0 || code > 255 {
+			return fmt.Errorf("invalid exit code %q (want integer in 0..255)", part)
+		}
+		if !slices.Contains(*f, code) {
+			*f = append(*f, code)
+		}
+	}
+	return nil
+}
+
 func main() {
 	version.EchoVersion("OpenSandbox Supervisor")
 
 	var (
 		preStart       multiFlag
 		postExit       multiFlag
+		noRetryCodes   intListFlag
+		failureMarker  string
 		eventLog       string
 		terminationLog string
 		backoffMin     time.Duration
@@ -80,6 +107,8 @@ func main() {
 	fs.DurationVar(&burstWindow, "burst-window", 5*time.Minute, "Crashloop budget sliding window.")
 	fs.IntVar(&burstMax, "burst-max", 10, "Max launches inside burst-window before tripping the breaker.")
 	fs.BoolVar(&onBurst, "on-burst-exit", true, "true: supervisor exits non-zero when the burst budget trips, so a higher-level supervisor (e.g. kubelet) reacts. false: keep retrying.")
+	fs.Var(&noRetryCodes, "no-retry-exit-codes", "Comma-separated worker exit codes (0..255) that stop supervision immediately without retries (repeatable, e.g. 78 for EX_CONFIG).")
+	fs.StringVar(&failureMarker, "failure-marker", "", "Optional file path written atomically when supervision stops due to burst_exit or a non-retryable exit code.")
 	fs.DurationVar(&grace, "grace-period", 10*time.Second, "Time between SIGTERM and SIGKILL when shutting the worker down.")
 	fs.DurationVar(&preTimeout, "pre-start-timeout", 30*time.Second, "Timeout for each pre-start hook.")
 	fs.DurationVar(&postTimeout, "post-exit-timeout", 30*time.Second, "Timeout for each post-exit hook.")
@@ -111,24 +140,26 @@ func main() {
 	defer closer()
 
 	spec := supervisor.Spec{
-		Name:            name,
-		Cmd:             workerArgs[0],
-		Args:            workerArgs[1:],
-		PreStart:        toHooks(preStart),
-		PostExit:        toHooks(postExit),
-		BackoffMin:      backoffMin,
-		BackoffMax:      backoffMax,
-		BackoffJitter:   &backoffJitter,
-		StableAfter:     stableAfter,
-		BurstWindow:     burstWindow,
-		BurstMax:        burstMax,
-		OnBurstExit:     &onBurst,
-		GracePeriod:     grace,
-		PreStartTimeout: preTimeout,
-		PostExitTimeout: postTimeout,
-		EventLog:        eventWriter,
-		TerminationLog:  terminationLog,
-		Logger:          log,
+		Name:             name,
+		Cmd:              workerArgs[0],
+		Args:             workerArgs[1:],
+		PreStart:         toHooks(preStart),
+		PostExit:         toHooks(postExit),
+		BackoffMin:       backoffMin,
+		BackoffMax:       backoffMax,
+		BackoffJitter:    &backoffJitter,
+		StableAfter:      stableAfter,
+		BurstWindow:      burstWindow,
+		BurstMax:         burstMax,
+		OnBurstExit:      &onBurst,
+		NoRetryExitCodes: []int(noRetryCodes),
+		FailureMarker:    strings.TrimSpace(failureMarker),
+		GracePeriod:      grace,
+		PreStartTimeout:  preTimeout,
+		PostExitTimeout:  postTimeout,
+		EventLog:         eventWriter,
+		TerminationLog:   terminationLog,
+		Logger:           log,
 	}
 	if spec.Name == "" {
 		spec.Name = filepath.Base(spec.Cmd)
@@ -139,15 +170,27 @@ func main() {
 
 	log.Infof("supervising %q (event-log=%s)", spec.Cmd, eventLogDest(eventLog))
 	err = supervisor.Run(ctx, spec)
+	var noRetryErr *supervisor.NoRetryExitError
 	switch {
 	case err == nil, errors.Is(err, context.Canceled):
+		closer()
+		_ = log.Sync()
 		os.Exit(0)
+	case errors.As(err, &noRetryErr):
+		log.Errorf("supervisor: %v", err)
+		closer()
+		_ = log.Sync()
+		os.Exit(noRetryErr.ExitCode)
 	case errors.Is(err, supervisor.ErrBurstExceeded):
 		log.Errorf("supervisor: %v", err)
+		closer()
+		_ = log.Sync()
 		os.Exit(1)
 	default:
 		log.Errorf("supervisor: %v", err)
 		supervisor.WriteTerminationSummary(terminationLog, fmt.Sprintf("supervisor: %v", err))
+		closer()
+		_ = log.Sync()
 		os.Exit(2)
 	}
 }

@@ -44,7 +44,9 @@ FIXTURES = ROOT / "components/egress/tests/fixtures"
 RESOLVER_DIR = ROOT / "components/egress/tests/resolver"
 ENTRYPOINT = ["/opt/opensandbox-egress/supervisor",
               "--pre-start=/opt/opensandbox-egress/cleanup.sh",
-              "--name=egress", "--grace-period=20s", "--",
+              "--name=egress", "--grace-period=20s",
+              "--no-retry-exit-codes=78",
+              "--failure-marker=/opt/opensandbox/state/egress.failed", "--",
               "/opt/opensandbox-egress/egress"]
 TOKEN = "xchg-sidecar-test-token"
 STATIC_SECRET = "xchg-static-secret"

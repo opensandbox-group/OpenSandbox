@@ -47,6 +47,11 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	case "exit1":
 		os.Exit(1)
+	case "exit78":
+		if marker := os.Getenv("CHILD_WRITE_MARKER"); marker != "" {
+			_ = WriteFailureMarker(marker, os.Getenv("CHILD_MARKER_MSG"))
+		}
+		os.Exit(78)
 	case "crash-after-100ms":
 		time.Sleep(100 * time.Millisecond)
 		os.Exit(2)
@@ -647,5 +652,124 @@ func TestRun_MissingOrUnwritableTerminationLogDoesNotFail(t *testing.T) {
 		if !errors.Is(err, ErrBurstExceeded) {
 			t.Fatalf("path=%q: want ErrBurstExceeded, got %v", path, err)
 		}
+	}
+}
+
+func TestRun_NoRetryExitCodeStopsImmediatelyAndPreservesWorkerMarker(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, "state", "egress.failed")
+	termLog := filepath.Join(dir, "termination-log")
+	if err := WriteFailureMarker(markerPath, "stale marker from previous container"); err != nil {
+		t.Fatalf("seed stale marker: %v", err)
+	}
+
+	spec.Cmd, spec.Args, spec.Env = childCmd(
+		"exit78",
+		"CHILD_WRITE_MARKER="+markerPath,
+		"CHILD_MARKER_MSG=failed to load initial egress policy: invalid target",
+	)
+	spec.NoRetryExitCodes = []int{78}
+	spec.FailureMarker = markerPath
+	spec.TerminationLog = termLog
+
+	err := Run(context.Background(), spec)
+	if !errors.Is(err, ErrNoRetryExit) {
+		t.Fatalf("want ErrNoRetryExit, got %v", err)
+	}
+	var nre *NoRetryExitError
+	if !errors.As(err, &nre) || nre.ExitCode != 78 {
+		t.Fatalf("want NoRetryExitError{78}, got %#v", err)
+	}
+
+	events := parseEvents(t, &buf)
+	if got := len(filterEvents(events, EventStart)); got != 1 {
+		t.Fatalf("expected exactly 1 launch attempt, got %d", got)
+	}
+	if got := len(filterEvents(events, EventBackoff)); got != 0 {
+		t.Fatalf("expected 0 backoff sleeps, got %d", got)
+	}
+	noRetry := filterEvents(events, EventNoRetryExit)
+	if len(noRetry) != 1 || noRetry[0].ExitCode == nil || *noRetry[0].ExitCode != 78 {
+		t.Fatalf("expected 1 no_retry_exit event with code 78, got %+v", noRetry)
+	}
+
+	data, readErr := os.ReadFile(markerPath)
+	if readErr != nil {
+		t.Fatalf("read failure marker: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(data)); got != "failed to load initial egress policy: invalid target" {
+		t.Fatalf("marker content = %q, want worker message preserved", got)
+	}
+	if got := logger.ReadTerminationLog(termLog); !strings.Contains(got, "non-retryable code 78") {
+		t.Fatalf("termination log = %q, want fallback summary when worker did not write termination log", got)
+	}
+}
+
+func TestRun_NoRetryExitCodeWritesFallbackMarkerWhenWorkerDidNot(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	markerPath := filepath.Join(t.TempDir(), "state", "egress.failed")
+	if err := WriteFailureMarker(markerPath, "stale marker"); err != nil {
+		t.Fatalf("seed stale marker: %v", err)
+	}
+
+	spec.Cmd, spec.Args, spec.Env = childCmd("exit78")
+	spec.NoRetryExitCodes = []int{78}
+	spec.FailureMarker = markerPath
+
+	err := Run(context.Background(), spec)
+	if !errors.Is(err, ErrNoRetryExit) {
+		t.Fatalf("want ErrNoRetryExit, got %v", err)
+	}
+
+	data, readErr := os.ReadFile(markerPath)
+	if readErr != nil {
+		t.Fatalf("read failure marker: %v", readErr)
+	}
+	if got := strings.TrimSpace(string(data)); !strings.Contains(got, "non-retryable code 78") {
+		t.Fatalf("marker content = %q, want supervisor fallback reason", got)
+	}
+}
+
+func TestRun_BurstExitWritesFailureMarker(t *testing.T) {
+	var buf bytes.Buffer
+	spec := baseSpec(&buf, newFakeClock())
+	onBurst := true
+	spec.OnBurstExit = &onBurst
+	spec.BurstMax = 3
+	spec.BurstWindow = time.Minute
+	markerPath := filepath.Join(t.TempDir(), "state", "egress.failed")
+	spec.FailureMarker = markerPath
+	spec.Cmd, spec.Args, spec.Env = childCmd("exit1")
+
+	err := Run(context.Background(), spec)
+	if !errors.Is(err, ErrBurstExceeded) {
+		t.Fatalf("want ErrBurstExceeded, got %v", err)
+	}
+
+	data, readErr := os.ReadFile(markerPath)
+	if readErr != nil {
+		t.Fatalf("read failure marker: %v", readErr)
+	}
+	got := strings.TrimSpace(string(data))
+	if !strings.Contains(got, "crashloop budget exceeded") || !strings.Contains(got, "last exit code 1") {
+		t.Fatalf("unexpected burst marker content: %q", got)
+	}
+}
+
+func TestFailureMarker_RejectsSymlinkDirectoryEscape(t *testing.T) {
+	vol := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(vol, "state")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	markerPath := filepath.Join(vol, "state", "egress.failed")
+	if err := WriteFailureMarker(markerPath, "must not escape"); err == nil {
+		t.Fatal("expected symlink directory escape to fail")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "egress.failed")); !os.IsNotExist(err) {
+		t.Fatalf("marker leaked outside volume root: err=%v", err)
 	}
 }
