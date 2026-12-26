@@ -307,3 +307,16 @@ obj/
 # Test-only localhost certificate pair for the egress OSEP-0025 resolver stub
 # (fixtures/README.md documents regeneration; these certify nothing).
 !components/egress/tests/resolver/fixtures/*.pem
+cd ~/magisk-local
+docker compose up -d --build
+
+# 1. Crear sandbox
+SB_ID="$(curl -fsS -X POST http://127.0.0.1:8080/v1/sandboxes \
+  -H 'Content-Type: application/json' \
+  -d '{"profile":"default"}' | jq -r '.id')"
+
+# 2. Pausar
+curl -fsS -X POST "http://127.0.0.1:8080/v1/sandboxes/${SB_ID}/pause" | jq .
+
+# 3. Wake-on-access automático al golpear el endpoint
+curl -fsS "http://127.0.0.1:8080/proxy/${SB_ID}/ping" | jq .
