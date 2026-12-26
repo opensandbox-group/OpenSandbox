@@ -161,7 +161,10 @@ class PostgreSQLLifecycleHistoryRepository:
                             EXCLUDED.lifecycle_created_at, {t}.lifecycle_created_at
                         )
                     END,
-                    expires_at = COALESCE(EXCLUDED.expires_at, {t}.expires_at),
+                    -- This write carries the create-time deadline. A deadline
+                    -- already on the row came from a renewal or an end
+                    -- observation that landed first, and is newer.
+                    expires_at = COALESCE({t}.expires_at, EXCLUDED.expires_at),
                     cpu_limit = COALESCE(EXCLUDED.cpu_limit, {t}.cpu_limit),
                     memory_limit = COALESCE(
                         EXCLUDED.memory_limit, {t}.memory_limit
@@ -222,6 +225,32 @@ class PostgreSQLLifecycleHistoryRepository:
                     last_seen_at = EXCLUDED.last_seen_at
                 """,
                 (sandbox_id, json.dumps(metadata), now, now),
+            )
+
+    def update_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+        """Record a renewed deadline on an open row (OSEP-0029 R10).
+
+        Inserts the row when the create write has not landed yet, like
+        ``update_metadata``. A row that already ended keeps its last deadline.
+        """
+        now = datetime.now(timezone.utc)
+        t = _HISTORY_TABLE
+        with self._pool.connection() as conn:
+            conn.execute(
+                f"""
+                INSERT INTO {t} (sandbox_id, expires_at, source, first_recorded_at, last_seen_at)
+                VALUES (%s, %s, 'server-lifecycle', %s, %s)
+                ON CONFLICT (sandbox_id) DO UPDATE SET
+                    expires_at = CASE
+                        WHEN {t}.deleted_at IS NOT NULL
+                            OR {t}.ended_at IS NOT NULL
+                            OR {t}.state IN ('Terminated', 'Failed')
+                        THEN {t}.expires_at
+                        ELSE EXCLUDED.expires_at
+                    END,
+                    last_seen_at = EXCLUDED.last_seen_at
+                """,
+                (sandbox_id, expires_at, now, now),
             )
 
     def mark_deleted(

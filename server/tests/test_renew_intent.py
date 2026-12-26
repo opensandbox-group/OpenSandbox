@@ -95,3 +95,41 @@ def test_parse_namespace_absent_or_invalid(namespace_json):
 )
 def test_stale_gate(observed_at, expect_stale):
     assert RenewIntentConsumer._is_stale(observed_at) is expect_stale
+
+
+def test_access_renew_records_new_deadline_in_lifecycle_history(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    from opensandbox_server.api.schema import RenewSandboxExpirationResponse
+    from opensandbox_server.integrations.renew_intent.controller import AccessRenewController
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    new_deadline = datetime.now(timezone.utc) + timedelta(minutes=30)
+    written: list[tuple[str, datetime]] = []
+
+    class Sandboxes:
+        def get_sandbox(self, sandbox_id):
+            return SimpleNamespace(
+                status=SimpleNamespace(state="Running"),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=1),
+            )
+
+        def renew_expiration(self, sandbox_id, request, extend_only=False):
+            return RenewSandboxExpirationResponse(expiresAt=new_deadline)
+
+    class Extensions:
+        def get_access_renew_extend_seconds(self, sandbox_id):
+            return 1800
+
+    class Repo:
+        def update_expiration(self, sandbox_id, expires_at):
+            written.append((sandbox_id, expires_at))
+
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    controller = AccessRenewController(Sandboxes(), Extensions())
+    assert controller._try_renew_sync("sbx-renew", source="proxy") is True
+    history_module.drain_lifecycle_history_renewals()
+    assert written == [("sbx-renew", new_deadline)]

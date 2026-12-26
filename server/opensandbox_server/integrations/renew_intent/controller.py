@@ -34,6 +34,7 @@ from opensandbox_server.integrations.renew_intent.logutil import (
     RENEW_SOURCE_REDIS_QUEUE,
     renew_bundle,
 )
+from opensandbox_server.services.lifecycle_history import renew_with_lifecycle_history
 from opensandbox_server.tenants.context import reset_resolved_sandbox_ns, set_observed_namespace
 
 if TYPE_CHECKING:
@@ -123,7 +124,10 @@ class AccessRenewController:
                 expires_at=datetime.now(timezone.utc) + timedelta(seconds=extend)
             )
             try:
-                result = self._sandbox_service.renew_expiration(sandbox_id, req, extend_only=True)
+                result = renew_with_lifecycle_history(
+                    sandbox_id,
+                    lambda: self._sandbox_service.renew_expiration(sandbox_id, req, extend_only=True),
+                )
             except HTTPException as exc:
                 self._log_http_renew_failure(
                     sandbox_id, source, "renew_expiration_rejected", exc

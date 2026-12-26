@@ -184,3 +184,76 @@ def test_renew_expiration_returns_409_for_manual_cleanup_sandbox(
         "code": "DOCKER::INVALID_EXPIRATION",
         "message": "Sandbox sbx-manual does not have automatic expiration enabled.",
     }
+
+
+def test_renew_expiration_records_new_deadline_in_lifecycle_history(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    target = datetime.now(timezone.utc) + timedelta(hours=3)
+    written: list[tuple[str, datetime]] = []
+
+    class StubService:
+        @staticmethod
+        def renew_expiration(sandbox_id: str, request) -> RenewSandboxExpirationResponse:
+            return RenewSandboxExpirationResponse(expiresAt=target)
+
+    class Repo:
+        def update_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+            written.append((sandbox_id, expires_at))
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    response = client.post(
+        "/v1/sandboxes/sbx-001/renew-expiration",
+        headers=auth_headers,
+        json={"expiresAt": target.isoformat()},
+    )
+
+    assert response.status_code == 200
+    history_module.drain_lifecycle_history_renewals()
+    assert written == [("sbx-001", target)]
+
+
+def test_renew_expiration_does_not_wait_for_the_history_write(monkeypatch) -> None:
+    """OSEP-0029 Goal 4: a slow or unreachable PostgreSQL must not delay the response."""
+    import threading
+
+    from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    target = datetime.now(timezone.utc) + timedelta(hours=3)
+    written: list[tuple[str, datetime]] = []
+    release = threading.Event()
+
+    class StubService:
+        @staticmethod
+        def renew_expiration(sandbox_id: str, request) -> RenewSandboxExpirationResponse:
+            return RenewSandboxExpirationResponse(expiresAt=target)
+
+    class Repo:
+        def update_expiration(self, sandbox_id: str, expires_at: datetime) -> None:
+            assert release.wait(timeout=10)
+            written.append((sandbox_id, expires_at))
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    try:
+        result = lifecycle.renew_sandbox_expiration(
+            "sbx-001",
+            RenewSandboxExpirationRequest(expiresAt=target),
+            x_request_id=None,
+        )
+        assert result.expires_at == target
+        assert written == []
+    finally:
+        release.set()
+        history_module.drain_lifecycle_history_renewals()
+    assert written == [("sbx-001", target)]

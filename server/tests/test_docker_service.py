@@ -7996,3 +7996,69 @@ def test_delete_preserves_dependencies_until_application_removal(tmp_path, faile
         assert operations == ["kill app", "remove app", "stop sidecar", "remove sidecar"]
         sidecar.stop.assert_called_once_with(timeout=9)
         assert service._metadata_store.get_expiration(sandbox_id) is None
+
+
+def test_expire_records_lifecycle_history_end_with_observed_sandbox(monkeypatch):
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    service = DockerSandboxService(config=_app_config())
+    container = MagicMock()
+    container.attrs = {"State": {"Running": True}, "Config": {"Labels": {}}}
+    created = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
+    observed = MagicMock(
+        created_at=created,
+        expires_at=created + timedelta(hours=1),
+        metadata={"team": "a"},
+        image=MagicMock(uri="img:1"),
+        status=MagicMock(state="Running"),
+    )
+    ended: list[dict] = []
+
+    class Repo:
+        def mark_deleted(self, sandbox_id, **fields):
+            ended.append({"sandbox_id": sandbox_id, **fields})
+
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_container_to_sandbox", return_value=observed),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+    ):
+        service._expire_sandbox("sbx-ttl")
+
+    container.remove.assert_called_once_with(force=True)
+    assert len(ended) == 1
+    assert ended[0]["sandbox_id"] == "sbx-ttl"
+    assert ended[0]["final_state"] == "Running"
+    assert ended[0]["lifecycle_created_at"] == created
+    assert ended[0]["expires_at"] == created + timedelta(hours=1)
+    assert ended[0]["image_uri"] == "img:1"
+
+
+def test_expire_records_no_lifecycle_history_end_when_removal_fails(monkeypatch):
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    service = DockerSandboxService(config=_app_config())
+    container = MagicMock()
+    container.attrs = {"State": {"Running": False}, "Config": {"Labels": {}}}
+    container.remove.side_effect = DockerException("busy")
+    ended: list[str] = []
+
+    class Repo:
+        def mark_deleted(self, sandbox_id, **fields):
+            ended.append(sandbox_id)
+
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_container_to_sandbox", return_value=None),
+        patch.object(service, "_schedule_expiration"),
+    ):
+        service._expire_sandbox("sbx-busy")
+
+    assert ended == []
