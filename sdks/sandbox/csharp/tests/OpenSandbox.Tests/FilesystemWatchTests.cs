@@ -290,6 +290,46 @@ public class FilesystemWatchTests
         handler.Requests.Should().Be(2);
     }
 
+    [Fact]
+    public async Task WatchAsync_ShouldJoinMultilineDataEvents()
+    {
+        var body =
+            "data: {\"type\":\"init\",\n" +
+            ": keep-alive\n" +
+            "data: \"path\":\"/w\",\"timestamp\":1}\n\n" +
+            "data: {\"path\":\"/w/contains } and ] and \\\"}\\\"\",\n" +
+            "data: \"type\":\"create\",\"is_dir\":false,\"timestamp\":2}\n\n" +
+            "data: {\"type\":\"remove\",\n" +
+            "data: \"path\":\"/w\",\"timestamp\":3}\n\n";
+        var handler = new StreamHandler(body);
+
+        var events = await CollectAsync(CreateFiles(handler).WatchAsync("/w"));
+
+        events.Select(e => (e.Type, e.Path, e.Timestamp)).Should().Equal(
+            ("init", "/w", 1L),
+            ("create", "/w/contains } and ] and \"}\"", 2L),
+            ("remove", "/w", 3L));
+    }
+
+    [Fact]
+    public async Task WatchAsync_ShouldThrowInterruptedImmediatelyForMalformedClosedEventWithoutBlankLine()
+    {
+        var wire =
+            "data: {\"type\":\"init\",\"path\":\"/w\",\"timestamp\":1}\n\n" +
+            "data: {\"type\":]}\n";
+        var body = new HangingStream(Encoding.UTF8.GetBytes(wire));
+        var handler = new StreamHandler(new StreamContent(body));
+        var events = new List<FilesystemEvent>();
+
+        var act = () => CollectAsync(CreateFiles(handler).WatchAsync("/w"), events);
+
+        var error = (await act.Should().ThrowAsync<SandboxException>().WaitAsync(TimeSpan.FromSeconds(2))).Which;
+        error.Error.Code.Should().Be(SandboxErrorCodes.FilesystemWatchInterrupted);
+        error.InnerException.Should().BeAssignableTo<JsonException>();
+        events.Select(e => e.Type).Should().Equal("init");
+        body.Disposed.Should().BeTrue();
+    }
+
     private static ISandboxFiles CreateFiles(StreamHandler handler)
     {
         var client = new HttpClient(handler);

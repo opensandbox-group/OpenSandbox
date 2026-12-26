@@ -261,11 +261,80 @@ data: {""type"":""stdout"",""text"":""line3""}
         events[1].ExecutionTime.Should().Be(42);
     }
 
+    [Theory]
+    [InlineData("data: {\"type\":]}")]
+    [InlineData("data: {\"a\":1} {")]
+    [InlineData("data: keepalive")]
+    public async Task ParseJsonEventStreamAsync_MalformedOrNonObjectDataLineWithoutBlankLine_DeliversLaterEventsImmediately(
+        string badLine)
+    {
+        var wire = $"{badLine}\ndata: {{\"type\":\"stdout\",\"text\":\"live\"}}\n";
+        var stream = new OpenTailStream(Encoding.UTF8.GetBytes(wire));
+        using var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(stream)
+        };
+
+        ServerStreamEvent? first = null;
+        await using var enumerator = SseParser.ParseJsonEventStreamAsync<ServerStreamEvent>(response).GetAsyncEnumerator();
+        var moveNext = enumerator.MoveNextAsync().AsTask();
+        var completed = await Task.WhenAny(moveNext, Task.Delay(TimeSpan.FromSeconds(1)));
+
+        completed.Should().Be(moveNext, "later live events must not stay buffered behind a malformed closed data line");
+        (await moveNext).Should().BeTrue();
+        first = enumerator.Current;
+        first.Type.Should().Be("stdout");
+        first.Text.Should().Be("live");
+    }
+
+    [Fact]
+    public async Task ParseJsonEventStreamAsync_MalformedClosedObject_DoesNotPoisonSubsequentMultilineEventWithStringBraces()
+    {
+        var sseContent =
+            "data: {\"type\":]}\n" +
+            "data: {\"text\":\"contains } and ] and \\\"}\\\" inside string\",\n" +
+            "data: \"type\":\"stdout\"}\n\n" +
+            "data: {\"type\":\"execution_complete\",\"execution_time\":7}\n";
+        var response = CreateMockResponse(HttpStatusCode.OK, sseContent);
+
+        var events = new List<ServerStreamEvent>();
+        await foreach (var ev in SseParser.ParseJsonEventStreamAsync<ServerStreamEvent>(response))
+        {
+            events.Add(ev);
+        }
+
+        events.Should().HaveCount(2);
+        events[0].Type.Should().Be("stdout");
+        events[0].Text.Should().Be("contains } and ] and \"}\" inside string");
+        events[1].Type.Should().Be("execution_complete");
+        events[1].ExecutionTime.Should().Be(7);
+    }
+
     private static HttpResponseMessage CreateMockResponse(HttpStatusCode statusCode, string content)
     {
         return new HttpResponseMessage(statusCode)
         {
             Content = new StringContent(content, Encoding.UTF8, "text/event-stream")
         };
+    }
+
+    private sealed class OpenTailStream(byte[] initialData) : MemoryStream(initialData)
+    {
+        private readonly TaskCompletionSource<int> _never = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await base.ReadAsync(buffer, cancellationToken);
+            return read > 0 ? read : await _never.Task.WaitAsync(cancellationToken);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        protected override void Dispose(bool disposing)
+        {
+            _never.TrySetCanceled();
+            base.Dispose(disposing);
+        }
     }
 }
