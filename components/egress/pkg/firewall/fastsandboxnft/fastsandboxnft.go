@@ -273,7 +273,8 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 			a.quarantined[subj] = ip.Unmap()
 		}
 	}
-	if a.opts.DropTelemetry != nil {
+	dropEnabled := a.opts.DropTelemetry.Enabled()
+	if dropEnabled {
 		a.run = func(ctx context.Context, script string) ([]byte, error) {
 			return a.opts.DropTelemetry.Wrap(droptelemetry.Runner(r), dropReasons(script))(ctx, script)
 		}
@@ -282,7 +283,7 @@ func NewApplier(r Runner, opts ...Options) *Applier {
 		// Dynamic set element updates preserve counters and skip DropTelemetry
 		// rewriting; policy rule swaps only bypass DropTelemetry when disabled.
 		a.runElemCompiled = defaultCompiledNetlinkRunner
-		if !a.opts.DropTelemetry.Enabled() {
+		if !dropEnabled {
 			a.runPolicyCompiled = defaultCompiledNetlinkRunner
 		}
 	}

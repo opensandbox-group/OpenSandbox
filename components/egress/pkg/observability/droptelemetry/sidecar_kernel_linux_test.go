@@ -98,7 +98,7 @@ func TestDropTelemetrySidecarDataPlaneKernel(t *testing.T) {
 	cfg.Mode = droptelemetry.Sample
 	cfg.Poll = time.Hour
 	rt := droptelemetry.New(cfg, nftables.TableName)
-	requireNFLOG(t, ctx, cfg, rt, func(droptelemetry.Packet) {})
+	requireNFLOG(t, ctx, true, rt, func(droptelemetry.Packet) {})
 	pol, err := policy.ParsePolicy(`{"defaultAction":"allow","egress":[{"action":"deny","target":"198.18.0.2","ports":[15431]},{"action":"deny","target":"198.18.0.3"}]}`)
 	require.NoError(t, err)
 	require.NoError(t, nftables.NewManagerWithOptions(nftables.Options{DropTelemetry: rt}).ApplyStatic(ctx, pol))

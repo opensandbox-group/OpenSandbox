@@ -53,7 +53,7 @@ WORKFLOW = (
 )
 
 
-DROP_TESTS = ["TestDropTelemetryKernel", "TestDropTelemetryRulesetKernel", "TestDropTelemetrySidecarDataPlaneKernel", "TestDropTelemetryBindCloseKernel"]
+DROP_TESTS = ["TestDropTelemetryKernel", "TestDropTelemetrySamplingOnlyKernel", "TestDropTelemetryRulesetKernel", "TestDropTelemetrySidecarDataPlaneKernel", "TestDropTelemetryBindCloseKernel"]
 DROP_HEADING = "      - name: Run privileged drop telemetry regressions"
 
 

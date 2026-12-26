@@ -68,12 +68,17 @@ func runKernelNft(ctx context.Context, script string) ([]byte, error) {
 	cmd.Stdin = strings.NewReader(script)
 	return cmd.CombinedOutput()
 }
-func requireNFLOG(t *testing.T, ctx context.Context, cfg droptelemetry.Config, rt *droptelemetry.Runtime, onPacket func(droptelemetry.Packet)) func() {
+func requireNFLOG(t *testing.T, ctx context.Context, counters bool, rt *droptelemetry.Runtime, onPacket func(droptelemetry.Packet)) func() {
 	t.Helper()
 	var bindErr, probeErr error
+	var rejectedCounter bool
 	closeNF := rt.Start(ctx, func(ctx context.Context, s string) ([]byte, error) {
+		if !counters && strings.Contains(s, "counter") {
+			rejectedCounter = true
+			return nil, errors.New("nft_counter unavailable")
+		}
 		out, e := fastsandboxnft.DefaultRunner(ctx, s)
-		probeErr = e
+		probeErr = errors.Join(probeErr, e)
 		return out, e
 	}, func(ctx context.Context, c droptelemetry.Config, packet func(droptelemetry.Packet), failure func(error)) (func(), error) {
 		closeNF, e := droptelemetry.Bind(ctx, c, packet, failure)
@@ -89,9 +94,22 @@ func requireNFLOG(t *testing.T, ctx context.Context, cfg droptelemetry.Config, r
 		require.NoError(t, bindErr)
 	}
 	require.NoError(t, probeErr)
+	if !counters {
+		require.True(t, rejectedCounter)
+	}
 	return closeNF
 }
+
 func TestDropTelemetryKernel(t *testing.T) {
+	testDropTelemetryKernel(t, true)
+}
+
+func TestDropTelemetrySamplingOnlyKernel(t *testing.T) {
+	testDropTelemetryKernel(t, false)
+}
+
+func testDropTelemetryKernel(t *testing.T, counters bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 	if !privateDropNetNS(t, ctx) {
@@ -106,7 +124,7 @@ func TestDropTelemetryKernel(t *testing.T) {
 	cfg.Poll = time.Hour
 	rt := droptelemetry.New(cfg, "drop_test")
 	samples := make(chan droptelemetry.Packet, 64)
-	requireNFLOG(t, ctx, cfg, rt, func(p droptelemetry.Packet) {
+	requireNFLOG(t, ctx, counters, rt, func(p droptelemetry.Packet) {
 		select {
 		case samples <- p:
 		default:
@@ -173,6 +191,13 @@ collect:
 		accepted.Close()
 	}
 	require.Error(t, err)
+	if !counters {
+		installed, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", "drop_test").CombinedOutput()
+		require.NoError(t, err, "%s", installed)
+		require.NotContains(t, string(installed), "counter")
+		t.Logf("samples=%v; over-limit TCP/UDP delivery blocked without counters", seen)
+		return
+	}
 	data, err := exec.CommandContext(ctx, "nft", "-j", "list", "counters", "table", "inet", "drop_test").CombinedOutput()
 	require.NoError(t, err, "%s", data)
 	counts, err := droptelemetry.ParseCounters(data)
@@ -192,7 +217,7 @@ func TestDropTelemetryRulesetKernel(t *testing.T) {
 	cfg.Mode = droptelemetry.Sample
 	cfg.Poll = time.Hour
 	probe := droptelemetry.New(cfg, "unused")
-	requireNFLOG(t, ctx, cfg, probe, func(droptelemetry.Packet) {})
+	requireNFLOG(t, ctx, true, probe, func(droptelemetry.Packet) {})
 	pol, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"deny","target":"192.0.2.8","ports":[22]},{"action":"deny","target":"2001:db8::/64"}]}`)
 	require.NoError(t, err)
 	side := nftables.NewManagerWithOptions(nftables.Options{BlockDoT: true, BlockDoH443: true, DropTelemetry: droptelemetry.New(cfg, "opensandbox")})

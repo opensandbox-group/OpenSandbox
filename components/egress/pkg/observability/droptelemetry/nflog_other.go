@@ -21,6 +21,10 @@ import (
 	"fmt"
 )
 
+func isTransientReceiveError(error) bool {
+	return false
+}
+
 func Bind(context.Context, Config, func(Packet), func(error)) (func(), error) {
 	return nil, fmt.Errorf("NFLOG requires Linux")
 }

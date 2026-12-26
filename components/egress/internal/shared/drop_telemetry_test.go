@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,21 +114,32 @@ func TestDropAuditSubjectResolution(t *testing.T) {
 	require.NotContains(t, capture.fields, "subject_id")
 }
 
-func TestDropReceiveErrorGauge(t *testing.T) {
+func TestDropSamplesAndReceiveErrorWithoutCounters(t *testing.T) {
 	export := captureDropMetrics(t)
-	t.Cleanup(func() { telemetry.SetDropSampler(false, "disabled") })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	cfg := droptelemetry.DefaultConfig()
-	cfg.Mode = droptelemetry.Sample
-	cfg.Poll = time.Hour
-	rt := droptelemetry.New(cfg, "unused")
+	prior := log.Logger
+	capture := &dropAuditCapture{Logger: prior, fields: map[string]any{}}
+	log.Logger = capture
+	t.Cleanup(func() { log.Logger = prior })
+	t.Setenv(droptelemetry.EnvMode, "sample")
+	ctx := t.Context()
+	var emit func(droptelemetry.Packet)
 	var receiveError func(error)
-	stop := rt.Start(ctx, func(context.Context, string) ([]byte, error) { return nil, nil }, func(_ context.Context, _ droptelemetry.Config, _ func(droptelemetry.Packet), failure func(error)) (func(), error) {
-		receiveError = failure
+	_, stop, err := StartDropTelemetryWith(ctx, "unused", func(_ context.Context, script string) ([]byte, error) {
+		if strings.Contains(script, "counter") {
+			return nil, errors.New("no nft_counter")
+		}
+		return nil, nil
+	}, func(_ context.Context, _ droptelemetry.Config, packet func(droptelemetry.Packet), failure func(error)) (func(), error) {
+		emit, receiveError = packet, failure
 		return func() {}, nil
-	}, func(droptelemetry.Packet) {})
+	}, func(p droptelemetry.Packet) { auditBlockedPacket(p, nil) })
+	require.NoError(t, err)
 	defer stop()
+	require.NotNil(t, emit)
+	emit(droptelemetry.Packet{Reason: droptelemetry.DenySet, DstIP: netip.MustParseAddr("192.0.2.1"), Proto: "udp"})
+	require.Equal(t, 1, capture.events)
+	require.Equal(t, "egress.blocked_ip", capture.fields["opensandbox.event"])
+	require.Equal(t, "deny_set", capture.fields["reason"])
 	require.NotNil(t, receiveError)
 	receiveError(errors.New("injected receive failure"))
 	flushCtx, flushCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -141,10 +153,18 @@ func TestDropReceiveErrorGauge(t *testing.T) {
 	}
 	var request collectormetrics.ExportMetricsServiceRequest
 	require.NoError(t, proto.Unmarshal(body, &request))
-	found := false
+	found, sampled := false, false
 	for _, resource := range request.ResourceMetrics {
 		for _, scope := range resource.ScopeMetrics {
 			for _, m := range scope.Metrics {
+				if m.Name == "egress.blocked.samples" {
+					points := m.GetSum().DataPoints
+					require.Len(t, points, 1)
+					require.EqualValues(t, 1, points[0].GetAsInt())
+					require.Equal(t, "reason", points[0].Attributes[0].Key)
+					require.Equal(t, "deny_set", points[0].Attributes[0].Value.GetStringValue())
+					sampled = true
+				}
 				if m.Name != "egress.drop_telemetry.sampler_up" {
 					continue
 				}
@@ -159,6 +179,7 @@ func TestDropReceiveErrorGauge(t *testing.T) {
 		}
 	}
 	require.True(t, found)
+	require.True(t, sampled)
 }
 
 func TestStartDropTelemetry(t *testing.T) {

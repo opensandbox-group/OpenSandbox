@@ -27,9 +27,12 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/florianl/go-nflog/v2"
 )
+
+func isTransientReceiveError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS)
+}
 
 func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(error)) (func(), error) {
 	nf, err := nflog.Open(&nflog.Config{Group: c.Group, Copymode: nflog.CopyPacket, Bufsize: 128, QThresh: 1, Timeout: 10})
@@ -43,7 +46,6 @@ func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(err
 	err = nf.RegisterWithErrorFunc(receiveCtx, func(a nflog.Attribute) int {
 		signalStopped()
 		if receiveCtx.Err() != nil {
-			telemetry.SetDropSampler(false, "disabled")
 			return 1
 		}
 		if a.Payload == nil || a.Prefix == nil || !strings.HasPrefix(*a.Prefix, "osb:") {
@@ -60,18 +62,13 @@ func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(err
 		return 0
 	}, func(e error) int {
 		signalStopped()
-		if receiveCtx.Err() != nil || errors.Is(e, net.ErrClosed) || errors.Is(e, os.ErrClosed) || errors.Is(e, syscall.EBADF) {
-			cause := "receive"
-			if receiveCtx.Err() != nil {
-				cause = "disabled"
-			}
-			telemetry.SetDropSampler(false, cause)
-			cancel()
+		if receiveCtx.Err() != nil {
 			return 1
 		}
 		onError(e)
 		var netErr net.Error
-		if errors.Is(e, os.ErrDeadlineExceeded) || errors.As(e, &netErr) && netErr.Timeout() {
+		if errors.Is(e, net.ErrClosed) || errors.Is(e, os.ErrClosed) || errors.Is(e, syscall.EBADF) ||
+			errors.Is(e, os.ErrDeadlineExceeded) || errors.As(e, &netErr) && netErr.Timeout() {
 			cancel()
 			return 1
 		}
@@ -86,7 +83,6 @@ func Bind(ctx context.Context, c Config, onPacket func(Packet), onError func(err
 	return func() {
 		once.Do(func() {
 			cancel()
-			telemetry.SetDropSampler(false, "disabled")
 			timer := time.NewTimer(time.Second)
 			defer timer.Stop()
 			// Callbacks follow go-nflog's background WaitGroup.Add, ordering it before Close's Wait.

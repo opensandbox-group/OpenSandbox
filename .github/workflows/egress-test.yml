@@ -142,6 +142,7 @@ jobs:
           sudo modprobe nfnetlink_log || true
           bash scripts/ci-nft-go-test.sh ./pkg/observability/droptelemetry \
             TestDropTelemetryKernel \
+            TestDropTelemetrySamplingOnlyKernel \
             TestDropTelemetryRulesetKernel \
             TestDropTelemetrySidecarDataPlaneKernel \
             TestDropTelemetryBindCloseKernel
