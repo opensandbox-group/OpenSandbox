@@ -47,6 +47,9 @@ func newTestAllocator(ctrl *gomock.Controller) (Allocator, *MockallocationStore,
 func TestSchedule(t *testing.T) {
 	replica1 := int32(1)
 	replica2 := int32(2)
+	replica4 := int32(4)
+	minAvailable2 := int32(2)
+	minAvailable4 := int32(4)
 
 	tests := []struct {
 		name          string
@@ -258,6 +261,94 @@ func TestSchedule(t *testing.T) {
 				ToAllocate:    map[string][]string{},
 				ToRelease:     map[string][]string{"sbx-orphan": {"pod1", "pod2"}},
 				PodSupplement: 0,
+			},
+		},
+		{
+			name: "gang allocation deferred - other sandbox uses available pods",
+			spec: &allocSpec{
+				Pods: []*corev1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod2"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+				},
+				Pool: &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1"}},
+				Sandboxes: []*sandboxv1alpha1.BatchSandbox{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "sbx1"},
+						Spec: sandboxv1alpha1.BatchSandboxSpec{
+							Replicas:         &replica4,
+							AllocationPolicy: &sandboxv1alpha1.BatchSandboxAllocationPolicy{MinAvailable: &minAvailable4},
+						},
+					},
+					{ObjectMeta: metav1.ObjectMeta{Name: "sbx2"}, Spec: sandboxv1alpha1.BatchSandboxSpec{Replicas: &replica2}},
+				},
+			},
+			poolAlloc:     &poolAllocation{PodAllocation: map[string]string{}},
+			sandboxAllocs: map[string]*sandboxAllocation{"sbx1": {Pods: []string{}}, "sbx2": {Pods: []string{}}},
+			releases:      map[string]*allocationRelease{"sbx1": {Pods: []string{}}, "sbx2": {Pods: []string{}}},
+			released:      map[string]*allocationReleased{"sbx1": {Pods: []string{}}, "sbx2": {Pods: []string{}}},
+			wantAction: &algorithm.AllocAction{
+				ToAllocate:    map[string][]string{"sbx2": {"pod1", "pod2"}},
+				ToRelease:     map[string][]string{},
+				PodSupplement: 4,
+			},
+		},
+		{
+			name: "gang allocation starts when enough pods are available",
+			spec: &allocSpec{
+				Pods: []*corev1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod2"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod3"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod4"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+				},
+				Pool: &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1"}},
+				Sandboxes: []*sandboxv1alpha1.BatchSandbox{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "sbx1"},
+						Spec: sandboxv1alpha1.BatchSandboxSpec{
+							Replicas:         &replica4,
+							AllocationPolicy: &sandboxv1alpha1.BatchSandboxAllocationPolicy{MinAvailable: &minAvailable4},
+						},
+					},
+				},
+			},
+			poolAlloc:     &poolAllocation{PodAllocation: map[string]string{}},
+			sandboxAllocs: map[string]*sandboxAllocation{"sbx1": {Pods: []string{}}},
+			releases:      map[string]*allocationRelease{"sbx1": {Pods: []string{}}},
+			released:      map[string]*allocationReleased{"sbx1": {Pods: []string{}}},
+			wantAction: &algorithm.AllocAction{
+				ToAllocate:    map[string][]string{"sbx1": {"pod1", "pod2", "pod3", "pod4"}},
+				ToRelease:     map[string][]string{},
+				PodSupplement: 0,
+			},
+		},
+		{
+			name: "gang allocation starts with partial pods once minAvailable is met",
+			spec: &allocSpec{
+				Pods: []*corev1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod1"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod2"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod3"}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}},
+				},
+				Pool: &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool1"}},
+				Sandboxes: []*sandboxv1alpha1.BatchSandbox{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "sbx1"},
+						Spec: sandboxv1alpha1.BatchSandboxSpec{
+							Replicas:         &replica4,
+							AllocationPolicy: &sandboxv1alpha1.BatchSandboxAllocationPolicy{MinAvailable: &minAvailable2},
+						},
+					},
+				},
+			},
+			poolAlloc:     &poolAllocation{PodAllocation: map[string]string{}},
+			sandboxAllocs: map[string]*sandboxAllocation{"sbx1": {Pods: []string{}}},
+			releases:      map[string]*allocationRelease{"sbx1": {Pods: []string{}}},
+			released:      map[string]*allocationReleased{"sbx1": {Pods: []string{}}},
+			wantAction: &algorithm.AllocAction{
+				ToAllocate:    map[string][]string{"sbx1": {"pod1", "pod2", "pod3"}},
+				ToRelease:     map[string][]string{},
+				PodSupplement: 1,
 			},
 		},
 	}
