@@ -117,10 +117,17 @@ func checkProcessWaitSupport(
 	}
 
 	if initMode {
-		// The reaper also needs a consuming wait with different arguments.
+		// The reaper also needs consuming and non-consuming PID-targeted waits
+		// (the latter is used while deferred children are held unreaped).
 		if err := probeWait("waitid(P_PID) for init reaping", func() error {
 			var info unix.Siginfo
 			return waitid(unix.P_PID, os.Getpid(), &info, unix.WEXITED|unix.WNOHANG, nil)
+		}); err != nil {
+			return err
+		}
+		if err := probeWait("waitid(P_PID, WNOWAIT) for init reaping", func() error {
+			var info unix.Siginfo
+			return waitid(unix.P_PID, os.Getpid(), &info, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
 		}); err != nil {
 			return err
 		}

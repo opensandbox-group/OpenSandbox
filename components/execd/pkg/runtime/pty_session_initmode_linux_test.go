@@ -333,11 +333,15 @@ func TestPTYSession_InitMode_HeldShellDoesNotStallReapingOthers(t *testing.T) {
 		return held == 1
 	}, 2*time.Second, 10*time.Millisecond)
 
-	// 1. A regular managed child with preReap must still be observed and reaped.
-	preReapRan := make(chan struct{})
+	// 1. A regular managed child with preReap and beforeReap must still be observed and reaped.
+	var preReapCalls, beforeReapCalls atomic.Int32
 	managedCmd := exec.Command("sh", "-c", "exit 19")
 	managedCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	mp, err := launchManaged(managedCmd, withPreReap(func() { close(preReapRan) }))
+	mp, err := launchManaged(
+		managedCmd,
+		withPreReap(func() { preReapCalls.Add(1) }),
+		withBeforeReap(func() { beforeReapCalls.Add(1) }),
+	)
 	require.NoError(t, err)
 	managedPid := mp.pid()
 
@@ -350,11 +354,8 @@ func TestPTYSession_InitMode_HeldShellDoesNotStallReapingOthers(t *testing.T) {
 		t.Fatal("managed child stalled behind held PTY shell")
 	}
 	require.Equal(t, 19, mp.ExitCode())
-	select {
-	case <-preReapRan:
-	default:
-		t.Fatal("preReap hook did not run while PTY shell was held")
-	}
+	require.Equal(t, int32(1), preReapCalls.Load(), "preReap hook did not run exactly once while PTY shell was held")
+	require.Equal(t, int32(1), beforeReapCalls.Load(), "beforeReap hook did not run exactly once while PTY shell was held")
 	require.Eventually(t, func() bool { return processReaped(managedPid) }, 2*time.Second, 10*time.Millisecond)
 
 	// 2. An unowned direct child must be reaped via /proc orphan sweeping.
@@ -679,9 +680,10 @@ func TestReaperDrainOwnedWithHeldECHILD(t *testing.T) {
 		require.NoError(t, lostCmd.Start())
 		lostPid := lostCmd.Process.Pid
 
-		var preReapCalls atomic.Int32
+		var preReapCalls, beforeReapCalls atomic.Int32
 		lostMp := newManagedProcess(lostCmd)
 		withPreReap(func() { preReapCalls.Add(1) })(lostMp)
+		withBeforeReap(func() { beforeReapCalls.Add(1) })(lostMp)
 		lostMp.reaper = r
 		r.mu.Lock()
 		r.owned[lostPid] = lostMp
@@ -693,6 +695,7 @@ func TestReaperDrainOwnedWithHeldECHILD(t *testing.T) {
 		r.drain(false)
 
 		assert.Equal(t, int32(1), preReapCalls.Load(), "preReap should run once on ECHILD cleanup")
+		assert.Equal(t, int32(1), beforeReapCalls.Load(), "beforeReap should run once on ECHILD cleanup")
 		select {
 		case <-lostMp.done:
 		default:
@@ -769,8 +772,13 @@ func TestReaperConsumeHeldNotConsumedRetries(t *testing.T) {
 	cmd := exec.Command("sh", "-c", "while [ ! -f \"$1\" ]; do sleep 0.01; done; exit 31", "sh", gate)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var preReapCalls atomic.Int32
-	mp, err := launchManaged(cmd, withDeferredReap(), withPreReap(func() { preReapCalls.Add(1) }))
+	var preReapCalls, beforeReapCalls atomic.Int32
+	mp, err := launchManaged(
+		cmd,
+		withDeferredReap(),
+		withPreReap(func() { preReapCalls.Add(1) }),
+		withBeforeReap(func() { beforeReapCalls.Add(1) }),
+	)
 	require.NoError(t, err)
 	pid := mp.pid()
 	t.Cleanup(func() {
@@ -799,6 +807,7 @@ func TestReaperConsumeHeldNotConsumedRetries(t *testing.T) {
 	require.Error(t, mp.Wait())
 	assert.Equal(t, 31, mp.ExitCode())
 	assert.Equal(t, int32(1), preReapCalls.Load(), "preReap must run at most once across retry")
+	assert.Equal(t, int32(1), beforeReapCalls.Load(), "beforeReap must run at most once across retry")
 	assert.Eventually(t, func() bool { return processReaped(pid) }, 3*time.Second, 10*time.Millisecond)
 	assert.Eventually(t, func() bool {
 		o, h := reaperCounts(initReaper)
@@ -845,4 +854,101 @@ func TestReaperOrphanSweepThrottledWhileHeld(t *testing.T) {
 
 	r.reapHeld(heldMp)
 	assert.True(t, processReaped(heldPid))
+}
+
+func TestReaperRunPreReapHooksOnceAcrossPaths(t *testing.T) {
+	startZombie := func(t *testing.T, r *reaper, opts ...launchOption) (*managedProcess, int, syscall.WaitStatus) {
+		t.Helper()
+		cmd := exec.Command("sh", "-c", "exit 0")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		require.NoError(t, cmd.Start())
+		pid := cmd.Process.Pid
+		ws := waitUntilZombie(t, pid)
+		mp := newManagedProcess(cmd)
+		for _, opt := range opts {
+			opt(mp)
+		}
+		mp.reaper = r
+		r.mu.Lock()
+		r.owned[pid] = mp
+		r.mu.Unlock()
+		t.Cleanup(func() {
+			r.reapHeld(mp)
+			_, _, _ = waitidConsumeRetry(pid)
+		})
+		return mp, pid, ws
+	}
+
+	t.Run("drainOwned", func(t *testing.T) {
+		r := newReaper()
+		var preCalls, beforeCalls atomic.Int32
+		mp, pid, _ := startZombie(t, r,
+			withPreReap(func() { preCalls.Add(1) }),
+			withBeforeReap(func() { beforeCalls.Add(1) }),
+		)
+
+		r.drain(false)
+
+		assert.Equal(t, int32(1), preCalls.Load())
+		assert.Equal(t, int32(1), beforeCalls.Load())
+		assert.True(t, processReaped(pid))
+		r.mu.Lock()
+		mp.runPreReapHooks()
+		r.mu.Unlock()
+		assert.Equal(t, int32(1), preCalls.Load(), "preReap must be cleared after running")
+		assert.Equal(t, int32(1), beforeCalls.Load(), "beforeReap must be cleared after running")
+	})
+
+	t.Run("drainOwnedWithHeldLocked", func(t *testing.T) {
+		r := newReaper()
+		heldMp, heldPid, heldWS := startZombie(t, r, withDeferredReap())
+		r.mu.Lock()
+		r.holdLocked(heldPid, heldMp, heldWS)
+		r.mu.Unlock()
+
+		var preCalls, beforeCalls atomic.Int32
+		mp, pid, _ := startZombie(t, r,
+			withPreReap(func() { preCalls.Add(1) }),
+			withBeforeReap(func() { beforeCalls.Add(1) }),
+		)
+
+		r.drain(false)
+
+		assert.Equal(t, int32(1), preCalls.Load())
+		assert.Equal(t, int32(1), beforeCalls.Load())
+		assert.True(t, processReaped(pid))
+		r.mu.Lock()
+		mp.runPreReapHooks()
+		r.mu.Unlock()
+		assert.Equal(t, int32(1), preCalls.Load(), "preReap must be cleared after running")
+		assert.Equal(t, int32(1), beforeCalls.Load(), "beforeReap must be cleared after running")
+
+		r.reapHeld(heldMp)
+		assert.True(t, processReaped(heldPid))
+	})
+
+	t.Run("consumeHeldLocked", func(t *testing.T) {
+		r := newReaper()
+		var preCalls, beforeCalls atomic.Int32
+		heldMp, heldPid, _ := startZombie(t, r,
+			withDeferredReap(),
+			withPreReap(func() { preCalls.Add(1) }),
+			withBeforeReap(func() { beforeCalls.Add(1) }),
+		)
+
+		r.drain(false)
+		assert.Zero(t, preCalls.Load(), "preReap must not run while child is merely held")
+		assert.Zero(t, beforeCalls.Load(), "beforeReap must not run while child is merely held")
+		assert.False(t, processReaped(heldPid))
+
+		r.reapHeld(heldMp)
+		assert.Equal(t, int32(1), preCalls.Load())
+		assert.Equal(t, int32(1), beforeCalls.Load())
+		assert.True(t, processReaped(heldPid))
+		r.mu.Lock()
+		heldMp.runPreReapHooks()
+		r.mu.Unlock()
+		assert.Equal(t, int32(1), preCalls.Load(), "preReap must be cleared after running")
+		assert.Equal(t, int32(1), beforeCalls.Load(), "beforeReap must be cleared after running")
+	})
 }

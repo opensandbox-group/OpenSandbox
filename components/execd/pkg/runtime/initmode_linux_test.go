@@ -46,6 +46,7 @@ func TestCheckProcessWaitSupport(t *testing.T) {
 		{"init", true, []waitidCall{
 			{unix.P_ALL, 0, unix.WEXITED | unix.WNOWAIT | unix.WNOHANG},
 			{unix.P_PID, os.Getpid(), unix.WEXITED | unix.WNOHANG},
+			{unix.P_PID, os.Getpid(), unix.WEXITED | unix.WNOHANG | unix.WNOWAIT},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -93,6 +94,19 @@ func TestCheckProcessWaitSupportUnavailable(t *testing.T) {
 		err = checkProcessWaitSupport(true, waitid, unix.Wait4)
 		require.ErrorIs(t, err, cause)
 		require.ErrorContains(t, err, "execd requires waitid(P_PID) for init reaping")
+
+		waitid = func(idType, _ int, _ *unix.Siginfo, options int, _ *unix.Rusage) error {
+			if idType == unix.P_ALL {
+				return nil
+			}
+			if options&unix.WNOWAIT == 0 {
+				return unix.ECHILD
+			}
+			return cause
+		}
+		err = checkProcessWaitSupport(true, waitid, unix.Wait4)
+		require.ErrorIs(t, err, cause)
+		require.ErrorContains(t, err, "execd requires waitid(P_PID, WNOWAIT) for init reaping")
 
 		wait4 := func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error) {
 			return -1, cause
