@@ -50,6 +50,7 @@ const (
 const (
 	defaultDialTimeout      = 10 * time.Second
 	defaultHandshakeTimeout = 10 * time.Second
+	gatewayFallbackDelay    = 250 * time.Millisecond
 	maxConnectResponseBytes = 64 * 1024
 )
 
@@ -330,9 +331,8 @@ func (f *Forwarder) dialGatewayConn(ctx context.Context) (net.Conn, error) {
 	return tlsConn, nil
 }
 
-// dialResolvedAddrs tries each literal IP in order while apportioning the
-// remaining deadline across attempts so a single blackholed address cannot
-// consume the entire probe/dial budget before later addresses are tried.
+// dialResolvedAddrs dials only the authorized literal IPs, sharing the remaining
+// budget across candidates and staggering the two families when both are present.
 func dialResolvedAddrs(
 	ctx context.Context,
 	dialTimeout time.Duration,
@@ -340,34 +340,129 @@ func dialResolvedAddrs(
 	port int,
 	dial func(ctx context.Context, addr string) (net.Conn, error),
 ) (net.Conn, error) {
-	deadline := time.Now().Add(dialTimeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
 	portStr := strconv.Itoa(port)
-	var lastErr error
-	for i, ip := range ips {
+	attempt := func(ip netip.Addr, candidates int) (net.Conn, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		now := time.Now()
 		remaining := deadline.Sub(now)
 		if remaining <= 0 {
-			if lastErr == nil {
-				lastErr = context.DeadlineExceeded
-			}
-			break
+			return nil, context.DeadlineExceeded
 		}
-		attemptDeadline := deadline
-		if i < len(ips)-1 {
-			attemptDeadline = now.Add(remaining / time.Duration(len(ips)-i))
-		}
+		attemptDeadline := now.Add(remaining / time.Duration(candidates))
 		attemptCtx, cancel := context.WithDeadline(ctx, attemptDeadline)
+		defer cancel()
 		conn, err := dial(attemptCtx, net.JoinHostPort(ip.Unmap().String(), portStr))
-		cancel()
+		if err == nil {
+			err = attemptCtx.Err()
+			if err == nil && !time.Now().Before(attemptDeadline) {
+				err = context.DeadlineExceeded
+			}
+		}
+		if err != nil && conn != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+		return conn, err
+	}
+
+	if len(ips) == 0 {
+		return nil, errors.New("no gateway addresses to dial")
+	}
+	primaryIPv4 := ips[0].Unmap().Is4()
+	for i, ip := range ips[1:] {
+		if ip.Unmap().Is4() == primaryIPv4 {
+			continue
+		}
+		if i > 0 {
+			// Resolvers can share the snapshot across dials. Preserve it and the
+			// relative order of every candidate after the first two.
+			ordered := make([]netip.Addr, 0, len(ips))
+			ordered = append(ordered, ips[0], ip)
+			ordered = append(ordered, ips[1:i+1]...)
+			ips = append(ordered, ips[i+2:]...)
+		}
+		return dialStaggered(ctx, deadline, ips, attempt)
+	}
+
+	var lastErr error
+	for i, ip := range ips {
+		conn, err := attempt(ip, len(ips)-i)
 		if err == nil {
 			return conn, nil
 		}
 		lastErr = err
 		if ctx.Err() != nil {
 			break
+		}
+	}
+	return nil, lastErr
+}
+
+func dialStaggered(
+	ctx context.Context,
+	deadline time.Time,
+	ips []netip.Addr,
+	attempt func(netip.Addr, int) (net.Conn, error),
+) (net.Conn, error) {
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	results := make(chan result)
+	next, inFlight := 0, 0
+	start := func() {
+		ip, candidates := ips[next], len(ips)-next
+		next++
+		inFlight++
+		go func() {
+			conn, err := attempt(ip, candidates)
+			// The worker owns the connection until the scheduler receives it.
+			// Cancellation releases workers even after the winner is returned.
+			select {
+			case results <- result{conn, err}:
+			case <-ctx.Done():
+				if conn != nil {
+					_ = conn.Close()
+				}
+			}
+		}()
+	}
+	start()
+	timer := time.NewTimer(min(gatewayFallbackDelay, time.Until(deadline)/2))
+	defer timer.Stop()
+	fallback := timer.C
+	var lastErr error
+	for inFlight > 0 {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-fallback:
+			fallback = nil
+			start()
+		case done := <-results:
+			inFlight--
+			if done.err == nil {
+				if err := ctx.Err(); err != nil {
+					_ = done.conn.Close()
+					return nil, err
+				}
+				if !time.Now().Before(deadline) {
+					_ = done.conn.Close()
+					return nil, context.DeadlineExceeded
+				}
+				return done.conn, nil
+			}
+			lastErr = done.err
+			if next < len(ips) {
+				// A failure opens the next slot immediately, including before the stagger.
+				fallback = nil
+				start()
+			}
 		}
 	}
 	return nil, lastErr
