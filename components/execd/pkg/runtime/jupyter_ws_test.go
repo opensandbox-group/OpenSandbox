@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -463,6 +464,415 @@ func TestRunJupyterDeleteContextDuringExecutionClosesWebSocketWhenDone(t *testin
 	case <-wsClosed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("persistent websocket was not closed after execution completed for deleted context")
+	}
+}
+
+// Deleting the context shuts its kernel down in Jupyter, so the running
+// cell never replies. The execution must end with an error after the grace
+// period instead of keeping the POST /code stream open forever.
+func TestRunJupyterDeleteContextEndsExecutionWhenKernelNeverReplies(t *testing.T) {
+	prev := contextDeletedGrace
+	contextDeletedGrace = 200 * time.Millisecond
+	t.Cleanup(func() { contextDeletedGrace = prev })
+
+	inFlight := make(chan struct{})
+	wsClosed := make(chan struct{}, 1)
+	server, _ := newMockJupyterServer(t, func(conn *websocket.Conn, _ *http.Request, _ int) {
+		defer func() { wsClosed <- struct{}{} }()
+		var msg execute.Message
+		if err := conn.ReadJSON(&msg); err != nil {
+			return
+		}
+		if !writeJupyterMsg(t, conn, execute.MsgStatus, msg.Header, execute.StatusUpdate{ExecutionState: execute.StateBusy}) {
+			return
+		}
+		close(inFlight)
+		// The kernel is gone: keep the socket open, never reply.
+		_, _, _ = conn.ReadMessage()
+	})
+	defer server.Close()
+
+	ctrl := NewController(server.URL, "test-token")
+	sessionID, err := ctrl.CreateContext(context.Background(), &CreateContextRequest{Language: Python})
+	require.NoError(t, err)
+
+	execDone := make(chan error, 1)
+	var errName string
+	go func() {
+		execDone <- ctrl.Execute(&ExecuteCodeRequest{
+			Language: Python,
+			Context:  sessionID,
+			Code:     "import time; time.sleep(600)",
+			Hooks:    ExecuteResultHook{OnExecuteError: func(e *execute.ErrorOutput) { errName = e.EName }},
+		})
+	}()
+
+	<-inFlight
+	require.NoError(t, ctrl.DeleteContext(sessionID))
+
+	select {
+	case err := <-execDone:
+		require.ErrorIs(t, err, ErrContextNotFound)
+	case <-time.After(5 * time.Second):
+		t.Fatal("execution kept waiting for a deleted context's kernel")
+	}
+	require.Equal(t, "ContextDeleted", errName)
+
+	select {
+	case <-wsClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("websocket of the deleted context was not closed")
+	}
+}
+
+// scriptedJupyterClient hands each execution's results channel to the test,
+// which then plays the kernel on it.
+type scriptedJupyterClient struct {
+	executions  chan chan *execute.ExecutionResult
+	interrupts  atomic.Int32
+	disconnects atomic.Int32
+}
+
+func (c *scriptedJupyterClient) IsConnected() bool            { return true }
+func (c *scriptedJupyterClient) ConnectToKernel(string) error { return nil }
+func (c *scriptedJupyterClient) DisconnectFromKernel()        { c.disconnects.Add(1) }
+func (c *scriptedJupyterClient) DeleteSession(string) error   { return nil }
+func (c *scriptedJupyterClient) InterruptKernel(string) error { c.interrupts.Add(1); return nil }
+func (c *scriptedJupyterClient) ExecuteCodeStream(_, _ string, resultChan chan *execute.ExecutionResult) error {
+	c.executions <- resultChan
+	return nil
+}
+
+// scriptedJupyterRun is one runJupyterCode call on a scriptedJupyterClient.
+// The grace period after a delete runs out only when the test calls
+// fireGrace, and a stdout hook whose text starts with "hold" (or the first
+// terminal hook, with holdTerminal) blocks until release, so the test
+// decides what is ready when the loop next selects. It swaps the package
+// var startContextDeletedGrace, so tests using it must not run in parallel.
+type scriptedJupyterRun struct {
+	t            *testing.T
+	client       *scriptedJupyterClient
+	kernel       *jupyterKernel
+	results      chan *execute.ExecutionResult
+	cancel       context.CancelFunc
+	graceStarted chan struct{}
+	graceCh      chan time.Time
+	held         chan struct{}
+	releaseCh    chan struct{}
+	done         chan error
+
+	mu     sync.Mutex
+	events []string
+}
+
+func startScriptedJupyterRun(t *testing.T, holdTerminal bool) *scriptedJupyterRun {
+	t.Helper()
+	r := &scriptedJupyterRun{
+		t:            t,
+		client:       &scriptedJupyterClient{executions: make(chan chan *execute.ExecutionResult, 1)},
+		graceStarted: make(chan struct{}, 1),
+		graceCh:      make(chan time.Time),
+		held:         make(chan struct{}),
+		releaseCh:    make(chan struct{}),
+		done:         make(chan error, 1),
+	}
+	prev := startContextDeletedGrace
+	startContextDeletedGrace = func() (<-chan time.Time, func() bool) {
+		r.graceStarted <- struct{}{}
+		return r.graceCh, func() bool { return true }
+	}
+	t.Cleanup(func() { startContextDeletedGrace = prev })
+
+	hold := func() {
+		r.held <- struct{}{}
+		<-r.releaseCh
+	}
+	var terminalHeld atomic.Bool
+	holdFirstTerminal := func() {
+		if holdTerminal && terminalHeld.CompareAndSwap(false, true) {
+			hold()
+		}
+	}
+	request := &ExecuteCodeRequest{Hooks: ExecuteResultHook{
+		OnExecuteStdout: func(text string) {
+			r.record("stdout:" + text)
+			if strings.HasPrefix(text, "hold") {
+				hold()
+			}
+		},
+		OnExecuteStatus: func(status string) { r.record("status:" + status) },
+		OnExecuteError: func(e *execute.ErrorOutput) {
+			r.record("error:" + e.EName)
+			holdFirstTerminal()
+		},
+		OnExecuteComplete: func(time.Duration) {
+			r.record("complete")
+			holdFirstTerminal()
+		},
+	}}
+	request.SetDefaultHooks()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r.cancel = cancel
+	t.Cleanup(cancel)
+	r.kernel = &jupyterKernel{kernelID: "kernel", client: r.client, language: Python}
+	go func() { r.done <- (&Controller{}).runJupyterCode(ctx, r.kernel, request) }()
+	select {
+	case r.results = <-r.client.executions:
+	case <-time.After(5 * time.Second):
+		t.Fatal("execution was not started")
+	}
+	return r
+}
+
+func (r *scriptedJupyterRun) record(event string) {
+	r.mu.Lock()
+	r.events = append(r.events, event)
+	r.mu.Unlock()
+}
+
+func (r *scriptedJupyterRun) recorded() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...)
+}
+
+// deleteContext deletes the context and waits until the execution has
+// started its grace period.
+func (r *scriptedJupyterRun) deleteContext() {
+	r.t.Helper()
+	r.kernel.markDeletedAndDisconnect()
+	select {
+	case <-r.graceStarted:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("grace period was not started after the delete")
+	}
+}
+
+func (r *scriptedJupyterRun) fireGrace() { close(r.graceCh) }
+
+func (r *scriptedJupyterRun) output(text string) {
+	r.results <- &execute.ExecutionResult{Stream: []*execute.StreamOutput{{Name: execute.StreamStdout, Text: text}}}
+}
+
+// hold delivers a "hold" output and waits until its hook blocks the loop.
+func (r *scriptedJupyterRun) hold(text string) {
+	r.t.Helper()
+	r.output(text)
+	r.waitHeld()
+}
+
+func (r *scriptedJupyterRun) waitHeld() {
+	r.t.Helper()
+	select {
+	case <-r.held:
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("execution did not reach the held hook")
+	}
+}
+
+func (r *scriptedJupyterRun) release() { r.releaseCh <- struct{}{} }
+
+// finish sends the terminal result and closes results, as the kernel client
+// does.
+func (r *scriptedJupyterRun) finish(terminal *execute.ExecutionResult) {
+	r.results <- terminal
+	close(r.results)
+}
+
+func (r *scriptedJupyterRun) wait() error {
+	r.t.Helper()
+	select {
+	case err := <-r.done:
+		return err
+	case <-time.After(5 * time.Second):
+		r.t.Fatal("execution did not end")
+		return nil
+	}
+}
+
+type jupyterTerminalCase struct {
+	name   string
+	result func() *execute.ExecutionResult
+	events []string
+}
+
+func jupyterTerminalCases() []jupyterTerminalCase {
+	failure := func(name string) func() *execute.ExecutionResult {
+		return func() *execute.ExecutionResult {
+			return &execute.ExecutionResult{Status: "error", Error: &execute.ErrorOutput{EName: name, EValue: name}}
+		}
+	}
+	return []jupyterTerminalCase{
+		{"complete", func() *execute.ExecutionResult { return &execute.ExecutionResult{ExecutionTime: time.Millisecond} }, []string{"complete"}},
+		{"ValueError", failure("ValueError"), []string{"status:error", "error:ValueError"}},
+		{"KernelDied", failure("KernelDied"), []string{"status:error", "error:KernelDied"}},
+		{"KernelConnectionLost", failure("KernelConnectionLost"), []string{"status:error", "error:KernelConnectionLost"}},
+	}
+}
+
+// interruptions are the two ways the loop ends an execution without a reply:
+// the grace period after a delete runs out, or the request times out.
+var jupyterInterruptions = []string{"grace", "timeout"}
+
+func (r *scriptedJupyterRun) interrupt(kind string) {
+	if kind == "grace" {
+		r.fireGrace()
+	} else {
+		r.cancel()
+	}
+}
+
+// The kernel's terminal result was dispatched first; a grace period or
+// timeout that fires while its hook is still running must not add a second
+// terminal event.
+func TestRunJupyterNoSecondTerminalEventAfterResult(t *testing.T) {
+	for _, tc := range jupyterTerminalCases() {
+		for _, interruption := range jupyterInterruptions {
+			t.Run(tc.name+"/"+interruption, func(t *testing.T) {
+				for range 20 {
+					r := startScriptedJupyterRun(t, true)
+					if interruption == "grace" {
+						r.deleteContext()
+					}
+					r.finish(tc.result())
+					r.waitHeld()
+					r.interrupt(interruption)
+					r.release()
+
+					require.NoError(t, r.wait())
+					require.Equal(t, tc.events, r.recorded())
+					require.Zero(t, r.client.interrupts.Load())
+				}
+			})
+		}
+	}
+}
+
+// The kernel's terminal result is queued when the grace period or timeout
+// fires, so both cases are ready at the next select. Whichever one select
+// picks, the kernel's result is the only terminal event.
+func TestRunJupyterQueuedTerminalResultWinsOverInterruption(t *testing.T) {
+	for _, tc := range jupyterTerminalCases() {
+		for _, interruption := range jupyterInterruptions {
+			t.Run(tc.name+"/"+interruption, func(t *testing.T) {
+				for range 20 {
+					r := startScriptedJupyterRun(t, false)
+					if interruption == "grace" {
+						r.deleteContext()
+					}
+					r.hold("hold")
+					r.interrupt(interruption)
+					r.finish(tc.result())
+					r.release()
+
+					require.NoError(t, r.wait())
+					require.Equal(t, append([]string{"stdout:hold"}, tc.events...), r.recorded())
+					require.Zero(t, r.client.interrupts.Load())
+				}
+			})
+		}
+	}
+}
+
+// When the grace period and the timeout have both run out, the execution
+// ends with ContextDeleted: the kernel is gone, so it is not interrupted.
+func TestRunJupyterExpiredGraceWinsOverTimeout(t *testing.T) {
+	for range 20 {
+		r := startScriptedJupyterRun(t, false)
+		r.deleteContext()
+		r.hold("hold")
+		r.fireGrace()
+		r.cancel()
+		r.release()
+
+		require.ErrorIs(t, r.wait(), ErrContextNotFound)
+		require.Equal(t, []string{"stdout:hold", "error:ContextDeleted"}, r.recorded())
+		require.Zero(t, r.client.interrupts.Load())
+	}
+}
+
+// Random scripts checked against a model of the rules. Each round holds the
+// loop in a hook, makes some output, a delete, the end of the grace period, a
+// timeout and the kernel's terminal result ready together, then releases it.
+// Output queued before the loop gives up is delivered, a queued terminal
+// result always wins, an expired grace period wins over a timeout, and there
+// is exactly one terminal event.
+func TestRunJupyterTerminalEventMatchesModel(t *testing.T) {
+	seed := time.Now().UnixNano()
+	t.Logf("seed %d", seed)
+	rng := rand.New(rand.NewPCG(uint64(seed), 0))
+	terminals := jupyterTerminalCases()
+
+	for range 200 {
+		r := startScriptedJupyterRun(t, false)
+		var want []string
+		outcome := ""
+		deleted, armed := false, false
+		for round := 0; outcome == ""; round++ {
+			hold := fmt.Sprintf("hold-%d", round)
+			r.hold(hold)
+			want = append(want, "stdout:"+hold)
+			for i := range rng.IntN(4) {
+				out := fmt.Sprintf("out-%d-%d", round, i)
+				r.output(out)
+				want = append(want, "stdout:"+out)
+			}
+			if !deleted && rng.IntN(3) == 0 {
+				r.kernel.markDeletedAndDisconnect()
+				deleted = true
+			}
+			lastRound := round == 3
+			graceFired := armed && (lastRound || rng.IntN(3) == 0)
+			timedOut := rng.IntN(4) == 0 || (lastRound && !graceFired)
+			queueTerminal := rng.IntN(3) == 0 || (lastRound && rng.IntN(2) == 0)
+			terminal := terminals[rng.IntN(len(terminals))]
+			if graceFired {
+				r.fireGrace()
+			}
+			if timedOut {
+				r.cancel()
+			}
+			if queueTerminal {
+				r.finish(terminal.result())
+			}
+			r.release()
+
+			switch {
+			case queueTerminal:
+				want, outcome = append(want, terminal.events...), "result"
+			case graceFired:
+				want, outcome = append(want, "error:ContextDeleted"), "deleted"
+			case timedOut:
+				want, outcome = append(want, "error:ContextCancelled"), "cancelled"
+			}
+			if deleted && !armed && outcome == "" {
+				// The grace period starts when the loop sees the delete,
+				// so it can only run out in a later round.
+				select {
+				case <-r.graceStarted:
+				case <-time.After(5 * time.Second):
+					t.Fatal("grace period was not started after the delete")
+				}
+				armed = true
+			}
+		}
+
+		err := r.wait()
+		switch outcome {
+		case "result":
+			require.NoError(t, err)
+		case "deleted":
+			require.ErrorIs(t, err, ErrContextNotFound)
+		case "cancelled":
+			require.ErrorContains(t, err, "context cancelled")
+		}
+		require.Equal(t, want, r.recorded())
+		wantInterrupts := int32(0)
+		if outcome == "cancelled" {
+			wantInterrupts = 1
+		}
+		require.Equal(t, wantInterrupts, r.client.interrupts.Load())
 	}
 }
 
