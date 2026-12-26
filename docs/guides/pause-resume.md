@@ -18,8 +18,8 @@ Pause and resume share the same SDK, CLI, and Lifecycle API across backends, but
 
 | Capability | Fast Sandbox (`fsb-`) | Kubernetes (`BatchSandbox`) | Docker |
 |---|---|---|---|
-| **Compute released while paused** | Yes (microVM checkpointed) | Yes (Pod deleted after OCI push) | No (`docker pause` freezes cgroup in place) |
-| **Root filesystem** | Preserved | Preserved (committed as OCI image) | Preserved |
+| **Compute released while paused** | Yes (microVM checkpointed) | Yes (Pod deleted after OCI push or verified workspace export) | No (`docker pause` freezes cgroup in place) |
+| **Root filesystem** | Preserved | Preserved as an OCI image by default. [Workspace-only pause](#workspace-only-pause-on-kubernetes) saves only `/workspace`. | Preserved |
 | **Running processes & memory** | Preserved | Restarted from image entrypoint (except opt-in [QEMU VMState](/guides/qemu-vmstate-snapshots)) | Preserved |
 | **Environment variables** | Preserved | Preserved (from Pod template) | Preserved |
 | **[Credential Vault](/guides/credential-vault) secrets** | Preserved (exported/imported across pause/resume) | Cleared (sidecar recreated) — re-inject after resume | Preserved while sidecar stays up |
@@ -134,20 +134,80 @@ osb sandbox resume <sandbox-id> --resume-timeout 60s
 
 :::
 
-Pause and resume can be repeated across multiple cycles. Each cycle on Kubernetes commits a new generation tag (`snap-gen1`, `snap-gen2`, ...) and always restores from the latest successful snapshot.
+Pause and resume can be repeated across multiple cycles. Each OCI-based cycle on Kubernetes commits a new generation tag (`snap-gen1`, `snap-gen2`, ...) and always restores from the latest successful snapshot.
 
 ## Constraints and Durability
 
-- **Durability boundary (Kubernetes)**: Writable rootfs changes become durable only after `status.state` reaches `Paused`. If a container crashes, is OOM-killed, or is evicted before a pause completes, uncommitted writable-layer changes are lost. Store data that must survive unexpected crashes in a persistent volume or external storage.
+- **Durability boundary (Kubernetes)**: With rootfs snapshots, writable rootfs changes become durable only after `status.state` reaches `Paused`. If a container crashes, is OOM-killed, or is evicted before a pause completes, uncommitted writable-layer changes are lost. Store data that must survive unexpected crashes in a persistent volume or external storage.
 - **Mounted volumes**: Files inside mounted volumes follow the persistence of that volume and are excluded from the OCI rootfs snapshot.
 - **Unsupported Kubernetes configurations (`409 Conflict`)**:
-  - gVisor `BatchSandbox` workloads whose `RuntimeClass` handler is `runsc` or `runsc-*` (not compatible with containerd writable-snapshot commit).
+  - Rootfs pause on gVisor `BatchSandbox` workloads whose `RuntimeClass` handler is `runsc` or `runsc-*` (not compatible with containerd writable-snapshot commit).
   - Sandboxes created with [Scan Detection quarantine mode](/guides/scan-detection) enabled.
   - Direct `BatchSandbox` CRs with `spec.replicas != 1` (Lifecycle Server sandboxes always use `replicas: 1`).
 
+## Workspace-only pause on Kubernetes
+
+A single-replica, non-pooled BatchSandbox can save the ordinary `/workspace` directory to an object-storage-backed PVC on pause. Resume uses the original application image and an init container to restore the archive into a fresh volume mounted at `/workspace`. Each pause creates a new archive. Files elsewhere in the container and running processes are discarded when the Pod is released.
+
+With `spec.workspacePause` configured, the controller archives files through Pod exec. This strategy does not require an OCI registry, the rootfs committer or its RuntimeClass check.
+
+The application image must provide Python 3.12 or newer. Use a dedicated, writable PVC backed by a bucket or prefix accessible only to this sandbox. The CSI driver must support sequential writes, fsync and durable close.
+
+**Shared server template.** Put the strategy and logical volume name in `batchsandbox_template_file`. The server uses `sandbox` as the application container name.
+
+```yaml
+spec:
+  workspacePause:
+    containerName: sandbox
+    volumeName: checkpoints
+```
+
+**Per-sandbox create request.** Select the dedicated PVC for this sandbox and pass the mount in the SDK's `volumes` list. Set `claim_name` to the PVC provisioned for this sandbox.
+
+```python
+volumes = [
+    Volume(
+        name="checkpoints",
+        pvc=PVC(claimName=claim_name, createIfNotExists=False, deleteOnSandboxTermination=False),
+        mountPath="/mnt/opensandbox-checkpoints",
+    )
+]
+```
+
+For a directly managed BatchSandbox, add the strategy above and the following mount to the individual sandbox manifest. Replace `my-sandbox-bucket` with its dedicated claim.
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: sandbox
+          volumeMounts:
+            - name: checkpoints
+              mountPath: /mnt/opensandbox-checkpoints
+      volumes:
+        - name: checkpoints
+          persistentVolumeClaim:
+            claimName: my-sandbox-bucket
+```
+
+The archive supports regular files, directories and symbolic links. Absolute links into the workspace are stored as relative links. Links to external paths, such as a virtual environment’s interpreter, keep their link text. Their targets must exist in the resumed image. Restore creates symbolic links after extracting file contents. Sockets, FIFOs and devices fail capture with the entry name. Restore preserves ordinary Unix access bits and clears setuid and setgid bits. A root init container restores numeric owners and groups. With a non-root init container, new files use the ownership assigned by the filesystem.
+
+Stop application writers before requesting pause. Use the existing pause and resume APIs. A failed export leaves the source Pod available for retry. On resume the init container verifies the archive digest before publishing the workspace. If this step fails, the init container can retry on the same volume. Once published, the workspace keeps subsequent edits if the init container runs again. A replacement Pod with a fresh volume restores from the active archive, so keep that archive for the lifetime of the sandbox. Inspect the init container logs if the volume or archive is unavailable. New objects use the prefix `<BatchSandbox UID>/` on the dedicated claim. While paused, inspect the internal `SandboxSnapshot`. Its `status.format` is `workspace-v1`, and `status.workspace` identifies the source Pod UID, container, volume, PVC, archive key and SHA-256. After resume, the Pod template annotations `sandbox.opensandbox.io/workspace-archive` and `sandbox.opensandbox.io/workspace-claim` identify the checkpoint required by replacement Pods. Preserve both references during transitions. To reclaim all completed and abandoned uploads safely, expire that UID prefix after the sandbox and its Pods have been deleted. Legacy flat archive keys remain readable. Do not apply an age-only expiration rule to a live sandbox.
+
+Temporary API or exec connection errors and a source Pod waiting to run are retried with backoff within the snapshot’s configured commit timeout. Configuration errors and a nonzero exit from the archive helper fail the export and preserve the source Pod.
+
+If `status.workspace.sha256` is missing or is not a 64-character hexadecimal digest, resume leaves the sandbox paused and reports `ResumeFailed` with reason `InvalidWorkspaceRestore`. Uppercase and lowercase hexadecimal digits are accepted.
+
+New checkpoints record the uncompressed tar size in `status.workspace.sizeBytes`. The restore init container requests node-local ephemeral storage for the archive size plus the larger of 25% or 64 MiB of headroom. Its workspace `emptyDir` uses this budget unless the application has a larger storage request or an explicit storage limit. The controller respects an explicit limit and rejects a checkpoint larger than that limit before releasing the source Pod. Allow additional capacity for many small files and for writes after resume. Older checkpoints without size metadata keep their previous storage settings.
+
+During restore, inspect the BatchSandbox’s `Progressing` condition for reason `WorkspaceRestoreRetrying` if the init container fails and Kubernetes retries it. The condition identifies the Pod and init container. The application image supplies the interpreter and the workload can write its PVC. The digest verifies stored bytes under that trust assumption.
+
+Keep the pause strategy fixed once a workspace has been restored. To migrate back to rootfs, copy the live workspace to durable storage and start a new sandbox. If the requested strategy changes during an in-flight pause, the controller reports `WorkspaceConfigChanged` and retains the Pod and snapshot. Restore the original setting to finish the pending pause.
+
 ## Kubernetes Cluster Setup (Administrators)
 
-Docker and Fast Sandbox require no extra snapshot flags on the OpenSandbox controller (see [Fast Sandbox Checkpoints](/architecture/fast-sandbox/checkpoints) for Fast Sandbox storage architecture). For standard Kubernetes `BatchSandbox` workloads, configure an OCI registry on `opensandbox-controller` so node-local commit Jobs can push and pull rootfs snapshots.
+Docker and Fast Sandbox require no extra snapshot flags on the OpenSandbox controller (see [Fast Sandbox Checkpoints](/architecture/fast-sandbox/checkpoints) for Fast Sandbox storage architecture). For OCI snapshots of Kubernetes `BatchSandbox` workloads, configure a registry on `opensandbox-controller` so node-local commit Jobs can push and pull rootfs snapshots.
 
 ### 1. Create registry credentials
 
@@ -202,12 +262,12 @@ Available template fields: `.Registry`, `.Namespace`, `.SandboxName`, `.Snapshot
 
 ### Operational notes
 
-- **Privileged committer image**: Each pause spawns a node-pinned `<snapshotName>-commit` Job running as `UID 0` with host containerd socket access. Pin `imageCommitterImage` to a trusted image. If base images live in an HTTP or self-signed source registry, inject `SOURCE_IMAGE_REGISTRY_INSECURE=true` on the `commit` container via `imageCommitterPodTemplate`.
+- **Privileged committer image**: Each OCI-based pause spawns a node-pinned `<snapshotName>-commit` Job running as `UID 0` with host containerd socket access. Pin `imageCommitterImage` to a trusted image. If base images live in an HTTP or self-signed source registry, inject `SOURCE_IMAGE_REGISTRY_INSECURE=true` on the `commit` container via `imageCommitterPodTemplate`.
 - **Registry retention**: Deleting a sandbox or `SandboxSnapshot` cleans up Kubernetes Jobs (`TTLSecondsAfterFinished: 300s`) but does not delete pushed `snap-gen<N>` tags from your OCI registry. Configure registry lifecycle retention rules externally.
 
 ## Troubleshooting (Kubernetes)
 
-Inspect internal snapshot progress and commit Job logs in the sandbox namespace:
+Inspect internal snapshot progress in the sandbox namespace. For OCI snapshots, also check the commit Job logs.
 
 ```bash
 kubectl get sandboxsnapshot -n <namespace>
