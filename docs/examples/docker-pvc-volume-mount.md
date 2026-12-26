@@ -36,8 +36,6 @@ docker volume rm opensandbox-pvc-demo
 
 ## SDK Usage
 
-For a Docker `local` volume backed by a bind mount, use Docker Engine API 1.45 or later and create the `subPath` directory in the backing storage before starting the sandbox. Docker mounts the volume first and resolves the subdirectory within it.
-
 ::: code-group
 
 ```python [Python]
