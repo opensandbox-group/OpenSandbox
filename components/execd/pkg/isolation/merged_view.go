@@ -331,13 +331,13 @@ func (m *MergedView) Open(path string) (*os.File, error) {
 			return nil, err
 		}
 		if inUpper(upperPath) {
-			return os.Open(upperPath)
+			return os.OpenFile(upperPath, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
 		}
 		if m.lowerHidden(rel) {
 			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
 		}
 	}
-	return os.Open(m.resolveLower(rel))
+	return os.OpenFile(m.resolveLower(rel), os.O_RDONLY|readOnlyNonBlockingFlags, 0)
 }
 
 // ReadFile reads file content. Checks upper first, then lower.

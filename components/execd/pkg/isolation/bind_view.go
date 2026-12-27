@@ -221,7 +221,7 @@ func (b *BindView) Open(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(p)
+	return os.OpenFile(p, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
 }
 
 // Search walks the source directory (no whiteout masking) and returns paths
