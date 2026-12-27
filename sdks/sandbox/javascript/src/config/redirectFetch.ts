@@ -29,7 +29,7 @@ import { WAKE_BUDGET_HOOKS, type WakeRetryBudgetHooks } from "./wakeRetry.js";
  *
  * Requests that can carry a protected header — either a caller-supplied one or
  * the transport-injected `OPEN-SANDBOX-CLIENT-IP` — take the guarded path.
- * Everything else is passed straight through to the underlying `fetch`.
+ * Writes also take this path so native fetch cannot silently switch to GET.
  */
 
 /** Header name prefixes whose values must not be replayed to another origin. */
@@ -209,14 +209,7 @@ export function createRedirectSafeFetch(
   baseFetch: typeof fetch,
   opts: RedirectSafeFetchOptions = {},
 ): typeof fetch {
-  let baseOrigin: URL;
-  try {
-    baseOrigin = new URL(baseUrl);
-  } catch {
-    // A relative base URL cannot be compared against redirect targets; leave
-    // the transport untouched rather than guessing.
-    return baseFetch;
-  }
+  const baseOrigin = resolveUrl(baseUrl);
   const maxRedirects = opts.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
   // Like requestTimeoutSeconds, a non-positive or non-finite value means no
   // deadline. setTimeout would otherwise fire almost at once for either.
@@ -244,9 +237,12 @@ export function createRedirectSafeFetch(
 
     const initialHeaders: HeadersInit | undefined = init?.headers ?? request?.headers;
 
-    // Fast path: guard only when the request can carry a protected header,
-    // either from the caller or injected by the transport below.
-    if (!hasProtectedHeaders(new Headers(initialHeaders)) && !willInjectClientIp()) {
+    const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
+    const write = method !== "GET" && method !== "HEAD";
+    if (
+      !write &&
+      (!baseOrigin || (!hasProtectedHeaders(new Headers(initialHeaders)) && !willInjectClientIp()))
+    ) {
       return baseFetch(input, init);
     }
 
@@ -263,13 +259,11 @@ export function createRedirectSafeFetch(
     };
 
     let currentUrl: string;
-    let method: string;
     let signal: AbortSignal | undefined;
     let body: BodyInit | null | undefined;
 
     if (request) {
       currentUrl = request.url;
-      method = (init?.method ?? request.method ?? "GET").toUpperCase();
       signal = init?.signal ?? request.signal ?? undefined;
       if (init?.body !== undefined) {
         body = init.body;
@@ -288,7 +282,6 @@ export function createRedirectSafeFetch(
       }
     } else {
       currentUrl = typeof input === "string" ? input : input.toString();
-      method = (init?.method ?? "GET").toUpperCase();
       signal = init?.signal ?? undefined;
       body = init?.body;
     }
@@ -378,9 +371,10 @@ export function createRedirectSafeFetch(
         // is not a redirect status and would otherwise be returned as-is.
         if (isOpaqueRedirect(response)) {
           throw new SandboxApiException({
-            message:
-              "Refusing to follow a redirect for a request carrying protected OpenSandbox headers: " +
-              "the redirect target cannot be inspected in this runtime.",
+            message: write
+              ? `Cannot inspect redirect for ${method} in this runtime; refusing a possible downgrade to GET.`
+              : "Refusing to follow a redirect for a request carrying protected OpenSandbox headers: " +
+                "the redirect target cannot be inspected in this runtime.",
           });
         }
 
@@ -393,7 +387,7 @@ export function createRedirectSafeFetch(
           return response;
         }
 
-        const currentUrlObj = resolveUrl(currentUrl);
+        const currentUrlObj = resolveUrl(currentUrl) ?? resolveUrl(response.url);
         if (!currentUrlObj) {
           return response;
         }
@@ -411,34 +405,21 @@ export function createRedirectSafeFetch(
         }
 
         headers ??= new Headers(initialHeaders);
-        if (!isSameOrigin(nextUrl, baseOrigin)) {
+        if (!isSameOrigin(nextUrl, baseOrigin ?? currentUrlObj)) {
           stripProtectedHeaders(headers);
           // Mirror native fetch/httpx: standard credentials do not cross origins.
           stripCredentialHeaders(headers);
           suppressClientIp = true;
         }
 
-        // Mirror the Fetch redirect method/body semantics: 303 and POST 301/302
-        // become GET without a body, while 307/308 preserve both.
-        const dropsBody =
-          response.status === 303 ||
+        const wouldDowngrade =
+          (response.status === 303 && write) ||
           ((response.status === 301 || response.status === 302) && method === "POST");
-
-        let nextMethod = method;
-        let nextBody: BodyInit | null | undefined;
-        if (dropsBody) {
-          nextMethod = method === "HEAD" ? "HEAD" : "GET";
-          nextBody = undefined;
-        } else {
-          if (body != null && !isReplayableBody(body)) {
-            // The body cannot be re-sent safely; surface the redirect instead of
-            // replaying an unrewindable body to another origin.
-            return response;
-          }
-          nextBody = body;
+        if (!wouldDowngrade && body != null && !isReplayableBody(body)) {
+          return response;
         }
 
-        if (nextBody == null) {
+        if (body == null) {
           // A stale entity length/type would corrupt the redirected request.
           headers.delete("content-length");
           headers.delete("content-type");
@@ -460,10 +441,13 @@ export function createRedirectSafeFetch(
           // ignore
         }
 
-        method = nextMethod;
-        body = nextBody;
+        if (wouldDowngrade) {
+          throw new SandboxApiException({
+            message: `Refusing ${response.status} redirect that would change ${method} to GET.`,
+          });
+        }
         currentUrl = nextUrl.toString();
-        hopInit = buildHopInit(true, nextBody);
+        hopInit = buildHopInit(true, body);
       }
     } finally {
       clearChainTimer();

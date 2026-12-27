@@ -304,7 +304,7 @@ test("a non-finite or negative overall deadline disables it", async () => {
   }
 });
 
-test("303 and POST 301/302 convert to GET and drop entity headers", async () => {
+test("a protected POST is rejected before a 303 can drop its body", async () => {
   const calls = [];
   const baseFetch = async (input, init) => {
     const request = new Request(input, init);
@@ -326,11 +326,68 @@ test("303 and POST 301/302 convert to GET and drop entity headers", async () => 
     body: JSON.stringify({ a: 1 }),
   });
 
-  const res = await safeFetch(request);
-  assert.equal(res.status, 200);
-  assert.equal(calls[1].method, "GET");
-  assert.equal(calls[1].body, "");
-  assert.equal(calls[1].headers["content-type"], undefined);
+  await assert.rejects(safeFetch(request), /303.*POST.*GET/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body, JSON.stringify({ a: 1 }));
+});
+
+test("write redirects never silently become GET", async () => {
+  const hits = [];
+  const target = await startServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    hits.push([req.method, body, req.headers.authorization]);
+    res.end("ok");
+  });
+  const source = await startServer((req, res) => {
+    res.writeHead(Number(req.url.slice(1)), { location: target.origin });
+    res.end();
+  });
+  try {
+    const safeFetch = createRedirectSafeFetch(source.origin, fetch);
+    for (const method of ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]) {
+      const write = method !== "GET" && method !== "HEAD";
+      for (const status of [301, 302, 303, 307, 308]) {
+        const request = safeFetch(`${source.origin}/${status}`, {
+          method,
+          body: write ? "payload" : undefined,
+          headers: { Authorization: "test" },
+        });
+        if (write && (status === 303 || (method === "POST" && status <= 302))) {
+          await assert.rejects(request, new RegExp(`${status}.*${method}.*GET`));
+          assert.deepEqual(hits, []);
+        } else {
+          assert.equal((await request).status, 200);
+          assert.deepEqual(hits.splice(0), [[method, write ? "payload" : "", undefined]]);
+        }
+      }
+    }
+  } finally {
+    await source.close();
+    await target.close();
+  }
+});
+
+test("lifecycle and execd refuse a redirected delete before reaching the target", async () => {
+  const methods = [];
+  const source = await startServer((req, res) => {
+    methods.push(req.method);
+    if (req.url !== "/final") res.writeHead(303, { location: "/final" });
+    res.end();
+  });
+  try {
+    const connectionConfig = new ConnectionConfig({ domain: "unused.test" });
+    connectionConfig._fetch = fetch;
+    connectionConfig._sseFetch = fetch;
+    const factory = new DefaultAdapterFactory();
+    const { sandboxes } = factory.createLifecycleStack({ connectionConfig, lifecycleBaseUrl: source.origin });
+    const { commands } = factory.createExecdStack({ connectionConfig, execdBaseUrl: source.origin });
+    await assert.rejects(sandboxes.deleteSandbox("sandbox-id"), /303.*DELETE.*GET/);
+    await assert.rejects(commands.interrupt("command-id"), /303.*DELETE.*GET/);
+    assert.deepEqual(methods, ["DELETE", "DELETE"]);
+  } finally {
+    await source.close();
+  }
 });
 
 test("a Request carrying redirect: manual is not followed", async () => {
@@ -509,6 +566,7 @@ test("requests without protected headers pass opaque responses through", async (
 
   const res = await safeFetch("http://a.test/start", { headers: { "X-Custom": "v" } });
   assert.equal(res, opaqueRedirect);
+  await assert.rejects(safeFetch("http://a.test/start", { method: "PUT" }), /PUT.*GET/);
 });
 
 test("file uploads never follow redirects and surface the 3xx", async () => {
