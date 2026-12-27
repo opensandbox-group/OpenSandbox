@@ -87,7 +87,9 @@ func NewRouter(accessToken string) *gin.Engine {
 	r.GET(lifecycleStatusPath, controller.LifecycleStatusHandler)
 	// Transition hooks are served once the runtime is initialized: there is
 	// nothing to flush or to restore before that.
-	r.POST(lifecycleRunPath, controller.LifecycleRunHandler)
+	r.POST(lifecycleRunPath, func(ctx *gin.Context) {
+		controller.LifecycleRunHandler(ctx, admittedRevision(ctx))
+	})
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
@@ -300,7 +302,7 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 		switch fullPath {
 		case internalInitPath:
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
-		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath:
+		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath, lifecycleRunPath:
 			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()

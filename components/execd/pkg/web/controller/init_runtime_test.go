@@ -1061,7 +1061,8 @@ func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
 
 	done := make(chan lifecycle.RunResult, 1)
 	go func() {
-		hook, runCtx, ok := manager.TriggerHook(lifecycle.EventPrePause)
+		hook, runCtx, ok, err := manager.TriggerHook(lifecycle.EventPrePause, binding.CurrentSnapshot())
+		require.NoError(t, err)
 		require.True(t, ok)
 		done <- lifecycle.RunHookReported(runCtx, hook)
 	}()
@@ -1098,7 +1099,8 @@ func TestTriggeredHookCannotStartUnderTheNextAllocation(t *testing.T) {
 		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + started}},
 	}})
 	t.Cleanup(manager.StopPeriodic)
-	hook, runCtx, ok := manager.TriggerHook(lifecycle.EventPrePause)
+	hook, runCtx, ok, err := manager.TriggerHook(lifecycle.EventPrePause, binding.CurrentSnapshot())
+	require.NoError(t, err)
 	require.True(t, ok)
 
 	req := validInitRequest()
@@ -1112,6 +1114,51 @@ func TestTriggeredHookCannotStartUnderTheNextAllocation(t *testing.T) {
 	assert.Contains(t, result.Error, "context canceled")
 	_, err = os.Stat(started)
 	require.True(t, os.IsNotExist(err), "the hook of the previous allocation did not start")
+}
+
+// The access a request was admitted under can be that of a previous
+// allocation by the time its hook is resolved. A renewal of the same
+// allocation is still the same access.
+func TestTriggeredHookIsResolvedOnlyForTheAccessInCharge(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+	marker := filepath.Join(t.TempDir(), "started")
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+	t.Cleanup(manager.StopPeriodic)
+
+	req := validInitRequest()
+	req.AccessTokenHash = binding.HashAccessToken("token-1")
+	_, _, status, err := manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	stale := binding.CurrentSnapshot()
+
+	req = validInitRequest()
+	req.SandboxID = "sandbox-2"
+	req.AccessTokenHash = binding.HashAccessToken("token-2")
+	req.Lifecycle = &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + marker}}}
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+
+	_, _, _, err = manager.TriggerHook(lifecycle.EventPrePause, stale)
+	require.ErrorIs(t, err, errAccessChanged)
+
+	// A binding-only renewal keeps the access of a request admitted before it.
+	admitted := binding.CurrentSnapshot()
+	req = validInitRequest()
+	req.SandboxID = "sandbox-2"
+	req.AccessTokenHash = binding.HashAccessToken("token-2")
+	req.PreserveRuntimeState = true
+	_, _, status, err = manager.Apply(req)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	hook, runCtx, ok, err := manager.TriggerHook(lifecycle.EventPrePause, admitted)
+	require.NoError(t, err)
+	require.True(t, ok)
+	lifecycle.RunHookReported(runCtx, hook)
+	require.FileExists(t, marker)
 }
 
 // A legacy sandbox has no runtime binding until its first /internal/init.

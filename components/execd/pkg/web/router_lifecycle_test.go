@@ -17,10 +17,14 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -28,6 +32,7 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/web/controller"
+	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
 func TestLifecycleStatusReachableBeforeRuntimeInit(t *testing.T) {
@@ -164,4 +169,73 @@ func TestLifecycleRunReportsHookFailureAndTimeout(t *testing.T) {
 	require.False(t, result.Executed)
 	require.Equal(t, "hook_timeout", result.Reason)
 	require.Nil(t, result.ExitCode)
+}
+
+// heldBody is a request body that arrives only once release is closed. arrived
+// receives a value when the handler first reads the body, which is after the
+// middlewares have let the request through.
+type heldBody struct {
+	arrived chan struct{}
+	release chan struct{}
+	inner   io.Reader
+}
+
+func (b *heldBody) Read(p []byte) (int, error) {
+	select {
+	case b.arrived <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return b.inner.Read(p)
+}
+
+// A request is authenticated when it arrives, but its body can arrive after
+// the sandbox was rebound. The hook of the new allocation must not run for it.
+func TestLifecycleRunRefusesTheAccessOfAPreviousAllocation(t *testing.T) {
+	withTestBinding(t, &binding.RuntimeBinding{
+		SandboxID:       "sandbox-1",
+		AccessTokenHash: mustHash(t, "token-1"),
+		HasAccessToken:  true,
+	})
+	marker := filepath.Join(t.TempDir(), "flushed")
+	manager := controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{})
+	t.Cleanup(manager.StopPeriodic)
+	manager.MarkReady()
+	r := NewRouter("")
+
+	body := &heldBody{
+		arrived: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		inner:   strings.NewReader(`{"event":"prePause"}`),
+	}
+	req := httptest.NewRequest(http.MethodPost, lifecycleRunPath, body)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(model.ApiAccessTokenHeader, "token-1")
+	w := httptest.NewRecorder()
+	served := make(chan struct{})
+	go func() {
+		r.ServeHTTP(w, req)
+		close(served)
+	}()
+	<-body.arrived
+
+	// The next allocation is installed while the body of the request is on its way.
+	_, _, status, err := manager.Apply(&model.RuntimeInitRequest{
+		SandboxID:       "sandbox-2",
+		Generation:      2,
+		AccessTokenHash: binding.HashAccessToken("token-2"),
+		Lifecycle:       &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + marker}}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+	close(body.release)
+
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request did not return")
+	}
+	require.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
+	_, err = os.Stat(marker)
+	require.True(t, os.IsNotExist(err), "the hook of the next allocation ran for a request of the previous one")
 }

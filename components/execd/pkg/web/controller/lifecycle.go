@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -39,7 +40,8 @@ func LifecycleStatusHandler(ctx *gin.Context) {
 
 // LifecycleRunHandler implements POST /v1/lifecycle/run. It runs the hook that
 // the effective lifecycle config holds for the event and waits for its outcome.
-func LifecycleRunHandler(ctx *gin.Context) {
+// admitted is the runtime binding the request was authorized under.
+func LifecycleRunHandler(ctx *gin.Context, admitted *binding.Snapshot) {
 	c := newBasicController(ctx)
 	manager := GetRuntimeInitManager()
 	if manager == nil {
@@ -55,7 +57,11 @@ func LifecycleRunHandler(ctx *gin.Context) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "event must be prePause or postResume")
 		return
 	}
-	hook, runCtx, ok := manager.TriggerHook(req.Event)
+	hook, runCtx, ok, err := manager.TriggerHook(req.Event, admitted)
+	if err != nil {
+		c.RespondError(http.StatusUnauthorized, model.ErrorCodeRuntimeError, "Unauthorized: "+err.Error())
+		return
+	}
 	if !ok {
 		c.RespondSuccess(lifecycle.RunResult{Reason: lifecycle.ReasonNotConfigured})
 		return

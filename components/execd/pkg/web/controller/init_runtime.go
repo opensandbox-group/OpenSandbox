@@ -730,14 +730,25 @@ func validateInitTelemetry(telemetry *model.RuntimeInitTelemetry) ([]string, err
 // allocation, so that the hook cannot be launched under the next one. The
 // caller passes that context to the run, which is cancelled with the
 // allocation.
-func (m *RuntimeInitManager) TriggerHook(event string) (lifecycle.Hook, context.Context, bool) {
+//
+// admitted is the binding the request was authorized under. By the time the
+// request has been read, the sandbox may have been rebound, so the hook is
+// resolved under the lock an /internal/init holds from replacing the
+// allocation to publishing its config: a request that another access admitted
+// gets errAccessChanged instead of the new allocation's hook.
+func (m *RuntimeInitManager) TriggerHook(event string, admitted *binding.Snapshot) (lifecycle.Hook, context.Context, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !admitted.SameAccess(binding.CurrentSnapshot()) {
+		return lifecycle.Hook{}, context.Background(), false, errAccessChanged
+	}
 	state := m.lifecycle.Load()
 	if state == nil || state.config == nil || state.hookRun == nil {
-		return lifecycle.Hook{}, context.Background(), false
+		return lifecycle.Hook{}, context.Background(), false, nil
 	}
 	hook, ok := state.config.HookFor(event)
 	if !ok {
-		return lifecycle.Hook{}, context.Background(), false
+		return lifecycle.Hook{}, context.Background(), false, nil
 	}
-	return hook, state.hookRun.ctx, true
+	return hook, state.hookRun.ctx, true, nil
 }
