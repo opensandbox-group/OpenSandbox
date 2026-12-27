@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestLineRangeSkippedLongLines(t *testing.T) {
+func TestLineRangeLongLines(t *testing.T) {
 	long := strings.Repeat("x", 64*1024)
 	for _, tt := range []struct{ name, content, offset, limit, want string }{
 		{"selected LF", long + "\nlast", "1", "1", long},
