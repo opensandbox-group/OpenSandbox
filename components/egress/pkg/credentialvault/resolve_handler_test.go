@@ -19,12 +19,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -153,6 +156,7 @@ func TestResolveGroupSendsBodyDigestOnlyToOptedInBindings(t *testing.T) {
 	}
 	require.Equal(t, http.StatusBadRequest, post(body).Code)
 	require.Empty(t, frames)
+	requireResolverCache(t, handler, 1, 0)
 
 	digest := strings.Repeat("12ab", 16)
 	withDigest := func(value string) string {
@@ -733,33 +737,266 @@ func TestResolveHandlerClientCachedPerEndpoint(t *testing.T) {
 	require.Equal(t, http.StatusOK, h.postResolve(validResolveBody()).Code)
 	require.Equal(t, 1, h.newCalls, "one endpoint must produce one client")
 	require.Len(t, h.client.recorded(), 2)
+	requireResolverCache(t, h.handler, 1, 0)
+}
+
+func replaceResolveTestEndpoint(t *testing.T, store *Store, endpoint string) {
+	t.Helper()
+	_, err := store.Patch(MutationRequest{Credentials: &CredentialMutationSet{Replace: []Credential{{
+		Name:   "spi-signer",
+		Source: mustMarshal(map[string]string{"type": "exchange", "endpoint": endpoint}),
+	}}}}, testExchangePolicy(t))
+	require.NoError(t, err)
+}
+
+func fillResolverClientCache(t *testing.T, h *ResolveHandler) []string {
+	t.Helper()
+	endpoints := make([]string, maxCachedResolverClients)
+	for i := range endpoints {
+		endpoints[i] = fmt.Sprintf("unix:///run/spi/%d.sock", i)
+		_, release, err := h.borrowClient(endpoints[i])
+		require.NoError(t, err)
+		release()
+	}
+	requireResolverCache(t, h, maxCachedResolverClients, 0)
+	return endpoints
+}
+
+func requireResolverCache(t *testing.T, h *ResolveHandler, size, borrowers int) {
+	t.Helper()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	require.Len(t, h.clients, size)
+	for endpoint, entry := range h.clients {
+		require.Equal(t, borrowers, entry.borrowers, "outstanding borrows for %s", endpoint)
+	}
 }
 
 func TestResolveHandlerClientCacheBounded(t *testing.T) {
-	// The cache is never evicted; past the cap, clients are rebuilt per
-	// request instead of growing the map without bound.
 	h := newResolveHarness(t)
 	h.client.decision = &ResolverDecision{Headers: map[string]string{}, Suppress: map[string]struct{}{}, Redactions: []string{}}
 	h.client.unblock()
-	// Rotate the captured endpoint past the cap by swapping the credential.
-	for i := 0; i <= maxCachedResolverClients; i++ {
-		_, err := h.store.Patch(MutationRequest{Credentials: &CredentialMutationSet{Replace: []Credential{{
-			Name:   "spi-signer",
-			Source: mustMarshal(map[string]string{"type": "exchange", "endpoint": fmt.Sprintf("unix:///run/spi/%d.sock", i)}),
-		}}}}, testExchangePolicy(t))
-		require.NoError(t, err)
+	endpoints := fillResolverClientCache(t, h.handler)
+	overflow := "unix:///run/spi/overflow.sock"
+	replaceResolveTestEndpoint(t, h.store, overflow)
+	for range 2 {
 		require.Equal(t, http.StatusOK, h.postResolve(validResolveBody()).Code)
 	}
-	require.Len(t, h.handler.clients, maxCachedResolverClients, "cache must not exceed the cap")
-	require.Equal(t, maxCachedResolverClients+1, h.newCalls)
-	// An endpoint still inside the cache keeps reusing its client.
-	_, err := h.store.Patch(MutationRequest{Credentials: &CredentialMutationSet{Replace: []Credential{{
-		Name:   "spi-signer",
-		Source: mustMarshal(map[string]string{"type": "exchange", "endpoint": "unix:///run/spi/0.sock"}),
-	}}}}, testExchangePolicy(t))
-	require.NoError(t, err)
+	requireResolverCache(t, h.handler, maxCachedResolverClients, 0)
+	require.NotContains(t, h.handler.clients, overflow)
+	require.Equal(t, maxCachedResolverClients+2, h.newCalls)
+
+	replaceResolveTestEndpoint(t, h.store, endpoints[0])
 	require.Equal(t, http.StatusOK, h.postResolve(validResolveBody()).Code)
-	require.Equal(t, maxCachedResolverClients+1, h.newCalls, "cached endpoint must not rebuild")
+	require.Equal(t, maxCachedResolverClients+2, h.newCalls, "cached endpoint must not rebuild")
+}
+
+func TestResolveHandlerClientCacheConstructionFailure(t *testing.T) {
+	h := newResolveHarness(t)
+	endpoints := fillResolverClientCache(t, h.handler)
+	victim := h.handler.clients[endpoints[0]]
+	victim.idleSince = time.Now().Add(-2 * resolverIdleConnTimeout)
+	h.handler.newClient = func(string) (ResolverClient, error) {
+		return nil, errors.New("resolver client construction failed")
+	}
+
+	rec := h.postResolve(validResolveBody())
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	require.Empty(t, h.client.recorded())
+	requireResolverCache(t, h.handler, maxCachedResolverClients, 0)
+	require.Same(t, victim, h.handler.clients[endpoints[0]])
+}
+
+func TestResolveHandlerClientCacheHTTPSHotspotMigration(t *testing.T) {
+	const newEndpoints, callsPerEndpoint = 4, 10
+	type connectionStats struct {
+		opened, closed, authenticated atomic.Int64
+	}
+	var oldStats, newStats connectionStats
+	servers := make([]*httptest.Server, 0, maxCachedResolverClients+newEndpoints)
+	startServer := func(stats *connectionStats) {
+		server := startResolverTLSTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if r.Header.Get(EgressCredentialHeader) == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			stats.authenticated.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"headers":{"x-signature":"signed"}}`)
+		}, func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				stats.opened.Add(1)
+			case http.StateClosed:
+				stats.closed.Add(1)
+			}
+		})
+		servers = append(servers, server)
+	}
+	for range maxCachedResolverClients {
+		startServer(&oldStats)
+	}
+	for range newEndpoints {
+		startServer(&newStats)
+	}
+
+	h := newResolveHarness(t)
+	provider := testPoolCredentialProvider(t)
+	tlsConfig := servers[0].Client().Transport.(*http.Transport).TLSClientConfig
+	h.handler.newClient = func(endpoint string) (ResolverClient, error) {
+		return NewResolverClient(ResolverClientOptions{
+			Endpoint: endpoint, TLSClientConfig: tlsConfig, CredentialProvider: provider,
+		})
+	}
+	resolveAt := func(endpoint string) {
+		t.Helper()
+		replaceResolveTestEndpoint(t, h.store, endpoint)
+		rec := h.postResolve(validResolveBody())
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	for _, server := range servers[:maxCachedResolverClients] {
+		resolveAt(server.URL)
+	}
+	requireResolverCache(t, h.handler, maxCachedResolverClients, 0)
+
+	// A full, warm cache falls back to a client whose connection closes on return.
+	firstNew := servers[maxCachedResolverClients].URL
+	resolveAt(firstNew)
+	require.NotContains(t, h.handler.clients, firstNew)
+	require.Eventually(t, func() bool { return newStats.closed.Load() == 1 }, 3*time.Second, time.Millisecond)
+	connsBefore, authBefore := newStats.opened.Load(), newStats.authenticated.Load()
+
+	// Age cache entries without expiring the real transport connections.
+	oldest := time.Now().Add(-2 * resolverIdleConnTimeout)
+	for i, server := range servers[:maxCachedResolverClients] {
+		h.handler.clients[server.URL].idleSince = oldest.Add(time.Duration(i) * time.Second)
+	}
+	for range callsPerEndpoint {
+		for _, server := range servers[maxCachedResolverClients:] {
+			resolveAt(server.URL)
+			require.Len(t, h.handler.clients, maxCachedResolverClients)
+		}
+	}
+
+	requireResolverCache(t, h.handler, maxCachedResolverClients, 0)
+	require.EqualValues(t, newEndpoints*callsPerEndpoint, newStats.authenticated.Load()-authBefore)
+	switchConns := newStats.opened.Load() - connsBefore
+	t.Logf("opened %d HTTPS connections for %d authenticated exchanges after migration", switchConns, newEndpoints*callsPerEndpoint)
+	require.LessOrEqual(t, switchConns, int64(8))
+	for _, server := range servers[:newEndpoints] {
+		require.NotContains(t, h.handler.clients, server.URL, "the oldest entries must be evicted first")
+	}
+	for _, server := range servers[maxCachedResolverClients:] {
+		require.Contains(t, h.handler.clients, server.URL)
+	}
+	require.Eventually(t, func() bool { return oldStats.closed.Load() == newEndpoints }, 3*time.Second, time.Millisecond)
+}
+
+func TestResolveHandlerClientCacheConcurrentBorrow(t *testing.T) {
+	bodyStarted := make(chan struct{}, 2)
+	finishBody := make(chan struct{}, 1)
+	server := startResolverTLSTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"headers":{`)
+		w.(http.Flusher).Flush()
+		bodyStarted <- struct{}{}
+		select {
+		case <-finishBody:
+			_, _ = io.WriteString(w, `"x-signature":"signed"}}`)
+		case <-r.Context().Done():
+		}
+	}, nil)
+
+	h := newResolveHarness(t)
+	handler := h.handler
+	handler.audit = func(ResolveAuditEvent) {}
+	handler.timeout = 10 * time.Second
+	handler.semaphore = make(chan struct{}, 1)
+	endpoints := fillResolverClientCache(t, handler)
+	handler.clients[endpoints[0]].idleSince = time.Now().Add(-2 * resolverIdleConnTimeout)
+	replaceResolveTestEndpoint(t, h.store, server.URL)
+
+	provider := testPoolCredentialProvider(t)
+	var builds atomic.Int32
+	handler.newClient = func(endpoint string) (ResolverClient, error) {
+		if endpoint != server.URL {
+			return h.client, nil
+		}
+		builds.Add(1)
+		return NewResolverClient(ResolverClientOptions{
+			Endpoint: endpoint, TLSClientConfig: server.Client().Transport.(*http.Transport).TLSClientConfig,
+			CredentialProvider: provider, Timeout: handler.timeout,
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), handler.timeout)
+	defer cancel()
+	releaseAdmission := handler.acquireResolve(ctx, h.access.SandboxID)
+	require.NotNil(t, releaseAdmission)
+	start := make(chan struct{})
+	done := make(chan *httptest.ResponseRecorder, 2)
+	for range 2 {
+		go func() {
+			<-start
+			done <- postLimitedResolve(ctx, handler, h.access.SandboxID, validResolveBody())
+		}()
+	}
+	close(start)
+	require.Eventually(t, func() bool {
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		entry := handler.clients[server.URL]
+		return entry != nil && entry.borrowers == 2
+	}, 3*time.Second, time.Millisecond)
+	require.EqualValues(t, 1, builds.Load())
+	entry := handler.clients[server.URL]
+	require.NotContains(t, handler.clients, endpoints[0])
+
+	checkFallback := func(borrowers int) {
+		t.Helper()
+		overflow := "unix:///run/spi/overflow.sock"
+		_, release, err := handler.borrowClient(overflow)
+		require.NoError(t, err)
+		release()
+		handler.mu.Lock()
+		defer handler.mu.Unlock()
+		require.Len(t, handler.clients, maxCachedResolverClients)
+		require.NotContains(t, handler.clients, overflow)
+		require.Same(t, entry, handler.clients[server.URL])
+		require.Equal(t, borrowers, entry.borrowers)
+		require.True(t, entry.idleSince.IsZero(), "the idle window starts at the final return")
+	}
+	checkFallback(2)
+	releaseAdmission()
+	select {
+	case <-bodyStarted:
+	case <-ctx.Done():
+		t.Fatal("resolver did not start writing its response")
+	}
+	checkFallback(2)
+	finishBody <- struct{}{}
+	select {
+	case rec := <-done:
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	case <-ctx.Done():
+		t.Fatal("first resolve did not finish")
+	}
+	select {
+	case <-bodyStarted:
+	case <-ctx.Done():
+		t.Fatal("second resolver call did not start writing its response")
+	}
+	checkFallback(1)
+	close(finishBody)
+	select {
+	case rec := <-done:
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	case <-ctx.Done():
+		t.Fatal("second resolve did not finish")
+	}
+	requireResolverCache(t, handler, maxCachedResolverClients, 0)
+	require.False(t, entry.idleSince.IsZero())
 }
 
 func TestResolveHandlerSemaphoreBoundedPastClientCache(t *testing.T) {
@@ -776,7 +1013,14 @@ func TestResolveHandlerSemaphoreBoundedPastClientCache(t *testing.T) {
 	handler := NewResolveHandler(func(*http.Request) (ResolveAccess, *ResolveAccessError) {
 		return ResolveAccess{SandboxID: "sbx-bounded", Store: store}, nil
 	})
-	handler.newClient = func(string) (ResolverClient, error) { return slow, nil }
+	handler.audit = func(ResolveAuditEvent) {}
+	var builds int
+	handler.newClient = func(string) (ResolverClient, error) {
+		builds++
+		client := *slow
+		return &client, nil
+	}
+	fillResolverClientCache(t, handler)
 
 	done := make(chan int, 2)
 	for i := 0; i < 2; i++ {
@@ -790,6 +1034,8 @@ func TestResolveHandlerSemaphoreBoundedPastClientCache(t *testing.T) {
 	}
 	require.Equal(t, http.StatusOK, <-done)
 	require.Equal(t, http.StatusOK, <-done)
+	require.Equal(t, maxCachedResolverClients+2, builds, "both requests must use separate overflow clients")
+	requireResolverCache(t, handler, maxCachedResolverClients, 0)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -1267,6 +1513,7 @@ func TestResolveHandlerGroupFailureCause(t *testing.T) {
 				synctest.Wait()
 				require.Len(t, entered, 2)
 				require.Empty(t, done)
+				requireResolverCache(t, h, 1, 3)
 
 				switch tc.name {
 				case "failure with queued binding":
@@ -1282,6 +1529,7 @@ func TestResolveHandlerGroupFailureCause(t *testing.T) {
 				require.Len(t, entered, 2, "the queued binding never reached the resolver")
 				require.Empty(t, h.sandboxSlots)
 				require.Empty(t, h.semaphore)
+				requireResolverCache(t, h, 1, 0)
 				retry := strings.Replace(validResolveBody(), "/v1/foo", "/v1/retry", 1)
 				require.Equal(t, tc.status, rec.Code, rec.Body.String())
 				require.Equal(t, tc.reason, strings.TrimSpace(rec.Body.String()))

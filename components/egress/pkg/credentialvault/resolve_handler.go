@@ -75,10 +75,8 @@ type ResolveHandler struct {
 	access    ResolveAccessFunc
 	newClient func(endpoint string) (ResolverClient, error)
 	audit     func(event ResolveAuditEvent)
-	// The handler semaphore is the process-wide resolve bound: past the
-	// client-cache cap each request builds its own client, and per-client
-	// semaphores would no longer bound anything. timeout bounds queueing
-	// and the call (T2a semantics).
+	// The handler semaphore bounds resolves across all clients, including
+	// one-shot clients. timeout bounds queueing and the call (T2a semantics).
 	timeout   time.Duration
 	semaphore chan struct{}
 
@@ -87,7 +85,13 @@ type ResolveHandler struct {
 	sandboxSlots map[string]*sandboxResolveSlots
 
 	mu      sync.Mutex
-	clients map[string]ResolverClient
+	clients map[string]*cachedResolverClient
+}
+
+type cachedResolverClient struct {
+	client    ResolverClient
+	borrowers int
+	idleSince time.Time
 }
 
 type sandboxResolveSlots struct {
@@ -113,7 +117,7 @@ func newResolveHandler(access ResolveAccessFunc, fastSandbox bool) *ResolveHandl
 		audit:     defaultResolveAudit,
 		timeout:   ResolverTimeoutFromEnv(),
 		semaphore: make(chan struct{}, globalLimit),
-		clients:   make(map[string]ResolverClient),
+		clients:   make(map[string]*cachedResolverClient),
 	}
 	if fastSandbox && globalLimit > 1 {
 		h.sandboxLimit = max(1, globalLimit/4)
@@ -281,15 +285,13 @@ func (h *ResolveHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, cached, err := h.clientFor(capture.Endpoint)
+	client, releaseClient, err := h.borrowClient(capture.Endpoint)
 	if err != nil {
 		log.Warnf("credential resolver client unavailable: %v", err)
 		writeResolveError(w, http.StatusServiceUnavailable, "resolver unavailable")
 		return
 	}
-	if !cached {
-		defer closeIdleResolverClient(client)
-	}
+	defer releaseClient()
 	resolveCtx, cancelResolve := context.WithTimeout(r.Context(), h.timeout)
 	defer cancelResolve()
 	release := h.acquireResolve(resolveCtx, access.SandboxID)
@@ -397,10 +399,10 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	}
 	clients := make([]ResolverClient, len(group.Exchanges))
 	frames := make([]ResolveRequestFrame, len(group.Exchanges))
-	var uncachedClients []ResolverClient
+	releaseClients := make([]func(), 0, len(group.Exchanges))
 	defer func() {
-		for _, c := range uncachedClients {
-			closeIdleResolverClient(c)
+		for _, release := range releaseClients {
+			release()
 		}
 	}()
 	for i, capture := range group.Exchanges {
@@ -410,16 +412,14 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 			writeResolveError(w, http.StatusBadRequest, "request body digest required")
 			return
 		}
-		client, cached, clientErr := h.clientFor(capture.Endpoint)
+		client, releaseClient, clientErr := h.borrowClient(capture.Endpoint)
 		if clientErr != nil {
 			log.Warnf("credential resolver client unavailable: %v", clientErr)
 			writeResolveError(w, http.StatusServiceUnavailable, "resolver unavailable")
 			return
 		}
-		if !cached {
-			uncachedClients = append(uncachedClients, client)
-		}
 		clients[i] = client
+		releaseClients = append(releaseClients, releaseClient)
 	}
 
 	type groupItemResult struct {
@@ -519,10 +519,6 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	writeResolveGroupSuccess(w, decisions)
 }
 
-// maxCachedResolverClients bounds the never-evicted per-endpoint cache; past
-// the cap, one-shot clients are built per request and close idle pooled
-// connections on return. The handler semaphore keeps the process-wide
-// concurrency bound either way.
 const maxCachedResolverClients = 64
 
 type idleConnCloser interface {
@@ -535,22 +531,50 @@ func closeIdleResolverClient(client ResolverClient) {
 	}
 }
 
-// clientFor caches one ResolverClient per endpoint; the env never changes.
-func (h *ResolveHandler) clientFor(endpoint string) (ResolverClient, bool, error) {
+// borrowClient keeps cached clients in use through queueing and response body
+// closure. Only a miss against a full cache can reclaim an idle entry.
+func (h *ResolveHandler) borrowClient(endpoint string) (ResolverClient, func(), error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if client, ok := h.clients[endpoint]; ok {
-		return client, true, nil
+	entry := h.clients[endpoint]
+	var evicted *cachedResolverClient
+	if entry == nil {
+		client, err := h.newClient(endpoint)
+		if err != nil {
+			h.mu.Unlock()
+			return nil, nil, err
+		}
+		if len(h.clients) == maxCachedResolverClients {
+			cutoff := time.Now().Add(-resolverIdleConnTimeout)
+			var oldestEndpoint string
+			for key, candidate := range h.clients {
+				if candidate.borrowers == 0 && !candidate.idleSince.After(cutoff) &&
+					(evicted == nil || candidate.idleSince.Before(evicted.idleSince)) {
+					oldestEndpoint, evicted = key, candidate
+				}
+			}
+			if evicted == nil {
+				h.mu.Unlock()
+				return client, func() { closeIdleResolverClient(client) }, nil
+			}
+			delete(h.clients, oldestEndpoint)
+		}
+		entry = &cachedResolverClient{client: client}
+		h.clients[endpoint] = entry
 	}
-	client, err := h.newClient(endpoint)
-	if err != nil {
-		return nil, false, err
+	entry.borrowers++
+	h.mu.Unlock()
+	if evicted != nil {
+		closeIdleResolverClient(evicted.client)
 	}
-	if len(h.clients) < maxCachedResolverClients {
-		h.clients[endpoint] = client
-		return client, true, nil
-	}
-	return client, false, nil
+
+	return entry.client, func() {
+		h.mu.Lock()
+		entry.borrowers--
+		if entry.borrowers == 0 {
+			entry.idleSince = time.Now()
+		}
+		h.mu.Unlock()
+	}, nil
 }
 
 // resolveFailureResponse maps resolver error classes to contract statuses and
