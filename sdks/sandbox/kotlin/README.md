@@ -477,6 +477,18 @@ Sandbox sandbox = Sandbox.fromTemplate()
     .create();
 ```
 
+Call `.secureAccess(true)` on the launcher to require inbound authentication on the sandbox's endpoints (HTTP and WebSocket) and pod-to-pod `execd` access. Every caller then presents a per-sandbox static token (`OpenSandbox-Secure-Access`, returned by `getEndpoint(port)` in `endpoint.headers` and attached automatically) or a signed short-lived URL from `getSignedEndpoint(port, expiresUnixSeconds)`:
+
+```java
+Sandbox sandbox = Sandbox.fromTemplate()
+    .templateId(template.getTemplateId())
+    .timeout(Duration.ofMinutes(30))
+    .secureAccess(true)
+    .create();
+```
+
+Secure access requires the Kubernetes backend (BatchSandbox / agent-sandbox) or Fast Sandbox with `[ingress] mode = "gateway"`; Docker and pre-warmed `poolRef` creation are rejected with `400`. On Fast Sandbox `templateId` creates, guest `execd` authentication layers on only when `extensions["bootstrap.execd.runtime-init"] = "enable"` is passed on a `runtime-init`-capable pool (otherwise the sandbox is protected at the ingress only). See [Secure Access](../../../docs/guides/secure-access.md) for the full request flow and prerequisites.
+
 > **Note for Java callers:** Kotlin `val` properties expose JavaBean-style getters (`getStatus()`, `getPhase()`, etc.) rather than direct field access. The examples above use getter syntax for Java compatibility; in pure Kotlin code you can use the dot-access shorthand.
 
 ## Configuration

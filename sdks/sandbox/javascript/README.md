@@ -406,6 +406,19 @@ const sandbox = await Sandbox.createFromTemplate({
 });
 ```
 
+Pass `secureAccess: true` to require inbound authentication on the sandbox's endpoints (HTTP and WebSocket) and pod-to-pod `execd` access. Every caller then presents a per-sandbox static token (`OpenSandbox-Secure-Access`, returned by `getEndpoint(port)` in `endpoint.headers` and attached automatically) or a signed short-lived URL from `getSignedEndpoint(port, expiresUnixSeconds)`:
+
+```ts
+const sandbox = await Sandbox.createFromTemplate({
+  connectionConfig: config,
+  templateId: template.templateId,
+  timeoutSeconds: 3600,
+  secureAccess: true,
+});
+```
+
+Secure access requires the Kubernetes backend (BatchSandbox / agent-sandbox) or Fast Sandbox with `[ingress] mode = "gateway"`; Docker and pre-warmed `poolRef` creation are rejected with `400`. On Fast Sandbox `templateId` creates, guest `execd` authentication layers on only when `extensions["bootstrap.execd.runtime-init"] = "enable"` is passed on a `runtime-init`-capable pool (otherwise the sandbox is protected at the ingress only). See [Secure Access](../../../docs/guides/secure-access.md) for the full request flow and prerequisites.
+
 `format` selects the snapshot storage encoding: `"native"` publishes to an S3-compatible target (`s3://bucket/publish`), `"overlaybd"` to an OCI repository (`oci://registry/repository`). It defaults to `"overlaybd"`.
 
 ## Configuration
