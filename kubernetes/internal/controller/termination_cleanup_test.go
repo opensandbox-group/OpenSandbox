@@ -546,6 +546,45 @@ func TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear(t *testing.T
 	require.Equal(t, []string{targetPod.Name}, action.ToAllocate[current.Name])
 }
 
+func TestMissingPoolPreservesTaskAndFailedAllocationsUntilDeletion(t *testing.T) {
+	ctx := context.Background()
+	done := terminatingPoolSandbox("done", "target", nil)
+	done.Spec.Replicas = ptr.To(int32(1))
+	done.Spec.TaskTemplate = &sandboxv1alpha1.TaskTemplateSpec{}
+	done.Spec.TaskResourcePolicyWhenCompleted = ptr.To(sandboxv1alpha1.TaskResourcePolicyRelease)
+	done.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePending
+	done.Status.TaskSucceed = 1
+	setSandboxAllocation(done, sandboxAllocation{PoolRef: "source", Pods: []string{"released"}})
+	done.Annotations[annoAllocReleaseKey] = `{"pods":["released"]}`
+	done.Annotations[annoAllocReleasedKey] = done.Annotations[annoAllocReleaseKey]
+
+	failed := terminatingPoolSandbox("failed", "target", nil)
+	failed.Status.Phase = sandboxv1alpha1.BatchSandboxPhaseFailed
+	failed.Status.FailedPodUIDs = []string{"old-uid"}
+	setSandboxAllocation(failed, sandboxAllocation{PoolRef: "source", Pods: []string{"missing"}})
+
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
+		WithObjects(done, failed).Build()
+	r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c)}
+	req := ctrl.Request{NamespacedName: client.ObjectKey{Namespace: "default", Name: "source"}}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	for _, sb := range []*sandboxv1alpha1.BatchSandbox{done, failed} {
+		got := &sandboxv1alpha1.BatchSandbox{}
+		require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sb), got))
+		require.Equal(t, sb.Annotations, got.Annotations)
+		require.Contains(t, got.Finalizers, finalizerPoolAllocation)
+		require.NoError(t, c.Delete(ctx, got))
+	}
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	for _, sb := range []*sandboxv1alpha1.BatchSandbox{done, failed} {
+		require.True(t, apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(sb), &sandboxv1alpha1.BatchSandbox{})))
+	}
+}
+
 func TestPoolReconcileDoesNotCleanUpOnCachedNotFound(t *testing.T) {
 	mockController := gomock.NewController(t)
 	allocator := NewMockAllocator(mockController)

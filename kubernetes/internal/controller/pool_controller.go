@@ -317,14 +317,15 @@ func needsUnavailablePoolCleanup(sandbox *sandboxv1alpha1.BatchSandbox, expected
 	if !sandbox.DeletionTimestamp.IsZero() {
 		return true
 	}
-	// While a Pool is still terminating, leave active sandboxes for its delete
-	// event. Pause/resume and completed tasks retain their own lifecycle.
-	return expectedPoolUID == "" && sandbox.Spec.Template == nil &&
+	// Task bindings survive handback even when the runtime phase is Pending.
+	// Failed sandboxes can recover only with their original Pod UIDs.
+	return expectedPoolUID == "" && sandbox.Spec.Template == nil && sandbox.Spec.TaskTemplate == nil &&
 		(sandbox.Spec.Pause == nil || !*sandbox.Spec.Pause) &&
 		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePausing &&
 		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused &&
 		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseResuming &&
 		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseCompleted &&
+		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhaseFailed &&
 		sandbox.Annotations[annoAllocStatusKey] != ""
 }
 
@@ -713,6 +714,7 @@ func shouldReconcilePoolForBatchSandboxUpdate(e event.UpdateEvent) bool {
 		return true
 	}
 	lifecycleChanged := oldObj.Status.Phase != newObj.Status.Phase ||
+		(oldObj.Spec.TaskTemplate == nil) != (newObj.Spec.TaskTemplate == nil) ||
 		!equality.Semantic.DeepEqual(oldObj.Spec.Pause, newObj.Spec.Pause)
 	if lifecycleChanged && !needsUnavailablePoolCleanup(oldObj, "") && needsUnavailablePoolCleanup(newObj, "") {
 		return true
