@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -179,28 +180,65 @@ func (c *FilesystemController) serveLineRange(file *os.File, rawOffset, rawLimit
 	c.ctx.Header("Content-Type", "text/plain; charset=utf-8")
 	c.ctx.Status(http.StatusOK)
 
+	writeDownloadLines(c.ctx.Writer, file, offset, limit)
+}
+
+func writeDownloadLines(w io.Writer, file *os.File, offset, limit int64) {
 	reader := bufio.NewReader(file)
 	if !skipDownloadLines(reader, offset-1) {
 		return
 	}
-	var written int64
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			line = bytes.TrimRight(line, "\r\n")
-			if written > 0 {
-				_, _ = c.ctx.Writer.Write([]byte("\n"))
+	separator := []byte{'\n'}
+	var lines, pendingCR int64
+	var continuation bool
+	for limit < 0 || lines < limit {
+		chunk, err := reader.ReadSlice('\n')
+		if len(chunk) == 0 {
+			return
+		}
+		if !continuation && lines > 0 {
+			if _, err := w.Write(separator); err != nil {
+				return
 			}
-			_, _ = c.ctx.Writer.Write(line)
-			written++
-			if limit >= 0 && written >= limit {
-				break
+		}
+
+		// A run of CRs spanning chunks is content only if more text follows
+		// on the same line. Count it instead of buffering the entire suffix.
+		text := bytes.TrimRight(chunk, "\r\n")
+		if len(text) > 0 {
+			if pendingCR > 0 {
+				if err := writeCarriageReturns(w, pendingCR); err != nil {
+					return
+				}
+				pendingCR = 0
 			}
+			if _, err := w.Write(text); err != nil {
+				return
+			}
+		}
+		continuation = errors.Is(err, bufio.ErrBufferFull)
+		if continuation {
+			pendingCR += int64(len(chunk) - len(text))
+			continue
 		}
 		if err != nil {
-			break
+			return
 		}
+		pendingCR = 0
+		lines++
 	}
+}
+
+func writeCarriageReturns(w io.Writer, count int64) error {
+	block := bytes.Repeat([]byte{'\r'}, int(min(count, 4096)))
+	for count > 0 {
+		n := min(count, int64(len(block)))
+		if _, err := w.Write(block[:n]); err != nil {
+			return err
+		}
+		count -= n
+	}
+	return nil
 }
 
 // skipDownloadLines discards complete lines without allocating in proportion to

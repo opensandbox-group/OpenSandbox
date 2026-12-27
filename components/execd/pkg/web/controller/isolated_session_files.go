@@ -15,8 +15,6 @@
 package controller
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -259,28 +257,7 @@ func (c *IsolatedSessionController) serveIsolatedLineRange(file *os.File, rawOff
 	c.ctx.Header("Content-Type", "text/plain; charset=utf-8")
 	c.ctx.Status(http.StatusOK)
 
-	reader := bufio.NewReader(file)
-	if !skipDownloadLines(reader, offset-1) {
-		return
-	}
-	var written int64
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 {
-			line = bytes.TrimRight(line, "\r\n")
-			if written > 0 {
-				_, _ = c.ctx.Writer.Write([]byte("\n"))
-			}
-			_, _ = c.ctx.Writer.Write(line)
-			written++
-			if limit >= 0 && written >= limit {
-				break
-			}
-		}
-		if err != nil {
-			break
-		}
-	}
+	writeDownloadLines(c.ctx.Writer, file, offset, limit)
 }
 
 func (c *IsolatedSessionController) UploadFile() {
