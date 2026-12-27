@@ -323,6 +323,8 @@ osb command session delete <sandbox-id> <session-id> -o json
 
 `osb terminal` attaches your current terminal to a real PTY inside the sandbox (colors, `stty`, and resize all behave like a local shell). Exit the remote shell (or press Ctrl-D) to leave; the remote exit code becomes the command's exit code.
 
+To disconnect locally even if the sandbox freezes, press Enter then type `~.` (or type `~.` immediately after connecting). The CLI exits with status 0 and prints the retained PTY session ID. At the start of a line, type `~~` to send a literal `~`.
+
 If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
 
 ```bash
