@@ -38,6 +38,10 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, RuntimeConfig
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
+from opensandbox_server.services.fast_sandbox.create_mapping import (
+    SOURCE_SNAPSHOT_ANNOTATION,
+    map_template_create_request,
+)
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathConflict,
@@ -298,6 +302,10 @@ def snapshot_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     monkeypatch.setattr(
         "opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo
     )
+    monkeypatch.setattr(
+        "opensandbox_server.services.fast_sandbox.snapshot_runtime.get_snapshot_repository",
+        lambda: repo,
+    )
     service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
     try:
         yield service, repo, fastpath, k8s
@@ -306,7 +314,7 @@ def snapshot_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
 
 
 async def _restore_snapshot(
-    fastpath: FakeFastPathClient, snapshot_id: str, limits: dict[str, str]
+    fastpath: FakeFastPathClient, snapshot_id: str, limits: dict[str, str], *, init: bool = False,
 ) -> CreateSandboxResponse:
     k8s = Mock(spec=K8sClient)
     k8s.get_cached_custom_object.return_value = None
@@ -332,7 +340,11 @@ async def _restore_snapshot(
         k8s_client=k8s,
     )
     request = CreateSandboxRequest.model_validate(
-        {"snapshotId": snapshot_id, "timeout": 600, "resourceLimits": limits}
+        {
+            "snapshotId": snapshot_id, "timeout": 600, "resourceLimits": limits,
+            "extensions": {"bootstrap.execd.runtime-init": "enable"} if init else {},
+            "metadata": {"source-snapshot-id": "forged"},
+        }
     )
     return await service.create_sandbox(await resolve_sandbox_image_from_request(request))
 
@@ -342,6 +354,90 @@ def _publish_full_snapshot(fastpath: FakeFastPathClient, snapshot_id: str) -> No
     fastpath.get_by_name[("default", name)] = _Response(
         _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, template_name=name, mode=pb2.SNAPSHOT_MODE_FULL)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hops", [1, 2])
+async def test_full_snapshot_chain_keeps_runtime_env(snapshot_stack: _SnapshotStack, hops: int):
+    service, repo, fastpath, k8s = snapshot_stack
+    env = {"MODE": "production"}
+    limits = {"cpu": "2", "memory": "1Gi"}
+    mapped = map_template_create_request(
+        CreateSandboxRequest.model_validate({
+            "templateId": "tpl-1", "timeout": 600, "env": env,
+            "extensions": {"bootstrap.execd.runtime-init": "enable"},
+        }),
+        sandbox_id=SANDBOX_ID, namespace="default",
+        image_ref="oci://reg/t@sha256:" + "a" * 64, entrypoint=["sh"],
+    )
+    assert SOURCE_SNAPSHOT_ANNOTATION not in mapped.annotations
+    sandbox_id = SANDBOX_ID
+    for step in range(hops + 1):
+        cr = _sandbox_cr(
+            mapped.image, resources={"limits": limits},
+            actionBindings=[{"handler": b.handler, "input": b.input} for b in mapped.action_bindings],
+        )
+        cr["metadata"]["annotations"] = dict(mapped.annotations)
+        k8s.sandbox_crs[("default", sandbox_id)] = cr
+        created = service.create_snapshot(sandbox_id, CreateSnapshotRequest.model_validate({"mode": "full"}))
+        _publish_full_snapshot(fastpath, created.id)
+        assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+        record = repo.get(created.id)
+        assert record is not None and record.restore_config.runtime_envs == env
+        restored = await _restore_snapshot(fastpath, created.id, limits, init=step == hops)
+        sandbox_id = restored.id
+        mapped = fastpath.restore_requests[-1]
+        assert mapped.annotations[SOURCE_SNAPSHOT_ANNOTATION] == created.id
+        bindings = [b for b in mapped.action_bindings if b.handler == "runtime-init"]
+        if step < hops:
+            assert not bindings
+        else:
+            assert len(bindings) == 1
+            assert json.loads(bindings[0].input)["envs"] == env
+
+
+def test_missing_full_snapshot_source_fails_before_rpc(snapshot_stack: _SnapshotStack):
+    service, _, fastpath, k8s = snapshot_stack
+    cr = k8s.sandbox_crs[("default", SANDBOX_ID)]
+    cr["metadata"]["annotations"] = {SOURCE_SNAPSHOT_ANNOTATION: SNAPSHOT_ID}
+    with pytest.raises(HTTPException) as error:
+        service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+    assert "source snapshot" in str(error.value.detail)
+    assert not fastpath.create_requests
+
+
+def test_full_capture_inherits_auth_but_never_startup_envs(snapshot_stack: _SnapshotStack):
+    service, repo, fastpath, k8s = snapshot_stack
+    repo.create(SnapshotRecord(
+        id=SNAPSHOT_ID, source_sandbox_id="original",
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+        restore_config=SnapshotRestoreConfig(
+            backend="fsb", execd_auth_enabled=True,
+            runtime_envs={"MODE": "production", "EXECD_ENVS": "ignored", "EXECD_ACCESS_TOKEN": "ignored"},
+        ),
+    ))
+    cr = k8s.sandbox_crs[("default", SANDBOX_ID)]
+    cr["metadata"]["annotations"] = {SOURCE_SNAPSHOT_ANNOTATION: SNAPSHOT_ID}
+    created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+    record = repo.get(created.id)
+    assert record is not None
+    assert record.restore_config.runtime_envs == {"MODE": "production"}
+    assert record.restore_config.execd_auth_enabled is True
+    assert len(fastpath.create_requests) == 1
+
+
+@pytest.mark.parametrize("mode, bindings", [
+    ("rootfsOnly", []),
+    ("full", [{"handler": "runtime-init", "input": '{"envs": {}}'}]),
+])
+def test_capture_skips_source_lookup_for_rootfs_or_explicit_binding(mode, bindings):
+    runtime, _, k8s = _runtime()
+    cr = k8s.sandbox_crs[("default", SANDBOX_ID)]
+    cr["metadata"]["annotations"] = {SOURCE_SNAPSHOT_ANNOTATION: SNAPSHOT_ID}
+    cr["spec"]["actionBindings"] = bindings
+    status = runtime.create_snapshot("next", SANDBOX_ID, mode=mode)
+    assert status.state == SnapshotState.CREATING
+    assert status.runtime_envs == {}
 
 
 def test_supports_create_snapshot() -> None:

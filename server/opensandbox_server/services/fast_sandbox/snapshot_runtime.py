@@ -35,7 +35,12 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 
+from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
 from opensandbox_server.services.constants import EXECD_ACCESS_TOKEN_ENV
+from opensandbox_server.services.fast_sandbox.create_mapping import (
+    RUNTIME_INIT_RESERVED_ENVS,
+    SOURCE_SNAPSHOT_ANNOTATION,
+)
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathError,
@@ -214,7 +219,9 @@ class FastSandboxSnapshotRuntime:
                     ),
                 )
             metadata = source_cr.get("metadata")
-            uid = metadata.get("uid") if isinstance(metadata, dict) else None
+            if not isinstance(metadata, dict):
+                metadata = {}
+            uid = metadata.get("uid")
             if not isinstance(uid, str) or not uid.strip():
                 return SnapshotRuntimeStatus(
                     state=SnapshotState.FAILED,
@@ -244,14 +251,19 @@ class FastSandboxSnapshotRuntime:
                     )
                 if mode is None or (cpu and memory):
                     resource_limits = {"cpu": str(cpu), "memory": str(memory)}
-            runtime_config = self._parse_source_runtime_init(source_spec)
+            annotations = metadata.get("annotations") or {}
+            source_id = (
+                annotations.get(SOURCE_SNAPSHOT_ANNOTATION)
+                if mode != SNAPSHOT_MODE_ROOTFS_ONLY else None
+            )
+            runtime_config = self._parse_source_runtime_init(source_spec, source_id, ns)
             if runtime_config is None:
                 return SnapshotRuntimeStatus(
                     state=SnapshotState.FAILED,
                     reason="snapshot_runtime_create_failed",
                     message=(
                         f"Cannot snapshot sandbox {sandbox_id}: its Sandbox CR "
-                        "runtime-init configuration could not be read or is invalid."
+                        "runtime-init configuration or source snapshot is missing or invalid."
                     ),
                 )
             runtime_envs, execd_auth_enabled = runtime_config
@@ -424,7 +436,9 @@ class FastSandboxSnapshotRuntime:
         return cr if isinstance(cr, dict) else {}
 
     @staticmethod
-    def _parse_source_runtime_init(spec: dict) -> tuple[dict[str, str], bool] | None:
+    def _parse_source_runtime_init(
+        spec: dict, source_id: str | None, namespace: str,
+    ) -> tuple[dict[str, str], bool] | None:
         """Capture immutable runtime-init and execd-auth state from a source Sandbox CR spec."""
         raw_spec_envs = spec.get("envs", [])
         if not isinstance(raw_spec_envs, list):
@@ -481,10 +495,29 @@ class FastSandboxSnapshotRuntime:
                     if value:
                         execd_auth_enabled = True
                     continue
-                runtime_envs[key] = value
+                if key.strip().upper() not in RUNTIME_INIT_RESERVED_ENVS:
+                    runtime_envs[key] = value
             # Presence is authoritative even without local signing-key configuration.
             if "accessTokenHash" in payload or "accessTokenVerifier" in payload:
                 execd_auth_enabled = True
+        # A Full restore without runtime-init keeps execd memory. A new binding,
+        # even an explicitly empty one, supersedes that inherited state.
+        if not found_runtime_init and source_id is not None:
+            source = get_snapshot_repository().get(source_id)
+            if (
+                source is None
+                or source.status.state != SnapshotState.READY
+                or source.mode == SNAPSHOT_MODE_ROOTFS_ONLY
+                or source.restore_config.backend != "fsb"
+                or source.namespace not in (None, namespace)
+                or source.restore_config.runtime_envs is None
+            ):
+                return None
+            runtime_envs = {
+                key: value for key, value in source.restore_config.runtime_envs.items()
+                if key.strip().upper() not in RUNTIME_INIT_RESERVED_ENVS
+            }
+            execd_auth_enabled = execd_auth_enabled or source.restore_config.execd_auth_enabled
         return runtime_envs, execd_auth_enabled
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:
