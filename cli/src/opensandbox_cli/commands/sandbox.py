@@ -195,9 +195,9 @@ def sandbox_create(
             file_conflicts.append("--image")
         if image_auth_username or image_auth_password:
             file_conflicts.append("--image-auth-username/--image-auth-password")
-        if template:
+        if template is not None:
             file_conflicts.append("--template")
-        if snapshot_id:
+        if snapshot_id is not None:
             file_conflicts.append("--snapshot-id")
         if inherit_snapshot_resources:
             file_conflicts.append("--inherit-snapshot-resources")
@@ -260,6 +260,10 @@ def sandbox_create(
         secure_access = file_req["secure_access"]
         lifecycle = file_req["lifecycle"]
     else:
+        for option, value in (("--template", template), ("--snapshot-id", snapshot_id)):
+            if value is not None and not value.strip():
+                raise click.ClickException(f"{option} must not be blank.")
+
         if inherit_snapshot_resources and not snapshot_id:
             raise click.ClickException("--inherit-snapshot-resources requires --snapshot-id.")
         if inherit_snapshot_resources and resources_kv:

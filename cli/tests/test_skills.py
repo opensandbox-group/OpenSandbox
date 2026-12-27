@@ -726,6 +726,8 @@ class TestSkillCliAlignment:
         assert {"-o", "--output"} <= _option_names(session_delete_cmd)
 
     def test_sandbox_lifecycle_skill_matches_sandbox_cli(self) -> None:
+        content = _read_builtin_skill("opensandbox-sandbox-lifecycle.md")
+        assert "`osb sandbox create -o json`" in content
         create_cmd = _command(["sandbox", "create"])
         resume_cmd = _command(["sandbox", "resume"])
         endpoint_cmd = _command(["sandbox", "endpoint"])
