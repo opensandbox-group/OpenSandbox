@@ -415,7 +415,8 @@ func (m *MergedView) WriteFileReader(path string, r io.Reader, perm os.FileMode)
 		}
 		info, err := lower.Lstat(rel)
 		_ = lower.Close()
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// An upper directory can shadow a lower file. Its children have no lower mode to inherit.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return 0, err
 		}
 		if err == nil && info.Mode().IsRegular() {

@@ -138,6 +138,32 @@ func TestMergedView_WriteFileReaderKeepsLowerMode(t *testing.T) {
 	require.Equal(t, "original", string(original))
 }
 
+func TestMergedView_WriteFileReaderBelowShadowedLowerFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("session file ownership requires POSIX")
+	}
+	mv := newTestMergedView(t, WorkspaceOverlay)
+	lower := filepath.Join(mv.LowerDir, "d")
+	require.NoError(t, os.WriteFile(lower, []byte("original"), 0o755))
+	require.NoError(t, mv.MkdirAll("d/sub", 0o755))
+	control := filepath.Join(mv.UpperDir, "d", "sub", "control")
+	require.NoError(t, os.WriteFile(control, nil, 0o666))
+	want, err := os.Stat(control)
+	require.NoError(t, err)
+
+	_, err = mv.WriteFileReader("d/sub/new.txt", strings.NewReader("new"), 0o666)
+	require.NoError(t, err)
+	info, err := mv.Stat("d/sub/new.txt")
+	require.NoError(t, err)
+	require.Equal(t, want.Mode(), info.Mode())
+	data, err := mv.ReadFile("d/sub/new.txt")
+	require.NoError(t, err)
+	require.Equal(t, "new", string(data))
+	original, err := os.ReadFile(lower)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(original))
+}
+
 func TestMergedView_WriteFileReaderRejectsLowerModeOutsideWorkspace(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("session file ownership requires POSIX")
