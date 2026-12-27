@@ -326,6 +326,10 @@ func runHTTPServer(
 	// Watch streams never end on their own, so end them when shutdown starts.
 	stopWatchesOnShutdown := context.AfterFunc(serverCtx, controller.StopFileWatches)
 	defer stopWatchesOnShutdown()
+	// So that a triggered hook in flight ends with its request, instead of
+	// outliving the server's shutdown grace period.
+	stopHooksOnShutdown := context.AfterFunc(serverCtx, initManager.StopTriggeredHooks)
+	defer stopHooksOnShutdown()
 	startup := func() error {
 		if flag.RuntimeInit {
 			// Runtime-init mode: preStart and the entrypoint are applied by

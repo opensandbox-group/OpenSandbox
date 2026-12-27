@@ -1066,14 +1066,7 @@ func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
 		require.True(t, ok)
 		done <- lifecycle.RunHookReported(runCtx, hook)
 	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(started); err == nil {
-			break
-		}
-		require.True(t, time.Now().Before(deadline), "the hook did not start")
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForFile(t, started)
 
 	req := validInitRequest()
 	req.SandboxID = "sandbox-next"
@@ -1086,6 +1079,47 @@ func TestTriggeredHookRunEndsWhenTheAllocationIsReplaced(t *testing.T) {
 		assert.Contains(t, result.Error, "context canceled")
 	case <-time.After(10 * time.Second):
 		t.Fatal("the hook of the previous allocation kept running")
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		require.True(t, time.Now().Before(deadline), "%s was not created in time", path)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Shutdown ends a triggered hook that is still running: in a sandbox whose
+// processes execd does not supervise, nothing else would end it.
+func TestTriggeredHookRunEndsWhenExecdShutsDown(t *testing.T) {
+	clearInitManager(t)
+	started := filepath.Join(t.TempDir(), "started")
+	manager := newTestInitManager(t, RuntimeInitConfig{TemplateLifecycle: &lifecycle.Config{
+		PrePause: &lifecycle.Hook{Command: []string{"sh", "-c", "touch " + started + "; sleep 30"}},
+	}})
+	t.Cleanup(manager.StopPeriodic)
+
+	done := make(chan lifecycle.RunResult, 1)
+	go func() {
+		hook, runCtx, ok, err := manager.TriggerHook(lifecycle.EventPrePause, binding.CurrentSnapshot())
+		require.NoError(t, err)
+		require.True(t, ok)
+		done <- lifecycle.RunHookReported(runCtx, hook)
+	}()
+	waitForFile(t, started)
+
+	manager.StopTriggeredHooks()
+
+	select {
+	case result := <-done:
+		assert.Contains(t, result.Error, "context canceled")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the hook kept running after shutdown")
 	}
 }
 

@@ -209,6 +209,19 @@ func (m *RuntimeInitManager) stopPeriodicLocked() {
 	}
 }
 
+// StopTriggeredHooks ends the triggered hook runs in flight (process
+// shutdown). A hook runs in a process group of its own, so in a sandbox whose
+// processes execd does not supervise, nothing else ends one that is still
+// running when execd exits.
+func (m *RuntimeInitManager) StopTriggeredHooks() {
+	if m == nil {
+		return
+	}
+	if state := m.lifecycle.Load(); state != nil && state.hookRun != nil {
+		state.hookRun.cancel()
+	}
+}
+
 // MarkReady records that user workloads are allowed to run. The legacy
 // startup path calls it after preStart + entrypoint; the /init path after
 // applying the binding.
