@@ -20,6 +20,9 @@ package runtime
 import (
 	"errors"
 	"os"
+	"os/user"
+	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 
@@ -63,12 +66,42 @@ func TestBuildCredential_SameIdentityReturnsNil(t *testing.T) {
 }
 
 func TestSameProcessGroupsCurrentUID(t *testing.T) {
-	// The daemon's own uid must resolve to its own primary GID in any sane
-	// environment (root container: root/0/0; dev laptop: the logged-in user).
-	assert.True(t, sameProcessGroups(uint32(os.Getuid())))
+	// A container or login session may inherit different groups from the account.
+	uid := os.Getuid()
+	want := currentAccountMatchesProcessGroups(uid)
+	assert.Equal(t, want, sameProcessGroups(uint32(uid)))
 
 	// An unknown uid never matches.
 	assert.False(t, sameProcessGroups(4294967294))
+}
+
+func currentAccountMatchesProcessGroups(uid int) bool {
+	account, err := user.LookupId(strconv.Itoa(uid))
+	if err != nil {
+		return false
+	}
+	primary, err := strconv.Atoi(account.Gid)
+	if err != nil || primary != os.Getgid() {
+		return false
+	}
+	ids, err := account.GroupIds()
+	if err != nil {
+		return false
+	}
+	accountGroups := make([]int, len(ids))
+	for i, id := range ids {
+		accountGroups[i], err = strconv.Atoi(id)
+		if err != nil {
+			return false
+		}
+	}
+	processGroups, err := os.Getgroups()
+	if err != nil {
+		return false
+	}
+	slices.Sort(accountGroups)
+	slices.Sort(processGroups)
+	return slices.Equal(accountGroups, processGroups)
 }
 
 func TestBuildCredential_IdentitySwitchBuildsCredential(t *testing.T) {
