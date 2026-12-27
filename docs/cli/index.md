@@ -154,10 +154,15 @@ Use `--` before the command payload. Pass `--argv` to bypass shell parsing, or i
 osb command run <sandbox-id> -o raw -- sh -c 'echo "$HOME" | tr a-z A-Z'
 osb command run <sandbox-id> -o raw --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" '$HOME'
 
-# Background execution + status/log polling + interrupt
+# Start a background command and inspect it once
 osb command run <sandbox-id> --background -o json -- sh -c "sleep 10; echo done"
 osb command status <sandbox-id> <execution-id> -o json
 osb command logs <sandbox-id> <execution-id> -o json
+
+# Continue from the last saved log page and wait for completion
+osb command wait <sandbox-id> <execution-id> --cursor <byte-offset> --timeout 5m -o raw
+
+# Cancel a running command explicitly
 osb command interrupt <sandbox-id> <execution-id> -o json
 
 # Persistent Bash session (preserves working directory and exported variables)
@@ -170,7 +175,17 @@ osb command session delete <sandbox-id> <session-id> -o json
 osb terminal <sandbox-id> -w /workspace
 ```
 
+`command wait` follows an existing background command and returns its exit code. By default it streams combined stdout and stderr from byte zero. Resume with the `cursor` returned by `command logs` or a previous wait. The optional `--timeout` limits local polling. A timeout (exit 124) or Ctrl+C (exit 130) leaves the remote command running. The global `--request-timeout` still applies to individual SDK requests.
+
+Use `-o json` for one JSON object per line or `-o yaml` for separate YAML documents. Each nonempty log page contains `content` and its next byte `cursor`. Save them together. On completion or local timeout, the final record contains `cursor`, `exit_code`, `error` and `timed_out`.
+
 ### Files
+
+To read part of a text file, use `--offset` for the first line (1-based) and `--limit` for the maximum number of lines. Both accept positive signed 64-bit integers. With only `--limit`, reading starts at line 1. With only `--offset`, reading continues to the end. In line mode, execd joins the selected lines with LF and does not append a final newline. Omit both flags to read the whole file as usual.
+
+```bash
+osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw
+```
 
 Regular-file downloads stage atomically into the target directory and replace the destination only after transfer succeeds (streaming directly when targeting `/dev/stdout`):
 

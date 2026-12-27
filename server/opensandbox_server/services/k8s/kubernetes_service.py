@@ -58,7 +58,10 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.egress_signing import parse_recorded_jwk
 from opensandbox_server.services.jwks import JWKSBackendError
-from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
+from opensandbox_server.services.endpoint_auth import (
+    generate_egress_token,
+    generate_execd_access_token,
+)
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.helpers import (
@@ -897,25 +900,28 @@ class KubernetesSandboxService(
             },
         )
 
-    def _ensure_secure_access_support(self, request: CreateSandboxRequest) -> None:
-        """Validate that secure access can be enforced for the configured exposure mode."""
+    def _ensure_secure_access_support(self, request: CreateSandboxRequest) -> Optional[str]:
+        """Validate that secure access can be enforced and return the active signing key ID."""
         if not request.secure_access:
-            return
+            return None
         if (
             self.ingress_config
             and self.ingress_config.mode == INGRESS_MODE_GATEWAY
             and getattr(self.workload_provider, "ingress_enabled", True)
+            and self.ingress_config.secure_access is not None
         ):
-            return
+            return self.ingress_config.secure_access.active_key
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": SandboxErrorCodes.INVALID_PARAMETER,
                 "message": (
                     "secureAccess is currently supported only for Kubernetes sandboxes exposed "
-                    "through ingress.mode='gateway' with workload ingress routing enabled. "
-                    "Configure ingress gateway mode (and agent_sandbox.ingress_enabled=true when using "
-                    "agent-sandbox) or disable secureAccess."
+                    "through ingress.mode='gateway' with workload ingress routing enabled and "
+                    "[ingress.secure_access] signing keys configured. "
+                    "Configure ingress gateway mode with [ingress.secure_access] keys "
+                    "(and agent_sandbox.ingress_enabled=true when using agent-sandbox) "
+                    "or disable secureAccess."
                 ),
             },
         )
@@ -1299,7 +1305,7 @@ class KubernetesSandboxService(
             request.timeout,
             self.app_config.server.max_sandbox_timeout_seconds,
         )
-        self._ensure_secure_access_support(request)
+        secure_access_key_id = self._ensure_secure_access_support(request)
         self._ensure_image_auth_support(request)
         self._ensure_idle_policy_support(request)
         self._ensure_execd_auth_env_allowed(request)
@@ -1361,7 +1367,8 @@ class KubernetesSandboxService(
                 sandbox_id=sandbox_id,
                 created_at=created_at,
                 egress_token_factory=generate_egress_token,
-                secure_access_token_factory=generate_secure_access_token,
+                secure_access_key_id=secure_access_key_id,
+                execd_token_factory=generate_execd_access_token,
                 sandbox_namespace=resolved_ns,
                 tenant_name=tenant.name if tenant is not None else None,
             )
@@ -2151,7 +2158,8 @@ class KubernetesSandboxService(
                     },
                 )
             if expires is None:
-                _attach_secure_access_headers(endpoint, workload)
+                secure_cfg = self.ingress_config.secure_access if self.ingress_config else None
+                _attach_secure_access_headers(endpoint, workload, secure_cfg)
             _attach_egress_auth_headers(endpoint, workload, port)
             _attach_execd_auth_headers(endpoint, workload, port, self._execd_token_manager)
             return endpoint

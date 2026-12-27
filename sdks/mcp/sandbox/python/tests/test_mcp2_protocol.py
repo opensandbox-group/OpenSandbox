@@ -34,7 +34,7 @@ from opensandbox.models.sandboxes import SandboxImageAuth, SandboxImageSpec, San
 
 from opensandbox_mcp.server import create_server
 
-_EXPECTED_TOOL_COUNT = 21
+_EXPECTED_TOOL_COUNT = 23
 _EXPECTED_NEGOTIATED_VERSION = LATEST_HANDSHAKE_VERSION
 
 
@@ -43,6 +43,7 @@ class _FakeManager:
         self.config = config
         self.closed = False
         self.killed: list[str] = []
+        self.paused: list[str] = []
 
     @classmethod
     async def create(cls, connection_config=None):
@@ -50,6 +51,9 @@ class _FakeManager:
 
     async def kill_sandbox(self, sandbox_id: str) -> None:
         self.killed.append(sandbox_id)
+
+    async def pause_sandbox(self, sandbox_id: str) -> None:
+        self.paused.append(sandbox_id)
 
     async def close(self) -> None:
         self.closed = True
@@ -134,6 +138,8 @@ async def test_mcp2_initialize_and_list_tools() -> None:
     assert {
         "sandbox_create",
         "sandbox_kill",
+        "sandbox_pause",
+        "sandbox_resume",
         "command_run",
         "command_get_status",
         "command_get_logs",
@@ -156,6 +162,22 @@ async def test_mcp2_tool_call_round_trips_structured_output(
     assert isinstance(result, types.CallToolResult)
     assert result.is_error is False
     assert result.structured_content == {"status": "killed"}
+
+
+async def test_mcp2_sandbox_pause_round_trips_structured_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _FakeManager)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        result = await mcp_session.call_tool(
+            "sandbox_pause", {"sandbox_id": "sandbox-1"}
+        )
+
+    assert isinstance(result, types.CallToolResult)
+    assert result.is_error is False
+    assert result.structured_content == {"status": "paused"}
 
 
 @pytest.mark.parametrize(

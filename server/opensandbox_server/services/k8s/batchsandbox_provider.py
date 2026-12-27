@@ -39,6 +39,8 @@ from opensandbox_server.services.constants import (
     EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
     SANDBOX_MANAGED_PVCS_ANNOTATION,
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SandboxErrorCodes,
 )
 from opensandbox_server.services.helpers import (
@@ -633,7 +635,12 @@ class BatchSandboxProvider(WorkloadProvider):
                     "annotations": {
                         k: v
                         for k, v in (annotations or {}).items()
-                        if k != SANDBOX_MANAGED_PVCS_ANNOTATION
+                        if k
+                        not in (
+                            SANDBOX_MANAGED_PVCS_ANNOTATION,
+                            SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
+                            SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
+                        )
                     },
                 },
                 "spec": pod_spec,

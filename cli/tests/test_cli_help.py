@@ -107,8 +107,16 @@ class TestCommandHelp:
     def test_command_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["command", "--help"])
         assert result.exit_code == 0
-        for subcmd in ("run", "status", "logs", "interrupt", "session"):
+        for subcmd in ("run", "status", "logs", "wait", "interrupt", "session"):
             assert subcmd in result.output
+
+    def test_command_wait_help(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["command", "wait", "--help"])
+        assert result.exit_code == 0
+        assert "SANDBOX_ID EXECUTION_ID" in result.output
+        assert "--cursor" in result.output
+        assert "--timeout" in result.output
+        assert "local" in result.output
 
     def test_command_session_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["command", "session", "--help"])
@@ -118,6 +126,13 @@ class TestCommandHelp:
 
 
 class TestFileHelp:
+    def test_cat_help_describes_line_range(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["file", "cat", "--help"])
+        assert result.exit_code == 0
+        assert "--offset" in result.output
+        assert "1-based" in result.output
+        assert "--limit" in result.output
+
     def test_file_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["file", "--help"])
         assert result.exit_code == 0
