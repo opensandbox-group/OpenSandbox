@@ -40,6 +40,7 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_PVCS_ANNOTATION,
@@ -660,6 +661,10 @@ spec:
                 address="gateway.example.com",
                 route=GatewayRouteModeConfig(mode="header"),
             ),
+            secure_access=SecureAccessConfig(
+                active_key="a",
+                keys=[SecureAccessKey(key_id="a", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0")],
+            ),
         )
         k8s_service.ingress_config = k8s_service.app_config.ingress
         k8s_service.workload_provider.create_workload.return_value = {
@@ -672,16 +677,39 @@ spec:
         }
 
         with patch(
-            "opensandbox_server.services.k8s.kubernetes_service.generate_secure_access_token",
-            return_value="secure-token",
+            "opensandbox_server.services.k8s.kubernetes_service.generate_execd_access_token",
+            return_value="execd-fallback-token",
         ):
             await k8s_service.create_sandbox(create_sandbox_request)
 
         _, kwargs = k8s_service.workload_provider.create_workload.call_args
-        assert kwargs["annotations"][SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY] == "secure-token"
-        # execd enforces the same token on its own API so the pod-IP path is
-        # no longer open to peer sandboxes.
-        assert kwargs["env"][EXECD_ACCESS_TOKEN_ENV] == "secure-token"
+        assert kwargs["annotations"][SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] == "v1:a"
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in kwargs["annotations"]
+        # When [execd].auth_signing_key_file is unset, execd still receives a
+        # per-sandbox fallback token so direct pod-IP access stays protected.
+        assert kwargs["env"][EXECD_ACCESS_TOKEN_ENV] == "execd-fallback-token"
+
+    @pytest.mark.asyncio
+    async def test_create_sandbox_rejects_secure_access_without_signing_keys(
+        self, k8s_service, create_sandbox_request
+    ):
+        create_sandbox_request.secure_access = True
+        k8s_service.app_config.ingress = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="gateway.example.com",
+                route=GatewayRouteModeConfig(mode="header"),
+            ),
+        )
+        k8s_service.ingress_config = k8s_service.app_config.ingress
+
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+        assert "ingress.secure_access" in exc_info.value.detail["message"]
+        k8s_service.workload_provider.create_workload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_sandbox_without_secure_access_does_not_inject_execd_token(
@@ -1001,6 +1029,143 @@ spec:
             OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token",
         }
         assert OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER not in endpoint.headers
+
+    def test_get_endpoint_derives_stateless_secure_access_token_cross_lang_vector(
+        self, k8s_service
+    ):
+        # Cross-language vector shared with components/ingress/pkg/signature/signature_test.go.
+        k8s_service.ingress_config = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="gateway.example.com",
+                route=GatewayRouteModeConfig(mode="header"),
+            ),
+            secure_access=SecureAccessConfig(
+                active_key="a",
+                keys=[
+                    SecureAccessKey(key_id="a", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0"),
+                ],
+            ),
+        )
+        # Also covers AgentSandbox normalized CR metadata.name != sandbox_id and
+        # verifies opensandbox.io/secure-access takes precedence over legacy token.
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {
+                "namespace": "tenant-a",
+                "name": "sandbox-12345",
+                "uid": "550e8400-e29b-41d4-a716-446655440000",
+                "annotations": {
+                    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "stale-legacy-token",
+                },
+            }
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="gateway.example.com",
+            headers={"OpenSandbox-Ingress-To": "12345-8080"},
+        )
+
+        endpoint = k8s_service.get_endpoint("12345", 8080)
+
+        assert endpoint.headers == {
+            "OpenSandbox-Ingress-To": "12345-8080",
+            OPEN_SANDBOX_SECURE_ACCESS_HEADER: "6I-872xcL0eg4MB5lcXuHRwyOWrBt_-W",
+        }
+
+    @pytest.mark.parametrize(
+        "annotation_value,metadata_override,with_keys",
+        [
+            ("bad-format", {}, True),
+            ("v2:a", {}, True),
+            ("v1:z", {}, True),
+            ("v1:a", {"uid": ""}, True),
+            ("v1:a", {"namespace": ""}, True),
+            ("v1:a", {"name": ""}, True),
+            ("v1:a", {}, False),
+        ],
+    )
+    def test_get_endpoint_stateless_secure_access_fails_closed_with_503(
+        self, k8s_service, annotation_value, metadata_override, with_keys
+    ):
+        k8s_service.ingress_config = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="gateway.example.com",
+                route=GatewayRouteModeConfig(mode="header"),
+            ),
+            secure_access=(
+                SecureAccessConfig(
+                    active_key="a",
+                    keys=[
+                        SecureAccessKey(key_id="a", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0"),
+                    ],
+                )
+                if with_keys
+                else None
+            ),
+        )
+        metadata = {
+            "namespace": "tenant-a",
+            "name": "sandbox-12345",
+            "uid": "550e8400-e29b-41d4-a716-446655440000",
+            "annotations": {
+                SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: annotation_value,
+                # Legacy token must never weaken or bypass a malformed/unresolvable v1 annotation.
+                SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "legacy-should-not-win",
+            },
+        }
+        metadata.update(metadata_override)
+        k8s_service.workload_provider.get_workload.return_value = {"metadata": metadata}
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="gateway.example.com",
+            headers={"OpenSandbox-Ingress-To": "sandbox-12345-8080"},
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.get_endpoint("sandbox-12345", 8080)
+
+        assert exc_info.value.status_code == 503
+
+    def test_get_endpoint_signed_url_succeeds_when_static_key_retired(
+        self, k8s_service
+    ):
+        # Rotating active_key to "b" and retiring "a" breaks static header derivation
+        # (503) for older sandboxes pinned to v1:a, while newly minted signed URLs
+        # under active_key "b" continue to succeed.
+        k8s_service.ingress_config = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="*.sandbox.example.com",
+                route=GatewayRouteModeConfig(mode="wildcard"),
+            ),
+            secure_access=SecureAccessConfig(
+                active_key="b",
+                keys=[
+                    SecureAccessKey(key_id="b", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0"),
+                ],
+            ),
+        )
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {
+                "namespace": "tenant-a",
+                "name": "sandbox-12345",
+                "uid": "550e8400-e29b-41d4-a716-446655440000",
+                "annotations": {
+                    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                },
+            }
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="sandbox-12345-8080.sandbox.example.com",
+        )
+
+        signed = k8s_service.get_endpoint("sandbox-12345", 8080, expires=2000000000)
+        assert signed.endpoint.endswith(".sandbox.example.com")
+        assert not signed.headers or OPEN_SANDBOX_SECURE_ACCESS_HEADER not in signed.headers
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.get_endpoint("sandbox-12345", 8080)
+        assert exc_info.value.status_code == 503
 
     def test_get_execd_endpoint_publishes_plaintext_env_token(self, k8s_service):
         # Plaintext EXECD_ACCESS_TOKEN in the workload env (what create_helpers injects

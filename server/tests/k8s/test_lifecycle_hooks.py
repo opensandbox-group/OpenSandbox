@@ -52,7 +52,6 @@ def test_create_context_transports_lifecycle_as_reserved_execd_env(
         "sandbox-1",
         datetime.now(timezone.utc),
         lambda: "egress-token",
-        lambda: "secure-token",
     )
 
     assert context.sandbox_env["USER_ENV"] == "value"
@@ -87,7 +86,6 @@ def test_create_context_never_transports_idle_policy_to_execd(
         "sandbox-1",
         datetime.now(timezone.utc),
         lambda: "egress-token",
-        lambda: "secure-token",
     )
 
     assert "idlePolicy" not in json.loads(context.sandbox_env[OPENSANDBOX_LIFECYCLE])
@@ -109,7 +107,6 @@ def test_create_context_never_transports_renewal_policy_to_execd(
         "sandbox-1",
         datetime.now(timezone.utc),
         lambda: "egress-token",
-        lambda: "secure-token",
     )
 
     assert "renewalPolicy" not in json.loads(context.sandbox_env[OPENSANDBOX_LIFECYCLE])
@@ -131,7 +128,6 @@ def test_create_context_skips_lifecycle_env_for_policy_only_lifecycle(
         "sandbox-1",
         datetime.now(timezone.utc),
         lambda: "egress-token",
-        lambda: "secure-token",
     )
 
     assert OPENSANDBOX_LIFECYCLE not in context.sandbox_env

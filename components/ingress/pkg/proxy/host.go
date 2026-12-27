@@ -100,12 +100,22 @@ func (p *Proxy) getSandboxHostDefinition(r *http.Request) (*sandboxHost, int, er
 		}
 	}
 
+	secureNamespace := endpoint.SandboxNamespace
+	if secureNamespace == "" {
+		secureNamespace = pr.namespace
+	}
+	secureResourceName := endpoint.SandboxName
+	if secureResourceName == "" {
+		secureResourceName = pr.sandboxID
+	}
 	if authStatus, authErr := p.verifySandboxAccess(
 		pr,
 		r,
 		need,
 		endpoint.SecureAccessToken,
 		endpoint.SecureAccessKeyID,
+		secureNamespace,
+		secureResourceName,
 		endpoint.SandboxUID,
 	); authErr != nil {
 		return nil, authStatus, authErr
@@ -242,7 +252,16 @@ func (p *Proxy) resolveEndpointWithWake(
 			if probe.SecureAccessErr != nil {
 				return fmt.Errorf("%w: %w", signature.ErrVerifierNotConfigured, probe.SecureAccessErr)
 			}
-			_, authErr := p.verifySandboxAccess(pr, r, probe.SecureAccessRequired, "", probe.SecureAccessKeyID, probe.SandboxUID)
+			_, authErr := p.verifySandboxAccess(
+				pr,
+				r,
+				probe.SecureAccessRequired,
+				"",
+				probe.SecureAccessKeyID,
+				pr.namespace,
+				pr.sandboxID,
+				probe.SandboxUID,
+			)
 			return authErr
 		})
 		if wakeErr == nil {
@@ -267,14 +286,27 @@ func (p *Proxy) verifySandboxAccess(
 	required bool,
 	expectedToken string,
 	keyID string,
+	namespace string,
+	resourceName string,
 	sandboxUID string,
 ) (int, error) {
 	if !required {
 		return 0, nil
 	}
 	present, accessTok := signature.SecureAccessHeaderInfo(r)
-	if present && expectedToken == "" && pr.routeKind == sandbox.RouteKindFastSandbox {
-		derived, err := p.secure.DeriveFastSandboxStaticToken(keyID, pr.namespace, pr.sandboxID, sandboxUID)
+	if present && expectedToken == "" {
+		var (
+			derived string
+			err     error
+		)
+		switch pr.routeKind {
+		case sandbox.RouteKindFastSandbox:
+			derived, err = p.secure.DeriveFastSandboxStaticToken(keyID, namespace, resourceName, sandboxUID)
+		case sandbox.RouteKindLegacy:
+			derived, err = p.secure.DeriveKubernetesStaticToken(keyID, namespace, resourceName, sandboxUID)
+		default:
+			err = fmt.Errorf("%w: unsupported route kind for secure access derivation", signature.ErrVerifierNotConfigured)
+		}
 		if err != nil {
 			return ingressRouteErrHTTPStatus(err), err
 		}

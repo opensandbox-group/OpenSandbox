@@ -14,7 +14,7 @@ Secure Access enforces **inbound** authentication on sandbox endpoints (HTTP and
 
 | Backend / Mode | `secureAccess: true` | Notes |
 |---|---|---|
-| **Kubernetes Pod (`BatchSandbox` / `agent-sandbox`, on-demand)** | Supported | Requires `[ingress] mode = "gateway"` (signed URLs also require `[ingress.secure_access]` keys). |
+| **Kubernetes Pod (`BatchSandbox` / `agent-sandbox`, on-demand)** | Supported | Requires `[ingress] mode = "gateway"` with `[ingress.secure_access]` keys shared with Ingress Gateway (static tokens are derived statelessly from `opensandbox.io/secure-access: "v1:<key_id>"` and CR identity, avoiding plaintext token annotations; configure `[execd].auth_signing_key_file` as well to avoid plaintext `EXECD_ACCESS_TOKEN` in Pod env). |
 | **Fast Sandbox (`fsb-`, image / template / snapshot)** | Supported | Requires `[ingress] mode = "gateway"` with `[ingress.secure_access]` keys shared with Ingress Gateway; Header/URI modes use expiring `f2.` signed scopes, Wildcard uses OSEP-0011 signed labels. When `[execd].auth_signing_key_file` is configured, guest `execd` token auth is layered automatically for `image` creates, and for `templateId` creates or `snapshotId` restores when `extensions["bootstrap.execd.runtime-init"] = "enable"` is passed on a `runtime-init`-capable pool (template creates without `runtime-init` are accepted with ingress protection only). |
 | **Kubernetes `extensions.poolRef` (pre-warmed `Pool`)** | Rejected (`400`) | Pre-created pool Pods cannot receive per-sandbox `EXECD_ACCESS_TOKEN` at startup. |
 | **Docker** | Rejected (`400`) | Not supported via per-sandbox `secureAccess: true`. |
@@ -97,7 +97,7 @@ The Ingress Gateway checks inbound requests in fixed order and strips authentica
 
 ## Server and Gateway Configuration (Administrators)
 
-For Kubernetes Pod sandboxes, static header tokens work whenever `[ingress] mode = "gateway"` is enabled. For Fast Sandbox (`fsb-`) static header tokens — and for signed short-lived URLs on any backend — at least one HMAC signing key shared between the Lifecycle Server and the Ingress Gateway is also required:
+Enabling `secureAccess: true` (static header tokens and signed short-lived URLs) on Kubernetes Pod (`BatchSandbox` / `agent-sandbox`) or Fast Sandbox (`fsb-`) backends requires `[ingress] mode = "gateway"` and at least one HMAC signing key shared between the Lifecycle Server and the Ingress Gateway:
 
 ```toml
 [ingress]
@@ -118,7 +118,8 @@ key = "<raw-base64-encoded-secret>"
 ```
 
 - **Helm & Kubernetes Secrets**: Configure `server.gateway.secureAccess` (or `server.gateway.secureAccess.existingSecret`) on the `opensandbox-server` chart, or inject `OPENSANDBOX_SECURE_ACCESS_KEYS` (`a=<base64>[,b=...]`) and `OPENSANDBOX_SECURE_ACCESS_ACTIVE_KEY` (`a`) via environment variables (and `--secure-access-keys` on `opensandbox-ingress-gateway`).
-- **Zero-downtime key rotation**: Append a new `key_id` entry to both Server and Gateway, deploy, then switch `active_key` to the new ID. Keep the retired key entry until both all previously issued signed URLs have expired and all secure Fast Sandboxes created with that key (pinned in `opensandbox.io/secure-access`) have terminated; removing it earlier causes `503` on endpoint lookup and existing static-token requests.
+- **Zero-downtime key rotation**: Append a new `key_id` entry to both Server and Gateway, deploy, then switch `active_key` to the new ID. Keep the retired key entry until both all previously issued signed URLs have expired and all secured Kubernetes Pod (`BatchSandbox` / `agent-sandbox`) and Fast Sandbox instances created with that key (pinned in `opensandbox.io/secure-access`) have terminated; removing it earlier causes `503` on endpoint lookup and existing static-token requests (newly minted signed URLs under the new `active_key` continue to work).
+- **Rolling upgrade from legacy plaintext annotations**: Upgrade Ingress Gateway (with `--secure-access-keys` configured) **before** upgrading Lifecycle Server so Gateway understands `opensandbox.io/secure-access` before Server stops writing `opensandbox.io/secure-access-token`. Both components continue reading legacy `opensandbox.io/secure-access-token` on pre-existing sandboxes during migration.
 
 ## Troubleshooting
 
@@ -126,4 +127,4 @@ key = "<raw-base64-encoded-secret>"
 |---|---|
 | `400 Bad Request` | `secureAccess: true` requested on Docker, with `extensions.poolRef`, or without gateway mode / `[ingress.secure_access]` keys; or `expires` query parameter is malformed (must be Unix epoch **seconds**). |
 | `401 Unauthorized` | Missing credential, mismatched `OpenSandbox-Secure-Access` header, expired signed URL, or gateway missing the `key_id` configured on the server. |
-| `503 Service Unavailable` | Fast Sandbox `opensandbox.io/secure-access` key ID missing from server/gateway signing keys, or FastPath backend predates annotation propagation support. |
+| `503 Service Unavailable` | `opensandbox.io/secure-access` annotation is malformed, CR `uid` is missing, its pinned `key_id` is missing from server/gateway signing keys, or FastPath backend predates annotation propagation support. |
