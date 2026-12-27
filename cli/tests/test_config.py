@@ -359,7 +359,7 @@ class TestConfigSet:
         assert result.exit_code == 1
         assert "Must be a boolean" in result.stderr
 
-    @pytest.mark.parametrize("raw", ["1h30m", "90s", "none"])
+    @pytest.mark.parametrize("raw", ["1h30m", "90s", "60s", "1m", "60", "none"])
     def test_default_timeout_accepts_duration_or_none(
         self, tmp_path: Path, raw: str
     ) -> None:
@@ -368,6 +368,19 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "defaults.timeout", raw)
         assert result.exit_code == 0
         assert load_config_file(cfg)["defaults"]["timeout"] == raw
+
+    @pytest.mark.parametrize("raw", ["0s", "30s", "59", "59s"])
+    def test_default_timeout_below_server_minimum_is_rejected(
+        self, tmp_path: Path, raw: str
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        assert self._invoke_set(cfg, "defaults.timeout", "10m").exit_code == 0
+        before = cfg.read_text(encoding="utf-8")
+        result = self._invoke_set(cfg, "defaults.timeout", raw)
+        assert result.exit_code == 1
+        assert "at least 60s" in result.stderr
+        assert cfg.read_text(encoding="utf-8") == before
 
     def test_default_timeout_rejects_other_text(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"
