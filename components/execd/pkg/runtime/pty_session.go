@@ -79,6 +79,7 @@ type ptySession struct {
 	doneCh        chan struct{} // closed when process exits (non-nil after Start*)
 	outputDoneCh  chan struct{} // closed after output broadcasters finish writing to replay
 	proc          *managedProcess
+	viewer        *ptyViewer
 	closeDone     bool // set once close() finishes killing jobs so late onExit reaps immediately
 	residualPID   int  // exited shell PID reserved via WNOWAIT until close/restart
 	residualIsPTY bool
@@ -222,6 +223,42 @@ func (s *ptySession) OutputDone() <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.outputDoneCh
+}
+
+// A viewer may still be draining output when a holder starts another shell.
+// Share the current shell's signals and result across its viewers.
+type ptyViewer struct {
+	*ptySession
+	done, outputDone <-chan struct{}
+	isPTY            bool
+	exitCode         int
+}
+
+func (s *ptySession) ViewerSession() PTYSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pid == 0 {
+		return nil
+	}
+	if s.viewer == nil {
+		s.viewer = &ptyViewer{
+			ptySession: s,
+			done:       s.doneCh,
+			outputDone: s.outputDoneCh,
+			isPTY:      s.isPTY,
+			exitCode:   -1,
+		}
+	}
+	return s.viewer
+}
+
+func (v *ptyViewer) Done() <-chan struct{}       { return v.done }
+func (v *ptyViewer) OutputDone() <-chan struct{} { return v.outputDone }
+func (v *ptyViewer) IsPTY() bool                 { return v.isPTY }
+func (v *ptyViewer) ExitCode() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.exitCode
 }
 
 // ReplayBuffer returns the session's replay buffer (thread-safe).
@@ -538,6 +575,10 @@ func (s *ptySession) recordExitLocked(exitCode int, canHoldReap, hasResidual boo
 	exitedPID := s.pid
 	isPTY := s.isPTY
 	s.lastExitCode = exitCode
+	if s.viewer != nil {
+		s.viewer.exitCode = exitCode
+		s.viewer = nil
+	}
 	s.pid = 0
 	doneCh = s.doneCh
 	// Hold the WNOWAIT reap barrier only when either (a) live background jobs
