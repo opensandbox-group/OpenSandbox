@@ -50,7 +50,11 @@ class EventNodeResults(BaseModel):
     text: str | None = Field(default=None, alias="text")
 
     def get_text(self) -> str:
-        """Prefer execd's text field, falling back to a plain MIME string."""
+        """Preserve explicit ``text``, even an empty string, for Python SDK compatibility.
+
+        Unlike the JavaScript SDK, Python uses a ``text/plain`` string only when
+        ``text`` is missing or null. Structured MIME values stay in ``extra_properties``.
+        """
         if self.text is not None:
             return self.text
         plain = (self.model_extra or {}).get("text/plain")
