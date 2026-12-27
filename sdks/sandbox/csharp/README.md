@@ -404,18 +404,19 @@ var fromTemplate = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTe
 Console.WriteLine(fromTemplate.Origin); // "template"
 ```
 
-Set `SecureAccess = true` on the options to require inbound authentication on the sandbox's endpoints (HTTP and WebSocket) and pod-to-pod `execd` access. Every caller then presents a per-sandbox static token (`OpenSandbox-Secure-Access`, returned by `GetEndpointAsync(port)` in `endpoint.Headers` and attached automatically) or a signed short-lived URL from `GetSignedEndpointAsync(port, expiresUnixSeconds)`:
+Set `SecureAccess = true` on the options to require inbound authentication on the sandbox's endpoints — every caller then presents a per-sandbox token or signed URL ([Secure Access](../../../docs/guides/secure-access.md) covers the request flow, backend support, and the Fast Sandbox `runtime-init` prerequisites):
 
 ```csharp
-var fromTemplate = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTemplateOptions
+await using var sandbox = await Sandbox.CreateFromTemplateAsync(new SandboxCreateFromTemplateOptions
 {
     TemplateId = template.TemplateId,
     TimeoutSeconds = 600,
     SecureAccess = true
 });
-```
 
-Secure access requires the Kubernetes backend (BatchSandbox / agent-sandbox) or Fast Sandbox with `[ingress] mode = "gateway"`; Docker and pre-warmed `poolRef` creation are rejected with `400`. On Fast Sandbox `templateId` creates, guest `execd` authentication layers on only when `extensions["bootstrap.execd.runtime-init"] = "enable"` is passed on a `runtime-init`-capable pool (otherwise the sandbox is protected at the ingress only). See [Secure Access](../../../docs/guides/secure-access.md) for the full request flow and prerequisites.
+// Terminate the remote instance when you are done.
+await sandbox.KillAsync();
+```
 
 Template-backed sandboxes have no sandbox-side egress sidecar: egress policy and Credential Vault operations route through the lifecycle control plane automatically.
 

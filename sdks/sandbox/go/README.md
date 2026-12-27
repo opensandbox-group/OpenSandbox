@@ -460,17 +460,15 @@ for tpl.Status.Phase != opensandbox.TemplatePhaseSucceeded {
 }
 
 // Boot from the template: template-based creation requires an explicit
-// timeout — the server rejects creation without one.
+// timeout — the server rejects creation without one. SecureAccess requires
+// inbound authentication on the sandbox's endpoints (callers present a
+// per-sandbox token or signed URL; see docs/guides/secure-access.md for
+// backend support and the Fast Sandbox runtime-init prerequisites).
 sandbox, err := opensandbox.CreateSandboxFromTemplate(ctx, config, tpl.TemplateID,
-    opensandbox.SandboxFromTemplateOptions{TimeoutSeconds: 3600})
-
-// Set SecureAccess to require inbound authentication on the sandbox's
-// endpoints (HTTP and WebSocket) and pod-to-pod execd access. Callers then
-// present a per-sandbox static token (OpenSandbox-Secure-Access, returned by
-// GetEndpoint in endpoint.headers and attached automatically) or a signed
-// short-lived URL from GetSignedEndpoint.
-sandbox, err = opensandbox.CreateSandboxFromTemplate(ctx, config, tpl.TemplateID,
-    opensandbox.SandboxFromTemplateOptions{TimeoutSeconds: 3600, SecureAccess: true})
+    opensandbox.SandboxFromTemplateOptions{
+        TimeoutSeconds: 3600,
+        SecureAccess:   true,
+    })
 
 list, err := mgr.ListTemplates(ctx, opensandbox.ListTemplatesOptions{})
 err = mgr.DeleteTemplate(ctx, tpl.TemplateID)
