@@ -142,9 +142,9 @@ class InMemoryAsyncPoolStateStore:
     ) -> tuple[str, ...]:
         """Variant of :meth:`reap_expired_idle` that also evicts near-expiry entries.
 
-        Returns IDs of **alive** entries (server-side TTL has not elapsed) that were evicted
-        because their remaining TTL fell below ``min_remaining_ttl``. Already-expired entries
-        are still evicted but excluded from the return value — the server has reaped them.
+        Returns IDs of **alive** entries evicted because their remaining TTL was
+        at or below ``min_remaining_ttl``. Already-expired entries are still evicted
+        but excluded from the return value — the server has reaped them.
         """
         if min_remaining_ttl.total_seconds() <= 0:
             await self.reap_expired_idle(pool_name, now)
@@ -235,6 +235,7 @@ class InMemoryAsyncPoolStateStore:
         return self._idle_ttl_by_pool.get(pool_name, self._default_idle_ttl)
 
     def _reap_locked(self, pool_name: str, cutoff: datetime) -> list[IdleEntry]:
+        """Evict and return all entries with ``expires_at <= cutoff``."""
         state = self._pools.get(pool_name)
         if state is None:
             return []
