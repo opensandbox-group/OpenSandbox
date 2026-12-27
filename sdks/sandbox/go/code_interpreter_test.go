@@ -271,9 +271,7 @@ func TestCodeInterpreter_ShellExitCode(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "exec-fragments", background.ID)
 	require.NotNil(t, background.Complete)
-	if background.ExitCode != nil {
-		t.Errorf("background startup returned exit code %d, want nil", *background.ExitCode)
-	}
+	require.True(t, background.ExitCode == nil, "startup does not establish a process exit code")
 
 	foreground, err := ci.Execute(ctx, "command", "true", nil)
 	require.NoError(t, err)

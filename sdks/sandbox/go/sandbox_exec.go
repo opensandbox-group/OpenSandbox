@@ -76,7 +76,7 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 		return processStreamEvent(exec, event, handlers)
 	})
 	if background {
-		// As in RunCommandWithOpts, completion only acknowledges startup.
+		// Always clear the fallback because neither background startup nor launch failure carries an exit status.
 		exec.ExitCode = nil
 	}
 	return exec, err
