@@ -14,7 +14,11 @@
 
 package runtime
 
-import "unicode/utf8"
+import (
+	"bytes"
+	"io"
+	"unicode/utf8"
+)
 
 // maxScanLineBytes bounds the size of one piece of an output line. A longer
 // line is delivered in pieces instead of failing the read, so the pipe keeps
@@ -25,6 +29,31 @@ const maxScanLineBytes = 16 * 1024 * 1024
 // an isolated run's log a single polling read loads into memory. Clients
 // page through the rest with the cursor returned by the same response.
 const maxBackgroundLogReadBytes = 16 << 20 // 16 MiB
+
+// The file may grow or shrink after Stat. Use its size only as a hint and
+// let the limited reader enforce the cap even when more output arrives.
+func readBackgroundLogPage(r io.Reader, remaining int64) ([]byte, error) {
+	limited := io.LimitReader(r, maxBackgroundLogReadBytes)
+	var data []byte
+	var err error
+	if remaining < bytes.MinRead {
+		data, err = io.ReadAll(limited)
+	} else {
+		// ReadFrom needs MinRead spare bytes to probe EOF without growing.
+		buf := bytes.NewBuffer(make([]byte, 0, min(remaining, maxBackgroundLogReadBytes)+bytes.MinRead))
+		_, err = buf.ReadFrom(limited)
+		data = buf.Bytes()
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Only our page boundary can be moved. Leave an incomplete rune at
+	// the cap for the next poll, but return a short read at EOF as-is.
+	if len(data) == maxBackgroundLogReadBytes {
+		data = data[:lastRuneBoundary(data)]
+	}
+	return data, nil
+}
 
 // lastRuneBoundary returns the largest n such that b[:n] does not end inside
 // a UTF-8 sequence.

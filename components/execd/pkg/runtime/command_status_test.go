@@ -17,10 +17,12 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 	"unicode/utf8"
 
@@ -262,4 +264,43 @@ func TestSeekBackgroundCommandOutput_WithRunBackgroundCommand(t *testing.T) {
 	require.NoError(t, err, "SeekBackgroundCommandOutput (second call) error")
 	require.Empty(t, output2, "expected no new output")
 	require.GreaterOrEqual(t, cursor2, cursor, "cursor should not move backwards")
+}
+
+func BenchmarkSeekBackgroundCommandOutput(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"tail", 0},
+		{"256B", 256},
+		{"64KiB", 64 << 10},
+		{"16MiB", maxBackgroundLogReadBytes},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), "command.log")
+			require.NoError(b, os.WriteFile(path, bytes.Repeat([]byte("x"), tc.size), 0o600))
+			c := NewController("", "")
+			c.storeCommandKernel("bench", &commandKernel{stdoutPath: path, isBackground: true})
+
+			b.SetBytes(int64(tc.size))
+			b.ReportAllocs()
+			for b.Loop() {
+				data, cursor, err := c.SeekBackgroundCommandOutput("bench", 0)
+				if err != nil || len(data) != tc.size || cursor != int64(tc.size) {
+					b.Fatalf("read %d bytes, cursor %d, error %v", len(data), cursor, err)
+				}
+			}
+		})
+	}
+}
+
+func TestBackgroundLogSizeIsOnlyAHint(t *testing.T) {
+	content := strings.Repeat("x", 2048)
+	for _, hint := range []int64{0, 512, 4096} {
+		data, err := readBackgroundLogPage(strings.NewReader(content), hint)
+		require.NoError(t, err)
+		require.Equal(t, content, string(data))
+	}
+	_, err := readBackgroundLogPage(iotest.ErrReader(io.ErrClosedPipe), 4096)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
