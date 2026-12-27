@@ -30,8 +30,8 @@ const maxScanLineBytes = 16 * 1024 * 1024
 // page through the rest with the cursor returned by the same response.
 const maxBackgroundLogReadBytes = 16 << 20 // 16 MiB
 
-// The file may grow or shrink after Stat. Use its size only as a hint and
-// let the limited reader enforce the cap even when more output arrives.
+// The file may grow or shrink after Stat, so remaining is only a preallocation
+// hint. LimitReader enforces the page cap regardless of the hint.
 func readBackgroundLogPage(r io.Reader, remaining int64) ([]byte, error) {
 	limited := io.LimitReader(r, maxBackgroundLogReadBytes)
 	var data []byte
@@ -43,6 +43,7 @@ func readBackgroundLogPage(r io.Reader, remaining int64) ([]byte, error) {
 		// and force ReadFrom to double the buffer. MinRead covers its EOF probe.
 		buf := bytes.NewBuffer(make([]byte, 0, maxBackgroundLogReadBytes+bytes.MinRead))
 		_, err = buf.ReadFrom(limited)
+		// Even a short read retains the full buffer until the caller releases the slice.
 		data = buf.Bytes()
 	}
 	if err != nil {

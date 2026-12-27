@@ -295,11 +295,29 @@ func BenchmarkSeekBackgroundCommandOutput(b *testing.B) {
 }
 
 func TestBackgroundLogSizeIsOnlyAHint(t *testing.T) {
-	content := strings.Repeat("x", 2048)
-	for _, hint := range []int64{0, maxBackgroundLogReadBytes} {
-		data, err := readBackgroundLogPage(strings.NewReader(content), hint)
-		require.NoError(t, err)
-		require.Equal(t, content, string(data))
+	const page = maxBackgroundLogReadBytes
+	content := bytes.Repeat([]byte("x"), page+1)
+	for _, tc := range []struct {
+		name string
+		hint int64
+		size int
+	}{
+		{"at EOF", 0, 0},
+		{"appended at EOF", 0, 2048},
+		{"grew past a page", 0, page + 1},
+		{"grew to exactly a page", page - 1, page},
+		{"shrank to a short page", page, 2048},
+		{"truncated to empty", page + 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := bytes.NewReader(content[:tc.size])
+			data, err := readBackgroundLogPage(reader, tc.hint)
+			require.NoError(t, err)
+			want := min(tc.size, page)
+			require.Equal(t, want, len(data))
+			require.True(t, bytes.Equal(data, content[:want]), "page contents changed")
+			require.Equal(t, tc.size-want, reader.Len(), "leave the next page unread")
+		})
 	}
 	_, err := readBackgroundLogPage(iotest.ErrReader(io.ErrClosedPipe), maxBackgroundLogReadBytes)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
