@@ -36,11 +36,12 @@ func readBackgroundLogPage(r io.Reader, remaining int64) ([]byte, error) {
 	limited := io.LimitReader(r, maxBackgroundLogReadBytes)
 	var data []byte
 	var err error
-	if remaining < bytes.MinRead {
+	if remaining < maxBackgroundLogReadBytes {
 		data, err = io.ReadAll(limited)
 	} else {
-		// ReadFrom needs MinRead spare bytes to probe EOF without growing.
-		buf := bytes.NewBuffer(make([]byte, 0, min(remaining, maxBackgroundLogReadBytes)+bytes.MinRead))
+		// Only preallocate full pages. A partial page may grow after Stat
+		// and force ReadFrom to double the buffer. MinRead covers its EOF probe.
+		buf := bytes.NewBuffer(make([]byte, 0, maxBackgroundLogReadBytes+bytes.MinRead))
 		_, err = buf.ReadFrom(limited)
 		data = buf.Bytes()
 	}

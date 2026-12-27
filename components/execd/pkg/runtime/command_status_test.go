@@ -296,11 +296,11 @@ func BenchmarkSeekBackgroundCommandOutput(b *testing.B) {
 
 func TestBackgroundLogSizeIsOnlyAHint(t *testing.T) {
 	content := strings.Repeat("x", 2048)
-	for _, hint := range []int64{0, 512, 4096} {
+	for _, hint := range []int64{0, maxBackgroundLogReadBytes} {
 		data, err := readBackgroundLogPage(strings.NewReader(content), hint)
 		require.NoError(t, err)
 		require.Equal(t, content, string(data))
 	}
-	_, err := readBackgroundLogPage(iotest.ErrReader(io.ErrClosedPipe), 4096)
+	_, err := readBackgroundLogPage(iotest.ErrReader(io.ErrClosedPipe), maxBackgroundLogReadBytes)
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
