@@ -321,6 +321,138 @@ class VolumeStoreRenderTest(unittest.TestCase):
             "198.18.37.2(rw,sync,no_root_squash,no_subtree_check,fsid=3701)",
         )
 
+    def test_nfs4_client_isolation_check_handles_legacy_and_modern_nfsd_info(self):
+        # Linux 5.4/5.10 kernels omit the `status:` line in /proc/fs/nfsd/clients/*/info.
+        legacy_dir = os.path.join(self.work, "nfsd-clients-legacy")
+        os.makedirs(os.path.join(legacy_dir, "1"), exist_ok=True)
+        os.makedirs(os.path.join(legacy_dir, "2"), exist_ok=True)
+        with open(os.path.join(legacy_dir, "1", "info"), "w", encoding="utf-8") as fh:
+            fh.write(
+                'clientid: 0x1111\n'
+                'address: "127.0.0.1:801"\n'
+                'name: "Linux NFSv4.1 host-a"\n'
+                'minor version: 1\n'
+            )
+        with open(os.path.join(legacy_dir, "2", "info"), "w", encoding="utf-8") as fh:
+            fh.write(
+                'clientid: 0x2222\n'
+                'address: "198.18.37.2:802"\n'
+                'name: "Linux NFSv4.1 fast-sandbox-env-worker/host-a"\n'
+                'minor version: 1\n'
+            )
+        out = self._run_sourced(
+            f'volume_store_nfs4_check_clients_dir "4.1" "{legacy_dir}"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        ).stdout
+        self.assertIn("control-plane clid=0x1111", out)
+        self.assertIn("worker clid=0x2222", out)
+        self.assertIn("fast-sandbox-env-worker", out)
+
+        # Linux 5.15+ includes `status:` — unconfirmed/courtesy clients and other
+        # minor versions are ignored, while confirmed IPv4-mapped entries match.
+        modern_dir = os.path.join(self.work, "nfsd-clients-modern")
+        for idx, body in (
+            (
+                "1",
+                'clientid: 0xaaaa\n'
+                'address: "[::ffff:127.0.0.1]:801"\n'
+                'status: confirmed\n'
+                'name: "Linux NFSv4.1 host-a"\n'
+                'minor version: 1\n',
+            ),
+            (
+                "2",
+                'clientid: 0xbbbb\n'
+                'address: "[::ffff:198.18.37.2]:802"\n'
+                'status: confirmed\n'
+                'name: "Linux NFSv4.1 fast-sandbox-env-worker/host-a"\n'
+                'minor version: 1\n',
+            ),
+            (
+                "3",
+                'clientid: 0xcccc\n'
+                'address: "198.18.37.2:803"\n'
+                'status: courtesy\n'
+                'name: "Linux NFSv4.1 fast-sandbox-env-worker/host-a"\n'
+                'minor version: 1\n',
+            ),
+            (
+                "4",
+                'clientid: 0xdddd\n'
+                'address: "127.0.0.1:804"\n'
+                'status: unconfirmed\n'
+                'name: "Linux NFSv4.1 host-a"\n'
+                'minor version: 1\n',
+            ),
+            (
+                "5",
+                'clientid: 0xeeee\n'
+                'address: "127.0.0.1:805"\n'
+                'status: confirmed\n'
+                'name: "Linux NFSv4.0 host-a/127.0.0.1"\n'
+                'minor version: 0\n',
+            ),
+        ):
+            os.makedirs(os.path.join(modern_dir, idx), exist_ok=True)
+            with open(os.path.join(modern_dir, idx, "info"), "w", encoding="utf-8") as fh:
+                fh.write(body)
+        out_modern = self._run_sourced(
+            f'volume_store_nfs4_check_clients_dir "4.1" "{modern_dir}"',
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        ).stdout
+        self.assertIn("control-plane clid=0xaaaa", out_modern)
+        self.assertIn("worker clid=0xbbbb", out_modern)
+
+        # Duplicate confirmed entries for the same node fail the strict 1-match check.
+        os.makedirs(os.path.join(modern_dir, "6"), exist_ok=True)
+        with open(os.path.join(modern_dir, "6", "info"), "w", encoding="utf-8") as fh:
+            fh.write(
+                'clientid: 0xffff\n'
+                'address: "198.18.37.2:806"\n'
+                'status: confirmed\n'
+                'name: "Linux NFSv4.1 fast-sandbox-env-worker/host-a"\n'
+                'minor version: 1\n'
+            )
+        dup_proc = self._run_sourced(
+            f'volume_store_nfs4_check_clients_dir "4.1" "{modern_dir}"',
+            check=False,
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        )
+        self.assertNotEqual(dup_proc.returncode, 0)
+        self.assertIn("worker matches=2", dup_proc.stderr + dup_proc.stdout)
+
+    def test_nfs4_active_worker_mount_detection(self):
+        active_mi = os.path.join(self.work, "mountinfo-active")
+        with open(active_mi, "w", encoding="utf-8") as fh:
+            fh.write(
+                "42 1 0:55 / /var/lib/fast-sandbox-volumes/worker/store rw - "
+                "nfs4 198.18.37.1:/var/lib/fast-sandbox-nfs-export rw,vers=4.1\n"
+            )
+        proc_active = self._run_sourced(
+            f'volume_store_nfs4_has_active_worker_mount "{active_mi}"',
+            check=False,
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        )
+        self.assertEqual(proc_active.returncode, 0)
+
+        clean_mi = os.path.join(self.work, "mountinfo-clean")
+        with open(clean_mi, "w", encoding="utf-8") as fh:
+            fh.write(
+                "41 1 0:54 / /var/lib/fast-sandbox-volumes/control-plane/store rw - "
+                "nfs4 127.0.0.1:/var/lib/fast-sandbox-nfs-export rw,vers=4.1\n"
+            )
+        proc_clean = self._run_sourced(
+            f'volume_store_nfs4_has_active_worker_mount "{clean_mi}"',
+            check=False,
+            VOLUME_STORE="1",
+            VOLUME_STORE_DRIVER="nfs4",
+        )
+        self.assertNotEqual(proc_clean.returncode, 0)
+
     def test_per_node_mount_path_colliding_with_stateroot_is_rejected(self):
         proc = self._run_sourced(
             "render_kind_config",

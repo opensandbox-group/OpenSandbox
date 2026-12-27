@@ -362,9 +362,15 @@ volume_store_nfs4_unmount_node() { # <role>
 	local mp attempt=0
 	mp="$(volume_store_nfs4_node_mountpoint "$1")"
 	while findmnt --mountpoint "$mp" >/dev/null 2>&1 && (( attempt < 5 )); do
-		sudo_ umount "$mp" 2>/dev/null || sudo_ umount -l "$mp" 2>/dev/null || break
+		if sudo_ umount "$mp" 2>/dev/null; then
+			break
+		fi
+		sleep 0.2
 		attempt=$((attempt + 1))
 	done
+	if findmnt --mountpoint "$mp" >/dev/null 2>&1; then
+		sudo_ umount -l "$mp" 2>/dev/null || true
+	fi
 }
 
 # --- Tier 1: POSIX loop filesystem --------------------------------------------
@@ -535,7 +541,27 @@ volume_store_nfs4_ensure_worker_netns() {
 	fi
 }
 
+volume_store_nfs4_has_active_worker_mount() { # [mountinfo_file]
+	local mountinfo="${1:-/proc/self/mountinfo}"
+	local target="${VOLUME_STORE_NFS_WORKER_HOST_IP}:${VOLUME_STORE_NFS_EXPORT_PATH}"
+	if [[ -r "$mountinfo" ]] && grep -Fq "$target" "$mountinfo"; then
+		return 0
+	fi
+	if [[ "$mountinfo" == "/proc/self/mountinfo" ]] \
+		&& command -v docker >/dev/null 2>&1 \
+		&& docker ps -q --filter "name=^/${KIND_CLUSTER}-worker$" 2>/dev/null | grep -q .; then
+		if docker exec "${KIND_CLUSTER}-worker" grep -Fq "$target" /proc/self/mountinfo 2>/dev/null; then
+			return 0
+		fi
+	fi
+	return 1
+}
+
 volume_store_nfs4_teardown_worker_netns() {
+	if volume_store_nfs4_has_active_worker_mount; then
+		log "WARNING: skipping teardown of worker netns $VOLUME_STORE_NFS_WORKER_NETNS because a mount from ${VOLUME_STORE_NFS_WORKER_HOST_IP}:${VOLUME_STORE_NFS_EXPORT_PATH} is still active"
+		return 0
+	fi
 	local host_veth="$VOLUME_STORE_NFS_WORKER_HOST_VETH"
 	local host_ip="$VOLUME_STORE_NFS_WORKER_HOST_IP"
 	local client_ip="$VOLUME_STORE_NFS_WORKER_CLIENT_IP"
@@ -556,34 +582,65 @@ volume_store_nfs4_teardown_worker_netns() {
 	fi
 }
 
+volume_store_nfs4_check_clients_dir() { # <vers> [clients_dir]
+	local vers="$1" clients_dir="${2:-/proc/fs/nfsd/clients}"
+	local minor="${vers#4.}" info_file info_text status_line clid addr_line name_line
+	local cp_clid="" cp_name="" worker_clid="" worker_name=""
+	local cp_matches=0 worker_matches=0
+	while IFS= read -r info_file; do
+		[[ -n "$info_file" ]] || continue
+		if [[ "$clients_dir" == "/proc/fs/nfsd/clients" ]]; then
+			info_text="$(sudo_ cat "$info_file" 2>/dev/null || true)"
+		else
+			info_text="$(cat "$info_file" 2>/dev/null || true)"
+		fi
+		printf '%s\n' "$info_text" | grep -Fxq "minor version: $minor" || continue
+		# Linux <5.15 omits the `status:` line in /proc/fs/nfsd/clients/*/info;
+		# filter only when present so v5.4/v5.10 hosts stay compatible while
+		# v5.15+ ignores unconfirmed/courtesy/expirable clients.
+		status_line="$(printf '%s\n' "$info_text" | grep -m1 '^status: ' || true)"
+		if [[ -n "$status_line" && "$status_line" != "status: confirmed" ]]; then
+			continue
+		fi
+		clid="$(printf '%s\n' "$info_text" | sed -n 's/^clientid: //p' | head -n 1)"
+		addr_line="$(printf '%s\n' "$info_text" | grep -m1 '^address: ' || true)"
+		name_line="$(printf '%s\n' "$info_text" | sed -n 's/^name: //p' | head -n 1)"
+		if printf '%s\n' "$addr_line" | grep -Fq "127.0.0.1"; then
+			cp_matches=$((cp_matches + 1))
+			cp_clid="$clid"
+			cp_name="$name_line"
+		fi
+		if printf '%s\n' "$addr_line" | grep -Fq "$VOLUME_STORE_NFS_WORKER_CLIENT_IP" \
+			&& printf '%s\n' "$info_text" | grep -Fq "$VOLUME_STORE_NFS_WORKER_CLIENT_ID"; then
+			worker_matches=$((worker_matches + 1))
+			worker_clid="$clid"
+			worker_name="$name_line"
+		fi
+	done < <(
+		if [[ "$clients_dir" == "/proc/fs/nfsd/clients" ]]; then
+			sudo_ find "$clients_dir" -maxdepth 2 -name info 2>/dev/null
+		else
+			find "$clients_dir" -maxdepth 2 -name info 2>/dev/null
+		fi
+	)
+	(( cp_matches == 1 && worker_matches == 1 )) \
+		|| die "expected exactly 1 active nfsd client per node on vers=$vers (control-plane matches=$cp_matches clid=${cp_clid:-missing}, worker matches=$worker_matches clid=${worker_clid:-missing})"
+	[[ -n "$cp_clid" && -n "$worker_clid" && "$cp_clid" != "$worker_clid" ]] \
+		|| die "expected distinct active nfsd clientids on vers=$vers (control-plane=${cp_clid:-missing}, worker=${worker_clid:-missing})"
+	printf 'control-plane clid=%s name=%s != worker clid=%s name=%s' \
+		"$cp_clid" "${cp_name:-<unknown>}" "$worker_clid" "${worker_name:-<unknown>}"
+}
+
 volume_store_nfs4_verify_multinode_isolation() { # <vers>
-	local vers="$1" cp_dev worker_dev
+	local vers="$1" cp_dev worker_dev client_summary
 	cp_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint control-plane)")"
 	worker_dev="$(stat -c %d "$(volume_store_nfs4_node_mountpoint worker)")"
 	[[ "$cp_dev" != "$worker_dev" ]] \
 		|| die "expected distinct st_dev on vers=$vers across control-plane ($cp_dev) and worker ($worker_dev)"
 
 	if [[ "$vers" == 4.* && -d /proc/fs/nfsd/clients ]]; then
-		local minor="${vers#4.}" info_file info_text clid addr_line
-		local cp_clid="" worker_clid=""
-		while IFS= read -r info_file; do
-			[[ -n "$info_file" ]] || continue
-			info_text="$(sudo_ cat "$info_file" 2>/dev/null || true)"
-			printf '%s\n' "$info_text" | grep -Fxq "minor version: $minor" || continue
-			printf '%s\n' "$info_text" | grep -Fxq "status: confirmed" || continue
-			clid="$(printf '%s\n' "$info_text" | sed -n 's/^clientid: //p' | head -n 1)"
-			addr_line="$(printf '%s\n' "$info_text" | grep -m1 '^address: ' || true)"
-			if printf '%s\n' "$addr_line" | grep -Fq "127.0.0.1"; then
-				cp_clid="$clid"
-			fi
-			if printf '%s\n' "$addr_line" | grep -Fq "$VOLUME_STORE_NFS_WORKER_CLIENT_IP" \
-				&& printf '%s\n' "$info_text" | grep -Fq "$VOLUME_STORE_NFS_WORKER_CLIENT_ID"; then
-				worker_clid="$clid"
-			fi
-		done < <(sudo_ find /proc/fs/nfsd/clients -maxdepth 2 -name info 2>/dev/null)
-		[[ -n "$cp_clid" && -n "$worker_clid" && "$cp_clid" != "$worker_clid" ]] \
-			|| die "expected distinct confirmed nfsd clientids on vers=$vers (control-plane=${cp_clid:-missing}, worker=${worker_clid:-missing})"
-		log "nfs4 client isolation verified (vers=$vers): control-plane st_dev=$cp_dev clid=$cp_clid != worker st_dev=$worker_dev clid=$worker_clid ($VOLUME_STORE_NFS_WORKER_CLIENT_ID @ $VOLUME_STORE_NFS_WORKER_CLIENT_IP)"
+		client_summary="$(volume_store_nfs4_check_clients_dir "$vers")"
+		log "nfs4 client isolation verified (vers=$vers): control-plane st_dev=$cp_dev != worker st_dev=$worker_dev; $client_summary ($VOLUME_STORE_NFS_WORKER_CLIENT_ID @ $VOLUME_STORE_NFS_WORKER_CLIENT_IP)"
 	else
 		log "nfs4 isolation verified (vers=$vers): control-plane st_dev=$cp_dev != worker st_dev=$worker_dev"
 	fi
@@ -702,15 +759,15 @@ volume_store_nfs4_up() {
 }
 
 # Tears down NFS mounts, export entry, started NFS service, and backing loop
-# filesystem while leaving per-node rshared host roots intact (used during
-# in-place `all` hot-switch from nfs4 -> juicefs without breaking Kind's
-# HostToContainer propagation link).
+# filesystem while leaving per-node rshared host roots and the worker netns
+# intact (used during in-place `all` hot-switch from nfs4 -> juicefs without
+# breaking Kind's HostToContainer propagation link or cutting the netns route
+# underneath any lazily-unmounted hard NFSv4 superblock while Kind is still up).
 volume_store_nfs4_teardown_mounts_and_server() {
 	local role
 	for role in control-plane worker; do
 		volume_store_nfs4_unmount_node "$role"
 	done
-	volume_store_nfs4_teardown_worker_netns
 	if [[ -f "$VOLUME_STORE_NFS_EXPORTS_FILE" ]]; then
 		log "removing self-hosted NFS export $VOLUME_STORE_NFS_EXPORTS_FILE"
 		sudo_ rm -f "$VOLUME_STORE_NFS_EXPORTS_FILE"
@@ -741,6 +798,7 @@ volume_store_nfs4_teardown_mounts_and_server() {
 
 volume_store_nfs4_down() {
 	volume_store_nfs4_teardown_mounts_and_server
+	volume_store_nfs4_teardown_worker_netns
 	local role host_root
 	for role in control-plane worker; do
 		host_root="$(volume_store_nfs4_node_host_root "$role")"
