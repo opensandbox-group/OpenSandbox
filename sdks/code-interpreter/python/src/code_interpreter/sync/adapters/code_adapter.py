@@ -37,6 +37,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import constrain_readiness_request
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
@@ -107,7 +108,11 @@ class CodesAdapterSync(CodesSync):
             headers=headers,
             timeout=timeout,
             transport=main_transport,
-            **build_redirect_client_options(self.connection_config, base_url),
+            **build_redirect_client_options(
+                self.connection_config,
+                base_url,
+                additional_request_hooks=(constrain_readiness_request,),
+            ),
         )
         self._client.set_httpx_client(self._httpx_client)
 
