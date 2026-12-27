@@ -442,6 +442,7 @@ func TestRunJupyterDoesNotSendCodeAfterDisconnectDuringKernelCreation(t *testing
 	defer server.Close()
 
 	ctrl := NewController(server.URL, "test-token")
+	defer ctrl.Reset()
 	err := ctrl.Execute(&ExecuteCodeRequest{
 		Language:           Python,
 		Code:               "print(1)",
