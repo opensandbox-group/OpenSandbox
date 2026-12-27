@@ -1285,6 +1285,66 @@ func postLimitedResolve(ctx context.Context, h *ResolveHandler, sandbox, body st
 	return rec
 }
 
+type blockingResolveWriter struct {
+	*httptest.ResponseRecorder
+	writing chan struct{}
+	unblock <-chan struct{}
+}
+
+func (w *blockingResolveWriter) Write(p []byte) (int, error) {
+	close(w.writing)
+	<-w.unblock
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestResolveHandlerClientCacheGroupReturnsBorrowsBeforeResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		finishSibling := make(chan struct{}, 1)
+		defer close(finishSibling)
+		h := newLimitedResolveHandler(t, func(_ context.Context, input ResolveInput) (*ResolverDecision, error) {
+			if input.Binding == "extra-api" {
+				<-finishSibling
+			}
+			return &ResolverDecision{}, nil
+		})
+		unblockWrite := make(chan struct{}, 1)
+		defer close(unblockWrite)
+		writer := &blockingResolveWriter{
+			ResponseRecorder: httptest.NewRecorder(),
+			writing:          make(chan struct{}),
+			unblock:          unblockWrite,
+		}
+		body := limitedResolveGroupBody("internal-api", "extra-api")
+		req := httptest.NewRequest(http.MethodPost, "/credential-vault/_resolve?sandbox=a", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ServeHTTP(writer, req)
+		}()
+		synctest.Wait()
+		requireResolverCache(t, h, 1, 1)
+
+		finishSibling <- struct{}{}
+		synctest.Wait()
+		select {
+		case <-writer.writing:
+		default:
+			t.Fatal("group did not reach the response write")
+		}
+		requireResolverCache(t, h, 1, 0)
+		select {
+		case <-done:
+			t.Fatal("group finished before the response write was unblocked")
+		default:
+		}
+		unblockWrite <- struct{}{}
+		<-done
+		require.Equal(t, http.StatusOK, writer.Code)
+	})
+}
+
 func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		singlePermit := make(chan struct{}, 1)

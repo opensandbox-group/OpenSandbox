@@ -447,8 +447,9 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 	var wg sync.WaitGroup
 	for i, capture := range group.Exchanges {
 		wg.Add(1)
-		go func(idx int, capItem ResolveCapture, bindingName string, client ResolverClient) {
+		go func(idx int, capItem ResolveCapture, bindingName string, client ResolverClient, releaseClient func()) {
 			defer wg.Done()
+			defer releaseClient()
 			itemStart := time.Now()
 			release := h.acquireResolve(resolveCtx, access.SandboxID)
 			if release == nil {
@@ -473,8 +474,10 @@ func (h *ResolveHandler) serveGroup(w http.ResponseWriter, r *http.Request, docu
 				return
 			}
 			results[idx] = groupItemResult{decision: decision}
-		}(i, capture, document.Bindings[i], clients[i])
+		}(i, capture, document.Bindings[i], clients[i], releaseClients[i])
 	}
+	// Each worker now owns its borrow, including while it waits for admission.
+	releaseClients = nil
 	wg.Wait()
 
 	firstFailure := -1
