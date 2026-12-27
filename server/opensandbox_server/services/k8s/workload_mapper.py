@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from opensandbox_server.api.schema import (
     AllocationSummary,
@@ -27,6 +27,7 @@ from opensandbox_server.api.schema import (
 )
 from opensandbox_server.extensions import extract_extensions_from_mapping
 from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SANDBOX_SNAPSHOT_ID_LABEL
+from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE
 
 
 def _is_opensandbox_label(label_key: str) -> bool:
@@ -107,6 +108,8 @@ _ALLOCATION_RELEASE_ANNOTATION_KEYS = (
 
 def extract_confirmed_pool_allocation_from_workload(
     workload: Any,
+    *,
+    verify_source: Callable[[str, str, list[str]], bool] | None = None,
 ) -> Optional[AllocationSummary]:
     """Extract confirmed BatchSandbox Pool allocation from a workload dict or object."""
     if workload is None:
@@ -115,6 +118,7 @@ def extract_confirmed_pool_allocation_from_workload(
         _field(workload, "metadata"),
         _field(workload, "spec"),
         _field(workload, "status"),
+        verify_source,
     )
 
 
@@ -122,10 +126,11 @@ def _extract_confirmed_pool_allocation(
     metadata: Any,
     spec: Any,
     status: Any,
+    verify_source: Callable[[str, str, list[str]], bool] | None,
 ) -> Optional[AllocationSummary]:
     """Return a summary only when current pool allocation evidence is complete."""
-    pool_ref = _field(spec, "poolRef", "pool_ref")
-    if not isinstance(pool_ref, str) or not pool_ref.strip() or pool_ref == "*":
+    requested = _field(spec, "poolRef", "pool_ref")
+    if not isinstance(requested, str) or not requested.strip():
         return None
 
     if _field(metadata, "deletionTimestamp", "deletion_timestamp"):
@@ -147,7 +152,14 @@ def _extract_confirmed_pool_allocation(
         annotation = json.loads(raw_allocation)
     except (TypeError, ValueError):
         return None
-    if not isinstance(annotation, dict) or annotation.get("poolRef") != pool_ref:
+    if not isinstance(annotation, dict):
+        return None
+    pool_ref = annotation.get("poolRef")
+    if (
+        not isinstance(pool_ref, str)
+        or len(pool_ref) > 253
+        or not DNS_SUBDOMAIN_RE.fullmatch(pool_ref)
+    ):
         return None
 
     pods = annotation.get("pods")
@@ -167,6 +179,24 @@ def _extract_confirmed_pool_allocation(
         return None
     if _has_released_or_releasing_allocation_pods(annotations, pods):
         return None
+
+    if pool_ref != requested:
+        # The controller checks ownership on a pool edit. Annotation-only
+        # changes do not advance generation, so also check the current owners.
+        generation = _field(metadata, "generation")
+        observed = _field(status, "observedGeneration", "observed_generation")
+        namespace = _field(metadata, "namespace")
+        if (
+            type(generation) is not int
+            or generation <= 0
+            or type(observed) is not int
+            or observed != generation
+            or not isinstance(namespace, str)
+            or not namespace
+            or verify_source is None
+            or not verify_source(namespace, pool_ref, pods)
+        ):
+            return None
 
     return AllocationSummary(pool_ref=pool_ref)
 
