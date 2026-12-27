@@ -911,9 +911,12 @@ def register_tools(
         if range_header is None:
             content = await sandbox.files.read_file(path, encoding=encoding)
         else:
-            # A byte range can start or end inside a multi-byte character.
             data = await sandbox.files.read_bytes(path, range_header=range_header)
-            content = data.decode(encoding, errors="replace")
+            try:
+                content = data.decode(encoding)
+            except UnicodeDecodeError:
+                # A byte range can start or end inside a multi-byte character.
+                content = data.decode(encoding, errors="replace")
         return FileReadResponse(path=path, content=content)
 
     @tool()

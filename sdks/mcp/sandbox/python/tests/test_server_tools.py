@@ -520,15 +520,17 @@ async def test_file_read_range_may_cut_a_character(server) -> None:
     sbx.files = FilesystemAdapter(config, SandboxEndpoint(endpoint="sandbox.test"))
     state.sandboxes["sbx-range"] = sbx
 
-    async def read(range_header: str) -> str:
+    async def read(range_header: str, encoding: str = "utf-8") -> str:
         response = await fake.tools["file_read"](
-            "sbx-range", "/tmp/a.txt", range_header=range_header
+            "sbx-range", "/tmp/a.txt", encoding=encoding, range_header=range_header
         )
         return response.content
 
     assert await read("bytes=0-4") == "a你b"
     assert await read("bytes=0-1") == "a\ufffd"
     assert await read("bytes=3-4") == "\ufffdb"
+    # The idna codec accepts no error handler but "strict".
+    assert await read("bytes=0-0", encoding="idna") == "a"
 
 
 @pytest.mark.asyncio
