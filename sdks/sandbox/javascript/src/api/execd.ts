@@ -4339,7 +4339,10 @@ export interface operations {
         requestBody: {
             content: {
                 "multipart/form-data": {
-                    /** @description JSON-encoded file metadata */
+                    /**
+                     * @description JSON-encoded FileMetadata object. The session determines file ownership.
+                     * @example {"path":"/workspace/file.txt","mode":644,"modified_at":"2020-09-13T12:26:40.123456789Z"}
+                     */
                     metadata?: string;
                     /**
                      * Format: binary

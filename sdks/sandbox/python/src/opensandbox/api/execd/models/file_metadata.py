@@ -41,7 +41,7 @@ class FileMetadata:
         modified_at (datetime.datetime | Unset): Optional last modification time to apply after the content, ownership
             and mode have been written. Use RFC 3339 with an explicit timezone and up to nanosecond precision (for example,
             2020-09-13T12:26:40.123456789Z). The access time is left unchanged. Omit the field to keep the upload's own
-            write time. Example: 2020-09-13 12:26:40.123457+00:00.
+            write time. Example: 2020-09-13T12:26:40.123456789Z.
     """
 
     path: str | Unset = UNSET

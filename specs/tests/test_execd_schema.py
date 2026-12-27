@@ -19,6 +19,7 @@
 #
 """Run contract regression tests: uv run specs/tests/test_execd_schema.py."""
 
+import json
 import unittest
 from pathlib import Path
 
@@ -51,6 +52,27 @@ class RunCommandSchemaTest(unittest.TestCase):
         for payload, valid in cases:
             with self.subTest(payload=payload):
                 self.assertEqual(validator.is_valid(payload), valid)
+
+
+class FileMetadataSchemaTest(unittest.TestCase):
+    def test_upload_examples_preserve_nanosecond_timestamp(self):
+        spec = yaml.safe_load((Path(__file__).parents[1] / "execd-api.yaml").read_text())
+        schema = spec["components"]["schemas"]["FileMetadata"]
+        stamp = schema["properties"]["modified_at"]["example"]
+        self.assertIsInstance(stamp, str)
+        self.assertRegex(stamp, r"T\d{2}:\d{2}:\d{2}\.\d{9}Z$")
+
+        for path in (
+            "/files/upload",
+            "/v1/filesystem/{uid}/{gid}/files/upload",
+            "/v1/isolated/session/{sessionId}/files/upload",
+        ):
+            with self.subTest(path=path):
+                body = spec["paths"][path]["post"]["requestBody"]["content"]
+                parts = body["multipart/form-data"]["schema"]["properties"]
+                metadata = json.loads(parts["metadata"]["example"])
+                Draft202012Validator(schema).validate(metadata)
+                self.assertEqual(metadata["modified_at"], stamp)
 
 
 if __name__ == "__main__":

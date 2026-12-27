@@ -2457,7 +2457,8 @@ paths:
               properties:
                 metadata:
                   type: string
-                  description: JSON-encoded file metadata
+                  description: JSON-encoded FileMetadata object. The session determines file ownership.
+                  example: '{"path":"/workspace/file.txt","mode":644,"modified_at":"2020-09-13T12:26:40.123456789Z"}'
                 file:
                   type: string
                   format: binary
@@ -3185,7 +3186,7 @@ components:
             Use RFC 3339 with an explicit timezone and up to nanosecond precision (for example,
             2020-09-13T12:26:40.123456789Z). The access time is left unchanged. Omit the field to keep the
             upload's own write time.
-          example: 2020-09-13T12:26:40.123456789Z
+          example: "2020-09-13T12:26:40.123456789Z"
 
     RenameFileItem:
       type: object
