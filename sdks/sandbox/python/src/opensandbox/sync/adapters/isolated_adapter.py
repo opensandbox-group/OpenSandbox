@@ -35,6 +35,7 @@ from opensandbox.adapters.converter.command_execution import (
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.response_handler import (
     build_api_exception_from_httpx,
+    handle_stream_error,
 )
 from opensandbox.adapters.isolated_adapter import (
     TAIL_CURSOR_HEADER,
@@ -43,7 +44,7 @@ from opensandbox.adapters.isolated_adapter import (
 )
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.isolated import (
@@ -307,10 +308,8 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
 
             with self._sse_client.stream("POST", url, json=json_body) as response:
                 if response.status_code != 200:
-                    response.read()
-                    raise build_api_exception_from_httpx(
-                        response, "run in isolated session"
-                    )
+                    with handle_stream_error(response, "run in isolated session"):
+                        response.read()
                 for event in iter_sse_events(response):
                     event_node = decode_sse_event_data(event.data)
                     if event_node is None:
@@ -320,6 +319,8 @@ class IsolatedSessionsAdapterSync(IsolationServiceSyncMixin, IsolationServiceSyn
             require_command_terminal(execution)
             execution.exit_code = infer_foreground_exit_code(execution)
             return execution
+        except SandboxApiException:
+            raise
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 

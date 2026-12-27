@@ -40,11 +40,12 @@ from opensandbox.adapters.converter.execution_event_dispatcher import (
 )
 from opensandbox.adapters.converter.response_handler import (
     build_api_exception_from_httpx,
+    handle_stream_error,
 )
 from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
 from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.isolated import (
     CreateIsolatedSessionRequest,
@@ -363,10 +364,8 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
 
             async with client.stream("POST", url, json=json_body) as response:
                 if response.status_code != 200:
-                    await response.aread()
-                    raise build_api_exception_from_httpx(
-                        response, "run in isolated session"
-                    )
+                    with handle_stream_error(response, "run in isolated session"):
+                        await response.aread()
 
                 dispatcher = ExecutionEventDispatcher(execution, handlers)
                 async for event in aiter_sse_events(response):
@@ -378,6 +377,8 @@ class IsolatedSessionsAdapter(IsolationServiceMixin, IsolationService):
             require_command_terminal(execution)
             execution.exit_code = infer_foreground_exit_code(execution)
             return execution
+        except SandboxApiException:
+            raise
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 

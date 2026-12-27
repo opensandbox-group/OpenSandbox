@@ -25,9 +25,13 @@ This eliminates the need to repeat response handling logic in each adapter metho
 """
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from http import HTTPStatus
 from typing import Any, TypeVar
+
+import httpx
 
 from opensandbox.exceptions import (
     SandboxApiException,
@@ -173,11 +177,11 @@ def build_api_exception_from_httpx(
     status_code = _status_code_to_int(getattr(response, "status_code", 0))
     headers = getattr(response, "headers", None)
     request_id = extract_request_id(headers)
-    body_bytes = getattr(response, "content", None)
-    if not isinstance(body_bytes, (bytes, bytearray)):
+    try:
+        body_bytes = _raw_body_bytes(response)
+    except httpx.ResponseNotRead:
+        # HTTPX only exposes the body once the stream was fully read.
         body_bytes = None
-    else:
-        body_bytes = bytes(body_bytes)
 
     # Try to pull structured code/message from the JSON body.
     from opensandbox.adapters.converter.exception_converter import parse_sandbox_error
@@ -210,6 +214,19 @@ def build_api_exception_from_httpx(
         response_body=body_bytes,
         is_retryable=is_retryable,
     )
+
+
+@contextmanager
+def handle_stream_error(response: httpx.Response, operation_name: str) -> Iterator[None]:
+    """Read an unsuccessful response inside this block, then raise its API error."""
+    try:
+        yield
+    except httpx.RequestError as exc:
+        # A broken error body must not hide the status or Retry-After headers.
+        if not response.is_error:
+            raise
+        raise build_api_exception_from_httpx(response, operation_name) from exc
+    raise build_api_exception_from_httpx(response, operation_name)
 
 
 def handle_api_error(response_obj: Any, operation_name: str = "API call") -> None:

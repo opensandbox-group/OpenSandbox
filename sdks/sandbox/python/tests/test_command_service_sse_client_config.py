@@ -18,6 +18,7 @@ import asyncio
 import concurrent.futures
 import socket
 import threading
+from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 
 import httpx
@@ -26,11 +27,13 @@ import pytest
 from opensandbox import transport as transport_module
 from opensandbox._httpx import NonClosingAsyncTransport
 from opensandbox.adapters.command_adapter import CommandsAdapter
+from opensandbox.adapters.isolated_adapter import IsolatedSessionsAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxTimeoutException
+from opensandbox.exceptions import SandboxRateLimitException, SandboxTimeoutException
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
+from opensandbox.sync.adapters.isolated_adapter import IsolatedSessionsAdapterSync
 from opensandbox.transport import (
     SSE_READ_TIMEOUT_FLOOR_SECONDS,
     RetryAsyncTransport,
@@ -249,3 +252,55 @@ def test_sync_run_retries_gateway_wake_timeout() -> None:
 
     assert execution.id == "exec-1"
     assert calls == ["/command", "/command"]
+
+
+class _TruncatedErrorBody(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __iter__(self) -> Iterator[bytes]:
+        yield b'{"code":'
+        raise httpx.RemoteProtocolError("incomplete message body")
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self:
+            yield chunk
+
+
+def _truncated_rate_limit(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(
+        429,
+        headers={"Retry-After": "7", "X-Request-ID": "req-123"},
+        stream=_TruncatedErrorBody(),
+    )
+
+
+def _assert_rate_limit(exc: SandboxRateLimitException) -> None:
+    assert exc.status_code == 429
+    assert exc.request_id == "req-123"
+    assert exc.retry_after == timedelta(seconds=7)
+    assert exc.is_retryable
+    assert exc.response_body is None
+    assert isinstance(exc.__cause__, httpx.RemoteProtocolError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_run_preserves_429_on_truncated_error_body(isolated: bool) -> None:
+    config = ConnectionConfig(transport=httpx.MockTransport(_truncated_rate_limit))
+    endpoint = SandboxEndpoint(endpoint="localhost:44772")
+    with pytest.raises(SandboxRateLimitException) as exc:
+        if isolated:
+            await IsolatedSessionsAdapter(config, endpoint)._run("sess", "echo hi")
+        else:
+            await CommandsAdapter(config, endpoint).run("echo hi")
+    _assert_rate_limit(exc.value)
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_sync_run_preserves_429_on_truncated_error_body(isolated: bool) -> None:
+    config = ConnectionConfigSync(transport=httpx.MockTransport(_truncated_rate_limit))
+    endpoint = SandboxEndpoint(endpoint="localhost:44772")
+    with pytest.raises(SandboxRateLimitException) as exc:
+        if isolated:
+            IsolatedSessionsAdapterSync(config, endpoint)._run("sess", "echo hi")
+        else:
+            CommandsAdapterSync(config, endpoint).run("echo hi")
+    _assert_rate_limit(exc.value)
