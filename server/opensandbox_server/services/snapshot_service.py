@@ -523,8 +523,11 @@ class PersistedSnapshotService(SnapshotService):
         )
 
     def _iter_unfinished_snapshots(self) -> Iterator[SnapshotRecord]:
-        # Recovery or a concurrent worker can finish a row between pages.
-        # Offset pagination would skip rows in both recovery and watch startup.
+        """Yield unfinished snapshots for recovery and watch startup.
+
+        Paging by ``(created_at, id)`` avoids skipping later rows when the
+        caller or another worker finishes or deletes a previously yielded row.
+        """
         for states, reason in self._unfinished_query_filters():
             after: SnapshotRecord | None = None
             while True:

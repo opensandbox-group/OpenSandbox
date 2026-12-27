@@ -907,6 +907,7 @@ def test_start_background_sync_watches_only_active_namespaces(
     for snapshot_id, state, namespace in (
         ("snap-3", SnapshotState.CREATING, "tenant-a"),
         ("snap-2", SnapshotState.CREATING, "tenant-a"),
+        # Keep tenant-b's only row on page two so completing snap-3 makes offset 2 skip it.
         ("snap-1", SnapshotState.DELETING, "tenant-b"),
         ("snap-4", SnapshotState.READY, "tenant-c"),
         ("snap-5", SnapshotState.READY, "tenant-d"),
