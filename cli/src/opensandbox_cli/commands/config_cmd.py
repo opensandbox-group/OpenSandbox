@@ -185,7 +185,11 @@ def _validated_config_value(key: str, raw: str) -> Any:
         raise click.ClickException(
             f"Invalid value for {key}: '{raw}'. Use format like 10m, 1h30m, 90s, or 'none'."
         ) from exc
-    if duration is not None and duration < _MIN_SANDBOX_TIMEOUT:
+    if (
+        key == "defaults.timeout"
+        and duration is not None
+        and duration < _MIN_SANDBOX_TIMEOUT
+    ):
         raise click.ClickException(
             f"Invalid value for {key}: '{raw}'. Sandbox timeout must be at least 60s, or 'none'."
         )
