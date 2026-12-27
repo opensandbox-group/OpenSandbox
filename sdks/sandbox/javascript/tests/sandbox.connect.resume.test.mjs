@@ -110,6 +110,18 @@ test("Sandbox.connect wires execd and egress stacks and getEndpointUrl uses prot
   assert.deepEqual(calls[3].args[0].endpointHeaders, { "x-port": String(DEFAULT_EXECD_PORT) });
 });
 
+test("custom health adapters can still provide ping alone", async (t) => {
+  const { adapterFactory } = createAdapterFactory();
+  const sandbox = await Sandbox.connect({
+    sandboxId: "sbx-1",
+    connectionConfig: { domain: "api.opensandbox.test" },
+    adapterFactory,
+  });
+  t.after(() => sandbox.close());
+  assert.equal(await sandbox.isHealthy(), true);
+  await assert.rejects(sandbox.getLifecycleStatus(), /does not support lifecycle status/);
+});
+
 test("Sandbox.resume refreshes endpoints through connect after resuming lifecycle", async () => {
   const { adapterFactory, calls } = createAdapterFactory();
   const connectionConfig = new ConnectionConfig({ domain: "http://127.0.0.1:8080" });

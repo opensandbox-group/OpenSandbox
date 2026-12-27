@@ -101,6 +101,33 @@ export interface CommandLogs {
 
 export type CommandExecution = Execution;
 
+export interface LifecycleStartupStatus {
+  state: "pending" | "running" | "succeeded" | "failed";
+}
+
+export interface LifecycleHookStatus {
+  /** Start time of the most recent finished run, if any. */
+  lastRunAt?: Date;
+  /** Absent if the command could not start or was killed. */
+  lastExitCode?: number;
+  consecutiveFailures: number;
+}
+
+export interface PeriodicLifecycleHookStatus extends LifecycleHookStatus {
+  name: string;
+  /** Absent once the hook has been disabled. */
+  nextRunAt?: Date;
+}
+
+/** Startup and hook results for the current execd process. */
+export interface LifecycleStatus {
+  startup: LifecycleStartupStatus;
+  /** Only present after a configured preStart hook finishes. */
+  preStart?: LifecycleHookStatus;
+  /** Periodic hooks in configuration order, omitted when none are configured. */
+  periodic?: PeriodicLifecycleHookStatus[];
+}
+
 export interface Metrics extends Record<string, unknown> {
   cpu_count?: number;
   cpu_used_pct?: number;

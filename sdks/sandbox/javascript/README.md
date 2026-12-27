@@ -143,6 +143,8 @@ const resumed = await sandbox.resume();
 await resumed.renew(30 * 60);
 ```
 
+To [check lifecycle hooks](../../../docs/guides/lifecycle-hooks.md#check-hook-status), call `const status = await sandbox.getLifecycleStatus()`. Check `status.startup.state` for startup progress, `status.preStart` for the completed startup hook, and `status.periodic` for scheduled hooks.
+
 Create a non-expiring sandbox by passing `timeoutSeconds: null`:
 
 ```ts

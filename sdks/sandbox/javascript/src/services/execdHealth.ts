@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type { LifecycleStatus } from "../models/execd.js";
+
 export interface ExecdHealth {
   ping(signal?: AbortSignal): Promise<boolean>;
+  /** Optional for custom adapters that only implement ping. */
+  getLifecycleStatus?(): Promise<LifecycleStatus>;
 }

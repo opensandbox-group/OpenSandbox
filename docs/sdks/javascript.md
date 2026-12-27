@@ -233,10 +233,11 @@ const templated = await Sandbox.createFromTemplate({
 
 ### Lifecycle Hooks, Idle & Renewal Policies
 
-Configure startup/periodic commands ([Lifecycle Hooks](/guides/lifecycle-hooks), Kubernetes containers) and traffic-driven TTL extension ([Renew-on-Access](/guides/renew-on-access), Docker and Kubernetes containers) via `lifecycle` on `Sandbox.create()`, or configure idle auto-pause ([Auto-Pause & Wake-on-Access](/guides/auto-pause-wake), Fast Sandbox only) via `idlePolicy` on `Sandbox.createFromTemplate()`:
+On Linux Docker and Kubernetes Pod sandboxes, use `lifecycle` on `Sandbox.create()` to configure [startup and periodic hooks](/guides/lifecycle-hooks) alongside [renew-on-access](/guides/renew-on-access).
+
+The default health check can pass while `preStart` is still running. Each call to `getLifecycleStatus()` returns the [current hook status](/guides/lifecycle-hooks#check-hook-status) without waiting for startup to finish. Check `startup.state === "succeeded"` before starting work that depends on initialization. When present, `lastRunAt` and `nextRunAt` are `Date` objects.
 
 ```ts
-// Kubernetes container sandbox: pre-start/periodic hooks + renew-on-access
 const sandbox = await Sandbox.create({
   connectionConfig: config,
   image: "ubuntu:24.04",
@@ -248,7 +249,22 @@ const sandbox = await Sandbox.create({
   },
 });
 
-// Fast Sandbox template: auto-pause & wake-on-access
+try {
+  const { startup, preStart, periodic } = await sandbox.getLifecycleStatus();
+  console.log("Startup", startup.state);
+  if (preStart) console.log("preStart exit code", preStart.lastExitCode);
+  for (const hook of periodic ?? []) {
+    console.log(hook.name, hook.consecutiveFailures, hook.nextRunAt?.toISOString());
+  }
+} finally {
+  await sandbox.kill();
+  await sandbox.close();
+}
+```
+
+For Fast Sandbox templates, configure [auto-pause and wake-on-access](/guides/auto-pause-wake) via `idlePolicy` on `Sandbox.createFromTemplate()`.
+
+```ts
 const fsb = await Sandbox.createFromTemplate({
   connectionConfig: config,
   templateId: "tpl-node-agent",
