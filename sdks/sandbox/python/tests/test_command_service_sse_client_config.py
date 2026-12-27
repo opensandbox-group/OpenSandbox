@@ -20,6 +20,7 @@ import socket
 import threading
 from datetime import timedelta
 
+import httpcore
 import httpx
 import pytest
 
@@ -29,6 +30,9 @@ from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxTimeoutException
+from opensandbox.internal.readiness import ReadinessBudget
+from opensandbox.models.execd import RunCommandOpts
+from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.transport import (
@@ -197,6 +201,55 @@ def test_sync_run_times_out_when_the_sandbox_never_answers(
     finally:
         pool.shutdown(wait=False)
     assert isinstance(excinfo.value.__cause__, httpx.ReadTimeout)
+
+
+@pytest.mark.parametrize("case", ["background", "foreground", "read_timeout"])
+def test_sync_readiness_streams_commands_before_eof(monkeypatch, case) -> None:
+    output = []
+    closed = threading.Event()
+
+    def events():
+        try:
+            yield b'data: {"type":"stdout","text":"first","timestamp":1}\n\n'
+            if case == "read_timeout":
+                raise httpcore.ReadTimeout("read stalled")
+            if case == "foreground":
+                assert output == ["first"]
+            yield _SSE_BODY
+            if case == "background":
+                raise httpcore.RemoteProtocolError("missing chunked terminator")
+            yield b'data: {"type":"stdout","text":"tail","timestamp":3}\n\n'
+        finally:
+            closed.set()
+
+    def respond(self, request):
+        return httpcore.Response(
+            200, headers={"Content-Type": "text/event-stream"}, content=events()
+        )
+
+    monkeypatch.setattr(httpcore.ConnectionPool, "handle_request", respond)
+    cfg = ConnectionConfigSync(protocol="http").with_transport_if_missing()
+    adapter = CommandsAdapterSync(cfg, SandboxEndpoint(endpoint="localhost:44772"))
+    budget = ReadinessBudget(timedelta(seconds=5), timedelta(milliseconds=10))
+
+    def run():
+        return adapter.run(
+            "echo first",
+            opts=RunCommandOpts(background=case == "background"),
+            handlers=ExecutionHandlersSync(on_stdout=lambda msg: output.append(msg.text)),
+        )
+
+    try:
+        if case == "read_timeout":
+            with pytest.raises(SandboxTimeoutException):
+                budget.run_sync(run)
+        else:
+            assert budget.run_sync(run).complete is not None
+        assert output == (["first", "tail"] if case == "foreground" else ["first"])
+        assert closed.is_set()
+    finally:
+        adapter.close()
+        cfg.close_transport_if_owned()
 
 
 def test_sse_client_keeps_only_wake_retry() -> None:
