@@ -745,6 +745,17 @@ ignore_hosts: ['^bank\.example\.com$'] # TLS pass-through
 `))
 }
 
+func TestParseMitmproxyIgnoreHostsFallbackDecodesValues(t *testing.T) {
+	hosts, err := parseMitmproxyIgnoreHosts(`listen_host: 127.0.0.1
+ignore_hosts:
+  - ^api[0-9]{1,3}\.example\.com$ # comma in a plain scalar
+  - ".*\\.internal$" # double-quoted escape
+listen_host: 127.0.0.1
+`)
+	require.Error(t, err)
+	require.Equal(t, []string{`^api[0-9]{1,3}\.example\.com$`, `.*\.internal$`}, hosts)
+}
+
 func TestCompiledIgnoreHostsMatchesCommentedEntry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("ignore_hosts:\n  - '^api\\.example\\.com$'  # pinned\n"), 0o600))
@@ -780,22 +791,71 @@ func requireIgnoreHostsMatch(t *testing.T, compiled []*regexp.Regexp, host strin
 }
 
 func TestCompiledIgnoreHostsKeepsEntriesWhenYAMLDecodeFails(t *testing.T) {
-	for name, config := range map[string]string{
-		"unrelated invalid escape": `ignore_hosts:
+	cases := []struct {
+		name   string
+		config string
+		hosts  []string
+	}{
+		{
+			name: "unrelated invalid escape",
+			config: `ignore_hosts:
   - '^bank\.example\.com$'
 ssl_verify_upstream_trusted_confdir: "C:\certs"
 `,
-		"duplicate unrelated key": `listen_host: 127.0.0.1
+			hosts: []string{"bank.example.com"},
+		},
+		{
+			name: "duplicate unrelated key",
+			config: `listen_host: 127.0.0.1
 ignore_hosts:
   - '^bank\.example\.com$'
 listen_host: 127.0.0.1
 `,
-	} {
-		t.Run(name, func(t *testing.T) {
+			hosts: []string{"bank.example.com"},
+		},
+		{
+			name: "trailing comments and double-quoted escapes",
+			config: `ignore_hosts:
+  - '^bank\.example\.com$'  # pinned certificate
+  - ".*\\.internal$" # internal services
+ssl_verify_upstream_trusted_confdir: "C:\certs"
+`,
+			hosts: []string{"bank.example.com", "svc.internal"},
+		},
+		{
+			name: "inline list with trailing comment and comma regex",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: ['^bank\.example\.com$', "^api[0-9]{1,3}\\.example\\.com$"] # TLS pass-through
+listen_host: 127.0.0.1
+`,
+			hosts: []string{"bank.example.com", "api12.example.com"},
+		},
+		{
+			name: "scalar with trailing comment",
+			config: `ignore_hosts: '^bank\.example\.com$' # pinned certificate
+ssl_verify_upstream_trusted_confdir: "C:\certs"
+`,
+			hosts: []string{"bank.example.com"},
+		},
+		{
+			name: "indentless block sequence",
+			config: `ignore_hosts:
+- '^bank\.example\.com$' # pinned certificate
+listen_host: 127.0.0.1
+listen_host: 127.0.0.1
+`,
+			hosts: []string{"bank.example.com"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			logger := captureIgnoreHostsWarnings(t)
-			path := writeIgnoreHostsConfig(t, config)
+			path := writeIgnoreHostsConfig(t, tc.config)
 
-			requireIgnoreHostsMatch(t, compiledIgnoreHosts(path), "bank.example.com")
+			compiled := compiledIgnoreHosts(path)
+			for _, host := range tc.hosts {
+				requireIgnoreHostsMatch(t, compiled, host)
+			}
 			require.Len(t, logger.warnings, 1)
 			require.Contains(t, logger.warnings[0], path)
 			require.Contains(t, logger.warnings[0], "line by line")

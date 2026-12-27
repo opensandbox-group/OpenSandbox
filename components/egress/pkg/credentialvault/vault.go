@@ -1525,9 +1525,9 @@ var yamlVersionDirective = regexp.MustCompile(`(?m)^%YAML[ \t]+1\.[0-9]+[ \t]*$`
 // parseMitmproxyIgnoreHosts reads ignore_hosts with a YAML decoder, as
 // mitmproxy does, so quoting, escapes and trailing comments match what
 // mitmproxy itself sees. If the document cannot be decoded (for example a
-// duplicate key, which yaml.v3 rejects), it returns the decode error together
-// with the entries found by a line scan, so the ignore_hosts check does not
-// silently turn off.
+// duplicate key, which yaml.v3 rejects), it falls back to decoding the
+// individual ignore_hosts values with YAML and returns the decode error
+// alongside them, so the ignore_hosts check does not silently turn off.
 func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 	var options struct {
 		IgnoreHosts any `yaml:"ignore_hosts"`
@@ -1536,9 +1536,13 @@ func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 	if err := yaml.Unmarshal([]byte(doc), &options); err != nil {
 		return scanMitmproxyIgnoreHosts(config), err
 	}
-	switch hosts := options.IgnoreHosts.(type) {
+	return ignoreHostsFromYAML(options.IgnoreHosts), nil
+}
+
+func ignoreHostsFromYAML(value any) []string {
+	switch hosts := value.(type) {
 	case string:
-		return []string{hosts}, nil
+		return []string{hosts}
 	case []any:
 		var out []string
 		for _, item := range hosts {
@@ -1551,16 +1555,19 @@ func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 				out = append(out, s)
 			}
 		}
-		return out, nil
+		return out
+	default:
+		return nil
 	}
-	return nil, nil
 }
 
-// scanMitmproxyIgnoreHosts is the line-based fallback for configs the YAML
-// decoder rejects. It collects entries from every ignore_hosts key, so a
-// duplicated key errs towards rejecting more bindings, not fewer.
+// scanMitmproxyIgnoreHosts decodes each ignore_hosts value separately when the
+// full document cannot be decoded. Every value is still parsed by the YAML
+// decoder, so trailing comments, quotes, escapes and inline lists have the
+// same meaning as they do to mitmproxy. A value that cannot be decoded fails
+// closed with a catch-all pattern.
 func scanMitmproxyIgnoreHosts(config string) []string {
-	lines := strings.Split(config, "\n")
+	lines := strings.Split(strings.ReplaceAll(config, "\r\n", "\n"), "\n")
 	var out []string
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
@@ -1571,9 +1578,12 @@ func scanMitmproxyIgnoreHosts(config string) []string {
 		if !ok || strings.TrimSpace(key) != "ignore_hosts" {
 			continue
 		}
-		value = strings.TrimSpace(value)
-		if value != "" {
-			out = append(out, scanMitmproxyInlineList(value)...)
+		if strings.TrimSpace(stripYAMLComment(value)) != "" {
+			hosts, ok := decodeIgnoreHostsValue(value)
+			if !ok {
+				return []string{".*"}
+			}
+			out = append(out, hosts...)
 			continue
 		}
 		for _, itemLine := range lines[i+1:] {
@@ -1581,48 +1591,81 @@ func scanMitmproxyIgnoreHosts(config string) []string {
 			if itemTrimmed == "" || strings.HasPrefix(itemTrimmed, "#") {
 				continue
 			}
-			if !strings.HasPrefix(itemLine, " ") && !strings.HasPrefix(itemLine, "\t") {
-				break
-			}
-			if !strings.HasPrefix(itemTrimmed, "-") {
+			if !isYAMLBlockSequenceItem(itemTrimmed) {
+				if !strings.HasPrefix(itemLine, " ") && !strings.HasPrefix(itemLine, "\t") {
+					break
+				}
 				continue
 			}
 			item := strings.TrimSpace(strings.TrimPrefix(itemTrimmed, "-"))
-			if item != "" {
-				out = append(out, trimYAMLScalar(item))
+			if item == "" {
+				continue
 			}
+			hosts, ok := decodeIgnoreHostsValue(item)
+			if !ok {
+				return []string{".*"}
+			}
+			out = append(out, hosts...)
 		}
 	}
 	return out
 }
 
-func scanMitmproxyInlineList(value string) []string {
-	value = strings.TrimSpace(value)
-	if value == "" || value == "[]" {
-		return nil
-	}
-	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
-		return []string{trimYAMLScalar(value)}
-	}
-	value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
-	if value == "" {
-		return nil
-	}
-	var out []string
-	for _, part := range strings.Split(value, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, trimYAMLScalar(part))
-		}
-	}
-	return out
+func isYAMLBlockSequenceItem(trimmed string) bool {
+	return trimmed == "-" || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")
 }
 
-func trimYAMLScalar(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) >= 2 {
-		if (value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"') {
-			return value[1 : len(value)-1]
+// decodeIgnoreHostsValue parses one YAML scalar or flow sequence value, after
+// stripping a trailing comment outside quotes. The YAML decoder handles quoted
+// regex escapes and commas inside quoted list items.
+func decodeIgnoreHostsValue(raw string) ([]string, bool) {
+	raw = strings.TrimSpace(stripYAMLComment(raw))
+	if raw == "" {
+		return nil, true
+	}
+	var decoded struct {
+		Value any `yaml:"value"`
+	}
+	if err := yaml.Unmarshal([]byte("value: "+raw), &decoded); err != nil {
+		return nil, false
+	}
+	return ignoreHostsFromYAML(decoded.Value), true
+}
+
+// stripYAMLComment removes a trailing YAML comment that is outside quoted
+// scalars. In YAML, '#' starts a comment only at the start of a value or after
+// whitespace.
+func stripYAMLComment(value string) string {
+	var quote byte
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if quote == '\'' {
+			if c == '\'' {
+				if i+1 < len(value) && value[i+1] == '\'' {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if quote == '"' {
+			if c == '\\' && i+1 < len(value) {
+				i++
+				continue
+			}
+			if c == '"' {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '#':
+			if i == 0 || value[i-1] == ' ' || value[i-1] == '\t' {
+				return value[:i]
+			}
 		}
 	}
 	return value
