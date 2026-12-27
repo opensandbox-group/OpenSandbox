@@ -225,13 +225,14 @@ func (s *ptySession) OutputDone() <-chan struct{} {
 	return s.outputDoneCh
 }
 
-// A viewer may still be draining output when a holder starts another shell.
-// Share the current shell's signals and result across its viewers.
+// ptyViewer is for read-only use. Only the signals, mode and exit code stay
+// with the original shell. Promoted methods, including ReadOutput, use the live session.
 type ptyViewer struct {
 	*ptySession
+	// The channels and mode are immutable after publication under the session lock.
 	done, outputDone <-chan struct{}
 	isPTY            bool
-	exitCode         int
+	exitCode         int // guarded by mu
 }
 
 func (s *ptySession) ViewerSession() PTYSession {
@@ -831,6 +832,7 @@ func (s *ptySession) close() {
 		return
 	}
 	s.closing = true
+	// Keep s.viewer until recordExitLocked publishes the exit code, even if close returns first.
 	pid := s.pid
 	ptmx := s.ptmx
 	stdin := s.stdin

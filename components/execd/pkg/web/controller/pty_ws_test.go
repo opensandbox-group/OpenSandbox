@@ -1075,10 +1075,17 @@ func TestPTYWS_ViewerExitSurvivesShellRestart(t *testing.T) {
 		ptyOutputContains(t, viewer, "first_marker", 5*time.Second)
 	}
 	require.NoError(t, session.StartPipe())
+	// A new viewer can replay the first shell's output but tracks the second shell's exit.
+	newViewer := wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "mode=viewer&since=0")
+	replay := ptyWaitFrame(t, newViewer, "replay", 5*time.Second)
+	require.Contains(t, replay.Data, "first_marker")
 	run("exit 7")
 	require.Equal(t, 7, session.ExitCode())
 	detach()
 
+	newExit := ptyWaitFrame(t, newViewer, "exit", 5*time.Second)
+	require.NotNil(t, newExit.ExitCode)
+	require.Equal(t, 7, *newExit.ExitCode)
 	for _, viewer := range viewers {
 		frame := ptyWaitFrame(t, viewer, "exit", 5*time.Second)
 		require.NotNil(t, frame.ExitCode)
