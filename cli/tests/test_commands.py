@@ -771,6 +771,10 @@ class TestSandboxCreate:
             (["--resource", "cpu=2"], {"resource": {"cpu": "2"}}),
             (["--resource-request", "cpu=250m"], {"resource_requests": {"cpu": "250m"}}),
             (["--inherit-snapshot-resources"], {"inherit_snapshot_resources": True}),
+            (
+                ["--inherit-snapshot-resources", "--resource-request", "cpu=250m"],
+                {"inherit_snapshot_resources": True, "resource_requests": {"cpu": "250m"}},
+            ),
         ],
     )
     def test_create_from_snapshot_calls_sdk(

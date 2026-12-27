@@ -138,7 +138,7 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     "resource_requests_kv",
     multiple=True,
     type=KEY_VALUE,
-    help="Kubernetes scheduling request (e.g. cpu=250m). Repeatable. Ignored by Docker.",
+    help="Kubernetes scheduling request (e.g. cpu=250m). Repeatable. For duplicate keys, the last value wins. Ignored by Docker.",
 )
 @click.option(
     "--entrypoint",
