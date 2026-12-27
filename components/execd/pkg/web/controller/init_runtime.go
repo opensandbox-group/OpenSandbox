@@ -403,7 +403,6 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 		warnings = append(warnings, "periodic hooks failed to start")
 	}
 	m.periodic.Store(periodicManager)
-	m.publishLifecycleLocked(lifecycleCfg)
 
 	// 4. Entrypoint policy. Default keep: never start or restart the user
 	// entrypoint (a running one is adopted as-is). restart — init mode only
@@ -414,6 +413,12 @@ func (m *RuntimeInitManager) ApplyWithFence(req *model.RuntimeInitRequest, expec
 	if err != nil {
 		return warnings, model.ErrorCodeRuntimeError, http.StatusInternalServerError, err
 	}
+
+	// 5. The triggered hooks are published once the allocation is complete. A
+	// failed entrypoint start restores the previous binding, whose requests
+	// must not find this allocation's hook: like the periodic hooks, none is
+	// served until an init succeeds.
+	m.publishLifecycleLocked(lifecycleCfg)
 
 	m.markBindingReady()
 	return warnings, "", http.StatusOK, nil

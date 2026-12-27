@@ -1195,6 +1195,44 @@ func TestTriggeredHookIsResolvedOnlyForTheAccessInCharge(t *testing.T) {
 	require.FileExists(t, marker)
 }
 
+// A failed entrypoint start rolls the binding back to the previous allocation.
+// The hook of the allocation that failed must not be left triggerable for it.
+func TestTriggeredHookIsNotLeftBehindByAFailedEntrypointStart(t *testing.T) {
+	clearInitManager(t)
+	prev := binding.Apply(nil)
+	t.Cleanup(func() { binding.Apply(prev) })
+
+	manager := newTestInitManager(t, RuntimeInitConfig{
+		LaunchEntrypoint: func([]string) error { return errFakeEntrypoint },
+		EntrypointArgs:   []string{"/bin/entrypoint"},
+	})
+	t.Cleanup(manager.StopPeriodic)
+
+	_, _, status, err := manager.Apply(&model.RuntimeInitRequest{
+		SandboxID:       "sandbox-1",
+		Generation:      1,
+		AccessTokenHash: binding.HashAccessToken("token-1"),
+	})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, status)
+
+	_, _, status, err = manager.Apply(&model.RuntimeInitRequest{
+		SandboxID:        "sandbox-2",
+		Generation:       2,
+		AccessTokenHash:  binding.HashAccessToken("token-2"),
+		EntrypointPolicy: model.EntrypointPolicyRestart,
+		Lifecycle:        &lifecycle.Config{PrePause: &lifecycle.Hook{Command: []string{"true"}}},
+	})
+	require.ErrorIs(t, err, errFakeEntrypoint)
+	require.Equal(t, http.StatusInternalServerError, status)
+	require.Equal(t, "sandbox-1", binding.Current().SandboxID)
+
+	_, _, ok, err := manager.TriggerHook(lifecycle.EventPrePause, binding.CurrentSnapshot())
+	require.NoError(t, err)
+	require.False(t, ok, "the hook of the allocation whose entrypoint failed is still served")
+	require.Nil(t, manager.LifecycleConfig())
+}
+
 // A legacy sandbox has no runtime binding until its first /internal/init.
 // Its replacement is stamped with the sandbox execd started for, so that this
 // init finds the replacement for the same sandbox.
