@@ -205,9 +205,10 @@ async def test_watch_reports_a_stream_that_was_cut_off(sync: bool, events: list[
     [
         lambda: _Server([_INIT], fail=httpx.RemoteProtocolError("incomplete chunked read")),
         lambda: _Server([_INIT], fail=httpx.ReadTimeout("no ping")),
+        lambda: _Server([_INIT], fail=httpx.DecodingError("bad gzip trailer")),
         lambda: _Server([_INIT], tail=b'{"type":"create","pa'),
     ],
-    ids=["connection lost", "read timeout", "last frame cut short"],
+    ids=["connection lost", "read timeout", "bad gzip trailer", "last frame cut short"],
 )
 async def test_watch_reports_a_broken_stream_as_cut_off(sync: bool, server) -> None:
     server = server()
@@ -232,9 +233,12 @@ async def test_watch_ends_once_the_directory_went(sync: bool) -> None:
     "server",
     [
         lambda: _Server([_INIT, _ROOT_REMOVED], fail=httpx.RemoteProtocolError("incomplete chunked read")),
+        lambda: _Server(
+            [_INIT, _ROOT_REMOVED], fail=httpx.DecodingError("bad gzip trailer")
+        ),
         lambda: _Server([_INIT, _ROOT_REMOVED], tail=b'{"type":"create","pa'),
     ],
-    ids=["connection lost", "last frame cut short"],
+    ids=["connection lost", "bad gzip trailer", "last frame cut short"],
 )
 async def test_watch_ends_once_the_directory_went_even_if_the_stream_breaks(sync: bool, server) -> None:
     server = server()
