@@ -63,6 +63,8 @@ from opensandbox_server.services.k8s.provider_common import (
     _container_to_dict,
     _extract_platform_unschedulable_message_from_pod,
     _workload_platform_constraint_scope,
+    read_crd_workload_with_source,
+    read_live_crd_workload_by_name,
 )
 from opensandbox_server.services.k8s.volume_helper import apply_volumes_to_pod_spec
 from opensandbox_server.services.k8s.workload_provider import (
@@ -493,28 +495,24 @@ class AgentSandboxProvider(WorkloadProvider):
         )
 
     def get_workload(
-        self,
-        sandbox_id: str,
-        namespace: str,
-        *,
-        allow_informer_start: bool = True,
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
     ) -> Optional[Dict[str, Any]]:
-        """Get Sandbox CRD by sandbox ID, trying all candidate resource names."""
-        candidates = self._resource_name_candidates(sandbox_id)
+        # A subclass calling super().get_workload() must not re-enter its fallback.
+        workload, _ = AgentSandboxProvider.get_workload_with_source(
+            self, sandbox_id, namespace, allow_informer_start=allow_informer_start
+        )
+        return workload
 
-        for name in candidates:
-            workload = self.k8s_client.get_custom_object(
-                group=self.group,
-                version=self.version,
-                namespace=namespace,
-                plural=self.plural,
-                name=name,
-                allow_informer_start=allow_informer_start,
-            )
-            if workload:
-                return workload
+    def get_workload_with_source(
+        self, sandbox_id: str, namespace: str, *, allow_informer_start: bool = True
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        return read_crd_workload_with_source(
+            self, namespace, self._resource_name_candidates(sandbox_id),
+            allow_informer_start=allow_informer_start,
+        )
 
-        return None
+    def get_live_workload_by_name(self, name: str, namespace: str) -> Optional[Dict[str, Any]]:
+        return read_live_crd_workload_by_name(self, name, namespace)
 
     def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Dict[str, Any]]:
         """Delete the Sandbox CRD for the given sandbox ID."""
@@ -925,7 +923,7 @@ class AgentSandboxProvider(WorkloadProvider):
         if internal_endpoint is not None:
             return internal_endpoint
 
-        status = workload.get("status", {})
+        status = workload.get("status") or {}
         selector = status.get("selector")
         namespace = workload.get("metadata", {}).get("namespace")
         if selector and namespace:

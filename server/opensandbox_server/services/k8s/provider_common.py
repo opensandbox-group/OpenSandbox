@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Mapping, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import (
@@ -41,6 +41,9 @@ from opensandbox_server.services.k8s.security_context import (
     serialize_security_context_to_dict,
 )
 
+if TYPE_CHECKING:
+    from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
+
 # Default entrypoint auto-filled by the SDK when user does not provide one.
 DEFAULT_ENTRYPOINT = ["tail", "-f", "/dev/null"]
 
@@ -59,6 +62,42 @@ _K8S_NVIDIA_GPU_RESOURCE = "nvidia.com/gpu"
 # rejects).
 _DISK_RESOURCE_LIMIT_KEYS = ("disk", "storage", "ephemeral-storage")
 _K8S_EPHEMERAL_STORAGE_RESOURCE = "ephemeral-storage"
+
+
+def read_crd_workload_with_source(
+    provider: WorkloadProvider,
+    namespace: str,
+    names: Iterable[str],
+    *,
+    allow_informer_start: bool,
+) -> tuple[Optional[Dict[str, Any]], bool]:
+    """Keep the source of the matching candidate, not an earlier name miss."""
+    for name in names:
+        workload, from_cache = provider.k8s_client.get_custom_object_with_source(
+            group=provider.group,
+            version=provider.version,
+            namespace=namespace,
+            plural=provider.plural,
+            name=name,
+            allow_informer_start=allow_informer_start,
+        )
+        if workload is not None:
+            return workload, from_cache
+    return None, False
+
+
+def read_live_crd_workload_by_name(
+    provider: WorkloadProvider, name: str, namespace: str
+) -> Optional[Dict[str, Any]]:
+    """Read the exact matched CRD without consulting the informer or trying aliases."""
+    return provider.k8s_client.get_custom_object(
+        group=provider.group,
+        version=provider.version,
+        namespace=namespace,
+        plural=provider.plural,
+        name=name,
+        use_cache=False,
+    )
 
 
 def _translate_resource_limits_for_k8s(

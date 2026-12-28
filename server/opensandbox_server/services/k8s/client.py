@@ -253,6 +253,24 @@ class K8sClient:
         JWKS lookups) never lazily spawn background informer threads/watches.
         Returns None on 404.
         """
+        obj, _ = self.get_custom_object_with_source(
+            group, version, namespace, plural, name,
+            use_cache=use_cache, allow_informer_start=allow_informer_start,
+        )
+        return obj
+
+    def get_custom_object_with_source(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+        *,
+        use_cache: bool = True,
+        allow_informer_start: bool = True,
+    ) -> tuple[Optional[Dict[str, Any]], bool]:
+        """Return the object and whether this read was served by the informer."""
         if use_cache:
             informer = (
                 self._get_informer(group, version, plural, namespace)
@@ -262,7 +280,7 @@ class K8sClient:
             if informer:
                 cached = informer.get_if_synced(name)
                 if cached is not None:
-                    return cached
+                    return cached, True
 
         if self._read_limiter:
             self._read_limiter.acquire()
@@ -276,10 +294,10 @@ class K8sClient:
             )
             if not isinstance(obj, dict):
                 raise TypeError("Custom object GET returned a non-dict response")
-            return obj
+            return obj, False
         except ApiException as e:
             if e.status == 404:
-                return None
+                return None, False
             raise
 
     def list_custom_objects(
