@@ -914,4 +914,54 @@ describe("IsolatedSession E2E", () => {
       await sandbox.commands.run(`rm -rf ${srcDir}`);
     }
   });
+
+  it("test_unmapped_uid_synthesizes_passwd_and_home", async () => {
+    const caps = await sandbox.isolation.capabilities();
+    const hostUidExec = await sandbox.commands.run("id -u");
+    const hostUid = hostUidExec.logs.stdout.map(m => m.text).join("").trim();
+    const uid = 142424;
+    const gid = 142425;
+    const wsDir = `/tmp/uid_e2e_${Date.now()}`;
+
+    let uidMode: "setpriv" | "userns";
+    if (hostUid === "0" && caps.setpriv_available) {
+      uidMode = "setpriv";
+      await sandbox.commands.run(`mkdir -p ${wsDir} && chown ${uid}:${gid} ${wsDir}`);
+    } else if (caps.userns_available) {
+      uidMode = "userns";
+      await sandbox.commands.run(`mkdir -p ${wsDir}`);
+    } else {
+      return;
+    }
+
+    const session = await sandbox.isolation.create({
+      workspace: { path: wsDir, mode: "rw" },
+      profile: "strict",
+      uid,
+      gid,
+      uid_mode: uidMode,
+      env_passthrough: { mode: "allow", keys: ["PATH"] },
+    });
+    try {
+      const exec = await session.run(
+        "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && " +
+        "echo ENV=$USER:$LOGNAME:$HOME && " +
+        "echo -n home-ok > \"$HOME/.toolrc\""
+      );
+      const out = exec.logs.stdout.map(m => m.text).join("");
+      expect(out).toContain(`ID=${uid}:${gid}:session_${uid}:session_${gid}`);
+      expect(out).toContain(`ENV=session_${uid}:session_${uid}:/tmp/home`);
+
+      const rc = await session.files.readFile("/tmp/home/.toolrc", { encoding: "utf-8" });
+      expect(rc).toBe("home-ok");
+
+      const hostCheck = await sandbox.commands.run(
+        `grep -c '^session_${uid}:' /etc/passwd || true`
+      );
+      expect(hostCheck.logs.stdout.map(m => m.text).join("").trim()).toBe("0");
+    } finally {
+      await session.delete();
+      await sandbox.commands.run(`rm -rf ${wsDir}`);
+    }
+  });
 });

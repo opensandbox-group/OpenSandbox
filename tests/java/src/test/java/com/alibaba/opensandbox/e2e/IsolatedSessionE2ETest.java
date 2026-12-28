@@ -30,6 +30,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SetPermiss
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.BindMount;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.CreateIsolatedSessionRequest;
+import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.EnvPassthroughSpec;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedCapabilities;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedOverlaySpec;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.isolated.IsolatedRunRequest;
@@ -1354,6 +1355,68 @@ public class IsolatedSessionE2ETest extends BaseE2ETest {
         } finally {
             session.delete();
             sandbox.commands().run("rm -rf " + dir);
+        }
+    }
+
+    @Test
+    @Order(46)
+    void testUnmappedUidSynthesizesPasswdAndHome() {
+        IsolatedCapabilities caps = sandbox.isolation().capabilities();
+        String hostUid = stdoutText(sandbox.commands().run("id -u")).trim();
+        long uid = 142424L;
+        long gid = 142425L;
+        String wsDir = "/tmp/uid_e2e_" + System.currentTimeMillis();
+
+        String uidMode;
+        if ("0".equals(hostUid) && caps.getSetprivAvailable()) {
+            uidMode = "setpriv";
+            sandbox.commands().run("mkdir -p " + wsDir + " && chown " + uid + ":" + gid + " " + wsDir);
+        } else if (caps.getUsernsAvailable()) {
+            uidMode = "userns";
+            sandbox.commands().run("mkdir -p " + wsDir);
+        } else {
+            Assumptions.assumeTrue(false, "neither root setpriv switch nor userns is available");
+            return;
+        }
+
+        IsolationSession session =
+                sandbox.isolation()
+                        .create(
+                                new CreateIsolatedSessionRequest(
+                                        new IsolatedWorkspaceSpec(wsDir, "rw"),
+                                        null,
+                                        "strict",
+                                        null,
+                                        null,
+                                        null,
+                                        new EnvPassthroughSpec("allow", List.of("PATH")),
+                                        uid,
+                                        gid,
+                                        uidMode,
+                                        null));
+        try {
+            Execution exec =
+                    session.run(
+                            new IsolatedRunRequest(
+                                    "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn)"
+                                            + " && echo ENV=$USER:$LOGNAME:$HOME"
+                                            + " && echo -n home-ok > \"$HOME/.toolrc\"",
+                                    null,
+                                    null));
+            String out = stdoutText(exec);
+            assertTrue(out.contains("ID=" + uid + ":" + gid + ":session_" + uid + ":session_" + gid), out);
+            assertTrue(out.contains("ENV=session_" + uid + ":session_" + uid + ":/tmp/home"), out);
+            assertEquals("home-ok", session.getFiles().readFile("/tmp/home/.toolrc"));
+
+            String hostCheck =
+                    stdoutText(
+                                    sandbox.commands()
+                                            .run("grep -c '^session_" + uid + ":' /etc/passwd || true"))
+                            .trim();
+            assertEquals("0", hostCheck);
+        } finally {
+            session.delete();
+            sandbox.commands().run("rm -rf " + wsDir);
         }
     }
 }

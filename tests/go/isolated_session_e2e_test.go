@@ -1295,3 +1295,63 @@ func TestIsolationBackgroundRunStatusNotFound(t *testing.T) {
 	_, err := session.GetRunStatus(ctx, "no-such-run")
 	require.Error(t, err)
 }
+
+func TestIsolationUnmappedUIDSynthesizesPasswdAndHome(t *testing.T) {
+	ctx, sb := createIsolatedTestSandbox(t)
+	caps, err := sb.IsolationCapabilities(ctx)
+	require.NoError(t, err)
+
+	hostIDExec, err := sb.RunCommand(ctx, "id -u", nil)
+	require.NoError(t, err)
+	hostUID := strings.TrimSpace(hostIDExec.Text())
+
+	uid, gid := uint32(142424), uint32(142425)
+	wsDir := fmt.Sprintf("/tmp/uid_e2e_%d", time.Now().UnixMilli())
+
+	var uidMode string
+	switch {
+	case hostUID == "0" && caps.SetprivAvailable:
+		uidMode = "setpriv"
+		_, err = sb.RunCommand(ctx, fmt.Sprintf("mkdir -p %s && chown %d:%d %s", wsDir, uid, gid, wsDir), nil)
+		require.NoError(t, err)
+	case caps.UsernsAvailable:
+		uidMode = "userns"
+		_, err = sb.RunCommand(ctx, fmt.Sprintf("mkdir -p %s", wsDir), nil)
+		require.NoError(t, err)
+	default:
+		t.Skip("neither root setpriv switch nor userns is available")
+	}
+	t.Cleanup(func() { _, _ = sb.RunCommand(context.Background(), "rm -rf "+wsDir, nil) })
+
+	session, err := sb.IsolationCreate(ctx, opensandbox.CreateIsolatedSessionRequest{
+		Workspace: &opensandbox.IsolatedWorkspaceSpec{Path: wsDir, Mode: "rw"},
+		Profile:   "strict",
+		Uid:       &uid,
+		Gid:       &gid,
+		UidMode:   uidMode,
+		EnvPassthrough: &opensandbox.EnvPassthroughSpec{
+			Mode: "allow",
+			Keys: []string{"PATH"},
+		},
+	})
+	require.NoError(t, err)
+	defer session.Delete(ctx)
+
+	execRes, err := session.Run(ctx, opensandbox.IsolatedRunRequest{
+		Code: "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && echo ENV=$USER:$LOGNAME:$HOME && echo -n home-ok > \"$HOME/.toolrc\"",
+	}, nil)
+	require.NoError(t, err)
+	assert.Contains(t, execRes.Text(), fmt.Sprintf("ID=%d:%d:session_%d:session_%d", uid, gid, uid, gid))
+	assert.Contains(t, execRes.Text(), fmt.Sprintf("ENV=session_%d:session_%d:/tmp/home", uid, uid))
+
+	rc, err := session.Files().DownloadFile(ctx, "/tmp/home/.toolrc", "")
+	require.NoError(t, err)
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	assert.Equal(t, "home-ok", string(data))
+
+	hostCheck, err := sb.RunCommand(ctx, fmt.Sprintf("grep -c '^session_%d:' /etc/passwd || true", uid), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "0", strings.TrimSpace(hostCheck.Text()))
+}

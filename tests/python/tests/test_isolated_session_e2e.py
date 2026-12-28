@@ -36,6 +36,7 @@ from opensandbox.models.filesystem import (
 from opensandbox.models.isolated import (
     BindMount,
     CreateIsolatedSessionRequest,
+    EnvPassthroughSpec,
     IsolatedRunOpts,
     IsolatedRunStatus,
     IsolatedWorkspaceSpec,
@@ -911,3 +912,53 @@ class TestIsolatedSessionE2E:
             assert exc_info.value.status_code == 404
         finally:
             await session.delete()
+
+    async def test_unmapped_uid_synthesizes_passwd_and_home(self):
+        caps = await self.sandbox.isolation.capabilities()
+        host_uid = (await self.sandbox.commands.run("id -u")).logs.stdout[0].text.strip()
+        uid, gid = 142424, 142425
+        ws_dir = f"/tmp/uid_e2e_{int(time.time() * 1000)}"
+
+        if host_uid == "0" and caps.setpriv_available:
+            uid_mode = "setpriv"
+            await self.sandbox.commands.run(f"mkdir -p {ws_dir} && chown {uid}:{gid} {ws_dir}")
+        elif caps.userns_available:
+            uid_mode = "userns"
+            await self.sandbox.commands.run(f"mkdir -p {ws_dir}")
+        else:
+            pytest.skip("neither root setpriv switch nor userns is available")
+
+        session = await self.sandbox.isolation.create(
+            CreateIsolatedSessionRequest(
+                workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                profile="strict",
+                uid=uid,
+                gid=gid,
+                uid_mode=uid_mode,
+                env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+            )
+        )
+        try:
+            result = await session.run(
+                "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && "
+                "echo ENV=$USER:$LOGNAME:$HOME && "
+                "echo -n home-ok > \"$HOME/.toolrc\" && "
+                "if command -v python3 >/dev/null 2>&1; then "
+                "python3 -c 'import os, pwd, grp; p=pwd.getpwuid(os.getuid()); "
+                "g=grp.getgrgid(os.getgid()); print(\"PY=\"+p.pw_name+\":\"+p.pw_dir+\":\"+g.gr_name)'; "
+                "fi"
+            )
+            assert f"ID={uid}:{gid}:session_{uid}:session_{gid}" in result.text
+            assert f"ENV=session_{uid}:session_{uid}:/tmp/home" in result.text
+            if "PY=" in result.text:
+                assert f"PY=session_{uid}:/tmp/home:session_{gid}" in result.text
+            assert await session.files.read_bytes("/tmp/home/.toolrc") == b"home-ok"
+
+            host_passwd = await self.sandbox.commands.run(
+                f"grep -c '^session_{uid}:' /etc/passwd || true"
+            )
+            host_out = "".join(m.text for m in host_passwd.logs.stdout).strip()
+            assert host_out == "0"
+        finally:
+            await session.delete()
+            await self.sandbox.commands.run(f"rm -rf {ws_dir}")
