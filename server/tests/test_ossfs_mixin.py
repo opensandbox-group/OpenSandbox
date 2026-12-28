@@ -21,7 +21,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException
 
-from opensandbox_server.config import AppConfig, RuntimeConfig
+from opensandbox_server.api.schema import OSSFS, Volume
+from opensandbox_server.config import AppConfig, RuntimeConfig, StorageConfig
 from opensandbox_server.services.constants import (
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
@@ -32,6 +33,28 @@ from opensandbox_server.services.constants import (
 from opensandbox_server.services.docker import DockerSandboxService
 from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.ossfs_mixin import OSSFSMixin
+
+
+def _docker_config(ossfs_mount_root: str) -> AppConfig:
+    return AppConfig(
+        runtime=RuntimeConfig(type="docker", execd_image="execd:test"),
+        storage=StorageConfig(ossfs_mount_root=ossfs_mount_root),
+    )
+
+
+def _ossfs_volume(bucket: str, sub_path: str | None = None, version: str = "2.0") -> Volume:
+    return Volume(
+        name="oss-data",
+        ossfs=OSSFS(
+            bucket=bucket,
+            endpoint="oss-cn-hangzhou.aliyuncs.com",
+            version=version,
+            access_key_id="AKIDEXAMPLE",
+            access_key_secret="SECRETEXAMPLE",
+        ),
+        mount_path="/mnt/data",
+        sub_path=sub_path,
+    )
 
 
 @pytest.mark.parametrize("bucket", ["abc", "my-bucket-01", "a" * 63])
@@ -60,6 +83,196 @@ def test_validate_bucket_name_rejects_names_outside_3_to_63_chars(bucket) -> Non
         OSSFSMixin._validate_bucket_name(bucket)
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+
+
+@pytest.mark.parametrize(
+    "bucket",
+    ["../escape", "../../tmp/evil", "a/b", "/etc", "..x", "x/.."],
+)
+def test_resolve_ossfs_paths_rejects_bucket_outside_mount_root(bucket) -> None:
+    config = _docker_config("/mnt/ossfs")
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with pytest.raises(HTTPException) as exc_info:
+            service._resolve_ossfs_paths(_ossfs_volume(bucket))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+
+
+@pytest.mark.parametrize("bucket", ["../escape", "abc/.."])
+def test_resolve_ossfs_paths_containment_rejects_bucket_outside_mount_root(
+    monkeypatch, bucket
+) -> None:
+    config = _docker_config("/mnt/ossfs")
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        # Bypass the name check to exercise the resolved-path containment guard.
+        monkeypatch.setattr(service, "_validate_bucket_name", lambda name: None)
+        with pytest.raises(HTTPException) as exc_info:
+            service._resolve_ossfs_paths(_ossfs_volume(bucket))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert "leaves storage.ossfs_mount_root" in exc_info.value.detail["message"]
+
+
+@pytest.mark.parametrize(
+    ("mount_root", "expected_bucket_root"),
+    [
+        ("/mnt/ossfs", "/mnt/ossfs/my-bucket"),
+        ("/mnt/ossfs/", "/mnt/ossfs/my-bucket"),
+        ("/", "/my-bucket"),
+    ],
+)
+def test_resolve_ossfs_paths_builds_bucket_and_prefix_under_mount_root(
+    mount_root, expected_bucket_root
+) -> None:
+    config = _docker_config(mount_root)
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+
+        expected = f"{expected_bucket_root}/task-001"
+        assert service._resolve_ossfs_paths(_ossfs_volume("my-bucket", "task-001")) == (
+            expected,
+            expected,
+        )
+
+
+# Docker OSSFS mounts require a Linux host, so tmp_path-based cases below run
+# only where the mount root can be a POSIX path.
+_posix_host_only = pytest.mark.skipif(
+    os.name == "nt", reason="Docker OSSFS mounts require a Linux host."
+)
+
+
+@_posix_host_only
+def test_resolve_ossfs_paths_rejects_symlinked_bucket_outside_mount_root(tmp_path) -> None:
+    mount_root = tmp_path / "ossfs"
+    mount_root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (mount_root / "linked-bucket").symlink_to(outside, target_is_directory=True)
+    config = _docker_config(str(mount_root))
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with pytest.raises(HTTPException) as exc_info:
+            service._resolve_ossfs_paths(_ossfs_volume("linked-bucket"))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+
+
+@_posix_host_only
+def test_resolve_ossfs_paths_rejects_symlinked_prefix_outside_bucket(tmp_path) -> None:
+    bucket_dir = tmp_path / "ossfs" / "my-bucket"
+    bucket_dir.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (bucket_dir / "linked-prefix").symlink_to(outside, target_is_directory=True)
+    config = _docker_config(str(tmp_path / "ossfs"))
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with pytest.raises(HTTPException) as exc_info:
+            service._resolve_ossfs_paths(_ossfs_volume("my-bucket", "linked-prefix"))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_SUB_PATH
+
+
+@_posix_host_only
+def test_prepare_ossfs_mounts_rejects_traversal_bucket_without_creating_directories(
+    tmp_path,
+) -> None:
+    config = _docker_config(str(tmp_path / "ossfs"))
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with pytest.raises(HTTPException) as exc_info:
+            service._prepare_ossfs_mounts([_ossfs_volume("../escape")])
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert not (tmp_path / "escape").exists()
+    assert not (tmp_path / "ossfs").exists()
+
+
+@_posix_host_only
+def test_mount_ossfs_backend_path_rejects_invalid_bucket_before_creating_directory(
+    tmp_path,
+) -> None:
+    backend_path = tmp_path / "ossfs" / "escape"
+    config = _docker_config(str(tmp_path / "ossfs"))
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_run:
+            with pytest.raises(HTTPException) as exc_info:
+                service._mount_ossfs_backend_path(
+                    _ossfs_volume("../escape"),
+                    str(backend_path),
+                )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+    assert not backend_path.exists()
+    mock_run.assert_not_called()
+
+
+@_posix_host_only
+def test_mount_ossfs_backend_path_reports_makedirs_failure(tmp_path) -> None:
+    backend_path = tmp_path / "ossfs" / "my-bucket"
+    backend_path.parent.mkdir()
+    backend_path.write_text("not a directory", encoding="utf-8")
+    conf_dir = tmp_path / "confs"
+    conf_dir.mkdir()
+    config = _docker_config(str(tmp_path / "ossfs"))
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with patch(
+            "opensandbox_server.services.docker.ossfs_mixin.tempfile.gettempdir",
+            return_value=str(conf_dir),
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                service._mount_ossfs_backend_path(
+                    _ossfs_volume("my-bucket"),
+                    str(backend_path),
+                )
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.OSSFS_MOUNT_FAILED
+    assert list(conf_dir.iterdir()) == []
+
+
+@_posix_host_only
+@pytest.mark.parametrize("version", ["1.0", "2.0"])
+def test_mount_ossfs_backend_path_maps_makedirs_permission_error(tmp_path, version) -> None:
+    backend_path = tmp_path / "ossfs" / "my-bucket"
+    conf_dir = tmp_path / "confs"
+    conf_dir.mkdir()
+    config = _docker_config(str(tmp_path / "ossfs"))
+    with patch("docker.from_env"):
+        service = DockerSandboxService(config=config)
+        with (
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.tempfile.gettempdir",
+                return_value=str(conf_dir),
+            ),
+            patch(
+                "opensandbox_server.services.docker.ossfs_mixin.os.makedirs",
+                side_effect=PermissionError("permission denied"),
+            ),
+            patch("opensandbox_server.services.docker.ossfs_mixin.subprocess.run") as mock_run,
+        ):
+            with pytest.raises(HTTPException) as exc_info:
+                service._mount_ossfs_backend_path(
+                    _ossfs_volume("my-bucket", version=version),
+                    str(backend_path),
+                )
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.OSSFS_MOUNT_FAILED
+    assert not backend_path.exists()
+    assert list(conf_dir.iterdir()) == []
+    mock_run.assert_not_called()
 
 
 def test_write_ossfs_private_config_file_writes_content(tmp_path) -> None:
