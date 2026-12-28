@@ -64,23 +64,6 @@ def _redact_volumes(volumes: Any) -> Any:
     return out
 
 
-def _redact_env(env: Any) -> Any:
-    if not isinstance(env, dict):
-        return env
-    out: dict[str, Any] = {}
-    for key, value in env.items():
-        name = str(key)
-        lowered = name.lower()
-        if any(
-            marker in lowered
-            for marker in ("secret", "password", "token", "credential", "api_key", "apikey")
-        ):
-            out[name] = _REDACTED
-        else:
-            out[name] = value
-    return out
-
-
 def sanitize_create_request_for_history(body: dict[str, Any] | None) -> dict[str, Any] | None:
     """Persist only non-secret create fields; never store raw credentials."""
     if not body or not isinstance(body, dict):
@@ -105,8 +88,6 @@ def sanitize_create_request_for_history(body: dict[str, Any] | None) -> dict[str
             snapshot["pool_ref"] = str(pool_ref)
     if body.get("image") is not None:
         snapshot["requested_image"] = _redact_image_auth(body.get("image"))
-    if body.get("env") is not None:
-        snapshot["env"] = _redact_env(body.get("env"))
     if body.get("volumes") is not None:
         snapshot["volumes"] = _redact_volumes(body.get("volumes"))
     snapshot["provisioning_kind"] = _provisioning_kind(body)

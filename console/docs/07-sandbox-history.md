@@ -4,7 +4,7 @@ Uses **shared PostgreSQL** (e.g. database `opensandbox`). Single table **`sandbo
 
 | Writer | When | Fields |
 |--------|------|--------|
-| **Server** (`[store.lifecycle_audit] enabled=true`) | After successful Lifecycle create, metadata patch, and delete (async) | tenant, image, status, timestamps, limit summary, `metadata` (sandbox labels) |
+| **Server** (`[store.lifecycle_history] enabled=true`) | After successful Lifecycle create, metadata patch, and delete (async) | tenant, image, status, timestamps, limit summary, `metadata` (sandbox labels) |
 | **Console BFF** | Console create/list/reconcile/delete | same columns, including `metadata` when the Lifecycle payload has labels; `create_request`, `source=console*` |
 
 SDK/script calls to the server are recorded by server audit on create, metadata patch, and delete. A metadata patch updates labels on the open history row. The BFF polls Lifecycle every **`BFF_HISTORY_RECONCILE_INTERVAL_SECONDS`** (default 600) and closes sandboxes that expired or disappeared without a delete call. A row with `expires_at` already in the past is closed at that expiration time, not at the poll clock. History pages only read the table. Set **`BFF_HISTORY_RECONCILE_ON_READ=true`** only if a history request should scan Lifecycle itself. Set the interval to `0` to disable the poller; rows then stay `Running` until an explicit delete.
@@ -17,7 +17,7 @@ SDK/script calls to the server are recorded by server audit on create, metadata 
 [store]
 type = "postgresql"
 
-[store.lifecycle_audit]
+[store.lifecycle_history]
 enabled = true
 ```
 

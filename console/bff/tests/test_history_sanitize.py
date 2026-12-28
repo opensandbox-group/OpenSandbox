@@ -25,8 +25,7 @@ def test_sanitize_strips_image_password_and_env_secrets() -> None:
     sanitized = sanitize_create_request_for_history(body)
     assert sanitized is not None
     assert sanitized["requested_image"]["auth"]["password"] == "[REDACTED]"
-    assert sanitized["env"]["OPENAI_API_KEY"] == "[REDACTED]"
-    assert sanitized["env"]["FOO"] == "bar"
+    assert "env" not in sanitized
     assert sanitized["metadata"] == {"team": "ml"}
 
 

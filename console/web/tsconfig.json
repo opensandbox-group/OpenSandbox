@@ -17,25 +17,5 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true
   },
-  "include": ["src"],
-  "exclude": [
-    "src/pages/SandboxImageBuildPage.tsx",
-    "src/pages/SandboxImageListPage.tsx",
-    "src/pages/SandboxImageStatsPage.tsx",
-    "src/pages/ImagePreheatDialog.tsx",
-    "src/pages/ImagePreheatHistoryDialog.tsx",
-    "src/pages/platform/SystemSettingsPage.tsx",
-    "src/components/BuildContextFileEditor.tsx",
-    "src/components/BuildContextFileTree.tsx",
-    "src/components/YamlCodeEditor.tsx",
-    "src/utils/buildContextModel.ts",
-    "src/utils/buildContextShellTheme.ts",
-    "src/utils/buildContextTar.ts",
-    "src/utils/buildContextTree.ts",
-    "src/utils/buildImageLog.ts",
-    "src/utils/buildImageName.ts",
-    "src/utils/imageCatalogYaml.ts",
-    "src/utils/platformSettingsSave.ts",
-    "src/utils/sandboxCreatePayload.ts"
-  ]
+  "include": ["src"]
 }

@@ -997,9 +997,9 @@ def mark_deleted(
             """
             + _WALL_CLOCK_FREEZE_SQL
             + """
-            WHERE sandbox_id = %s AND tenant_name = %s
+            WHERE sandbox_id = %s
             """,
-            (now, now, now, now, sandbox_id, tenant_name),
+            (now, now, now, now, sandbox_id),
         )
 
 
@@ -1140,7 +1140,7 @@ def list_history(
                 f"""
                 SELECT
                     h.*,
-                    (SELECT COUNT(*)::int FROM snapshots s WHERE s.source_sandbox_id = h.sandbox_id) AS snapshot_count
+                    0::int AS snapshot_count
                 FROM sandbox_lifecycle_history h
                 {where}
                 """,
@@ -1217,7 +1217,7 @@ def list_history(
             f"""
             SELECT
                 h.*,
-                (SELECT COUNT(*)::int FROM snapshots s WHERE s.source_sandbox_id = h.sandbox_id) AS snapshot_count
+                0::int AS snapshot_count
             FROM sandbox_lifecycle_history h
             {where}
             ORDER BY COALESCE(h.lifecycle_created_at, h.first_recorded_at) DESC
@@ -1256,7 +1256,7 @@ def get_history_record(
             f"""
             SELECT
                 h.*,
-                (SELECT COUNT(*)::int FROM snapshots s WHERE s.source_sandbox_id = h.sandbox_id) AS snapshot_count
+                0::int AS snapshot_count
             FROM sandbox_lifecycle_history h
             {where}
             """,
@@ -1848,9 +1848,6 @@ def usage_allocation(
     scope_tenant = (viewer_tenant_only or display_tenant or "").strip() or None
     where = "COALESCE(lifecycle_created_at, first_recorded_at) < %s"
     params: list[Any] = [period_to]
-    if scope_tenant:
-        where += " AND tenant_name = %s"
-        params.append(scope_tenant)
 
     with _pool.connection() as conn:
         rows = conn.execute(
