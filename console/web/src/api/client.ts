@@ -18,19 +18,7 @@ import type {
   K8sEventRow,
   K8sListResponse,
   K8sWorkloadRow,
-  PlatformGrafanaSettings,
   PlatformSummary,
-  SandboxImageCatalogInput,
-  SandboxImageCatalogItem,
-  SandboxImageCatalogResponse,
-  PreheatHistoryResponse,
-  PreheatNodesResponse,
-  PreheatStatusResponse,
-  BuildContextItem,
-  BuildContextListResponse,
-  BuildJob,
-  BuildContextFileResponse,
-  SandboxMonitorResponse,
   PoolListResponse,
   PoolItem,
   RuntimeStats,
@@ -274,11 +262,6 @@ export const adminApi = {
       `/api/admin/snapshots/${encodeURIComponent(snapshotId)}?tenant=${encodeURIComponent(tenant)}`,
       { method: 'DELETE' },
     ),
-  snapshotCatalogImage: (snapshotId: string, tenant: string) =>
-    apiRequest<SandboxImageCatalogItem>(
-      `/api/admin/snapshots/${encodeURIComponent(snapshotId)}/catalog-image?tenant=${encodeURIComponent(tenant)}`,
-      { method: 'POST' },
-    ),
   k8sWorkloads: (query: Record<string, string | undefined>) => {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([k, v]) => {
@@ -289,10 +272,6 @@ export const adminApi = {
       `/api/admin/k8s/workloads${qs ? `?${qs}` : ''}`,
     );
   },
-  sandboxMonitor: (sandboxId: string, tenant: string) =>
-    apiRequest<SandboxMonitorResponse>(
-      `/api/admin/sandboxes/${encodeURIComponent(sandboxId)}/monitor?tenant=${encodeURIComponent(tenant)}`,
-    ),
   k8sEvents: (query: Record<string, string | undefined>) => {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([k, v]) => {
@@ -315,10 +294,6 @@ export const snapshotApi = {
   },
   remove: (id: string) =>
     apiRequest<void>(`/api/snapshots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  catalogImage: (id: string) =>
-    apiRequest<SandboxImageCatalogItem>(`/api/snapshots/${encodeURIComponent(id)}/catalog-image`, {
-      method: 'POST',
-    }),
 };
 
 export const poolApi = {
@@ -335,150 +310,9 @@ export const poolApi = {
     apiRequest<void>(`/api/pools/${encodeURIComponent(name)}`, { method: 'DELETE' }),
 };
 
-function tenantQueryParam(tenant?: string): string {
-  if (!tenant) {
-    return '';
-  }
-  return `?tenant=${encodeURIComponent(tenant)}`;
-}
-
-export const buildContextApi = {
-  list: (tenant?: string) =>
-    apiRequest<BuildContextListResponse>(`/api/images/build-contexts${tenantQueryParam(tenant)}`),
-  create: (
-    body: {
-      displayName: string;
-      dockerfilePath?: string;
-      buildVersion?: string;
-      remark?: string;
-    },
-    tenant?: string,
-  ) =>
-    apiRequest<BuildContextItem>(`/api/images/build-contexts${tenantQueryParam(tenant)}`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  get: (id: string, tenant?: string) =>
-    apiRequest<BuildContextItem>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}${tenantQueryParam(tenant)}`,
-    ),
-  patch: (
-    id: string,
-    body: {
-      displayName?: string;
-      dockerfilePath?: string;
-      buildVersion?: string;
-      remark?: string;
-    },
-    tenant?: string,
-  ) =>
-    apiRequest<BuildContextItem>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}${tenantQueryParam(tenant)}`,
-      { method: 'PATCH', body: JSON.stringify(body) },
-    ),
-  putFile: (
-    id: string,
-    path: string,
-    body: { encoding: 'utf-8' | 'base64'; content: string },
-    tenant?: string,
-  ) =>
-    apiRequest<{ path: string; sha256: string; size: number }>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}/files/${path
-        .split('/')
-        .map(encodeURIComponent)
-        .join('/')}${tenantQueryParam(tenant)}`,
-      { method: 'PUT', body: JSON.stringify(body) },
-    ),
-  getFile: (id: string, path: string, tenant?: string) =>
-    apiRequest<BuildContextFileResponse>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}/files/${path
-        .split('/')
-        .map(encodeURIComponent)
-        .join('/')}${tenantQueryParam(tenant)}`,
-    ),
-  buildTar: (id: string, tenant?: string) =>
-    apiRequest<{ tarSha256: string; tarSizeBytes: number; downloadUrl: string }>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}/tar${tenantQueryParam(tenant)}`,
-      { method: 'POST' },
-    ),
-  getTarUrl: (id: string, tenant?: string) =>
-    apiRequest<{ downloadUrl: string; tarSha256?: string; tarSizeBytes?: number }>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}/tar${tenantQueryParam(tenant)}`,
-    ),
-  deleteFile: (id: string, path: string, tenant?: string) =>
-    apiRequest<void>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}/files/${path
-        .split('/')
-        .map(encodeURIComponent)
-        .join('/')}${tenantQueryParam(tenant)}`,
-      { method: 'DELETE' },
-    ),
-  remove: (id: string, tenant?: string) =>
-    apiRequest<void>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}${tenantQueryParam(tenant)}`,
-      { method: 'DELETE' },
-    ),
-  submitBuild: (
-    id: string,
-    body: { imageName: string; basicStruct: '1' | '2' },
-    tenant?: string,
-  ) =>
-    apiRequest<BuildJob & { contextId: string }>(
-      `/api/images/build-contexts/${encodeURIComponent(id)}/builds${tenantQueryParam(tenant)}`,
-      { method: 'POST', body: JSON.stringify(body) },
-    ),
-};
-
-export const imageCatalogApi = {
-  list: () => apiRequest<SandboxImageCatalogResponse>('/api/images/catalog'),
-  create: (body: SandboxImageCatalogInput) =>
-    apiRequest<SandboxImageCatalogItem>('/api/images/catalog', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  update: (id: string, body: SandboxImageCatalogInput) =>
-    apiRequest<SandboxImageCatalogItem>(`/api/images/catalog/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
-  remove: (id: string) =>
-    apiRequest<void>(`/api/images/catalog/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  preheatNodes: (id: string, tenant?: string) => {
-    const params = new URLSearchParams();
-    if (tenant) params.set('tenant', tenant);
-    const qs = params.toString();
-    return apiRequest<PreheatNodesResponse>(
-      `/api/images/catalog/${encodeURIComponent(id)}/preheat/nodes${qs ? `?${qs}` : ''}`,
-    );
-  },
-  startPreheat: (id: string, nodeNames: string[], tenant?: string) =>
-    apiRequest<PreheatStatusResponse>(`/api/images/catalog/${encodeURIComponent(id)}/preheat`, {
-      method: 'POST',
-      body: JSON.stringify({ nodeNames, ...(tenant ? { tenant } : {}) }),
-    }),
-  preheatHistory: (id: string) =>
-    apiRequest<PreheatHistoryResponse>(`/api/images/catalog/${encodeURIComponent(id)}/preheats`),
-};
-
 export const platformApi = {
   version: () => apiRequest<Record<string, unknown>>('/api/version'),
   bffHealth: () => apiRequest<{ status: string }>('/health'),
-};
-
-export const platformSettingsApi = {
-  get: () => apiRequest<PlatformGrafanaSettings>('/api/admin/platform/settings'),
-  update: (body: Partial<PlatformGrafanaSettings>) =>
-    apiRequest<PlatformGrafanaSettings>('/api/admin/platform/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
-};
-
-export const monitorApi = {
-  getSandboxMonitor: (sandboxId: string) =>
-    apiRequest<SandboxMonitorResponse>(
-      `/api/sandboxes/${encodeURIComponent(sandboxId)}/monitor`,
-    ),
 };
 
 export const historyApi = {

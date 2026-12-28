@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import uuid
-from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -253,14 +252,6 @@ def history_pool_available() -> bool:
     return _pool is not None
 
 
-@contextmanager
-def history_connection():
-    if _pool is None:
-        raise RuntimeError("sandbox history database is not initialized")
-    with _pool.connection() as conn:
-        yield conn
-
-
 def load_platform_settings_from_db() -> dict[str, Any]:
     if _pool is None:
         return {}
@@ -298,22 +289,32 @@ def save_platform_settings_to_db(overrides: dict[str, Any]) -> None:
         )
 
 
-def _usage_bucket_tenant(settings: Settings, row: dict[str, Any]) -> str:
+def _namespace_to_tenant_map(settings: Settings) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    try:
+        from app.tenants import load_tenants
+
+        for record in load_tenants(settings.tenants_toml_path):
+            ns = record.namespace.strip()
+            if ns and ns not in mapping:
+                mapping[ns] = record.name
+    except (OSError, ValueError):
+        pass
+    return mapping
+
+
+def _usage_bucket_tenant(
+    row: dict[str, Any],
+    *,
+    ns_to_tenant: dict[str, str],
+) -> str:
     tn = (str(row.get("tenant_name") or "")).strip()
     if tn:
         return tn
     ns = (str(row.get("namespace") or "")).strip()
     if not ns:
         return ""
-    try:
-        from app.tenants import load_tenants
-
-        for record in load_tenants(settings.tenants_toml_path):
-            if record.namespace.strip() == ns:
-                return record.name
-    except (OSError, ValueError):
-        pass
-    return ns
+    return ns_to_tenant.get(ns, ns)
 
 
 def _coerce_metadata(raw: Any) -> dict[str, str]:
@@ -1656,7 +1657,7 @@ def usage_allocation(
         rows = conn.execute(
             f"""
             SELECT
-                sandbox_id, tenant_name, state,
+                sandbox_id, tenant_name, namespace, state,
                 lifecycle_created_at, first_recorded_at,
                 ended_at, deleted_at, last_seen_at, wall_clock_seconds,
                 cpu_cores, memory_gi, create_request
@@ -1666,6 +1667,7 @@ def usage_allocation(
             tuple(params),
         ).fetchall()
 
+    ns_to_tenant = _namespace_to_tenant_map(settings)
     by_tenant: dict[str, dict[str, float | int]] = {}
 
     def bucket(t: str) -> dict[str, float | int]:
@@ -1684,7 +1686,7 @@ def usage_allocation(
         if seconds <= 0:
             continue
         cpu, mem = _explicit_cpu_memory(row)
-        t = _usage_bucket_tenant(settings, row)
+        t = _usage_bucket_tenant(row, ns_to_tenant=ns_to_tenant)
         b = bucket(t)
         b["sandboxCount"] = int(b["sandboxCount"]) + 1
         b["overlapSeconds"] = float(b["overlapSeconds"]) + seconds

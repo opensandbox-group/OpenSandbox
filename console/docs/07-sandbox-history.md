@@ -31,7 +31,7 @@ enabled = true
 | `BFF_HISTORY_RECONCILE_INTERVAL_SECONDS` | default `600`. Poll interval; `0` disables it |
 | `BFF_RESOURCE_RECOMMENDATION_ENABLED` | default `false`. When `true`, async recommendation runs query Prometheus |
 | `BFF_PROMETHEUS_URL` | Prometheus base URL (http/https). Required when recommendations are enabled |
-| `BFF_PROMETHEUS_ALLOW_INTERNAL` | default `false`. Allow resolved private IPs only for in-cluster `*.svc` / `*.cluster.local` hostnames |
+| `BFF_PROMETHEUS_ALLOW_INTERNAL` | default `true`. Permits RFC1918 Prometheus targets in-cluster (loopback, link-local, and cloud IMDS/CGNAT remain blocked). Set `false` to allow private IPs only for `*.svc` / `*.cluster.local` hostnames |
 
 BFF runs `CREATE TABLE IF NOT EXISTS` for `sandbox_lifecycle_history`, `console_platform_settings`, and `sandbox_resource_recommendation_runs`.
 
@@ -59,4 +59,4 @@ HTTP paths are under `/api/history/*` on the console BFF (see `console/bff/app/r
 
 ## Database permissions
 
-Role needs `SELECT`, `INSERT`, and `UPDATE` on `sandbox_lifecycle_history` and `sandbox_resource_recommendation_runs`. `console_platform_settings` needs `SELECT` and `INSERT`/`UPDATE` when Grafana or recommendation overrides are stored in the database.
+Role needs `SELECT`, `INSERT`, and `UPDATE` on `sandbox_lifecycle_history` and `sandbox_resource_recommendation_runs`. `console_platform_settings` needs `SELECT` and `INSERT`/`UPDATE` when recommendation overrides are stored in the database.

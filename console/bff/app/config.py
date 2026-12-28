@@ -62,8 +62,6 @@ class Settings(BaseSettings):
     bff_history_reconcile_on_read: bool = False
     # Seconds between history reconcile polls. 0 disables the poller.
     bff_history_reconcile_interval_seconds: int = 600
-    # Repository without a tag. Snapshot images are recorded as <registry>:<namespace>-<sandbox id>.
-    bff_snapshot_image_registry: str = ""
     # When false, persisted prometheusUrl must resolve to non-RFC1918 targets (BFF_PROMETHEUS_ALLOW_INTERNAL).
     bff_prometheus_allow_internal: bool = True
     # PR1 resource recommendations: env fallback before PR2 platform settings UI/API.

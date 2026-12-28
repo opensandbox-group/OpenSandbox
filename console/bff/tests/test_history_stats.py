@@ -350,3 +350,95 @@ def test_explicit_cpu_memory_does_not_invent_defaults():
     assert _explicit_cpu_memory({"create_request": {"resourceLimits": {"cpu": "500m"}}}) == (0.5, None)
     assert _explicit_cpu_memory({"create_request": {}}) == (None, None)
     assert _explicit_cpu_memory({}) == (None, None)
+
+
+def test_usage_allocation_maps_blank_tenant_via_namespace(tmp_path, monkeypatch):
+    from app.config import Settings
+    from app.history import store
+
+    tenants_file = tmp_path / "tenants.toml"
+    tenants_file.write_text(
+        '[[tenants]]\nname = "alpha"\nnamespace = "ns-alpha"\napi_keys = ["k1"]\n'
+        '[[tenants]]\nname = "beta"\nnamespace = "ns-beta"\napi_keys = ["k2"]\n',
+        encoding="utf-8",
+    )
+    settings = Settings(
+        tenants_toml_path=str(tenants_file),
+        bff_session_secret="x" * 32,
+        bff_admin_token="admin-token",
+        lifecycle_api_base="http://lifecycle.test/v1",
+        bff_history_enabled=True,
+    )
+
+    period_from = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    period_to = datetime(2026, 11, 1, 2, 0, tzinfo=timezone.utc)
+    captured_sql: list[str] = []
+
+    class FakeCursor:
+        def fetchall(self):
+            return [
+                {
+                    "sandbox_id": "sb-sdk",
+                    "tenant_name": "",
+                    "namespace": "ns-alpha",
+                    "state": "Terminated",
+                    "lifecycle_created_at": datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+                    "first_recorded_at": datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+                    "ended_at": datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc),
+                    "deleted_at": datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc),
+                    "last_seen_at": datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc),
+                    "wall_clock_seconds": 3600.0,
+                    "cpu_cores": 2.0,
+                    "memory_gi": 4.0,
+                    "create_request": None,
+                },
+                {
+                    "sandbox_id": "sb-beta",
+                    "tenant_name": "beta",
+                    "namespace": "ns-beta",
+                    "state": "Terminated",
+                    "lifecycle_created_at": datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+                    "first_recorded_at": datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc),
+                    "ended_at": datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc),
+                    "deleted_at": datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc),
+                    "last_seen_at": datetime(2026, 11, 1, 1, 0, tzinfo=timezone.utc),
+                    "wall_clock_seconds": 3600.0,
+                    "cpu_cores": 2.0,
+                    "memory_gi": 4.0,
+                    "create_request": None,
+                },
+            ]
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params=()):
+            captured_sql.append(sql)
+            return FakeCursor()
+
+    class FakePool:
+        def connection(self):
+            return FakeConn()
+
+    monkeypatch.setattr(store, "_pool", FakePool())
+
+    res = store.usage_allocation(
+        settings,
+        period_from=period_from,
+        period_to=period_to,
+        viewer_tenant_only="alpha",
+    )
+    assert "namespace" in captured_sql[0]
+    assert len(res["tenants"]) == 1
+    assert res["tenants"][0]["tenant"] == "alpha"
+    assert res["tenants"][0]["sandboxCount"] == 1
+    assert res["tenants"][0]["sharePercent"]["time"] == 50.0
+    assert res["tenants"][0]["sharePercent"]["cpu"] == 50.0
+    assert res["tenants"][0]["sharePercent"]["memory"] == 50.0
+    assert res["tenants"][0]["sharePercent"]["composite"] == 50.0
+    assert res["totals"]["sandboxCount"] == 1
+
