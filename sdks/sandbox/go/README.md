@@ -670,6 +670,8 @@ File operations, command execution, code execution, and isolated sessions are al
 | `ExecuteInContext(ctx, contextID, language, code, handlers)` | Execute code in an existing context |
 | `IsHealthy(ctx)` | Report interpreter health |
 
+The embedded sandbox also exposes the code-context helpers: `CreateContext`, `GetContext`, `ListContexts`, `DeleteContext`, `DeleteContextsByLanguage` and `InterruptCode` (stop a running code execution; the ID is `Execution.ID` from the init event, i.e. the `OnInit` event).
+
 ## SSE Streaming
 
 Methods that stream output (`RunCommand`, `ExecuteCode`, `RunInSession`, `WatchMetrics`) accept an `EventHandler` callback:

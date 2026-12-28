@@ -173,6 +173,8 @@ Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground com
 
 `CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call `ExecuteCode` on the embedded sandbox with `RunCodeRequest{..., CancelOnDisconnect: true}`.
 
+Code execution contexts are managed on the sandbox itself: `CreateContext`, `GetContext`, `ListContexts`, `DeleteContext` and `DeleteContextsByLanguage`. `sandbox.InterruptCode(ctx, id)` stops a running code execution; pass the session ID from the execution's init event (`Execution.ID`, i.e. the `OnInit` event).
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations

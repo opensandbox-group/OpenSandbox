@@ -75,6 +75,15 @@ func (s *Sandbox) ExecuteCode(ctx context.Context, req RunCodeRequest, handlers 
 	return exec, err
 }
 
+// InterruptCode interrupts the currently running code execution. executionID is
+// the session ID from the execution's init event (Execution.ID).
+func (s *Sandbox) InterruptCode(ctx context.Context, executionID string) error {
+	if s.execd == nil {
+		return fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.InterruptCode(ctx, executionID)
+}
+
 // CreateContext creates a code execution context.
 func (s *Sandbox) CreateContext(ctx context.Context, req CreateContextRequest) (*CodeContext, error) {
 	if s.execd == nil {
@@ -91,12 +100,28 @@ func (s *Sandbox) ListContexts(ctx context.Context, language string) ([]CodeCont
 	return s.execd.ListContexts(ctx, language)
 }
 
+// GetContext retrieves the details of an existing code execution context by ID.
+func (s *Sandbox) GetContext(ctx context.Context, contextID string) (*CodeContext, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetContext(ctx, contextID)
+}
+
 // DeleteContext deletes a code execution context.
 func (s *Sandbox) DeleteContext(ctx context.Context, contextID string) error {
 	if s.execd == nil {
 		return fmt.Errorf("opensandbox: execd client not initialized")
 	}
 	return s.execd.DeleteContext(ctx, contextID)
+}
+
+// DeleteContextsByLanguage deletes all code execution contexts for the given language.
+func (s *Sandbox) DeleteContextsByLanguage(ctx context.Context, language string) error {
+	if s.execd == nil {
+		return fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.DeleteContextsByLanguage(ctx, language)
 }
 
 // CreateSession creates a new bash session.
