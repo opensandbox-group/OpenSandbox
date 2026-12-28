@@ -537,7 +537,7 @@ For scripts or agents, use structured output:
 osb skills install sandbox-lifecycle --target codex --scope project -o json
 ```
 
-If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged` and exits with status 1. Skills installed by a CLI release that did not write the marker are reported the same way; run the install once with `--force` to replace them.
+If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged`, and exits with status 1 (`uninstall` likewise keeps it and reports it as `unmanaged`, exiting with status 0). Skills installed by an older CLI release that did not write the marker are reported the same way; inspect and back up any reported `unmanaged` files first, then run `osb skills install <skill> ... --force` only for older built-in files you have confirmed are safe to replace.
 
 ## Configuration Model
 
