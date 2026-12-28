@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
@@ -47,6 +48,9 @@ _PROM_CHUNK = timedelta(days=7)
 _PROM_QUERY_TIMEOUT = 60.0
 _COMPUTE_DEADLINE_SECONDS = 180.0
 _FETCH_WORKERS = 4
+# Every 7-day chunk costs one Prometheus query per batch, so the accepted span
+# bounds the number of queries one request can issue.
+_MAX_RECOMMENDATION_SPAN_DAYS = 366
 
 _CPU_QUANT_MILLICORES = 10
 _MEM_QUANT_MIB = 32
@@ -61,6 +65,21 @@ class RecommendationError(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class _ComputeCancelled(Exception):
+    """Raised in a fetch worker once the compute deadline has passed."""
+
+
+def validate_recommendation_period(period_from: datetime, period_to: datetime) -> None:
+    """Reject empty or excessively wide recommendation periods."""
+    if period_from >= period_to:
+        raise RecommendationError("INVALID_PERIOD", "from must be before to")
+    if period_to - period_from > timedelta(days=_MAX_RECOMMENDATION_SPAN_DAYS):
+        raise RecommendationError(
+            "INVALID_PERIOD",
+            f"from and to must span at most {_MAX_RECOMMENDATION_SPAN_DAYS} days",
+        )
 
 
 def window_to_period(window: str) -> tuple[datetime, datetime]:
@@ -532,6 +551,7 @@ def _fetch_pods_batch_samples(
     pod_names: list[str],
     query_start: datetime,
     query_end: datetime,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[
     dict[str, list[tuple[float, float]]],
     dict[str, list[tuple[float, float]]],
@@ -549,6 +569,8 @@ def _fetch_pods_batch_samples(
     mem_acc: dict[str, dict[float, float]] = {}
 
     for chunk_start, chunk_end in iter_prom_range_chunks(query_start, query_end):
+        if cancel_event is not None and cancel_event.is_set():
+            raise _ComputeCancelled("resource recommendation deadline reached")
         with ThreadPoolExecutor(max_workers=3) as mini:
             mem_future = mini.submit(
                 _prometheus_query_range_by_pod, client, base, mem_query, chunk_start, chunk_end
@@ -607,6 +629,7 @@ def compute_resource_recommendations(
     label: str | None = None,
     sandbox_id: str | None = None,
 ) -> dict[str, Any]:
+    validate_recommendation_period(period_from, period_to)
     if not history_store.history_pool_available():
         raise RecommendationError(
             "HISTORY_UNAVAILABLE",
@@ -682,6 +705,7 @@ def compute_resource_recommendations(
     excluded: list[dict[str, str]] = []
 
     with httpx.Client(timeout=_PROM_QUERY_TIMEOUT) as client:
+        cancel_event = threading.Event()
 
         def _process_batch(
             namespace: str,
@@ -690,13 +714,18 @@ def compute_resource_recommendations(
             pod_names = list(
                 dict.fromkeys(name for entry in batch_entries for name in recommendation_pod_names(entry[0]))
             )
+            # classify_sandbox_metrics clips samples to each sandbox's own
+            # interval, so the batch only needs to query the union of them.
+            query_start = min(entry[2] for entry in batch_entries)
+            query_end = max(entry[3] for entry in batch_entries)
             cpu_by_pod, peak_by_pod, mem_by_pod = _fetch_pods_batch_samples(
                 client,
                 cfg,
                 namespace=namespace,
                 pod_names=pod_names,
-                query_start=period_from,
-                query_end=period_to,
+                query_start=query_start,
+                query_end=query_end,
+                cancel_event=cancel_event,
             )
             out: list[tuple[str, dict[str, Any]]] = []
             for sid, _ns, start, end in batch_entries:
@@ -711,7 +740,8 @@ def compute_resource_recommendations(
                 out.append((sid, classified))
             return out
 
-        with ThreadPoolExecutor(max_workers=_FETCH_WORKERS) as pool:
+        pool = ThreadPoolExecutor(max_workers=_FETCH_WORKERS)
+        try:
             futures = {
                 pool.submit(_process_batch, ns, batch): batch
                 for ns, batch in batch_jobs
@@ -740,13 +770,15 @@ def compute_resource_recommendations(
                             continue
                         qualified.append({"sandboxId": sandbox_id_out, **classified})
             except TimeoutError as exc:
-                for pending in futures:
-                    if not pending.done():
-                        pending.cancel()
                 raise RecommendationError(
                     "COMPUTE_TIMEOUT",
                     f"Resource recommendation timed out after {_COMPUTE_DEADLINE_SECONDS:.0f}s",
                 ) from exc
+        finally:
+            # Stop workers at their next chunk boundary and do not block the
+            # timeout error on Prometheus queries that are still in flight.
+            cancel_event.set()
+            pool.shutdown(wait=False, cancel_futures=True)
 
     try:
         resource = aggregate_sandbox_recommendations(
