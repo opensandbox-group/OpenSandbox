@@ -489,6 +489,9 @@ func TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear(t *testing.T
 	sandbox.Annotations[annoAllocReleasedKey] = `{"pods":[]}`
 	sandbox.Annotations[annotationSandboxEndpoints] = `["192.0.2.1"]`
 	sandbox.Annotations["example.com/keep"] = "keep"
+	reapplied := terminatingPoolSandbox("reapplied", "*", nil)
+	reapplied.Spec.Template = &corev1.PodTemplateSpec{}
+	setSandboxAllocation(reapplied, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"gone-pod"}})
 	paused := sandbox.DeepCopy()
 	paused.Name = "paused"
 	paused.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePaused
@@ -501,7 +504,7 @@ func TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear(t *testing.T
 	}}
 	c := fake.NewClientBuilder().WithScheme(testscheme).
 		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
-		WithObjects(sandbox, paused, pod).Build()
+		WithObjects(sandbox, reapplied, paused, pod).Build()
 	r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c)}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
 
@@ -509,6 +512,12 @@ func TestMissingPoolClearsActiveSandboxAllocationAfterPodsDisappear(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, defaultRetryTime, result.RequeueAfter)
 	assertPoolFinalizerPresent(t, c, sandbox)
+	auto := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(reapplied), auto))
+	require.NotContains(t, auto.Finalizers, finalizerPoolAllocation)
+	require.NotContains(t, auto.Annotations, annoAllocStatusKey)
+	require.Equal(t, "*", auto.Spec.PoolRef)
+	require.NotNil(t, auto.Spec.Template)
 
 	require.NoError(t, c.Delete(ctx, pod))
 	result, err = r.Reconcile(ctx, req)

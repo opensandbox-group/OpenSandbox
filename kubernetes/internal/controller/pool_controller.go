@@ -219,13 +219,20 @@ func (r *PoolReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 	batchSandboxes := make([]*sandboxv1alpha1.BatchSandbox, 0, len(batchSandboxList.Items))
 	for i := range batchSandboxList.Items {
 		batchSandbox := batchSandboxList.Items[i]
-		if batchSandbox.Spec.Template != nil {
+		if !usesPoolAllocation(&batchSandbox) {
 			continue
 		}
 		batchSandboxes = append(batchSandboxes, &batchSandbox)
 	}
 	log.Info("Pool reconcile", "pool", pool.Name, "pods", len(pods), "batchSandboxes", len(batchSandboxes))
 	return r.reconcilePool(ctx, pool, batchSandboxes, pods, int32(len(podList.Items)))
+}
+
+// Reapplying an auto-assignment manifest can restore its matching template.
+// The allocation finalizer still binds the sandbox to the Pool until handback.
+func usesPoolAllocation(sandbox *sandboxv1alpha1.BatchSandbox) bool {
+	return sandbox.Spec.PoolRef != "" && (sandbox.Spec.Template == nil ||
+		controllerutil.ContainsFinalizer(sandbox, finalizerPoolAllocation))
 }
 
 func (r *PoolReconciler) forgetPoolScale(controllerKey string) {
@@ -319,7 +326,7 @@ func needsUnavailablePoolCleanup(sandbox *sandboxv1alpha1.BatchSandbox, expected
 	}
 	// Task bindings survive handback even when the runtime phase is Pending.
 	// Failed sandboxes can recover only with their original Pod UIDs.
-	return expectedPoolUID == "" && sandbox.Spec.Template == nil && sandbox.Spec.TaskTemplate == nil &&
+	return expectedPoolUID == "" && sandbox.Spec.PoolRef != "" && sandbox.Spec.TaskTemplate == nil &&
 		(sandbox.Spec.Pause == nil || !*sandbox.Spec.Pause) &&
 		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePausing &&
 		sandbox.Status.Phase != sandboxv1alpha1.BatchSandboxPhasePaused &&
@@ -990,7 +997,7 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 // owned by the live sandbox in this pool and confirmed orphans left behind by
 // an earlier sandbox of the same name.
 func partitionRecyclePodsByOwnership(poolName string, sandbox *sandboxv1alpha1.BatchSandbox, podNames []string) (owned, orphans []string, err error) {
-	if sandbox.Spec.PoolRef == "" || sandbox.Spec.Template != nil {
+	if !usesPoolAllocation(sandbox) {
 		return nil, podNames, nil
 	}
 	alloc, err := parseSandboxAllocation(sandbox)

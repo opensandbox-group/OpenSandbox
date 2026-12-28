@@ -724,7 +724,7 @@ var _ = Describe("Pool allocate", func() {
 			Expect(allocation.Pods).To(Equal([]string{allocatedPodName}))
 		})
 
-		It("keeps the original allocation after a poolRef edit", func() {
+		DescribeTable("keeps the original allocation after a poolRef edit", func(auto bool) {
 			source := &sandboxv1alpha1.Pool{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, source)).To(Succeed())
 			target := &sandboxv1alpha1.Pool{
@@ -774,7 +774,12 @@ var _ = Describe("Pool allocate", func() {
 				if err := apiReader.Get(ctx, sandboxKey, sandbox); err != nil {
 					return err
 				}
-				sandbox.Spec.PoolRef = target.Name
+				if auto {
+					sandbox.Spec.PoolRef = "*"
+					sandbox.Spec.Template = source.Spec.Template.DeepCopy()
+				} else {
+					sandbox.Spec.PoolRef = target.Name
+				}
 				sandbox.Spec.Replicas = ptr.To(int32(2))
 				return k8sClient.Update(ctx, sandbox)
 			})).To(Succeed())
@@ -801,7 +806,10 @@ var _ = Describe("Pool allocate", func() {
 			Eventually(func() bool {
 				return errors.IsNotFound(apiReader.Get(ctx, sandboxKey, &sandboxv1alpha1.BatchSandbox{}))
 			}, timeout, interval).Should(BeTrue(), "the source Pool must release the allocation finalizer")
-		})
+		},
+			Entry("when the request names another Pool", false),
+			Entry("when the auto-assignment template is reapplied", true),
+		)
 
 		It("should GC allocation when a pooled BatchSandbox detaches from its pool", func() {
 			pool := &sandboxv1alpha1.Pool{}
