@@ -451,8 +451,8 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		// Binding removed from a still-live sandbox: drop the pending policy
 		// (a re-added binding gets a fresh input — never apply the removed
 		// binding's policy to a policy-less subject) and purge the recorded
-		// policy, so deny-first is also the durable state.
-		s.clearPendingPolicy(subj)
+		// policy, so deny-first is also the durable state. Both go together: a
+		// record that outlives a failed purge still needs its pending copy.
 		if err := s.clearPolicyRecordLocked(subj); err != nil {
 			// The durable removal did not confirm: fail the action so the
 			// Fastlet's retry re-runs the purge/tombstone instead of acking

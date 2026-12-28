@@ -1223,14 +1223,6 @@ func (s *fastSandboxPolicyServer) attachment(subj subject.Subject) (actionhandle
 	return att, ok
 }
 
-// clearPendingPolicy drops a subject's pending policy (binding removal or
-// unload).
-func (s *fastSandboxPolicyServer) clearPendingPolicy(subj subject.Subject) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.pendingPolicies, subj)
-}
-
 // pendingPolicy returns the subject's pending policy without consuming it
 // (a failed data-plane-ready apply must leave it in place for the retry).
 func (s *fastSandboxPolicyServer) pendingPolicy(subj subject.Subject) *policy.NetworkPolicy {
