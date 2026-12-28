@@ -265,16 +265,32 @@ func TestOpenVaultFileLegacyDualReadAndUnconfiguredFailClosed(t *testing.T) {
 	// Ambiguous envelope mixing format with plaintext v=1 is rejected.
 	mixedV1 := strings.Replace(string(sealed), `"v":2,`, `"v":1,`, 1)
 	_, _, _, err = OpenVaultFile([]byte(mixedV1), kr, VaultScopeCheckpoint, "uid-1")
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrMalformedSealedVault)
 
 	// Duplicate top-level key in sealed envelope is rejected.
 	dupKey := strings.Replace(string(sealed), `"v":2,`, `"v":2,"v":2,`, 1)
 	_, _, _, err = OpenVaultFile([]byte(dupKey), kr, VaultScopeCheckpoint, "uid-1")
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrMalformedSealedVault)
 
 	// Trailing JSON after sealed envelope is rejected.
 	_, _, _, err = OpenVaultFile(append(bytes.Clone(sealed), []byte(`{}`)...), kr, VaultScopeCheckpoint, "uid-1")
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrMalformedSealedVault)
+
+	// Malformed Base64 or truncated nonce/wrappedDek fields in a recognized sealed
+	// envelope must classify as ErrMalformedSealedVault so callers fail closed.
+	badBase64Obj := sealedObj
+	badBase64Obj.Ciphertext = "!!!not-valid-base64!!!"
+	badBase64Raw, err := json.Marshal(badBase64Obj)
+	require.NoError(t, err)
+	_, _, _, err = OpenVaultFile(badBase64Raw, kr, VaultScopeCheckpoint, "uid-1")
+	assert.ErrorIs(t, err, ErrMalformedSealedVault)
+
+	shortNonceObj := sealedObj
+	shortNonceObj.Nonce = base64.RawStdEncoding.EncodeToString([]byte("short"))
+	shortNonceRaw, err := json.Marshal(shortNonceObj)
+	require.NoError(t, err)
+	_, _, _, err = OpenVaultFile(shortNonceRaw, kr, VaultScopeCheckpoint, "uid-1")
+	assert.ErrorIs(t, err, ErrMalformedSealedVault)
 }
 
 func TestSealSizeCapsAndBounds(t *testing.T) {

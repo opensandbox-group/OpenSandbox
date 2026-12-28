@@ -607,13 +607,14 @@ func openVaultDataWithWatcher(data []byte, kw *credentialvault.KeyringWatcher, e
 	return vf, body, meta, err
 }
 
-// isSealedVaultDecodeError reports errors opening a sealed vault envelope
-// whose framing is valid but whose key, authentication tag, or AAD scope/UID
-// does not match this egress instance.
+// isSealedVaultDecodeError reports errors opening a recognized sealed vault
+// envelope whose key, authentication tag, AAD scope/UID, or encrypted fields
+// cannot be decoded by this egress instance.
 func isSealedVaultDecodeError(err error) bool {
 	return errors.Is(err, credentialvault.ErrUnknownVaultKeyID) ||
 		errors.Is(err, credentialvault.ErrVaultDecryptFailed) ||
-		errors.Is(err, credentialvault.ErrVaultScopeMismatch)
+		errors.Is(err, credentialvault.ErrVaultScopeMismatch) ||
+		errors.Is(err, credentialvault.ErrMalformedSealedVault)
 }
 
 // isUnrecognizedVaultSchemaError reports local vault file errors where the

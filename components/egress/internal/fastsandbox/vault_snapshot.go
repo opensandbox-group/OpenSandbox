@@ -94,13 +94,22 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	s.vaultExportsInFlight[subj]++
 	s.mu.Unlock()
 	defer func() {
+		needsReseal := false
 		s.mu.Lock()
 		if n := s.vaultExportsInFlight[subj]; n <= 1 {
 			delete(s.vaultExportsInFlight, subj)
+			if entry, ok := s.vaults[subj]; ok && entry.store != nil && entry.degraded == "" && !entry.vaultStateUnknown && !entry.sealed {
+				if kr := s.currentVaultKeyring(); kr != nil && entry.localKeyID != "" && entry.localKeyID != kr.ActiveKid() {
+					needsReseal = true
+				}
+			}
 		} else {
 			s.vaultExportsInFlight[subj] = n - 1
 		}
 		s.mu.Unlock()
+		if needsReseal {
+			s.scheduleSubjectVaultReseal(subj)
+		}
 	}()
 
 	// Phase 1: guards + consistent source image, serialized with vault commits.
@@ -320,12 +329,6 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 		}
 		return http.StatusBadRequest, fmt.Errorf("invalid vault bundle file: %v", err)
 	}
-	// The authorized incarnation transfer (re-sealed locally under activeKid
-	// when a keyring is configured).
-	payload, localKeyID, err := s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
-	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("vault bundle re-stamp failed: %w", err)
-	}
 
 	// The whole import holds policyCommitMu (vault-write parity with
 	// handleVaultRelayWrite): the validation policy and the registration
@@ -401,6 +404,13 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 			return http.StatusBadRequest, fmt.Errorf("vault bundle rejected: %v", err)
 		}
 	}
+	// Select the local sealing key inside lockSubjectCommit so a concurrent
+	// activeKid rotation + resealLiveVaults pass cannot be overwritten by an
+	// import that cached an older key before acquiring the commit lock.
+	payload, localKeyID, err := s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
+	if err != nil {
+		return http.StatusInternalServerError, fmt.Errorf("vault bundle re-stamp failed: %w", err)
+	}
 	err = s.persistVaultCandidate(
 		vp,
 		subj,
@@ -422,6 +432,11 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 			status = http.StatusServiceUnavailable
 		}
 		return status, errors.New("vault import persistence failure")
+	}
+	if registered {
+		if kr := s.currentVaultKeyring(); kr != nil && localKeyID != kr.ActiveKid() {
+			s.scheduleSubjectVaultReseal(subj)
+		}
 	}
 	if registered {
 		if openMeta.Sealed {

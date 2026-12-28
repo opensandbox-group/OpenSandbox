@@ -533,6 +533,49 @@ func TestVaultSealedDecryptFailedAndScopeMismatchPreservedAndFailClosed(t *testi
 		assert.False(t, h.fakeForPath(bundlePath).exists, "tampered local file must never produce an empty/absent 200 export")
 	})
 
+	t.Run("malformed Base64 or nonce length in local sealed file fails VAULT_EXPORT closed instead of dropping vault", func(t *testing.T) {
+		kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1A})
+
+		cases := []struct {
+			name   string
+			mutate func(*credentialvault.SealedVaultEnvelope)
+		}{
+			{
+				name: "invalid base64 ciphertext",
+				mutate: func(env *credentialvault.SealedVaultEnvelope) {
+					env.Ciphertext = "!!!not-base64!!!"
+				},
+			},
+			{
+				name: "truncated nonce length",
+				mutate: func(env *credentialvault.SealedVaultEnvelope) {
+					env.Nonce = base64.RawStdEncoding.EncodeToString([]byte("short"))
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newVaultPersistHarness(t)
+				h.srv.SetVaultKeyring(kw)
+				h.snapshotSubject(t)
+
+				f := h.fileFor(snapshotTestUID)
+				var env credentialvault.SealedVaultEnvelope
+				require.NoError(t, json.Unmarshal(f.data, &env))
+				tc.mutate(&env)
+				corrupted, err := json.Marshal(env)
+				require.NoError(t, err)
+				f.data = corrupted
+
+				bundlePath := filepath.Join(t.TempDir(), "malformed-export", "vault.json")
+				rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+				require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+				assert.False(t, h.fakeForPath(bundlePath).exists, "malformed sealed local file must fail closed (409) instead of returning 200 absent")
+			})
+		}
+	})
+
 	t.Run("wrong key under same kid is preserved across restart without quarantine, fails closed, recovers when key fixed, and allows lifecycle purge", func(t *testing.T) {
 		k1ARing, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1A})
 		require.NoError(t, err)
@@ -684,6 +727,96 @@ func TestVaultSealedResealConcurrencySafety(t *testing.T) {
 		kw.RefreshIfChanged()
 		h.srv.resealLiveVaults()
 		assert.Equal(t, beforeSealed, h.fileFor(snapshotTestUID).data, "sealed subject's local vault file must not be mutated by background re-seal")
+	})
+
+	t.Run("rotation overlapping seal-free template export requeues reseal on export exit", func(t *testing.T) {
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1, "k2": k2})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+		require.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal))
+
+		tplPath := filepath.Join(t.TempDir(), "tpl-overlap", "vault.json")
+		exportInPhase2 := make(chan struct{})
+		releaseExport := make(chan struct{})
+		h.fakeForPath(tplPath).onSave = func() {
+			close(exportInPhase2)
+			<-releaseExport
+		}
+
+		sealFalse := false
+		exportCodeCh := make(chan int, 1)
+		go func() {
+			rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", tplPath, actionhandler.SnapshotScopeTemplate, &sealFalse))
+			exportCodeCh <- rec.Code
+		}()
+
+		// Wait until Phase 2 is active (vaultExportsInFlight > 0, no commit lock held).
+		<-exportInPhase2
+
+		// Rotate activeKid k1 -> k2 while the seal-free template export is in flight.
+		// Background reseal skips this subject so Phase 3 does not see a local file change.
+		swap("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+		h.srv.resealLiveVaults()
+		assert.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal))
+
+		// Let the template export complete; its defer must schedule a catch-up reseal to k2.
+		close(releaseExport)
+		require.Equal(t, http.StatusOK, <-exportCodeCh)
+
+		require.Eventually(t, func() bool {
+			unlock := h.srv.rlockSubjectCommit(subject.FromSandboxUID(snapshotTestUID))
+			defer unlock()
+			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal) &&
+				assert.ObjectsAreEqual([]string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+		}, 2*time.Second, 10*time.Millisecond, "skipped reseal during seal-free template export must converge to activeKid=k2 once export exits")
+	})
+
+	t.Run("registered VAULT_IMPORT selects activeKid inside lockSubjectCommit after rotation", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		bundleBytes, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 5, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeCheckpoint, snapshotTestUID)
+		require.NoError(t, err)
+
+		bundleDir := filepath.Join(t.TempDir(), "import-rot")
+		require.NoError(t, os.MkdirAll(bundleDir, 0o700))
+		bundlePath := filepath.Join(bundleDir, "vault.json")
+		require.NoError(t, os.WriteFile(bundlePath, bundleBytes, 0o600))
+
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1, "k2": k2})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+		subj := subject.FromSandboxUID(snapshotTestUID)
+		require.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k1", credentialvault.VaultScopeLocal))
+
+		// Hold vaultResealMu so background resealing cannot mask a stale-key import,
+		// and hold lockSubjectCommit so the concurrent registered VAULT_IMPORT
+		// decodes the k1 bundle first and then blocks waiting on lockSubjectCommit.
+		h.srv.vaultResealMu.Lock()
+		unlockCommit := h.srv.lockSubjectCommit(subj)
+		importCodeCh := make(chan int, 1)
+		go func() {
+			rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+			importCodeCh <- rec.Code
+		}()
+
+		// Give the import goroutine a moment to finish reading/decoding the bundle
+		// under k1 before rotating activeKid to k2.
+		time.Sleep(25 * time.Millisecond)
+		swap("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		kw.RefreshIfChanged()
+		unlockCommit()
+
+		require.Equal(t, http.StatusOK, <-importCodeCh)
+		// Even before any background reseal goroutine can run, the import itself
+		// must have sealed under activeKid=k2 inside lockSubjectCommit.
+		unlockRead := h.srv.rlockSubjectCommit(subj)
+		assert.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal))
+		unlockRead()
+		assert.Equal(t, []string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+		h.srv.vaultResealMu.Unlock()
 	})
 }
 

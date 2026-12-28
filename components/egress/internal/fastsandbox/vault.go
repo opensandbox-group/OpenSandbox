@@ -336,6 +336,11 @@ func (s *fastSandboxPolicyServer) handleVaultRelayWrite(w http.ResponseWriter, r
 		if r.Method == http.MethodDelete {
 			logVaultCommitted(subj, "delete", credentialvault.State{})
 		} else {
+			if payload != nil {
+				if kr := s.currentVaultKeyring(); kr != nil && localKeyID != kr.ActiveKid() {
+					s.scheduleSubjectVaultReseal(subj)
+				}
+			}
 			logVaultCommitted(subj, vaultMutationAction(r.Method, created), state)
 		}
 		return resp

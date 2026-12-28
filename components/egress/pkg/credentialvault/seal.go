@@ -78,6 +78,9 @@ var (
 	// ErrUnsupportedVaultFormat indicates an unrecognized outer sealed envelope
 	// format version (preserved rather than quarantined on local reloads).
 	ErrUnsupportedVaultFormat = errors.New("unsupported sealed vault format")
+	// ErrMalformedSealedVault indicates a recognized sealed vault envelope has
+	// malformed framing, fields, Base64 encoding, or nonce/ciphertext lengths.
+	ErrMalformedSealedVault = errors.New("malformed sealed vault envelope")
 )
 
 // SealedVaultEnvelope is the outer JSON envelope written on disk and across
@@ -249,13 +252,13 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 		return vf, body, OpenVaultMeta{Sealed: false}, nil
 	}
 	if top.duplicateKey != "" {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("ambiguous vault envelope contains duplicate top-level field %q", top.duplicateKey)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: ambiguous vault envelope contains duplicate top-level field %q", ErrMalformedSealedVault, top.duplicateKey)
 	}
 	if top.hasTrailing {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("sealed vault envelope contains trailing data")
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: sealed vault envelope contains trailing data", ErrMalformedSealedVault)
 	}
 	if top.hasVersion && top.versionVal == VaultFileVersion {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("ambiguous vault envelope mixes format with plaintext v=%d", VaultFileVersion)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: ambiguous vault envelope mixes format with plaintext v=%d", ErrMalformedSealedVault, VaultFileVersion)
 	}
 
 	// Check format identifier before strict schema decoding so future sealed
@@ -272,20 +275,20 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&env); err != nil {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("decode sealed vault envelope: %w", err)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: decode sealed vault envelope: %v", ErrMalformedSealedVault, err)
 	}
 	var trailing struct{}
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("sealed vault envelope contains trailing data")
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: sealed vault envelope contains trailing data", ErrMalformedSealedVault)
 	}
 	if env.Version != SealedVaultEnvelopeVersion {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault version %d (want %d)", env.Version, SealedVaultEnvelopeVersion)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: invalid sealed vault version %d (want %d)", ErrMalformedSealedVault, env.Version, SealedVaultEnvelopeVersion)
 	}
 	if env.Format != SealedVaultFormat {
 		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w %q (want %q)", ErrUnsupportedVaultFormat, env.Format, SealedVaultFormat)
 	}
 	if env.Alg != SealedVaultAlg {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("unsupported sealed vault algorithm %q (want %q)", env.Alg, SealedVaultAlg)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: unsupported sealed vault algorithm %q (want %q)", ErrMalformedSealedVault, env.Alg, SealedVaultAlg)
 	}
 	if keyring == nil {
 		return emptyVF, emptyBody, emptyMeta, ErrVaultKeyringUnconfigured
@@ -319,28 +322,28 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 		return emptyVF, emptyBody, emptyMeta, err
 	}
 	if len(dekNonce) != vaultGCMNonceBytes {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault dekNonce length %d (want %d)", len(dekNonce), vaultGCMNonceBytes)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: invalid sealed vault dekNonce length %d (want %d)", ErrMalformedSealedVault, len(dekNonce), vaultGCMNonceBytes)
 	}
 	payloadNonce, err := decodeStrictBase64Field("nonce", env.Nonce)
 	if err != nil {
 		return emptyVF, emptyBody, emptyMeta, err
 	}
 	if len(payloadNonce) != vaultGCMNonceBytes {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault nonce length %d (want %d)", len(payloadNonce), vaultGCMNonceBytes)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: invalid sealed vault nonce length %d (want %d)", ErrMalformedSealedVault, len(payloadNonce), vaultGCMNonceBytes)
 	}
 	wrappedDEK, err := decodeStrictBase64Field("wrappedDek", env.WrappedDEK)
 	if err != nil {
 		return emptyVF, emptyBody, emptyMeta, err
 	}
 	if len(wrappedDEK) != VaultKeyBytes+vaultGCMTagBytes {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault wrappedDek length %d (want %d)", len(wrappedDEK), VaultKeyBytes+vaultGCMTagBytes)
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: invalid sealed vault wrappedDek length %d (want %d)", ErrMalformedSealedVault, len(wrappedDEK), VaultKeyBytes+vaultGCMTagBytes)
 	}
 	ciphertext, err := decodeStrictBase64Field("ciphertext", env.Ciphertext)
 	if err != nil {
 		return emptyVF, emptyBody, emptyMeta, err
 	}
 	if len(ciphertext) < vaultGCMTagBytes {
-		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("invalid sealed vault ciphertext length %d", len(ciphertext))
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: invalid sealed vault ciphertext length %d", ErrMalformedSealedVault, len(ciphertext))
 	}
 
 	aad := buildVaultAAD(env.Version, env.Format, env.Alg, env.Kid, env.Scope, aadUID)
@@ -363,7 +366,10 @@ func OpenVaultFile(data []byte, keyring *Keyring, expectedScope, sandboxUID stri
 
 	vf, body, err := DecodeVaultFile(plaintext)
 	if err != nil {
-		return emptyVF, emptyBody, emptyMeta, err
+		if errors.Is(err, ErrUnsupportedFileVersion) {
+			return emptyVF, emptyBody, emptyMeta, err
+		}
+		return emptyVF, emptyBody, emptyMeta, fmt.Errorf("%w: decode inner vault file: %v", ErrMalformedSealedVault, err)
 	}
 	return vf, body, OpenVaultMeta{
 		Sealed: true,
@@ -414,11 +420,11 @@ func buildVaultAAD(version int, format, alg, kid, scope, sandboxUID string) []by
 
 func decodeStrictBase64Field(name, encoded string) ([]byte, error) {
 	if encoded == "" {
-		return nil, fmt.Errorf("sealed vault field %q is empty", name)
+		return nil, fmt.Errorf("%w: sealed vault field %q is empty", ErrMalformedSealedVault, name)
 	}
 	raw, err := base64.RawStdEncoding.DecodeString(encoded)
 	if err != nil {
-		return nil, fmt.Errorf("decode sealed vault field %q: %w", name, err)
+		return nil, fmt.Errorf("%w: decode sealed vault field %q: %v", ErrMalformedSealedVault, name, err)
 	}
 	return raw, nil
 }
