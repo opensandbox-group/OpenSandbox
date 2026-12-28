@@ -22,16 +22,19 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/e2b-shim/pkg/adapter"
+	"github.com/alibaba/opensandbox/e2b-shim/pkg/native"
 )
 
 const (
 	// staleness limits how long one native observation admits requests and keeps
-	// them running.
+	// them running. It is a Gate 1a freshness/load trade-off over /v1 polling.
 	staleness = 2 * time.Second
 	// minReadInterval stops the rereads shortly before an observation expires.
 	minReadInterval = 25 * time.Millisecond
 	// closeTimeout limits how long Close waits for active requests to end.
 	closeTimeout = 5 * time.Second
+	// closeConfirmTimeout bounds the native read before dropping a closed entry.
+	closeConfirmTimeout = 5 * time.Second
 )
 
 // admission is one period of access to one sandbox. Each request and native read
@@ -39,7 +42,8 @@ const (
 // cannot affect it, and an outdated read cannot restore access.
 //
 // An admission ends once and keeps its map entry until its last request has
-// ended. Close keeps the entry longer so that access stays denied.
+// ended. Close keeps the entry until Open or confirmed native absence or
+// termination so that a failed delete or a renewed lifetime cannot reopen it.
 type admission struct {
 	ctx     context.Context // Canceled when the admission ends.
 	cancel  context.CancelFunc
@@ -47,10 +51,13 @@ type admission struct {
 	drained chan struct{} // Closed when the admission has ended with no active request.
 
 	// Guarded by Handler.mu.
-	route  *route
-	active int
-	denied error       // Set while new requests must be rejected.
-	forget *time.Timer // Set by Close.
+	route     *route // Immutable after publication; replaced, never mutated.
+	active    int
+	denied    error       // Set while new requests must be rejected.
+	closed    bool        // Set by Close; kept until Open or native death evidence.
+	closeGen  uint64      // Incremented on each Close to fence in-flight confirmations.
+	forgetGen uint64      // Identifies the active forget timer callback.
+	forget    *time.Timer // Schedules native confirmation once closed and drained.
 }
 
 func (h *Handler) addLocked(id string) *admission {
@@ -74,25 +81,75 @@ func (h *Handler) settleLocked(id string, a *admission) {
 		return
 	}
 	close(a.drained)
-	if a.forget == nil && h.admissions[id] == a {
+	if h.admissions[id] != a {
+		return
+	}
+	if !a.closed {
 		delete(h.admissions, id)
+	} else if a.forget == nil {
+		h.armForgetLocked(id, a)
 	}
 }
 
-// closeLocked denies access until the next successful Open. The entry is dropped
-// after the longest lifetime that the adapter can request for a sandbox.
+// closeLocked denies access until the next successful Open. Once drained, the
+// entry is dropped only after a native read confirms absence or termination,
+// because native renewal can extend lifetime beyond timeout_max_seconds.
 func (h *Handler) closeLocked(id string, a *admission) {
-	if a.forget == nil {
-		a.forget = time.AfterFunc(h.retention, func() {
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			if h.admissions[id] == a {
-				delete(h.admissions, id)
-			}
-		})
-	}
+	a.closed = true
+	a.closeGen++
 	h.endLocked(id, a, errNotFound)
 	a.denied = errNotFound
+	// Once armed, the timer only triggers native confirmation and never drops a
+	// live sandbox; keeping its schedule prevents repeated Close calls from
+	// postponing reclamation indefinitely.
+	if a.active == 0 && a.forget == nil && h.admissions[id] == a {
+		h.armForgetLocked(id, a)
+	}
+}
+
+func (h *Handler) armForgetLocked(id string, a *admission) {
+	if a.forget != nil {
+		a.forget.Stop()
+	}
+	a.forgetGen++
+	gen := a.forgetGen
+	a.forget = time.AfterFunc(h.retention, func() { h.confirmClosed(id, a, gen) })
+}
+
+// confirmClosed drops a drained Close record only after native state confirms
+// that the sandbox is absent (404) or Terminated. Any live, transitional, or
+// ambiguous observation keeps the denial and rechecks later.
+func (h *Handler) confirmClosed(id string, a *admission, forgetGen uint64) {
+	h.mu.Lock()
+	if h.admissions[id] != a || a.forgetGen != forgetGen {
+		h.mu.Unlock()
+		return
+	}
+	if a.active > 0 {
+		a.forget = nil
+		a.forgetGen++
+		h.mu.Unlock()
+		return
+	}
+	closeGen := a.closeGen
+	h.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), closeConfirmTimeout)
+	sbx, err := h.native.GetSandbox(ctx, id)
+	cancel()
+	gone := native.IsNotFound(err) ||
+		(err == nil && sbx != nil && sbx.ID == id && sbx.Status.State == native.StateTerminated)
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.admissions[id] != a || a.forgetGen != forgetGen || a.active > 0 {
+		return
+	}
+	if gone && a.closeGen == closeGen {
+		delete(h.admissions, id)
+		return
+	}
+	h.armForgetLocked(id, a)
 }
 
 // acquire registers a request before any native read, so Close also covers
@@ -121,8 +178,16 @@ func (h *Handler) acquire(ctx context.Context, id string) (*admission, *route, e
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	err := a.denied
-	if err == nil && (a.route == nil || !time.Now().Before(a.route.expires)) {
-		err = errUnavailable
+	if err == nil {
+		now := time.Now()
+		switch {
+		case a.route == nil:
+			err = errUnavailable
+		case !now.Before(a.route.deadline):
+			err = errNotFound
+		case !now.Before(a.route.expires):
+			err = errUnavailable
+		}
 	}
 	if err != nil {
 		h.releaseLocked(id, a)
@@ -159,13 +224,25 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 		if current != nil && h.endIdle(id, a) {
 			return
 		}
-		next, err := h.observe(a.ctx, id, limit)
+		next, err := h.observe(a.ctx, id, a, limit)
+
+		var logReason string
+		var logActive int
+		revoke := func(reason error) {
+			if a.ctx.Err() == nil {
+				logReason, logActive = reason.Error(), a.active
+				h.endLocked(id, a, reason)
+			}
+		}
 
 		h.mu.Lock()
+		if a.ctx.Err() == nil && a.route != nil {
+			current = a.route
+		}
 		switch now := time.Now(); {
 		case a.ctx.Err() != nil:
 		case err == nil && current != nil && !next.same(current):
-			h.revokeLocked(id, a, errRouteChanged)
+			revoke(errRouteChanged)
 		case err == nil:
 			if current == nil {
 				close(a.ready)
@@ -173,14 +250,18 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 			current, a.route = next, next
 			wait, limit = next.reread.Sub(now), next.expires
 		case current != nil && !now.Before(current.deadline):
-			h.revokeLocked(id, a, errNotFound)
+			revoke(errNotFound)
 		case current != nil && err == errUnavailable && now.Before(current.expires):
-			wait = nextRead(now, current.expires).Sub(now)
+			wait, limit = nextRead(now, current.expires).Sub(now), current.expires
 		default:
-			h.revokeLocked(id, a, err)
+			revoke(err)
 		}
 		ended := a.ctx.Err() != nil
 		h.mu.Unlock()
+		if logReason != "" {
+			h.logger.Info("sandbox admission ended", slog.String("sandbox_id", id),
+				slog.String("reason", logReason), slog.Int("active_requests", logActive))
+		}
 		if ended {
 			return
 		}
@@ -206,10 +287,21 @@ func (h *Handler) endIdle(id string, a *admission) bool {
 	return a.ctx.Err() != nil
 }
 
-func (h *Handler) revokeLocked(id string, a *admission, reason error) {
-	h.logger.Info("sandbox admission ended", slog.String("sandbox_id", id),
-		slog.String("reason", reason.Error()), slog.Int("active_requests", a.active))
-	h.endLocked(id, a, reason)
+func (h *Handler) capExpiration(a *admission, expiresAt time.Time) {
+	if a == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if a.ctx.Err() != nil || a.route == nil || !expiresAt.Before(a.route.deadline) {
+		return
+	}
+	capped := *a.route
+	capped.deadline = expiresAt
+	if expiresAt.Before(capped.expires) {
+		capped.expires = expiresAt
+	}
+	a.route = &capped
 }
 
 // Open confirms with a new native read that an initialized sandbox is routable
@@ -227,13 +319,18 @@ func (h *Handler) Open(ctx context.Context, rec adapter.AdmissionRecord) error {
 			h.mu.Unlock()
 			return errors.New("router: sandbox has active requests")
 		}
+		if old.forget != nil {
+			old.forget.Stop()
+			old.forget = nil
+			old.forgetGen++
+		}
 		h.endLocked(id, old, errUnavailable)
 	}
 	a := h.addLocked(id)
 	a.denied = errNotReady
 	h.mu.Unlock()
 
-	next, err := h.observe(ctx, id, time.Now().Add(staleness))
+	next, err := h.observe(ctx, id, nil, time.Now().Add(staleness))
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if a.ctx.Err() != nil {

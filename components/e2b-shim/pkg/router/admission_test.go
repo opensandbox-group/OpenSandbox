@@ -99,6 +99,29 @@ func hasAdmission(h *Handler, id string) bool {
 	return h.admissions[id] != nil
 }
 
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *logBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
 func TestActiveStreamFollowsNativeState(t *testing.T) {
 	update := func(change func(*native.Sandbox)) func(*fakeBackend) {
 		return func(b *fakeBackend) {
@@ -119,6 +142,10 @@ func TestActiveStreamFollowsNativeState(t *testing.T) {
 	}{
 		{"deleted", func(b *fakeBackend) { delete(b.sandboxes, sandboxID) }, staleness / 2, 502, errNotFound},
 		{"terminated", state(native.StateTerminated), staleness / 2, 502, errNotFound},
+		{"stopping after expiration", update(func(s *native.Sandbox) {
+			s.Status.State = native.StateStopping
+			s.ExpiresAt = new(time.Now().Add(-time.Second))
+		}), staleness / 2, 502, errNotFound},
 		{"paused", state(native.StatePaused), staleness / 2, 503, errNotReady},
 		{"route changed", func(b *fakeBackend) { b.endpoints[sandboxID] = native.Endpoint{URL: "http://moved.test"} }, staleness / 2, 204, errRouteChanged},
 		{"route header changed", func(b *fakeBackend) { b.endpoints[sandboxID].Headers["OpenSandbox-Ingress-To"] = "moved" }, staleness / 2, 204, errRouteChanged},
@@ -138,7 +165,7 @@ func TestActiveStreamFollowsNativeState(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
-				var logs bytes.Buffer
+				var logs logBuffer
 				h.logger = slog.New(slog.NewTextHandler(&logs, nil))
 				stream := startStream(t, h, sandboxID)
 				b.set(tt.change)
@@ -365,8 +392,17 @@ func TestCloseDeniesAccessUntilOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(h.retention + time.Second)
-		if hasAdmission(h, sandboxID) || hasAdmission(h, "sbx-2") {
-			t.Fatal("admissions were kept")
+		// Native still reports sbx-2 running, so its Close denial must stay.
+		if hasAdmission(h, sandboxID) || !hasAdmission(h, "sbx-2") {
+			t.Fatal("reopened idle admission was kept or closed live admission was dropped")
+		}
+		if got := status(t, h, "sbx-2"); got != 502 {
+			t.Fatalf("status after retention while running = %d", got)
+		}
+		b.set(func(b *fakeBackend) { delete(b.sandboxes, "sbx-2") })
+		time.Sleep(h.retention + time.Second)
+		if hasAdmission(h, "sbx-2") {
+			t.Fatal("confirmed deleted admission was kept")
 		}
 	})
 }
@@ -579,6 +615,280 @@ func TestPendingOperationsStop(t *testing.T) {
 		time.Sleep(staleness)
 		if hasAdmission(h, sandboxID) {
 			t.Fatal("abandoned request kept the admission")
+		}
+	})
+}
+
+func TestCloseDenialSurvivesDeleteRetryAndRenewal(t *testing.T) {
+	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+		h.retention = 30 * staleness // 60 s create limit.
+		b.set(func(b *fakeBackend) {
+			sbx := b.sandboxes[sandboxID]
+			// Native renewal can extend the lifetime past timeout_max_seconds.
+			sbx.ExpiresAt = new(time.Now().Add(3 * h.retention))
+			b.sandboxes[sandboxID] = sbx
+		})
+		if got := status(t, h, sandboxID); got != 204 {
+			t.Fatalf("initial status = %d", got)
+		}
+
+		// First Close succeeds, then the native DELETE fails so the sandbox stays live.
+		if err := h.Close(t.Context(), sandboxID); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(h.retention - 500*time.Millisecond) // 59.5 s.
+		// Retry Close right before the first confirmation timer fires, with a 1.1 s
+		// native DELETE finishing at 60.6 s.
+		if err := h.Close(t.Context(), sandboxID); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(680 * time.Millisecond) // 60.18 s: crosses the 60 s timer while still Running.
+		if got := status(t, h, sandboxID); got != 502 {
+			t.Fatalf("status during delete retry = %d, want 502", got)
+		}
+
+		// Transitional Stopping, Failed, ownership loss, and backend errors must
+		// also keep the denial so post-Close probes continue to receive 502 rather
+		// than 204 or 503.
+		for _, step := range []func(*fakeBackend){
+			func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.Status.State = native.StateStopping
+				b.sandboxes[sandboxID] = sbx
+			},
+			func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.Status.State = native.StateFailed
+				b.sandboxes[sandboxID] = sbx
+			},
+			func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.Status.State = native.StateRunning
+				sbx.Metadata = nil
+				b.sandboxes[sandboxID] = sbx
+			},
+			func(b *fakeBackend) { b.err = errors.New("backend unavailable") },
+		} {
+			b.set(step)
+			time.Sleep(h.retention)
+			if !hasAdmission(h, sandboxID) || status(t, h, sandboxID) != 502 {
+				t.Fatal("non-terminal or failed confirmation dropped the Close denial")
+			}
+		}
+
+		b.set(func(b *fakeBackend) {
+			b.err = nil
+			sbx := b.sandboxes[sandboxID]
+			sbx.Status.State = native.StateTerminated
+			b.sandboxes[sandboxID] = sbx
+		})
+		time.Sleep(h.retention + time.Second)
+		if hasAdmission(h, sandboxID) {
+			t.Fatal("confirmed terminated admission was kept")
+		}
+		if got := status(t, h, sandboxID); got != 502 {
+			t.Fatalf("status after tombstone reclamation = %d, want 502", got)
+		}
+	})
+}
+
+func TestCloseConfirmationWaitsForDrain(t *testing.T) {
+	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+		h.retention = staleness // 2 s, shorter than the 7 s lingering stream.
+		h.transport = streamTransport{linger: 7 * time.Second}
+		stream := startStream(t, h, sandboxID)
+		b.set(func(b *fakeBackend) { delete(b.sandboxes, sandboxID) })
+
+		// Close times out at 5 s while the stream is still draining until 7 s.
+		if err := h.Close(t.Context(), sandboxID); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("first Close = %v, want DeadlineExceeded", err)
+		}
+		if !hasAdmission(h, sandboxID) {
+			t.Fatal("admission was dropped while an active stream was still draining")
+		}
+		if err := h.Open(t.Context(), record(sandboxID)); err == nil {
+			t.Fatal("Open succeeded while an active stream was still draining")
+		}
+		<-stream // Drains at 7 s, arming the 2 s confirmation timer.
+		if !hasAdmission(h, sandboxID) {
+			t.Fatal("admission was dropped before post-drain confirmation")
+		}
+		time.Sleep(h.retention + time.Millisecond)
+		if hasAdmission(h, sandboxID) {
+			t.Fatal("confirmed deleted admission was kept after drain")
+		}
+	})
+}
+
+func TestEarlierExpirationCapsLookupAdmissionAndRetries(t *testing.T) {
+	t.Run("stalled endpoint lookup", func(t *testing.T) {
+		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+			started := time.Now()
+			stream := startStream(t, h, sandboxID)
+			b.set(func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
+				b.sandboxes[sandboxID] = sbx
+				b.hook = func(ctx context.Context, _ string) { <-ctx.Done() }
+			})
+			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s.
+			if got := status(t, h, sandboxID); got != 502 {
+				t.Fatalf("GET at 1.55s = %d, want 502", got)
+			}
+			if got := <-stream; got != 5*staleness/8 {
+				t.Fatalf("stream ended after %v, want %v", got, 5*staleness/8)
+			}
+		})
+	})
+
+	t.Run("failed endpoint lookup then failed refreshes", func(t *testing.T) {
+		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+			var logs logBuffer
+			h.logger = slog.New(slog.NewTextHandler(&logs, nil))
+			started := time.Now()
+			stream := startStream(t, h, sandboxID)
+			b.set(func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
+				b.sandboxes[sandboxID] = sbx
+				b.endpointErr = errors.New("endpoint unavailable")
+			})
+			// Subsequent GetSandbox retries also fail across the 1.25 s deadline;
+			// the shortened deadline from the 1 s read must still govern revocation.
+			time.AfterFunc(staleness/2+20*time.Millisecond, func() {
+				b.set(func(b *fakeBackend) { b.err = errors.New("control plane unavailable") })
+			})
+			time.AfterFunc(3*staleness/4, func() {
+				b.set(func(b *fakeBackend) { b.err = nil })
+			})
+			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s: endpointErr still set.
+			if got := status(t, h, sandboxID); got != 502 {
+				t.Fatalf("GET at 1.55s = %d, want 502", got)
+			}
+			if got := <-stream; got != 5*staleness/8 {
+				t.Fatalf("stream ended after %v, want %v", got, 5*staleness/8)
+			}
+			synctest.Wait()
+			if !strings.Contains(logs.String(), errNotFound.message) {
+				t.Fatalf("logs = %s, want %q", logs.String(), errNotFound.message)
+			}
+		})
+	})
+
+	t.Run("already expired before endpoint lookup", func(t *testing.T) {
+		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+			started := time.Now()
+			stream := startStream(t, h, sandboxID)
+			before := b.endpointReadCount()
+			b.set(func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.ExpiresAt = new(started.Add(staleness/2 - time.Millisecond))
+				b.sandboxes[sandboxID] = sbx
+				b.hook = func(ctx context.Context, _ string) { <-ctx.Done() }
+			})
+			time.Sleep(staleness)
+			if got := <-stream; got != staleness/2 {
+				t.Fatalf("stream ended after %v, want %v", got, staleness/2)
+			}
+			if got := b.endpointReadCount() - before; got != 0 {
+				t.Fatalf("endpoint reads after expiry = %d, want 0", got)
+			}
+		})
+	})
+
+	t.Run("new requests rejected while uncooperative endpoint lookup lingers", func(t *testing.T) {
+		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+			started := time.Now()
+			stream := startStream(t, h, sandboxID)
+			b.set(func(b *fakeBackend) {
+				sbx := b.sandboxes[sandboxID]
+				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
+				b.sandboxes[sandboxID] = sbx
+				// Simulate a backend transport that takes until 1.8 s to unwind.
+				b.hook = func(context.Context, string) { time.Sleep(4 * staleness / 5) }
+			})
+			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s: lookup still in flight.
+			if got := status(t, h, sandboxID); got != 502 {
+				t.Fatalf("GET at 1.55s while lookup in flight = %d, want 502", got)
+			}
+			time.Sleep(staleness)
+			<-stream
+		})
+	})
+}
+
+type blockingLogHandler struct {
+	slog.Handler
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *blockingLogHandler) Handle(ctx context.Context, r slog.Record) error {
+	h.once.Do(func() { close(h.entered) })
+	<-h.release
+	return h.Handler.Handle(ctx, r)
+}
+
+func TestRevocationDoesNotWaitForLogger(t *testing.T) {
+	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+		var logs logBuffer
+		entered, release := make(chan struct{}), make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		defer unblock()
+
+		h.logger = slog.New(&blockingLogHandler{
+			Handler: slog.NewTextHandler(&logs, nil),
+			entered: entered,
+			release: release,
+		})
+		streamA := startStream(t, h, sandboxID)
+		streamB := startStream(t, h, "sbx-2")
+		defer func() {
+			_ = h.Close(t.Context(), "sbx-2")
+			<-streamB
+		}()
+		b.set(func(b *fakeBackend) { delete(b.sandboxes, sandboxID) })
+
+		time.Sleep(staleness / 2)
+		<-entered       // watch observed deletion and entered the blocked logger.
+		synctest.Wait() // Let streamA observe context cancellation without advancing time.
+
+		select {
+		case got := <-streamA:
+			if got != staleness/2 {
+				t.Fatalf("stream A ended after %v, want %v", got, staleness/2)
+			}
+		default:
+			t.Fatal("stream A remained open while logger was blocked")
+		}
+
+		// Close on unrelated sbx-2 with a 200 ms deadline must not block on h.mu.
+		closeDone := make(chan error, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+			defer cancel()
+			closeDone <- h.Close(ctx, "sbx-2")
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close(sbx-2) = %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Close(sbx-2) was blocked by slow logger on sbx-1")
+		}
+		if got := status(t, h, "sbx-2"); got != 502 {
+			t.Fatalf("status(sbx-2) = %d, want 502", got)
+		}
+
+		time.Sleep(6 * time.Second)
+		unblock()
+		synctest.Wait()
+		if out := logs.String(); !strings.Contains(out, "sandbox_id=sbx-1") ||
+			!strings.Contains(out, errNotFound.message) || !strings.Contains(out, "active_requests=1") {
+			t.Fatalf("logs = %s", out)
 		}
 	})
 }

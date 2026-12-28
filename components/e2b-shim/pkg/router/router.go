@@ -54,8 +54,10 @@ type denial struct {
 
 func (d *denial) Error() string { return d.message }
 
-// The pinned SDK reports a sandbox as not running only for a 502 whose message
-// contains "was not found". Use errNotFound only when that is confirmed.
+// The pinned SDK's is_running reports false for any 502. Command and file
+// calls treat a 502 as not running only when its message contains "was not
+// found"; other 502s surface as unreachable. Use errNotFound only when
+// absence, termination or expiration is confirmed.
 var (
 	errBadRequest     = &denial{http.StatusBadRequest, "The sandbox request is invalid"}
 	errUnauthorized   = &denial{http.StatusUnauthorized, "The sandbox access token is missing or invalid"}
@@ -303,8 +305,9 @@ func (r *route) same(other *route) bool {
 
 // observe reads the state, expiration and route of a sandbox. It returns
 // errUnavailable when the result is unknown and another denial when native state
-// rules the sandbox out.
-func (h *Handler) observe(ctx context.Context, id string, limit time.Time) (*route, error) {
+// rules the sandbox out. When a is non-nil, an earlier native expiration caps a
+// before waiting for the endpoint lookup.
+func (h *Handler) observe(ctx context.Context, id string, a *admission, limit time.Time) (*route, error) {
 	ctx, cancel := context.WithDeadline(ctx, limit)
 	defer cancel()
 	started := time.Now()
@@ -319,8 +322,17 @@ func (h *Handler) observe(ctx context.Context, id string, limit time.Time) (*rou
 	if !own.Owned || sbx.Status.State == native.StateTerminated {
 		return nil, errNotFound
 	}
+	if sbx.ExpiresAt != nil && !time.Now().Before(*sbx.ExpiresAt) {
+		return nil, errNotFound
+	}
 	if sbx.Status.State != native.StateRunning || sbx.ExpiresAt == nil {
 		return nil, errNotReady
+	}
+	h.capExpiration(a, *sbx.ExpiresAt)
+	if sbx.ExpiresAt.Before(limit) {
+		var cancelEndpoint context.CancelFunc
+		ctx, cancelEndpoint = context.WithDeadline(ctx, *sbx.ExpiresAt)
+		defer cancelEndpoint()
 	}
 	endpoint, err := h.native.GetEndpoint(ctx, id, adapter.EnvdPort)
 	if !time.Now().Before(*sbx.ExpiresAt) { // It can expire during the read.

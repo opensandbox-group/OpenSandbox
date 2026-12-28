@@ -38,12 +38,14 @@ const sandboxID = "sbx-1"
 // fakeBackend holds native observations in memory. hook runs after a result is
 // captured, so it can delay a response that is already in flight.
 type fakeBackend struct {
-	mu        sync.Mutex
-	sandboxes map[string]native.Sandbox
-	endpoints map[string]native.Endpoint
-	err       error
-	reads     int
-	hook      func(ctx context.Context, id string)
+	mu            sync.Mutex
+	sandboxes     map[string]native.Sandbox
+	endpoints     map[string]native.Endpoint
+	err           error
+	endpointErr   error
+	reads         int
+	endpointReads int
+	hook          func(ctx context.Context, id string)
 }
 
 func (b *fakeBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
@@ -66,12 +68,23 @@ func (b *fakeBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbo
 
 func (b *fakeBackend) GetEndpoint(ctx context.Context, id string, _ int) (*native.Endpoint, error) {
 	b.mu.Lock()
-	ep, hook := b.endpoints[id], b.hook
+	ep, ok := b.endpoints[id]
+	epErr, hook := b.endpointErr, b.hook
+	b.endpointReads++
 	b.mu.Unlock()
 	if hook != nil {
 		hook(ctx, id)
 	}
-	return &ep, ctx.Err()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if epErr != nil {
+		return nil, epErr
+	}
+	if !ok {
+		return &native.Endpoint{}, nil
+	}
+	return &ep, nil
 }
 
 func (b *fakeBackend) set(change func(*fakeBackend)) {
@@ -84,6 +97,12 @@ func (b *fakeBackend) readCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.reads
+}
+
+func (b *fakeBackend) endpointReadCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.endpointReads
 }
 
 func testConfig(t *testing.T, override map[string]string) *config.Config {
@@ -232,7 +251,20 @@ func TestNativeStateDecidesAdmission(t *testing.T) {
 		}, 502, "was not found"},
 		{"terminated", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StateTerminated }, 502, "was not found"},
 		{"expired", func(_ *fakeBackend, s *native.Sandbox) { s.ExpiresAt = &past }, 502, "was not found"},
+		{"expired and stopping", func(_ *fakeBackend, s *native.Sandbox) {
+			s.Status.State = native.StateStopping
+			s.ExpiresAt = &past
+		}, 502, "was not found"},
+		{"expired and paused", func(_ *fakeBackend, s *native.Sandbox) {
+			s.Status.State = native.StatePaused
+			s.ExpiresAt = &past
+		}, 502, "was not found"},
 		{"not created by this adapter", func(_ *fakeBackend, s *native.Sandbox) { s.Metadata = nil }, 502, "was not found"},
+		{"stopping", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StateStopping }, 503, "not ready"},
+		{"stopping without expiration", func(_ *fakeBackend, s *native.Sandbox) {
+			s.Status.State = native.StateStopping
+			s.ExpiresAt = nil
+		}, 503, "not ready"},
 		{"paused", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StatePaused }, 503, "not ready"},
 		{"failed", func(_ *fakeBackend, s *native.Sandbox) { s.Status.State = native.StateFailed }, 503, "not ready"},
 		{"no expiration", func(_ *fakeBackend, s *native.Sandbox) { s.ExpiresAt = nil }, 503, "not ready"},
@@ -251,6 +283,9 @@ func TestNativeStateDecidesAdmission(t *testing.T) {
 			requireStatus(t, w, tt.want)
 			if !strings.Contains(w.Body.String(), tt.message) {
 				t.Fatalf("body = %s", w.Body)
+			}
+			if strings.HasPrefix(tt.name, "expired") && b.endpointReadCount() != 0 {
+				t.Fatalf("endpoint reads for %s = %d, want 0", tt.name, b.endpointReadCount())
 			}
 			if err := h.Open(t.Context(), record(sandboxID)); err == nil {
 				t.Fatal("Open succeeded")
