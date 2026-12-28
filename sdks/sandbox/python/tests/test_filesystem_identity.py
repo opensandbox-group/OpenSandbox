@@ -180,12 +180,21 @@ def test_execd_generation_preserves_empty_response_fix_and_excludes_duplicate_ro
         "def parse(response):\n    if response.status_code == 200:\n        return response.json()\n",
         encoding="utf-8",
     )
+    isolated_operation = tmp_path / "api/isolated_execution/isolated_replace_content.py"
+    isolated_operation.parent.mkdir(parents=True)
+    isolated_operation.write_text(
+        "def parse(response):\n    if response.status_code == 200:\n        return response.json()\n",
+        encoding="utf-8",
+    )
     post_process(tmp_path)
     first_pass = operation.read_text(encoding="utf-8")
+    isolated_first_pass = isolated_operation.read_text(encoding="utf-8")
     assert "if not response.content:\n            return None" in first_pass
+    assert "if not response.content:\n            return None" in isolated_first_pass
     assert not duplicate_routes.exists()
     post_process(tmp_path)
     assert operation.read_text(encoding="utf-8") == first_pass
+    assert isolated_operation.read_text(encoding="utf-8") == isolated_first_pass
 
 
 @pytest.mark.parametrize("scoped", [False, True])

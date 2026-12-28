@@ -417,12 +417,15 @@ class BoundH2Server(_UpstreamRetirementH2Server):
                     command.event, layers.RequestHeaders
                 ):
                     request = command.event.request
+                    end_stream = bool(event.stream_ended)
+                    if end_stream:
+                        request._opensandbox_h2_end_stream = True
                     identity = RequestIdentity(
                         event.stream_id,
                         tuple(
                             (bytes(name), bytes(value)) for name, value in event.headers
                         ),
-                        bool(event.stream_ended),
+                        end_stream,
                         request,
                     )
                     self._pending[id(request)] = identity
@@ -913,6 +916,19 @@ class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
     def handle_h2_event(self, event):
         if self._handle_retired_stream_event(event):
             return False
+        if isinstance(event, h2.events.RequestReceived) and event.stream_ended:
+            generator = super().handle_h2_event(event)
+            reply = None
+            while True:
+                try:
+                    command = generator.send(reply)
+                except StopIteration as stopped:
+                    return stopped.value
+                if isinstance(command, ReceiveHttp) and isinstance(
+                    command.event, layers.RequestHeaders
+                ):
+                    command.event.request._opensandbox_h2_end_stream = True
+                reply = yield command
         return (yield from super().handle_h2_event(event))
 
     def _handle_event(self, event):
@@ -938,7 +954,10 @@ class UpstreamFailureH2Server(_UpstreamRetirementH2Server):
             if isinstance(event, events.ConnectionClosed) and event.connection is self.conn:
                 self.client_closed = True
                 self._retired_refused_streams.clear()
-            yield from super().handle_event(event)
+                if not self.upstream_failure_retired and self._handle_event != self.done:
+                    yield from self.close_connection("peer closed connection")
+            else:
+                yield from super().handle_event(event)
         finally:
             self._event_depth -= 1
         if (

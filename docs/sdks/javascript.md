@@ -155,6 +155,8 @@ while (true) {
 }
 ```
 
+Pass `cancelOnDisconnect: true` in `RunCommandOpts` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations & Volumes
@@ -171,9 +173,16 @@ await sandbox.files.deleteDirectories(["/tmp/demo"]);
 
 // Run file operations as a specific Linux UID/GID
 const userFiles = sandbox.filesWithIdentity(1001, 1001);
+
+// Watch a directory. Events start with init; after an overflow, rescan.
+// Iteration ends when the directory is removed or moved. A stream that is
+// cut off throws FILESYSTEM_WATCH_INTERRUPTED: rescan and watch again.
+for await (const event of sandbox.files.watch!("/workspace", { recursive: true })) {
+  console.log(event.type, event.path, event.newPath);
+}
 ```
 
-For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
+For binary data, pass `Uint8Array` to `writeFiles` and download with `readBytes`, `readBytesStream`, or `readBytesDetailed` (with `{ range: "bytes=0-1023" }`). For large files, pass a stream such as `fs.createReadStream(path)`. Don't set an encoding on it: text chunks are always written as UTF-8, so `"latin1"` or `"base64"` would change the file. To mount `host`, `pvc`, or `ossfs` storage at creation time, pass `volumes` to `Sandbox.create()`.
 
 ### Administration & Metrics (`SandboxManager`)
 

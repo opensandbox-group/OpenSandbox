@@ -19,12 +19,8 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"fmt"
 	"io"
 	"testing"
-	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
 type stubDriver struct {
@@ -94,9 +90,7 @@ func (c *stubConnector) Open(string) (driver.Conn, error) {
 
 func newStubDB(t *testing.T, d *stubDriver) *sql.DB {
 	t.Helper()
-	driverName := fmt.Sprintf("stub-%d", time.Now().UnixNano())
-	sql.Register(driverName, &stubConnector{d: d})
-	db, err := sql.Open(driverName, "")
-	require.NoError(t, err)
+	db := sql.OpenDB(&stubConnector{d: d})
+	t.Cleanup(func() { _ = db.Close() })
 	return db
 }

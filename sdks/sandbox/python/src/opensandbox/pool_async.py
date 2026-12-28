@@ -353,7 +353,7 @@ class SandboxPoolAsync:
                 # and burn another retry. Dispose the sandbox and surface the error.
                 try:
                     return await self._finish_acquire(
-                        sandbox, sandbox_timeout, operation_generation
+                        sandbox, sandbox_timeout, operation_generation, policy=policy
                     )
                 finally:
                     await self._schedule_kill_discarded_alive(
@@ -798,6 +798,14 @@ class SandboxPoolAsync:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if is_readiness_auth_error(exc):
+                    annotate_health_span(
+                        trace_span,  # type: ignore[arg-type]
+                        attempt_count=attempt_count,
+                        false_count=false_count,
+                        exception_count=exception_count + 1,
+                    )
+                    raise
                 exception_count += 1
                 last_error = exc
             remaining = deadline - asyncio.get_running_loop().time()
@@ -1239,11 +1247,11 @@ class SandboxPoolAsync:
         """
         if not sandbox_ids:
             return
+        coro = self._kill_discarded_alive(pool_name, sandbox_ids, source)
         try:
-            task = asyncio.create_task(
-                self._kill_discarded_alive(pool_name, sandbox_ids, source)
-            )
+            task = asyncio.create_task(coro)
         except RuntimeError as exc:
+            coro.close()
             # No running loop / loop is closed — fall back to inline cleanup so the work is
             # not silently dropped (better to slow the caller than to drop it, matching the
             # sync pool's contract).

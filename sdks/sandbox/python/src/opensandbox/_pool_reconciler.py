@@ -109,7 +109,7 @@ def _run_primary_replenish_once(
     for sandbox_id in discarded_alive:
         # Reaped near-expiry but server-side TTL has not yet elapsed; kill so the live
         # sandbox does not linger past its pool membership and consume quota.
-        on_discard_sandbox(sandbox_id)
+        _discard(on_discard_sandbox, sandbox_id)
     counters = state_store.snapshot_counters(pool_name)
     excess = max(0, counters.idle_count - config.max_idle)
     to_remove = min(excess, int(config.warmup_concurrency or 1))

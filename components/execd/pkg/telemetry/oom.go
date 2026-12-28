@@ -259,17 +259,17 @@ func formatEventsDelta(prev, cur oomSample) string {
 // Metric attributes stay low-cardinality (level only); process attribution
 // lives in the log because pids churn and comms are user-controlled.
 func emitOOMKill(ctx context.Context, b *binding.RuntimeBinding, src oomEventSource, context string, delta oomDelta, exited []oomExited, bootTime, now int64) {
-	if oomKills != nil && delta.total > 0 {
+	if m := active.Load(); m != nil && delta.total > 0 {
 		attrs := sharedAttrsForBinding(b)
 		if delta.haveLocal {
 			if delta.local > 0 {
-				oomKills.Add(ctx, delta.local, metric.WithAttributes(oomLevelAttrs(attrs, "local")...))
+				m.oomKills.Add(ctx, delta.local, metric.WithAttributes(oomLevelAttrs(attrs, "local")...))
 			}
 			if delta.descendant > 0 {
-				oomKills.Add(ctx, delta.descendant, metric.WithAttributes(oomLevelAttrs(attrs, "descendant")...))
+				m.oomKills.Add(ctx, delta.descendant, metric.WithAttributes(oomLevelAttrs(attrs, "descendant")...))
 			}
 		} else {
-			oomKills.Add(ctx, delta.total, metric.WithAttributes(attrs...))
+			m.oomKills.Add(ctx, delta.total, metric.WithAttributes(attrs...))
 		}
 	}
 

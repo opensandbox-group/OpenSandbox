@@ -63,21 +63,25 @@ class SnapshotRepository(Protocol):
         """
         Persist a new snapshot record.
         """
+        ...
 
     def get(self, snapshot_id: str) -> SnapshotRecord | None:
         """
         Fetch a snapshot record by id.
         """
+        ...
 
     def list(self, query: SnapshotListQuery) -> SnapshotListResult:
         """
         List snapshot records with optional filtering and pagination.
         """
+        ...
 
     def update(self, record: SnapshotRecord) -> SnapshotRecord:
         """
         Replace the persisted contents of an existing snapshot record.
         """
+        ...
 
     def update_if_state(
         self,
@@ -90,16 +94,19 @@ class SnapshotRepository(Protocol):
         Replace a snapshot record only if its current state (and optional reason)
         matches the expected values.
         """
+        ...
 
     def delete(self, snapshot_id: str) -> None:
         """
         Delete a snapshot record by id.
         """
+        ...
 
     def close(self) -> None:
         """
         Release resources owned by the repository.
         """
+        ...
 
 
 __all__ = [

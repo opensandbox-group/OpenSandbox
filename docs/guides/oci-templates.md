@@ -11,6 +11,8 @@ Golden Image templates pre-bake an OCI container image into a boot-ready **Fast 
 
 Pass a repository-only `oci://` URI (without `:tag` or `@sha256:...`) to `publish` with `format: "overlaybd"` (the default format). Template builds are asynchronous: wait until `status.phase` reaches `Succeeded` before creating sandboxes from the template ID.
 
+Before using template or Full/RootfsOnly snapshot creation, upgrade the pool's runtime-init handler support and ensure the guest supports `/internal/init`; configure the handler on `sandbox.data-plane-ready` to read the payload from stdin. Every such create binds the new sandbox ID, even without env or signing. This increment does not change `manifests/third-party/fast-sandbox.commit` or deployment configuration: current deployments must prepare these prerequisites themselves rather than assuming the existing pin supplies them.
+
 ::: code-group
 
 ```bash [CLI (osb)]
@@ -137,3 +139,28 @@ kubectl -n <template-namespace> create secret docker-registry sandbox-registry-c
 [kubernetes]
 template_oci_publish_secret = "sandbox-registry-credentials"
 ```
+### Per-create environment variables
+
+The Python (async/sync), JavaScript/TypeScript, Go, Kotlin, and C# SDK template-create APIs accept optional environment variables for new commands and sessions:
+
+```python
+from datetime import timedelta
+from opensandbox import Sandbox
+
+sandbox = await Sandbox.create_from_template(
+    "<template-id>",
+    timeout=timedelta(minutes=30),
+    env={"APP_ENV": "production"},
+    extensions={"bootstrap.execd.runtime-init": "enable"},
+)
+```
+
+Near-end `runtime-init` is opt-in via `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable). It is required when passing `env` to a template or snapshot create or when restoring an authenticated fast-sandbox snapshot; without it, unauthenticated template creates and legacy snapshots skip `runtime-init` and pool capability checks. When enabled, the selected pool must declare a `runtime-init` handler on `sandbox.data-plane-ready` and the template guest must support `/internal/init`. The binding always follows egress, uses `entrypointPolicy: "keep"` and `preserveRuntimeState: false`, and sends `envs: request.env or {}`. Missing or unknown pool capability, including after a pool-read RBAC `403`, returns HTTP 400. The SDK forwards the server error rather than checking pool capabilities itself.
+
+With `[execd].auth_signing_key_file` configured on the server, every template or snapshot create mints and binds a distinct execd token, including creates without env; without signing, the binding omits token fields. The endpoint response for port 44772 includes `X-EXECD-ACCESS-TOKEN` for SDK authentication when signing is configured; pause/resume retains the same token without reinitialization. Keep old signing keys until all sandboxes using them have terminated. Server proxy access to execd is not supported with this configuration.
+
+New Full and RootfsOnly snapshots record the source's declared runtime env and authentication requirement. Creating a sandbox from either snapshot always binds the new sandbox ID after egress, inherits the recorded runtime env with caller-supplied overrides, and uses `keep` / `preserveRuntimeState: true` without an additional entrypoint launch. RootfsOnly cold-boots its captured startup configuration; overrides apply only to new execd commands/sessions. The default pool must support runtime-init regardless of env or signing; missing or unknown capability (including RBAC `403`) returns HTTP 400, with no legacy bypass. Source sandbox deletion does not prevent restore. Captured runtime env `{}` is known-empty and allows identity-only initialization without overrides or signing. Older snapshots with absent/`None` runtime env are always rejected with HTTP 400: capture a new snapshot first, because runtime-init replaces runtime env and must not silently clear unknown values. Restoring an authenticated source without server signing configuration returns HTTP 503 rather than disabling authentication.
+
+Keep the guest's `EXECD_INIT_AUTH=false` for the current near-end handler: ordinary execd APIs are token-protected after binding, but authenticated initialization retries and interrupted-init recovery are separate follow-up work. Do not bake a shared access token into the template, and keep `/internal/init` blocked at external ingress.
+
+The prewarmed entrypoint is not restarted, and existing processes and restored old sessions retain their original environment and identity. The supplied values and `OPENSANDBOX_ID` derived from the new sandbox binding apply only to new standard `/command` and bash/PTY `/session` invocations started by execd (not `bwrap` isolated sessions, which read from the execd process environment via `os.Environ()` / `os.LookupEnv`). Template initialization resets old sessions; snapshot initialization preserves them. Ordinary image creation and pause/resume are unchanged. Null values, `=` in keys, NUL characters in keys or values, reserved execd variable names, invalid keys, and runtime-init payloads exceeding 64 KiB are rejected by the server. See [template runtime initialization](/architecture/fast-sandbox/templates) for the runtime contract.

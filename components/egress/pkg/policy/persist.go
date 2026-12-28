@@ -20,6 +20,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
@@ -37,7 +38,7 @@ const (
 )
 
 func loadPolicyFromEnvVar(envName string) (*NetworkPolicy, error) {
-	raw := os.Getenv(envName)
+	raw := config.EnvRaw(envName)
 	if raw == "" {
 		return DefaultDenyPolicy(), nil
 	}
@@ -49,7 +50,7 @@ func loadPolicyFromEnvWithSource(envName string) (*NetworkPolicy, PolicyInitialS
 	if err != nil {
 		return nil, "", err
 	}
-	raw := strings.TrimSpace(os.Getenv(envName))
+	raw := config.EnvGet(envName)
 	if raw == "" {
 		return p, PolicyFromDefault, nil
 	}

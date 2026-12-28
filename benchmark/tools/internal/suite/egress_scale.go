@@ -16,7 +16,6 @@ package suite
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -79,20 +78,20 @@ type EgressPhaseLoad struct {
 
 // EgressMarginalProbeSummary records +1 sandbox create/delete behavior on top of N live sandboxes.
 type EgressMarginalProbeSummary struct {
-	BaseSandboxes        int                 `json:"base_sandboxes"`
-	ProbesAttempted      int                 `json:"probes_attempted"`
-	ProbesSucceeded      int                 `json:"probes_succeeded"`
-	ProbesFailed         int                 `json:"probes_failed"`
-	APIAck               *report.LatencyDist `json:"api_ack,omitempty"`
-	EndpointResolve      *report.LatencyDist `json:"endpoint_resolve,omitempty"`
-	FirstPing            *report.LatencyDist `json:"first_ping,omitempty"`
-	Delete               *report.LatencyDist `json:"delete,omitempty"`
-	EgressOnRegTotal     *report.LatencyDist `json:"egress_on_registered_total,omitempty"`
-	EgressDenyFirst      *report.LatencyDist `json:"egress_deny_first,omitempty"`
-	EgressDNSRedirect    *report.LatencyDist `json:"egress_dns_redirect,omitempty"`
-	EgressMitm           *report.LatencyDist `json:"egress_mitm,omitempty"`
-	EgressLogMatched     int                 `json:"egress_log_matched,omitempty"`
-	Load                 *EgressPhaseLoad    `json:"load,omitempty"`
+	BaseSandboxes     int                 `json:"base_sandboxes"`
+	ProbesAttempted   int                 `json:"probes_attempted"`
+	ProbesSucceeded   int                 `json:"probes_succeeded"`
+	ProbesFailed      int                 `json:"probes_failed"`
+	APIAck            *report.LatencyDist `json:"api_ack,omitempty"`
+	EndpointResolve   *report.LatencyDist `json:"endpoint_resolve,omitempty"`
+	FirstPing         *report.LatencyDist `json:"first_ping,omitempty"`
+	Delete            *report.LatencyDist `json:"delete,omitempty"`
+	EgressOnRegTotal  *report.LatencyDist `json:"egress_on_registered_total,omitempty"`
+	EgressDenyFirst   *report.LatencyDist `json:"egress_deny_first,omitempty"`
+	EgressDNSRedirect *report.LatencyDist `json:"egress_dns_redirect,omitempty"`
+	EgressMitm        *report.LatencyDist `json:"egress_mitm,omitempty"`
+	EgressLogMatched  int                 `json:"egress_log_matched,omitempty"`
+	Load              *EgressPhaseLoad    `json:"load,omitempty"`
 }
 
 // EgressDataplaneProbeSample records end-to-end dataplane enforcement observation for one probe sandbox.
@@ -286,7 +285,7 @@ func (e *egressEchoServer) handleEcho(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Connection", "close")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	_, _ = w.Write([]byte(`{"ok":true}`))
 }
 
 func (e *egressEchoServer) snapshotWaveTrack(wave, sbx string) (firstHit, lastHit time.Time, total int) {
@@ -793,18 +792,18 @@ func (s *EgressScaleSuite) Run(ctx context.Context, rc RunContext) (*report.Suit
 	}
 
 	extra := map[string]any{
-		"tiers":                     stepResults,
-		"peak_active_sandboxes":     peakActive,
-		"early_stopped":             earlyStopped,
-		"target_node":               targetPod.NodeName,
-		"target_fastlet_pod":        targetPod.PodName,
-		"isolated_nodes":            isolatedNodes,
-		"dataplane_echo_enabled":    dataplaneEchoEnabled,
-		"policy_target_host":        policyTargetHost,
-		"marginal_probe_count":      spec.MarginalProbeCount,
-		"enforcement_probe_count":   spec.EnforcementProbeCount,
-		"batch_create_concurrency":  spec.BatchCreateConcurrency,
-		"update_wave_concurrency":   spec.UpdateWaveConcurrency,
+		"tiers":                    stepResults,
+		"peak_active_sandboxes":    peakActive,
+		"early_stopped":            earlyStopped,
+		"target_node":              targetPod.NodeName,
+		"target_fastlet_pod":       targetPod.PodName,
+		"isolated_nodes":           isolatedNodes,
+		"dataplane_echo_enabled":   dataplaneEchoEnabled,
+		"policy_target_host":       policyTargetHost,
+		"marginal_probe_count":     spec.MarginalProbeCount,
+		"enforcement_probe_count":  spec.EnforcementProbeCount,
+		"batch_create_concurrency": spec.BatchCreateConcurrency,
+		"update_wave_concurrency":  spec.UpdateWaveConcurrency,
 	}
 	if stopReason != "" {
 		extra["stop_reason"] = stopReason

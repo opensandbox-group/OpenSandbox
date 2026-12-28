@@ -54,7 +54,7 @@ from app.main import app  # noqa: E402
 
 
 def _token() -> str:
-    return encode_session(get_settings(), tenant_session("acme", "ns-acme"))
+    return encode_session(get_settings(), tenant_session(get_settings(), "acme", "ns-acme", "key-one"))
 
 
 class SessionCookieTests(unittest.TestCase):
@@ -263,7 +263,7 @@ kind: ConfigMap
 
 
 def _admin_cookie() -> str:
-    return encode_session(get_settings(), admin_session())
+    return encode_session(get_settings(), admin_session(get_settings(), "test-admin-token"))
 
 
 class AdminReviewTests(unittest.TestCase):

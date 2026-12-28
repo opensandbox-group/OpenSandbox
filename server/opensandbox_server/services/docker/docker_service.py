@@ -23,7 +23,7 @@ import time
 from _thread import LockType
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from threading import Lock, Thread, Timer
+from threading import TIMEOUT_MAX, Lock, Thread, Timer
 from typing import Any, Dict, Optional
 from weakref import WeakValueDictionary
 
@@ -59,6 +59,10 @@ from opensandbox_server.services.docker.runtime import (
     DockerRuntimeMixin,
 )
 from opensandbox_server.services.docker.volumes import DockerVolumesMixin
+from opensandbox_server.services.lifecycle_history import (
+    load_sandbox_for_history_delete,
+    record_lifecycle_history_expired,
+)
 from opensandbox_server.services.docker.networking import (
     EGRESS_SIDECAR_LABEL,
     HOST_NETWORK_MODE,
@@ -109,6 +113,8 @@ from opensandbox_server.services.endpoint_auth import (
     generate_egress_token,
 )
 from opensandbox_server.services.helpers import (
+    _is_truthy,
+    await_shielded,
     build_list_sandboxes_response,
     is_egress_forward_mode,
     matches_filter,
@@ -148,9 +154,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self.network_mode = (self.app_config.docker.network_mode or HOST_NETWORK_MODE).lower()
         self._execd_archive_cache: Dict[str, bytes] = {}
         self._bootstrap_script_cache: Dict[str, bytes] = {}
-        self._bwrap_archive_cache: Dict[str, bytes] = {}
-        self._session_gate_archive_cache: Dict[str, bytes] = {}
-        self._launcher_archive_cache: Dict[str, bytes] = {}
+        self._bwrap_archive_cache: Dict[str, Optional[bytes]] = {}
+        self._session_gate_archive_cache: Dict[str, Optional[bytes]] = {}
+        self._launcher_archive_cache: Dict[str, Optional[bytes]] = {}
         self._windows_profile_cache: Dict[str, bytes] = {}
         self._daemon_platform: Optional[PlatformSpec] = None
         self._metadata_store = DockerMetadataStore()
@@ -193,19 +199,41 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             )
         self._expiration_lock = Lock()
+        self._closed = False
         self._lifecycle_locks_guard = Lock()
         self._lifecycle_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
         self._execd_archive_lock = Lock()
         self._sandbox_expirations: Dict[str, datetime] = {}
         self._expiration_timers: Dict[str, Timer] = {}
+        # OSSFS references owned by a pending expiration retry whose lookup failed.
+        self._expiration_fallback_mount_keys: Dict[str, list[str]] = {}
         self._ossfs_mount_lock = Lock()
         self._ossfs_mount_ref_counts: Dict[str, int] = {}
+        self._ossfs_mount_fingerprints: Dict[str, str] = {}
         self._ossfs_path_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
         self._jwks_invalidator: Optional[Any] = None
-        self._restore_existing_sandboxes()
+        try:
+            self.resolver = SecureRuntimeResolver(self.app_config)
+            self.docker_runtime = self.resolver.get_docker_runtime()
+            self._restore_existing_sandboxes()
+        except BaseException:
+            self.close()
+            raise
 
-        self.resolver = SecureRuntimeResolver(self.app_config)
-        self.docker_runtime = self.resolver.get_docker_runtime()
+    def close(self) -> None:
+        with self._expiration_lock:
+            self._closed = True
+            timers = list(self._expiration_timers.values())
+            self._expiration_timers.clear()
+            self._sandbox_expirations.clear()
+        for timer in timers:
+            timer.cancel()
+        close_fn = getattr(self.docker_client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"Failed to close Docker client: {exc}")
 
     def _resolve_api_timeout(self) -> int:
         """Docker API timeout in seconds: [docker].api_timeout if set, else default 180."""
@@ -310,26 +338,57 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         expires_at: datetime,
         *,
         update_expiration: bool = True,
+        persist: bool = False,
         **expire_kwargs,
     ) -> None:
-        # Delay might already be negative if the timer should fire immediately
-        delay = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
-        timer = Timer(
-            delay,
-            self._expire_sandbox,
-            args=(sandbox_id,),
-            kwargs=expire_kwargs or None,
-        )
-        timer.daemon = True
+        """Replace a timer while the caller holds this sandbox's lifecycle lock."""
         with self._expiration_lock:
-            # Replace existing timer (if any) so renew operations take effect immediately
+            if self._closed:
+                return
+        delay = max(0.0, (expires_at - datetime.now(timezone.utc)).total_seconds())
+        interval = min(delay, TIMEOUT_MAX)
+
+        def expire_if_current() -> None:
+            # cancel() cannot stop a callback already waiting for the lifecycle lock.
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                with self._expiration_lock:
+                    if self._closed or self._expiration_timers.get(sandbox_id) is not timer:
+                        return
+                    # Ownership of cached references moves to this callback.
+                    self._expiration_fallback_mount_keys.pop(sandbox_id, None)
+                # A capped wait can end before expiry even when Docker is unavailable.
+                if interval < delay and expires_at > datetime.now(timezone.utc):
+                    self._schedule_expiration(
+                        sandbox_id, expires_at, update_expiration=False, **expire_kwargs
+                    )
+                    return
+                self._expire_sandbox_locked(sandbox_id, **expire_kwargs)
+
+        timer = Timer(interval, expire_if_current)
+        timer.daemon = True
+        timer.start()
+        if persist:
+            try:
+                self._metadata_store.set_expiration(sandbox_id, expires_at)
+            except BaseException:
+                timer.cancel()
+                raise
+
+        with self._expiration_lock:
+            if self._closed:
+                timer.cancel()
+                return
             existing = self._expiration_timers.pop(sandbox_id, None)
             if existing:
                 existing.cancel()
             if update_expiration:
                 self._sandbox_expirations[sandbox_id] = expires_at
             self._expiration_timers[sandbox_id] = timer
-        timer.start()
+            fallback_mount_keys = expire_kwargs.get("fallback_mount_keys")
+            if fallback_mount_keys:
+                self._expiration_fallback_mount_keys[sandbox_id] = list(fallback_mount_keys)
+            else:
+                self._expiration_fallback_mount_keys.pop(sandbox_id, None)
 
     def _remove_expiration_tracking(self, sandbox_id: str) -> None:
         with self._expiration_lock:
@@ -379,6 +438,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
                 self._cleanup_egress_sidecar(sandbox_id)
+                if self._jwks_invalidator is not None:
+                    self._jwks_invalidator(sandbox_id)
                 self._remove_expiration_tracking(sandbox_id)
                 self._cleanup_windows_oem_volume(sandbox_id, None)
                 if fallback_mount_keys:
@@ -424,6 +485,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             mount_keys = []
 
+        final_sandbox = load_sandbox_for_history_delete(
+            lambda: self._container_to_sandbox(container, sandbox_id)
+        )
         try:
             state = container.attrs.get("State", {})
             if state.get("Running", False):
@@ -457,17 +521,28 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         self._metadata_store.delete(sandbox_id)
+        record_lifecycle_history_expired(sandbox_id, final_sandbox)
 
     def _restore_existing_sandboxes(self) -> None:
-        """On startup, rebuild expiration timers for containers already running.
+        """Rebuild expiration timers and mount references from Docker list labels.
 
-        ``ignore_removed=True`` skips containers removed between the list
-        summary and the per-container inspect (same race as ``list_sandboxes``).
-        Any other Docker error is re-raised so startup fails instead of
-        serving with no expiration timers for existing sandboxes.
+        Sparse listing avoids inspecting every container on the daemon. Expiry
+        and orphan cleanup still look up the sandbox before removing resources.
+        A failed list must abort startup rather than leave sandboxes without timers.
         """
         try:
-            containers = self.docker_client.containers.list(all=True, ignore_removed=True)
+            containers = self.docker_client.containers.list(all=True, sparse=True)
+            # Recheck mount owners in one batch. A container removed after the
+            # first list would otherwise leave a reference no one can release.
+            mount_owners: set[str] = set()
+            if any((c.attrs.get("Labels") or {}).get(SANDBOX_OSSFS_MOUNTS_LABEL) for c in containers):
+                mount_owners = {
+                    c.id
+                    for c in self.docker_client.containers.list(
+                        all=True, sparse=True, filters={"label": SANDBOX_OSSFS_MOUNTS_LABEL}
+                    )
+                    if c.id is not None
+                }
         except DockerException as exc:
             logger.error(f"Failed to restore existing sandboxes: {exc}")
             raise
@@ -475,6 +550,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         restored = 0
         seen_sidecars: set[str] = set()
         restored_mount_refs: dict[str, int] = {}
+        timers: list[tuple[str, datetime]] = []
         expired_entries: list[tuple[str, list[str]]] = []
         now = datetime.now(timezone.utc)
 
@@ -492,11 +568,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         restored_mount_refs[key] = restored_mount_refs.get(key, 0) + 1
             return keys
 
-        # Pass 1: collect ref counts for ALL sandbox containers (alive + expired)
-        # and schedule timers for alive ones.  Expired sandboxes are deferred to
-        # pass 2 so that ref counts are fully populated before any release.
+        # Collect all references before even a short-lived timer can release one.
         for container in containers:
-            labels = container.attrs.get("Config", {}).get("Labels") or {}
+            labels = container.attrs.get("Labels") or {}
             sidecar_for = labels.get(EGRESS_SIDECAR_LABEL)
             if sidecar_for:
                 seen_sidecars.add(sidecar_for)
@@ -504,6 +578,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
 
             sandbox_id = labels.get(SANDBOX_ID_LABEL)
             if not sandbox_id:
+                continue
+            if labels.get(SANDBOX_OSSFS_MOUNTS_LABEL) and container.id not in mount_owners:
                 continue
 
             mount_keys = _parse_and_accumulate_mount_refs(labels)
@@ -524,13 +600,17 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 expired_entries.append((sandbox_id, mount_keys))
                 continue
 
-            self._schedule_expiration(sandbox_id, expires_at)
+            timers.append((sandbox_id, expires_at))
             restored += 1
 
         # Populate ref counts before expiring anything so _release_ossfs_mount
         # can properly decrement and unmount.
         with self._ossfs_mount_lock:
             self._ossfs_mount_ref_counts = restored_mount_refs
+
+        for sandbox_id, expires_at in timers:
+            with self._sandbox_lifecycle_lock(sandbox_id):
+                self._schedule_expiration(sandbox_id, expires_at)
 
         # Pass 2: expire deferred sandboxes (ref counts are now available).
         # Cached mount keys are passed as fallback so that mounts are still
@@ -575,9 +655,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             entrypoint = [entrypoint]
         # The image reference the container was created with. Do not look the
         # image up via container.image: it may have been removed since.
-        image_uri = container.attrs.get("Config", {}).get("Image")
+        image_uri = container.attrs.get("Config", {}).get("Image") or ""
         snapshot_id = labels.get(SANDBOX_SNAPSHOT_ID_LABEL) or None
-        image_spec = None if snapshot_id else ImageSpec(uri=image_uri)
+        image_spec = None if (snapshot_id or not image_uri) else ImageSpec(uri=image_uri)
 
         created_at = parse_timestamp(
             labels.get(SANDBOX_CREATED_AT_LABEL) or container.attrs.get("Created")
@@ -601,14 +681,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return Sandbox(
             id=resolved_id,
             image=image_spec,
-            snapshotId=snapshot_id,
+            snapshot_id=snapshot_id,
             platform=platform_spec,
             status=status_info,
             metadata=metadata,
             extensions=extract_extensions_from_mapping(labels),
             entrypoint=entrypoint,
-            expiresAt=expires_at,
-            createdAt=created_at,
+            expires_at=expires_at,
+            created_at=created_at,
         )
 
     def _prepare_creation_context(
@@ -623,26 +703,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         return sandbox_id, created_at, expires_at
 
     async def create_sandbox(self, request: CreateSandboxRequest) -> CreateSandboxResponse:
-        if request.lifecycle is not None:
-            # renewalPolicy (OSEP-0009) is control-plane state, persisted as a
-            # label; hooks and idlePolicy stay unsupported on docker.
-            unsupported: list[str] = []
-            if request.lifecycle.has_hooks:
-                unsupported.append("lifecycle.preStart/periodic hooks")
-            if request.lifecycle.idle_policy is not None:
-                unsupported.append("lifecycle.idlePolicy")
-            if unsupported:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_PARAMETER,
-                        "message": (
-                            f"{', '.join(unsupported)} not supported by the Docker "
-                            "provider; only lifecycle.renewalPolicy (OSEP-0009) is "
-                            "accepted on the lifecycle object."
-                        ),
-                    },
-                )
+        if request.lifecycle is not None and request.lifecycle.idle_policy is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": "lifecycle.idlePolicy is not supported by the Docker provider.",
+                },
+            )
         if (request.extensions or {}).get("poolRef", "").strip():
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -655,6 +723,21 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         ensure_entrypoint(request.entrypoint or [])
         ensure_metadata_labels(request.metadata)
         ensure_platform_valid(request.platform)
+        if (
+            request.lifecycle is not None
+            and request.lifecycle.has_hooks
+            and is_windows_platform(request.platform)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        "Windows sandbox profile does not support lifecycle.preStart "
+                        "or lifecycle.periodic hooks."
+                    ),
+                },
+            )
         ensure_timeout_within_limit(
             request.timeout,
             self.app_config.server.max_sandbox_timeout_seconds,
@@ -680,22 +763,47 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         sandbox_id, created_at, expires_at = self._prepare_creation_context(request)
         loop = asyncio.get_running_loop()
         future: asyncio.Future[CreateSandboxResponse] = loop.create_future()
+        settled: asyncio.Future[None] = loop.create_future()
+        state_lock = Lock()
+        cancelled = False
+        provisioned = False
+
+        def _rollback_cancelled() -> None:
+            try:
+                self.delete_sandbox(sandbox_id)
+            except HTTPException as exc:
+                if exc.status_code != 404:
+                    logger.warning(f"sandbox={sandbox_id} | failed to roll back cancelled create: {exc.detail}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"sandbox={sandbox_id} | failed to roll back cancelled create: {exc}")
 
         def _run() -> None:
+            nonlocal provisioned
             auto_created_volumes: list[str] = []
+            should_rollback = False
             try:
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(
-                    request, sandbox_id
-                )
-                result = self._provision_sandbox(
-                    sandbox_id, request, created_at, expires_at, resource_limits,
-                    pvc_inspect_cache, auto_created_volumes,
-                    sandbox_env=sandbox_env, egress_env=egress_env,
-                )
-                loop.call_soon_threadsafe(future.set_result, result)
+                auto_created_volumes = self._validate_volumes(request, sandbox_id)
+                # The sandbox is visible to GET and list as soon as its
+                # container exists. Hold its lifecycle lock until provisioning
+                # ends, so a delete, renew or pause sent meanwhile runs after
+                # create instead of racing its remaining steps.
+                with self._sandbox_lifecycle_lock(sandbox_id):
+                    result = self._provision_sandbox(
+                        sandbox_id, request, created_at, expires_at, resource_limits,
+                        auto_created_volumes,
+                        sandbox_env=sandbox_env, egress_env=egress_env,
+                    )
+                with state_lock:
+                    if cancelled:
+                        should_rollback = True
+                    else:
+                        provisioned = True
+                        loop.call_soon_threadsafe(
+                            lambda: future.set_result(result) if not future.done() else None
+                        )
             except BaseException as exc:
                 # _provision_sandbox only removes these when it fails inside its
                 # main try block. Earlier failures (the image pull, request
@@ -710,13 +818,32 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                         f"after create failure: {cleanup_exc}"
                     )
                 try:
-                    loop.call_soon_threadsafe(future.set_exception, exc)
+                    loop.call_soon_threadsafe(
+                        lambda e=exc: future.set_exception(e) if not future.done() else None
+                    )
+                except RuntimeError:
+                    pass
+            finally:
+                if should_rollback:
+                    _rollback_cancelled()
+                try:
+                    loop.call_soon_threadsafe(
+                        lambda: settled.set_result(None) if not settled.done() else None
+                    )
                 except RuntimeError:
                     pass
 
         Thread(target=_run, daemon=True).start()
         try:
             return await future
+        except asyncio.CancelledError:
+            with state_lock:
+                cancelled = True
+                already_provisioned = provisioned
+            await await_shielded(settled)
+            if already_provisioned:
+                await await_shielded(loop.run_in_executor(None, _rollback_cancelled))
+            raise
         except ValueError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -747,11 +874,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         created_at: datetime,
         expires_at: Optional[datetime],
         resource_limits: tuple[Optional[int], Optional[int], Optional[int], Optional[int]],
-        pvc_inspect_cache: Optional[dict[str, dict]] = None,
         auto_created_volumes: Optional[list[str]] = None,
         sandbox_env: Optional[Dict[str, Optional[str]]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
     ) -> CreateSandboxResponse:
+        """Provision a sandbox container, runtime, and initial expiration timer.
+
+        Precondition: the caller must hold ``self._sandbox_lifecycle_lock(sandbox_id)``.
+        The lock is non-reentrant, so this method and its helpers must not acquire it again.
+        """
         if sandbox_env is None and egress_env is None:
             sandbox_env, egress_env = split_egress_env(request.env)
         patched_request = request.model_copy(update={"env": sandbox_env or None})
@@ -770,7 +901,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             request.credential_proxy and request.credential_proxy.enabled
         )
 
-        if credential_proxy_enabled and egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE):
+        if credential_proxy_enabled and _is_truthy(
+            (egress_env or {}).get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE)
+        ):
             raise ValueError(
                 f"'{OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE}' cannot be set when credential proxy is enabled"
             )
@@ -793,6 +926,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         attach_egress = bool(request.network_policy) or forward_mode
         if self.app_config.egress is not None and self.app_config.egress.scan_detection.mode != "off" and not attach_egress:
             raise ValueError("sidecar scan detection requires networkPolicy outside forward mode")
+        if (
+            scan_quarantine
+            and attach_egress
+            and (request.extensions or {}).get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
+        ):
+            raise ValueError(
+                "quarantine requires non-privileged workloads without NET_ADMIN, NET_RAW or SYS_ADMIN"
+            )
 
         if egress_env and not attach_egress:
             dropped_keys = sorted(egress_env.keys())
@@ -829,9 +970,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             effective_gpu_count = None if requested_windows_profile else gpu_count
             effective_disk_quota = None if requested_windows_profile else disk_quota
 
-            # pvc_inspect_cache carries Docker volume inspect data from the
-            # validation phase, avoiding a redundant API call.
-            volume_binds = self._build_volume_binds(request.volumes, pvc_inspect_cache)
+            volume_binds = self._build_volume_binds(request.volumes)
+            volume_mounts = self._build_volume_mounts(request.volumes)
 
             host_config_kwargs: Dict[str, Any]
             exposed_ports: Optional[list[str]] = ["44772", "8080"]
@@ -963,6 +1103,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             all_binds = list(self.app_config.docker.sandbox_binds or []) + (volume_binds or [])
             if all_binds:
                 host_config_kwargs["binds"] = all_binds
+            if volume_mounts:
+                host_config_kwargs["mounts"] = volume_mounts
             if requested_windows_profile:
                 host_config_kwargs = apply_windows_runtime_host_config_defaults(
                     host_config_kwargs,
@@ -1002,13 +1144,16 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if scan_quarantine and attach_egress:
                 validate_scan_docker_host_config(host_config_kwargs)
 
+            entrypoint = request.entrypoint or []
+            created_container: Any = None
             if self.network_mode != HOST_NETWORK_MODE and not attach_egress:
+                assert exposed_ports is not None
                 for attempt in range(MAX_PORT_PUBLISH_ATTEMPTS):
                     try:
                         created_container = self._create_and_start_container(
                             sandbox_id,
                             image_uri,
-                            request.entrypoint,
+                            entrypoint,
                             labels,
                             environment,
                             host_config_kwargs,
@@ -1049,7 +1194,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 created_container = self._create_and_start_container(
                     sandbox_id,
                     image_uri,
-                    request.entrypoint,
+                    entrypoint,
                     labels,
                     environment,
                     host_config_kwargs,
@@ -1067,6 +1212,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     )
                 if self._jwks_invalidator is not None:
                     self._jwks_invalidator(sandbox_id)
+            if requested_windows_profile:
+                self._cleanup_windows_oem_volume(sandbox_id, None)
             self._release_ossfs_mounts(ossfs_mount_keys)
             self._cleanup_managed_volumes(sandbox_id, auto_created_volumes or [])
             raise
@@ -1074,27 +1221,38 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if reserved_port_bindings:
                 release_port_bindings(reserved_port_bindings)
 
-        status_info = SandboxStatus(
-            state="Running",
-            reason="CONTAINER_RUNNING",
-            message="Sandbox container started successfully.",
-            last_transition_at=created_at,
-        )
+        try:
+            status_info = SandboxStatus(
+                state="Running",
+                reason="CONTAINER_RUNNING",
+                message="Sandbox container started successfully.",
+                last_transition_at=created_at,
+            )
 
-        if expires_at is not None:
-            self._schedule_expiration(sandbox_id, expires_at)
+            if expires_at is not None:
+                self._schedule_expiration(sandbox_id, expires_at)
 
-        effective_platform = self._resolve_platform_for_container(created_container, labels)
-        return CreateSandboxResponse(
-            id=sandbox_id,
-            status=status_info,
-            metadata=request.metadata,
-            extensions=extract_extensions_from_mapping(labels),
-            platform=effective_platform or request.platform,
-            expiresAt=expires_at,
-            createdAt=created_at,
-            entrypoint=request.entrypoint,
-        )
+            effective_platform = self._resolve_platform_for_container(created_container, labels)
+            return CreateSandboxResponse(
+                id=sandbox_id,
+                status=status_info,
+                metadata=request.metadata,
+                extensions=extract_extensions_from_mapping(labels),
+                platform=effective_platform or request.platform,
+                expires_at=expires_at,
+                created_at=created_at,
+                entrypoint=entrypoint,
+            )
+        except Exception:
+            # The worker still holds the lifecycle lock. The client has no sandbox ID yet.
+            try:
+                self._delete_sandbox_locked(sandbox_id)
+            except Exception as cleanup_exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to roll back create "
+                    f"after container startup: {cleanup_exc}"
+                )
+            raise
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         """List sandboxes with optional filtering and pagination.
@@ -1149,7 +1307,10 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if matches_filter(sandbox_obj, request.filter):
                 sandboxes_by_id[sandbox_id] = sandbox_obj
 
-        return build_list_sandboxes_response(list(sandboxes_by_id.values()), request)
+        return build_list_sandboxes_response(
+            list(sandboxes_by_id.values()),
+            request.model_copy(update={"filter": None}),
+        )
 
     def get_sandbox(self, sandbox_id: str) -> Sandbox:
         container = self._get_container_by_sandbox_id(sandbox_id)
@@ -1160,8 +1321,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
     ) -> None:
         """Map known main-container races using the sequential error envelope."""
         if isinstance(exc, DockerNotFound):
-            if operation == "delete":
-                self._cleanup_egress_sidecar(sandbox_id)
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={
@@ -1226,6 +1385,39 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         with self._sandbox_lifecycle_lock(sandbox_id):
             self._delete_sandbox_locked(sandbox_id)
 
+    def _cleanup_deleted_sandbox_resources(
+        self,
+        sandbox_id: str,
+        *,
+        labels: Optional[Dict[str, str]] = None,
+        mount_keys: Optional[list[str]] = None,
+        managed_volumes: Optional[list[str]] = None,
+    ) -> None:
+        """Release sandbox resources after its container is gone.
+
+        ``mount_keys=None`` means the container was not found, so only OSSFS
+        references cached by a pending expiration retry are released; that
+        retry is cancelled here and would otherwise never release them.
+        """
+        with self._expiration_lock:
+            fallback_mount_keys = self._expiration_fallback_mount_keys.pop(sandbox_id, None)
+        self._remove_expiration_tracking(sandbox_id)
+        self._cleanup_egress_sidecar(sandbox_id)
+        if self._jwks_invalidator is not None:
+            self._jwks_invalidator(sandbox_id)
+        self._cleanup_windows_oem_volume(sandbox_id, labels)
+        if mount_keys is None:
+            mount_keys = fallback_mount_keys or []
+        if mount_keys:
+            self._release_ossfs_mounts(mount_keys)
+        if managed_volumes is not None:
+            self._cleanup_managed_volumes(sandbox_id, managed_volumes)
+        try:
+            self._metadata_store.delete(sandbox_id)
+        except ValueError:
+            # User-supplied 404 sandbox IDs (e.g. reserved store names) have no metadata files.
+            pass
+
     def _delete_sandbox_locked(self, sandbox_id: str) -> None:
         """Delete a sandbox's container, then run the remaining cleanup.
 
@@ -1239,9 +1431,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             container = self._get_container_by_sandbox_id(sandbox_id)
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
-                self._cleanup_egress_sidecar(sandbox_id)
-                if self._jwks_invalidator is not None:
-                    self._jwks_invalidator(sandbox_id)
+                self._cleanup_deleted_sandbox_resources(sandbox_id)
             raise
         labels = container.attrs.get("Config", {}).get("Labels") or {}
         mount_keys_raw = labels.get(SANDBOX_OSSFS_MOUNTS_LABEL, "[]")
@@ -1265,6 +1455,18 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             with self._docker_operation("remove sandbox container", sandbox_id):
                 container.remove(force=True)
         except DockerException as exc:
+            if isinstance(exc, DockerNotFound):
+                # Another owner may already have released this container's OSSFS
+                # references (e.g. create rollback, which does not take the
+                # lifecycle lock), so keep them: a leaked reference only defers
+                # unmount, while a second release can unmount a path another
+                # sandbox still uses. The other cleanup steps are idempotent.
+                self._cleanup_deleted_sandbox_resources(
+                    sandbox_id,
+                    labels=labels,
+                    mount_keys=[],
+                    managed_volumes=managed_volumes,
+                )
             self._raise_if_lifecycle_race(sandbox_id, exc, "delete")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1273,14 +1475,12 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Failed to delete sandbox container: {str(exc)}",
                 },
             ) from exc
-        self._remove_expiration_tracking(sandbox_id)
-        self._cleanup_egress_sidecar(sandbox_id)
-        if self._jwks_invalidator is not None:
-            self._jwks_invalidator(sandbox_id)
-        self._cleanup_windows_oem_volume(sandbox_id, labels)
-        self._release_ossfs_mounts(mount_keys)
-        self._cleanup_managed_volumes(sandbox_id, managed_volumes)
-        self._metadata_store.delete(sandbox_id)
+        self._cleanup_deleted_sandbox_resources(
+            sandbox_id,
+            labels=labels,
+            mount_keys=mount_keys,
+            managed_volumes=managed_volumes,
+        )
 
     def pause_sandbox(self, sandbox_id: str) -> None:
         with self._sandbox_lifecycle_lock(sandbox_id):
@@ -1487,14 +1687,18 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
         with self._sandbox_lifecycle_lock(sandbox_id):
-            return self._renew_expiration_locked(sandbox_id, request)
+            return self._renew_expiration_locked(sandbox_id, request, extend_only=extend_only)
 
     def _renew_expiration_locked(
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool,
     ) -> RenewSandboxExpirationResponse:
         container = self._get_container_by_sandbox_id(sandbox_id)
         new_expiration = ensure_future_expiration(request.expires_at)
@@ -1508,7 +1712,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                     "message": f"Sandbox {sandbox_id} does not have automatic expiration enabled.",
                 },
             )
-        if self._get_tracked_expiration(sandbox_id, labels) is None:
+        current_expiration = self._get_tracked_expiration(sandbox_id, labels)
+        if current_expiration is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail={
@@ -1519,27 +1724,38 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 },
             )
 
-        # Persist the new timeout in memory; the file-backed override also keeps renewals correct across restarts
-        self._schedule_expiration(sandbox_id, new_expiration)
+        if extend_only and current_expiration >= new_expiration:
+            return RenewSandboxExpirationResponse(expires_at=current_expiration)
+
         try:
-            self._metadata_store.set_expiration(sandbox_id, new_expiration)
-        except OSError as exc:
-            logger.warning(f"Failed to persist expiration override for sandbox {sandbox_id}: {exc}")
-        labels[SANDBOX_EXPIRES_AT_LABEL] = new_expiration.isoformat()
-        try:
-            with self._docker_operation("update sandbox labels", sandbox_id):
-                self._update_container_labels(container, labels)
-        except (DockerException, TypeError) as exc:
-            logger.warning(f"Failed to refresh labels for sandbox {sandbox_id}: {exc}")
+            self._schedule_expiration(sandbox_id, new_expiration, persist=True)
+        except (RuntimeError, OSError) as exc:
+            logger.exception(f"Failed to renew expiration for sandbox {sandbox_id}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "code": SandboxErrorCodes.INTERNAL_ERROR,
+                    "message": f"Failed to renew expiration for sandbox {sandbox_id}.",
+                },
+            ) from exc
 
         return RenewSandboxExpirationResponse(expires_at=new_expiration)
 
     def patch_sandbox_metadata(self, sandbox_id: str, patch: PatchSandboxMetadataRequest) -> Sandbox:
         """Patch sandbox metadata via JSON Merge Patch (RFC 7396). Docker cannot update labels on running containers, so metadata is persisted to file."""
-        container = self._get_container_by_sandbox_id(sandbox_id)
-        labels = dict(container.attrs.get("Config", {}).get("Labels") or {})
-
         self._validate_metadata_patch(patch)
-
-        self._metadata_store.patch(sandbox_id, labels, patch)
-        return self._container_to_sandbox(container, sandbox_id)
+        with self._sandbox_lifecycle_lock(sandbox_id):
+            container = self._get_container_by_sandbox_id(sandbox_id)
+            labels = dict(container.attrs.get("Config", {}).get("Labels") or {})
+            try:
+                self._metadata_store.patch(sandbox_id, labels, patch)
+            except OSError as exc:
+                logger.exception(f"Failed to persist metadata for sandbox {sandbox_id}")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail={
+                        "code": SandboxErrorCodes.INTERNAL_ERROR,
+                        "message": f"Failed to persist metadata for sandbox {sandbox_id}.",
+                    },
+                ) from exc
+            return self._container_to_sandbox(container, sandbox_id)

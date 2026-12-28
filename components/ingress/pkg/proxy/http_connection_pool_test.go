@@ -191,7 +191,7 @@ func TestHTTPConnectionPoolIdleTimeoutPreservesActiveSSE(t *testing.T) {
 
 func newPoolProxy(tb testing.TB, opts ...Option) *Proxy {
 	tb.Helper()
-	gateway := NewProxy(context.Background(), stubNoSecureProvider{}, ModeURI, nil, nil, nil, opts...)
+	gateway := NewProxy(stubNoSecureProvider{}, ModeURI, nil, nil, nil, opts...)
 	transport, ok := gateway.httpTransport.(*http.Transport)
 	if !ok {
 		tb.Fatalf("configured HTTP transport = %T, want *http.Transport", gateway.httpTransport)

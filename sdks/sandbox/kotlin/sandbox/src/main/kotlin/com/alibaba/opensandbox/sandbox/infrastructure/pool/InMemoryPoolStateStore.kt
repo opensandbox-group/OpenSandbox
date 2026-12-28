@@ -97,9 +97,15 @@ class InMemoryPoolStateStore : PoolStateStore {
         synchronized(this) {
             rejectIfDestroyed(poolName)
             val state = pools.computeIfAbsent(poolName) { PoolIdleState() }
-            val expiresAt = Instant.now().plus(resolveIdleTtl(poolName))
+            val now = Instant.now()
+            val expiresAt = now.plus(resolveIdleTtl(poolName))
             val entry = IdleEntry(sandboxId, expiresAt)
-            if (state.map.putIfAbsent(sandboxId, entry) == null) {
+            val existing = state.map[sandboxId]
+            if (existing == null || !existing.expiresAt.isAfter(now)) {
+                if (existing != null) {
+                    state.queue.remove(sandboxId)
+                }
+                state.map[sandboxId] = entry
                 state.queue.add(sandboxId)
             }
         }
@@ -109,8 +115,12 @@ class InMemoryPoolStateStore : PoolStateStore {
         poolName: String,
         sandboxId: String,
     ) {
-        pools[poolName]?.map?.remove(sandboxId)
-        // queue may still contain sandboxId; tryTakeIdle will skip it (map.remove returns null)
+        synchronized(this) {
+            pools[poolName]?.let { state ->
+                state.map.remove(sandboxId)
+                state.queue.remove(sandboxId)
+            }
+        }
     }
 
     override fun tryAcquirePrimaryLock(

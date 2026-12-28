@@ -364,3 +364,70 @@ class SearchEntry private constructor(
         }
     }
 }
+
+/**
+ * One event of a filesystem watch.
+ *
+ * @property type `init`, `create`, `write`, `remove`, `rename`, `chmod`, `overflow` or
+ *   `error`. Newer servers may send other types, which callers should ignore.
+ *   `overflow` means events were lost: rescan what you care about.
+ * @property path The entry that changed, or the watched directory on `init`
+ * @property newPath Destination of a `rename` within the watched tree; null for a
+ *   move out of it. A move into the tree is reported as `create`.
+ * @property isDir Whether the entry is a directory, on change events
+ * @property recursive Whether subdirectories are watched, on `init`
+ * @property error Why the stream ended, on `error`
+ * @property timestamp When execd read the event, in Unix milliseconds
+ */
+data class FilesystemEvent(
+    val type: String,
+    val path: String? = null,
+    val newPath: String? = null,
+    val isDir: Boolean = false,
+    val recursive: Boolean = false,
+    val error: String? = null,
+    val timestamp: Long,
+)
+
+/** A kind of change a filesystem watch can be limited to. */
+enum class FilesystemChangeType(val value: String) {
+    CREATE("create"),
+    WRITE("write"),
+    REMOVE("remove"),
+    RENAME("rename"),
+    CHMOD("chmod"),
+}
+
+/**
+ * Options for a filesystem watch.
+ *
+ * @property recursive Also watch subdirectories, including ones created later
+ * @property events Kinds of change to deliver; empty means all. `init`, `overflow`,
+ *   `error` and the event that ends the stream are always delivered.
+ */
+class WatchOptions private constructor(
+    val recursive: Boolean,
+    val events: Set<FilesystemChangeType>,
+) {
+    companion object {
+        @JvmStatic
+        fun builder(): Builder = Builder()
+    }
+
+    class Builder {
+        private var recursive = false
+        private var events: Set<FilesystemChangeType> = emptySet()
+
+        fun recursive(recursive: Boolean): Builder {
+            this.recursive = recursive
+            return this
+        }
+
+        fun events(vararg events: FilesystemChangeType): Builder {
+            this.events = events.toSet()
+            return this
+        }
+
+        fun build(): WatchOptions = WatchOptions(recursive = recursive, events = events)
+    }
+}

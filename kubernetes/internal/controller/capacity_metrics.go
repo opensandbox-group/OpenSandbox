@@ -34,6 +34,7 @@ import (
 const (
 	capacityMeterName            = "opensandbox/controller"
 	poolPodsMetricName           = "controller.pool.pods"
+	poolCapacityMetricName       = "controller.pool.capacity"
 	poolCPURequestsMetricName    = "controller.pool.cpu.requested"
 	poolMemoryRequestsMetricName = "controller.pool.memory.requested"
 	batchSandboxCountMetricName  = "controller.batchsandbox.count"
@@ -52,6 +53,7 @@ type poolCapacity struct {
 	namespace string
 	name      string
 	pods      map[string]int64
+	bounds    map[string]int64
 	cpu       map[string]float64
 	memory    map[string]int64
 }
@@ -82,6 +84,14 @@ func registerCapacityMetrics(meter metric.Meter, reader client.Reader, allocatio
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create %s: %w", poolPodsMetricName, err)
+	}
+	poolBounds, err := meter.Int64ObservableGauge(
+		poolCapacityMetricName,
+		metric.WithDescription("Configured Pool capacity bounds from capacitySpec"),
+		metric.WithUnit("{pod}"),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create %s: %w", poolCapacityMetricName, err)
 	}
 	poolCPU, err := meter.Float64ObservableGauge(
 		poolCPURequestsMetricName,
@@ -139,6 +149,13 @@ func registerCapacityMetrics(meter metric.Meter, reader client.Reader, allocatio
 				attrs := metric.WithAttributes(poolAttributes(pool.namespace, pool.name, state)...)
 				observer.ObserveInt64(poolPods, value, attrs)
 			}
+			for bound, value := range pool.bounds {
+				observer.ObserveInt64(poolBounds, value, metric.WithAttributes(
+					attribute.String("namespace", pool.namespace),
+					attribute.String("pool_name", pool.name),
+					attribute.String("bound", bound),
+				))
+			}
 			for state, value := range pool.cpu {
 				observer.ObserveFloat64(poolCPU, value, metric.WithAttributes(poolAttributes(pool.namespace, pool.name, state)...))
 			}
@@ -161,7 +178,7 @@ func registerCapacityMetrics(meter metric.Meter, reader client.Reader, allocatio
 			))
 		}
 		return nil
-	}, poolPods, poolCPU, poolMemory, batchSandboxCount, batchSandboxPods, collectDuration)
+	}, poolPods, poolBounds, poolCPU, poolMemory, batchSandboxCount, batchSandboxPods, collectDuration)
 	if err != nil {
 		return nil, fmt.Errorf("register capacity metrics callback: %w", err)
 	}
@@ -219,6 +236,10 @@ func collectPoolCapacity(ctx context.Context, reader client.Reader, allocations 
 		pods: map[string]int64{
 			"total": int64(pool.Status.Total), "allocated": int64(pool.Status.Allocated),
 			"available": int64(pool.Status.Available), "updated": int64(pool.Status.Updated),
+		},
+		bounds: map[string]int64{
+			"pool_min": int64(pool.Spec.CapacitySpec.PoolMin), "pool_max": int64(pool.Spec.CapacitySpec.PoolMax),
+			"buffer_min": int64(pool.Spec.CapacitySpec.BufferMin), "buffer_max": int64(pool.Spec.CapacitySpec.BufferMax),
 		},
 		cpu:    map[string]float64{"total": 0, "allocated": 0, "available": 0},
 		memory: map[string]int64{"total": 0, "allocated": 0, "available": 0},

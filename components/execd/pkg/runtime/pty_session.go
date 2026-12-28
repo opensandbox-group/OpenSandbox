@@ -846,12 +846,12 @@ func (s *ptySession) close() {
 func (c *Controller) CreatePTYSession(id, cwd, command string) (PTYSession, error) {
 	resolvedCwd, err := pathutil.ExpandPath(cwd)
 	if err != nil {
-		return nil, fmt.Errorf("error resolving PTY session work directory: %w", err)
+		return nil, fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, cwd, err)
 	}
 	if resolvedCwd != "" {
 		err := os.MkdirAll(resolvedCwd, os.ModePerm)
 		if err != nil {
-			return nil, fmt.Errorf("error creating PTY session work directory: %w", err)
+			return nil, fmt.Errorf("%w %q: %w", ErrInvalidContextCwd, cwd, err)
 		}
 	}
 	s := newPTYSession(id, resolvedCwd, command)

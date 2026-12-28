@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,9 +28,12 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/tools/record"
@@ -37,6 +41,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	snapshotcontract "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/snapshot"
@@ -475,11 +481,14 @@ func TestSandboxSnapshotHandleCommitting_KeepsRetryingWhenJobHasNotTerminallyFai
 	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, updated.Status.Phase)
 }
 
-func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t *testing.T) {
+func failedCommitSnapshotFixture(t *testing.T) (*SandboxSnapshotReconciler, *sandboxv1alpha1.SandboxSnapshot, *batchv1.Job) {
+	t.Helper()
 	snapshot := &sandboxv1alpha1.SandboxSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-snapshot",
-			Namespace: "default",
+			Name:       "test-snapshot",
+			Namespace:  "default",
+			UID:        types.UID("snapshot-uid"),
+			Generation: 1,
 		},
 		Status: sandboxv1alpha1.SandboxSnapshotStatus{
 			Phase:          sandboxv1alpha1.SandboxSnapshotPhaseCommitting,
@@ -515,13 +524,30 @@ func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t 
 	}
 
 	r := newTestSnapshotReconciler(snapshot, job)
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snapshot), snapshot))
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(job), job))
+	return r, snapshot, job
+}
 
+func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t *testing.T) {
+	r, snapshot, _ := failedCommitSnapshotFixture(t)
 	result, err := r.handleCommitting(context.Background(), snapshot)
 	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
+	assert.Positive(t, result.RequeueAfter)
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snapshot), snapshot))
+	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+	assert.Nil(t, findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed))
+	ready := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, sandboxv1alpha1.ConditionFalse, ready.Status)
+	assert.Equal(t, sourceRecoverySubmitted, ready.Reason)
 
 	cleanupJob := &batchv1.Job{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "test-snapshot-unpause", Namespace: "default"}, cleanupJob))
+	require.NotNil(t, cleanupJob.Spec.BackoffLimit)
+	assert.Equal(t, int32(2), *cleanupJob.Spec.BackoffLimit)
+	require.NotNil(t, cleanupJob.Spec.ActiveDeadlineSeconds)
+	assert.Positive(t, *cleanupJob.Spec.ActiveDeadlineSeconds)
 	require.Len(t, cleanupJob.Spec.Template.Spec.Containers, 1)
 	cleanupContainer := cleanupJob.Spec.Template.Spec.Containers[0]
 	assert.Equal(t, []string{"/usr/local/bin/image-committer"}, cleanupContainer.Command)
@@ -529,6 +555,313 @@ func TestSandboxSnapshotHandleCommitting_CreatesUnpauseJobWhenCommitJobFailed(t 
 	assert.Contains(t, cleanupContainer.Env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "source-pod-uid"})
 	assert.Empty(t, cleanupJob.Spec.Template.Spec.ServiceAccountName)
 	assert.Equal(t, "node-a", cleanupJob.Spec.Template.Spec.NodeName)
+}
+
+// Exercise the controller's work queue with real status writes and a one-shot
+// failure at each source lookup. No test code requeues the snapshots.
+func TestSnapshotSourceLookup(t *testing.T) {
+	env := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	cfg, err := env.Start()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, env.Stop()) }()
+	scheme := k8sruntime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, batchv1.AddToScheme(scheme))
+	require.NoError(t, sandboxv1alpha1.AddToScheme(scheme))
+	live, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"}})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cases := []struct{ name, failReason string }{
+		{"sandbox", ""}, {"allocated", ""}, {"list", ""}, {"fallback", ""},
+		{"missing-sandbox", "BatchSandboxLookupFailed"}, {"missing-pod", "SourcePodNotFound"},
+	}
+	// Seed acknowledged Pending snapshots before starting the manager. This
+	// keeps finalizer and generation updates from masking a missing retry.
+	for _, tc := range cases {
+		bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: "default"}}
+		podName := tc.name + "-0"
+		if tc.name == "allocated" {
+			bs.Spec.PoolRef = "pool"
+			podName = "pool-pod"
+			setSandboxAllocation(bs, sandboxAllocation{Pods: []string{podName}})
+		}
+		if tc.name != "missing-sandbox" {
+			require.NoError(t, live.Create(ctx, bs))
+		}
+		if tc.failReason == "" {
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace},
+				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
+			}
+			require.NoError(t, live.Create(ctx, pod))
+			pod.Status.Phase = corev1.PodRunning
+			require.NoError(t, live.Status().Update(ctx, pod))
+		}
+		snap := &sandboxv1alpha1.SandboxSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: bs.Namespace, Finalizers: []string{sandboxSnapshotFinalizer}},
+			Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+		}
+		require.NoError(t, live.Create(ctx, snap))
+		snap.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhasePending
+		snap.Status.ObservedGeneration = snap.Generation
+		require.NoError(t, live.Status().Update(ctx, snap))
+	}
+
+	var sandboxReads, allocatedReads, listReads, fallbackReads atomic.Int32
+	readErr := apierrors.NewServiceUnavailable("temporary source read failure")
+	faults := interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *sandboxv1alpha1.BatchSandbox:
+				if key.Name == "sandbox" && sandboxReads.Add(1) == 1 {
+					return readErr
+				}
+			case *corev1.Pod:
+				if key.Name == "pool-pod" && allocatedReads.Add(1) == 1 {
+					return readErr
+				}
+				if key.Name == "fallback-0" && fallbackReads.Add(1) == 1 {
+					return readErr
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				selector := (&client.ListOptions{}).ApplyOptions(opts).LabelSelector
+				if selector != nil && selector.Matches(labels.Set{labelBatchSandboxNameKey: "list"}) && listReads.Add(1) == 1 {
+					return readErr
+				}
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}
+	r := &SandboxSnapshotReconciler{
+		Client:           interceptor.NewClient(live, faults),
+		Scheme:           scheme,
+		Recorder:         mgr.GetEventRecorderFor("snapshot-test"),
+		SnapshotRegistry: "registry.example.com",
+	}
+	require.NoError(t, r.SetupWithManager(mgr))
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	defer func() {
+		cancel()
+		require.NoError(t, <-done)
+	}()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := &sandboxv1alpha1.SandboxSnapshot{}
+			require.EventuallyWithT(t, func(check *assert.CollectT) {
+				require.NoError(check, live.Get(ctx, client.ObjectKey{Namespace: "default", Name: tc.name}, snap))
+				if tc.failReason != "" {
+					require.Equal(check, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snap.Status.Phase)
+					cond := findSnapshotCondition(snap.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+					require.NotNil(check, cond)
+					require.Equal(check, tc.failReason, cond.Reason)
+					return
+				}
+				require.Equal(check, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snap.Status.Phase)
+			}, 15*time.Second, 100*time.Millisecond)
+		})
+	}
+	for _, reads := range []*atomic.Int32{&sandboxReads, &allocatedReads, &listReads, &fallbackReads} {
+		require.GreaterOrEqual(t, reads.Load(), int32(2), "expected the injected failure and a subsequent read")
+	}
+	var jobs batchv1.JobList
+	require.NoError(t, live.List(ctx, &jobs))
+	var names []string
+	for _, job := range jobs.Items {
+		names = append(names, job.Name)
+	}
+	require.ElementsMatch(t, []string{"sandbox-commit", "allocated-commit", "list-commit", "fallback-commit"}, names)
+}
+
+func TestSandboxSnapshotHandleCommitting_ReportsUnpauseOutcome(t *testing.T) {
+	for _, outcome := range []struct {
+		name      string
+		condition batchv1.JobConditionType
+		reaped    bool
+		want      string
+	}{
+		{name: "recovered", condition: batchv1.JobComplete},
+		{name: "failed", condition: batchv1.JobFailed, want: "source recovery failed"},
+		{name: "expired commit job", condition: batchv1.JobComplete, reaped: true},
+		{name: "expired both jobs", reaped: true, want: "recovery Job is no longer available"},
+	} {
+		t.Run(outcome.name, func(t *testing.T) {
+			ctx := context.Background()
+			r, snapshot, commit := failedCommitSnapshotFixture(t)
+			_, err := r.handleCommitting(ctx, snapshot)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+
+			cleanup := &batchv1.Job{}
+			require.NoError(t, r.Get(ctx, types.NamespacedName{Name: "test-snapshot-unpause", Namespace: "default"}, cleanup))
+			if outcome.reaped {
+				// A generation ACK cannot forget recovery before completed jobs expire.
+				require.NoError(t, r.ackGeneration(ctx, snapshot))
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+				assert.Equal(t, snapshot.Generation, snapshot.Status.ObservedGeneration)
+				assert.NotNil(t, findSnapshotRecovery(snapshot))
+				require.NoError(t, r.Delete(ctx, commit))
+			}
+			if outcome.condition == "" {
+				require.NoError(t, r.Delete(ctx, cleanup))
+			} else {
+				cleanup.Status.Conditions = []batchv1.JobCondition{{Type: outcome.condition, Status: corev1.ConditionTrue}}
+				require.NoError(t, r.Status().Update(ctx, cleanup))
+			}
+			result, err := r.handleCommitting(ctx, snapshot)
+			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, result)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+			failed := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, "CommitJobFailed", failed.Reason)
+			assert.Equal(t, sandboxv1alpha1.ConditionTrue, failed.Status)
+			assert.Nil(t, findSnapshotRecovery(snapshot))
+			message := "Job was active longer than specified deadline"
+			if outcome.want == "" {
+				assert.Equal(t, message, failed.Message)
+			} else {
+				assert.Contains(t, failed.Message, message)
+				assert.Contains(t, failed.Message, outcome.want)
+			}
+		})
+	}
+}
+
+func TestSandboxSnapshotHandleCommitting_RecoversAfterCommitJobExpiresBeforeUnpauseCreate(t *testing.T) {
+	ctx := context.Background()
+	r, snapshot, commit := failedCommitSnapshotFixture(t)
+	baseClient := r.Client
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, _ client.Object, _ ...client.CreateOption) error {
+			return apierrors.NewTimeoutError("unpause Job create interrupted", 0)
+		},
+	})
+	_, err := r.handleCommitting(ctx, snapshot)
+	require.True(t, apierrors.IsTimeout(err))
+	require.NoError(t, r.Delete(ctx, commit))
+	r.Client = baseClient
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	cleanup := &batchv1.Job{}
+	require.NoError(t, r.Get(ctx, types.NamespacedName{Name: r.getUnpauseJobName(snapshot), Namespace: snapshot.Namespace}, cleanup))
+	assert.Equal(t, "source-pod-uid", imageCommitterEnvValue(cleanup, "SOURCE_POD_UID"))
+}
+
+func TestSandboxSnapshotHandleCommitting_DelaysUnpauseJobTTLUntilSubmissionIsPersisted(t *testing.T) {
+	ctx := context.Background()
+	r, snapshot, commit := failedCommitSnapshotFixture(t)
+	base := r.Client
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if ss, ok := obj.(*sandboxv1alpha1.SandboxSnapshot); ok && subResource == "status" {
+				if recovery := findSnapshotRecovery(ss); recovery != nil && recovery.Reason == sourceRecoverySubmitted {
+					return context.DeadlineExceeded
+				}
+			}
+			return c.SubResource(subResource).Update(ctx, obj, opts...)
+		},
+	})
+	_, err := r.handleCommitting(ctx, snapshot)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	key := types.NamespacedName{Name: r.getUnpauseJobName(snapshot), Namespace: snapshot.Namespace}
+	cleanup := &batchv1.Job{}
+	require.NoError(t, r.Get(ctx, key, cleanup))
+	assert.Nil(t, cleanup.Spec.TTLSecondsAfterFinished, "unrecorded recovery Job must survive controller downtime")
+	require.NoError(t, r.Delete(ctx, commit))
+
+	r.Client = base
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	require.Equal(t, sourceRecoverySubmitted, findSnapshotRecovery(snapshot).Reason)
+	require.NoError(t, r.Get(ctx, key, cleanup))
+	require.NotNil(t, cleanup.Spec.TTLSecondsAfterFinished)
+	assert.Equal(t, int32(defaultTTLSecondsAfterFinished), *cleanup.Spec.TTLSecondsAfterFinished)
+}
+
+func TestSandboxSnapshotHandleCommitting_BoundsUnpauseCreateErrors(t *testing.T) {
+	for _, name := range []string{"transient timeout", "transient server error", "transport deadline", "persistent timeout", "forbidden"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			r, snapshot, _ := failedCommitSnapshotFixture(t)
+			calls := 0
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					calls++
+					if name == "forbidden" {
+						return apierrors.NewForbidden(schema.GroupResource{Group: "batch", Resource: "jobs"}, obj.GetName(), fmt.Errorf("quota rejected the job"))
+					}
+					if calls == 1 && name == "transport deadline" {
+						return context.DeadlineExceeded
+					}
+					if calls == 1 && name == "transient server error" {
+						return apierrors.NewInternalError(fmt.Errorf("API temporarily unavailable"))
+					}
+					if calls == 1 || name == "persistent timeout" {
+						return apierrors.NewTimeoutError("job create timed out", 0)
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			_, err := r.handleCommitting(ctx, snapshot)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			if name == "forbidden" {
+				require.NoError(t, err)
+				assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+				failed := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Contains(t, failed.Message, "quota rejected the job")
+				assert.Equal(t, 1, calls)
+				return
+			}
+			if name == "transient server error" {
+				require.True(t, apierrors.IsInternalError(err))
+			} else if name == "transport deadline" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			} else {
+				require.True(t, apierrors.IsTimeout(err))
+			}
+			assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+			if name == "persistent timeout" {
+				recovery := findSnapshotRecovery(snapshot)
+				require.NotNil(t, recovery)
+				recovery.LastTransitionTime = ptrToTime(metav1.NewTime(time.Now().Add(-r.getCommitJobTimeout())))
+				require.NoError(t, r.Status().Update(ctx, snapshot))
+			}
+			_, err = r.handleCommitting(ctx, snapshot)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			if name == "persistent timeout" {
+				assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, snapshot.Status.Phase)
+				failed := findSnapshotCondition(snapshot.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Contains(t, failed.Message, "job create timed out")
+			} else {
+				assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+				cleanup := &batchv1.Job{}
+				require.NoError(t, r.Get(ctx, types.NamespacedName{Name: "test-snapshot-unpause", Namespace: "default"}, cleanup))
+			}
+			assert.Equal(t, 2, calls)
+		})
+	}
 }
 
 func TestSandboxSnapshotHandlePending_MissingRegistrySetsFailedCondition(t *testing.T) {
@@ -928,4 +1261,326 @@ func TestBuildCommitJob_InternalQEMUSnapshotLeavesSourceFrozen(t *testing.T) {
 	var request snapshotcontract.Request
 	require.NoError(t, json.Unmarshal(requestData, &request))
 	assert.True(t, request.LeaveSourceFrozen)
+}
+
+func snapshotFilterFixture(names ...string) (*sandboxv1alpha1.BatchSandbox, *corev1.Pod, *sandboxv1alpha1.SandboxSnapshot) {
+	bs := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "default", Generation: 2, UID: "sandbox-uid"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{Template: &corev1.PodTemplateSpec{}},
+	}
+	for _, name := range names {
+		bs.Spec.Template.Spec.Containers = append(bs.Spec.Template.Spec.Containers, corev1.Container{Name: name, Image: name + ":v1"})
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: bs.Name + "-0", Namespace: bs.Namespace, UID: "source-uid"},
+		Spec:       corev1.PodSpec{NodeName: "node-a", Containers: bs.Spec.Template.Spec.Containers},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "osb-snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Namespace: bs.Namespace},
+		Spec:       sandboxv1alpha1.SandboxSnapshotSpec{SandboxName: bs.Name},
+		Status:     sandboxv1alpha1.SandboxSnapshotStatus{Phase: sandboxv1alpha1.SandboxSnapshotPhasePending},
+	}
+	return bs, pod, snapshot
+}
+
+func useSnapshotPool(bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod) {
+	bs.Spec.Template = nil
+	bs.Spec.PoolRef = "pool"
+	pod.Name = "pool-pod"
+	pod.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+		Kind:       "Pool",
+		Name:       bs.Spec.PoolRef,
+		UID:        "pool-uid",
+	}}
+	setSandboxAllocation(bs, sandboxAllocation{Pods: []string{pod.Name}})
+}
+
+func useSnapshotQEMU(pod *corev1.Pod, vm string) {
+	pod.Annotations = map[string]string{
+		snapshotcontract.AnnotationCheckpointProvider: snapshotcontract.ProviderQEMU,
+		snapshotcontract.AnnotationQEMUContainer:      vm,
+		"sandbox.opensandbox.io/qemu-qmp-socket":      "/run/qemu/qmp.sock",
+		"sandbox.opensandbox.io/qemu-launch-manifest": "/run/qemu/launch.json",
+	}
+}
+
+func snapshotExcludeSet(names ...string) map[string]struct{} {
+	if len(names) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		set[name] = struct{}{}
+	}
+	return set
+}
+
+func requireSnapshotFilterFailure(t *testing.T, r *SandboxSnapshotReconciler, snapshot *sandboxv1alpha1.SandboxSnapshot, message string) {
+	t.Helper()
+	ctx := context.Background()
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), updated))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+	failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "InvalidSnapshotContainerFilter", failed.Reason)
+	assert.Contains(t, failed.Message, message)
+	assert.Equal(t, snapshot.Status.Containers, updated.Status.Containers)
+	jobs := &batchv1.JobList{}
+	require.NoError(t, r.List(ctx, jobs))
+	assert.Empty(t, jobs.Items, "neither a commit nor an unpause Job should be created")
+}
+
+func TestSandboxSnapshotHandlePending_ContainerExclusions(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		containers []string
+		exclude    []string
+		pooled     bool
+		inject     bool
+		want       []string
+	}{
+		{
+			name: "default keeps all declared containers", containers: []string{"sandbox", "egress"},
+			inject: true, want: []string{"sandbox", "egress"},
+		},
+		{
+			name: "nonmatching names leave targets alone", containers: []string{"worker", "metrics"},
+			exclude: []string{"egress"}, want: []string{"worker", "metrics"},
+		},
+		{
+			name: "multiple exclusions preserve target order", containers: []string{"worker", "egress", "db", "metrics"},
+			exclude: []string{"egress", "metrics"}, want: []string{"worker", "db"},
+		},
+		{
+			name: "webhook prepends a sidecar", containers: []string{"worker", "egress"},
+			inject: true, exclude: []string{"egress"}, want: []string{"worker"},
+		},
+		{
+			name: "detached pool template preserves sandbox after sidecar", containers: []string{"egress", "sandbox"},
+			exclude: []string{"egress"}, want: []string{"sandbox"},
+		},
+		{
+			name: "pooled sandbox after sidecar", containers: []string{"egress", "sandbox"},
+			pooled: true, exclude: []string{"egress"}, want: []string{"sandbox"},
+		},
+		{
+			name: "custom pool without Pool object", containers: []string{"worker", "egress"},
+			pooled: true, exclude: []string{"egress"}, want: []string{"worker"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture(tc.containers...)
+			if tc.pooled {
+				useSnapshotPool(bs, pod)
+			}
+			if tc.inject {
+				pod.Spec.Containers = append([]corev1.Container{{Name: "proxy"}}, pod.Spec.Containers...)
+			}
+			r := newTestSnapshotReconciler(bs, pod, snapshot)
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			r.SnapshotExcludeContainers = snapshotExcludeSet(tc.exclude...)
+			_, err := r.handlePending(ctx, snapshot)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+			require.Len(t, snapshot.Status.Containers, len(tc.want))
+			args := []string{pod.Name, pod.Namespace}
+			for i, name := range tc.want {
+				uri := "registry.internal/snapshots/workload-" + name + ":snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+				assert.Equal(t, sandboxv1alpha1.ContainerSnapshot{ContainerName: name, ImageURI: uri}, snapshot.Status.Containers[i])
+				args = append(args, name+":"+uri)
+			}
+			job := &batchv1.Job{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: r.getJobName(snapshot)}, job))
+			assert.Equal(t, args, job.Spec.Template.Spec.Containers[0].Args)
+		})
+	}
+}
+
+func TestSandboxSnapshotHandlePending_RejectsExcludedWorkload(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		containers []string
+		exclude    []string
+		pooled     bool
+		inject     bool
+		vm         string
+	}{
+		{
+			name: "primary workload", containers: []string{"sandbox", "egress"}, exclude: []string{"sandbox"},
+		},
+		{
+			name: "all excluded", containers: []string{"worker", "egress"}, exclude: []string{"worker", "egress"},
+		},
+		{
+			name: "custom template with injected first sidecar", containers: []string{"worker", "egress"},
+			inject: true, exclude: []string{"worker"},
+		},
+		{
+			name: "detached pool template protects sandbox", containers: []string{"egress", "sandbox"},
+			exclude: []string{"sandbox"},
+		},
+		{
+			name: "pool prefers sandbox", containers: []string{"egress", "sandbox"},
+			pooled: true, exclude: []string{"sandbox"},
+		},
+		{
+			name: "pool falls back to first", containers: []string{"worker", "egress"},
+			pooled: true, exclude: []string{"worker"},
+		},
+		{
+			name: "QEMU VM takes precedence over template", containers: []string{"sandbox", "vm"},
+			vm: "vm", exclude: []string{"vm"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture(tc.containers...)
+			if tc.pooled {
+				useSnapshotPool(bs, pod)
+			}
+			if tc.inject {
+				pod.Spec.Containers = append([]corev1.Container{{Name: "proxy"}}, pod.Spec.Containers...)
+			}
+			if tc.vm != "" {
+				useSnapshotQEMU(pod, tc.vm)
+			}
+			r := newTestSnapshotReconciler(bs, pod, snapshot)
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			r.SnapshotExcludeContainers = snapshotExcludeSet(tc.exclude...)
+			_, err := r.handlePending(context.Background(), snapshot)
+			require.NoError(t, err)
+			requireSnapshotFilterFailure(t, r, snapshot, fmt.Sprintf("primary workload container %q", tc.exclude[0]))
+		})
+	}
+}
+
+func TestSandboxSnapshotHandlePending_SingleContainerURITemplateAndExistingJob(t *testing.T) {
+	ctx := context.Background()
+	bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	tmpl, err := ParseSnapshotImageURITemplate("{{.Registry}}/{{.SandboxName}}:{{.SnapshotTag}}")
+	require.NoError(t, err)
+	r.SnapshotImageURITemplate = tmpl
+	r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
+	_, err = r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	require.Len(t, snapshot.Status.Containers, 1)
+	assert.Equal(t, "registry.internal/snapshots/workload:snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", snapshot.Status.Containers[0].ImageURI)
+
+	// Changing or clearing exclusions while the commit Job still exists preserves the Job and recorded targets.
+	r.SnapshotExcludeContainers = nil
+	_, err = r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseCommitting, snapshot.Status.Phase)
+	require.Len(t, snapshot.Status.Containers, 1)
+}
+
+func commitFilteredSnapshot(t *testing.T, bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod, snapshot *sandboxv1alpha1.SandboxSnapshot, digest string) {
+	t.Helper()
+	ctx := context.Background()
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
+	_, err := r.handlePending(ctx, snapshot)
+	require.NoError(t, err)
+	key := client.ObjectKeyFromObject(snapshot)
+	require.NoError(t, r.Get(ctx, key, snapshot))
+	require.Len(t, snapshot.Status.Containers, 1)
+	require.Equal(t, "sandbox", snapshot.Status.Containers[0].ContainerName)
+
+	job := &batchv1.Job{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: r.getJobName(snapshot)}, job))
+	job.Status.Succeeded = 1
+	require.NoError(t, r.Status().Update(ctx, job))
+	require.NoError(t, r.Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: job.Name + "-pod", Namespace: bs.Namespace, Labels: map[string]string{"job-name": job.Name}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: commitJobContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				Message: fmt.Sprintf(`{"containers":[{"name":"sandbox","digest":%q}]}`, digest),
+			}},
+		}}},
+	}))
+	_, err = r.handleCommitting(ctx, snapshot)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, snapshot))
+	require.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseSucceed, snapshot.Status.Phase)
+	require.Equal(t, digest, snapshot.Status.Containers[0].ImageDigest)
+}
+
+func TestSandboxSnapshotHandleCommitting_FilteredJobFailureUsesOriginalUID(t *testing.T) {
+	ctx := context.Background()
+	for _, qemu := range []bool{false, true} {
+		t.Run(fmt.Sprintf("qemu=%t", qemu), func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture("vm", "egress")
+			if qemu {
+				useSnapshotQEMU(pod, "vm")
+			}
+			r := newTestSnapshotReconciler(bs, pod, snapshot)
+			r.SnapshotRegistry = "registry.internal/snapshots"
+			r.SnapshotExcludeContainers = snapshotExcludeSet("egress")
+			_, err := r.handlePending(ctx, snapshot)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(snapshot), snapshot))
+			require.Len(t, snapshot.Status.Containers, 1)
+			assert.Equal(t, "vm", snapshot.Status.Containers[0].ContainerName)
+			job := &batchv1.Job{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: r.getJobName(snapshot)}, job))
+			want := []string{"unpause", pod.Name, pod.Namespace, "vm"}
+			if qemu {
+				require.Equal(t, sandboxv1alpha1.SandboxSnapshotFormatQEMUV1, snapshot.Status.Format)
+				args := job.Spec.Template.Spec.Containers[0].Args
+				require.Len(t, args, 3)
+				data, err := base64.StdEncoding.DecodeString(args[2])
+				require.NoError(t, err)
+				var request snapshotcontract.Request
+				require.NoError(t, json.Unmarshal(data, &request))
+				require.Len(t, request.Containers, 1)
+				assert.Equal(t, "vm", request.Containers[0].Name)
+				assert.Equal(t, "registry.internal/snapshots/workload-vmstate:snap-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", request.VMStateImageURI)
+				want = []string{"recover-qemu", pod.Name, pod.Namespace, "vm", "/run/qemu/qmp.sock", "vm"}
+			}
+			require.NoError(t, r.Delete(ctx, pod))
+			replacement := pod.DeepCopy()
+			replacement.ResourceVersion = ""
+			replacement.UID = "replacement-uid"
+			require.NoError(t, r.Create(ctx, replacement))
+			job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}
+			require.NoError(t, r.Status().Update(ctx, job))
+			_, err = r.handleCommitting(ctx, snapshot)
+			require.NoError(t, err)
+			unpause := &batchv1.Job{}
+			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: r.getUnpauseJobName(snapshot)}, unpause))
+			assert.Equal(t, string(pod.UID), imageCommitterEnvValue(unpause, "SOURCE_POD_UID"))
+			assert.Equal(t, want, unpause.Spec.Template.Spec.Containers[0].Args)
+		})
+	}
+}
+
+func TestSandboxSnapshotHandlePending_RetriesFilterFailureStatusUpdateError(t *testing.T) {
+	bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
+	r := newTestSnapshotReconciler(bs, pod, snapshot)
+	r.SnapshotRegistry = "registry.internal/snapshots"
+	r.SnapshotExcludeContainers = snapshotExcludeSet("sandbox")
+	live := r.Client
+	r.Client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return fmt.Errorf("transient status update error")
+		},
+	})
+	_, err := r.handlePending(context.Background(), snapshot)
+	require.ErrorContains(t, err, "transient status update error")
+	r.Client = live
+	_, err = r.handlePending(context.Background(), snapshot)
+	require.NoError(t, err)
+	requireSnapshotFilterFailure(t, r, snapshot, "primary workload")
 }

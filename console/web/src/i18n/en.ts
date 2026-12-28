@@ -50,6 +50,19 @@ export const en = {
   'nav.admin': 'Admin',
   'nav.platformFallback': 'platform',
   'nav.signOut': 'Sign Out',
+  'nav.sandboxMenu': 'Sandboxes',
+  'nav.applyHistory': 'Apply history',
+  'nav.resourceRecommendations': 'Resource recommendations',
+  'nav.labelStats': 'Label statistics',
+  'nav.imageMenu': 'Sandbox images',
+  'nav.imageCatalog': 'Image catalog',
+  'nav.snapshotHistory': 'Snapshot images',
+  'nav.imageRunStats': 'Image run statistics',
+  'nav.mirrorAccel': 'Dependency mirrors',
+  'nav.imageBuild': 'Build sandbox image',
+  'nav.usageAllocation': 'Usage allocation',
+  'nav.systemSettings': 'System settings',
+  'breadcrumb.recommendationDetail': 'Run detail',
 
   // Login page.
   'login.title': 'OpenSandbox Console',
@@ -177,6 +190,11 @@ export const en = {
   'logViewer.filterLinesTitle': 'Show matching lines only',
   'logViewer.previousMatch': 'Previous match',
   'logViewer.nextMatch': 'Next match',
+
+  'mirrorAccel.notConfigured':
+    'Set VITE_MIRROR_PIP_URL and/or VITE_MIRROR_NPM_URL at web build time to show dependency mirror URLs in the sidebar.',
+  'mirrorAccel.description':
+    'Optional in-cluster dependency mirror base URLs for sandboxes. Configure per deployment; not enabled in default upstream builds.',
 } as const;
 
 export type MessageKey = keyof typeof en;

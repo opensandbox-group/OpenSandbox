@@ -26,6 +26,21 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/log"
 )
 
+var (
+	// interruptGracePeriod is how long Interrupt waits after SIGTERM before
+	// escalating to SIGKILL. Package-level var so tests can shorten it.
+	interruptGracePeriod = 3 * time.Second
+	// interruptPostKillWait bounds best-effort exit confirmation after SIGKILL.
+	interruptPostKillWait = 150 * time.Millisecond
+	// interruptDescendantPollInterval is the re-check cadence for surviving
+	// pidfd-anchored descendants during the remaining grace period.
+	interruptDescendantPollInterval = 50 * time.Millisecond
+	// signalProcessGroup is a var so tests can intercept or assert deliveries.
+	signalProcessGroup = func(pgid int, sig syscall.Signal) error {
+		return syscall.Kill(-pgid, sig)
+	}
+)
+
 // Interrupt stops execution in the specified session.
 func (c *Controller) Interrupt(sessionID string) error {
 	switch {
@@ -34,21 +49,158 @@ func (c *Controller) Interrupt(sessionID string) error {
 		log.Warn("jupyter: interrupt kernel %s", kernel.kernelID)
 		return kernel.client.InterruptKernel(kernel.kernelID)
 	case c.getCommandKernel(sessionID) != nil:
-		// Snapshot under c.mu so running/pid are observed consistently with
-		// markCommandFinished. killPid signals the entire process group, so
-		// guarding against a stale PID is critical: a late Interrupt on a
-		// finished session must not blast SIGTERM/SIGKILL at an unrelated
-		// process group that has reused the PID.
+		// Snapshot under c.mu so running/pid/managed match markCommandFinished;
+		// signaling targets the whole process group, so a stale PID must never
+		// reach the signal path.
 		snapshot := c.commandSnapshot(sessionID)
 		if snapshot == nil || !snapshot.running || snapshot.pid <= 0 {
 			return fmt.Errorf("command session %s is not running", sessionID)
 		}
-		return c.killPid(sessionID, snapshot.pid)
+		return c.killCommandSnapshot(sessionID, snapshot)
 	case c.getBashSession(sessionID) != nil:
-		return c.closeBashSession(sessionID)
+		return c.interruptBashSession(sessionID)
 	default:
 		return errors.New("no such session")
 	}
+}
+
+func (c *Controller) killCommandSnapshot(commandID string, snapshot *commandKernel) error {
+	if snapshot.managed != nil {
+		return c.interruptManagedCommand(commandID, snapshot.pid, snapshot.managed, snapshot.waitDone, snapshot.groupTracker)
+	}
+	return c.killPid(commandID, snapshot.pid)
+}
+
+func signalManagedGroup(managed managedCommand, tracker *commandGroupTracker, pgid int, sig syscall.Signal) (signaled bool, err error) {
+	managed.Cancel(func() {
+		signaled = true
+		err = signalProcessGroup(pgid, sig)
+		if err == nil && tracker != nil {
+			tracker.arm()
+		}
+	})
+	return signaled, err
+}
+
+// waitClosed reports whether ch closes within timeout. A nil channel waits the
+// full timeout, preserving the pre-escalation grace wait when waitDone is nil.
+func waitClosed(ch <-chan struct{}, timeout time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// handleSurvivingDescendants escalates against same-group descendants that
+// ignored SIGTERM after the leader was reaped, using only pidfd anchors.
+func handleSurvivingDescendants(commandID string, pid int, tracker *commandGroupTracker, sigtermAt time.Time) {
+	if tracker == nil || !tracker.hasLiveMembers(pid) {
+		return
+	}
+	deadline := sigtermAt.Add(interruptGracePeriod)
+	for tracker.hasLiveMembers(pid) {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			log.WarnWithCommandID(commandID, "interrupt: process group %d has surviving descendants after SIGTERM; escalating to SIGKILL", pid)
+			tracker.killRemaining(pid)
+			return
+		}
+		time.Sleep(min(remaining, interruptDescendantPollInterval))
+	}
+	log.InfoWithCommandID(commandID, "interrupt: process group %d descendants terminated gracefully", pid)
+}
+
+// interruptManagedCommand terminates a managed command whose signals are
+// serialized with reaping through managed.Cancel, so a recycled PID/PGID is
+// never targeted. Each Cancel callback performs only one non-blocking signal
+// syscall (plus an atomic arm store) because Cancel holds initReaper.mu
+// (init mode) or mp.stateMu (non-init mode) across delivery.
+func (c *Controller) interruptManagedCommand(commandID string, pid int, managed managedCommand, waitDone <-chan struct{}, tracker *commandGroupTracker) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid pid %d", pid)
+	}
+	log.WarnWithCommandID(commandID, "interrupt: terminating process group %d", pid)
+
+	if tracker != nil {
+		if tracker.retain() {
+			defer tracker.release()
+		} else {
+			tracker = nil
+		}
+	}
+
+	sigtermDelivered := false
+	sigtermAt := time.Now()
+	signaled, err := signalManagedGroup(managed, tracker, pid, syscall.SIGTERM)
+	if !signaled {
+		// Leader already entered the reap barrier or was reaped; never signal
+		// a numeric PGID that may already belong to an unrelated process group.
+		log.InfoWithCommandID(commandID, "interrupt: process group %d already exiting; skipping SIGTERM", pid)
+		return nil
+	}
+	if err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		log.WarnWithCommandID(commandID, "interrupt: SIGTERM process group %d: %v; escalating to SIGKILL", pid, err)
+	} else {
+		sigtermDelivered = true
+		if waitClosed(waitDone, interruptGracePeriod) {
+			log.InfoWithCommandID(commandID, "interrupt: process group %d leader exited after SIGTERM", pid)
+			handleSurvivingDescendants(commandID, pid, tracker, sigtermAt)
+			return nil
+		}
+		log.WarnWithCommandID(commandID, "interrupt: process group %d did not exit after SIGTERM; escalating to SIGKILL", pid)
+	}
+
+	signaled, err = signalManagedGroup(managed, nil, pid, syscall.SIGKILL)
+	if !signaled {
+		if sigtermDelivered && tracker != nil {
+			// The leader entered the reap barrier just before SIGKILL; wait
+			// briefly for beforeReap/waitDone so descendants captured before
+			// reap can still be escalated via pidfd.
+			if waitDone != nil {
+				waitClosed(waitDone, interruptPostKillWait)
+			}
+			if tracker.killRemaining(pid) {
+				log.WarnWithCommandID(commandID, "interrupt: killed surviving descendants of process group %d via pidfd", pid)
+			}
+			return nil
+		}
+		log.InfoWithCommandID(commandID, "interrupt: process group %d already exiting; skipping SIGKILL", pid)
+		return nil
+	}
+	if err != nil {
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		if sigtermDelivered {
+			// SIGTERM already reached at least one member, so the kill is in
+			// flight; SIGKILL commonly returns EPERM on a group reduced to
+			// zombies, which Wait() reaps. Warn rather than fail the request.
+			log.WarnWithCommandID(commandID, "interrupt: SIGKILL process group %d: %v; teardown likely already in progress", pid, err)
+			return nil
+		}
+		return fmt.Errorf("failed to kill process group %d: %w", pid, err)
+	}
+
+	if waitDone != nil {
+		if waitClosed(waitDone, interruptPostKillWait) {
+			log.InfoWithCommandID(commandID, "interrupt: process group %d confirmed terminated", pid)
+		} else {
+			log.WarnWithCommandID(commandID, "interrupt: process group %d still exiting after SIGKILL; teardown may complete asynchronously", pid)
+		}
+	}
+	return nil
 }
 
 // killPid sends SIGTERM followed by SIGKILL if needed.
@@ -70,7 +222,7 @@ func (c *Controller) killPid(commandID string, pid int) error {
 	log.WarnWithCommandID(commandID, "interrupt: terminating process group %d", pid)
 
 	sigtermDelivered := false
-	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil {
+	if err := signalProcessGroup(pid, syscall.SIGTERM); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
@@ -79,9 +231,9 @@ func (c *Controller) killPid(commandID string, pid int) error {
 		sigtermDelivered = true
 		// Probe the group for liveness. os.Process.Wait() doesn't apply
 		// because the leader is not a child of this goroutine.
-		deadline := time.Now().Add(3 * time.Second)
+		deadline := time.Now().Add(interruptGracePeriod)
 		for time.Now().Before(deadline) {
-			if err := syscall.Kill(-pid, 0); err != nil {
+			if err := signalProcessGroup(pid, 0); err != nil {
 				if errors.Is(err, syscall.ESRCH) {
 					log.InfoWithCommandID(commandID, "interrupt: process group %d terminated gracefully", pid)
 					return nil
@@ -92,7 +244,7 @@ func (c *Controller) killPid(commandID string, pid int) error {
 		log.WarnWithCommandID(commandID, "interrupt: process group %d did not exit after SIGTERM; escalating to SIGKILL", pid)
 	}
 
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+	if err := signalProcessGroup(pid, syscall.SIGKILL); err != nil {
 		if errors.Is(err, syscall.ESRCH) {
 			return nil
 		}
@@ -109,7 +261,7 @@ func (c *Controller) killPid(commandID string, pid int) error {
 	}
 
 	for range 3 {
-		if err := syscall.Kill(-pid, 0); err != nil {
+		if err := signalProcessGroup(pid, 0); err != nil {
 			if errors.Is(err, syscall.ESRCH) {
 				log.InfoWithCommandID(commandID, "interrupt: process group %d confirmed terminated", pid)
 				return nil

@@ -88,6 +88,9 @@ osb sandbox create --image python:3.12 --timeout none \
   --volumes-file volumes.json \
   --credential-proxy
 
+# Enable secured endpoint access (gateway mode; supported on on-demand Kubernetes and Fast Sandbox; unsupported on Docker or poolRef)
+osb sandbox create --image python:3.12 --secure-access -o json
+
 # From a published Fast Sandbox template (--timeout is required) or snapshot
 osb sandbox create --template <template-id> --timeout 30m -o json
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
@@ -99,10 +102,24 @@ osb sandbox endpoint <sandbox-id> --port 8080 -o json
 osb sandbox pause <sandbox-id> -o json
 # Poll `osb sandbox get <sandbox-id>` until status.state == "Paused", then:
 osb sandbox resume <sandbox-id> --resume-timeout 60s -o json
+# Fast Sandbox only, with a new one-hour lifetime
+osb sandbox resume <sandbox-id> --timeout 1h -o json
 osb sandbox renew <sandbox-id> --timeout 30m -o json
 ```
 
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, and `--secure-access` may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint. Only templates in the `Succeeded` phase can be used. See [Manage templates](#manage-templates).
+
+Create from a snapshot:
+
+```bash
+osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
+```
+
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+
 ### Manage templates & snapshots {#manage-templates}
+
+Templates are golden-image builds; the build runs asynchronously, so poll `template get` until the status phase is `Succeeded`. Template management requires a Kubernetes-backed runtime.
 
 ```bash
 # Build Fast Sandbox templates (S3 native or OCI OverlayBD repository)
@@ -114,6 +131,7 @@ osb template delete <template-id> -o json
 
 # Create and manage snapshots
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
@@ -130,10 +148,15 @@ Use `--` before the command payload. Pass `--argv` to bypass shell parsing, or i
 osb command run <sandbox-id> -o raw -- sh -c 'echo "$HOME" | tr a-z A-Z'
 osb command run <sandbox-id> -o raw --argv -- python3 -c "import sys; print(sys.argv[1:])" "a b" '$HOME'
 
-# Background execution + status/log polling + interrupt
+# Start a background command and inspect it once
 osb command run <sandbox-id> --background -o json -- sh -c "sleep 10; echo done"
 osb command status <sandbox-id> <execution-id> -o json
 osb command logs <sandbox-id> <execution-id> -o json
+
+# Continue from the last saved log page and wait for completion
+osb command wait <sandbox-id> <execution-id> --cursor <byte-offset> --timeout 5m -o raw
+
+# Cancel a running command explicitly
 osb command interrupt <sandbox-id> <execution-id> -o json
 
 # Persistent Bash session (preserves working directory and exported variables)
@@ -146,7 +169,17 @@ osb command session delete <sandbox-id> <session-id> -o json
 osb terminal <sandbox-id> -w /workspace
 ```
 
+`command wait` follows an existing background command and returns its exit code. By default it streams combined stdout and stderr from byte zero. Resume with the `cursor` returned by `command logs` or a previous wait. The optional `--timeout` limits local polling. A timeout (exit 124) or Ctrl+C (exit 130) leaves the remote command running. The global `--request-timeout` still applies to individual SDK requests.
+
+Use `-o json` for one JSON object per line or `-o yaml` for separate YAML documents. Each nonempty log page contains `content` and its next byte `cursor`. Save them together. On completion or local timeout, the final record contains `cursor`, `exit_code`, `error` and `timed_out`.
+
 ### Files
+
+To read part of a text file, use `--offset` for the first line (1-based) and `--limit` for the maximum number of lines. Both accept positive signed 64-bit integers. With only `--limit`, reading starts at line 1. With only `--offset`, reading continues to the end. In line mode, execd joins the selected lines with LF and does not append a final newline. Omit both flags to read the whole file as usual.
+
+```bash
+osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw
+```
 
 Regular-file downloads stage atomically into the target directory and replace the destination only after transfer succeeds (streaming directly when targeting `/dev/stdout`):
 
@@ -176,6 +209,21 @@ osb credential-vault credential list <sandbox-id> -o json
 osb credential-vault binding list <sandbox-id> -o json
 osb credential-vault delete <sandbox-id> -o json
 ```
+
+To patch TCP port scopes, use `--rules-file` with a non-empty JSON array instead of `--rule`. For example, save this as `rules.json`:
+
+```json
+[
+  { "action": "allow", "target": "203.0.113.10/32", "ports": [443] },
+  { "action": "deny", "ports": [22] }
+]
+```
+
+```bash
+osb egress patch <sandbox-id> --rules-file rules.json -o json
+```
+
+Omitting `target` applies a port rule to all IPv4/IPv6 destinations. Port scopes support IP/CIDR targets, not domains. Patches merge matching scopes; they do not remove other rules or change the policy's default action.
 
 ### Collect diagnostics {#collect-diagnostics}
 

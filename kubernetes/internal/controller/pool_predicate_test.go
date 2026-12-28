@@ -25,6 +25,27 @@ import (
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 )
 
+func TestPoolUpdateDetectsSameNameReplacement(t *testing.T) {
+	old := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "warm", UID: "old", Generation: 1},
+	}
+	updated := old.DeepCopy()
+	updated.Status.Available = 1
+	e := event.UpdateEvent{ObjectOld: old, ObjectNew: updated}
+	if shouldReconcilePoolUpdate(e) {
+		t.Error("status-only update should be filtered")
+	}
+	updated.Generation++
+	if !shouldReconcilePoolUpdate(e) {
+		t.Error("a generation change should enqueue the Pool")
+	}
+	updated.Generation = old.Generation
+	updated.UID = "replacement"
+	if !shouldReconcilePoolUpdate(e) {
+		t.Error("a replacement with the same generation should enqueue the Pool")
+	}
+}
+
 // TestPoolBatchSandboxUpdateReplicas verifies replicas are compared by value:
 // equal values at different addresses do not trigger, value changes trigger,
 // nil on both sides does not trigger, and both directions between nil and an
@@ -50,6 +71,49 @@ func TestPoolBatchSandboxUpdateReplicas(t *testing.T) {
 			newObj.Spec.Replicas = tc.newReplicas
 			got := shouldReconcilePoolForBatchSandboxUpdate(event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj})
 			if got != tc.want {
+				t.Errorf("update predicate = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestPoolBatchSandboxUpdateAllocationRepair(t *testing.T) {
+	const legacy = `{"pods":["p1"]}`
+	const current = `{"pods":["p1"],"poolRef":"warm","generation":2}`
+	const wrongPods = `{"pods":42}`
+	for _, tc := range []struct {
+		name   string
+		key    string
+		before string
+		after  string
+		want   bool
+	}{
+		{"restore status", annoAllocStatusKey, wrongPods, current, true},
+		{"restore legacy status", annoAllocStatusKey, "{", legacy, true},
+		{"repair generation", annoAllocStatusKey, `{"generation":"bad"}`, current, true},
+		{"restore completed handback", annoAllocReleasedKey, wrongPods, legacy, true},
+		{"remove malformed handback", annoAllocReleasedKey, "{", "", true},
+		{"initial allocation", annoAllocStatusKey, "", current, false},
+		{"backfill legacy status", annoAllocStatusKey, legacy, current, false},
+		{"normal handback", annoAllocReleasedKey, legacy, `{"pods":["p1","p2"]}`, false},
+		{"remove valid status", annoAllocStatusKey, current, "", false},
+		{"new decode error", annoAllocStatusKey, current, "{", false},
+		{"unchanged decode error", annoAllocReleasedKey, "{", "{", false},
+		{"still unreadable", annoAllocReleasedKey, "{", wrongPods, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldObj := &sandboxv1alpha1.BatchSandbox{
+				Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: "warm"},
+			}
+			newObj := oldObj.DeepCopy()
+			if tc.before != "" {
+				oldObj.Annotations = map[string]string{tc.key: tc.before}
+			}
+			if tc.after != "" {
+				newObj.Annotations = map[string]string{tc.key: tc.after}
+			}
+			update := event.UpdateEvent{ObjectOld: oldObj, ObjectNew: newObj}
+			if got := shouldReconcilePoolForBatchSandboxUpdate(update); got != tc.want {
 				t.Errorf("update predicate = %t, want %t", got, tc.want)
 			}
 		})

@@ -23,7 +23,10 @@ metadata:
 data:
   config.toml: |
 {{ .Values.configToml | indent 4 }}
-{{ include "opensandbox-server.ingressConfigToml" . | indent 4 }}
+{{- $ingressToml := include "opensandbox-server.ingressConfigToml" . }}
+{{- if $ingressToml }}
+{{ $ingressToml | indent 4 }}
+{{- end }}
   {{- range $name, $content := .Values.extraFiles }}
   {{ $name | quote }}: {{ $content | quote }}
   {{- end }}

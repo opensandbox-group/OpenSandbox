@@ -76,7 +76,7 @@ The following table lists the configurable parameters of the chart and their def
 | priorityClassName | string | `""` | Priority class name for node agent pods. |
 | rbac | object | `{"create":true}` | RBAC configuration. |
 | rbac.create | bool | `true` | Whether RBAC resources should be created. |
-| resources | object | `{"limits":{"cpu":1,"memory":"512Mi"},"requests":{"cpu":"50m","memory":"128Mi"}}` | Resource requests and limits for the node agent DaemonSet. |
+| resources | object | `{"limits":{"cpu":1,"memory":"1Gi"},"requests":{"cpu":"500m","memory":"512Mi"}}` | Resource requests and limits for the node agent DaemonSet (1:2 overcommit ratio). |
 | serviceAccount | object | `{"annotations":{},"create":true,"name":""}` | Service account configuration. |
 | serviceAccount.annotations | object | `{}` | Annotations to add to the service account. |
 | serviceAccount.create | bool | `true` | Whether a service account should be created. |
@@ -99,3 +99,4 @@ The following table lists the configurable parameters of the chart and their def
 | sink.type | string | `"file"` | Sink type: file or oss. |
 | terminationGracePeriodSeconds | int | `60` | Grace period (seconds) before the node agent pod is terminated. |
 | tolerations | list | `[]` | Tolerations for node agent pod assignment. |
+| updateStrategy | object | `{"rollingUpdate":{"maxUnavailable":1},"type":"RollingUpdate"}` | Update strategy for the node agent DaemonSet. |

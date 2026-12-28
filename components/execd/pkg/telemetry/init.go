@@ -19,7 +19,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"github.com/alibaba/opensandbox/internal/safego"
 	inttelemetry "github.com/alibaba/opensandbox/internal/telemetry"
 	"github.com/alibaba/opensandbox/internal/version"
 	"go.opentelemetry.io/otel"
@@ -37,32 +39,72 @@ const (
 	envMetricsExtraAttr = "OPENSANDBOX_EXECD_METRICS_EXTRA_ATTRS"
 )
 
-var (
+type instruments struct {
 	httpRequestDuration metric.Float64Histogram
 	executionDuration   metric.Float64Histogram
 	oomKills            metric.Int64Counter
-)
+}
 
-func Init(ctx context.Context) (shutdown func(context.Context) error, err error) {
+// The DNS fallback can finish after the first request. Publish all three
+// instruments together only after registration succeeds.
+var active atomic.Pointer[instruments]
+
+func Init(ctx context.Context) (func(context.Context) error, error) {
 	var resourceAttrs []attribute.KeyValue
 	if id := strings.TrimSpace(os.Getenv(envSandboxID)); id != "" {
 		resourceAttrs = append(resourceAttrs, attribute.String("sandbox_id", id))
 	}
 
-	return inttelemetry.Init(ctx, inttelemetry.Config{
+	cfg := inttelemetry.Config{
 		ServiceName:        serviceName + "-" + version.Version,
 		ResourceAttributes: resourceAttrs,
 		RegisterMetrics: func() error {
 			return registerExecdMetrics(resources.Latest)
 		},
+	}
+	return initMetrics(ctx, func(ctx context.Context) (func(context.Context) error, error) {
+		return inttelemetry.Init(ctx, cfg)
 	})
+}
+
+func initMetrics(ctx context.Context, start func(context.Context) (func(context.Context) error, error)) (func(context.Context) error, error) {
+	if inttelemetry.MetricsDisabled() || inttelemetry.OTLPEndpointEnvSet() {
+		return start(ctx)
+	}
+	if _, _, ok := inttelemetry.OTLPEndpointNodeFallbackHostPort(); ok {
+		return start(ctx)
+	}
+
+	// Only sandbox.host.local discovery may block on a DNS/TCP timeout.
+	// Recorders stay inactive until the fallback provider is ready.
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	var shutdown func(context.Context) error
+	safego.Go(func() {
+		defer close(done)
+		var err error
+		shutdown, err = start(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Warn("otel: metrics disabled (continuing without OTLP): %v", err)
+		}
+	})
+	stop := func(stopCtx context.Context) error {
+		cancel()
+		<-done
+		if shutdown != nil {
+			return shutdown(stopCtx)
+		}
+		return nil
+	}
+	return stop, nil
 }
 
 func registerExecdMetrics(readSnapshot func() (resources.Snapshot, bool)) error {
 	meter := otel.Meter("opensandbox/execd")
 
 	var err error
-	httpRequestDuration, err = meter.Float64Histogram(
+	var m instruments
+	m.httpRequestDuration, err = meter.Float64Histogram(
 		"execd.http.request.duration",
 		metric.WithDescription("HTTP request duration by method and route template"),
 		metric.WithUnit("ms"),
@@ -71,7 +113,7 @@ func registerExecdMetrics(readSnapshot func() (resources.Snapshot, bool)) error 
 		return err
 	}
 
-	executionDuration, err = meter.Float64Histogram(
+	m.executionDuration, err = meter.Float64Histogram(
 		"execd.execution.duration",
 		metric.WithDescription("Code and command duration by operation and result; background commands measure submission only"),
 		metric.WithUnit("ms"),
@@ -85,7 +127,7 @@ func registerExecdMetrics(readSnapshot func() (resources.Snapshot, bool)) error 
 		return err
 	}
 
-	oomKills, err = meter.Int64Counter(
+	m.oomKills, err = meter.Int64Counter(
 		"execd.system.oom.kills",
 		metric.WithDescription("OOM kills observed in the sandbox cgroup"),
 		metric.WithUnit("{kill}"),
@@ -105,6 +147,9 @@ func registerExecdMetrics(readSnapshot func() (resources.Snapshot, bool)) error 
 			return nil
 		}),
 	)
+	if err == nil {
+		active.Store(&m)
+	}
 	return err
 }
 

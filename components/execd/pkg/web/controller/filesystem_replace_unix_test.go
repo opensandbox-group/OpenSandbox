@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -75,7 +76,7 @@ func TestReplaceContentRefusesNonRegularFile(t *testing.T) {
 // replacement still goes through to the file it points at.
 func TestIsolatedReplaceContentReadsThroughLowerSymlink(t *testing.T) {
 	sessionID, workspace := newTestIsolatedSession(t, "overlay")
-	require.NoError(t, os.WriteFile(filepath.Join(workspace, "file"), []byte("a"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "file"), []byte("a"), 0o640))
 	link := filepath.Join(workspace, "link")
 	require.NoError(t, os.Symlink("file", link))
 	body, err := json.Marshal(map[string]model.ReplaceFileContentItem{link: {Old: "a", New: "b"}})
@@ -86,6 +87,30 @@ func TestIsolatedReplaceContentReadsThroughLowerSymlink(t *testing.T) {
 	NewIsolatedSessionController(ctx).ReplaceContent()
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	mv, err := isolatedRunner.GetMergedView(sessionID)
+	require.NoError(t, err)
+	info, err := mv.Stat(link)
+	require.NoError(t, err)
+	// The copy keeps the target's permissions, not the link's 0777.
+	require.Equal(t, os.FileMode(0o640), info.Mode())
+	data, err := mv.ReadFile(link)
+	require.NoError(t, err)
+	require.Equal(t, "b", string(data))
+}
+
+func TestIsolatedReplaceContentRefusesLowerSymlinkToDirectory(t *testing.T) {
+	sessionID, workspace := newTestIsolatedSession(t, "overlay")
+	require.NoError(t, os.Mkdir(filepath.Join(workspace, "dir"), 0o755))
+	link := filepath.Join(workspace, "link")
+	require.NoError(t, os.Symlink("dir", link))
+	body, err := json.Marshal(map[string]model.ReplaceFileContentItem{link: {Old: "a", New: "b"}})
+	require.NoError(t, err)
+	ctx, rec := newTestContext(http.MethodPost, "/v1/isolated/session/"+sessionID+"/files/replace", body)
+	ctx.Params = gin.Params{{Key: "sessionId", Value: sessionID}}
+
+	NewIsolatedSessionController(ctx).ReplaceContent()
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 }
 
 func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, workspace string) {
@@ -110,6 +135,17 @@ func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, work
 		WorkspaceMode: workspaceMode,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runner.DeleteIsolatedSession(sessionID)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("DeleteIsolatedSession(%s) blocked during cleanup", sessionID)
+		}
+	})
 	return sessionID, workspace
 }

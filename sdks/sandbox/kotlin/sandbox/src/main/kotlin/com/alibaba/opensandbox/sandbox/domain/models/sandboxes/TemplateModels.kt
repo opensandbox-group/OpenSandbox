@@ -254,7 +254,7 @@ class CreateTemplateRequest private constructor(
 /**
  * Detailed information about a fsb golden-image template.
  *
- * @property templateId Server-generated template ID (`tpl_<uuid>`)
+ * @property templateId Server-generated template ID (`tpl-<uuid>`)
  * @property image Source OCI image reference
  * @property publish S3-compatible or repository-only OCI publish target
  * @property format Snapshot storage encoding

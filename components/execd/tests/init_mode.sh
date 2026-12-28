@@ -122,4 +122,28 @@ fi
 stop_stub
 echo "PASS: EXECD_INIT=1 with no command passes the default shell"
 
+# Count external helpers on the common init path without timing shell processes.
+mkdir "$TESTDIR/bin"
+for helper in dirname mkdir tr; do
+    cat > "$TESTDIR/bin/$helper" <<'STUB'
+#!/bin/sh
+echo "${0##*/}" >> "$HELPER_LOG"
+PATH="$ORIGINAL_PATH" exec "${0##*/}" "$@"
+STUB
+    chmod +x "$TESTDIR/bin/$helper"
+done
+export ORIGINAL_PATH="$PATH" HELPER_LOG="$TESTDIR/helpers"
+env_file="$TESTDIR/with space/.env"
+EXECD_INIT=TrUe EXECD=/bin/echo EXECD_ENVS="$env_file" "$BOOTSTRAP" true | grep -q '^--init -- true$'
+test -f "$env_file"
+echo preserved > "$env_file"
+PATH="$TESTDIR/bin:$PATH" EXECD_INIT=1 EXECD=/bin/echo EXECD_ENVS="$env_file" \
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT= "$BOOTSTRAP" true | grep -q '^--init -- true$'
+if [ -s "$HELPER_LOG" ]; then
+    echo "FAIL: redundant init helpers: $(cat "$HELPER_LOG")"
+    exit 1
+fi
+test "$(cat "$env_file")" = preserved
+echo "PASS: init avoids redundant helpers and preserves the env file"
+
 echo "=== all init-mode bootstrap contract tests passed ==="

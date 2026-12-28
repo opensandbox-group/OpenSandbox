@@ -1,4 +1,4 @@
-.PHONY: help install dev-install format lint type-check test test-cov clean docs build publish
+.PHONY: help install dev-install format lint type-check test test-cov clean build publish check ci
 
 # Default target
 help: ## Show this help message
@@ -24,7 +24,7 @@ test: ## Run tests
 	uv run pytest
 
 test-cov: ## Run tests with coverage
-	uv run pytest --cov=src/opensandbox --cov-report=html --cov-report=term
+	uv run pytest --cov=src/code_interpreter --cov-report=html --cov-report=term
 
 clean: ## Clean build artifacts
 	rm -rf build/
@@ -36,9 +36,6 @@ clean: ## Clean build artifacts
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -name "*.pyc" -delete
 
-docs: ## Generate documentation
-	cd docs && uv run sphinx-build -b html . _build/html
-
 build: ## Build package
 	uv build
 
@@ -46,13 +43,6 @@ publish: ## Publish to PyPI (requires authentication)
 	uv publish
 
 # Development workflow targets
-check: format lint type-check ## Run all code quality checks
+check: lint type-check ## Run all code quality checks
 
 ci: dev-install check test ## Run CI pipeline locally
-
-# Docker targets
-docker-build: ## Build Docker image for development
-	docker build -t opensandbox-code-interpreter-dev .
-
-docker-test: ## Run tests in Docker container
-	docker run --rm -v $(PWD):/app opensandbox-code-interpreter-dev make test

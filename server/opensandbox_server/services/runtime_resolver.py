@@ -144,7 +144,7 @@ async def _validate_docker_runtime(
         return
 
     try:
-        info = docker_client.info()
+        info = await asyncio.to_thread(docker_client.info)
         runtimes = info.get("Runtimes", {})
 
         if runtime_name not in runtimes:
@@ -188,8 +188,7 @@ async def _validate_k8s_runtime_class(
         return
 
     try:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, k8s_client.read_runtime_class, runtime_class_name)
+        await asyncio.to_thread(k8s_client.read_runtime_class, runtime_class_name)
         logger.info(f"Kubernetes RuntimeClass '{runtime_class_name}' is available.")
     except ApiException as exc:
         if exc.status == 404:
@@ -208,7 +207,8 @@ async def _validate_k8s_runtime_class(
 
 def _warn_gvisor_egress_incompatibility(config: "AppConfig") -> None:
     """Log a warning when gVisor is configured alongside an egress sidecar image."""
-    egress_image = config.egress.image if getattr(config, "egress", None) else None
+    egress_cfg = getattr(config, "egress", None)
+    egress_image = egress_cfg.image if egress_cfg is not None else None
     if config.secure_runtime and config.secure_runtime.type == "gvisor" and egress_image:
         logger.warning(
             "gVisor runtime is configured with egress sidecar image. "

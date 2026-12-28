@@ -28,9 +28,8 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_SANDBOX_ID,
     OPENSANDBOX_EGRESS_SANDBOX_NAMESPACE,
     OPENSANDBOX_EGRESS_TENANT_NAME,
-    OPENSANDBOX_LIFECYCLE,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
-    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
     SANDBOX_ID_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SANDBOX_SNAPSHOT_ID_LABEL,
@@ -39,8 +38,14 @@ from opensandbox_server.services.egress_signing import (
     build_egress_signing_secret_name,
     generate_sidecar_signing_material,
 )
+from opensandbox_server.services.endpoint_auth import (
+    format_secure_access_annotation,
+    generate_execd_access_token,
+)
 from opensandbox_server.services.helpers import (
+    _is_truthy,
     apply_execd_isolation_config,
+    apply_lifecycle_hooks,
     is_egress_forward_mode,
     split_egress_env,
     scan_detection_egress_env,
@@ -62,7 +67,6 @@ class _CreateWorkloadContext:
     resource_limits: Dict[str, str]
     resource_requests: Dict[str, str]
     egress_settings: Optional[EgressWorkloadSettings]
-    secure_access_token: Optional[str]
     sandbox_env: Dict[str, Optional[str]]
     egress_signing_private_pem: Optional[str] = None
 
@@ -73,8 +77,9 @@ def _build_create_workload_context(
     sandbox_id: str,
     created_at: datetime,
     egress_token_factory: Callable[[], str],
-    secure_access_token_factory: Callable[[], str],
     *,
+    secure_access_key_id: Optional[str] = None,
+    execd_token_factory: Callable[[], str] = generate_execd_access_token,
     sandbox_namespace: Optional[str] = None,
     tenant_name: Optional[str] = None,
 ) -> _CreateWorkloadContext:
@@ -91,10 +96,14 @@ def _build_create_workload_context(
         labels.update(request.metadata)
 
     annotations: Dict[str, str] = {}
-    secure_access_token = None
     if request.secure_access:
-        secure_access_token = secure_access_token_factory()
-        annotations[SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY] = secure_access_token
+        if not secure_access_key_id:
+            raise ValueError(
+                "secureAccess requires ingress.secure_access signing keys to be configured."
+            )
+        annotations[SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] = format_secure_access_annotation(
+            secure_access_key_id
+        )
 
     egress_auth_token = None
     credential_proxy_enabled = bool(
@@ -118,23 +127,18 @@ def _build_create_workload_context(
 
     sandbox_env, egress_env = split_egress_env(request.env)
     apply_execd_isolation_config(sandbox_env, app_config.runtime.execd_isolation_config)
-    if secure_access_token:
-        # execd requires this token on every route except /ping and /ready, so
-        # a peer pod that reaches the execd port directly can no longer use the
-        # sandbox. Routed access keeps working: the same value is published as
-        # the X-EXECD-ACCESS-TOKEN endpoint header and forwarded by the proxy.
-        sandbox_env[EXECD_ACCESS_TOKEN_ENV] = secure_access_token
-    if request.lifecycle is not None and request.lifecycle.has_hooks:
-        # Transport hooks only. idlePolicy/renewalPolicy are control-plane
-        # state; an empty payload would still overwrite hooks persisted in
-        # the image/snapshot, so policy-only lifecycles inject nothing.
-        sandbox_env[OPENSANDBOX_LIFECYCLE] = request.lifecycle.model_dump_json(
-            by_alias=True,
-            exclude_none=True,
-            exclude={"idle_policy", "renewal_policy"},
-        )
+    if request.secure_access:
+        # execd requires a per-sandbox token on every route except /ping and /ready,
+        # so peer pods reaching the execd port directly cannot use the sandbox.
+        # Providers overwrite this with a hashed verifier when
+        # [execd].auth_signing_key_file is configured; otherwise this fallback token
+        # keeps direct pod-IP execd access authenticated.
+        sandbox_env[EXECD_ACCESS_TOKEN_ENV] = execd_token_factory()
+    apply_lifecycle_hooks(sandbox_env, request.lifecycle)
 
-    if credential_proxy_enabled and egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE):
+    if credential_proxy_enabled and _is_truthy(
+        egress_env.get(OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE)
+    ):
         raise ValueError(
             f"'{OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE}' cannot be set when credential proxy is enabled"
         )
@@ -223,7 +227,6 @@ def _build_create_workload_context(
         resource_limits=resource_limits,
         resource_requests=resource_requests,
         egress_settings=egress_settings,
-        secure_access_token=secure_access_token,
         sandbox_env=sandbox_env,
         egress_signing_private_pem=egress_signing_private_pem,
     )

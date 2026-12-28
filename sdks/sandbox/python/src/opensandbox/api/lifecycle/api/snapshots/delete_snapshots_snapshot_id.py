@@ -29,7 +29,6 @@ from ...types import Response
 def _get_kwargs(
     snapshot_id: str,
 ) -> dict[str, Any]:
-
     _kwargs: dict[str, Any] = {
         "method": "delete",
         "url": "/snapshots/{snapshot_id}".format(
@@ -108,12 +107,16 @@ def sync_detailed(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):
@@ -145,12 +148,16 @@ def sync(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):
@@ -177,12 +184,16 @@ async def asyncio_detailed(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):
@@ -212,12 +223,16 @@ async def asyncio(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):

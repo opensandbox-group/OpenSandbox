@@ -30,6 +30,7 @@ from opensandbox_server.api.schema import (
     RenewSandboxExpirationResponse,
     Sandbox,
 )
+from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.diagnostics import DiagnosticContext, DiagnosticResult
 from opensandbox_server.services.validators import (
     RESERVED_METADATA_LABEL_PREFIXES,
@@ -81,7 +82,7 @@ class SandboxService(ABC):
             if infos:
                 addr = infos[0][4][0]
                 if addr:
-                    return addr
+                    return str(addr)
         except OSError:
             pass
 
@@ -121,13 +122,25 @@ class SandboxService(ABC):
         """Raise HTTPException when the sandbox is missing or cannot be resumed."""
         pass
 
+    def resume_sandbox_with_timeout(self, sandbox_id: str, timeout: int) -> None:
+        """Backends must explicitly support changing the lifetime during resume."""
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                "message": "Setting a timeout on resume is not supported. Omit timeout or set it to null.",
+            },
+        )
+
     @abstractmethod
     def renew_expiration(
         self,
         sandbox_id: str,
         request: RenewSandboxExpirationRequest,
+        *,
+        extend_only: bool = False,
     ) -> RenewSandboxExpirationResponse:
-        """Set the requested absolute expiration; HTTPException reports a missing sandbox or renewal failure."""
+        """Set the expiration, preserving later deadlines for access-driven renewals."""
         pass
 
     @abstractmethod

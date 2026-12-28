@@ -78,7 +78,8 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
         var files = new FilesystemAdapter(
             clientWrapper,
             options.ExecdBaseUrl,
-            headers);
+            headers,
+            sseHttpClient: options.HttpClientProvider.SseHttpClient);
         var commands = new CommandsAdapter(
             clientWrapper,
             options.HttpClientProvider.SseHttpClient,

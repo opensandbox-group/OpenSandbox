@@ -24,7 +24,10 @@ from opensandbox.adapters.egress_adapter import EgressAdapter
 from opensandbox.adapters.factory import AdapterFactory
 from opensandbox.adapters.filesystem_adapter import FilesystemAdapter
 from opensandbox.adapters.health_adapter import HealthAdapter
+from opensandbox.adapters.isolated_adapter import IsolatedSessionsAdapter
+from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
 from opensandbox.adapters.metrics_adapter import MetricsAdapter
+from opensandbox.adapters.network_policy_adapter import NetworkPolicyAdapter
 from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
 
 __all__ = [
@@ -34,5 +37,8 @@ __all__ = [
     "CommandsAdapter",
     "EgressAdapter",
     "HealthAdapter",
+    "IsolatedFilesystemAdapter",
+    "IsolatedSessionsAdapter",
     "MetricsAdapter",
+    "NetworkPolicyAdapter",
 ]

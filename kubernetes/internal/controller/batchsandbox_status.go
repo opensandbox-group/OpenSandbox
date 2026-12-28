@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -787,14 +788,14 @@ func (r *BatchSandboxReconciler) persistRuntimeView(
 }
 
 func (r *BatchSandboxReconciler) patchBatchSandboxEndpoints(ctx context.Context, batchSbx *sandboxv1alpha1.BatchSandbox, endpointIPs []string) error {
-	raw, _ := json.Marshal(endpointIPs)
-	if batchSbx.Annotations[annotationSandboxEndpoints] == string(raw) {
+	// Pending Pods reserve empty slots. Avoid advancing resourceVersion until
+	// the first IP arrives, but always allow clearing published addresses.
+	current, exists := batchSbx.Annotations[annotationSandboxEndpoints]
+	if !exists && !slices.ContainsFunc(endpointIPs, func(ip string) bool { return ip != "" }) {
 		return nil
 	}
-	// Skip writing empty endpoints when annotation doesn't exist yet (e.g. sandbox just created, no pods assigned).
-	// Still allow clearing endpoints when annotation was previously set (e.g. pause scenario).
-	_, annotationExists := batchSbx.Annotations[annotationSandboxEndpoints]
-	if !annotationExists && string(raw) == "[]" {
+	raw, _ := json.Marshal(endpointIPs)
+	if current == string(raw) {
 		return nil
 	}
 	log := logf.FromContext(ctx)

@@ -17,6 +17,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -39,7 +40,7 @@ type allocationStore interface {
 	GetAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool) (*poolAllocation, error)
 	SetAllocation(ctx context.Context, pool *sandboxv1alpha1.Pool, allocation *poolAllocation) error
 	ClearAllocation(ctx context.Context, ns string, poolName string) error
-	ReleaseAllocation(ctx context.Context, ns string, poolName string, pods []string)
+	ReleaseAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string)
 	UpdateAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string)
 	// ReleaseSandboxAllocation releases all pods allocated to the given sandbox name.
 	// This is used when a BatchSandbox is deleted and its allocation needs to be cleaned up.
@@ -100,20 +101,17 @@ func (store *inMemoryAllocationStore) Recover(ctx context.Context, c client.Clie
 			newPools[key] = entry
 		}
 
-		for _, podName := range allocation.Pods {
-			entry.data[podName] = sbx.Name
-		}
-		// Filter pods that have already been released (alloc-released records completed recycle).
-		// alloc-release (in-progress) pods must NOT be filtered: the recycle handler is still
-		// processing them and they are still "in use" from the pool's perspective.
 		allocReleased, err := store.syncer.GetReleased(ctx, &sbx)
 		if err != nil {
 			log.Error(err, "Failed to unmarshal sandbox released during recovery", "sandbox", sbx.Name)
 			return err
 		}
-		for _, podName := range allocReleased.Pods {
-			if entry.data[podName] == sbx.Name {
-				delete(entry.data, podName)
+		// Skip completed releases before assigning pods so a previous owner
+		// cannot overwrite a recovered reservation. Keep in-progress alloc-release pods reserved.
+		releasedSet := sets.New(allocReleased.Pods...)
+		for _, podName := range allocation.Pods {
+			if !releasedSet.Has(podName) {
+				entry.data[podName] = sbx.Name
 			}
 		}
 
@@ -174,14 +172,18 @@ func (store *inMemoryAllocationStore) SetAllocation(ctx context.Context, pool *s
 	return nil
 }
 
-func (store *inMemoryAllocationStore) ReleaseAllocation(ctx context.Context, ns string, poolName string, pods []string) {
+// ReleaseAllocation removes only reservations still owned by sandboxName. An empty
+// sandboxName is reserved for pool-level cleanup of orphan or foreign pods.
+func (store *inMemoryAllocationStore) ReleaseAllocation(ctx context.Context, ns string, poolName string, sandboxName string, pods []string) {
 	entry := store.getOrCreatePool(ns, poolName)
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
 	for _, podName := range pods {
-		delete(entry.data, podName)
+		if sandboxName == "" || entry.data[podName] == sandboxName {
+			delete(entry.data, podName)
+		}
 	}
 }
 
@@ -490,7 +492,7 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes 
 	allRequest := make([]*algorithm.SandboxRequest, 0, len(sandboxes))
 	for _, sandbox := range sandboxes {
 		existingSandboxes[sandbox.Name] = struct{}{}
-		request, err := allocator.getSandboxRequest(ctx, sandbox)
+		request, err := allocator.getSandboxRequest(ctx, sandbox, podAllocation)
 		if err != nil {
 			return nil, err
 		}
@@ -513,7 +515,7 @@ func (allocator *defaultAllocator) getAllRequest(ctx context.Context, sandboxes 
 	return allRequest, nil
 }
 
-func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) (*algorithm.SandboxRequest, error) {
+func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox, podAllocation map[string]string) (*algorithm.SandboxRequest, error) {
 	allocated, err := allocator.GetSandboxAllocation(ctx, sandbox)
 	if err != nil {
 		return nil, err
@@ -523,6 +525,11 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 		return nil, err
 	}
 
+	request := &algorithm.SandboxRequest{
+		SandboxName:   sandbox.Name,
+		CurAllocation: allocated,
+		CurReleased:   released,
+	}
 	deleting := !sandbox.DeletionTimestamp.IsZero()
 	var release []string
 	if deleting && !controllerutil.ContainsFinalizer(sandbox, finalizerTaskCleanup) {
@@ -532,29 +539,37 @@ func (allocator *defaultAllocator) getSandboxRequest(ctx context.Context, sandbo
 		// While task cleanup owns the pods, only recycle explicit handoffs.
 		// The same annotation carries normal task completion and pause releases.
 		release, err = allocator.getSandboxRelease(ctx, sandbox)
-		if err != nil {
+	}
+
+	releasedSet := sets.New(released...)
+	if err != nil {
+		var syntaxErr *json.SyntaxError
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &syntaxErr) && !errors.As(err, &typeErr) {
 			return nil, err
 		}
+		// Skip both allocation and release for this sandbox only if the
+		// store still excludes its outstanding Pods from the free list.
+		for _, pod := range allocated {
+			if !releasedSet.Has(pod) && podAllocation[pod] != sandbox.Name {
+				return nil, fmt.Errorf("cannot verify reservation for pod %s of sandbox %s: %w", pod, sandbox.Name, err)
+			}
+		}
+		logf.FromContext(ctx).Error(err, "Skipping sandbox with malformed alloc-release", "sandbox", client.ObjectKeyFromObject(sandbox))
+		return request, nil
 	}
-	releasedSet := sets.New(released...)
-	toRelease := make([]string, 0, len(release))
+
+	request.ToRelease = make([]string, 0, len(release))
 	for _, pod := range release {
 		if !releasedSet.Has(pod) {
-			toRelease = append(toRelease, pod)
+			request.ToRelease = append(request.ToRelease, pod)
 		}
 	}
 
-	var supplement int32
 	if !deleting && sandbox.Spec.Replicas != nil {
-		supplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
+		request.PodSupplement = max(*sandbox.Spec.Replicas-int32(len(allocated)), 0)
 	}
-	return &algorithm.SandboxRequest{
-		SandboxName:   sandbox.Name,
-		CurAllocation: allocated,
-		CurReleased:   released,
-		PodSupplement: supplement,
-		ToRelease:     toRelease,
-	}, nil
+	return request, nil
 }
 
 func (allocator *defaultAllocator) GetSandboxAllocation(ctx context.Context, sandbox *sandboxv1alpha1.BatchSandbox) ([]string, error) {
@@ -601,7 +616,7 @@ func (allocator *defaultAllocator) ClearPoolAllocation(ctx context.Context, ns s
 }
 
 func (allocator *defaultAllocator) ReleasePodsAllocation(ctx context.Context, ns string, poolName string, pods []string) {
-	allocator.store.ReleaseAllocation(ctx, ns, poolName, pods)
+	allocator.store.ReleaseAllocation(ctx, ns, poolName, "", pods)
 }
 
 // SyncSandboxAllocation updates the in-memory allocation store and then persists to the sandbox annotation.
@@ -647,7 +662,7 @@ func (allocator *defaultAllocator) SyncSandboxReleased(ctx context.Context, sand
 	}
 
 	// Phase 2: release from in-memory store only after the annotation is durably committed.
-	allocator.store.ReleaseAllocation(ctx, sandbox.Namespace, poolRef, pods)
+	allocator.store.ReleaseAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, pods)
 	return nil
 }
 

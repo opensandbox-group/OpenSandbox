@@ -132,6 +132,15 @@ func (s *Sandbox) DeleteSession(ctx context.Context, sessionID string) error {
 	return s.execd.DeleteSession(ctx, sessionID)
 }
 
+// GetLifecycleStatus returns the startup state and hook results without waiting
+// for startup to finish. [Sandbox.Ping] can succeed while preStart is running.
+func (s *Sandbox) GetLifecycleStatus(ctx context.Context) (*LifecycleStatus, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetLifecycleStatus(ctx)
+}
+
 // GetMetrics returns current system resource metrics from the sandbox.
 func (s *Sandbox) GetMetrics(ctx context.Context) (*Metrics, error) {
 	if s.execd == nil {
@@ -146,4 +155,12 @@ func (s *Sandbox) GetMetricsWithThrottling(ctx context.Context) (*MetricsWithThr
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
 	return s.execd.GetMetricsWithThrottling(ctx)
+}
+
+// GetMetricsWithPressure returns resource usage, CPU throttling and pressure.
+func (s *Sandbox) GetMetricsWithPressure(ctx context.Context) (*MetricsWithPressure, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetMetricsWithPressure(ctx)
 }

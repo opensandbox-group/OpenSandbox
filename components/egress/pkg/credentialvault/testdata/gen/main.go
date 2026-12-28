@@ -30,7 +30,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
 )
 
@@ -105,21 +104,18 @@ func mustJSON(v any) []byte {
 }
 
 func makeJWK(pub *ecdsa.PublicKey, kid string) jwkItem {
-	jwk := jose.JSONWebKey{
-		Key:       pub,
-		KeyID:     kid,
-		Algorithm: string(jose.ES512),
-		Use:       "sig",
+	var xBuf, yBuf [coordBytes]byte
+	pub.X.FillBytes(xBuf[:])
+	pub.Y.FillBytes(yBuf[:])
+	return jwkItem{
+		Kty: "EC",
+		Crv: "P-521",
+		X:   b64(xBuf[:]),
+		Y:   b64(yBuf[:]),
+		Kid: kid,
+		Alg: "ES512",
+		Use: "sig",
 	}
-	raw, err := jwk.Public().MarshalJSON()
-	if err != nil {
-		panic(err)
-	}
-	var item jwkItem
-	if err := json.Unmarshal(raw, &item); err != nil {
-		panic(err)
-	}
-	return item
 }
 
 func signES512(key *ecdsa.PrivateKey, header, claims map[string]any) string {

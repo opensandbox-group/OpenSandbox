@@ -296,19 +296,6 @@ def build_k8s_secret_reader(
     return reader
 
 
-def build_jwks_service_from_config(
-    kubernetes_config,
-    core_v1_api: object,
-    sidecar_reader: Optional[SidecarKeyReader] = None,
-) -> JWKSService:
-    namespace = kubernetes_config.namespace or "default"
-    return JWKSService(
-        secret_names=kubernetes_config.egress_signing_key_secrets,
-        reader=build_k8s_secret_reader(core_v1_api, namespace),
-        sidecar_reader=sidecar_reader,
-    )
-
-
 def build_sidecar_only_jwks_service(
     sidecar_reader: SidecarKeyReader,
 ) -> JWKSService:

@@ -126,22 +126,6 @@ def relay_get(service, sandbox_id: str) -> dict:
     return policy_status(state["policy"])
 
 
-def relay_put(service, sandbox_id: str, normalized: dict) -> dict:
-    """PUT a full replace (creates the record when absent)."""
-    _, body = _relay(
-        service,
-        sandbox_id,
-        method="PUT",
-        payload=json.dumps({"policy": normalized}).encode("utf-8"),
-    )
-    try:
-        ack = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        ack = None
-    policy = (ack or {}).get("policy")
-    return policy_status(policy if isinstance(policy, dict) else normalized)
-
-
 def _parse_policy_ack(body: bytes, fallback: dict | None = None) -> dict:
     try:
         ack = json.loads(body.decode("utf-8"))

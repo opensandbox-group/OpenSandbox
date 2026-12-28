@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter
 
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.EntryInfo
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.MoveEntry
@@ -97,11 +98,24 @@ object FilesystemConverter {
 
     /**
      * Converts list of domain ContentReplaceEntry to map of path to API ReplaceFileContentItem.
+     *
+     * The request body holds one item per path, so a second entry for the same
+     * path would silently replace the first and that edit would never be applied.
+     *
+     * @throws InvalidArgumentException if two entries have the same path
      */
     fun List<ContentReplaceEntry>.toApiReplaceFileContentMap(): Map<String, ApiReplaceFileContentItem> {
-        return this.associate { entry ->
-            entry.path to entry.toApiReplaceFileContentItem()
+        val items = LinkedHashMap<String, ApiReplaceFileContentItem>(this.size)
+        for (entry in this) {
+            if (items.containsKey(entry.path)) {
+                throw InvalidArgumentException(
+                    "Duplicate replace entry for path \"${entry.path}\": " +
+                        "only one replacement per file is supported in a single request",
+                )
+            }
+            items[entry.path] = entry.toApiReplaceFileContentItem()
         }
+        return items
     }
 
     /**

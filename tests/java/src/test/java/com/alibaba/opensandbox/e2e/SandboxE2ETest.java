@@ -24,6 +24,7 @@ import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.*;
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.*;
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.*;
+import com.alibaba.opensandbox.sandbox.domain.services.FilesystemWatch;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -1521,6 +1522,34 @@ public class SandboxE2ETest extends BaseE2ETest {
         assertEquals("line1\nline2", result3);
 
         sandbox.files().deleteFiles(List.of(testPath));
+    }
+
+    @Test
+    @Order(5)
+    @DisplayName("Watch files: a write is reported and removing the directory ends the watch")
+    @Timeout(value = 1, unit = TimeUnit.MINUTES)
+    void testWatchFiles() throws Exception {
+        assertNotNull(sandbox);
+
+        String dir = "/tmp/watch-e2e";
+        String file = dir + "/a.txt";
+        sandbox.files()
+                .createDirectories(List.of(WriteEntry.builder().path(dir).mode(755).build()));
+        List<FilesystemEvent> events = new CopyOnWriteArrayList<>();
+        try (FilesystemWatch watch = sandbox.files().watch(dir, events::add)) {
+            sandbox.files().write(List.of(WriteEntry.builder().path(file).data("hello").build()));
+            sandbox.files().deleteDirectories(List.of(dir));
+            watch.await();
+        }
+
+        assertEquals("init", events.get(0).getType());
+        assertTrue(
+                events.stream()
+                        .anyMatch(e -> e.getType().equals("create") && file.equals(e.getPath())),
+                "no create event for " + file + ": " + events);
+        FilesystemEvent last = events.get(events.size() - 1);
+        assertEquals("remove", last.getType());
+        assertEquals(dir, last.getPath());
     }
 
     @Test

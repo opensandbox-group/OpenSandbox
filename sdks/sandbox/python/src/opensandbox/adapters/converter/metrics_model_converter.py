@@ -53,4 +53,13 @@ class MetricsModelConverter:
             workload_cpu_throttled_usec=(
                 None if isinstance(api_metrics.workload_cpu_throttled_usec, Unset) else api_metrics.workload_cpu_throttled_usec
             ),
+            cpu_some_pressure_avg10=(
+                None if isinstance(api_metrics.cpu_some_pressure_avg10, Unset) else api_metrics.cpu_some_pressure_avg10
+            ),
+            mem_full_pressure_avg10=(
+                None if isinstance(api_metrics.mem_full_pressure_avg10, Unset) else api_metrics.mem_full_pressure_avg10
+            ),
+            io_full_pressure_avg10=(
+                None if isinstance(api_metrics.io_full_pressure_avg10, Unset) else api_metrics.io_full_pressure_avg10
+            ),
         )

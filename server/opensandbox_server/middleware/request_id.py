@@ -21,6 +21,7 @@ by request_id. Response includes X-Request-ID for client-side tracing.
 """
 
 import logging
+import re
 import uuid
 from contextvars import ContextVar
 from typing import Callable
@@ -34,6 +35,18 @@ from starlette.responses import Response
 request_id_ctx: ContextVar[str | None] = ContextVar("request_id", default=None)
 
 X_REQUEST_ID_HEADER = "X-Request-ID"
+_MAX_REQUEST_ID_LENGTH = 128
+# Printable ASCII without control chars, whitespace/newlines, or log-framing brackets.
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:/@+-]{1,128}$")
+
+
+def sanitize_request_id(raw: str | None) -> str:
+    """Return stripped request ID if safe for logs/headers, else generate a fresh UUID hex."""
+    if raw is not None:
+        candidate = raw.strip()
+        if 0 < len(candidate) <= _MAX_REQUEST_ID_LENGTH and _SAFE_REQUEST_ID_RE.fullmatch(candidate):
+            return candidate
+    return uuid.uuid4().hex
 
 
 def get_request_id() -> str | None:
@@ -51,8 +64,7 @@ class RequestIdMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        raw = request.headers.get(X_REQUEST_ID_HEADER)
-        request_id = (raw and raw.strip()) or uuid.uuid4().hex
+        request_id = sanitize_request_id(request.headers.get(X_REQUEST_ID_HEADER))
         token = request_id_ctx.set(request_id)
         try:
             response = await call_next(request)

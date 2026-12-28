@@ -16,8 +16,11 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -292,4 +295,255 @@ func TestE2E_ManualCleanup(t *testing.T) {
 	}
 
 	t.Log("Manual cleanup e2e passed")
+}
+
+func hasEgressRule(rules []opensandbox.NetworkRule, action, target string) bool {
+	return slices.ContainsFunc(rules, func(r opensandbox.NetworkRule) bool {
+		return r.Action == action && r.Target == target
+	})
+}
+
+func hasPortScopedRule(rules []opensandbox.NetworkRule, action, target string, ports []int) bool {
+	return slices.ContainsFunc(rules, func(r opensandbox.NetworkRule) bool {
+		return r.Action == action && r.Target == target && slices.Equal(r.Ports, ports)
+	})
+}
+
+func commandSucceeded(ctx context.Context, sb *opensandbox.Sandbox, cmd string) bool {
+	exec, err := sb.RunCommand(ctx, cmd, nil)
+	return err == nil && exec != nil && exec.Error == nil && (exec.ExitCode == nil || *exec.ExitCode == 0)
+}
+
+func requireEgressAllowed(t *testing.T, ctx context.Context, sb *opensandbox.Sandbox, url string) {
+	t.Helper()
+	cmd := fmt.Sprintf("curl -fsSI --max-time 10 %s >/dev/null", url)
+	require.Eventually(t, func() bool {
+		return commandSucceeded(ctx, sb, cmd)
+	}, 45*time.Second, 2*time.Second, "expected %s to be allowed", url)
+}
+
+func requireEgressBlocked(t *testing.T, ctx context.Context, sb *opensandbox.Sandbox, url string) {
+	t.Helper()
+	cmd := fmt.Sprintf("curl -fsSI --max-time 8 %s >/dev/null", url)
+	require.Eventually(t, func() bool {
+		return !commandSucceeded(ctx, sb, cmd)
+	}, 45*time.Second, 2*time.Second, "expected %s to be blocked", url)
+}
+
+func tcpConnectsInSandbox(ctx context.Context, sb *opensandbox.Sandbox, host string, port int) bool {
+	cmd := fmt.Sprintf("timeout 5 bash -c 'echo > /dev/tcp/%s/%d' 2>/dev/null", host, port)
+	return commandSucceeded(ctx, sb, cmd)
+}
+
+func createEgressSandbox(
+	t *testing.T,
+	ctx context.Context,
+	cfg opensandbox.ConnectionConfig,
+	policy *opensandbox.NetworkPolicy,
+	metadata map[string]string,
+) *opensandbox.Sandbox {
+	t.Helper()
+	sb, err := opensandbox.CreateSandbox(ctx, cfg, opensandbox.SandboxCreateOptions{
+		Image:          getDefaultImage(),
+		Env:            map[string]string{"EXECD_API_GRACE_SHUTDOWN": "3s", "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms"},
+		ResourceLimits: getE2eSandboxResource(),
+		NetworkPolicy:  policy,
+		Metadata:       metadata,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = sb.Kill(context.Background())
+		_ = sb.Close()
+	})
+	return sb
+}
+
+func TestE2E_NetworkPolicyCreate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	sb := createEgressSandbox(t, ctx, getConnectionConfig(t), &opensandbox.NetworkPolicy{
+		DefaultAction: "deny",
+		Egress:        []opensandbox.NetworkRule{{Action: "allow", Target: "pypi.org"}},
+	}, map[string]string{"test": "go-e2e-network-policy-create"})
+
+	requireEgressBlocked(t, ctx, sb, "https://www.github.com")
+	requireEgressAllowed(t, ctx, sb, "https://pypi.org")
+}
+
+func TestE2E_NetworkPolicyGetAndPatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	sb := createEgressSandbox(t, ctx, getConnectionConfig(t), &opensandbox.NetworkPolicy{
+		DefaultAction: "deny",
+		Egress:        []opensandbox.NetworkRule{{Action: "allow", Target: "pypi.org"}},
+	}, map[string]string{"test": "go-e2e-network-policy-patch"})
+
+	initial, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, initial.Policy)
+	require.Equal(t, "deny", initial.Policy.DefaultAction)
+	require.True(t, hasEgressRule(initial.Policy.Egress, "allow", "pypi.org"))
+
+	requireEgressBlocked(t, ctx, sb, "https://www.github.com")
+	requireEgressAllowed(t, ctx, sb, "https://pypi.org")
+
+	_, err = sb.PatchEgressRules(ctx, []opensandbox.NetworkRule{
+		{Action: "allow", Target: "www.github.com"},
+		{Action: "deny", Target: "pypi.org"},
+	})
+	require.NoError(t, err)
+
+	patched, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, patched.Policy)
+	require.True(t, hasEgressRule(patched.Policy.Egress, "allow", "www.github.com"))
+	require.True(t, hasEgressRule(patched.Policy.Egress, "deny", "pypi.org"))
+
+	requireEgressAllowed(t, ctx, sb, "https://www.github.com")
+	requireEgressBlocked(t, ctx, sb, "https://pypi.org")
+}
+
+func TestE2E_NetworkPolicyPortScopedRules(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	cfg := getConnectionConfig(t)
+	sb := createEgressSandbox(t, ctx, cfg, &opensandbox.NetworkPolicy{
+		DefaultAction: "deny",
+		Egress: []opensandbox.NetworkRule{
+			{Action: "allow", Target: "1.1.1.1", Ports: []int{443}},
+			{Action: "allow", Target: "pypi.org"},
+		},
+	}, map[string]string{"test": "go-e2e-network-policy-ports"})
+
+	initial, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, initial.Policy)
+	require.True(t, hasPortScopedRule(initial.Policy.Egress, "allow", "1.1.1.1", []int{443}),
+		"IP+ports rule must round-trip with its port scope")
+
+	_, err = sb.PatchEgressRules(ctx, []opensandbox.NetworkRule{
+		{Action: "deny", Ports: []int{25}},
+		{Action: "allow", Ports: []int{53}},
+	})
+	require.NoError(t, err)
+
+	patched, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, patched.Policy)
+	require.True(t, hasPortScopedRule(patched.Policy.Egress, "deny", "", []int{25}), "port-only deny rule missing after PATCH")
+	require.True(t, hasPortScopedRule(patched.Policy.Egress, "allow", "", []int{53}), "port-only allow rule missing after PATCH")
+	require.True(t, hasPortScopedRule(patched.Policy.Egress, "allow", "1.1.1.1", []int{443}), "IP+ports rule must survive PATCH")
+	require.True(t, hasEgressRule(patched.Policy.Egress, "allow", "pypi.org"), "domain rule must survive PATCH")
+
+	// Domain + ports must be rejected server-side with HTTP 400.
+	_, err = opensandbox.CreateSandbox(ctx, cfg, opensandbox.SandboxCreateOptions{
+		Image:          getDefaultImage(),
+		ResourceLimits: getE2eSandboxResource(),
+		NetworkPolicy: &opensandbox.NetworkPolicy{
+			DefaultAction: "deny",
+			Egress:        []opensandbox.NetworkRule{{Action: "allow", Target: "example.com", Ports: []int{443}}},
+		},
+	})
+	require.Error(t, err)
+	var apiErr *opensandbox.APIError
+	require.True(t, errors.As(err, &apiErr), "expected APIError for domain+ports, got %T: %v", err, err)
+	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+
+	if strings.Contains(patched.EnforcementMode, "nft") || strings.Contains(patched.Mode, "nft") {
+		require.Eventually(t, func() bool {
+			return tcpConnectsInSandbox(ctx, sb, "1.1.1.1", 443)
+		}, 45*time.Second, 2*time.Second, "TCP/443 to 1.1.1.1 must be allowed by IP+ports rule")
+		require.Eventually(t, func() bool {
+			return !tcpConnectsInSandbox(ctx, sb, "1.1.1.1", 80)
+		}, 45*time.Second, 2*time.Second, "TCP/80 to 1.1.1.1 must be blocked by port scope")
+	} else {
+		t.Logf("mode=%s enforcementMode=%s: structural port-scoped assertions only", patched.Mode, patched.EnforcementMode)
+	}
+}
+
+func TestE2E_NetworkPolicyDelete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	sb := createEgressSandbox(t, ctx, getConnectionConfig(t), &opensandbox.NetworkPolicy{
+		DefaultAction: "deny",
+		Egress: []opensandbox.NetworkRule{
+			{Action: "allow", Target: "pypi.org"},
+			{Action: "allow", Target: "www.github.com"},
+		},
+	}, map[string]string{"test": "go-e2e-network-policy-delete"})
+
+	initial, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, initial.Policy)
+	require.True(t, hasEgressRule(initial.Policy.Egress, "allow", "pypi.org"))
+	require.True(t, hasEgressRule(initial.Policy.Egress, "allow", "www.github.com"))
+
+	requireEgressAllowed(t, ctx, sb, "https://pypi.org")
+	requireEgressAllowed(t, ctx, sb, "https://www.github.com")
+
+	// Include a nonexistent target to verify DELETE idempotency.
+	_, err = sb.DeleteEgressRules(ctx, []string{"www.github.com", "nonexistent.example.com"})
+	require.NoError(t, err)
+
+	deleted, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, deleted.Policy)
+	require.Equal(t, "deny", deleted.Policy.DefaultAction)
+	require.False(t, hasEgressRule(deleted.Policy.Egress, "allow", "www.github.com"))
+	require.True(t, hasEgressRule(deleted.Policy.Egress, "allow", "pypi.org"))
+
+	requireEgressBlocked(t, ctx, sb, "https://www.github.com")
+	requireEgressAllowed(t, ctx, sb, "https://pypi.org")
+
+	// Repeating DELETE must remain idempotent and leave remaining rules intact.
+	_, err = sb.DeleteEgressRules(ctx, []string{"www.github.com"})
+	require.NoError(t, err)
+	unchanged, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, unchanged.Policy)
+	require.Equal(t, deleted.Policy.Egress, unchanged.Policy.Egress)
+}
+
+func TestE2E_NetworkPolicyGetAndPatchWithServerProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	cfg := getConnectionConfig(t)
+	cfg.UseServerProxy = true
+	sb := createEgressSandbox(t, ctx, cfg, &opensandbox.NetworkPolicy{
+		DefaultAction: "deny",
+		Egress:        []opensandbox.NetworkRule{{Action: "allow", Target: "pypi.org"}},
+	}, map[string]string{"test": "go-e2e-network-policy-server-proxy"})
+
+	endpoint, err := sb.GetEndpoint(ctx, opensandbox.DefaultEgressPort)
+	require.NoError(t, err)
+	require.Contains(t, endpoint.Endpoint, fmt.Sprintf("/sandboxes/%s/proxy/%d", sb.ID(), opensandbox.DefaultEgressPort))
+
+	initial, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, initial.Policy)
+	require.Equal(t, "deny", initial.Policy.DefaultAction)
+	require.True(t, hasEgressRule(initial.Policy.Egress, "allow", "pypi.org"))
+
+	requireEgressBlocked(t, ctx, sb, "https://www.github.com")
+	requireEgressAllowed(t, ctx, sb, "https://pypi.org")
+
+	_, err = sb.PatchEgressRules(ctx, []opensandbox.NetworkRule{
+		{Action: "allow", Target: "www.github.com"},
+		{Action: "deny", Target: "pypi.org"},
+	})
+	require.NoError(t, err)
+
+	patched, err := sb.GetEgressPolicy(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, patched.Policy)
+	require.True(t, hasEgressRule(patched.Policy.Egress, "allow", "www.github.com"))
+	require.True(t, hasEgressRule(patched.Policy.Egress, "deny", "pypi.org"))
+
+	requireEgressAllowed(t, ctx, sb, "https://www.github.com")
+	requireEgressBlocked(t, ctx, sb, "https://pypi.org")
 }

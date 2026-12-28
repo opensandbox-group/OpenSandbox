@@ -386,7 +386,10 @@ async def test_pause_resume_kill_call_openapi(monkeypatch: pytest.MonkeyPatch) -
         calls.append(("pause", sandbox_id))
         return _Resp(status_code=204, parsed=None)
 
-    async def _ok_resume(*, client, sandbox_id):
+    async def _ok_resume(*, client, sandbox_id, body):
+        from opensandbox.api.lifecycle.types import UNSET
+
+        assert body is UNSET
         calls.append(("resume", sandbox_id))
         return _Resp(status_code=204, parsed=None)
 
@@ -681,7 +684,10 @@ async def test_get_sandbox_endpoint_logs_warning_and_not_error_on_failure(
 async def test_resume_sandbox_logs_warning_and_not_error_on_failure(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async def _boom(*, client, sandbox_id):
+    async def _boom(*, client, sandbox_id, body):
+        from opensandbox.api.lifecycle.types import UNSET
+
+        assert body is UNSET
         raise RuntimeError("resume exploded")
 
     monkeypatch.setattr(

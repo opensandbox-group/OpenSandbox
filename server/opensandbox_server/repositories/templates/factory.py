@@ -21,22 +21,38 @@ from typing import Optional, Protocol
 from functools import cache
 
 from opensandbox_server.config import AppConfig, get_config
+from opensandbox_server.services.templates.template_models import (
+    FastSandboxTemplateListQuery,
+    FastSandboxTemplateListResult,
+    FastSandboxTemplatePhase,
+    FastSandboxTemplateRecord,
+)
 
 
 class FastSandboxTemplateRepository(Protocol):
     """Storage contract for the fsb template catalog."""
 
-    def create(self, record): ...
+    def create(self, record: FastSandboxTemplateRecord) -> FastSandboxTemplateRecord: ...
 
-    def get(self, template_id: str, namespace: str): ...
+    def get(self, template_id: str, namespace: str) -> Optional[FastSandboxTemplateRecord]: ...
 
-    def get_by_crd_name(self, namespace: str, crd_name: str): ...
+    def get_by_crd_name(
+        self, namespace: str, crd_name: str
+    ) -> Optional[FastSandboxTemplateRecord]: ...
 
-    def list(self, query): ...
+    def list(self, query: FastSandboxTemplateListQuery) -> FastSandboxTemplateListResult: ...
 
-    def namespaces(self): ...
+    def namespaces(self) -> list[str]: ...
 
-    def update_status(self, template_id: str, namespace: str, *, phase, manifest_ref, message) -> bool: ...
+    def update_status(
+        self,
+        template_id: str,
+        namespace: str,
+        *,
+        phase: FastSandboxTemplatePhase,
+        manifest_ref: Optional[str],
+        message: Optional[str],
+    ) -> bool: ...
 
     def delete(self, template_id: str, namespace: str) -> None: ...
 
@@ -56,7 +72,7 @@ def create_fsb_template_repository(
     store_config = active_config.store
 
     if store_config.type == "sqlite":
-        return SQLiteFastSandboxTemplateRepository(store_config.path)  # type: ignore[return-value]
+        return SQLiteFastSandboxTemplateRepository(store_config.path)
     if store_config.type == "postgresql":
         postgresql_config = store_config.postgresql
         dsn = postgresql_config.dsn
@@ -68,7 +84,7 @@ def create_fsb_template_repository(
             max_pool_size=postgresql_config.max_pool_size,
             connect_timeout_seconds=postgresql_config.connect_timeout_seconds,
             pool_timeout_seconds=postgresql_config.pool_timeout_seconds,
-        )  # type: ignore[return-value]
+        )
 
     raise ValueError(f"Unsupported fsb template store type: {store_config.type}")
 

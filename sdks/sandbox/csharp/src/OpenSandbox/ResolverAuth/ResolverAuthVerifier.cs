@@ -390,7 +390,7 @@ public static class ResolverAuthVerifier
         }
     }
 
-    public static async Task<string> VerifyCredentialAsync(
+    public static Task<string> VerifyCredentialAsync(
         string credential,
         string? jwkJson,
         string documentSubject,
@@ -404,6 +404,28 @@ public static class ResolverAuthVerifier
         }
 
         var jwk = LoadPublicECP521Jwk(jwkJson!, precheck.ParsedKid.Raw, precheck.Alg);
+        return VerifyPrecheckedCredentialAsync(precheck, credential, jwk, documentSubject, config, nowEpochSeconds);
+    }
+
+    internal static async Task<string> VerifyPrecheckedCredentialAsync(
+        PrecheckResult precheck,
+        string credential,
+        JsonWebKey? jwk,
+        string documentSubject,
+        VerifierConfig config,
+        long nowEpochSeconds)
+    {
+        if (jwk is null)
+        {
+            throw new VerifyException(ErrUnknownKid, $"kid '{precheck.ParsedKid.Raw}' absent from JWKS");
+        }
+
+        if (jwk.HasPrivateKey || jwk.Kty != "EC" || jwk.Crv != "P-521" || jwk.Use != "sig" ||
+            jwk.Alg != precheck.Alg || jwk.Kid != precheck.ParsedKid.Raw)
+        {
+            throw new VerifyException(ErrUnknownKid, "JWK does not match public EC/P-521/sig and header alg/kid");
+        }
+
         var validationParameters = new TokenValidationParameters
         {
             ValidateIssuerSigningKey = true,
@@ -439,33 +461,38 @@ public static class ResolverAuthVerifier
         }
 
         if (!TryStrictInt64(claims, "iat", out var iat) || !TryStrictInt64(claims, "exp", out var exp) ||
-            exp - iat <= 0 || exp - iat > TtlMaxSeconds)
+            exp <= iat || unchecked((ulong)exp - (ulong)iat) > (ulong)TtlMaxSeconds)
         {
             throw new VerifyException(ErrWindow, $"iat/exp must be integer seconds with exp-iat in (0, {TtlMaxSeconds}]");
         }
 
-        if (nowEpochSeconds > exp + LeewaySeconds)
+        if (exp <= long.MaxValue - LeewaySeconds && nowEpochSeconds > exp + LeewaySeconds)
         {
             throw new VerifyException(ErrExpired, "credential expired");
         }
 
-        if (iat > nowEpochSeconds + LeewaySeconds)
+        if (nowEpochSeconds <= long.MaxValue - LeewaySeconds && iat > nowEpochSeconds + LeewaySeconds)
         {
             throw new VerifyException(ErrIatFuture, "iat is too far in the future");
         }
 
-        if (string.IsNullOrEmpty(jwt.Id))
+        if (!claims.TryGetProperty("jti", out var jtiEl) || jtiEl.ValueKind != JsonValueKind.String || string.IsNullOrEmpty(jtiEl.GetString()))
         {
             throw new VerifyException(ErrJtiMissing, "jti claim must be a non-empty string");
         }
 
-        if (string.IsNullOrEmpty(jwt.Subject) || jwt.Subject != documentSubject)
+        if (!claims.TryGetProperty("sub", out var subEl) || subEl.ValueKind != JsonValueKind.String)
+        {
+            throw new VerifyException(ErrSubjectMismatch, "JWT sub does not equal the resolve document subject");
+        }
+        var subject = subEl.GetString();
+        if (string.IsNullOrEmpty(subject) || subject != documentSubject)
         {
             throw new VerifyException(ErrSubjectMismatch, "JWT sub does not equal the resolve document subject");
         }
 
-        AssertKidScope(precheck.ParsedKid, jwt.Subject, config);
-        return jwt.Subject;
+        AssertKidScope(precheck.ParsedKid, subject!, config);
+        return subject!;
     }
 
     private static bool TryStrictInt64(JsonElement obj, string name, out long value)
