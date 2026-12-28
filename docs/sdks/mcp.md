@@ -78,7 +78,7 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 
 ## Available MCP Tools
 
-Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_create` or `sandbox_connect` (`sandbox_list` queries the server directly). Use the [SDKs](/sdks/) or [CLI](/cli/) to manage snapshots and templates, work with [Client Pool](/guides/client-pool), or configure [Credential Vault](/guides/credential-vault).
+Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_create`, `sandbox_connect`, or `sandbox_resume` (`sandbox_list` queries the server directly). Use the [SDKs](/sdks/) or [CLI](/cli/) to manage snapshots and templates, work with [Client Pool](/guides/client-pool), or configure [Credential Vault](/guides/credential-vault).
 
 ### Sandbox Lifecycle
 
@@ -86,6 +86,8 @@ Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_crea
 |------|-------------|
 | `sandbox_create` | Create and register a sandbox from exactly one of `image`, `template_id`, or `snapshot_id` |
 | `sandbox_connect` | Attach to an existing running sandbox by ID |
+| `sandbox_pause` | Pause a running sandbox, preserving its state; it leaves the MCP session until `sandbox_resume` |
+| `sandbox_resume` | Resume a paused sandbox and register its `sandbox_id` in the MCP session |
 | `sandbox_list` | List sandboxes on the server with optional state/metadata filters |
 | `sandbox_get_info` | Inspect sandbox state, status reason, and expiration |
 | `sandbox_renew` | Set sandbox expiration to `now + timeout_seconds` |

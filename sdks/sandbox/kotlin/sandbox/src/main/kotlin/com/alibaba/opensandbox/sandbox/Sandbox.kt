@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
@@ -480,6 +481,9 @@ class Sandbox internal constructor(
          * @param metadata Metadata for the sandbox
          * @param networkPolicy Optional outbound network policy (egress)
          * @param extensions Optional extension parameters for server-side customized behaviors
+         * @param idlePolicy Optional idle behavior (OSEP-0024, fast-sandbox only)
+         * @param env Runtime environment overrides for new commands/sessions
+         * @param secureAccess Whether to enable secured access for sandbox endpoints
          * @param connectionConfig Connection configuration
          * @param healthCheck Custom health check function (optional)
          * @param healthCheckPollingInterval Polling interval for readiness/health check
@@ -496,6 +500,7 @@ class Sandbox internal constructor(
             extensions: Map<String, String>,
             idlePolicy: IdlePolicy?,
             env: Map<String, String>,
+            secureAccess: Boolean,
             connectionConfig: ConnectionConfig,
             healthCheck: ((Sandbox) -> Boolean)?,
             healthCheckPollingInterval: Duration,
@@ -523,6 +528,7 @@ class Sandbox internal constructor(
                                 extensions = extensions,
                                 idlePolicy = idlePolicy,
                                 env = env,
+                                secureAccess = secureAccess,
                             )
                         createdSandboxId = response.id
                         InitializationResult.NewSandbox(response.id)
@@ -821,6 +827,7 @@ class Sandbox internal constructor(
      * @param pollingInterval Time between health check attempts
      * @throws InvalidArgumentException if pollingInterval is negative or zero
      * @throws SandboxReadyTimeoutException if health check doesn't pass within timeout
+     * @throws SandboxApiException if the built-in ping is answered with 401 or 403
      * @throws SandboxException if health check fails
      */
     fun checkReady(
@@ -836,8 +843,12 @@ class Sandbox internal constructor(
     }
 
     private fun checkReady(budget: ReadinessBudget) {
-        budget.health("domain=${httpClientProvider.config.getDomain()}, useServerProxy=${httpClientProvider.config.useServerProxy}") {
-            isHealthy()
+        val healthCheck = customHealthCheck
+        budget.health(
+            context = "domain=${httpClientProvider.config.getDomain()}, useServerProxy=${httpClientProvider.config.useServerProxy}",
+            failOnAuthRejection = healthCheck == null,
+        ) {
+            healthCheck?.invoke(this) ?: healthService.ping(id)
         }
     }
 
@@ -856,7 +867,12 @@ class Sandbox internal constructor(
      * @return `true` if execd is reachable and healthy.
      */
     fun ping(): Boolean {
-        return healthService.ping(id)
+        return try {
+            healthService.ping(id)
+        } catch (e: SandboxApiException) {
+            logger.debug("Health check rejected for sandbox {}", id, e)
+            false
+        }
     }
 
     /** Connects to an existing sandbox. */
@@ -1856,6 +1872,7 @@ class Sandbox internal constructor(
          */
         private var networkPolicy: NetworkPolicy? = null
         private var idlePolicy: IdlePolicy? = null
+        private var secureAccess: Boolean = false
 
         /**
          * Optional extension parameters for server-side custom behaviors.
@@ -2009,6 +2026,15 @@ class Sandbox internal constructor(
         }
 
         /**
+         * Enables secured access for sandbox endpoints.
+         */
+        @JvmOverloads
+        fun secureAccess(enabled: Boolean = true): TemplateLauncher {
+            this.secureAccess = enabled
+            return this
+        }
+
+        /**
          * Adds a single extension parameter.
          *
          * Extensions are opaque client-side and are passed through to the server.
@@ -2134,6 +2160,7 @@ class Sandbox internal constructor(
                 extensions = extensions,
                 idlePolicy = idlePolicy,
                 env = env,
+                secureAccess = secureAccess,
                 connectionConfig = connectionConfig ?: ConnectionConfig.builder().build(),
                 healthCheck = healthCheck,
                 healthCheckPollingInterval = healthCheckPollingInterval,

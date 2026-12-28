@@ -1186,6 +1186,49 @@ class SandboxPoolTest {
     }
 
     @Test
+    fun `acquire stops at the first idle whose connect is rejected for its credentials`() {
+        val store = InMemoryPoolStateStore()
+        val connectAttempts = AtomicInteger(0)
+        val rejected = SandboxApiException("unauthorized", statusCode = 401)
+        val config =
+            PoolConfig.builder()
+                .poolName("test-pool")
+                .ownerId("test-owner")
+                .maxIdle(0)
+                .stateStore(store)
+                .connectionConfig(ConnectionConfig.builder().build())
+                .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                .drainTimeout(Duration.ofMillis(50))
+                .maxAcquireRetries(3)
+                .build()
+        val pool =
+            SandboxPool(
+                config = config,
+                sandboxManagerFactory = { cfg ->
+                    SandboxManager.builder().connectionConfig(cfg).build()
+                },
+                idleSandboxConnector = {
+                    connectAttempts.incrementAndGet()
+                    throw rejected
+                },
+            )
+        repeat(3) { store.putIdle("test-pool", "idle-id-$it") }
+
+        pool.start()
+        try {
+            val actual =
+                assertThrows(SandboxApiException::class.java) {
+                    pool.acquire(policy = AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE)
+                }
+
+            assertSame(rejected, actual)
+            assertEquals(1, connectAttempts.get())
+        } finally {
+            pool.shutdown(graceful = false)
+        }
+    }
+
+    @Test
     fun `acquire with RETRY_NEXT_IDLE drained mid-loop still throws PoolAcquireFailedException`() {
         val store = InMemoryPoolStateStore()
         val pool =

@@ -202,12 +202,38 @@ func (a *AgentSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, err
 	if err != nil {
 		return nil, err
 	}
+	ann := u.GetAnnotations()
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(ann)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %s/%s: %w", ErrResolutionUnavailable, u.GetNamespace(), u.GetName(), parseErr)
+	}
 	endpoint, err := a.resolveEndpointFromSandbox(sandboxId, u)
 	if err != nil {
 		return nil, err
 	}
+	if secureRequired {
+		ns := strings.TrimSpace(u.GetNamespace())
+		name := strings.TrimSpace(u.GetName())
+		uid := strings.TrimSpace(string(u.GetUID()))
+		if ns == "" || name == "" || uid == "" {
+			return nil, fmt.Errorf(
+				"%w: %s/%s: incomplete sandbox identity for %s",
+				ErrResolutionUnavailable,
+				u.GetNamespace(),
+				u.GetName(),
+				AnnotationSecureAccess,
+			)
+		}
+		return &EndpointInfo{
+			Endpoint:             endpoint,
+			SecureAccessRequired: true,
+			SecureAccessKeyID:    secureKeyID,
+			SandboxNamespace:     ns,
+			SandboxName:          name,
+			SandboxUID:           uid,
+		}, nil
+	}
 	accessToken := ""
-	ann := u.GetAnnotations()
 	if ann != nil {
 		accessToken = strings.TrimSpace(ann[AnnotationAccessToken])
 	}
