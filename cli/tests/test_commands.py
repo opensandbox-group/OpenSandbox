@@ -2571,6 +2571,7 @@ class TestCommandRun:
         [
             pytest.param(7, "7", 7, id="exited-7"),
             pytest.param(127, "127", 127, id="not-found"),
+            pytest.param(137, "137", 137, id="signal-reported-by-shell"),
             pytest.param(255, "255", 255, id="highest"),
             pytest.param(None, "7", 7, id="execd-without-exit-code-field"),
             pytest.param(None, "fork/exec: no such file", 1, id="never-started"),

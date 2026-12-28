@@ -141,6 +141,7 @@ def _run_command(
 
 def _local_exit_code(remote: int | None, *, failed: bool) -> int:
     """Return the remote exit code, or 1 when it is missing, not 0-255, or 0 despite a failure."""
+    # execd reports -1 for a command killed by a signal or its timeout (specs/execd-api.yaml).
     if remote is None or not 0 <= remote <= 255 or (failed and remote == 0):
         return 1
     return remote

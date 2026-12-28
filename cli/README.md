@@ -292,7 +292,7 @@ Foreground streaming:
 osb command run <sandbox-id> -o raw -- sh -lc 'echo ready'
 ```
 
-Foreground `command run` and `command session run` exit with the remote command's exit code. They exit 1 when there is no usable code, for example when the command could not start, was killed by a signal or `--timeout`, or its output stream ended early. In scripts, treat any non-zero code as a failure instead of checking for exactly 1, which earlier releases returned for every failure.
+Foreground `command run` and `command session run` exit with the remote command's exit code. They exit 1 when there is no usable code, for example when the command could not start, was stopped by `--timeout`, or its output stream ended early. A command killed by a signal exits 1, or 128 plus the signal number (137 for `SIGKILL`) when a shell in the sandbox reports it, as `command session run` usually does. In scripts, treat any non-zero code as a failure instead of checking for exactly 1, which earlier releases returned for every failure.
 
 Tracked background execution:
 

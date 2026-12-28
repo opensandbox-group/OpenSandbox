@@ -155,7 +155,7 @@ Only suggest interruption when the user explicitly wants to stop work or the pro
 - foreground `osb command run` streams output directly and requires `-o raw`
 - foreground `command run` and `session run` keep stdout and stderr separate; a trailing newline is written to the same stream as the final output chunk
 - background `osb command run --background` returns tracked execution metadata and supports structured output
-- foreground `command run` and `session run` exit with the remote exit code. They exit 1 when there is no usable code: the command could not start, was killed by a signal or `--timeout`, or its output stream ended early
+- foreground `command run` and `session run` exit with the remote exit code. They exit 1 when there is no usable code: the command could not start, was stopped by `--timeout`, or its output stream ended early. A command killed by a signal exits 1, or 128 plus the signal number (137 for `SIGKILL`) when a shell in the sandbox reports it
 - background `command run` exits non-zero without success metadata on an execution error or when the output stream ends before startup confirmation
 - `command wait` returns the remote exit code on completion. A local timeout (124) or Ctrl+C (130) only stops the wait.
 - if the command failure is caused by an unhealthy sandbox rather than the command itself, switch to `sandbox-troubleshooting`
