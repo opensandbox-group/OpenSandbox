@@ -139,9 +139,25 @@ func (c *FilesystemController) DownloadFile() {
 	// and serves an empty body as a successful download. Their reads are
 	// legitimate, so stream them: a byte range that selected nothing was
 	// already dropped above, and an unsatisfiable one was answered with 416.
+	// Peek first so an ordinary empty file, which yields no data at all, still
+	// goes through ServeContent and keeps Content-Length: 0 and conditional GET
+	// handling (304/412); only zero-size files that actually return data take
+	// the streaming path.
 	if fileInfo.Mode().IsRegular() && fileInfo.Size() == 0 && len(ranges) == 0 {
-		c.serveStreamedDownload(file, filepath.Base(resolvedFilePath))
-		return
+		var first [1]byte
+		if n, _ := file.Read(first[:]); n > 0 {
+			c.serveStreamedDownload(
+				io.MultiReader(bytes.NewReader(first[:n]), file),
+				filepath.Base(resolvedFilePath),
+			)
+			return
+		}
+		if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+			// Unseekable pseudo-file that returned no data: still stream it
+			// instead of letting ServeContent fail on its seek to the end.
+			c.serveStreamedDownload(file, filepath.Base(resolvedFilePath))
+			return
+		}
 	}
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
@@ -233,7 +249,7 @@ func skipDownloadLines(reader *bufio.Reader, count int64) bool {
 // serveStreamedDownload writes a zero-size regular file whose reads still
 // return data. Without a known size there is no Content-Length, no range to
 // honour and no way to fail after the 200 is sent.
-func (c *FilesystemController) serveStreamedDownload(file *os.File, name string) {
+func (c *FilesystemController) serveStreamedDownload(file io.Reader, name string) {
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(name))
 	c.ctx.Header("Accept-Ranges", "none")

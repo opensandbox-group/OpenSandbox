@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -100,7 +101,7 @@ func TestDownloadFileRangeOnZeroSizeFileServesFullBody(t *testing.T) {
 	require.Equal(t, "none", rec.Header().Get("Accept-Ranges"))
 }
 
-func TestDownloadFileStreamsEmptyRegularFile(t *testing.T) {
+func TestDownloadFileServesEmptyRegularFile(t *testing.T) {
 	path := t.TempDir() + "/empty.txt"
 	require.NoError(t, os.WriteFile(path, nil, 0o644))
 
@@ -108,7 +109,26 @@ func TestDownloadFileStreamsEmptyRegularFile(t *testing.T) {
 
 	ctrl.DownloadFile()
 
+	// An ordinary empty file yields no data when peeked, so it stays on
+	// ServeContent instead of taking the pseudo-file streaming path.
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Body.String())
-	require.Equal(t, "none", rec.Header().Get("Accept-Ranges"))
+	require.Equal(t, "0", rec.Header().Get("Content-Length"))
+	require.NotEmpty(t, rec.Header().Get("Last-Modified"))
+}
+
+func TestDownloadFileEmptyRegularFileHonorsIfModifiedSince(t *testing.T) {
+	path := t.TempDir() + "/empty.txt"
+	require.NoError(t, os.WriteFile(path, nil, 0o644))
+	modTime := time.Date(2026, time.December, 1, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, os.Chtimes(path, modTime, modTime))
+
+	ctx, rec := newTestContext(http.MethodGet, "/files/download?path="+url.QueryEscape(path), nil)
+	ctx.Request.Header.Set("If-Modified-Since", modTime.Format(http.TimeFormat))
+
+	NewFilesystemController(ctx).DownloadFile()
+	ctx.Writer.WriteHeaderNow()
+
+	require.Equal(t, http.StatusNotModified, rec.Code)
+	require.Empty(t, rec.Body.String())
 }
