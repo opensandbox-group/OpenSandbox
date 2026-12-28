@@ -17,6 +17,7 @@ package isolation
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -49,12 +50,72 @@ type accountSpec struct {
 }
 
 type accountResolveInput struct {
-	processUID uint32
-	processGID uint32
-	opts       WrapOptions
-	shellPath  string
-	passwdPath string
-	groupPath  string
+	processUID      uint32
+	processGID      uint32
+	opts            WrapOptions
+	shellPath       string
+	passwdPath      string
+	groupPath       string
+	skipHomePrepare bool
+}
+
+// PreparedAccount holds a frozen snapshot of the session-scoped /etc/passwd
+// and /etc/group overrides and identity settings so the namespace launcher and
+// the session files view serve identical content.
+type PreparedAccount struct {
+	resolved bool
+	spec     accountSpec
+}
+
+// Resolved reports whether this account snapshot has been populated.
+func (p *PreparedAccount) Resolved() bool {
+	return p != nil && p.resolved
+}
+
+func (p *PreparedAccount) setSpec(spec accountSpec) {
+	if p != nil {
+		p.spec = spec
+		p.resolved = true
+	}
+}
+
+// PasswdData returns a copy of the synthesized /etc/passwd file when bwrap
+// mounts a read-only override at DefaultPasswdPath, or nil otherwise.
+func (p *PreparedAccount) PasswdData() []byte {
+	if p == nil || len(p.spec.passwdData) == 0 {
+		return nil
+	}
+	return append([]byte(nil), p.spec.passwdData...)
+}
+
+// GroupData returns a copy of the synthesized /etc/group file when bwrap
+// mounts a read-only override at DefaultGroupPath, or nil otherwise.
+func (p *PreparedAccount) GroupData() []byte {
+	if p == nil || len(p.spec.groupData) == 0 {
+		return nil
+	}
+	return append([]byte(nil), p.spec.groupData...)
+}
+
+// PreviewAccount resolves session account synthesis without mutating the host
+// filesystem. It backs synthetic unit-test sessions that inspect the files
+// view without launching bwrap.
+func PreviewAccount(opts WrapOptions, shellPath string) *PreparedAccount {
+	if opts.Account.Resolved() {
+		return opts.Account
+	}
+	uid, gid := currentAccountProcessIDs()
+	spec, err := resolveAccount(accountResolveInput{
+		processUID:      uid,
+		processGID:      gid,
+		opts:            opts,
+		shellPath:       shellPath,
+		skipHomePrepare: true,
+	})
+	if err != nil {
+		return nil
+	}
+	return &PreparedAccount{resolved: true, spec: spec}
 }
 
 type passwdEntry struct {
@@ -92,7 +153,7 @@ func resolveAccount(in accountResolveInput) (accountSpec, error) {
 
 	var spec accountSpec
 	username, userMapped, passwdOK, err := resolveUserEntry(
-		in.opts, passwdPath, shellPath, uid, gid, uidSwitched, chownHome, &spec,
+		in.opts, passwdPath, shellPath, uid, gid, uidSwitched, chownHome, in.skipHomePrepare, &spec,
 	)
 	if err != nil {
 		return accountSpec{}, err
@@ -106,7 +167,7 @@ func resolveUserEntry(
 	opts WrapOptions,
 	passwdPath, shellPath string,
 	uid, gid uint32,
-	uidSwitched, chownHome bool,
+	uidSwitched, chownHome, skipHomePrepare bool,
 	spec *accountSpec,
 ) (username string, userMapped, passwdOK bool, err error) {
 	effectivePasswdPath, passwdBound := resolveAccountSourcePath(opts.Binds, passwdPath, DefaultPasswdPath)
@@ -140,10 +201,12 @@ func resolveUserEntry(
 
 	hostedHome := "/tmp/" + HostedTmpHomeSubdir
 	homeDir := DefaultRuntimeHomeMount
-	if opts.TmpDir != "" && !OverlaysCoverPath(opts.Overlays, "/tmp") &&
+	if opts.TmpDir != "" && !OverlaysCoverPath(opts.Overlays, hostedHome) &&
 		!pathsCoverPath(opts.ExtraWritable, hostedHome) && !bindsCoverPath(opts.Binds, hostedHome) {
-		if err := prepareHostedHomeDir(filepath.Join(opts.TmpDir, HostedTmpHomeSubdir), uid, gid, chownHome); err != nil {
-			return "", false, passwdOK, err
+		if !skipHomePrepare {
+			if err := prepareHostedHomeDir(filepath.Join(opts.TmpDir, HostedTmpHomeSubdir), uid, gid, chownHome); err != nil {
+				return "", false, passwdOK, err
+			}
 		}
 		homeDir = hostedHome
 	} else {
@@ -295,7 +358,13 @@ func prepareHostedHomeDir(dir string, uid, gid uint32, chown bool) error {
 
 func readRegularFile(path string) ([]byte, bool, string) {
 	cleaned := filepath.Clean(path)
-	info, err := os.Lstat(cleaned)
+	f, err := openAccountFile(cleaned)
+	if err != nil {
+		return nil, false, err.Error()
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
 	if err != nil {
 		return nil, false, err.Error()
 	}
@@ -305,12 +374,22 @@ func readRegularFile(path string) ([]byte, bool, string) {
 	if info.Size() > maxAccountFileBytes {
 		return nil, false, fmt.Sprintf("%s exceeds %d bytes", cleaned, maxAccountFileBytes)
 	}
-	// #nosec G304 -- reading trusted host or allowlist-validated bound account file
-	data, err := os.ReadFile(cleaned)
+	data, err := readBounded(f, maxAccountFileBytes)
 	if err != nil {
-		return nil, false, err.Error()
+		return nil, false, fmt.Sprintf("%s: %v", cleaned, err)
 	}
 	return data, true, ""
+}
+
+func readBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("exceeds %d bytes", maxBytes)
+	}
+	return data, nil
 }
 
 func parsePasswd(data []byte) (map[uint32]passwdEntry, map[string]struct{}) {

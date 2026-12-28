@@ -288,6 +288,9 @@ func appendSeccompFile(cmd *exec.Cmd) (string, error) {
 }
 
 func prepareBwrapAccount(cmd *exec.Cmd, opts WrapOptions) (*bwrapAccountArgv, error) {
+	if opts.Account.Resolved() {
+		return appendAccountFiles(cmd, opts.Account.spec)
+	}
 	uid, gid := currentProcessIDs()
 	spec, err := resolveAccount(accountResolveInput{
 		processUID: uid,
@@ -298,6 +301,7 @@ func prepareBwrapAccount(cmd *exec.Cmd, opts WrapOptions) (*bwrapAccountArgv, er
 	if err != nil {
 		return nil, fmt.Errorf("bwrap: %w", err)
 	}
+	opts.Account.setSpec(spec)
 	return appendAccountFiles(cmd, spec)
 }
 

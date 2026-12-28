@@ -15,6 +15,7 @@
 package isolation
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -230,6 +231,27 @@ func TestResolveAccount(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, specExtra.createRunHome)
 		assert.Equal(t, DefaultRuntimeHomeMount, specExtra.homeDir)
+
+		specOverlayHome, err := resolveAccount(accountResolveInput{
+			opts: WrapOptions{
+				TmpDir:  hostedTmp,
+				Uid:     &uid,
+				Gid:     &gid,
+				UidMode: UidModeUserns,
+				Overlays: []OverlaySpec{
+					{Path: "/workspace", Mode: WorkspaceRW},
+					{Path: "/tmp/home", Mode: WorkspaceRO},
+				},
+			},
+			shellPath:  "/bin/sh",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.True(t, specOverlayHome.createRunHome, "overlay on /tmp/home shadows hosted /tmp/home")
+		assert.Equal(t, DefaultRuntimeHomeMount, specOverlayHome.homeDir)
+		assert.Contains(t, string(specOverlayHome.passwdData), ":"+DefaultRuntimeHomeMount+":/bin/sh\n")
+
 		_, statErr := os.Stat(filepath.Join(hostedTmp, HostedTmpHomeSubdir))
 		assert.True(t, os.IsNotExist(statErr), "must not create dead /tmp/home inside shadowed TmpDir")
 	})
@@ -253,4 +275,44 @@ func TestResolveAccount(t *testing.T) {
 			assert.True(t, spec.setIdentityEnv)
 		}
 	})
+}
+
+type endlessZeroReader struct {
+	remaining int64
+	readBytes int64
+}
+
+func (r *endlessZeroReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := int64(len(p))
+	if n > r.remaining {
+		n = r.remaining
+	}
+	for i := int64(0); i < n; i++ {
+		p[i] = 'a'
+	}
+	r.remaining -= n
+	r.readBytes += n
+	return int(n), nil
+}
+
+func TestReadBounded_EnforcesCapOnConcurrentGrowth(t *testing.T) {
+	// Simulates a file that passed f.Stat() <= maxAccountFileBytes and then
+	// expanded to 64 MiB while being read.
+	stream := &endlessZeroReader{remaining: 64 << 20}
+	data, err := readBounded(stream, maxAccountFileBytes)
+	require.Error(t, err)
+	assert.Nil(t, data)
+	assert.Equal(t, int64(maxAccountFileBytes+1), stream.readBytes,
+		"readBounded must stop at maxBytes+1 instead of draining to EOF")
+
+	oversized := filepath.Join(t.TempDir(), "oversized-passwd")
+	require.NoError(t, os.WriteFile(oversized, []byte("root:x:0:0:root:/root:/bin/sh\n"), 0o644))
+	require.NoError(t, os.Truncate(oversized, maxAccountFileBytes+1))
+	got, ok, reason := readRegularFile(oversized)
+	assert.False(t, ok)
+	assert.Nil(t, got)
+	assert.Contains(t, reason, "exceeds")
 }

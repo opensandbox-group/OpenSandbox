@@ -266,4 +266,75 @@ func TestUnmappedUID_StrictTmpBindFallsBackToRuntimeHome(t *testing.T) {
 			assert.Equal(t, []string{"HOME=" + isolation.DefaultRuntimeHomeMount, "ok"}, lines)
 		})
 	}
+
+	t.Run("overlay_ro_tmp_home", func(t *testing.T) {
+		if _, preErr := os.Stat("/tmp/home"); os.IsNotExist(preErr) {
+			t.Cleanup(func() { _ = os.RemoveAll("/tmp/home") })
+		}
+		wsDir := newTraversableWorkspace(t, uid, gid, uidMode == "setpriv")
+		id, err := r.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+			Profile: "strict",
+			Overlays: []runtime.IsolatedOverlayOptions{
+				{Path: wsDir, Mode: "rw"},
+				{Path: "/tmp/home", Mode: "ro"},
+			},
+			Uid:     &uid,
+			Gid:     &gid,
+			UidMode: uidMode,
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = r.DeleteIsolatedSession(id) })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		var lines []string
+		require.NoError(t, r.RunInIsolatedSession(ctx, id, "echo HOME=$HOME && echo -n ok > \"$HOME/.rc\" && cat \"$HOME/.rc\"", nil, func(line string) {
+			lines = append(lines, line)
+		}))
+		assert.Equal(t, []string{"HOME=" + isolation.DefaultRuntimeHomeMount, "ok"}, lines)
+	})
+}
+
+func TestUnmappedUID_FilesViewMirrorsSynthesizedAccountOverrides(t *testing.T) {
+	r, _ := newStrictRunner(t)
+	caps := r.Capabilities()
+	uid, gid := pickUnmappedIDs(t)
+	wantUser := fmt.Sprintf("session_%d", uid)
+	wantGroup := fmt.Sprintf("session_%d", gid)
+
+	uidMode := "setpriv"
+	if !caps.SetprivSwitchAvailable || os.Geteuid() != 0 {
+		require.True(t, caps.UsernsAvailable)
+		uidMode = "userns"
+	}
+
+	wsDir := newTraversableWorkspace(t, uid, gid, uidMode == "setpriv")
+	id, err := r.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		Profile: "strict",
+		Overlays: []runtime.IsolatedOverlayOptions{
+			{Path: wsDir, Mode: "rw"},
+			{Path: "/etc", Mode: "overlay"},
+		},
+		Uid:     &uid,
+		Gid:     &gid,
+		UidMode: uidMode,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.DeleteIsolatedSession(id) })
+
+	mv, err := r.GetMergedView(id)
+	require.NoError(t, err)
+
+	passwdBytes, err := mv.ReadFile("/etc/passwd")
+	require.NoError(t, err)
+	assert.Contains(t, string(passwdBytes), fmt.Sprintf("%s:x:%d:%d:", wantUser, uid, gid))
+
+	groupBytes, err := mv.ReadFile("/etc/group")
+	require.NoError(t, err)
+	assert.Contains(t, string(groupBytes), fmt.Sprintf("%s:x:%d:%s", wantGroup, gid, wantUser))
+
+	err = mv.WriteFile("/etc/passwd", []byte("tamper"), 0o644)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "read-only")
 }
