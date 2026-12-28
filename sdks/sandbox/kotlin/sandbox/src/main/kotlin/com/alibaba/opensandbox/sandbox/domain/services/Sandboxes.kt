@@ -272,6 +272,33 @@ interface Sandboxes {
         )
     }
 
+    /** False secureAccess delegates to the previous overload to preserve existing implementations. */
+    fun createSandboxFromTemplate(
+        templateId: String,
+        timeout: Duration,
+        metadata: Map<String, String> = emptyMap(),
+        networkPolicy: NetworkPolicy? = null,
+        extensions: Map<String, String> = emptyMap(),
+        idlePolicy: IdlePolicy? = null,
+        env: Map<String, String> = emptyMap(),
+        secureAccess: Boolean,
+    ): SandboxCreateResponse {
+        if (!secureAccess) {
+            return createSandboxFromTemplate(
+                templateId = templateId,
+                timeout = timeout,
+                metadata = metadata,
+                networkPolicy = networkPolicy,
+                extensions = extensions,
+                idlePolicy = idlePolicy,
+                env = env,
+            )
+        }
+        throw UnsupportedOperationException(
+            "Secure access for template-based sandbox creation is not supported by this Sandboxes implementation",
+        )
+    }
+
     /**
      * Creates a new fsb golden-image template.
      *

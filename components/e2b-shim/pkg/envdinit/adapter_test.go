@@ -77,6 +77,7 @@ func TestAdapterCreate(t *testing.T) {
 		{"initialized", fakeenvd.Config{}, http.StatusCreated},
 		{"lost init reply", fakeenvd.Config{DropInitResponse: true}, http.StatusServiceUnavailable},
 		{"wrong version", fakeenvd.Config{Version: "0.7.9"}, http.StatusServiceUnavailable},
+		{"default user ignored", fakeenvd.Config{IgnoreDefaultUser: true}, http.StatusServiceUnavailable},
 		{"restart drops the token", fakeenvd.Config{RestartAfterInit: true}, http.StatusServiceUnavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -97,7 +98,7 @@ func TestAdapterCreate(t *testing.T) {
 				"E2B_SHIM_NATIVE_API_URL": nativeSrv.URL + "/v1", "E2B_SHIM_ADAPTER_ID": "e6-test",
 				"E2B_SHIM_HMAC_KEY_VERSION": "v1", "E2B_SHIM_TIMEOUT_MAX_SECONDS": "3600",
 				"E2B_SHIM_ADAPTER_API_KEY": "test-adapter-key", "E2B_SHIM_NATIVE_API_KEY": "test-native-key", "E2B_SHIM_HMAC_KEY": "test-hmac-key",
-				"E2B_SHIM_TEMPLATES": `[{"template_id":"base","native_template_id":"native-base","revision":"base.rev-1","expected_envd_version":"0.8.0"}]`,
+				"E2B_SHIM_TEMPLATES": `[{"template_id":"base","native_template_id":"native-base","revision":"base.rev-1","expected_envd_version":"0.8.0","default_user":"user"}]`,
 			}
 			cfg, err := config.Load(config.Source{LookupEnv: func(k string) (string, bool) { v, ok := env[k]; return v, ok }})
 			if err != nil {

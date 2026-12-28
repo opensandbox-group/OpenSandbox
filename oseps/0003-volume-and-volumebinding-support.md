@@ -3,8 +3,8 @@ title: Volume Support
 authors:
   - "@hittyt"
 creation-date: 2026-01-29
-last-updated: 2026-02-11
-status: implementing
+last-updated: 2026-12-26
+status: implemented
 ---
 
 # OSEP-0003: Volume Support

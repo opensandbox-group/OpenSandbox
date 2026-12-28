@@ -17,6 +17,7 @@ import logging
 from typing import Optional
 
 from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
@@ -203,3 +204,17 @@ class CompositeSandboxService(SandboxService, ExtensionService):
 
     def get_sandbox_events(self, sandbox_id: str, limit: int = 50) -> str:
         return self._backend(sandbox_id).get_sandbox_events(sandbox_id, limit)
+
+
+async def resolve_public_endpoint(
+    service: SandboxService, sandbox_id: str, port: int, expires: int | None
+) -> Endpoint:
+    """Only Fast Sandbox can build its public route entirely from in-memory state."""
+    backend = service._backend(sandbox_id) if isinstance(service, CompositeSandboxService) else service
+    if isinstance(backend, FastSandboxService):
+        endpoint = backend.get_cached_endpoint(sandbox_id, port, expires)
+        if endpoint is not None:
+            return endpoint
+    # Docker and Kubernetes may perform blocking I/O, and so does Fast Sandbox when the
+    # Sandbox CR for the execd token isn't cached. Keep the shared AnyIO limiter.
+    return await run_in_threadpool(backend.get_endpoint, sandbox_id, port, expires=expires)

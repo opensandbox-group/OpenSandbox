@@ -196,7 +196,7 @@ class InstallResult(TypedDict):
     target_label: str
     scope: str
     path: str
-    status: Literal["installed", "updated", "already_present"]
+    status: Literal["installed", "updated", "already_present", "unmanaged"]
     requires_restart: bool
 
 
@@ -206,7 +206,7 @@ class UninstallResult(TypedDict):
     target_label: str
     scope: str
     path: str
-    status: Literal["removed", "not_installed"]
+    status: Literal["removed", "not_installed", "unmanaged"]
     requires_restart: bool
 
 
@@ -216,6 +216,10 @@ def _marker_begin(skill: SkillSpec) -> str:
 
 def _marker_end(skill: SkillSpec) -> str:
     return f"<!-- END {skill.marker_id} -->"
+
+
+def _managed_marker(skill: SkillSpec) -> str:
+    return f"<!-- osb-managed: {skill.marker_id} -->"
 
 
 def _get_scope_cfg(name: str, scope: str) -> TargetScopeConfig:
@@ -256,11 +260,15 @@ def _render_for_target(name: str, scope: str, skill: SkillSpec) -> str:
     cfg = _get_scope_cfg(name, scope)
     markdown = read_skill_markdown(skill)
     preserve_frontmatter = bool(cfg.get("preserve_frontmatter", False))
-    return render_skill_for_target(
+    content = render_skill_for_target(
         skill,
         markdown,
         preserve_frontmatter=preserve_frontmatter,
     )
+    if cfg["strategy"] == "copy":
+        # At the end, because frontmatter must stay on the first line.
+        content += f"\n{_managed_marker(skill)}\n"
+    return content
 
 
 def _get_output_formatter() -> OutputFormatter | None:
@@ -330,16 +338,20 @@ def _remove_marked_block(existing: str, skill: SkillSpec) -> str:
     return before or after
 
 
+def _is_managed_file(content: str, skill: SkillSpec) -> bool:
+    # Slugs are generic names that a user's own skill or rule can share.
+    return _managed_marker(skill) in content.splitlines()
+
+
 def _is_installed(name: str, scope: str, skill: SkillSpec) -> bool:
     dest = _target_destination(name, scope, skill)
     if not dest.exists():
         return False
 
+    content = dest.read_text(encoding="utf-8", errors="replace")
     cfg = _get_scope_cfg(name, scope)
     if cfg["strategy"] == "copy":
-        return True
-
-    content = dest.read_text(encoding="utf-8")
+        return _is_managed_file(content, skill)
     return _has_marked_block(content, skill)
 
 
@@ -351,14 +363,18 @@ def _build_marked_block(skill: SkillSpec, content: str) -> str:
     )
 
 
-def _install_copy(name: str, scope: str, skill: SkillSpec, content: str) -> tuple[str, Path]:
+def _install_copy(
+    name: str, scope: str, skill: SkillSpec, content: str, *, force: bool
+) -> tuple[str, Path]:
     dest = _target_destination(name, scope, skill)
     if not dest.exists():
         status = "installed"
     else:
-        existing = dest.read_text(encoding="utf-8")
+        existing = dest.read_text(encoding="utf-8", errors="replace")
         if existing == content:
             return "already_present", dest
+        if not force and not _is_managed_file(existing, skill):
+            return "unmanaged", dest
         status = "updated"
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(content, encoding="utf-8")
@@ -380,35 +396,39 @@ def _install_append(name: str, scope: str, skill: SkillSpec, content: str) -> tu
     return status, dest
 
 
-def _install_target(name: str, scope: str, skill: SkillSpec) -> tuple[str, Path]:
+def _install_target(
+    name: str, scope: str, skill: SkillSpec, *, force: bool
+) -> tuple[str, Path]:
     content = _render_for_target(name, scope, skill)
     cfg = _get_scope_cfg(name, scope)
     if cfg["strategy"] == "copy":
-        return _install_copy(name, scope, skill, content)
+        return _install_copy(name, scope, skill, content, force=force)
     return _install_append(name, scope, skill, content)
 
 
-def _uninstall_target(name: str, scope: str, skill: SkillSpec) -> tuple[bool, Path]:
+def _uninstall_target(name: str, scope: str, skill: SkillSpec) -> tuple[str, Path]:
     dest = _target_destination(name, scope, skill)
     if not dest.exists():
-        return False, dest
+        return "not_installed", dest
 
     cfg = _get_scope_cfg(name, scope)
     if cfg["strategy"] == "copy":
+        if not _is_managed_file(dest.read_text(encoding="utf-8", errors="replace"), skill):
+            return "unmanaged", dest
         dest.unlink()
         if dest.parent.exists() and not any(dest.parent.iterdir()):
             dest.parent.rmdir()
-        return True, dest
+        return "removed", dest
 
     existing = dest.read_text(encoding="utf-8")
     cleaned = _remove_marked_block(existing, skill)
     if cleaned == existing:
-        return False, dest
+        return "not_installed", dest
     if cleaned.strip():
         dest.write_text(cleaned.rstrip("\n") + "\n", encoding="utf-8")
     else:
         dest.unlink()
-    return True, dest
+    return "removed", dest
 
 
 def _resolve_skills(skill_name: str | None, install_all_builtins: bool) -> list[SkillSpec]:
@@ -480,7 +500,7 @@ def skills_group(ctx: click.Context) -> None:
     "-f",
     is_flag=True,
     default=False,
-    help="Accepted for compatibility. Installs are already non-interactive and idempotent.",
+    help="Replace an existing per-skill file that osb does not manage.",
 )
 @output_option("table", "json", "yaml")
 @handle_errors
@@ -495,7 +515,8 @@ def skills_install(
     """Install one or more bundled OpenSandbox skills.
 
     This command is non-interactive and idempotent. Re-running an install will
-    report `already_present` or `updated` instead of prompting.
+    report `already_present` or `updated` instead of prompting. A file that osb
+    does not manage is reported as `unmanaged` and kept unless --force is given.
     """
     _prepare_skills_output(output_format)
     if all_builtins and skill_name:
@@ -512,7 +533,6 @@ def skills_install(
         raise click.UsageError(
             "A skill name is required unless --all-builtins is used.\n\n" + _install_guidance_text()
         )
-    _ = force
 
     skills = _resolve_skills(skill_name, all_builtins)
     targets = _ALL_TARGET_NAMES if target == "all" else [target]
@@ -521,7 +541,7 @@ def skills_install(
     for skill in skills:
         for target_name in targets:
             label = str(_TARGETS[target_name]["label"])
-            status, installed_path = _install_target(target_name, scope, skill)
+            status, installed_path = _install_target(target_name, scope, skill, force=force)
             results.append(
                 {
                     "skill": skill.slug,
@@ -529,10 +549,13 @@ def skills_install(
                     "target_label": label,
                     "scope": scope,
                     "path": str(installed_path),
-                    "status": cast(Literal["installed", "updated", "already_present"], status),
+                    "status": cast(
+                        Literal["installed", "updated", "already_present", "unmanaged"], status
+                    ),
                     "requires_restart": True,
                 }
             )
+    unmanaged = [result["path"] for result in results if result["status"] == "unmanaged"]
 
     def _render_table() -> None:
         click.echo("Install plan:\n")
@@ -548,8 +571,9 @@ def skills_install(
                 f"{result['skill']} -> {result['path']}"
             )
 
-        click.echo()
-        click.echo("Done! Restart your AI coding tool to pick up the updated skill set.")
+        if not unmanaged:
+            click.echo()
+            click.echo("Done! Restart your AI coding tool to pick up the updated skill set.")
 
     _emit_output(
         table_renderer=_render_table,
@@ -558,6 +582,11 @@ def skills_install(
             "requires_restart": True,
         },
     )
+    if unmanaged:
+        raise click.ClickException(
+            "Kept existing files without the osb marker (your own, or installed by an "
+            f"older osb release): {', '.join(unmanaged)}. Use --force to replace them."
+        )
 
 
 @skills_group.command("show")
@@ -770,7 +799,7 @@ def skills_uninstall(
     for skill in skills:
         for target_name in targets:
             label = str(_TARGETS[target_name]["label"])
-            removed, dest = _uninstall_target(target_name, scope, skill)
+            status, dest = _uninstall_target(target_name, scope, skill)
             results.append(
                 {
                     "skill": skill.slug,
@@ -778,7 +807,7 @@ def skills_uninstall(
                     "target_label": label,
                     "scope": scope,
                     "path": str(dest),
-                    "status": "removed" if removed else "not_installed",
+                    "status": cast(Literal["removed", "not_installed", "unmanaged"], status),
                     "requires_restart": True,
                 }
             )
@@ -789,6 +818,11 @@ def skills_uninstall(
                 f"  {result['status']:<15} "
                 f"{result['target_label']} [{result['scope']}]: "
                 f"{result['skill']} -> {result['path']}"
+            )
+        if any(result["status"] == "unmanaged" for result in results):
+            click.echo(
+                "\nUnmanaged files have no osb marker and were kept. "
+                "Delete them yourself if an older osb release installed them."
             )
 
     _emit_output(

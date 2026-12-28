@@ -69,7 +69,18 @@ func (c *FilesystemController) DownloadFile() {
 		return
 	}
 
-	file, err := os.Open(resolvedFilePath)
+	// Stat before opening: opening a FIFO without a writer blocks until a
+	// writer appears, so non-regular targets must be rejected up front.
+	pathInfo, err := os.Stat(resolvedFilePath)
+	if err != nil {
+		c.handleFileError(err)
+		return
+	}
+	if c.rejectUnsupportedDownloadTarget(pathInfo, resolvedFilePath) {
+		return
+	}
+
+	file, err := openDownloadFile(resolvedFilePath)
 	if err != nil {
 		c.handleFileError(err)
 		return
@@ -85,14 +96,9 @@ func (c *FilesystemController) DownloadFile() {
 		)
 		return
 	}
-	// A directory opens like a file but cannot be read or seeked as one, so
-	// refuse it before either download mode starts.
-	if fileInfo.IsDir() {
-		c.RespondError(
-			http.StatusBadRequest,
-			model.ErrorCodeInvalidRequest,
-			fmt.Sprintf("path is a directory: %s", resolvedFilePath),
-		)
+	// The path may have been replaced between stat and open. Validate the
+	// opened file as well before using its size or seeking it.
+	if c.rejectUnsupportedDownloadTarget(fileInfo, resolvedFilePath) {
 		return
 	}
 
@@ -143,6 +149,30 @@ func (c *FilesystemController) DownloadFile() {
 	}
 
 	http.ServeContent(c.ctx.Writer, request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+}
+
+// rejectUnsupportedDownloadTarget answers a 400 when info does not describe a
+// regular file. Directories keep their existing error; other non-regular
+// entries (FIFO, socket, device) are rejected before they can block an open or
+// be served with a misleading size.
+func (c *FilesystemController) rejectUnsupportedDownloadTarget(fileInfo os.FileInfo, path string) bool {
+	if fileInfo.IsDir() {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is a directory: %s", path),
+		)
+		return true
+	}
+	if !fileInfo.Mode().IsRegular() {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a regular file: %s", path),
+		)
+		return true
+	}
+	return false
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and

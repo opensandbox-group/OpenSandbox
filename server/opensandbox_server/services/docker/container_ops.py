@@ -75,6 +75,13 @@ from opensandbox_server.services.docker.windows_profile import (
 
 logger = logging.getLogger(__name__)
 
+# Errors the daemon raises only while resolving a volume subpath.
+_SUBPATH_REJECTED_MARKERS = (
+    "escapes the base directory",
+    "cannot access path",
+    "error while resolving symlinks in combined path",
+)
+
 
 def _is_lifecycle_env(key: str) -> bool:
     # Docker treats the first '=' as the separator even when it is part of a key.
@@ -678,6 +685,24 @@ class DockerContainerOpsMixin:
                     logger.warning(
                         f"Failed to cleanup container for sandbox {sandbox_id}: {cleanup_exc}"
                     )
+
+            # _prepare_sandbox_runtime wraps the Docker error in an HTTPException.
+            mount_exc = exc.__cause__ if isinstance(exc, HTTPException) else exc
+            if (
+                host_config_kwargs.get("mounts")
+                and isinstance(mount_exc, APIError)
+                and any(marker in str(mount_exc) for marker in _SUBPATH_REJECTED_MARKERS)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_SUB_PATH,
+                        "message": (
+                            "Docker could not mount a volume subPath: it does not "
+                            "exist in the volume or resolves outside it."
+                        ),
+                    },
+                ) from exc
 
             if isinstance(exc, HTTPException):
                 raise exc

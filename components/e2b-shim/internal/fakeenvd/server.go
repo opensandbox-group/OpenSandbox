@@ -18,7 +18,9 @@
 package fakeenvd
 
 import (
+	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -32,17 +34,20 @@ type Config struct {
 	Version string
 	// DropInitResponse applies /init and then closes the connection.
 	DropInitResponse bool
-	// RestartAfterInit loses the token and environment once /init has replied.
+	// IgnoreDefaultUser accepts /init without applying its default user.
+	IgnoreDefaultUser bool
+	// RestartAfterInit loses the token, user and environment once /init has replied.
 	RestartAfterInit bool
 }
 
 type Server struct {
 	cfg Config
 
-	mu       sync.Mutex
-	token    string
-	envVars  map[string]string
-	requests []string
+	mu          sync.Mutex
+	token       string
+	defaultUser string
+	envVars     map[string]string
+	requests    []string
 }
 
 func New(cfg Config) *Server {
@@ -91,6 +96,7 @@ func (s *Server) init(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Envd-Version", s.cfg.Version)
 	var req struct {
 		AccessToken string            `json:"accessToken"`
+		DefaultUser string            `json:"defaultUser"`
 		EnvVars     map[string]string `json:"envVars"`
 	}
 	body, err := io.ReadAll(r.Body)
@@ -110,11 +116,16 @@ func (s *Server) init(w http.ResponseWriter, r *http.Request) {
 	if req.EnvVars != nil {
 		s.envVars = req.EnvVars
 	}
+	if req.DefaultUser != "" && !s.cfg.IgnoreDefaultUser {
+		s.defaultUser = req.DefaultUser
+	}
+	// envd falls back to root until it is given a user.
+	w.Header().Set("X-Envd-Defaults", fmt.Sprintf(`{"user":%q,"fallback":%t}`, cmp.Or(s.defaultUser, "root"), s.defaultUser == ""))
 	if s.cfg.DropInitResponse {
 		panic(http.ErrAbortHandler)
 	}
 	if s.cfg.RestartAfterInit {
-		s.token, s.envVars = "", nil
+		s.token, s.defaultUser, s.envVars = "", "", nil
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

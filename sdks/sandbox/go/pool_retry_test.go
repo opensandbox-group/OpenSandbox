@@ -290,6 +290,132 @@ func TestPool_Acquire_RetryNextIdle_ReturnsFirstHealthySandbox(t *testing.T) {
 	}
 }
 
+func TestPool_Acquire_StopsAfterFirstIdleRejectsProbeCredentials(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var pings, creates, deletes int32
+			execdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&pings, 1)
+				jsonResponse(w, status, ErrorResponse{Code: "PROBE_ERROR", Message: "probe rejected"})
+			}))
+			t.Cleanup(execdSrv.Close)
+			lifecycleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+					atomic.AddInt32(&creates, 1)
+					w.WriteHeader(http.StatusCreated)
+				case r.Method == http.MethodDelete:
+					atomic.AddInt32(&deletes, 1)
+					w.WriteHeader(http.StatusNoContent)
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/endpoints/"):
+					jsonResponse(w, http.StatusOK, Endpoint{
+						Endpoint: execdSrv.URL,
+						Headers:  map[string]string{"X-EXECD-ACCESS-TOKEN": "test-token"},
+					})
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(lifecycleSrv.Close)
+
+			pool := newTestPool(t, lifecycleSrv.URL, func(b *SandboxPoolBuilder) {
+				b.MaxIdle(0)
+				b.ReconcileInterval(time.Hour)
+				b.MaxAcquireRetries(3)
+				b.AcquireReadyTimeout(300 * time.Millisecond)
+				b.AcquireHealthCheckPollingInterval(time.Millisecond)
+			})
+			ctx := context.Background()
+
+			if err := pool.Start(ctx); err != nil {
+				t.Fatalf("Start failed: %v", err)
+			}
+			defer pool.Shutdown(ctx, false)
+
+			// A retry budget of 3 would probe both idles and then fall through to a direct
+			// create if the rejected probe were treated as an unusable idle.
+			for _, id := range []string{"sbx-auth-1", "sbx-auth-2"} {
+				if err := pool.config.StateStore.PutIdle(ctx, "test-pool", id); err != nil {
+					t.Fatalf("PutIdle failed: %v", err)
+				}
+			}
+
+			policy := AcquirePolicyRetryNextIdleThenCreate
+			sb, err := pool.Acquire(ctx, AcquireOptions{Policy: &policy})
+			if sb != nil {
+				t.Fatalf("Acquire returned a sandbox from a pool whose probe is rejected")
+			}
+			var apiErr *APIError
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+				t.Fatalf("error = %v, want *APIError with status %d", err, status)
+			}
+			var failed *PoolAcquireFailedError
+			if errors.As(err, &failed) {
+				t.Errorf("error = %v, want the probe error rather than a pool failure", err)
+			}
+			if got := atomic.LoadInt32(&pings); got != 1 {
+				t.Errorf("pings = %d, want 1 (no other idle may be probed)", got)
+			}
+			if got := atomic.LoadInt32(&creates); got != 0 {
+				t.Errorf("direct creates = %d, want 0", got)
+			}
+			snap, snapErr := pool.config.StateStore.SnapshotCounters(ctx, "test-pool")
+			if snapErr != nil {
+				t.Fatalf("SnapshotCounters failed: %v", snapErr)
+			}
+			if snap.IdleCount != 1 {
+				t.Errorf("IdleCount = %d, want 1 (the untried idle stays in the pool)", snap.IdleCount)
+			}
+			// The rejected idle was already taken out of the store, so it must still be killed.
+			eventuallyEquals(t, func() int32 { return atomic.LoadInt32(&deletes) }, 1, 2*time.Second)
+		})
+	}
+}
+
+func TestPool_Acquire_PoolShutdownTakesPrecedenceOverProbeAuthError(t *testing.T) {
+	var pool *DefaultSandboxPool
+	execdSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		go pool.Shutdown(context.Background(), false)
+		// Answer only once the shutdown is visible to the acquire loop.
+		for {
+			pool.mu.Lock()
+			state := pool.lifecycleState
+			pool.mu.Unlock()
+			if state != PoolLifecycleRunning {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		jsonResponse(w, http.StatusUnauthorized, ErrorResponse{Code: "PROBE_ERROR", Message: "probe rejected"})
+	}))
+	t.Cleanup(execdSrv.Close)
+	lifecycleSrv := newMockLifecycleServer(t, execdSrv.URL)
+
+	pool = newTestPool(t, lifecycleSrv.URL, func(b *SandboxPoolBuilder) {
+		b.MaxIdle(0)
+		b.ReconcileInterval(time.Hour)
+		b.AcquireReadyTimeout(300 * time.Millisecond)
+		b.AcquireHealthCheckPollingInterval(time.Millisecond)
+	})
+	ctx := context.Background()
+
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer pool.Shutdown(ctx, false)
+
+	if err := pool.config.StateStore.PutIdle(ctx, "test-pool", "sbx-auth"); err != nil {
+		t.Fatalf("PutIdle failed: %v", err)
+	}
+
+	_, err := pool.Acquire(ctx, AcquireOptions{})
+	var notRunning *PoolNotRunningError
+	if !errors.As(err, &notRunning) {
+		t.Fatalf("error type = %T, want *PoolNotRunningError; error = %v", err, err)
+	}
+}
+
 func TestPool_Acquire_RetryNextIdle_HonoursCancelledContext(t *testing.T) {
 	execdSrv := newMockExecdServer(t)
 	lifecycleSrv, _ := staleAwareLifecycleServer(t, execdSrv.URL)

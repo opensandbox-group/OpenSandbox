@@ -59,6 +59,11 @@ export interface RunCommandOpts {
    */
   background?: boolean;
   /**
+   * Cancel a foreground command when the HTTP/SSE client disconnects.
+   * Default false keeps execution decoupled; ignored when background is true.
+   */
+  cancelOnDisconnect?: boolean;
+  /**
    * Maximum execution time in seconds; server will terminate the command when reached.
    * Rounded to the nearest millisecond, with a minimum of 1 ms for positive values.
    * Must be finite and non-negative.

@@ -55,6 +55,21 @@ class Settings(BaseSettings):
     bff_nodeagent_oss_access_key_secret: str = ""
     bff_nodeagent_archive_max_bytes: int = 524_288
 
+    # Optional: sandbox apply history in PostgreSQL (same DB as Server [store]; table sandbox_lifecycle_history)
+    bff_history_enabled: bool = False
+    bff_history_database_url: str = ""
+    # When true, history API reads scan Lifecycle before returning. Default off; the poller does that scan.
+    bff_history_reconcile_on_read: bool = False
+    # Seconds between history reconcile polls. 0 disables the poller.
+    bff_history_reconcile_interval_seconds: int = 600
+    # When false, persisted prometheusUrl must resolve to non-RFC1918 targets (BFF_PROMETHEUS_ALLOW_INTERNAL).
+    bff_prometheus_allow_internal: bool = True
+    # PR1 resource recommendations: env fallback before PR2 platform settings UI/API.
+    bff_resource_recommendation_enabled: bool = False
+    bff_prometheus_url: str = ""
+    # Optional JSON file when history DB is disabled (Admin PATCH persistence)
+    bff_platform_settings_path: str = ""
+
     @property
     def cors_origins_list(self) -> list[str]:
         origins = [origin.strip() for origin in self.bff_cors_origins.split(",") if origin.strip()]
