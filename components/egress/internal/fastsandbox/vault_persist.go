@@ -25,7 +25,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
@@ -42,21 +46,119 @@ type vaultRecoveryState struct {
 // vaultPersistence owns the per-subject vault files: <dir>/<sandboxUid>.json.
 type vaultPersistence struct {
 	subjectStateDir
+
+	keyIDMu   sync.RWMutex
+	diskKeyID map[string]string
 }
 
-// newVaultPersistence prepares the vault directory (0700) and sweeps staged leftovers.
+// newVaultPersistence prepares the vault directory (0700), sweeps staged
+// leftovers, and seeds the on-disk key ID index once at startup.
 func newVaultPersistence(dir string) (*vaultPersistence, error) {
-	p := &vaultPersistence{}
+	p := &vaultPersistence{
+		diskKeyID: make(map[string]string),
+	}
 	if err := p.init(dir, "vault"); err != nil {
 		return nil, err
 	}
+	p.scanDiskKeyIDs()
 	return p, nil
+}
+
+// scanDiskKeyIDs seeds diskKeyID once at startup from existing <uid>.json files
+// so status polls report on-disk key IDs even before Fastlet replays
+// SET_BINDING after an egress restart, without adding per-poll disk I/O.
+func (p *vaultPersistence) scanDiskKeyIDs() {
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		log.Warnf("vault persistence startup key scan skipped for %s: %v", p.dir, err)
+		return
+	}
+	scanned := make(map[string]string)
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		uid := strings.TrimSuffix(name, ".json")
+		if !validVaultSubjectID(uid) {
+			continue
+		}
+		data, readErr := readBoundedBundle(filepath.Join(p.dir, name), maxVaultSnapshotBytes, errVaultSnapshotTooLarge)
+		if readErr != nil {
+			log.Warnf("vault persistence startup key scan skipped unreadable file %s: %v", name, readErr)
+			continue
+		}
+		if kid := credentialvault.InspectVaultFileKeyID(data); kid != "" {
+			scanned[uid] = kid
+		}
+	}
+	p.keyIDMu.Lock()
+	p.diskKeyID = scanned
+	p.keyIDMu.Unlock()
+}
+
+func (p *vaultPersistence) setDiskKeyID(subj subject.Subject, kid string) {
+	if p == nil {
+		return
+	}
+	uid := vaultFileUID(subj)
+	p.keyIDMu.Lock()
+	defer p.keyIDMu.Unlock()
+	if kid == "" {
+		delete(p.diskKeyID, uid)
+		return
+	}
+	if p.diskKeyID == nil {
+		p.diskKeyID = make(map[string]string)
+	}
+	p.diskKeyID[uid] = kid
+}
+
+func (p *vaultPersistence) clearDiskKeyID(subj subject.Subject) {
+	if p == nil {
+		return
+	}
+	uid := vaultFileUID(subj)
+	p.keyIDMu.Lock()
+	delete(p.diskKeyID, uid)
+	p.keyIDMu.Unlock()
+}
+
+func (p *vaultPersistence) syncDiskKeyIDFromSnapshot(subj subject.Subject, snap *policy.PolicyFileSnapshot) {
+	if p == nil {
+		return
+	}
+	if snap == nil || !snap.Exists() {
+		p.clearDiskKeyID(subj)
+		return
+	}
+	p.setDiskKeyID(subj, credentialvault.InspectVaultFileKeyID(snap.Data()))
+}
+
+func (p *vaultPersistence) collectDiskKeyIDs(dst map[string]struct{}) {
+	if p == nil {
+		return
+	}
+	p.keyIDMu.RLock()
+	for _, kid := range p.diskKeyID {
+		if kid != "" {
+			dst[kid] = struct{}{}
+		}
+	}
+	p.keyIDMu.RUnlock()
 }
 
 // purge removes the subject's file without a directory-fsync barrier and evicts
 // the cached store.
 func (p *vaultPersistence) purge(subj subject.Subject) error {
-	return p.purgeWithMode(subj, false)
+	err := p.purgeWithMode(subj, false)
+	if err == nil {
+		p.clearDiskKeyID(subj)
+	}
+	return err
 }
 
 type lazyVaultDiskProbe struct {
@@ -89,6 +191,7 @@ func probeLazyVaultDiskState(vp *vaultPersistence, kw *credentialvault.KeyringWa
 		return out
 	}
 	if !snapshot.Exists() {
+		vp.clearDiskKeyID(subj)
 		return out
 	}
 	vf, _, openMeta, decodeErr := openVaultDataWithWatcher(snapshot.Data(), kw, credentialvault.VaultScopeLocal, vaultFileUID(subj))
@@ -98,11 +201,13 @@ func probeLazyVaultDiskState(vp *vaultPersistence, kw *credentialvault.KeyringWa
 		} else {
 			out.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
 		}
+		vp.setDiskKeyID(subj, out.localKeyID)
 		return out
 	}
 	out.vaultStateUnknown = true
 	out.allowLifecyclePurge = isSealedVaultDecodeError(decodeErr)
 	out.localKeyID = credentialvault.InspectVaultFileKeyID(snapshot.Data())
+	vp.setDiskKeyID(subj, out.localKeyID)
 	out.degraded = "unreadable or unsupported vault file schema"
 	return out
 }
@@ -395,10 +500,15 @@ func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj 
 		return
 	}
 	snap, err := fs.Snapshot()
-	if err != nil || !snap.Exists() {
+	if err != nil {
+		return
+	}
+	if !snap.Exists() {
+		vp.clearDiskKeyID(subj)
 		return
 	}
 	if credentialvault.IsSealedWith(snap.Data(), activeKid, credentialvault.VaultScopeLocal) {
+		vp.setDiskKeyID(subj, activeKid)
 		s.mu.Lock()
 		s.setVaultLocalKeyIDLocked(subj, fence, activeKid)
 		s.mu.Unlock()
@@ -455,15 +565,16 @@ func (s *fastSandboxPolicyServer) setVaultLocalKeyIDLocked(subj subject.Subject,
 
 func (s *fastSandboxPolicyServer) vaultLocalKeyIDs() []string {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if len(s.vaults) == 0 {
-		return nil
-	}
+	vp := s.vaultFiles
 	seen := make(map[string]struct{}, len(s.vaults))
 	for _, e := range s.vaults {
 		if e.localKeyID != "" {
 			seen[e.localKeyID] = struct{}{}
 		}
+	}
+	s.mu.RUnlock()
+	if vp != nil {
+		vp.collectDiskKeyIDs(seen)
 	}
 	if len(seen) == 0 {
 		return nil
@@ -505,13 +616,20 @@ func isSealedVaultDecodeError(err error) bool {
 		errors.Is(err, credentialvault.ErrVaultScopeMismatch)
 }
 
+// isUnrecognizedVaultSchemaError reports local vault file errors where the
+// writer's schema/format is newer than this egress binary or encryption is
+// unconfigured — files that even lifecycle cleanup or pre-registration import
+// must preserve rather than unlink or overwrite.
+func isUnrecognizedVaultSchemaError(err error) bool {
+	return errors.Is(err, credentialvault.ErrUnsupportedFileVersion) ||
+		errors.Is(err, credentialvault.ErrUnsupportedVaultFormat) ||
+		errors.Is(err, credentialvault.ErrVaultKeyringUnconfigured)
+}
+
 // isPreservedVaultFileError reports errors where an unreadable local vault
 // file must be preserved on disk rather than quarantined or overwritten.
 func isPreservedVaultFileError(err error) bool {
-	return errors.Is(err, credentialvault.ErrUnsupportedFileVersion) ||
-		errors.Is(err, credentialvault.ErrUnsupportedVaultFormat) ||
-		errors.Is(err, credentialvault.ErrVaultKeyringUnconfigured) ||
-		isSealedVaultDecodeError(err)
+	return isUnrecognizedVaultSchemaError(err) || isSealedVaultDecodeError(err)
 }
 
 // purgeVaultFile removes the subject's persisted slice (rebind or terminal
@@ -562,9 +680,7 @@ func (s *fastSandboxPolicyServer) vaultPurgeStatus(subj subject.Subject) (int, e
 		return 0, nil
 	}
 	_, _, _, decodeErr := s.openVaultData(snapshot.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
-	if errors.Is(decodeErr, credentialvault.ErrUnsupportedFileVersion) ||
-		errors.Is(decodeErr, credentialvault.ErrUnsupportedVaultFormat) ||
-		errors.Is(decodeErr, credentialvault.ErrVaultKeyringUnconfigured) {
+	if isUnrecognizedVaultSchemaError(decodeErr) {
 		return http.StatusServiceUnavailable, errors.New("vault file schema is unknown or sealed without keyring; refusing lifecycle purge")
 	}
 	// Corrupt v1 files retain the pre-existing terminal cleanup behavior.
@@ -578,6 +694,43 @@ func normalizePurgeFailureStatus(status int) int {
 		return http.StatusInternalServerError
 	}
 	return status
+}
+
+type trackedVaultFileStore struct {
+	vaultFileStore
+	wroteData bool
+	data      []byte
+	deleted   bool
+}
+
+func (t *trackedVaultFileStore) SaveRaw(data []byte) (policy.FileMutationState, error) {
+	state, err := t.vaultFileStore.SaveRaw(data)
+	if err == nil && state == policy.FileCommitted {
+		t.wroteData = true
+		t.data = data
+		t.deleted = false
+	}
+	return state, err
+}
+
+func (t *trackedVaultFileStore) SaveRawNonDurable(data []byte) (policy.FileMutationState, error) {
+	state, err := t.vaultFileStore.SaveRawNonDurable(data)
+	if err == nil && state == policy.FileCommitted {
+		t.wroteData = true
+		t.data = data
+		t.deleted = false
+	}
+	return state, err
+}
+
+func (t *trackedVaultFileStore) Delete() (policy.FileMutationState, error) {
+	state, err := t.vaultFileStore.Delete()
+	if err == nil && (state == policy.FileCommitted || state == policy.FileUnchanged) {
+		t.wroteData = false
+		t.data = nil
+		t.deleted = true
+	}
+	return state, err
 }
 
 // persistVaultCandidate runs the durable persist → apply → rollback protocol
@@ -597,7 +750,8 @@ func (s *fastSandboxPolicyServer) persistVaultCandidate(
 	if err != nil {
 		return fmt.Errorf("vault file snapshot: %w", err)
 	}
-	state, err := persist(wrapSnapshotReuse(fs, before))
+	tracked := &trackedVaultFileStore{vaultFileStore: wrapSnapshotReuse(fs, before)}
+	state, err := persist(tracked)
 	switch {
 	case err == nil && state == policy.FileCommitted:
 		// Rename + parent-dir fsync done.
@@ -621,7 +775,13 @@ func (s *fastSandboxPolicyServer) persistVaultCandidate(
 			log.Errorf("subject %s: vault file restore after uncertain persist: %v", subj, restoreErr)
 			return fmt.Errorf("%w (restore also failed: %v)", err, restoreErr)
 		}
+		vf.syncDiskKeyIDFromSnapshot(subj, before)
 		return err
+	}
+	if tracked.wroteData {
+		vf.setDiskKeyID(subj, credentialvault.InspectVaultFileKeyID(tracked.data))
+	} else if tracked.deleted {
+		vf.clearDiskKeyID(subj)
 	}
 	// Durable. A failed apply rolls the file back — no latch while the
 	// restore is confirmed.
@@ -631,6 +791,7 @@ func (s *fastSandboxPolicyServer) persistVaultCandidate(
 			log.Errorf("subject %s: vault file restore after failed apply: %v", subj, restoreErr)
 			return fmt.Errorf("vault apply failed (%v) and restore failed (%v)", applyErr, restoreErr)
 		}
+		vf.syncDiskKeyIDFromSnapshot(subj, before)
 		return fmt.Errorf("vault apply: %w", applyErr)
 	}
 	return nil
@@ -762,6 +923,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		log.Warnf("subject %s: %s", subj, entry.degraded)
 	case !snap.Exists():
 		// Fresh subject has nothing persisted to recover.
+		vp.clearDiskKeyID(subj)
 	default:
 		vf, body, openMeta, decErr := s.openVaultData(snap.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
 		switch {
@@ -773,12 +935,13 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			entry.vaultStateUnknown = true
 			entry.allowLifecyclePurge = isSealedVaultDecodeError(decErr)
 			entry.localKeyID = credentialvault.InspectVaultFileKeyID(snap.Data())
+			vp.setDiskKeyID(subj, entry.localKeyID)
 			log.Warnf("subject %s: %s (file preserved)", subj, entry.degraded)
 		case decErr != nil:
 			// Structurally corrupt: quarantine so the degradation cannot
 			// outlive this process via the file.
 			entry.degraded = fmt.Sprintf("corrupt vault file: %v", decErr)
-			s.quarantineVaultFile(subj, fs)
+			s.quarantineVaultFile(vp, subj, fs)
 			log.Warnf("subject %s: %s", subj, entry.degraded)
 		case policyDegraded:
 			// The recorded policy degraded at this restart: hold the vault
@@ -792,6 +955,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 			} else {
 				entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
 			}
+			vp.setDiskKeyID(subj, entry.localKeyID)
 			log.Warnf("subject %s: %s (file kept)", subj, entry.degraded)
 		case (subject.Fencing{RuntimeInstanceID: vf.Incarnation, AttachmentID: vf.AttachmentID}).Matches(fence):
 			if err := entry.store.Reload(vf.Revision, credentialvault.CreateRequest(body), pol); err != nil {
@@ -801,6 +965,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 				} else {
 					entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
 				}
+				vp.setDiskKeyID(subj, entry.localKeyID)
 				log.Warnf("subject %s: %s (file kept; a policy/vault relay write heals the slice)", subj, entry.degraded)
 			} else {
 				reloadedOK = true
@@ -812,11 +977,13 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 					entry.localKeyID = credentialvault.VaultLocalKeyIDPlaintext
 					log.Infof("subject %s: vault reloaded from file (version %d, revision %d, incarnation %s)", subj, vf.Version, vf.Revision, vf.Incarnation)
 				}
+				vp.setDiskKeyID(subj, entry.localKeyID)
 			}
 		default:
 			if _, delErr := fs.Delete(); delErr != nil {
 				log.Warnf("subject %s: stale vault file purge failed (stays fenced out): %v", subj, delErr)
 			} else {
+				vp.clearDiskKeyID(subj)
 				log.Infof("subject %s: stale vault file discarded (fence %s/%s ≠ %s/%s)", subj, vf.Incarnation, vf.AttachmentID, fence.RuntimeInstanceID, fence.AttachmentID)
 			}
 		}
@@ -849,8 +1016,10 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 
 // quarantineVaultFile unlinks a file that can never load again. Best effort:
 // on failure the file stays and the subject remains degraded.
-func (s *fastSandboxPolicyServer) quarantineVaultFile(subj subject.Subject, fs vaultFileStore) {
+func (s *fastSandboxPolicyServer) quarantineVaultFile(vp *vaultPersistence, subj subject.Subject, fs vaultFileStore) {
 	if _, err := fs.Delete(); err != nil {
 		log.Errorf("subject %s: vault file quarantine failed (file left in place): %v", subj, err)
+		return
 	}
+	vp.clearDiskKeyID(subj)
 }

@@ -801,4 +801,103 @@ func TestVaultSealedLocalKeyIDsAndHotReloadSelfHealing(t *testing.T) {
 		assert.Equal(t, http.StatusOK, doVault(t, h.srv, http.MethodGet, snapshotTestUID, "", "").Code)
 		assert.True(t, credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal))
 	})
+
+	t.Run("vaultLocalKeyIds reports pre-registration import, post-restart disk files, and clears on purge", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		bundleBytes, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 2, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeCheckpoint, snapshotTestUID)
+		require.NoError(t, err)
+
+		// 1) Pre-registration VAULT_IMPORT (!registered) immediately surfaces k1 in VaultLocalKeyIds.
+		kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1, "k2": k2})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+
+		bundleDir := filepath.Join(t.TempDir(), "bundle")
+		require.NoError(t, os.MkdirAll(bundleDir, 0o700))
+		bundlePath := filepath.Join(bundleDir, "vault.json")
+		require.NoError(t, os.WriteFile(bundlePath, bundleBytes, 0o600))
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, snapshotResumeR, snapshotResumeA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, []string{"k1"}, mustStatus(t, h.srv).VaultLocalKeyIds, "pre-registration VAULT_IMPORT must surface disk kid before SET_BINDING")
+
+		// 2) Fresh egress restart before SET_BINDING replay seeds diskKeyID from <vaultDir>/*.json
+		// (both sealed k1 and legacy plaintext v1 files).
+		vaultDir := filepath.Join(t.TempDir(), "vault")
+		require.NoError(t, os.MkdirAll(vaultDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(vaultDir, snapshotTestUID+".json"), h.fileFor(snapshotTestUID).data, 0o600))
+		plainUID := "legacy-plain-uid"
+		plainBytes, err := credentialvault.EncodeVaultFile(testFenceR, testFenceA, 1, bundleVaultBody(t))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(vaultDir, plainUID+".json"), plainBytes, 0o600))
+
+		vp2, err := newVaultPersistence(vaultDir)
+		require.NoError(t, err)
+		vp2.newFile = h.vp.newFile
+		srv2, _, _ := fastSandboxTestServer(t)
+		srv2.SetVaultFiles(vp2)
+		srv2.SetVaultKeyring(kw)
+		assert.Equal(t, []string{"k1", credentialvault.VaultLocalKeyIDPlaintext}, mustStatus(t, srv2).VaultLocalKeyIds, "restarted egress must report on-disk kids before SET_BINDING replay")
+
+		// 3) Removal binding (binding.input=null) still reports k1; REMOVE_BINDING purges and clears it.
+		require.Equal(t, http.StatusOK, doAction(t, srv2, bindBody(t, snapshotTestUID, snapshotTestIP, snapshotResumeR, snapshotResumeA, 1, nil)).Code)
+		assert.Equal(t, []string{"k1", credentialvault.VaultLocalKeyIDPlaintext}, mustStatus(t, srv2).VaultLocalKeyIds)
+		require.Equal(t, http.StatusOK, doAction(t, srv2, removeBody(t, snapshotTestUID, snapshotResumeR, snapshotResumeA)).Code)
+		assert.Equal(t, []string{credentialvault.VaultLocalKeyIDPlaintext}, mustStatus(t, srv2).VaultLocalKeyIds)
+	})
+
+	t.Run("pre-registration VAULT_IMPORT overwrites stale retired-kid local file while preserving unknown schema and registered conflicts", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		k2Ring, err := credentialvault.NewKeyring("k2", map[string][]byte{"k2": k2})
+		require.NoError(t, err)
+		staleK1Local, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 5, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, err)
+		freshK2Bundle, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 2, bundleVaultBody(t), k2Ring, credentialvault.VaultScopeCheckpoint, snapshotTestUID)
+		require.NoError(t, err)
+
+		bundleDir := filepath.Join(t.TempDir(), "k2-bundle")
+		require.NoError(t, os.MkdirAll(bundleDir, 0o700))
+		bundlePath := filepath.Join(bundleDir, "vault.json")
+		require.NoError(t, os.WriteFile(bundlePath, freshK2Bundle, 0o600))
+
+		// 1) !registered with stale retired-k1 local file -> 200 OK, cleanly overwritten with k2.
+		h := newVaultPersistHarness(t)
+		kw2, _, _ := newTestKeyringWatcher(t, "k2", map[string][]byte{"k2": k2})
+		h.srv.SetVaultKeyring(kw2)
+		f := h.fileFor(snapshotTestUID)
+		f.data = append([]byte(nil), staleK1Local...)
+		f.exists = true
+
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, snapshotResumeR, snapshotResumeA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.True(t, credentialvault.IsSealedWith(f.data, "k2", credentialvault.VaultScopeLocal))
+		assert.Equal(t, []string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+
+		// Subsequent SET_BINDING reloads the newly imported k2 vault cleanly.
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, snapshotResumeR, snapshotResumeA, 1, vaultAllowPolicy())).Code)
+		assert.Empty(t, mustStatus(t, h.srv).DegradedVaults)
+
+		// 2) !registered with unknown future schema version -> still 409 Conflict and preserved.
+		hFuture := newVaultPersistHarness(t)
+		hFuture.srv.SetVaultKeyring(kw2)
+		fFuture := hFuture.fileFor(snapshotTestUID)
+		futureBytes := []byte(`{"v":99,"incarnation":"x","revision":1,"vault":{}}` + "\n")
+		fFuture.data = append([]byte(nil), futureBytes...)
+		fFuture.exists = true
+
+		rec = doAction(t, hFuture.srv, scopedSnapshotBody(t, snapshotTestUID, snapshotResumeR, snapshotResumeA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Equal(t, futureBytes, fFuture.data)
+
+		// 3) registered live subject whose on-disk file suddenly holds an unknown kid -> still 409 Conflict.
+		hLive := newVaultPersistHarness(t)
+		hLive.srv.SetVaultKeyring(kw2)
+		hLive.snapshotSubject(t)
+		fLive := hLive.fileFor(snapshotTestUID)
+		fLive.data = append([]byte(nil), staleK1Local...)
+		rec = doAction(t, hLive.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		assert.Equal(t, staleK1Local, fLive.data)
+	})
 }

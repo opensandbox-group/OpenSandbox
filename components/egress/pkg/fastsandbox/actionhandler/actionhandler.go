@@ -381,7 +381,7 @@ type StatusResponse struct {
 	// local/exported vault files are AEAD-sealed (OSEP-0040).
 	VaultSealed bool `json:"vaultSealed,omitempty"`
 	// VaultActiveKid is the non-sensitive active key ID used for new vault
-	// seals (empty when VaultSealed is false).
+	// seals (empty when no vault keyring is configured).
 	VaultActiveKid string `json:"vaultActiveKid,omitempty"`
 	// VaultKeyIDs lists all loaded non-sensitive decrypt key IDs in sorted
 	// order so rotation runbooks can verify pool-wide key distribution.

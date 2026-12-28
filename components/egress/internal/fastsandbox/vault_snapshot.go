@@ -378,8 +378,16 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	}
 	if current.Exists() {
 		curVF, _, _, decErr := s.openVaultData(current.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
-		if decErr != nil && isPreservedVaultFileError(decErr) {
-			return http.StatusConflict, fmt.Errorf("local vault file cannot be read (%v); refusing to overwrite it", decErr)
+		if decErr != nil {
+			// When registered (live subject), preserve any unreadable sealed or
+			// newer-schema local file to avoid clobbering active state. Before
+			// registration (!registered), align with vaultPurgeStatus: only
+			// refuse overwrite for unknown schemas/formats or an unconfigured
+			// keyring so a stale retired-key file left by a prior crashed pause
+			// cannot wedge same-Pod ResumeSandbox.
+			if (registered && isPreservedVaultFileError(decErr)) || (!registered && isUnrecognizedVaultSchemaError(decErr)) {
+				return http.StatusConflict, fmt.Errorf("local vault file cannot be read (%v); refusing to overwrite it", decErr)
+			}
 		}
 		if decErr == nil && curVF.Incarnation == fence.RuntimeInstanceID && curVF.AttachmentID == fence.AttachmentID && curVF.Revision > vf.Revision {
 			log.Infof("subject %s: vault import superseded (local revision %d > bundle revision %d), idempotent ack", subj, curVF.Revision, vf.Revision)
