@@ -30,6 +30,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/log"
 	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -525,12 +526,18 @@ func writeReplacement(path, content string) error {
 	if err := rejectStagingPath(target); err != nil {
 		return err
 	}
-	probe, err := os.OpenFile(target, os.O_WRONLY, 0)
+	source, err := os.OpenFile(target, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
-	info, err := probe.Stat()
-	if err = errors.Join(err, probe.Close()); err != nil {
+	defer func() {
+		// This descriptor only supplies metadata. The edit may already be committed.
+		if err := source.Close(); err != nil {
+			log.Warn("replace: close source file: %v", err)
+		}
+	}()
+	info, err := source.Stat()
+	if err != nil {
 		return err
 	}
 
@@ -548,7 +555,7 @@ func writeReplacement(path, content string) error {
 		}
 		return err
 	}
-	err = commitStagedFile(tmp, target, info, strings.NewReader(content), true)
+	err = commitStagedFile(tmp, target, info, strings.NewReader(content), source)
 	if replacementNeedsInPlace(err) {
 		return replaceInPlace(target, content, err)
 	}

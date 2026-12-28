@@ -252,15 +252,16 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 			fmt.Sprintf("error creating the upload staging file for %s. %v", resolvedTarget, err),
 		)
 	}
-	if err := commitStagedFile(tmp, resolvedTarget, existing, r, false); err != nil {
+	if err := commitStagedFile(tmp, resolvedTarget, existing, r, nil); err != nil {
 		return uploadWriteError(resolvedTarget, err)
 	}
 	return nil
 }
 
 // commitStagedFile owns tmp and removes it on failure. Uploads preserve
-// ownership best-effort, but text edits must not change the owner.
-func commitStagedFile(tmp *os.File, resolvedTarget string, existing os.FileInfo, r io.Reader, requireOwner bool) error {
+// ownership best-effort. Text edits supply a source descriptor to preserve
+// ownership and the Linux access ACL before publishing the new content.
+func commitStagedFile(tmp *os.File, resolvedTarget string, existing os.FileInfo, r io.Reader, source *os.File) error {
 	tmpName := tmp.Name()
 	committed := false
 	defer func() {
@@ -279,10 +280,15 @@ func commitStagedFile(tmp *os.File, resolvedTarget string, existing os.FileInfo,
 		// Apply metadata after the content: writing and chown both clear
 		// setuid/setgid, so doing this before io.Copy silently dropped them.
 		if err := copyFileOwnership(tmp, existing); err != nil {
-			if requireOwner {
+			if source != nil {
 				return err
 			}
 			log.Warn("upload: preserve owner/group of %s: %v", resolvedTarget, err)
+		}
+		if source != nil {
+			if err := copyReplacementACL(source, tmp); err != nil {
+				return fmt.Errorf("preserve access ACL: %w", err)
+			}
 		}
 		if err := tmp.Chmod(uploadDestinationMode(existing.Mode())); err != nil {
 			return err

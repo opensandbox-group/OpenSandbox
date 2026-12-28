@@ -25,3 +25,7 @@ import (
 func getFileCreateTime(_ string, _ os.FileInfo) time.Time {
 	return time.Now()
 }
+
+func copyReplacementACL(_, _ *os.File) error {
+	return nil
+}

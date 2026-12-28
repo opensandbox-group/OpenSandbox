@@ -18,6 +18,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -28,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
@@ -60,5 +62,85 @@ func TestReplaceContentPartialWriteKeepsOriginal(t *testing.T) {
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, original, string(got))
+	requireNoUploadStaging(t, dir)
+}
+
+func TestWriteReplacementPreservesAccessACL(t *testing.T) {
+	// Linux POSIX ACL xattr v2: u::rw-,u:1000:r--,g::---,m::r--,o::---.
+	acl := []byte{
+		2, 0, 0, 0,
+		1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff,
+		2, 0, 4, 0, 0xe8, 0x03, 0, 0,
+		4, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+		16, 0, 4, 0, 0xff, 0xff, 0xff, 0xff,
+		32, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+	}
+	const access = "system.posix_acl_access"
+	for _, tc := range []struct {
+		name      string
+		inherited bool
+	}{
+		{"existing access ACL", false},
+		{"no access ACL despite parent default", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			target := filepath.Join(dir, "notes")
+			require.NoError(t, os.WriteFile(target, []byte("old"), 0o640))
+
+			path, attr := target, access
+			if tc.inherited {
+				// Only the staging file should inherit the new directory default.
+				path, attr = dir, "system.posix_acl_default"
+			}
+			err := unix.Setxattr(path, attr, acl, 0)
+			if errors.Is(err, unix.ENOTSUP) {
+				t.Skip("filesystem does not support POSIX ACLs")
+			}
+			require.NoError(t, err)
+			before, err := os.Stat(target)
+			require.NoError(t, err)
+
+			require.NoError(t, writeReplacement(target, "new"))
+
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			require.Equal(t, "new", string(got))
+			after, err := os.Stat(target)
+			require.NoError(t, err)
+			require.False(t, os.SameFile(before, after))
+			require.Equal(t, before.Mode(), after.Mode())
+			buf := make([]byte, len(acl))
+			n, err := unix.Getxattr(target, access, buf)
+			if tc.inherited {
+				require.ErrorIs(t, err, unix.ENODATA)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, acl, buf[:n])
+			}
+			requireNoUploadStaging(t, dir)
+		})
+	}
+}
+
+func TestStagedReplacementACLReadErrorKeepsOriginal(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "notes")
+	require.NoError(t, os.WriteFile(target, []byte("old"), 0o600))
+	source, err := os.Open(target)
+	require.NoError(t, err)
+	info, err := source.Stat()
+	require.NoError(t, err)
+	require.NoError(t, source.Close()) // Force the ACL read to fail.
+	tmp, err := createUploadTemp(dir, 0o600)
+	require.NoError(t, err)
+
+	err = commitStagedFile(tmp, target, info, strings.NewReader("new"), source)
+
+	require.ErrorIs(t, err, unix.EBADF)
+	require.False(t, replacementNeedsInPlace(err))
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "old", string(got))
 	requireNoUploadStaging(t, dir)
 }

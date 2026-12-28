@@ -18,6 +18,7 @@
 package controller
 
 import (
+	"errors"
 	"os"
 	"syscall"
 	"time"
@@ -43,4 +44,31 @@ func getFileCreateTime(filePath string, fileInfo os.FileInfo) time.Time {
 	// Preserve the legacy fallback when birth time is unavailable or the entry changed.
 	// Inode change time is not creation time and can change after metadata updates.
 	return time.Unix(stat.Ctim.Sec, stat.Ctim.Nsec)
+}
+
+// copyReplacementACL uses the open files so a path change cannot redirect the
+// ACL read or write. Restore the ACL before chmod can widen an inherited mask.
+func copyReplacementACL(source, staged *os.File) error {
+	const access = "system.posix_acl_access"
+	size, err := unix.Fgetxattr(int(source.Fd()), access, nil)
+	switch {
+	case errors.Is(err, unix.ENOTSUP):
+		return nil
+	case errors.Is(err, unix.ENODATA):
+		// The directory may have gained a default ACL since source was created.
+		err = unix.Fremovexattr(int(staged.Fd()), access)
+		if errors.Is(err, unix.ENODATA) {
+			return nil
+		}
+		return err
+	case err != nil:
+		return err
+	}
+
+	acl := make([]byte, size)
+	n, err := unix.Fgetxattr(int(source.Fd()), access, acl)
+	if err != nil {
+		return err
+	}
+	return unix.Fsetxattr(int(staged.Fd()), access, acl[:n], 0)
 }
