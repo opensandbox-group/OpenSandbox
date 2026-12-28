@@ -73,6 +73,10 @@ SMALL_FILE_COUNT = int(os.getenv("OPENSANDBOX_TEST_FSB_VOLUME_SMALL_FILE_COUNT",
 FSB_DOMAIN = os.getenv("OPENSANDBOX_TEST_DOMAIN", "127.0.0.1:18080")
 FSB_PROTOCOL = os.getenv("OPENSANDBOX_TEST_PROTOCOL", "http")
 FSB_API_KEY = os.getenv("OPENSANDBOX_TEST_API_KEY", "fast-sandbox-env")
+FSB_SECURE_ACCESS = (
+    os.getenv("OPENSANDBOX_TEST_FSB_SECURE_ACCESS", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 
 PRIMARY_PCI_TEMPLATE_ID = OVERLAYBD_TEMPLATE_ID or NATIVE_TEMPLATE_ID
 SECONDARY_PCI_TEMPLATE_ID = (
@@ -304,6 +308,7 @@ class TestFsbVolumesE2E:
         sbx = await Sandbox.create_from_template(
             LEGACY_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fsb-volumes-e2e-legacy-ok"},
@@ -321,6 +326,7 @@ class TestFsbVolumesE2E:
             await Sandbox.create_from_template(
                 LEGACY_TEMPLATE_ID,
                 timeout=timedelta(minutes=15),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -358,6 +364,7 @@ class TestFsbVolumesE2E:
         writer = await Sandbox.create_from_template(
             template_id,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -401,6 +408,7 @@ class TestFsbVolumesE2E:
         reader = await Sandbox.create_from_template(
             template_id,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -489,6 +497,7 @@ PY
         writer = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -519,6 +528,7 @@ PY
         verifier = await Sandbox.create_from_template(
             SECONDARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -553,6 +563,7 @@ PY
         seeder = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -573,6 +584,7 @@ PY
         seeder_rw = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -598,6 +610,7 @@ PY
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -694,6 +707,7 @@ PY""",
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -852,6 +866,7 @@ PY""",
         seeder = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -875,6 +890,7 @@ PY""",
         source = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -931,6 +947,7 @@ PY""",
             cold = await Sandbox.create(
                 snapshot_id=snapshot_id,
                 timeout=timedelta(minutes=30),
+                secure_access=FSB_SECURE_ACCESS,
                 resource={"cpu": "1", "memory": "512Mi", "pids": "128"},
                 volumes=[
                     Volume(
@@ -1014,6 +1031,7 @@ PY""",
         writer = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1036,6 +1054,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1053,6 +1072,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1088,6 +1108,7 @@ PY""",
         r1 = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=rox_vol,
@@ -1098,6 +1119,7 @@ PY""",
             r2 = await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=30),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=rox_vol,
@@ -1125,6 +1147,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1153,6 +1176,7 @@ PY""",
             sbx = await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=20),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -1197,6 +1221,7 @@ PY""",
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1216,6 +1241,7 @@ PY""",
                 unexpected = await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1247,6 +1273,7 @@ PY""",
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1312,6 +1339,7 @@ PY""",
         sbx_a = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1336,6 +1364,7 @@ PY""",
             await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=15),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -1353,6 +1382,7 @@ PY""",
         creator = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1378,6 +1408,7 @@ PY""",
         r1 = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1401,6 +1432,7 @@ PY""",
             r2 = await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=20),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -1431,6 +1463,7 @@ PY""",
         verifier = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1459,6 +1492,7 @@ PY""",
         sbx_p = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1484,6 +1518,7 @@ PY""",
         reattached = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1509,6 +1544,7 @@ PY""",
         victim = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1553,6 +1589,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1574,6 +1611,7 @@ PY""",
         recovered = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1594,6 +1632,7 @@ PY""",
         rox_after = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[

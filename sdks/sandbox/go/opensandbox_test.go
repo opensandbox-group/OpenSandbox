@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -847,6 +848,67 @@ func TestPing(t *testing.T) {
 	require.NoErrorf(t, err, "Ping")
 }
 
+func TestGetLifecycleStatus(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/lifecycle/status" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+		}
+		if r.Header.Get("X-EXECD-ACCESS-TOKEN") != "test-execd-token" {
+			t.Error("missing execd access token")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{
+			"startup": {"state": "succeeded"},
+			"preStart": {"lastRunAt": "2026-12-22T09:08:05Z", "lastExitCode": 0, "consecutiveFailures": 0},
+			"periodic": [
+				{"name": "checkpoint", "lastRunAt": "2026-12-22T09:13:05Z", "consecutiveFailures": 2},
+				{"name": "heartbeat", "consecutiveFailures": 0, "nextRunAt": "2026-12-22T09:18:05Z"}
+			]
+		}`)
+	})
+
+	sandbox := &Sandbox{execd: client}
+	status, err := sandbox.GetLifecycleStatus(context.Background())
+	require.NoError(t, err)
+	start := time.Date(2026, 12, 22, 9, 8, 5, 0, time.UTC)
+	last, next := start.Add(5*time.Minute), start.Add(10*time.Minute)
+	zero := 0
+	require.Equal(t, &LifecycleStatus{
+		Startup:  LifecycleStartupStatus{State: LifecycleStartupSucceeded},
+		PreStart: &LifecycleHookStatus{LastRunAt: &start, LastExitCode: &zero},
+		Periodic: []PeriodicLifecycleHookStatus{
+			{Name: "checkpoint", LifecycleHookStatus: LifecycleHookStatus{LastRunAt: &last, ConsecutiveFailures: 2}},
+			{Name: "heartbeat", NextRunAt: &next},
+		},
+	}, status)
+}
+
+func TestGetLifecycleStatusDuringStartup(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		jsonResponse(w, http.StatusOK, json.RawMessage(`{"startup":{"state":"running"}}`))
+	})
+	status, err := client.GetLifecycleStatus(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, &LifecycleStatus{Startup: LifecycleStartupStatus{State: LifecycleStartupRunning}}, status)
+}
+
+func TestGetLifecycleStatusErrors(t *testing.T) {
+	_, client := newExecdServer(t, http.NotFound)
+	sandbox := &Sandbox{execd: client}
+	_, err := sandbox.GetLifecycleStatus(context.Background())
+	var apiErr *APIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = sandbox.GetLifecycleStatus(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = (&Sandbox{}).GetLifecycleStatus(context.Background())
+	require.Error(t, err)
+}
+
 func TestRunCommand_SSE(t *testing.T) {
 	ssePayload := "event: stdout\ndata: hello world\n\nevent: stderr\ndata: warning\n\nevent: result\ndata: {\"exit_code\": 0}\n\n"
 
@@ -931,6 +993,67 @@ func TestGetFileInfo(t *testing.T) {
 	if info.Owner != "root" {
 		assert.Fail(t, fmt.Sprintf("Owner = %q, want root", info.Owner))
 	}
+}
+
+func TestFileTransferPreservesAPIError(t *testing.T) {
+	serveError := func(t *testing.T, status int, code, message string) *Sandbox {
+		t.Helper()
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Errorf("read request body: %v", err)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Request-ID", "req-transfer")
+			if status == http.StatusRequestedRangeNotSatisfiable {
+				w.Header().Set("Content-Range", "bytes */10")
+			}
+			w.WriteHeader(status)
+			if err := json.NewEncoder(w).Encode(map[string]string{"code": code, "message": message}); err != nil {
+				t.Errorf("write error response: %v", err)
+			}
+		})
+		return &Sandbox{execd: client}
+	}
+	checkError := func(t *testing.T, err error, status int, code, message string) {
+		t.Helper()
+		var apiErr *APIError
+		require.ErrorAs(t, err, &apiErr)
+		require.Equal(t, status, apiErr.StatusCode)
+		require.Equal(t, ErrorResponse{Code: code, Message: message}, apiErr.Response)
+		require.Equal(t, "req-transfer", apiErr.RequestID)
+	}
+
+	t.Run("upload to directory", func(t *testing.T) {
+		const message = "error opening destination file /workspace. not a regular file"
+		sb := serveError(t, http.StatusBadRequest, "INVALID_FILE_METADATA", message)
+		err := sb.UploadFile(context.Background(), strings.NewReader("data"), UploadFileOptions{
+			Metadata: FileMetadata{Path: "/workspace"},
+		})
+		checkError(t, err, http.StatusBadRequest, "INVALID_FILE_METADATA", message)
+	})
+
+	t.Run("missing file", func(t *testing.T) {
+		const message = "file not found. open /missing: no such file or directory"
+		sb := serveError(t, http.StatusNotFound, "FILE_NOT_FOUND", message)
+		body, err := sb.DownloadFile(context.Background(), "/missing", "")
+		if body != nil {
+			require.NoError(t, body.Close())
+			t.Fatal("error response was returned as file content")
+		}
+		checkError(t, err, http.StatusNotFound, "FILE_NOT_FOUND", message)
+	})
+
+	t.Run("unsatisfiable range", func(t *testing.T) {
+		const message = "requested range not satisfiable: bytes=99-"
+		sb := serveError(t, http.StatusRequestedRangeNotSatisfiable, "UNKNOWN", message)
+		resp, err := sb.DownloadFileResponse(context.Background(), "/data", "bytes=99-")
+		if resp != nil {
+			require.NoError(t, resp.Body.Close())
+			t.Fatal("error response was returned as a download")
+		}
+		checkError(t, err, http.StatusRequestedRangeNotSatisfiable, "UNKNOWN", message)
+	})
 }
 
 func TestUploadFile(t *testing.T) {
@@ -1586,6 +1709,8 @@ func TestSandboxManager_RenewSandbox(t *testing.T) {
 }
 
 func TestCreateDirectory(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]map[string]int
 	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			assert.Fail(t, fmt.Sprintf("expected POST, got %s", r.Method))
@@ -1595,20 +1720,30 @@ func TestCreateDirectory(t *testing.T) {
 		}
 
 		var body map[string]map[string]int
-		json.NewDecoder(r.Body).Decode(&body)
-		dirEntry, ok := body["/sandbox/mydir"]
-		if !ok {
-			assert.Fail(t, "expected /sandbox/mydir key in request body")
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if dirEntry["mode"] != 755 {
-			assert.Fail(t, fmt.Sprintf("mode = %d, want 755", dirEntry["mode"]))
-		}
+		mu.Lock()
+		bodies = append(bodies, body)
+		mu.Unlock()
 
 		w.WriteHeader(http.StatusOK)
 	})
 
-	err := client.CreateDirectory(context.Background(), "/sandbox/mydir", 755)
-	require.NoErrorf(t, err, "CreateDirectory")
+	ctx := context.Background()
+	defaultErr := client.CreateDirectory(ctx, "/sandbox/default", 0)
+	explicitErr := client.CreateDirectory(ctx, "/sandbox/mydir", 755)
+
+	want := []map[string]map[string]int{
+		{"/sandbox/default": {}},
+		{"/sandbox/mydir": {"mode": 755}},
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if defaultErr != nil || explicitErr != nil || !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("CreateDirectory request bodies = %v, want %v (default error %v, explicit error %v)", bodies, want, defaultErr, explicitErr)
+	}
 }
 
 func TestDeleteDirectory(t *testing.T) {
@@ -1783,23 +1918,24 @@ func TestSetPermissions(t *testing.T) {
 			assert.Fail(t, fmt.Sprintf("expected /files/permissions, got %s", r.URL.Path))
 		}
 
-		var req PermissionsRequest
-		json.NewDecoder(r.Body).Decode(&req)
-		perm, ok := req["/tmp/script.sh"]
-		if !ok {
-			assert.Fail(t, "expected /tmp/script.sh key in request")
+		var body map[string]map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-		if perm.Mode != 755 {
-			assert.Fail(t, fmt.Sprintf("Mode = %d, want 755", perm.Mode))
+		want := map[string]map[string]any{
+			"/tmp/owned.txt": {"owner": "alice"},
+			"/tmp/script.sh": {"owner": "root", "group": "root", "mode": float64(755)},
 		}
-		if perm.Owner != "root" {
-			assert.Fail(t, fmt.Sprintf("Owner = %q, want root", perm.Owner))
+		if !reflect.DeepEqual(body, want) {
+			t.Errorf("SetPermissions request body = %v, want %v", body, want)
 		}
 
 		w.WriteHeader(http.StatusOK)
 	})
 
 	err := client.SetPermissions(context.Background(), PermissionsRequest{
+		"/tmp/owned.txt": {Owner: "alice"},
 		"/tmp/script.sh": {Owner: "root", Group: "root", Mode: 755},
 	})
 	require.NoErrorf(t, err, "SetPermissions")
@@ -2249,6 +2385,30 @@ func TestExecuteCode_InContext(t *testing.T) {
 	})
 	require.NoErrorf(t, err, "ExecuteCode in context")
 	require.Len(t, events, 2)
+}
+
+func TestExecuteCode_CancelOnDisconnect(t *testing.T) {
+	ssePayload := `{"type":"init","text":"code-cancel-123","timestamp":1000}` + "\n\n" +
+		`{"type":"execution_complete","timestamp":1001,"execution_time":0}` + "\n\n"
+
+	for _, optIn := range []bool{false, true} {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req RunCodeRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, optIn, req.CancelOnDisconnect)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		err := client.ExecuteCode(context.Background(), RunCodeRequest{
+			Context:            &CodeContext{Language: "python"},
+			Code:               "print(1)",
+			CancelOnDisconnect: optIn,
+		}, func(event StreamEvent) error { return nil })
+		require.NoError(t, err)
+	}
 }
 
 func TestInterruptCode(t *testing.T) {
@@ -2953,6 +3113,29 @@ func TestRunCommand_Background(t *testing.T) {
 	})
 	require.NoErrorf(t, err, "RunCommand background")
 	require.Len(t, events, 2)
+}
+
+func TestRunCommand_CancelOnDisconnect(t *testing.T) {
+	ssePayload := `{"type":"init","text":"cmd-cancel-123","timestamp":1000}` + "\n\n" +
+		`{"type":"execution_complete","timestamp":1001,"execution_time":0}` + "\n\n"
+
+	for _, optIn := range []bool{false, true} {
+		_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			var req RunCommandRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			require.Equal(t, optIn, req.CancelOnDisconnect)
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(ssePayload))
+		})
+
+		err := client.RunCommand(context.Background(), RunCommandRequest{
+			Command:            "echo hi",
+			CancelOnDisconnect: optIn,
+		}, func(event StreamEvent) error { return nil })
+		require.NoError(t, err)
+	}
 }
 
 func TestCreateSandbox_WithNetworkPolicy(t *testing.T) {

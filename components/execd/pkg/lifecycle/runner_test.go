@@ -41,7 +41,7 @@ func TestRunPreStartExecutesConfiguredCommand(t *testing.T) {
 
 	cfg, err := LoadConfig()
 	require.NoError(t, err)
-	require.NoError(t, RunPreStart(context.Background(), cfg))
+	require.NoError(t, NewStartup().RunPreStart(context.Background(), cfg))
 	require.FileExists(t, marker)
 }
 
@@ -110,6 +110,7 @@ func TestPeriodicManagerSkipsOverlappingRun(t *testing.T) {
 		ctx:     ctx,
 		cancel:  cancel,
 		running: map[string]*atomic.Bool{"sync": {}},
+		results: map[string]HookStatus{},
 	}
 	hook := PeriodicHook{
 		Name:     "sync",

@@ -211,8 +211,7 @@ func pauseContainer(containerID string) error {
 func resumeContainer(containerID string) error {
 	fmt.Printf("Resuming container %s...\n", containerID)
 	args := append(nerdctlBaseArgs(), "unpause", containerID)
-	cmd := exec.Command("nerdctl", args...)
-	output, err := cmd.CombinedOutput()
+	output, err := commandCombinedOutput("nerdctl", args...)
 	if err != nil {
 		return fmt.Errorf("failed to resume container %s: %v, output: %s", containerID, err, string(output))
 	}

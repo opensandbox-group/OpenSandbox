@@ -171,6 +171,8 @@ execution = await interpreter.codes.run("result = x\nresult", language=Supported
 assert execution.result and execution.result[0].text == "42"
 ```
 
+Pass `cancel_on_disconnect=True` to `codes.run(...)` to cancel a foreground execution when the HTTP/SSE client disconnects (default `False` keeps it running). Only foreground `/code` and `/command` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 ### 1. Java Code Execution
 
 ```python
