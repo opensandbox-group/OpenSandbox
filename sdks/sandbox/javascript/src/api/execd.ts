@@ -48,6 +48,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/lifecycle/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get lifecycle hook status
+         * @description Reports the lifecycle startup state and the results of the `preStart` and
+         *     `periodic` hooks. The status is kept in memory and covers the current execd
+         *     process only, so it starts over when the container restarts.
+         *
+         *     `/ping` can already succeed while startup is `pending` or `running`. This
+         *     endpoint is served during that time and while the runtime waits to be
+         *     initialized.
+         */
+        get: operations["getLifecycleStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/code/contexts": {
         parameters: {
             query?: never;
@@ -529,6 +555,10 @@ export interface paths {
          *     directory. Descendants reported via `depth>1` follow their parent in
          *     the same lexical order, so a depth-2 listing yields stable, predictable
          *     output for file-browser style clients.
+         *
+         *     The listing is not a snapshot: an entry removed while the directory is
+         *     listed, a subdirectory included, is left out instead of failing the
+         *     request.
          */
         get: operations["listDirectory"];
         put?: never;
@@ -559,8 +589,47 @@ export interface paths {
          * Delete directories
          * @description Recursively deletes one or multiple directories and all their contents.
          *     Similar to rm -rf. Use with caution as this operation cannot be undone.
+         *     Only removes directories, not files. Use RemoveFiles for file removal.
          */
         delete: operations["removeDirs"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/files/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Watch a directory for changes
+         * @description Streams the changes under a directory as they happen: entries created,
+         *     written, removed, renamed, or having their metadata changed. The path is
+         *     checked as `/directories/list` checks it, so a path that is missing, not
+         *     a directory, or a symbolic link fails with a JSON error before the
+         *     stream starts.
+         *
+         *     The first event is `init`, sent once the watch is live. Change events
+         *     follow, with a `ping` every 3 seconds. `overflow` means events were
+         *     lost; clients rescan what they care about. The stream ends after the
+         *     `remove` or `rename` of the watched directory itself, or with an
+         *     `error` event when the watch cannot go on: the directory became
+         *     unavailable or unreadable, a limit was reached, execd is shutting
+         *     down, or `POST /internal/init` moved the sandbox to another allocation
+         *     or rotated its access token.
+         *
+         *     A `write` can arrive while the writer is still writing, `chmod` covers
+         *     any metadata change, and the same `create` may be reported twice for an
+         *     entry found in a directory that was just created. Clients must ignore
+         *     event types and fields they do not know. Requires Linux.
+         */
+        get: operations["watchFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -789,6 +858,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/filesystem/{uid}/{gid}/files/watch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Linux UID performing the operation, separate from target-file ownership. */
+                uid: components["parameters"]["FilesystemUid"];
+                /** @description Primary Linux GID performing the operation. */
+                gid: components["parameters"]["FilesystemGid"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Watch a directory for changes
+         * @description Streams the changes under a directory as `GET /files/watch` does, with
+         *     the watch running as the selected UID/GID, so a directory that identity
+         *     cannot read cannot be watched. A watched directory whose permissions
+         *     change so that the identity can no longer read it is dropped with an
+         *     `overflow` event, or ends the stream with an `error` event if it is the
+         *     watched directory itself.
+         *
+         *     The stream counts against the same stream limit as `GET /files/watch`.
+         *     For the limit on watched directories across all streams, a recursive
+         *     watch counts as the whole per-stream directory limit and a watch of the
+         *     directory alone as one. The stream ends without an `error` event when
+         *     execd shuts down or `POST /internal/init` moves the sandbox to another
+         *     allocation or rotates its access token.
+         */
+        get: operations["identityWatchFiles"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/filesystem/{uid}/{gid}/directories/list": {
         parameters: {
             query?: never;
@@ -818,6 +924,10 @@ export interface paths {
          *     directory. Descendants reported via `depth>1` follow their parent in
          *     the same lexical order, so a depth-2 listing yields stable, predictable
          *     output for file-browser style clients.
+         *
+         *     The listing is not a snapshot: an entry removed while the directory is
+         *     listed, a subdirectory included, is left out instead of failing the
+         *     request.
          */
         get: operations["identityListDirectory"];
         put?: never;
@@ -1293,6 +1403,12 @@ export interface components {
              *     print(result)
              */
             code: string;
+            /**
+             * @description When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
         };
         /** @description Execute exactly one of command (shell text) or argv (native arguments). */
         RunCommandRequest: {
@@ -1321,6 +1437,12 @@ export interface components {
              * @example false
              */
             background: boolean;
+            /**
+             * @description When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+             * @default false
+             * @example false
+             */
+            cancel_on_disconnect: boolean;
             /**
              * Format: int64
              * @description Maximum allowed execution time in milliseconds before the command is forcefully terminated by the server. If omitted, the server will not enforce any timeout.
@@ -1481,6 +1603,48 @@ export interface components {
                  */
                 exit_code?: number;
             };
+        };
+        /** @description One event of a filesystem watch stream */
+        FilesystemWatchEvent: {
+            /**
+             * @description `rename` with `new_path` is a move within the watched tree; without
+             *     it, a move out of the tree. A move into the tree is a `create`.
+             *     `ping` events have the fields of `ServerStreamEvent`.
+             * @example create
+             * @enum {string}
+             */
+            type: "init" | "create" | "write" | "remove" | "rename" | "chmod" | "overflow" | "error" | "ping";
+            /**
+             * @description Absolute path of the entry, or of the watched directory on `init`
+             * @example /workspace/project/out.txt
+             */
+            path?: string;
+            /**
+             * @description Destination of a `rename` within the watched tree
+             * @example /workspace/project/renamed.txt
+             */
+            new_path?: string;
+            /**
+             * @description Whether the entry is a directory, on change events
+             * @example false
+             */
+            is_dir?: boolean;
+            /**
+             * @description Whether subdirectories are watched, on `init`
+             * @example true
+             */
+            recursive?: boolean;
+            /**
+             * @description Why the stream ended, on `error`
+             * @example watch: watched directory is no longer available
+             */
+            error?: string;
+            /**
+             * Format: int64
+             * @description When execd read the event (Unix milliseconds)
+             * @example 1700000000000
+             */
+            timestamp: number;
         };
         /** @description File metadata including path and permissions */
         FileInfo: {
@@ -1895,6 +2059,71 @@ export interface components {
         ListIsolatedSessionsResponse: {
             sessions: components["schemas"]["IsolatedSessionSummary"][];
         };
+        LifecycleStatus: {
+            startup: components["schemas"]["LifecycleStartupStatus"];
+            preStart?: components["schemas"]["LifecycleHookStatus"];
+            /** @description Periodic hooks in their configured order; omitted when there are none */
+            periodic?: components["schemas"]["PeriodicLifecycleHookStatus"][];
+        };
+        LifecycleStartupStatus: {
+            /**
+             * @description `running` while the `preStart` hook runs, then `succeeded` or `failed`.
+             *     Without a `preStart` hook, startup goes from `pending` to `succeeded`.
+             * @example succeeded
+             * @enum {string}
+             */
+            state: "pending" | "running" | "succeeded" | "failed";
+        };
+        /** @description Most recent finished run of a hook; omitted for `preStart` until it has finished */
+        LifecycleHookStatus: {
+            /**
+             * Format: date-time
+             * @description Start time of the most recent finished run; omitted before the first one finishes
+             * @example 2026-12-22T09:08:05Z
+             */
+            lastRunAt?: string;
+            /**
+             * @description Exit code of that run. Omitted when there is none because the command could
+             *     not be started or was killed, for example on timeout.
+             * @example 0
+             */
+            lastExitCode?: number;
+            /**
+             * @description Number of failed runs since the last successful one
+             * @example 0
+             */
+            consecutiveFailures: number;
+        };
+        PeriodicLifecycleHookStatus: {
+            /**
+             * @description Name of the periodic hook
+             * @example checkpoint
+             */
+            name: string;
+            /**
+             * Format: date-time
+             * @description Start time of the most recent finished run; omitted before the first one finishes
+             * @example 2026-12-22T09:08:05Z
+             */
+            lastRunAt?: string;
+            /**
+             * @description Exit code of that run. Omitted when there is none because the command could
+             *     not be started or was killed, for example on timeout.
+             * @example 0
+             */
+            lastExitCode?: number;
+            /**
+             * @description Number of failed runs since the last successful one
+             * @example 0
+             */
+            consecutiveFailures: number;
+            /**
+             * Format: date-time
+             * @description Next scheduled run; omitted once the hook has been disabled
+             * @example 2026-12-22T09:13:05Z
+             */
+            nextRunAt?: string;
+        };
         CapabilitiesResponse: {
             available?: boolean;
             isolator?: string;
@@ -1994,6 +2223,12 @@ export interface components {
         };
     };
     parameters: {
+        /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+        DownloadIfRange: string;
+        /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+        DownloadIfModifiedSince: string;
+        /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+        DownloadIfUnmodifiedSince: string;
         /** @description Linux UID performing the operation, separate from target-file ownership. */
         FilesystemUid: number;
         /** @description Primary Linux GID performing the operation. */
@@ -2020,6 +2255,26 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getLifecycleStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current lifecycle status */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LifecycleStatus"];
+                };
             };
         };
     };
@@ -2766,6 +3021,12 @@ export interface operations {
                  * @example bytes=0-1023
                  */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path?: never;
             cookie?: never;
@@ -2802,8 +3063,22 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {
@@ -2938,7 +3213,73 @@ export interface operations {
                 };
                 content?: never;
             };
+            400: components["responses"]["BadRequest"];
             500: components["responses"]["InternalServerError"];
+        };
+    };
+    watchFiles: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory to watch
+                 * @example /workspace/project
+                 */
+                path: string;
+                /** @description Also watch the directories below `path`. Symbolic links are not followed. */
+                recursive?: boolean;
+                /**
+                 * @description Comma-separated kinds of change to deliver; all of them by default.
+                 *     `init`, `ping`, `overflow`, `error` and the event that ends the
+                 *     stream are always delivered.
+                 * @example create,write
+                 */
+                events?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stream of filesystem watch events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["FilesystemWatchEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Too many watch streams are open. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            /** @description Filesystem watch is disabled or requires Linux. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The limit on watched directories, or the kernel's, was reached. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
         };
     };
     identityGetFilesInfo: {
@@ -3353,6 +3694,12 @@ export interface operations {
                  * @example bytes=0-1023
                  */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path: {
                 /** @description Linux UID performing the operation, separate from target-file ownership. */
@@ -3394,8 +3741,22 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {
@@ -3414,6 +3775,72 @@ export interface operations {
                 content?: never;
             };
             /** @description The requested identity could not be established or the worker failed; no fallback to Execd identity occurs. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    identityWatchFiles: {
+        parameters: {
+            query: {
+                /**
+                 * @description Directory to watch
+                 * @example /workspace/project
+                 */
+                path: string;
+                /** @description Also watch the directories below `path`. Symbolic links are not followed. */
+                recursive?: boolean;
+                /**
+                 * @description Comma-separated kinds of change to deliver; all of them by default.
+                 *     `init`, `ping`, `overflow`, `error` and the event that ends the
+                 *     stream are always delivered.
+                 * @example create,write
+                 */
+                events?: string;
+            };
+            header?: never;
+            path: {
+                /** @description Linux UID performing the operation, separate from target-file ownership. */
+                uid: components["parameters"]["FilesystemUid"];
+                /** @description Primary Linux GID performing the operation. */
+                gid: components["parameters"]["FilesystemGid"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stream of filesystem watch events */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": components["schemas"]["FilesystemWatchEvent"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description Too many watch streams are open. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            /** @description Filesystem watch is disabled, or filesystem execution identity or filesystem watch requires Linux. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The limit on watched directories, or the kernel's, was reached; or the requested identity could not be established or the worker failed, with no fallback to Execd identity. */
             503: {
                 headers: {
                     [name: string]: unknown;
@@ -3911,6 +4338,12 @@ export interface operations {
             header?: {
                 /** @description HTTP Range header for partial content requests. Mutually exclusive with offset/limit. */
                 Range?: string;
+                /** @description Return the full file if the supplied validator does not match; applies to byte downloads only. */
+                "If-Range"?: components["parameters"]["DownloadIfRange"];
+                /** @description Return 304 when the file has not changed since this HTTP date; applies to byte downloads only. */
+                "If-Modified-Since"?: components["parameters"]["DownloadIfModifiedSince"];
+                /** @description Return 412 when the file changed since this HTTP date; applies to byte downloads only. */
+                "If-Unmodified-Since"?: components["parameters"]["DownloadIfUnmodifiedSince"];
             };
             path: {
                 sessionId: string;
@@ -3938,7 +4371,21 @@ export interface operations {
                     "application/octet-stream": string;
                 };
             };
+            /** @description File has not changed since the supplied conditional date. */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             404: components["responses"]["NotFound"];
+            /** @description Download precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Requested range not satisfiable */
             416: {
                 headers: {

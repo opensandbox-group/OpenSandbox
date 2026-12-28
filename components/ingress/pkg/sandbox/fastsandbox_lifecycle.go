@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -39,8 +40,10 @@ const (
 	// SandboxPhaseTerminal means the sandbox is stopping, stopped, or an
 	// expired retained CR; requests fail fast with 404 and never resume.
 	SandboxPhaseTerminal
-	// SandboxPhaseNotReady covers every other transient state; requests keep
-	// today's not-ready behavior (503).
+	// SandboxPhaseConverging means the runtime is running or starting while its
+	// data plane is transiently converging; callers wait briefly without resuming.
+	SandboxPhaseConverging
+	// SandboxPhaseNotReady covers non-recoverable or non-converging states (503).
 	SandboxPhaseNotReady
 )
 
@@ -52,6 +55,8 @@ func (p SandboxPhase) String() string {
 		return "wakeable"
 	case SandboxPhaseTerminal:
 		return "terminal"
+	case SandboxPhaseConverging:
+		return "converging"
 	default:
 		return "not_ready"
 	}
@@ -59,10 +64,22 @@ func (p SandboxPhase) String() string {
 
 // SandboxProbe is the result of one GetSandbox lifecycle inspection.
 type SandboxProbe struct {
-	Phase          SandboxPhase
-	RuntimeState   fastpathv2.RuntimeState
-	DataPlaneState fastpathv2.DataPlaneState
-	CheckpointID   string
+	Phase                SandboxPhase
+	RuntimeState         fastpathv2.RuntimeState
+	DataPlaneState       fastpathv2.DataPlaneState
+	CheckpointID         string
+	SandboxUID           string
+	SecureAccessRequired bool
+	SecureAccessKeyID    string
+	SecureAccessErr      error
+}
+
+func (p SandboxProbe) NotReadyError() error {
+	if p.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_READY ||
+		p.DataPlaneState != fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNSPECIFIED {
+		return fmt.Errorf("%w: sandbox runtime is %s, data plane is %s", ErrSandboxNotReady, p.RuntimeState, p.DataPlaneState)
+	}
+	return fmt.Errorf("%w: sandbox runtime is %s", ErrSandboxNotReady, p.RuntimeState)
 }
 
 // ResumeOutcome classifies one ResumeSandbox call.
@@ -184,22 +201,56 @@ func (p *FastSandboxProvider) ResumeSandbox(ctx context.Context, target Endpoint
 	return ResumeAccepted, nil
 }
 
+// ParseSecureAccessAnnotation parses the Fast Sandbox secure-access annotation
+// ("v1:<key_id>"). Any non-empty value sets required=true so malformed values
+// fail closed rather than silently disabling verification.
+func ParseSecureAccessAnnotation(annotations map[string]string) (required bool, keyID string, err error) {
+	if len(annotations) == 0 {
+		return false, "", nil
+	}
+	raw := strings.TrimSpace(annotations[AnnotationSecureAccess])
+	if raw == "" {
+		return false, "", nil
+	}
+	keyID, ok := strings.CutPrefix(raw, "v1:")
+	if !ok || len(keyID) != 1 || !((keyID[0] >= '0' && keyID[0] <= '9') || (keyID[0] >= 'a' && keyID[0] <= 'z')) {
+		return true, "", fmt.Errorf("invalid %s annotation value %q", AnnotationSecureAccess, raw)
+	}
+	return true, keyID, nil
+}
+
 // ClassifySandboxInfo maps a FastPath SandboxInfo onto the ingress-facing
 // lifecycle phases. Ready requires both runtime and data plane Ready; the
 // paused family (Pausing/Paused/Resuming) is uniformly wakeable; stopping,
 // stopped, and expired retained CRs are terminal.
 func ClassifySandboxInfo(info *fastpathv2.SandboxInfo) SandboxProbe {
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(info.GetAnnotations())
+	sandboxUID := strings.TrimSpace(info.GetIdentity().GetUid())
+	if parseErr == nil && secureRequired && sandboxUID == "" {
+		parseErr = fmt.Errorf("FastPath %s set with empty sandbox_uid", AnnotationSecureAccess)
+	}
 	probe := SandboxProbe{
-		RuntimeState:   info.GetRuntime().GetState(),
-		DataPlaneState: info.GetDataPlane().GetState(),
-		CheckpointID:   info.GetCheckpoint().GetCheckpointId(),
+		RuntimeState:         info.GetRuntime().GetState(),
+		DataPlaneState:       info.GetDataPlane().GetState(),
+		CheckpointID:         info.GetCheckpoint().GetCheckpointId(),
+		SandboxUID:           sandboxUID,
+		SecureAccessRequired: secureRequired,
+		SecureAccessKeyID:    secureKeyID,
+		SecureAccessErr:      parseErr,
 	}
 	switch probe.RuntimeState {
-	case fastpathv2.RuntimeState_RUNTIME_STATE_READY:
-		if probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY {
+	case fastpathv2.RuntimeState_RUNTIME_STATE_READY,
+		fastpathv2.RuntimeState_RUNTIME_STATE_PENDING,
+		fastpathv2.RuntimeState_RUNTIME_STATE_CREATING:
+		switch {
+		case probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_READY &&
+			probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY:
 			probe.Phase = SandboxPhaseReady
-		} else {
+		case probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_FAILED,
+			probe.DataPlaneState == fastpathv2.DataPlaneState_DATA_PLANE_STATE_DRAINING:
 			probe.Phase = SandboxPhaseNotReady
+		default:
+			probe.Phase = SandboxPhaseConverging
 		}
 	case fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING,
 		fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED,

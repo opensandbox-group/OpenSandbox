@@ -24,14 +24,22 @@ persisted first and the commit runs in the service's background worker.
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound as DockerNotFound
 from fastapi import HTTPException, status
 from requests.exceptions import ConnectTimeout, ReadTimeout, RequestException
 
-from opensandbox_server.services.constants import SANDBOX_ID_LABEL, SandboxErrorCodes
-from opensandbox_server.services.snapshot_models import SnapshotCreateSource, SnapshotState
+from opensandbox_server.services.constants import (
+    OPENSANDBOX_LIFECYCLE,
+    SANDBOX_ID_LABEL,
+    SandboxErrorCodes,
+)
+from opensandbox_server.services.snapshot_models import (
+    SnapshotCreateSource,
+    SnapshotRestoreConfig,
+    SnapshotState,
+)
 from opensandbox_server.services.snapshot_runtime import (
     SnapshotRuntimePreflightError,
     SnapshotRuntimeStatus,
@@ -150,7 +158,7 @@ class DockerSnapshotRuntime:
             raise SnapshotRuntimePreflightError(str(exc)) from exc
 
         try:
-            self._ensure_gvisor_snapshot_safe(container, sandbox_id=sandbox_id)
+            self._ensure_snapshot_supported(container, sandbox_id=sandbox_id)
         except (SnapshotRuntimeUnsupportedError, SnapshotRuntimePreflightError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -180,7 +188,9 @@ class DockerSnapshotRuntime:
         *,
         namespace: str | None = None,
         source_sandbox_id: str | None = None,
+        restore_config: Optional[SnapshotRestoreConfig] = None,
     ) -> None:
+        del namespace, source_sandbox_id, restore_config
         image_ref = image or build_snapshot_image_ref(snapshot_id)
         try:
             self._docker_client.images.remove(image=image_ref)
@@ -241,7 +251,7 @@ class DockerSnapshotRuntime:
 
         try:
             container = self._get_container_by_sandbox_id(sandbox_id)
-            self._ensure_gvisor_snapshot_safe(container, sandbox_id=sandbox_id)
+            self._ensure_snapshot_supported(container, sandbox_id=sandbox_id)
             self._reject_gvisor_filestore_only_diff(container, sandbox_id=sandbox_id)
             try:
                 container.commit(
@@ -300,8 +310,19 @@ class DockerSnapshotRuntime:
         logger.info(f"Docker confirmed snapshot image {image_ref} after a commit read timeout")
         return True
 
-    def _ensure_gvisor_snapshot_safe(self, container, *, sandbox_id: str) -> None:
-        """Reject gVisor runtimes that keep writes outside Docker's commit view."""
+    def _ensure_snapshot_supported(self, container, *, sandbox_id: str) -> None:
+        # Docker retains the create-time environment even after execd consumes it.
+        env = (container.attrs.get("Config") or {}).get("Env")
+        if not isinstance(env, list) or not all(isinstance(entry, str) for entry in env):
+            raise SnapshotRuntimePreflightError(
+                f"Cannot verify lifecycle hooks for sandbox {sandbox_id}."
+            )
+        if any(entry.partition("=")[0] == OPENSANDBOX_LIFECYCLE for entry in env):
+            raise SnapshotRuntimeUnsupportedError(
+                "Snapshots of Docker sandboxes with lifecycle hooks are not yet supported. "
+                "They require a structured lifecycle status API from execd."
+            )
+
         runtime_name, runtime_cfg = self._resolve_container_runtime(container)
         if runtime_cfg is None and not runtime_name:
             return
@@ -402,9 +423,21 @@ class DockerSnapshotRuntime:
 
         return runtime_name, runtime_cfg
 
-    def _get_container_by_sandbox_id(self, sandbox_id: str):
+    def _get_container_by_sandbox_id(self, sandbox_id: str) -> Any:
         label_selector = f"{SANDBOX_ID_LABEL}={sandbox_id}"
         try:
+            get_fn = getattr(self._docker_client.containers, "get", None)
+            if callable(get_fn):
+                try:
+                    container = get_fn(f"sandbox-{sandbox_id}")
+                except DockerNotFound:
+                    container = None
+                if container is not None:
+                    attrs = getattr(container, "attrs", None)
+                    labels = (attrs.get("Config", {}).get("Labels") or {}) if isinstance(attrs, dict) else {}
+                    if labels.get(SANDBOX_ID_LABEL) == sandbox_id:
+                        return container
+
             containers = self._docker_client.containers.list(
                 all=True,
                 filters={"label": label_selector},

@@ -195,11 +195,8 @@ func (r *ProbeRunner) Run(ctx context.Context, opts ProbeOptions) (res *ProbeRes
 	}
 
 	// 4. Egress policy update
-	op, _ = r.doTraced(ctx, "egress_policy_put", r.serverBaseURL, http.MethodPut, "/v1/sandboxes/"+url.PathEscape(sbxID)+"/networkpolicy", map[string]any{
-		"defaultAction": "allow",
-		"egress": []map[string]any{
-			{"action": "deny", "target": "trace-probe-upd.example.invalid"},
-		},
+	op, _ = r.doTraced(ctx, "egress_policy_patch", r.serverBaseURL, http.MethodPatch, "/v1/sandboxes/"+url.PathEscape(sbxID)+"/networkpolicy", []map[string]any{
+		{"action": "deny", "target": "trace-probe-upd.example.invalid"},
 	}, nil)
 	recordOp(op)
 

@@ -103,7 +103,7 @@ export interface CreateTemplateRequest extends Record<string, unknown> {
 
 export interface TemplateInfo extends Record<string, unknown> {
   /**
-   * Server-generated template ID (`tpl_<uuid>`).
+   * Server-generated template ID (`tpl-<uuid>`).
    */
   templateId: string;
   /**

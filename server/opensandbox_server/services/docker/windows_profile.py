@@ -25,6 +25,7 @@ import logging
 import os
 import tarfile
 import time
+from contextlib import AbstractContextManager
 from threading import Lock
 from typing import Callable, Optional, TYPE_CHECKING
 from uuid import uuid4
@@ -123,8 +124,9 @@ def fetch_execd_install_bat(
     execd_image: str,
     cache: dict[str, bytes],
     cache_lock: Lock,
-    docker_operation: Callable[[str, Optional[str]], object],
+    docker_operation: Callable[[str, Optional[str]], AbstractContextManager[object]],
     logger: logging.Logger,
+    ensure_image: Optional[Callable[[], None]] = None,
 ) -> bytes:
     """Fetch install.bat from execd image and memoize in caller-provided cache."""
     cached = cache.get("install_bat")
@@ -138,6 +140,8 @@ def fetch_execd_install_bat(
 
         container = None
         try:
+            if ensure_image is not None:
+                ensure_image()
             with docker_operation("execd install.bat cache create container", "execd-cache"):
                 container = docker_client.containers.create(
                     image=execd_image,
@@ -202,8 +206,9 @@ def fetch_execd_windows_binary(
     execd_image: str,
     cache: dict[str, bytes],
     cache_lock: Lock,
-    docker_operation: Callable[[str, Optional[str]], object],
+    docker_operation: Callable[[str, Optional[str]], AbstractContextManager[object]],
     logger: logging.Logger,
+    ensure_image: Optional[Callable[[], None]] = None,
 ) -> bytes:
     """Fetch execd.exe from execd image and memoize in caller-provided cache."""
     cached = cache.get("windows_execd_bin")
@@ -217,6 +222,8 @@ def fetch_execd_windows_binary(
 
         container = None
         try:
+            if ensure_image is not None:
+                ensure_image()
             with docker_operation("execd windows bin cache create container", "execd-cache"):
                 container = docker_client.containers.create(
                     image=execd_image,
@@ -284,7 +291,7 @@ def install_windows_oem_scripts(
     install_bat_bytes: bytes,
     execd_windows_bin_bytes: bytes,
     ensure_directory: Callable[[object, str, Optional[str]], None],
-    docker_operation: Callable[[str, Optional[str]], object],
+    docker_operation: Callable[[str, Optional[str]], AbstractContextManager[object]],
 ) -> None:
     """Install OEM scripts for dockur/windows from the execd image:
 

@@ -41,6 +41,8 @@ class SandboxError:
     CONNECTION = "CONNECTION"
     RATE_LIMIT = "RATE_LIMIT"
     WAKE_TIMEOUT = "WAKE_TIMEOUT"
+    FILESYSTEM_WATCH_FAILED = "FILESYSTEM_WATCH_FAILED"
+    FILESYSTEM_WATCH_INTERRUPTED = "FILESYSTEM_WATCH_INTERRUPTED"
 
     def __init__(self, code: str, message: str | None = None) -> None:
         self.code = code

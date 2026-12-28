@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Read access to pods/services and BatchSandboxes so the gateway can resolve
-# sandbox endpoints in the dataplane namespace.
+# Read access to the configured sandbox CRDs so the gateway can resolve
+# sandbox endpoints across namespaces.
 {{- if .Values.rbac.create }}
+{{- $needBatch := eq .Values.gateway.providerType "batchsandbox" }}
+{{- $needAgent := eq .Values.gateway.providerType "agent-sandbox" }}
+{{- $needWake := .Values.gateway.wake.enabled }}
 ---
 apiVersion: {{ include "opensandbox-ingress-gateway.rbac.apiVersion" . }}
 kind: ClusterRole
@@ -22,20 +25,27 @@ metadata:
   name: {{ include "opensandbox-ingress-gateway.roleName" . }}
   labels:
     {{- include "opensandbox-ingress-gateway.labels" . | nindent 4 }}
+{{- if or $needBatch $needAgent $needWake }}
 rules:
-  - apiGroups: [""]
-    resources: ["pods", "pods/status", "services"]
-    verbs: ["get", "list", "watch"]
+  {{- if $needBatch }}
   - apiGroups: ["sandbox.opensandbox.io"]
     resources: ["batchsandboxes", "batchsandboxes/status"]
     verbs: ["get", "list", "watch"]
-  {{- if .Values.gateway.wake.enabled }}
+  {{- else if $needAgent }}
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
+  {{- if $needWake }}
   # OSEP-0024 wake gating: read-only access to the fast-sandbox Sandbox CR
   # so the gateway can check the per-sandbox idle policy before waking it.
   - apiGroups: ["sandbox.fast.io"]
     resources: ["sandboxes"]
     verbs: ["get"]
   {{- end }}
+{{- else }}
+rules: []
+{{- end }}
 ---
 apiVersion: {{ include "opensandbox-ingress-gateway.rbac.apiVersion" . }}
 kind: ClusterRoleBinding

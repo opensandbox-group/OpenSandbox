@@ -26,6 +26,7 @@ import contextlib
 import logging
 import time
 from datetime import timedelta
+from typing import Any
 
 from opensandbox.exceptions import (
     InvalidArgumentException,
@@ -33,7 +34,9 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
+from opensandbox.internal.readiness import validate_polling_interval
 from opensandbox.sandbox import Sandbox
+from opensandbox.services import Commands, Filesystem, Metrics
 
 from code_interpreter.adapters.factory import AdapterFactory
 from code_interpreter.services.code import Codes
@@ -42,6 +45,13 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_READY_TIMEOUT = timedelta(seconds=30)
 DEFAULT_HEALTH_CHECK_POLLING_INTERVAL = timedelta(milliseconds=200)
+_cancelled_probes: set[asyncio.Future[Any]] = set()
+
+
+def _observe_cancelled_probe(task: asyncio.Future[Any]) -> None:
+    _cancelled_probes.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 # Strict health check script: verifies the code interpreter runtime (Jupyter
 # kernel gateway) is actually serving inside the sandbox. execd starts serving
@@ -117,11 +127,11 @@ class CodeInterpreter:
         return self._sandbox.id
 
     @property
-    def files(self):
+    def files(self) -> Filesystem:
         return self._sandbox.files
 
     @property
-    def commands(self):
+    def commands(self) -> Commands:
         return self._sandbox.commands
 
     async def aclose(self) -> None:
@@ -143,7 +153,7 @@ class CodeInterpreter:
         await self.aclose()
 
     @property
-    def metrics(self):
+    def metrics(self) -> Metrics:
         return self._sandbox.metrics
 
     @property
@@ -226,6 +236,8 @@ class CodeInterpreter:
             finally:
                 if not probe.done():
                     probe.cancel()
+                    _cancelled_probes.add(probe)
+                    probe.add_done_callback(_observe_cancelled_probe)
             if not done:
                 break
             if probe.result():
@@ -285,6 +297,8 @@ class CodeInterpreter:
         """
         if sandbox is None:
             raise InvalidArgumentException("Sandbox instance must be provided")
+        if not skip_health_check:
+            validate_polling_interval(health_check_polling_interval)
 
         logger.info(f"Creating code interpreter from sandbox: {sandbox.id}")
 

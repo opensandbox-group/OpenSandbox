@@ -54,6 +54,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageSpec,
     Volume,
 )
+from opensandbox.sync.services import WatchFilesystemSync
 from pydantic import ValidationError
 
 from tests.base_e2e_test import (
@@ -66,7 +67,9 @@ from tests.base_e2e_test import (
     get_test_host_volume_dir,
     get_test_pvc_name,
     is_kubernetes_runtime,
+    is_secure_access_verifiable,
 )
+from tests.support.secure_access_assertions import assert_secure_access_sync
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +165,7 @@ class TestSandboxE2ESync:
                 "EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms",
             },
             health_check_polling_interval=timedelta(milliseconds=500),
+            secure_access=is_secure_access_verifiable(),
         )
 
         logger.info("✓ Sandbox created: %s", cls.sandbox.id)
@@ -235,6 +239,13 @@ class TestSandboxE2ESync:
         assert sandbox.metrics is not None
         assert sandbox.connection_config is not None
 
+        if is_secure_access_verifiable():
+            assert_secure_access_sync(
+                sandbox,
+                protocol=TEST_PROTOCOL,
+                expect_execd_token=True,
+            )
+
         sandbox2 = SandboxSync.connect(
             sandbox.id, connection_config=TestSandboxE2ESync.connection_config
         )
@@ -260,6 +271,7 @@ class TestSandboxE2ESync:
             timeout=None,
             ready_timeout=timedelta(seconds=30),
             metadata={"tag": "manual-e2e-test"},
+            secure_access=is_secure_access_verifiable(),
         )
         try:
             info = sandbox.get_info()
@@ -286,6 +298,7 @@ class TestSandboxE2ESync:
                 "opensandbox.extensions.second": "second-value",
             },
             health_check_polling_interval=timedelta(milliseconds=500),
+            secure_access=is_secure_access_verifiable(),
         )
         try:
             info = ext_sandbox.get_info()
@@ -434,6 +447,7 @@ class TestSandboxE2ESync:
                     NetworkRule(action="allow", target="pypi.org"),
                 ],
             ),
+            secure_access=is_secure_access_verifiable(),
         )
         try:
             policy = sandbox.get_egress_policy()
@@ -667,6 +681,7 @@ class TestSandboxE2ESync:
                     readOnly=False,
                 ),
             ],
+            secure_access=is_secure_access_verifiable(),
         )
         try:
             logger.info("✓ Sandbox with PVC volume created: %s", sandbox.id)
@@ -742,6 +757,7 @@ class TestSandboxE2ESync:
                     readOnly=True,
                 ),
             ],
+            secure_access=is_secure_access_verifiable(),
         )
         try:
             logger.info("✓ Sandbox with read-only PVC volume created: %s", sandbox.id)
@@ -802,6 +818,7 @@ class TestSandboxE2ESync:
                     subPath="datasets/train",
                 ),
             ],
+            secure_access=is_secure_access_verifiable(),
         )
         try:
             logger.info("✓ Sandbox with PVC subPath volume created: %s", sandbox.id)
@@ -1403,6 +1420,33 @@ class TestSandboxE2ESync:
         assert result == "line1\nline2"
 
         sandbox.files.delete_files([test_path])
+
+    @pytest.mark.timeout(120)
+    @pytest.mark.order(4)
+    def test_03b_watch_files(self) -> None:
+        TestSandboxE2ESync._ensure_sandbox_created()
+        sandbox = TestSandboxE2ESync.sandbox
+        assert sandbox is not None
+        files = sandbox.files
+        assert isinstance(files, WatchFilesystemSync)
+
+        directory = "/tmp/watch-e2e-sync"
+        path = f"{directory}/written.txt"
+        files.create_directories([WriteEntry(path=directory, mode=755)])
+
+        seen = []
+        with files.watch(directory) as events:
+            for event in events:
+                seen.append(event)
+                if event.type == "init":
+                    # The watch is live: write the file it should report.
+                    files.write_files([WriteEntry(path=path, data="watched")])
+                elif event.type == "create" and event.path == path:
+                    break
+
+        assert seen[0].type == "init" and seen[0].path == directory
+        assert seen[-1].is_dir is False
+        files.delete_directories([directory])
 
     @pytest.mark.timeout(360)
     @pytest.mark.order(5)

@@ -161,8 +161,10 @@ export class SandboxManager {
     return this.sandboxes.pauseSandbox(sandboxId);
   }
 
-  resumeSandbox(sandboxId: SandboxId): Promise<void> {
-    return this.sandboxes.resumeSandbox(sandboxId);
+  resumeSandbox(sandboxId: SandboxId, timeoutSeconds?: number): Promise<void> {
+    return timeoutSeconds === undefined
+      ? this.sandboxes.resumeSandbox(sandboxId)
+      : this.sandboxes.resumeSandbox(sandboxId, undefined, timeoutSeconds);
   }
 
   /**

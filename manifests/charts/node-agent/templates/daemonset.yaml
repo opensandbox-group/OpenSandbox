@@ -18,6 +18,10 @@ metadata:
   labels:
     {{- include "opensandbox-node-agent.labels" . | nindent 4 }}
 spec:
+  {{- with .Values.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "opensandbox-node-agent.name" . }}

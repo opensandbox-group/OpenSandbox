@@ -30,6 +30,9 @@ var (
 	// listener port, which native gRPC clients need.
 	H2CEnabled bool
 
+	// ShutdownTimeout bounds graceful HTTP and WebSocket draining on SIGTERM/SIGINT.
+	ShutdownTimeout time.Duration
+
 	ClientConfig environment.ClientConfig
 )
 

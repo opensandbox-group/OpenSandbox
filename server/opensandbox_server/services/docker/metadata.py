@@ -83,7 +83,7 @@ class DockerMetadataStore:
         path = self._sandbox_path(sandbox_id)
         if path.exists():
             overrides = self._read_file(path)
-            if overrides is not None:
+            if isinstance(overrides, dict):
                 return overrides or None
         return _extract_user_labels(container_labels) or None
 
@@ -160,14 +160,31 @@ class DockerMetadataStore:
                 except OSError as exc:
                     logger.warning(f"Failed to delete metadata file {path}: {exc}")
 
+    @staticmethod
+    def _validate_sandbox_id(sandbox_id: str) -> str:
+        if (
+            not isinstance(sandbox_id, str)
+            or not sandbox_id
+            or "/" in sandbox_id
+            or "\\" in sandbox_id
+            or "\x00" in sandbox_id
+            or ".." in sandbox_id
+            or sandbox_id in {".", "_expiration", "_transition"}
+        ):
+            raise ValueError(f"Invalid sandbox_id for metadata store: {sandbox_id!r}")
+        return sandbox_id
+
     def _sandbox_path(self, sandbox_id: str) -> Path:
-        return self._root / f"{sandbox_id}.json"
+        safe_id = self._validate_sandbox_id(sandbox_id)
+        return self._root / f"{safe_id}.json"
 
     def _expiration_path(self, sandbox_id: str) -> Path:
-        return self._root / "_expiration" / f"{sandbox_id}.json"
+        safe_id = self._validate_sandbox_id(sandbox_id)
+        return self._root / "_expiration" / f"{safe_id}.json"
 
     def _transition_path(self, sandbox_id: str) -> Path:
-        return self._root / "_transition" / f"{sandbox_id}.json"
+        safe_id = self._validate_sandbox_id(sandbox_id)
+        return self._root / "_transition" / f"{safe_id}.json"
 
     @staticmethod
     def _read_file(path: Path) -> dict | None:

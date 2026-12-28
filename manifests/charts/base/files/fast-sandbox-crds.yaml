@@ -63,7 +63,10 @@ spec:
                           type: array
                         maxRetries:
                           description: MaxRetries limits retries after the initial
-                            attempt.
+                            attempt; for runtime-init, positive values instead derive
+                            a total time budget from the original attempts and backoff,
+                            capping retry waits at 100ms for the first 5s before escalating
+                            back to 1s.
                           format: int32
                           maximum: 100
                           minimum: 0
@@ -1017,6 +1020,102 @@ spec:
                 - Running
                 - Paused
                 type: string
+              volumes:
+                description: |-
+                  Volumes attaches up to 8 persistent virtio-blk drives (/dev/vdb../dev/vdi).
+                  Immutable after creation (enforced in Go; CRDs ship without CEL for
+                  Kubernetes 1.22+ compatibility).
+                items:
+                  description: |-
+                    SandboxVolumeSpec describes one persistent shared-filesystem virtio-blk
+                    volume attached to a Sandbox.
+                  properties:
+                    cacheMode:
+                      default: Unsafe
+                      description: CacheMode selects the virtio-blk cache policy.
+                        Defaults to Unsafe.
+                      enum:
+                      - Unsafe
+                      - Writeback
+                      type: string
+                    claimName:
+                      description: ClaimName identifies the persistent volume claim
+                        scoped to Sandbox.Namespace.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    createIfNotExists:
+                      description: |-
+                        CreateIfNotExists provisions a new sparse ext4 image when the claim does
+                        not yet exist.
+                      type: boolean
+                    deleteOnTermination:
+                      description: |-
+                        DeleteOnTermination reclaims the claim when the Sandbox terminates if this
+                        Sandbox created it and no active leases remain.
+                      type: boolean
+                    fsUuid:
+                      description: |-
+                        FSUUID is the initial default RFC 4122 UUIDv5 stamped on first creation;
+                        existing claims use the authoritative fsUuid persisted in meta.json.
+                      pattern: ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$
+                      type: string
+                    mounts:
+                      description: Mounts lists the 1..N guest mount targets backed
+                        by this drive.
+                      items:
+                        description: |-
+                          SandboxVolumeMountSpec maps one directory inside a SandboxVolumeSpec onto a
+                          guest mount path.
+                        properties:
+                          mountPath:
+                            description: MountPath is the normalized absolute guest
+                              path (e.g. "/mnt/workspace").
+                            minLength: 2
+                            type: string
+                          readOnly:
+                            description: |-
+                              ReadOnly mounts this target read-only inside the guest even when the
+                              underlying drive is attached read-write.
+                            type: boolean
+                          subPath:
+                            description: SubPath is an optional relative subdirectory
+                              inside the volume.
+                            type: string
+                        required:
+                        - mountPath
+                        type: object
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    name:
+                      description: Name uniquely identifies this volume within the
+                        Sandbox.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    readOnly:
+                      description: |-
+                        ReadOnly selects drive-level read-only attachment (ROX shared reader) when
+                        true, or exclusive read-write attachment (RWO writer) when false.
+                      type: boolean
+                    sizeBytes:
+                      description: SizeBytes is the requested capacity in bytes (whole
+                        MiB multiple, >= 64 MiB).
+                      format: int64
+                      minimum: 67108864
+                      type: integer
+                  required:
+                  - claimName
+                  - mounts
+                  - name
+                  - sizeBytes
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-type: atomic
               workingDir:
                 type: string
             required:
@@ -1370,6 +1469,14 @@ spec:
               (< 1.25) API servers, so the API server will accept spec edits; do not
               rely on API-level rejection.
             properties:
+              deleteManifestOnTTL:
+                description: |-
+                  DeleteManifestOnTTL controls whether automatic TTL expiration also
+                  deletes the published remote OCI manifest pair. Defaults to false
+                  when omitted so automatic CR cleanup frees etcd while retaining the
+                  remote artifact for out-of-band lifecycle management (for example via
+                  DeleteSnapshotManifest).
+                type: boolean
               mode:
                 default: Full
                 description: |-
@@ -1421,6 +1528,15 @@ spec:
                 maxLength: 255
                 pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*(/[a-zA-Z0-9._-]+)*(:[a-zA-Z0-9._-]{1,127})?$
                 type: string
+              ttlSecondsAfterFinished:
+                description: |-
+                  TTLSecondsAfterFinished limits the lifetime of a terminal
+                  (Succeeded or Failed) SandboxSnapshot CR after completion. When nil,
+                  automatic CR expiration is disabled; zero expires immediately after
+                  terminal acknowledgment.
+                format: int32
+                minimum: 0
+                type: integer
             required:
             - sandboxRef
             type: object

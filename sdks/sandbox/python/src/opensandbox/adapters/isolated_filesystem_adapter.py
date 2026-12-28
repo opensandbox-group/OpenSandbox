@@ -84,7 +84,12 @@ class IsolatedFilesystemAdapter(Filesystem):
         self.connection_config = connection_config
         self.execd_endpoint = execd_endpoint
         self._session_id = session_id
-        self._session_uuid = UUID(session_id)
+        try:
+            self._session_uuid = UUID(session_id)
+        except ValueError as e:
+            raise InvalidArgumentException(
+                f"Invalid session_id: {session_id}", cause=e
+            ) from e
 
         from opensandbox.api.execd import Client
 
@@ -114,8 +119,10 @@ class IsolatedFilesystemAdapter(Filesystem):
         await self._httpx_client.aclose()
 
     def _get_url(self, path_template: str) -> str:
+        from urllib.parse import quote
+
         protocol = self.connection_config.protocol
-        path = path_template.format(session_id=self._session_id)
+        path = path_template.format(session_id=quote(self._session_id, safe=""))
         return f"{protocol}://{self.execd_endpoint.endpoint}{path}"
 
     async def read_file(
@@ -285,6 +292,8 @@ class IsolatedFilesystemAdapter(Filesystem):
                             "File stream must be binary (opened with 'rb'). Text streams are not supported."
                         )
                     content = entry.data
+                    if content.seekable():
+                        content.seek(0)
                     content_type = "application/octet-stream"
                 else:
                     raise InvalidArgumentException(
@@ -394,23 +403,18 @@ class IsolatedFilesystemAdapter(Filesystem):
 
     async def replace_contents(self, entries: list[ContentReplaceEntry]) -> None:
         try:
-            from json import JSONDecodeError
-
             from opensandbox.api.execd.api.isolated_execution import (
                 isolated_replace_content,
             )
 
-            try:
-                response_obj = await isolated_replace_content.asyncio_detailed(
-                    self._session_uuid,
-                    client=self._client,
-                    body=FilesystemModelConverter.to_api_isolated_replace_content_body(
-                        entries
-                    ),
-                )
-                handle_api_error(response_obj, "Replace contents")
-            except JSONDecodeError:
-                pass
+            response_obj = await isolated_replace_content.asyncio_detailed(
+                self._session_uuid,
+                client=self._client,
+                body=FilesystemModelConverter.to_api_isolated_replace_content_body(
+                    entries
+                ),
+            )
+            handle_api_error(response_obj, "Replace contents")
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -428,6 +432,7 @@ class IsolatedFilesystemAdapter(Filesystem):
                 body=FilesystemModelConverter.to_api_isolated_replace_content_body(
                     entries
                 ),
+                verbose=True,
             )
             handle_api_error(response_obj, "Replace contents")
             return FilesystemModelConverter.to_replace_results(response_obj.parsed)

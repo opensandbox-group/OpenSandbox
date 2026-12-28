@@ -60,9 +60,16 @@ local destroy_state = redis.call('GET', KEYS[3])
 if destroy_state then
   return -1
 end
+local raw_ttl = redis.call('GET', KEYS[4])
+local ttl_ms = raw_ttl and tonumber(raw_ttl)
+if not ttl_ms then
+  ttl_ms = tonumber(ARGV[2])
+elseif ttl_ms < 1 then
+  ttl_ms = 1
+end
 local redis_time = redis.call('TIME')
 local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
-local expires_at = now_ms + tonumber(ARGV[2])
+local expires_at = now_ms + ttl_ms
 local current_expires_at = redis.call('HGET', KEYS[2], ARGV[1])
 if current_expires_at and tonumber(current_expires_at) > now_ms then
   return 0
@@ -150,6 +157,25 @@ for i = 1, #entries, 2 do
   end
 end
 return count
+`)
+
+	snapshotIdleEntriesScript = redis.NewScript(`
+local redis_time = redis.call('TIME')
+local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
+local ids = redis.call('LRANGE', KEYS[1], 0, -1)
+local result = {}
+for i = 1, #ids do
+  local id = ids[i]
+  local exp_str = redis.call('HGET', KEYS[2], id)
+  if exp_str then
+    local exp = tonumber(exp_str)
+    if exp and (exp == 0 or exp >= now_ms) then
+      table.insert(result, id)
+      table.insert(result, exp_str)
+    end
+  end
+end
+return result
 `)
 
 	// setFencedValueScript writes a single pool setting, refusing the write when
@@ -297,13 +323,13 @@ func (s *RedisPoolStateStore) PutIdle(ctx context.Context, poolName string, sand
 		return fmt.Errorf("opensandbox: sandboxID must not be blank")
 	}
 
-	idleTTLMs, err := s.resolveIdleTTL(ctx, poolName)
-	if err != nil {
-		return err
+	keys := []string{
+		s.idleListKey(poolName),
+		s.idleExpiresKey(poolName),
+		s.destroyStateKey(poolName),
+		s.idleTTLKey(poolName),
 	}
-
-	keys := []string{s.idleListKey(poolName), s.idleExpiresKey(poolName), s.destroyStateKey(poolName)}
-	argv := []interface{}{sandboxID, strconv.FormatInt(idleTTLMs, 10)}
+	argv := []interface{}{sandboxID, strconv.FormatInt(opensandbox.DefaultIdleTimeout.Milliseconds(), 10)}
 
 	result, err := putIdleScript.Run(ctx, s.client, keys, argv...).Int64()
 	if err != nil && err != redis.Nil {
@@ -431,39 +457,34 @@ func (s *RedisPoolStateStore) SnapshotCounters(ctx context.Context, poolName str
 }
 
 // SnapshotIdleEntries returns all current idle entries in FIFO order,
-// excluding expired entries (matching InMemoryPoolStateStore).
+// excluding expired entries atomically using Redis server time.
 func (s *RedisPoolStateStore) SnapshotIdleEntries(ctx context.Context, poolName string) ([]opensandbox.IdleEntry, error) {
-	ids, err := s.client.LRange(ctx, s.idleListKey(poolName), 0, -1).Result()
+	keys := []string{s.idleListKey(poolName), s.idleExpiresKey(poolName)}
+	raw, err := snapshotIdleEntriesScript.Run(ctx, s.client, keys).Result()
+	if err == redis.Nil {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, &opensandbox.PoolStateStoreUnavailableError{Operation: "SnapshotIdleEntries", Cause: err}
 	}
-
-	expiresMap, err := s.client.HGetAll(ctx, s.idleExpiresKey(poolName)).Result()
-	if err != nil {
-		return nil, &opensandbox.PoolStateStoreUnavailableError{Operation: "SnapshotIdleEntries", Cause: err}
+	items, ok := raw.([]interface{})
+	if !ok || len(items) == 0 {
+		return nil, nil
 	}
-
-	now := time.Now()
-	var entries []opensandbox.IdleEntry
-	for _, id := range ids {
-		expiresStr, ok := expiresMap[id]
-		if !ok {
+	entries := make([]opensandbox.IdleEntry, 0, len(items)/2)
+	for i := 0; i+1 < len(items); i += 2 {
+		id, okID := items[i].(string)
+		expiresStr, okExp := items[i+1].(string)
+		if !okID || !okExp {
 			continue
 		}
-		expiresMs, err := strconv.ParseInt(expiresStr, 10, 64)
-		if err != nil {
-			continue
-		}
-		expiresAt := time.UnixMilli(expiresMs)
-		if expiresMs != 0 && now.After(expiresAt) {
-			// Not yet reaped by Redis; hide it like the in-memory store.
-			// expiresMs is always now_ms+ttl today; handle a "no expiry"
-			// encoding explicitly if ever introduced.
+		expiresMs, parseErr := strconv.ParseInt(expiresStr, 10, 64)
+		if parseErr != nil {
 			continue
 		}
 		entries = append(entries, opensandbox.IdleEntry{
 			SandboxID: id,
-			ExpiresAt: expiresAt,
+			ExpiresAt: time.UnixMilli(expiresMs),
 		})
 	}
 	return entries, nil
@@ -609,28 +630,11 @@ func (s *RedisPoolStateStore) destroyedErrorIfFenced(ctx context.Context, poolNa
 	if err != nil {
 		// The write was refused; report that rather than the follow-up read failure.
 		state = opensandbox.PoolDestroyStateDestroying
+	} else if state == opensandbox.PoolDestroyStateActive {
+		// A short-lived tombstone expired between the fenced write and GetDestroyState.
+		state = opensandbox.PoolDestroyStateDestroyed
 	}
 	return &opensandbox.PoolDestroyedError{PoolName: poolName, State: state}
-}
-
-// resolveIdleTTL reads the configured idle TTL from Redis (in ms).
-// Falls back to DefaultIdleTimeout if not set.
-func (s *RedisPoolStateStore) resolveIdleTTL(ctx context.Context, poolName string) (int64, error) {
-	val, err := s.client.Get(ctx, s.idleTTLKey(poolName)).Result()
-	if err == redis.Nil {
-		return opensandbox.DefaultIdleTimeout.Milliseconds(), nil
-	}
-	if err != nil {
-		return 0, &opensandbox.PoolStateStoreUnavailableError{Operation: "resolveIdleTTL", Cause: err}
-	}
-	ms, err := strconv.ParseInt(val, 10, 64)
-	if err != nil {
-		return opensandbox.DefaultIdleTimeout.Milliseconds(), nil
-	}
-	if ms < 1 {
-		ms = 1
-	}
-	return ms, nil
 }
 
 // Key construction helpers.

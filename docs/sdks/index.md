@@ -30,7 +30,7 @@ Runtime availability also depends on the configured server backend (Docker, Kube
 | Resource requests, volumes, and [Lifecycle Hooks](/guides/lifecycle-hooks) | Yes | Yes | Yes | Yes | Yes |
 | [Auto-Pause (`idlePolicy`)](/guides/auto-pause-wake) & [Renew-on-Access (`renewalPolicy`)](/guides/renew-on-access) | Yes | Yes | Yes | Yes | Yes |
 | Commands (foreground SSE, `argv`, background logs, Bash sessions) | Yes | Yes | Yes | Yes | Yes |
-| Filesystem (upload, download, `Range`, search, UID/GID identity) | Yes | Yes | Yes | Yes | Yes |
+| Filesystem (upload, download, `Range`, search, [watch](/guides/filesystem-watch), UID/GID identity) | Yes | Yes | Yes | Yes | Yes |
 | [Isolation Sessions](/guides/isolation-sessions) | Yes | Yes | Yes | Yes | Yes |
 | Runtime egress policy & [Credential Vault](/guides/credential-vault) | Yes | Yes | Yes | Yes | Yes |
 | [Client Pool](/guides/client-pool) (in-memory & Redis) | Yes | Yes | Yes | Yes | No |

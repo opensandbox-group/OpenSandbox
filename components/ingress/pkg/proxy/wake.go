@@ -114,18 +114,18 @@ func captureBodyForReplay(r *http.Request) []byte {
 	buf := make([]byte, 0, min(4096, wakeReplayBodyMax+1))
 	for {
 		if len(buf) == cap(buf) {
-			if len(buf) > wakeReplayBodyMax {
-				// Over the cap: keep streaming what was read in front of
-				// the original body.
-				r.Body = bodyWithClose{Reader: io.MultiReader(bytes.NewReader(buf), r.Body), closeFn: r.Body.Close}
-				return nil
-			}
 			grown := make([]byte, len(buf), min(cap(buf)*2, wakeReplayBodyMax+1))
 			copy(grown, buf)
 			buf = grown
 		}
 		n, err := r.Body.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
+		if len(buf) > wakeReplayBodyMax {
+			// Over the cap: keep streaming what was read in front of
+			// the original body, even when Read returned (n, io.EOF).
+			r.Body = bodyWithClose{Reader: io.MultiReader(bytes.NewReader(buf), r.Body), closeFn: r.Body.Close}
+			return nil
+		}
 		if err == io.EOF {
 			break
 		}

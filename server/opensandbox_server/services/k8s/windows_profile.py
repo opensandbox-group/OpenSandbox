@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import re
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 
 from opensandbox_server.api.schema import PlatformSpec
 from opensandbox_server.services.k8s.egress_helper import prep_execd_init_for_egress
@@ -47,10 +47,10 @@ def validate_windows_profile_resource_limits(resource_limits: dict[str, str]) ->
 
 
 def build_windows_profile_env(
-    env: dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: dict[str, str],
 ) -> list[dict[str, str]]:
-    env_items = [f"{key}={value}" for key, value in env.items()]
+    env_items = [f"{key}={value}" for key, value in env.items() if value is not None]
     env_items = inject_windows_resource_limits_env(env_items, resource_limits or {})
     env_items = inject_windows_user_ports(env_items, WINDOWS_PROFILE_DEFAULT_USER_PORTS)
 
@@ -66,7 +66,7 @@ def build_windows_profile_env(
 def apply_windows_profile_overrides(
     pod_spec: Dict[str, Any],
     entrypoint: List[str],
-    env: Dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: Dict[str, str],
     disable_ipv6_for_egress: bool = False,
     resource_requests: Optional[Dict[str, str]] = None,

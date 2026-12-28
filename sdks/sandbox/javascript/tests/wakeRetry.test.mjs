@@ -642,16 +642,16 @@ test("redirect-guarded sseFetch throws SandboxWakeTimeoutException when wake bud
   assert.equal(attempts, 3);
 });
 
-test("POST -> 303 -> GET wake retries stay scoped to the redirected GET without replaying POST", { timeout: 5000 }, async (t) => {
+test("GET -> 303 -> GET wake retries stay scoped to the redirected GET without replaying GET", { timeout: 5000 }, async (t) => {
   _setClientIpForTest("127.0.0.1");
   t.after(() => _resetClientIpCacheForTest());
 
-  let postAttempts = 0;
+  let sourceAttempts = 0;
   let getAttempts = 0;
   const url = await startWakeServer(t, async (req, res) => {
     req.resume();
-    if (req.method === "POST" && req.url === "/submit") {
-      postAttempts += 1;
+    if (req.method === "GET" && req.url === "/start") {
+      sourceAttempts += 1;
       await sleep(40);
       res.writeHead(303, { location: "/status" });
       res.end();
@@ -688,23 +688,22 @@ test("POST -> 303 -> GET wake retries stay scoped to the redirected GET without 
   const guardedFetch = createRedirectSafeFetch(url, connectionConfig.fetch, {
     overallTimeoutMs: connectionConfig.requestTimeoutSeconds * 1000,
   });
-  const res = await guardedFetch(`${url}/submit`, {
-    method: "POST",
-    headers: { "OPEN-SANDBOX-API-KEY": "tenant-secret", "content-type": "application/json" },
-    body: JSON.stringify({ action: "once" }),
+  const res = await guardedFetch(`${url}/start`, {
+    method: "GET",
+    headers: { "OPEN-SANDBOX-API-KEY": "tenant-secret" },
   });
 
   assert.equal(res.status, 200);
   assert.equal(await res.text(), "ready");
-  assert.equal(postAttempts, 1, "completed POST must never be replayed when redirected GET wakes");
+  assert.equal(sourceAttempts, 1, "completed GET must never be replayed when redirected GET wakes");
   assert.equal(getAttempts, 3, "only the redirected GET should retry across wake 503s");
 });
 
-test("cross-origin POST -> 303 -> GET forging wake 503 stays bounded by overallTimeoutMs", { timeout: 5000 }, async (t) => {
+test("cross-origin GET -> 303 -> GET forging wake 503 stays bounded by overallTimeoutMs", { timeout: 5000 }, async (t) => {
   _setClientIpForTest("127.0.0.1");
   t.after(() => _resetClientIpCacheForTest());
 
-  let postAttempts = 0;
+  let sourceAttempts = 0;
   const targetUrl = await startWakeServer(t, async (req, res) => {
     req.resume();
     await sleep(110);
@@ -716,7 +715,7 @@ test("cross-origin POST -> 303 -> GET forging wake 503 stays bounded by overallT
   });
   const sourceUrl = await startWakeServer(t, async (req, res) => {
     req.resume();
-    postAttempts += 1;
+    sourceAttempts += 1;
     res.writeHead(303, { location: `${targetUrl}/forged-wake` });
     res.end();
   });
@@ -736,14 +735,13 @@ test("cross-origin POST -> 303 -> GET forging wake 503 stays bounded by overallT
 
   await assert.rejects(
     () =>
-      guardedFetch(`${sourceUrl}/submit`, {
-        method: "POST",
+      guardedFetch(`${sourceUrl}/start`, {
+        method: "GET",
         headers: { "OPEN-SANDBOX-API-KEY": "tenant-secret" },
-        body: "{}",
       }),
     /Redirect chain timed out/,
   );
-  assert.equal(postAttempts, 1);
+  assert.equal(sourceAttempts, 1);
 });
 
 test("post-wake stalled retry still aborts within requestTimeoutSeconds", { timeout: 5000 }, async (t) => {

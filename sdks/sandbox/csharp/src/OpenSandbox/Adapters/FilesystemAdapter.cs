@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -26,10 +27,11 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter for the execd filesystem service.
 /// </summary>
-internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandboxFiles
+internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandboxFiles, IWatchSandboxFiles
 {
     internal const uint MaxIdentityId = uint.MaxValue - 1;
     private readonly HttpClientWrapper _client;
+    private readonly HttpClient? _sseHttpClient;
     private readonly string _baseUrl;
     private readonly string _identityBaseUrl;
     private readonly IReadOnlyDictionary<string, string> _headers;
@@ -45,9 +47,11 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         HttpClientWrapper client,
         string baseUrl,
         IReadOnlyDictionary<string, string> headers,
-        string? identityBaseUrl = null)
+        string? identityBaseUrl = null,
+        HttpClient? sseHttpClient = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        _sseHttpClient = sseHttpClient;
         _baseUrl = baseUrl?.TrimEnd('/') ?? throw new ArgumentNullException(nameof(baseUrl));
         _identityBaseUrl = identityBaseUrl?.TrimEnd('/') ?? _baseUrl;
         _headers = headers ?? new Dictionary<string, string>();
@@ -60,7 +64,7 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         if (gid > MaxIdentityId)
             throw new ArgumentOutOfRangeException(nameof(gid), $"GID must be between 0 and {MaxIdentityId}.");
         var baseUrl = _identityBaseUrl + FormattableString.Invariant($"/v1/filesystem/{uid}/{gid}");
-        return new FilesystemAdapter(_client.WithBaseUrl(baseUrl), baseUrl, _headers, _identityBaseUrl);
+        return new FilesystemAdapter(_client.WithBaseUrl(baseUrl), baseUrl, _headers, _identityBaseUrl, _sseHttpClient);
     }
 
     public async Task<IReadOnlyDictionary<string, SandboxFileInfo>> GetFileInfoAsync(
@@ -164,6 +168,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
             Content = form
         };
 
+        // A 301, 302 or 303 would resend the upload as a GET without the files, and the target's
+        // answer would read as a successful upload.
+        ProtectedRedirectHandler.RequireBodyOnRedirect(request);
+
         foreach (var header in _headers)
         {
             request.Headers.TryAddWithoutValidation(header.Key, header.Value);
@@ -219,6 +227,55 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         return CreateReadBytesResponse(response, body, options);
     }
 
+    public IAsyncEnumerable<FilesystemEvent> WatchAsync(
+        string path,
+        WatchOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        // Isolated sessions reuse this adapter without a stream client: they have no watch route.
+        if (_sseHttpClient == null)
+            throw new NotSupportedException("This filesystem does not support watching.");
+        return WatchCoreAsync(_sseHttpClient, path, options, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<FilesystemEvent> WatchCoreAsync(
+        HttpClient sseHttpClient,
+        string path,
+        WatchOptions? options,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var query = new Dictionary<string, string?> { ["path"] = path };
+        if (options?.Recursive == true)
+            query["recursive"] = "true";
+        if (options?.Events is { Count: > 0 } events)
+            query["events"] = string.Join(",", events.Select(e => e.ToString().ToLowerInvariant()));
+        var url = _client.BuildUrl("/files/watch", query);
+
+        // Nothing is delivered before init, so the open may be replayed while the sandbox wakes.
+        using var response = await _client.SendWithWakeRetryAsync(
+            () => BuildWatchRequest(url),
+            cancellationToken,
+            (request, token) => sseHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
+        await SseParser.EnsureSuccessAsync(response, "Failed to watch directory", cancellationToken).ConfigureAwait(false);
+
+        await foreach (var ev in FilesystemWatchReader.ReadEventsAsync(response, cancellationToken).ConfigureAwait(false))
+        {
+            yield return ev;
+        }
+    }
+
+    private HttpRequestMessage BuildWatchRequest(string url)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        foreach (var header in _headers)
+        {
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+        }
+
+        return request;
+    }
+
     public async IAsyncEnumerable<byte[]> ReadBytesStreamAsync(
         string path,
         ReadBytesOptions? options = null,
@@ -237,8 +294,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         ReadBytesOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        using var request = BuildDownloadRequest(path, options);
-        var response = await _client.SendTransferAsync(request, cancellationToken).ConfigureAwait(false);
+        var response = await _client.SendWithWakeRetryAsync(
+            () => BuildDownloadRequest(path, options),
+            cancellationToken,
+            _client.SendTransferAsync).ConfigureAwait(false);
 
         try
         {
@@ -470,8 +529,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
 
     private static string GetFileName(string path)
     {
-        var parts = path.Split('/', '\\');
-        return parts.Length > 0 ? parts[^1] : "file";
+        var trimmed = path.TrimEnd('/', '\\');
+        var parts = trimmed.Split('/', '\\');
+        var fileName = parts.Length > 0 ? parts[^1] : string.Empty;
+        return string.IsNullOrEmpty(fileName) ? "file" : fileName;
     }
 
     private static string BuildRepeatedPathQuery(string route, string key, IEnumerable<string> values)
@@ -526,24 +587,45 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
 
     private static SandboxFileInfo ParseFileInfo(JsonElement element)
     {
+        if (!element.TryGetProperty("path", out var pathElement) || pathElement.ValueKind != JsonValueKind.String)
+        {
+            throw new SandboxApiException("Missing path in file info response");
+        }
+
         return new SandboxFileInfo
         {
-            Path = element.GetProperty("path").GetString() ?? string.Empty,
-            Type = element.TryGetProperty("type", out var type) ? type.GetString() : null,
+            Path = pathElement.GetString() ?? string.Empty,
+            Type = element.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString() : null,
             Size = element.TryGetProperty("size", out var size) && size.ValueKind == JsonValueKind.Number
                 ? size.GetInt64()
                 : null,
             ModifiedAt = element.TryGetProperty("modified_at", out var modifiedAt) && modifiedAt.ValueKind == JsonValueKind.String
-                ? DateTime.TryParse(modifiedAt.GetString(), out var modDate) ? modDate : null
+                ? ParseOptionalUtcDateTime(modifiedAt.GetString())
                 : null,
             CreatedAt = element.TryGetProperty("created_at", out var createdAt) && createdAt.ValueKind == JsonValueKind.String
-                ? DateTime.TryParse(createdAt.GetString(), out var createDate) ? createDate : null
+                ? ParseOptionalUtcDateTime(createdAt.GetString())
                 : null,
             Mode = element.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.Number
                 ? mode.GetInt32()
                 : null,
-            Owner = element.TryGetProperty("owner", out var owner) ? owner.GetString() : null,
-            Group = element.TryGetProperty("group", out var group) ? group.GetString() : null
+            Owner = element.TryGetProperty("owner", out var owner) && owner.ValueKind == JsonValueKind.String ? owner.GetString() : null,
+            Group = element.TryGetProperty("group", out var group) && group.ValueKind == JsonValueKind.String ? group.GetString() : null
         };
+    }
+
+    private static DateTime? ParseOptionalUtcDateTime(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
+
+        return DateTimeOffset.TryParse(
+            value,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var dto)
+            ? dto.UtcDateTime
+            : null;
     }
 }

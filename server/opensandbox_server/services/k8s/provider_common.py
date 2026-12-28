@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from fastapi import HTTPException, status
 from kubernetes.client import (
@@ -171,7 +171,7 @@ def _build_execd_init_container(
 def _build_main_container(
     image_spec: ImageSpec,
     entrypoint: list[str],
-    env: Dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: Dict[str, str],
     *,
     has_network_policy: bool = False,

@@ -16,7 +16,7 @@
 
 import json
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 from fastapi import HTTPException, status
 from kubernetes.client import ApiException
@@ -44,10 +44,11 @@ logger = logging.getLogger(__name__)
 def _invalid_pool_spec(e: ApiException, action: str) -> HTTPException:
     """Map an API-server validation rejection (400/422) to a client error."""
     message = e.reason
-    try:
-        message = json.loads(e.body).get("message") or message
-    except (TypeError, ValueError, AttributeError):
-        pass
+    if e.body:
+        try:
+            message = json.loads(e.body).get("message") or message
+        except (TypeError, ValueError, AttributeError):
+            pass
     return HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail={
@@ -96,10 +97,10 @@ class PoolService:
 
         capacity = spec.get("capacitySpec", {})
         capacity_spec = PoolCapacitySpec(
-            bufferMax=capacity.get("bufferMax", 0),
-            bufferMin=capacity.get("bufferMin", 0),
-            poolMax=capacity.get("poolMax", 0),
-            poolMin=capacity.get("poolMin", 0),
+            buffer_max=capacity.get("bufferMax", 0),
+            buffer_min=capacity.get("bufferMin", 0),
+            pool_max=capacity.get("poolMax", 0),
+            pool_min=capacity.get("poolMin", 0),
         )
 
         pool_status: Optional[PoolStatus] = None
@@ -113,9 +114,9 @@ class PoolService:
 
         return PoolResponse(
             name=metadata.get("name", ""),
-            capacitySpec=capacity_spec,
+            capacity_spec=capacity_spec,
             status=pool_status,
-            createdAt=metadata.get("creationTimestamp"),
+            created_at=metadata.get("creationTimestamp"),
         )
 
     def create_pool(self, request: CreatePoolRequest) -> PoolResponse:
@@ -136,7 +137,7 @@ class PoolService:
                 body=manifest,
             )
             logger.info(f"Created pool: name={request.name}, namespace={self._namespace}")
-            return self._pool_from_raw(created)
+            return self._pool_from_raw(cast(Dict[str, Any], created))
 
         except ApiException as e:
             if e.status == 409:
@@ -177,7 +178,7 @@ class PoolService:
                 plural=POOL_PLURAL,
                 name=pool_name,
             )
-            return self._pool_from_raw(raw)
+            return self._pool_from_raw(cast(Dict[str, Any], raw))
 
         except ApiException as e:
             if e.status == 404:
@@ -211,11 +212,14 @@ class PoolService:
     def list_pools(self) -> ListPoolsResponse:
         """List all Pools in the configured namespace."""
         try:
-            result = self._custom_api.list_namespaced_custom_object(
-                group=OPENSANDBOX_API_GROUP,
-                version=OPENSANDBOX_API_VERSION,
-                namespace=self._namespace,
-                plural=POOL_PLURAL,
+            result = cast(
+                Dict[str, Any],
+                self._custom_api.list_namespaced_custom_object(
+                    group=OPENSANDBOX_API_GROUP,
+                    version=OPENSANDBOX_API_VERSION,
+                    namespace=self._namespace,
+                    plural=POOL_PLURAL,
+                ),
             )
             items: List[PoolResponse] = [
                 self._pool_from_raw(item) for item in result.get("items", [])
@@ -268,7 +272,7 @@ class PoolService:
                 body=patch_body,
             )
             logger.info(f"Updated pool capacity: name={pool_name}")
-            return self._pool_from_raw(updated)
+            return self._pool_from_raw(cast(Dict[str, Any], updated))
 
         except ApiException as e:
             if e.status == 404:

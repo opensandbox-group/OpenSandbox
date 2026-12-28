@@ -59,6 +59,7 @@ export class EndpointCache {
   }
 
   put(sandboxId: string, port: number, useServerProxy: boolean, endpoint: Endpoint): void {
+    if (this.maxSize <= 0 || this.ttlMs <= 0) return;
     const key = this.makeKey(sandboxId, port, useServerProxy);
     this.cache.delete(key);
     while (this.cache.size >= this.maxSize) {

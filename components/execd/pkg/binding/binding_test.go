@@ -15,6 +15,7 @@
 package binding
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -146,4 +147,38 @@ func TestParseAccessTokenHashRejectsMalformed(t *testing.T) {
 	// A valid 32-byte digest parses.
 	_, err := ParseAccessTokenHash(HashAccessToken("x"))
 	require.NoError(t, err)
+}
+
+func TestChangedClosesOnApply(t *testing.T) {
+	previous := Apply(nil)
+	defer Apply(previous)
+
+	changed := Changed()
+	select {
+	case <-changed:
+		t.Fatal("closed before any apply")
+	default:
+	}
+	ApplyPreservingRuntime(&RuntimeBinding{SandboxID: "sandbox"})
+	<-changed
+	require.NotEqual(t, changed, Changed(), "the next change gets a new channel")
+}
+
+func TestSnapshotSameAccess(t *testing.T) {
+	previous := Apply(nil)
+	defer Apply(previous)
+
+	hash := sha256.Sum256([]byte("token"))
+	Apply(&RuntimeBinding{SandboxID: "sandbox", Generation: 1, AccessTokenHash: hash, HasAccessToken: true})
+	admitted := CurrentSnapshot()
+	require.True(t, admitted.SameAccess(admitted))
+
+	ApplyPreservingRuntime(&RuntimeBinding{SandboxID: "sandbox", Generation: 2, AccessTokenHash: hash, HasAccessToken: true})
+	require.True(t, admitted.SameAccess(CurrentSnapshot()), "a renewal with the same token")
+
+	ApplyPreservingRuntime(&RuntimeBinding{SandboxID: "sandbox", Generation: 3, AccessTokenHash: sha256.Sum256([]byte("rotated")), HasAccessToken: true})
+	require.False(t, admitted.SameAccess(CurrentSnapshot()), "a rotated token")
+
+	Apply(&RuntimeBinding{SandboxID: "sandbox", Generation: 1, AccessTokenHash: hash, HasAccessToken: true})
+	require.False(t, admitted.SameAccess(CurrentSnapshot()), "a new allocation")
 }

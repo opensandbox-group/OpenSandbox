@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 import httpx
@@ -21,8 +22,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
+from app.history import reconcile
+from app.history.store import close_history_pool, init_history_pool
 from app.lifecycle import LifecycleClient, bind_http_client
-from app.routes import admin, auth, pools, sandboxes, shell, snapshots
+from app.platform_settings import init_platform_settings
+from app.routes import admin, auth, history, pools, sandboxes, shell, snapshots
+
+_history_poll_task: asyncio.Task[None] | None = None
 
 
 def _validate_config() -> None:
@@ -37,15 +43,27 @@ def _validate_config() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _history_poll_task
     _validate_config()
     settings = get_settings()
+    init_history_pool(settings)
+    init_platform_settings(settings)
     client = httpx.AsyncClient(timeout=settings.bff_http_timeout_seconds)
     bind_http_client(client)
+    _history_poll_task = asyncio.create_task(reconcile.poll_forever(settings))
     try:
         yield
     finally:
+        if _history_poll_task is not None:
+            _history_poll_task.cancel()
+            try:
+                await _history_poll_task
+            except asyncio.CancelledError:
+                pass
+            _history_poll_task = None
         bind_http_client(None)
         await client.aclose()
+        close_history_pool()
 
 
 app = FastAPI(title="OpenSandbox Console BFF", version="0.1.0", lifespan=lifespan)
@@ -78,4 +96,5 @@ api.include_router(shell.router)
 api.include_router(snapshots.router)
 api.include_router(pools.router)
 api.include_router(admin.router)
+api.include_router(history.router)
 app.mount("/api", api)

@@ -28,6 +28,8 @@ export default defineConfig([
   {
     entry: entries,
     format: ["cjs"],
+    dts: true,
+    splitting: true,
     outDir: "dist/cjs",
     clean: false,
     sourcemap: true,

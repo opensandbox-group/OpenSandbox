@@ -73,6 +73,14 @@ def _parse_response(
         response_412 = response.text
         return response_412
 
+    if response.status_code == 426:
+        response_426 = response.text
+        return response_426
+
+    if response.status_code == 503:
+        response_503 = response.text
+        return response_503
+
     if client.raise_on_unexpected_status:
         raise errors.UnexpectedStatus(response.status_code, response.content)
     else:
@@ -96,6 +104,11 @@ def sync_detailed(
     body: CredentialVaultMutationRequest,
 ) -> Response[CredentialVaultState | str]:
     """Atomically mutate sandbox-local credentials and bindings
+
+     Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+    then `add`). When the experimental live revision runtime is enabled,
+    `expectedRevision` is required (`400` if omitted); stale revisions fail
+    with `409 Conflict` on the sidecar API.
 
     Args:
         body (CredentialVaultMutationRequest):
@@ -126,6 +139,11 @@ def sync(
 ) -> CredentialVaultState | str | None:
     """Atomically mutate sandbox-local credentials and bindings
 
+     Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+    then `add`). When the experimental live revision runtime is enabled,
+    `expectedRevision` is required (`400` if omitted); stale revisions fail
+    with `409 Conflict` on the sidecar API.
+
     Args:
         body (CredentialVaultMutationRequest):
 
@@ -149,6 +167,11 @@ async def asyncio_detailed(
     body: CredentialVaultMutationRequest,
 ) -> Response[CredentialVaultState | str]:
     """Atomically mutate sandbox-local credentials and bindings
+
+     Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+    then `add`). When the experimental live revision runtime is enabled,
+    `expectedRevision` is required (`400` if omitted); stale revisions fail
+    with `409 Conflict` on the sidecar API.
 
     Args:
         body (CredentialVaultMutationRequest):
@@ -176,6 +199,11 @@ async def asyncio(
     body: CredentialVaultMutationRequest,
 ) -> CredentialVaultState | str | None:
     """Atomically mutate sandbox-local credentials and bindings
+
+     Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+    then `add`). When the experimental live revision runtime is enabled,
+    `expectedRevision` is required (`400` if omitted); stale revisions fail
+    with `409 Conflict` on the sidecar API.
 
     Args:
         body (CredentialVaultMutationRequest):

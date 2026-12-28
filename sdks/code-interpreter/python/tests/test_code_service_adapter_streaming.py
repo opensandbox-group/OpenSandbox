@@ -28,7 +28,7 @@ from opensandbox.exceptions import (
     SandboxException,
     SandboxRateLimitException,
 )
-from opensandbox.models.execd import ExecutionHandlers
+from opensandbox.models.execd import Execution, ExecutionHandlers, ExecutionResult
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
 
@@ -183,6 +183,12 @@ def test_code_execution_converter_includes_context() -> None:
     assert d["code"] == "print(1)"
     assert d["context"]["id"] == "c1"
     assert d["context"]["language"] == "python"
+    assert "cancel_on_disconnect" not in d
+
+    opt_in = CodeExecutionConverter.to_api_run_code_request(
+        "print(1)", ctx, cancel_on_disconnect=True
+    )
+    assert opt_in["cancel_on_disconnect"] is True
 
 
 @pytest.mark.asyncio
@@ -417,3 +423,77 @@ def test_sync_run_code_infers_exit_code(terminal: dict, expected: int | None) ->
     execution = adapter.run("raise SystemExit(3)")
 
     assert execution.exit_code == expected
+
+
+def _mime_sse_response(request: httpx.Request) -> httpx.Response:
+    events = [
+        {"type": "init", "text": "exec-mime", "timestamp": 0},
+        {"type": "result", "timestamp": 1, "results": {"text": "'first'"}},
+        {
+            "type": "result",
+            "timestamp": 2,
+            "results": {
+                "text": "<Image>",
+                "image/png": "iVBORw0KGgo=",
+                "text/html": "<b>chart</b>",
+                "application/json": {"weekly": [2, 5]},
+            },
+        },
+        {"type": "execution_complete", "timestamp": 3, "execution_time": 1},
+    ]
+    return httpx.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        content="".join(f"data: {json.dumps(event)}\n\n" for event in events),
+        request=request,
+    )
+
+
+def _assert_mime_streaming_result(
+    execution: Execution, seen: list[ExecutionResult]
+) -> None:
+    assert len(execution.result) == 2
+    assert seen == execution.result
+    assert execution.result[0].text == "'first'"
+    assert execution.result[0].extra_properties == {}
+    assert execution.result[1].text == "<Image>"
+    assert execution.result[1].extra_properties["image/png"] == "iVBORw0KGgo="
+    assert execution.result[1].extra_properties["text/html"] == "<b>chart</b>"
+    assert json.loads(execution.result[1].extra_properties["application/json"]) == {
+        "weekly": [2, 5]
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_code_preserves_mime_extra_properties() -> None:
+    seen: list[ExecutionResult] = []
+
+    async def on_result(res: ExecutionResult) -> None:
+        seen.append(res)
+
+    transport = httpx.MockTransport(_mime_sse_response)
+    adapter = CodesAdapter(
+        SandboxEndpoint(endpoint="localhost:44772"),
+        ConnectionConfig(protocol="http", transport=transport),
+    )
+
+    execution = await adapter.run(
+        "display('first')", handlers=ExecutionHandlers(on_result=on_result)
+    )
+
+    _assert_mime_streaming_result(execution, seen)
+
+
+def test_sync_run_code_preserves_mime_extra_properties() -> None:
+    seen: list[ExecutionResult] = []
+    transport = httpx.MockTransport(_mime_sse_response)
+    adapter = CodesAdapterSync(
+        SandboxEndpoint(endpoint="localhost:44772"),
+        ConnectionConfigSync(protocol="http", transport=transport),
+    )
+
+    execution = adapter.run(
+        "display('first')", handlers=ExecutionHandlersSync(on_result=seen.append)
+    )
+
+    _assert_mime_streaming_result(execution, seen)

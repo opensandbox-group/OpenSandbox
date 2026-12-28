@@ -16,10 +16,31 @@ package main
 
 import (
 	"errors"
+	"runtime/debug"
 	"testing"
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
 )
+
+func TestConfigureGoMemoryLimit(t *testing.T) {
+	previous := debug.SetMemoryLimit(1 << 30)
+	defer debug.SetMemoryLimit(previous)
+	t.Setenv("GOMEMLIMIT", "")
+	configureGoMemoryLimit(0)
+	if got := debug.SetMemoryLimit(-1); got != 1<<30 {
+		t.Fatalf("unlimited cgroup changed runtime limit to %d", got)
+	}
+	configureGoMemoryLimit(512 << 20)
+	if got := debug.SetMemoryLimit(-1); got != 429496729 {
+		t.Fatalf("512 MiB cgroup: got %d, want 80%%", got)
+	}
+	t.Setenv("GOMEMLIMIT", "off")
+	debug.SetMemoryLimit(previous)
+	configureGoMemoryLimit(512 << 20)
+	if got := debug.SetMemoryLimit(-1); got != previous {
+		t.Fatalf("explicit GOMEMLIMIT overridden: got %d, want %d", got, previous)
+	}
+}
 
 func TestServerAddressesForInvalidConfig(t *testing.T) {
 	tests := []struct {

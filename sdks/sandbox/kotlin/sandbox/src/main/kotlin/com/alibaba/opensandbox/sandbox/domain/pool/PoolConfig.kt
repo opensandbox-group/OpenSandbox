@@ -299,6 +299,7 @@ class PoolConfig private constructor(
             return this
         }
 
+        @JvmOverloads
         fun acquireSkipHealthCheck(acquireSkipHealthCheck: Boolean = true): Builder {
             this.acquireSkipHealthCheck = acquireSkipHealthCheck
             return this
@@ -354,6 +355,7 @@ class PoolConfig private constructor(
             return this
         }
 
+        @JvmOverloads
         fun warmupSkipHealthCheck(warmupSkipHealthCheck: Boolean = true): Builder {
             this.warmupSkipHealthCheck = warmupSkipHealthCheck
             return this

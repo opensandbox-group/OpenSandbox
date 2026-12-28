@@ -30,15 +30,17 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+var doubleQuotedReplacer = strings.NewReplacer(
+	`\`, `\\`,
+	`"`, `\"`,
+	"\n", `\n`,
+	"\r", `\r`,
+	"\t", `\t`,
+)
+
 // escapeDoubleQuoted escapes a value for the runtime env file's double-quoted form.
 func escapeDoubleQuoted(value string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
-		`"`, `\"`,
-		"\n", `\n`,
-		"\r", `\r`,
-		"\t", `\t`,
-	).Replace(value)
+	return doubleQuotedReplacer.Replace(value)
 }
 
 // buildSetEnvCommand builds the sandbox-side snippet that appends KEY=VALUE to

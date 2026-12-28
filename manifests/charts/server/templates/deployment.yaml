@@ -77,9 +77,19 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           imagePullPolicy: {{ include "opensandbox-server.imagePullPolicy" . }}
-          {{- with .Values.server.lifecycle }}
+          {{- if and (hasKey .Values.server "lifecycle") (ne .Values.server.lifecycle nil) }}
+          {{- if .Values.server.lifecycle }}
           lifecycle:
-            {{- toYaml . | nindent 12 }}
+            {{- toYaml .Values.server.lifecycle | nindent 12 }}
+          {{- else }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /bin/sh
+                  - -c
+                  - sleep 5
+          {{- end }}
           {{- end }}
           args:
             - "--config"
@@ -91,6 +101,11 @@ spec:
           env:
             - name: SANDBOX_CONFIG_PATH
               value: "/etc/opensandbox/config.toml"
+            {{- $callerSA := include "opensandbox-server.tokenMinterServiceAccountName" . }}
+            {{- if ne $callerSA "opensandbox-server" }}
+            - name: OPENSANDBOX_FASTPATH_CALLER_SA
+              value: {{ $callerSA | quote }}
+            {{- end }}
             {{- if and .Values.server.gateway.enabled .Values.server.gateway.secureAccess.existingSecret }}
             # The server builds [ingress.secure_access] from these at startup
             # (OPENSANDBOX_SECURE_ACCESS_* env override), keeping key material

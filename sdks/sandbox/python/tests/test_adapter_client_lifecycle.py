@@ -202,7 +202,7 @@ async def test_sandbox_close_owned_and_shared_transport(
     inner = _patch_owned(monkeypatch, sync)
 
     sb = await _run(sb_cls.create(image="python:3.11", connection_config=cfg_cls(protocol="http", disable_metrics=True)))
-    assert len(created) == 10 and all(not c.is_closed for c in created)
+    assert len(created) == 11 and all(not c.is_closed for c in created)
     await _run(sb.close())
     assert all(c.is_closed for c in created) and inner.close_count == 1
     await _run(sb.close())  # idempotent
@@ -211,8 +211,8 @@ async def test_sandbox_close_owned_and_shared_transport(
     shared = transport_cls(_handler())
     cfg = cfg_cls(protocol="http", transport=shared, disable_metrics=True)
     sb1 = await _run(sb_cls.create(image="python:3.11", connection_config=cfg))
-    sb1_clients = created[10:]
-    assert len(sb1_clients) == 10
+    sb1_clients = created[11:]
+    assert len(sb1_clients) == 11
     await _run(sb1.close())
     assert all(c.is_closed for c in sb1_clients) and shared.close_count == 0
 
@@ -311,8 +311,8 @@ async def test_sandbox_late_factory_failure_closes_previously_created_clients(
         else:
             await _run(getattr(sb_cls, method)(SANDBOX_ID, connection_config=cfg))
 
-    # sandbox (1) + egress (1) + filesystem (1) + command (2) + health (1) + metrics (1) = 7
-    assert len(created) == 7
+    # sandbox (1) + egress (1) + filesystem (2) + command (2) + health (1) + metrics (1) = 8
+    assert len(created) == 8
     assert all(c.is_closed for c in created)
     assert inner.close_count == 1
     assert any(m == "DELETE" for m, _ in inner.requests) is (method == "create")
@@ -322,7 +322,7 @@ async def test_sandbox_late_factory_failure_closes_previously_created_clients(
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 @pytest.mark.parametrize(
     ("phase", "expected_clients", "expect_kill"),
-    [("create", 1, False), ("endpoint", 1, True), ("ready", 10, True)],
+    [("create", 1, False), ("endpoint", 1, True), ("ready", 11, True)],
 )
 async def test_sandbox_create_failure_closes_clients_and_owned_transport(
     monkeypatch: pytest.MonkeyPatch, sync: bool, phase: str, expected_clients: int, expect_kill: bool
@@ -376,7 +376,7 @@ async def test_sandbox_connect_resume_failure_closes_clients(
                 health_check_polling_interval=timedelta(milliseconds=10),
             )
         )
-    assert len(created) == (1 if phase == "early" else 10)
+    assert len(created) == (1 if phase == "early" else 11)
     assert all(c.is_closed for c in created) and shared.close_count == 0
 
 

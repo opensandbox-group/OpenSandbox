@@ -793,6 +793,42 @@ def test_prober_build_follows_gateway_route_mode(route_mode, expected):
     assert (prober is not None) is expected
 
 
+@pytest.mark.parametrize("route_mode", ["header", "uri"])
+def test_prober_build_signs_short_lived_f2_endpoint_per_probe(route_mode, monkeypatch):
+    from opensandbox_server.services.constants import OPEN_SANDBOX_INGRESS_HEADER
+
+    timestamps = iter([1_700_000_000, 1_700_000_120])
+    monkeypatch.setattr(
+        "opensandbox_server.integrations.idle_pause.sweeper.time.time",
+        lambda: next(timestamps),
+    )
+    app_config = SimpleNamespace(ingress=_ingress(route_mode))
+    prober = _build_activity_prober(app_config)  # type: ignore[arg-type]
+    assert prober is not None
+
+    ep1 = prober._endpoint_builder("tenant-a", "fsb-123", 8080)
+    ep2 = prober._endpoint_builder("tenant-a", "fsb-123", 8080)
+
+    if route_mode == "header":
+        scope1 = (ep1.headers or {})[OPEN_SANDBOX_INGRESS_HEADER]
+        scope2 = (ep2.headers or {})[OPEN_SANDBOX_INGRESS_HEADER]
+    else:
+        assert ep1.endpoint.startswith("gw.example.com/")
+        assert ep2.endpoint.startswith("gw.example.com/")
+        scope1 = ep1.endpoint.split("/", 1)[1]
+        scope2 = ep2.endpoint.split("/", 1)[1]
+
+    assert scope1.startswith("f2.")
+    assert scope2.startswith("f2.")
+    assert scope1 != scope2
+    # f2.<ns>.<id>.<port>.<expires_b36>.<kid>.<mac>
+    parts1 = scope1.split(".")
+    parts2 = scope2.split(".")
+    assert len(parts1) == 7 and len(parts2) == 7
+    assert int(parts1[4], 36) == 1_700_000_060
+    assert int(parts2[4], 36) == 1_700_000_180
+
+
 @pytest.mark.asyncio
 async def test_stop_leaves_injected_prober_open():
     class _OwnedTrackingProber(_StubProber):

@@ -67,9 +67,17 @@ from opensandbox.models.templates import (
 from opensandbox.sandbox import Sandbox
 from pydantic import ValidationError
 
+from tests.support.secure_access_assertions import (
+    SECURE_ACCESS_HEADER,
+    assert_secure_access_async,
+    assert_static_token_enforced_async,
+    header_value,
+)
+
 logger = logging.getLogger(__name__)
 
 FSB_TEMPLATE_ID = os.getenv("OPENSANDBOX_TEST_FSB_TEMPLATE_ID", "")
+FSB_RUNTIME_INIT_POOL = os.getenv("OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL", "")
 # Set per run by the env's sdk-e2e (native + overlaybd templates differ).
 FSB_TEMPLATE_ORIGIN = os.getenv("OPENSANDBOX_TEST_FSB_TEMPLATE_ORIGIN", "fast-sandbox-env")
 # alpine ships busybox wget: a real HTTPS request, so egress probes
@@ -86,6 +94,12 @@ FSB_API_KEY = os.getenv("OPENSANDBOX_TEST_API_KEY", "fast-sandbox-env")
 FSB_EGRESS_TARGET_IP = os.getenv("OPENSANDBOX_TEST_FSB_EGRESS_TARGET_IP", "")
 FSB_EGRESS_TARGET_DOMAIN = os.getenv(
     "OPENSANDBOX_TEST_FSB_EGRESS_TARGET_DOMAIN", "echo.test"
+)
+# Enabled by default: integration-env.sh always deploys gateway mode with shared
+# secure_access signing keys and execd signing keys.
+FSB_SECURE_ACCESS = (
+    os.getenv("OPENSANDBOX_TEST_FSB_SECURE_ACCESS", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
 )
 # Baked into the SDK-built template (test_01b) and verified inside a guest
 # created from it: the golden image must export it at runtime.
@@ -288,6 +302,7 @@ class TestFsbE2E:
             sandbox = await Sandbox.create_from_template(
                 created.template_id,
                 timeout=timedelta(hours=1),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=COLD_READY_TIMEOUT,
                 connection_config=connection_config,
             )
@@ -313,6 +328,141 @@ class TestFsbE2E:
 
         assert await _gone()
 
+    @pytest.mark.skipif(
+        not FSB_RUNTIME_INIT_POOL,
+        reason="OPENSANDBOX_TEST_FSB_RUNTIME_INIT_POOL is not set (requires a runtime-init-capable pool)",
+    )
+    @pytest.mark.timeout(1800)
+    async def test_01c_template_runtime_env_keeps_prewarmed_entrypoint(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        state_dir = "/tmp/fsb-e2e-entrypoint"
+        entrypoint = (
+            f"set -eu; mkdir -p {state_dir}; "
+            f"printf 'started\\n' >> {state_dir}/starts; "
+            "read -r pid rest < /proc/self/stat; "
+            f"printf '%s\\n' \"$pid\" > {state_dir}/pid; "
+            f"cut -d ' ' -f 22 /proc/$pid/stat > {state_dir}/starttime; "
+            "exec sleep 86400"
+        )
+        created = await manager.create_template(
+            CreateTemplateRequest(
+                image=FSB_TEMPLATE_IMAGE,
+                publish=FSB_PUBLISH_TARGET,
+                format="native",
+                resourceLimits={"cpu": "1", "memory": "512Mi", "disk": "2Gi"},
+                entrypoint=["/bin/sh", "-c", entrypoint],
+                env=FSB_TEMPLATE_ENV,
+                readiness=TemplateReadiness(warmupSeconds=15),
+                metadata={"origin": "fast-sandbox-env-sdk-runtime-init"},
+            )
+        )
+        try:
+            async def _terminal() -> bool:
+                info = await manager.get_template(created.template_id)
+                return info.status.phase in {TemplatePhase.SUCCEEDED, TemplatePhase.FAILED}
+
+            await _wait_until(_terminal, timedelta(minutes=10), "runtime-init template build terminal")
+            info = await manager.get_template(created.template_id)
+            assert info.status.phase == TemplatePhase.SUCCEEDED, (
+                f"template build failed: {info.status.message}"
+            )
+
+            runtime_env = {
+                "FSB_E2E_MARKER": "env-runtime-ok",
+                "FSB_E2E_RUNTIME_ONLY": 'runtime "$value" 中文',
+            }
+            # Without the opt-in extension, passing per-create env must fail fast (400).
+            with pytest.raises(SandboxApiException) as rejected:
+                await Sandbox.create_from_template(
+                    created.template_id,
+                    timeout=timedelta(hours=1),
+                    secure_access=FSB_SECURE_ACCESS,
+                    ready_timeout=COLD_READY_TIMEOUT,
+                    env=runtime_env,
+                    extensions={"poolRef": FSB_RUNTIME_INIT_POOL},
+                    connection_config=connection_config,
+                )
+            assert rejected.value.status_code == 400
+            assert "bootstrap.execd.runtime-init" in str(rejected.value)
+
+            # Without the opt-in extension and without env, legacy template create
+            # still works and exposes only the baked template env.
+            legacy_sandbox = await Sandbox.create_from_template(
+                created.template_id,
+                timeout=timedelta(hours=1),
+                secure_access=FSB_SECURE_ACCESS,
+                ready_timeout=COLD_READY_TIMEOUT,
+                extensions={"poolRef": FSB_RUNTIME_INIT_POOL},
+                connection_config=connection_config,
+            )
+            try:
+                assert legacy_sandbox.origin == SandboxOrigin.TEMPLATE
+                legacy_result = await legacy_sandbox.commands.run(
+                    "printf '%s\\n' \"$FSB_E2E_MARKER\" \"$FSB_E2E_RUNTIME_ONLY\""
+                )
+                assert legacy_result.error is None, legacy_result.error
+                assert "".join(item.text for item in legacy_result.logs.stdout).splitlines() == [
+                    FSB_TEMPLATE_ENV["FSB_E2E_MARKER"],
+                    "",
+                ]
+            finally:
+                try:
+                    await _kill_and_wait_gone(manager, legacy_sandbox.id)
+                finally:
+                    await legacy_sandbox.close()
+
+            sandbox_ids: set[str] = set()
+            for env in (None, {}, runtime_env):
+                sandbox = await Sandbox.create_from_template(
+                    created.template_id,
+                    timeout=timedelta(hours=1),
+                    secure_access=FSB_SECURE_ACCESS,
+                    ready_timeout=COLD_READY_TIMEOUT,
+                    env=env,
+                    extensions={
+                        "poolRef": FSB_RUNTIME_INIT_POOL,
+                        "bootstrap.execd.runtime-init": "enable",
+                    },
+                    connection_config=connection_config,
+                )
+                try:
+                    assert sandbox.id not in sandbox_ids
+                    sandbox_ids.add(sandbox.id)
+                    assert sandbox.origin == SandboxOrigin.TEMPLATE
+                    expected_env = env or FSB_TEMPLATE_ENV
+                    pid = int((await sandbox.files.read_file(f"{state_dir}/pid")).strip())
+                    starttime = (await sandbox.files.read_file(f"{state_dir}/starttime")).strip()
+                    for _ in range(2):
+                        result = await sandbox.commands.run(
+                            "printf '%s\\n' \"$OPENSANDBOX_ID\" \"$FSB_E2E_MARKER\" \"$FSB_E2E_RUNTIME_ONLY\""
+                        )
+                        assert result.error is None, result.error
+                        assert "".join(item.text for item in result.logs.stdout).splitlines() == [
+                            sandbox.id,
+                            expected_env["FSB_E2E_MARKER"],
+                            expected_env.get("FSB_E2E_RUNTIME_ONLY", ""),
+                        ]
+
+                        # The startup log is captured in the golden image; a restart must append a second line.
+                        assert (await sandbox.files.read_file(f"{state_dir}/starts")).splitlines() == ["started"]
+                        result = await sandbox.commands.run(
+                            f"set -eu; kill -0 {pid}; "
+                            f"test \"$(cut -d ' ' -f 22 /proc/{pid}/stat)\" = {shlex.quote(starttime)}; "
+                            f"tr '\\000' '\\n' < /proc/{pid}/environ | grep '^FSB_E2E_MARKER='"
+                        )
+                        assert result.error is None, "prewarmed entrypoint exited or restarted"
+                        assert "".join(item.text for item in result.logs.stdout).strip() == (
+                            f"FSB_E2E_MARKER={FSB_TEMPLATE_ENV['FSB_E2E_MARKER']}"
+                        )
+                finally:
+                    try:
+                        await _kill_and_wait_gone(manager, sandbox.id)
+                    finally:
+                        await sandbox.close()
+        finally:
+            await manager.delete_template(created.template_id)
+
     @pytest.mark.timeout(1200)
     async def test_02_sandbox_surface_and_egress_methods(
         self, manager: SandboxManager, connection_config
@@ -324,6 +474,7 @@ class TestFsbE2E:
         sandbox = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fast-sandbox-env-verify"},
@@ -337,6 +488,14 @@ class TestFsbE2E:
         logger.info("sandbox ready: id=%s origin=%s", sandbox.id, sandbox.origin)
         try:
             assert sandbox.origin == SandboxOrigin.TEMPLATE
+
+            if FSB_SECURE_ACCESS:
+                await assert_secure_access_async(
+                    sandbox,
+                    protocol=FSB_PROTOCOL,
+                    expect_execd_token=False,
+                    expected_signed_prefix="f2.",
+                )
 
             # Execd surface: command execution, filesystem round trip, metrics.
             result = await sandbox.commands.run("echo hello-fsb")
@@ -407,6 +566,7 @@ class TestFsbE2E:
         sandbox = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fsb-port-scope-contract"},
@@ -488,6 +648,7 @@ class TestFsbE2E:
         main = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fsb-port-scope-main"},
@@ -502,6 +663,7 @@ class TestFsbE2E:
             control = await Sandbox.create_from_template(
                 FSB_TEMPLATE_ID,
                 timeout=timedelta(hours=1),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=COLD_READY_TIMEOUT,
                 connection_config=connection_config,
                 metadata={"origin": "fsb-port-scope-control"},
@@ -670,11 +832,17 @@ class TestFsbE2E:
         sandbox = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fast-sandbox-env-pause"},
         )
         try:
+            token_before: str | None = None
+            if FSB_SECURE_ACCESS:
+                ep_before = await sandbox.get_endpoint(44772)
+                token_before = header_value(ep_before.headers, SECURE_ACCESS_HEADER)
+                assert token_before and token_before.strip()
             await sandbox.files.write_file("/tmp/fsb-state.txt", "pause-state-check")
             await sandbox.commands.run("echo ram-state-check > /dev/shm/fsb-mem.txt")
             uptime_before = float(
@@ -697,8 +865,13 @@ class TestFsbE2E:
                 connection_config=connection_config,
                 resume_timeout=WARM_READY_TIMEOUT,
             )
+            assert resumed.id == sandbox.id
             assert resumed.origin == SandboxOrigin.TEMPLATE
             assert await resumed.is_healthy()
+            if FSB_SECURE_ACCESS:
+                resumed_ep = await resumed.get_endpoint(44772)
+                assert header_value(resumed_ep.headers, SECURE_ACCESS_HEADER) == token_before
+                await assert_static_token_enforced_async(resumed_ep, protocol=FSB_PROTOCOL)
 
             assert (
                 await resumed.files.read_file("/tmp/fsb-state.txt")
@@ -719,6 +892,48 @@ class TestFsbE2E:
         finally:
             await _kill_and_wait_gone(manager, sandbox.id)
 
+    @pytest.mark.timeout(1200)
+    async def test_03b_resume_lifetime(
+        self, manager: SandboxManager, connection_config
+    ) -> None:
+        """A short resume lifetime replaces the create deadline and actually expires."""
+        sandbox = await Sandbox.create_from_template(
+            FSB_TEMPLATE_ID,
+            timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
+            ready_timeout=COLD_READY_TIMEOUT,
+            connection_config=connection_config,
+        )
+        try:
+            await sandbox.pause()
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Paused"),
+                timedelta(minutes=4),
+                "Paused",
+            )
+            lifetime = timedelta(seconds=60)
+            before = time.time()
+            await manager.resume_sandbox(sandbox.id, timeout=lifetime)
+            after = time.time()
+
+            async def running_with_new_expiry() -> bool:
+                info = await _get_sandbox_info(manager, sandbox.id)
+                if not info or info.status.state != "Running" or info.expires_at is None:
+                    return False
+                # Allow clock skew and informer lag, but exclude the old one-hour deadline.
+                start = info.expires_at.timestamp() - lifetime.total_seconds()
+                return before - 5 <= start <= after + 5
+
+            await _wait_until(running_with_new_expiry, lifetime, "Running with resume deadline")
+            await _wait_until(
+                lambda: _state_is(manager, sandbox.id, "Terminated"),
+                lifetime + timedelta(minutes=2),
+                "Terminated after resume deadline",
+            )
+            assert time.time() >= before + lifetime.total_seconds() - 5
+        finally:
+            await _kill_and_wait_gone(manager, sandbox.id)
+
     @pytest.mark.timeout(1800)
     async def test_04_snapshot_restore_minimal(
         self, manager: SandboxManager, connection_config
@@ -730,9 +945,11 @@ class TestFsbE2E:
         source = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fast-sandbox-env-snapshot"},
+            extensions={"bootstrap.execd.runtime-init": "enable"},
         )
         snapshot_ids: list[str] = []
         try:
@@ -742,6 +959,18 @@ class TestFsbE2E:
                 "Running",
             )
             assert await source.is_healthy()
+            source_token: str | None = None
+            source_execd_token: str | None = None
+            if FSB_SECURE_ACCESS:
+                source_token, source_execd_token = await assert_secure_access_async(
+                    source,
+                    protocol=FSB_PROTOCOL,
+                    expect_execd_token=True,
+                    expected_signed_prefix="f2.",
+                )
+            result = await source.commands.run("printf '%s\\n' \"$OPENSANDBOX_ID\"")
+            assert result.error is None, result.error
+            assert "".join(item.text for item in result.logs.stdout).splitlines() == [source.id]
 
             # State marker written before the snapshot: a restored sandbox
             # boots the artifact set published at dump time, so the file must
@@ -768,13 +997,34 @@ class TestFsbE2E:
             restore = await Sandbox.create(
                 snapshot_id=snapshot.id,
                 timeout=timedelta(hours=1),
+                secure_access=FSB_SECURE_ACCESS,
                 resource={"cpu": "1", "memory": "512Mi", "pids": "128"},
+                extensions={"bootstrap.execd.runtime-init": "enable"},
                 connection_config=connection_config,
                 ready_timeout=timedelta(minutes=10),
             )
             snapshot_ids.append(snapshot.id)
             try:
+                assert restore.id != source.id
                 assert await restore.is_healthy()
+                if FSB_SECURE_ACCESS:
+                    restore_token, restore_execd_token = await assert_secure_access_async(
+                        restore,
+                        protocol=FSB_PROTOCOL,
+                        expect_execd_token=True,
+                        expected_signed_prefix="f2.",
+                    )
+                    assert source_token is not None
+                    assert restore_token != source_token
+                    assert restore_execd_token != source_execd_token
+                    await assert_static_token_enforced_async(
+                        await restore.get_endpoint(44772),
+                        protocol=FSB_PROTOCOL,
+                        rejected_token=source_token,
+                    )
+                result = await restore.commands.run("printf '%s\\n' \"$OPENSANDBOX_ID\"")
+                assert result.error is None, result.error
+                assert "".join(item.text for item in result.logs.stdout).splitlines() == [restore.id]
                 assert (
                     await restore.files.read_file("/tmp/fsb-snap-state.txt")
                     == "snapshot-state-check"
@@ -804,6 +1054,7 @@ class TestFsbE2E:
         sandbox = await Sandbox.create_from_template(
             FSB_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fast-sandbox-env-connect"},

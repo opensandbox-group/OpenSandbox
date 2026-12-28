@@ -26,7 +26,7 @@ For example, in the [AIO Sandbox example](/examples/aio-sandbox), OpenSandbox ma
 
 ## Resume timeout
 
-`POST /v1/sandboxes/{sandboxId}/resume` accepts an optional JSON body with a `timeout` in seconds on runtimes that support setting a new lifetime during resume. For example, `{"timeout": 3600}` requests a one-hour lifetime starting when the sandbox resumes. Omit the body or leave `timeout` unset or null to use the runtime's resume defaults. On Create, omitting `timeout` or setting it to null requests a sandbox without automatic expiration. Resume accepts positive seconds and uses the runtime's resume-specific limits. The Create limits do not automatically apply. The reference server returns `400 Bad Request` for an explicit lifetime because its backends do not yet support setting one on resume. High-level SDK helpers currently send no body.
+`POST /v1/sandboxes/{sandboxId}/resume` accepts an optional JSON body with a `timeout` in seconds on runtimes that support setting a new lifetime during resume. For example, `{"timeout": 3600}` requests a one-hour lifetime starting when the sandbox resumes. Omit the body or leave `timeout` unset or null to use the runtime's resume defaults. On Create, omitting `timeout` or setting it to null requests a sandbox without automatic expiration. Resume accepts positive seconds and uses the runtime's resume-specific limits. The Create limits do not automatically apply. Fast Sandbox accepts an explicit lifetime with a FastPath controller that supports resume deadlines. Docker and Kubernetes BatchSandbox return `400 Bad Request` before resuming if a lifetime is supplied.
 
 ## High-Level SDK Startup Assumptions
 
@@ -46,7 +46,8 @@ OpenSandbox does not use a single global capability-negotiation endpoint; unsupp
 
 | Feature | Availability Boundary |
 | --- | --- |
-| **Pause/resume & snapshots** | Depends on runtime and storage setup (e.g., Kubernetes rootfs snapshots reject `gVisor`; `rootfsOnly` mode requires Fast Sandbox). Unsupported runtimes fail preflight (`409` / `501`). |
+| **Pause/resume & snapshots** | Depends on runtime and storage setup (e.g., Kubernetes rootfs snapshots reject `gVisor`; `rootfsOnly` mode requires Fast Sandbox; Fast Sandbox `full` snapshots reject sandboxes with attached `volumes`). Unsupported runtimes fail preflight (`409` / `501`). |
+| **Persistent volumes (`volumes`)** | Docker and non-pooled Kubernetes container providers support `host`, `pvc`, and `ossfs` (rejected with `extensions.poolRef`). Fast Sandbox experimentally supports [`Volume.pvc`](/guides/fast-sandbox-volumes) (`ReadWriteOnce` and `ReadOnlyMany` `virtio-blk` volumes on volume-enabled Firecracker pools with VirtIO-PCI templates or `rootfsOnly` snapshots; `host`, `ossfs`, `ReadWriteMany`, and `full` snapshot restores with `volumes` return `400`; configuration and API semantics may change). |
 | **Templates (`/v1/templates`)** | Requires Kubernetes with Fast Sandbox enabled; Docker servers return `501 Not Implemented`. |
 | **Egress policy & Credential Vault** | Requires `[egress]` configuration (`bridge` on Docker, non-pooled or pre-wired Pool on Kubernetes, or Fastlet egress on Fast Sandbox). |
 | **Jupyter code execution (`/code`)** | Requires Jupyter and language kernels installed in the sandbox image (such as the official `code-interpreter` image). |

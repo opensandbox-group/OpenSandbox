@@ -76,11 +76,18 @@ class TestKeyValueType:
         result = KEY_VALUE.convert(t, None, None)  # type: ignore[arg-type]
         assert result is t
 
+    def test_rejects_empty_key(self) -> None:
+        import click
+
+        with pytest.raises(click.BadParameter, match="non-empty KEY"):
+            KEY_VALUE.convert("=val", None, None)
+
 
 class TestLoadJsonObject:
-    def test_loads_object(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_loads_object(self, tmp_path: Path, encoding: str) -> None:
         path = tmp_path / "req.json"
-        path.write_text(json.dumps({"image": "python:3.12"}))
+        path.write_text(json.dumps({"image": "python:3.12"}), encoding=encoding)
         assert load_json_object(str(path)) == {"image": "python:3.12"}
 
 
@@ -92,7 +99,7 @@ class TestValidationMessage:
             image: str
 
         with pytest.raises(ValidationError) as exc_info:
-            _Model()
+            _Model.model_validate({})
         message = validation_message(exc_info.value)
         assert "image" in message
         assert ": " in message

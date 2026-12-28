@@ -23,6 +23,13 @@ namespace OpenSandbox.Internal;
 internal sealed class ProtectedRedirectHandler : DelegatingHandler
 {
     private const int MaxRedirects = 50; // HttpClientHandler's default.
+    private const string BodyRequiredKey = "OpenSandbox.BodyRequiredOnRedirect";
+    private const string RedirectedKey = "OpenSandbox.Redirected";
+
+#if NET5_0_OR_GREATER
+    private static readonly HttpRequestOptionsKey<bool> BodyRequiredOption = new(BodyRequiredKey);
+    private static readonly HttpRequestOptionsKey<bool> RedirectedOption = new(RedirectedKey);
+#endif
 
     internal ProtectedRedirectHandler(HttpMessageHandler innerHandler) : base(innerHandler)
     {
@@ -49,6 +56,13 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             }
 
             var status = (int)response.StatusCode;
+            var dropsBody = (status is 300 or 301 or 302 && request.Method == HttpMethod.Post) ||
+                (status == 303 && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head);
+            if (dropsBody && BodyRequired(request))
+            {
+                return response;
+            }
+
             response.Dispose();
 
             if (!SameOrigin(request.RequestUri!, location))
@@ -64,12 +78,14 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             // Explicit Cookie headers and the transport's CookieContainer retain
             // their existing .NET behavior.
             request.Headers.Authorization = null;
+            MarkRedirected(request);
             request.RequestUri = location;
-            if ((status is 300 or 301 or 302 && request.Method == HttpMethod.Post) ||
-                (status == 303 && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head))
+            if (dropsBody)
             {
                 request.Method = HttpMethod.Get;
+                var oldContent = request.Content;
                 request.Content = null;
+                oldContent?.Dispose();
                 request.Headers.TransferEncodingChunked = false;
             }
 
@@ -79,6 +95,52 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
         }
 
         return response;
+    }
+
+    /// <summary>
+    /// Marks <paramref name="request"/> so that a redirect which would resend it as a GET without
+    /// its body is returned to the caller instead of followed. Redirects that keep the method and
+    /// body are still followed.
+    /// </summary>
+    internal static void RequireBodyOnRedirect(HttpRequestMessage request)
+    {
+#if NET5_0_OR_GREATER
+        request.Options.Set(BodyRequiredOption, true);
+#else
+        request.Properties[BodyRequiredKey] = true;
+#endif
+    }
+
+    /// <summary>
+    /// Reports whether this handler followed a redirect for <paramref name="request"/>. The
+    /// final URI cannot tell: a redirect may end on a URI equal to the one the request was
+    /// built with.
+    /// </summary>
+    internal static bool WasRedirected(HttpRequestMessage request)
+    {
+#if NET5_0_OR_GREATER
+        return request.Options.TryGetValue(RedirectedOption, out var redirected) && redirected;
+#else
+        return request.Properties.TryGetValue(RedirectedKey, out var redirected) && redirected is true;
+#endif
+    }
+
+    private static void MarkRedirected(HttpRequestMessage request)
+    {
+#if NET5_0_OR_GREATER
+        request.Options.Set(RedirectedOption, true);
+#else
+        request.Properties[RedirectedKey] = true;
+#endif
+    }
+
+    private static bool BodyRequired(HttpRequestMessage request)
+    {
+#if NET5_0_OR_GREATER
+        return request.Options.TryGetValue(BodyRequiredOption, out var required) && required;
+#else
+        return request.Properties.TryGetValue(BodyRequiredKey, out var required) && required is true;
+#endif
     }
 
     private Task<HttpResponseMessage> SendNextAsync(HttpRequestMessage request, bool useAsync, CancellationToken cancellationToken)

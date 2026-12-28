@@ -15,9 +15,12 @@
 package main
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -126,5 +129,96 @@ func TestEventLogDest(t *testing.T) {
 	}
 	if eventLogDest("/var/log/x.jsonl") != "/var/log/x.jsonl" {
 		t.Error("path label")
+	}
+}
+
+func TestMainSubprocessHelper(t *testing.T) {
+	if os.Getenv("SUPERVISOR_MAIN_TEST_CHILD") != "1" {
+		return
+	}
+	os.Args = append([]string{"opensandbox-supervisor"}, strings.Split(os.Getenv("SUPERVISOR_MAIN_TEST_ARGS"), "\n")...)
+	main()
+}
+
+func TestMain_WritesTerminationLogOnBurstAndFatalSetup(t *testing.T) {
+	dir := t.TempDir()
+
+	// Fatal setup error: missing worker command after `--`.
+	setupTermLog := filepath.Join(dir, "setup-termination-log")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMainSubprocessHelper$")
+	cmd.Env = append(os.Environ(),
+		"SUPERVISOR_MAIN_TEST_CHILD=1",
+		"SUPERVISOR_MAIN_TEST_ARGS=--termination-log="+setupTermLog+"\n--",
+	)
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+		t.Fatalf("expected exit code 2, got err=%v", err)
+	}
+	got, readErr := os.ReadFile(setupTermLog)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if !strings.Contains(string(got), "supervisor: missing worker command") {
+		t.Fatalf("unexpected setup termination log: %q", string(got))
+	}
+
+	// Crashloop burst via CLI flags writes termination log and failure marker and exits 1.
+	burstTermLog := filepath.Join(dir, "burst-termination-log")
+	burstMarker := filepath.Join(dir, "state", "egress.failed")
+	script := filepath.Join(dir, "worker.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'fatal policy load failure' > "+burstTermLog+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command(os.Args[0], "-test.run=^TestMainSubprocessHelper$")
+	cmd.Env = append(os.Environ(),
+		"SUPERVISOR_MAIN_TEST_CHILD=1",
+		"SUPERVISOR_MAIN_TEST_ARGS="+strings.Join([]string{
+			"--name=egress",
+			"--termination-log=" + burstTermLog,
+			"--failure-marker=" + burstMarker,
+			"--burst-max=2",
+			"--backoff-min=10ms",
+			"--backoff-max=10ms",
+			"--",
+			script,
+		}, "\n"),
+	)
+	err = cmd.Run()
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected exit code 1, got err=%v", err)
+	}
+	got, readErr = os.ReadFile(burstTermLog)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	want := "supervisor: crashloop budget exceeded; last error: fatal policy load failure"
+	if string(got) != want {
+		t.Fatalf("burst termination log = %q, want %q", string(got), want)
+	}
+	markerGot, readErr := os.ReadFile(burstMarker)
+	if readErr != nil {
+		t.Fatalf("expected failure marker at %s: %v", burstMarker, readErr)
+	}
+	if !strings.Contains(string(markerGot), "crashloop budget exceeded") {
+		t.Fatalf("unexpected failure marker content: %q", string(markerGot))
+	}
+}
+
+func TestIntListFlag(t *testing.T) {
+	var f intListFlag
+	if err := f.Set("78, 64"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := f.Set("78"); err != nil {
+		t.Fatalf("unexpected duplicate error: %v", err)
+	}
+	if want := []int{78, 64}; !reflect.DeepEqual([]int(f), want) {
+		t.Fatalf("got %v, want %v", f, want)
+	}
+	for _, bad := range []string{"-1", "256", "abc"} {
+		if err := f.Set(bad); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
 	}
 }

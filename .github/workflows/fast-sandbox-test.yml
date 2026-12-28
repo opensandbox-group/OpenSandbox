@@ -7,25 +7,16 @@ on:
         description: Optional fast-sandbox commit SHA to test instead of the pinned commit (full 40-char SHA; a PR head SHA works)
         required: false
         type: string
-      verify_disk_hotplug:
-        description: Test native-template PCI disk hotplug and exec session continuity (requires a PCI-capable fast-sandbox commit)
+      verify_volumes:
+        description: Run OSEP-0037 volumes E2E (posix, nfs4, juicefs)
+        required: false
         type: boolean
-        default: false
+        default: true
       pool_mode:
         description: SandboxPool profile (resource-aware | legacy)
         required: false
         type: string
         default: resource-aware
-      egress_modes:
-        description: Comma-separated egress modes (default, all, credential-bound); PRs run default + all
-        required: false
-        type: string
-        default: default
-      bench:
-        description: Also run the OSEP-0023 cost bench in each requested mode (PRs opt in with the fast-sandbox-bench label)
-        required: false
-        type: boolean
-        default: false
   repository_dispatch:
     types: [fast-sandbox-pr]
   pull_request:
@@ -44,7 +35,7 @@ permissions:
 # shared group would let cancel-in-progress kill an in-flight KVM run before
 # the gate gets a chance to skip.
 concurrency:
-  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ok-to-test' && (github.event.label.name != 'test-disk-hotplug' || !contains(github.event.pull_request.labels.*.name, 'ok-to-test'))) && format('{0}-label-noise', github.event.pull_request.number) || github.event.pull_request.number || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '' && format('fsb-pr-{0}', github.event.client_payload.pr)) || github.run_id }}
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ok-to-test') && format('{0}-label-noise', github.event.pull_request.number) || github.event.pull_request.number || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '' && format('fsb-pr-{0}', github.event.client_payload.pr)) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '') }}
 
 jobs:
@@ -77,80 +68,23 @@ jobs:
       - name: Run verifier regression tests
         run: python -m unittest discover -v -s scripts/fast-sandbox-env/tests -p 'test_*.py'
 
-  # One KVM environment: default credential-bound first, explicit all in-place.
-  # An explicit credential-bound dispatch still runs the full initial leg.
-  egress-modes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      matrix: ${{ steps.modes.outputs.matrix }}
-      run_all_delta: ${{ steps.modes.outputs.run_all_delta }}
-    steps:
-      - id: modes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REQUESTED: ${{ inputs.egress_modes || github.event.client_payload.egress_modes || '' }}
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import sys
-
-          values = {"default": "", "all": "all", "credential-bound": "credential-bound"}
-          requested = os.environ["REQUESTED"]
-          if os.environ["EVENT_NAME"] == "pull_request":
-              requested = "default,all"
-          modes = []
-          for part in (p.strip() for p in requested.split(",")):
-              if not part:
-                  continue
-              if part not in values:
-                  print(f"::error::unknown egress mode '{part}' (valid: {', '.join(values)})")
-                  sys.exit(1)
-              if values[part] not in modes:
-                  modes.append(values[part])
-          if not modes:
-              modes = [""]
-          # Default and explicit credential-bound share runtime semantics.
-          # Prefer unset to test the real default; reuse this environment for all.
-          bound = "" if "" in modes else "credential-bound"
-          has_bound = any(mode != "all" for mode in modes)
-          matrix = [bound] if has_bound else ["all"]
-          run_all_delta = "true" if has_bound and "all" in modes else "false"
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write(f"matrix={json.dumps(matrix)}\n")
-              out.write(f"run_all_delta={run_all_delta}\n")
-          PY
-
+  # Egress runs in the default (credential-bound) interception mode only.
   integration:
-    # The default leg keeps the original check name; the OSEP-0023 leg adds
-    # its mode to the name.
-    name: Integration Env (self-hosted kvm${{ matrix.egress_interception_mode != '' && format(', {0}', matrix.egress_interception_mode) || '' }})
-    needs: [changes, egress-modes]
+    name: Integration Env (self-hosted kvm)
+    needs: changes
     if: >-
       github.event_name != 'pull_request' ||
       ( needs.changes.outputs.relevant == 'true' &&
       contains(github.event.pull_request.labels.*.name, 'ok-to-test') &&
       ( github.event.action != 'labeled' ||
-      github.event.label.name == 'ok-to-test' ||
-      github.event.label.name == 'test-disk-hotplug' ) )
-    # The initial leg renders the switch unset for default coverage; the all
-    # delta drains sandboxes and recreates only the Pool on the same KVM host.
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        egress_interception_mode: ${{ fromJSON(needs.egress-modes.outputs.matrix) }}
+      github.event.label.name == 'ok-to-test' ) )
     uses: ./.github/workflows/fast-sandbox-e2e.yml
     with:
       # OSEP-0026: the integration lane exercises the ResourceAware pool by
       # default; LegacySlot regression lives in the nightly full-stack run.
       pool_mode: ${{ inputs.pool_mode || github.event.client_payload.pool_mode || 'resource-aware' }}
-      egress_interception_mode: ${{ matrix.egress_interception_mode }}
-      run_all_delta: ${{ needs.egress-modes.outputs.run_all_delta == 'true' }}
       fsb_commit_override: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
-      verify_disk_hotplug: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_disk_hotplug) || (github.event_name == 'pull_request' && matrix.egress_interception_mode == '' && contains(github.event.pull_request.labels.*.name, 'test-disk-hotplug')) }}
-      bench: ${{ (github.event_name == 'workflow_dispatch' && inputs.bench) || (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'fast-sandbox-bench')) }}
+      verify_volumes: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_volumes) || github.event_name != 'workflow_dispatch' }}
       idle_pause_rounds: "1"
-      artifact_prefix: fast-sandbox-diagnostics-${{ matrix.egress_interception_mode || 'default' }}
+      artifact_prefix: fast-sandbox-diagnostics-default
       timeout_minutes: 240

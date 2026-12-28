@@ -76,7 +76,7 @@ async def _run_primary_replenish_once(
         state_store, pool_name, now, config.acquire_min_remaining_ttl
     )
     for sandbox_id in discarded_alive:
-        await on_discard_sandbox(sandbox_id)
+        await _discard(on_discard_sandbox, sandbox_id)
     counters = await state_store.snapshot_counters(pool_name)
     excess = max(0, counters.idle_count - config.max_idle)
     to_remove = min(excess, int(config.warmup_concurrency or 1))

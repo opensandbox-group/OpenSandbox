@@ -49,6 +49,7 @@ export interface paths {
                     };
                 };
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
             };
         };
@@ -78,8 +79,7 @@ export interface paths {
                      *     The teardown rules stay installed across later policy applies until
                      *     the destination is allowed again or the kernel's established-flow
                      *     conntrack timeout (`nf_conntrack_tcp_timeout_established`, 5 days by
-                     *     default) has passed since the change. `POST /policy` ignores this
-                     *     parameter.
+                     *     default) has passed since the change.
                      *
                      *     Unsupported configurations return `501 Not Implemented` without
                      *     changing the policy: `dns`-only enforcement (no nftables chain), the
@@ -116,23 +116,10 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
                 501: components["responses"]["DropEstablishedNotImplemented"];
-                /**
-                 * @description The internal experimental revision runtime is unavailable, the
-                 *     mutation outcome could not be confirmed, or sticky recovery is
-                 *     required. This response does not prove that external effects were
-                 *     rolled back or that packets are isolated. No policy epoch is
-                 *     exposed by this API.
-                 */
-                503: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "text/plain": string;
-                    };
-                };
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         options?: never;
@@ -159,8 +146,7 @@ export interface paths {
                      *     The teardown rules stay installed across later policy applies until
                      *     the destination is allowed again or the kernel's established-flow
                      *     conntrack timeout (`nf_conntrack_tcp_timeout_established`, 5 days by
-                     *     default) has passed since the change. `POST /policy` ignores this
-                     *     parameter.
+                     *     default) has passed since the change.
                      *
                      *     Unsupported configurations return `501 Not Implemented` without
                      *     changing the policy: `dns`-only enforcement (no nftables chain), the
@@ -196,23 +182,11 @@ export interface paths {
                 };
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
+                409: components["responses"]["Conflict"];
+                413: components["responses"]["PayloadTooLarge"];
                 500: components["responses"]["InternalServerError"];
                 501: components["responses"]["DropEstablishedNotImplemented"];
-                /**
-                 * @description The internal experimental revision runtime is unavailable, the
-                 *     mutation outcome could not be confirmed, or sticky recovery is
-                 *     required. This response does not prove that external effects were
-                 *     rolled back or that packets are isolated. No policy epoch is
-                 *     exposed by this API.
-                 */
-                503: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "text/plain": string;
-                    };
-                };
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         trace?: never;
@@ -245,6 +219,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -282,6 +257,8 @@ export interface paths {
                 401: components["responses"]["Unauthorized"];
                 409: components["responses"]["Conflict"];
                 412: components["responses"]["PreconditionFailed"];
+                426: components["responses"]["UpgradeRequired"];
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         /** Delete the sandbox-local Credential Vault */
@@ -303,11 +280,21 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
+                412: components["responses"]["PreconditionFailed"];
+                426: components["responses"]["UpgradeRequired"];
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         options?: never;
         head?: never;
-        /** Atomically mutate sandbox-local credentials and bindings */
+        /**
+         * Atomically mutate sandbox-local credentials and bindings
+         * @description Applies an atomic Credential Vault mutation (`delete`, then `replace`,
+         *     then `add`). When the experimental live revision runtime is enabled,
+         *     `expectedRevision` is required (`400` if omitted); stale revisions fail
+         *     with `409 Conflict` on the sidecar API.
+         */
         patch: {
             parameters: {
                 query?: never;
@@ -335,6 +322,8 @@ export interface paths {
                 404: components["responses"]["NotFound"];
                 409: components["responses"]["Conflict"];
                 412: components["responses"]["PreconditionFailed"];
+                426: components["responses"]["UpgradeRequired"];
+                503: components["responses"]["ServiceUnavailable"];
             };
         };
         trace?: never;
@@ -367,6 +356,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -407,6 +397,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -445,6 +436,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -485,6 +477,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 404: components["responses"]["NotFound"];
+                409: components["responses"]["Conflict"];
             };
         };
         put?: never;
@@ -528,8 +521,9 @@ export interface components {
         };
         /**
          * @description Egress network policy matching the sidecar `/policy` request body.
-         *     If `defaultAction` is omitted, the sidecar defaults to "deny"; passing an empty
-         *     object or null results in allow-all behavior at startup.
+         *     If `defaultAction` is omitted, or if an empty object, empty body, or
+         *     `null` is supplied, the sidecar defaults to deny-all behavior
+         *     (`defaultAction: "deny"` with no egress rules).
          */
         NetworkPolicy: {
             /**
@@ -578,7 +572,12 @@ export interface components {
             bindings: components["schemas"]["CredentialBinding"][];
         };
         CredentialVaultMutationRequest: {
-            /** @description Optional optimistic concurrency guard. */
+            /**
+             * @description Optimistic concurrency guard against the current Credential Vault
+             *     revision (mismatch fails with `409` on the sidecar API). Optional in
+             *     standard mode; required (`400` if omitted) when the experimental
+             *     live revision runtime is enabled.
+             */
             expectedRevision?: number;
             credentials?: components["schemas"]["CredentialMutationSet"];
             bindings?: components["schemas"]["CredentialBindingMutationSet"];
@@ -619,6 +618,7 @@ export interface components {
             auth?: components["schemas"]["CredentialAuthMetadata"];
         };
         Credential: {
+            /** @description Non-blank credential name; must not contain control characters or `/`. */
             name: string;
             source: components["schemas"]["CredentialSource"];
         };
@@ -653,6 +653,7 @@ export interface components {
             endpoint?: string;
         };
         CredentialBinding: {
+            /** @description Non-blank binding name; must not contain control characters or `/`. */
             name: string;
             match: components["schemas"]["CredentialMatch"];
             auth: components["schemas"]["CredentialAuth"];
@@ -717,7 +718,14 @@ export interface components {
              *     `apiKey`, and the typeless exchange form; must be absent otherwise.
              */
             credential?: string;
-            /** @description Request header name. Required for `apiKey`; must be absent otherwise. */
+            /**
+             * @description Request header name. Required for `apiKey`; must be absent
+             *     otherwise. Reserved transport, framing, and forwarding headers
+             *     (`Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`,
+             *     `Connection`, `Upgrade`, `TE`, `Trailer`, `Proxy-Authorization`,
+             *     `Proxy-Authenticate`, `Forwarded`, `X-Forwarded-For`,
+             *     `X-Forwarded-Host`, `X-Forwarded-Proto`) are rejected with `400`.
+             */
             name?: string;
             /** @description Static header set. Required for `customHeaders`; must be absent otherwise. */
             headers?: components["schemas"]["CustomHeaderEntry"][];
@@ -733,6 +741,10 @@ export interface components {
             substitutions?: components["schemas"]["CredentialSubstitution"][];
         };
         CustomHeaderEntry: {
+            /**
+             * @description Request header name. Reserved transport, framing, and forwarding
+             *     headers (see `CredentialAuth.name`) are rejected with `400`.
+             */
             name: string;
             credential: string;
         };
@@ -785,8 +797,23 @@ export interface components {
                 "text/plain": string;
             };
         };
-        /** @description The request conflicts with the current Credential Vault revision. */
+        /**
+         * @description The request conflicts with the current Credential Vault state or
+         *     revision, or the endpoint is disabled in egress forward mode.
+         */
         Conflict: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /**
+         * @description The requested egress rule count exceeds the sidecar limit configured via
+         *     `OPENSANDBOX_EGRESS_MAX_RULES`.
+         */
+        PayloadTooLarge: {
             headers: {
                 [name: string]: unknown;
             };
@@ -816,8 +843,34 @@ export interface components {
                 "text/plain": string;
             };
         };
+        /**
+         * @description Credential Vault writes require TLS or non-forwarded loopback transport
+         *     when `OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_TLS=true`.
+         */
+        UpgradeRequired: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
         /** @description The sidecar failed to apply or fetch policy state. */
         InternalServerError: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "text/plain": string;
+            };
+        };
+        /**
+         * @description The internal experimental revision runtime is unavailable, the mutation
+         *     outcome could not be confirmed, or sticky recovery is required. This
+         *     response does not prove that external effects were rolled back or that
+         *     packets are isolated. No policy epoch is exposed by this API.
+         */
+        ServiceUnavailable: {
             headers: {
                 [name: string]: unknown;
             };

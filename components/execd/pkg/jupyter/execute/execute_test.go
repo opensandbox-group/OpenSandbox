@@ -1250,3 +1250,93 @@ func BenchmarkExecuteCodeStreamHighVolume(b *testing.B) {
 		})
 	}
 }
+
+func TestExecuteCodeStreamDisplayData(t *testing.T) {
+	previousPollInterval := execdflag.JupyterIdlePollInterval
+	execdflag.JupyterIdlePollInterval = time.Millisecond
+	t.Cleanup(func() { execdflag.JupyterIdlePollInterval = previousPollInterval })
+
+	t.Run("forwards matching display_data in order and ignores unrelated or empty payloads", func(t *testing.T) {
+		client := NewClient("", nil)
+		state := newStreamExecutionState(time.Now())
+		state.requestID = "req-display"
+		parent := Header{MessageID: state.requestID}
+		results := make(chan *ExecutionResult, 10)
+		client.registerExecuteCodeStreamHandlers(state, results)
+
+		dispatchTestKernelMessage(t, client, MsgDisplayData, DisplayData{
+			Data: map[string]interface{}{"text/plain": "'stale'"},
+		}, Header{MessageID: "other-request"})
+		dispatchTestKernelMessage(t, client, MsgDisplayData, DisplayData{
+			Data: map[string]interface{}{},
+		}, parent)
+		dispatchTestKernelMessage(t, client, MsgDisplayData, DisplayData{
+			Data: map[string]interface{}{"text/plain": "'first'"},
+		}, parent)
+		dispatchTestKernelMessage(t, client, MsgDisplayData, DisplayData{
+			Data: map[string]interface{}{
+				"text/plain": "<IPython.core.display.Image object>",
+				"image/png":  "iVBORw0KGgo=",
+			},
+		}, parent)
+		dispatchTestKernelMessage(t, client, MsgExecuteResult, ExecuteResult{
+			ExecutionCount: 3,
+			Data:           map[string]interface{}{"text/plain": "'tail'"},
+		}, parent)
+		dispatchTestKernelMessage(t, client, MsgExecuteReply, ExecuteReply{Status: "ok", ExecutionCount: 3}, parent)
+		dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, parent)
+
+		got := collectUntilClosed(t, results, 3*time.Second)
+		require.Len(t, got, 4)
+
+		require.Zero(t, got[0].ExecutionCount)
+		require.Equal(t, map[string]interface{}{"text/plain": "'first'"}, got[0].ExecutionData)
+
+		require.Zero(t, got[1].ExecutionCount)
+		require.Equal(t, map[string]interface{}{
+			"text/plain": "<IPython.core.display.Image object>",
+			"image/png":  "iVBORw0KGgo=",
+		}, got[1].ExecutionData)
+
+		require.Equal(t, 3, got[2].ExecutionCount)
+		require.Equal(t, map[string]interface{}{"text/plain": "'tail'"}, got[2].ExecutionData)
+
+		require.Positive(t, got[3].ExecutionTime)
+		require.Nil(t, got[3].Error)
+		require.Empty(t, got[3].ExecutionData)
+
+		state.resultMutex.Lock()
+		finalCount := state.result.ExecutionCount
+		state.resultMutex.Unlock()
+		require.Equal(t, 3, finalCount)
+	})
+
+	t.Run("acknowledges execution on display_data without emitting execution count", func(t *testing.T) {
+		client := NewClient("", nil)
+		state := newStreamExecutionState(time.Now())
+		state.requestID = "req-display-only"
+		parent := Header{MessageID: state.requestID}
+		results := make(chan *ExecutionResult, 10)
+		client.registerExecuteCodeStreamHandlers(state, results)
+
+		dispatchTestKernelMessage(t, client, MsgDisplayData, DisplayData{
+			Data: map[string]interface{}{"text/plain": "'weekly report'"},
+		}, parent)
+
+		select {
+		case <-state.acknowledged:
+		default:
+			t.Fatal("expected matching display_data to acknowledge execution")
+		}
+
+		dispatchTestKernelMessage(t, client, MsgExecuteReply, ExecuteReply{Status: "ok", ExecutionCount: 0}, parent)
+		dispatchTestKernelMessage(t, client, MsgStatus, StatusUpdate{ExecutionState: StateIdle}, parent)
+
+		got := collectUntilClosed(t, results, 3*time.Second)
+		require.Len(t, got, 2)
+		require.Zero(t, got[0].ExecutionCount)
+		require.Equal(t, map[string]interface{}{"text/plain": "'weekly report'"}, got[0].ExecutionData)
+		require.Positive(t, got[1].ExecutionTime)
+		require.Nil(t, got[1].Error)
+	})
+}

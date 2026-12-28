@@ -256,6 +256,30 @@ func TestMergedView_Rename_LowerSymlinkStaysSymlink(t *testing.T) {
 	assert.Equal(t, "/etc/hostname", target)
 }
 
+// A symlink the session can plant below UpperDir is refused; one above it is
+// part of where the session lives and is followed.
+func TestMergedView_RejectsSymlinkOnlyBelowUpperDir(t *testing.T) {
+	target := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(target, link))
+	require.NoError(t, os.Mkdir(filepath.Join(target, "workspace"), 0o755))
+	workspace := filepath.Join(link, "workspace")
+	mv := NewMergedView(workspace, workspace, WorkspaceRW, uint32(os.Getuid()), uint32(os.Getgid()))
+
+	require.NoError(t, mv.WriteFile("file.txt", []byte("x"), 0o644))
+	data, err := mv.ReadFile("file.txt")
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(data))
+
+	require.NoError(t, os.Mkdir(filepath.Join(target, "outside"), 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(target, "outside"), filepath.Join(workspace, "escape")))
+	_, err = mv.Stat("escape")
+	assert.ErrorIs(t, err, ErrSymlinkDenied)
+	err = mv.WriteFile("escape/file.txt", []byte("x"), 0o644)
+	assert.ErrorIs(t, err, ErrSymlinkDenied)
+	assert.NoFileExists(t, filepath.Join(target, "outside", "file.txt"))
+}
+
 func TestMergedView_Chmod_LowerSymlinkDenied(t *testing.T) {
 	mv := newTestMergedView(t, WorkspaceRW)
 	target := filepath.Join(t.TempDir(), "outside.txt")
