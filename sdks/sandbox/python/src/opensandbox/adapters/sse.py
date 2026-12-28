@@ -77,10 +77,10 @@ class _LegacyJsonSseNormalizer:
             frame = bytes(self._buffer[consumed : match.start()]).removesuffix(b"\r")
             consumed = match.end()
             output.append(b"data: " + frame + b"\n\n")
-        # A CRLF blank line may be split after any of its first three bytes.
-        self._scan_offset = max(consumed, len(self._buffer) - 3) - consumed
         if consumed:
             del self._buffer[:consumed]
+        # Only LF and LF CR can be incomplete separator prefixes at a chunk boundary.
+        self._scan_offset = max(0, len(self._buffer) - 2)
         return output
 
     def flush(self) -> list[bytes]:

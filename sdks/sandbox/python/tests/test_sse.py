@@ -206,13 +206,14 @@ def test_normalizer_buffering_scales_linearly(legacy: bool) -> None:
 
 
 @pytest.mark.parametrize("chunk_size", [1, 2, 7, 32, 1024])
-@pytest.mark.parametrize("separator", [b"\n\n", b"\r\n\r\n"])
+@pytest.mark.parametrize("first_separator", [b"\n\n", b"\r\n\r\n"])
+@pytest.mark.parametrize("second_separator", [b"\n\n", b"\r\n\r\n"])
 def test_normalizer_preserves_frames_across_compaction(
-    chunk_size: int, separator: bytes
+    chunk_size: int, first_separator: bytes, second_separator: bytes
 ) -> None:
     frames = [b'{"text":"first"}', b'{"text":"second"}', b'{"text":"tail"}']
     # Include an empty frame and leave the last event unterminated for flush().
-    content = frames[0] + separator * 2 + frames[1] + separator + frames[2]
+    content = frames[0] + first_separator * 2 + frames[1] + second_separator + frames[2]
     normalizer = _LegacyJsonSseNormalizer()
     output = []
     for offset in range(0, len(content), chunk_size):
