@@ -25,6 +25,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from app.config import Settings
+from app.history.sanitize import merge_create_request_for_upsert
 from app.history.resources import (
     explicit_resource_limits,
     limits_to_numbers,
@@ -204,35 +205,6 @@ def _ensure_schema(pool: ConnectionPool) -> None:
         )
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS console_sandbox_image_catalog (
-                id TEXT PRIMARY KEY,
-                display_name TEXT NOT NULL,
-                image_uri TEXT NOT NULL,
-                scenarios JSONB NOT NULL DEFAULT '[]'::jsonb,
-                system_packages JSONB NOT NULL DEFAULT '[]'::jsonb,
-                runtime_packages JSONB NOT NULL DEFAULT '[]'::jsonb,
-                maintainer TEXT NOT NULL DEFAULT '',
-                created_by TEXT NOT NULL DEFAULT '',
-                updated_by TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_console_sandbox_image_catalog_uri
-                ON console_sandbox_image_catalog (image_uri)
-            """
-        )
-        conn.execute(
-            """
-            ALTER TABLE console_sandbox_image_catalog
-            ADD COLUMN IF NOT EXISTS listed BOOLEAN NOT NULL DEFAULT TRUE
-            """
-        )
-        conn.execute(
-            """
             CREATE TABLE IF NOT EXISTS sandbox_resource_recommendation_runs (
                 id TEXT PRIMARY KEY,
                 tenant_name TEXT,
@@ -276,112 +248,6 @@ def _ensure_schema(pool: ConnectionPool) -> None:
                 ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ
             """
         )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS console_image_preheat (
-                id TEXT PRIMARY KEY,
-                preheat_id TEXT NOT NULL,
-                image_id TEXT NOT NULL,
-                image_uri TEXT NOT NULL,
-                tenant_name TEXT NOT NULL,
-                namespace TEXT NOT NULL,
-                node_name TEXT NOT NULL,
-                pod_name TEXT NOT NULL,
-                state TEXT NOT NULL,
-                message TEXT NOT NULL DEFAULT '',
-                created_by TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                finished_at TIMESTAMPTZ
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_console_image_preheat_image
-                ON console_image_preheat (image_id, created_at DESC)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS console_sandbox_build_context (
-                id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL,
-                display_name TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'draft',
-                manifest JSONB NOT NULL DEFAULT '{}'::jsonb,
-                dockerfile_path TEXT NOT NULL DEFAULT 'Dockerfile',
-                tar_oss_key TEXT,
-                tar_sha256 TEXT,
-                tar_size_bytes BIGINT,
-                created_by TEXT NOT NULL DEFAULT '',
-                updated_by TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_console_sandbox_build_context_tenant_updated
-                ON console_sandbox_build_context (tenant_id, updated_at DESC)
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_console_sandbox_build_context_tenant_status
-                ON console_sandbox_build_context (tenant_id, status)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS console_sandbox_build_job (
-                task_id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL,
-                context_id TEXT NOT NULL,
-                image_name TEXT NOT NULL,
-                basic_struct TEXT NOT NULL,
-                status TEXT NOT NULL,
-                message TEXT NOT NULL DEFAULT '',
-                tar_sha256 TEXT NOT NULL DEFAULT '',
-                submitted_by TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                finished_at TIMESTAMPTZ
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_console_sandbox_build_job_context_created
-                ON console_sandbox_build_job (context_id, created_at DESC)
-            """
-        )
-        conn.execute(
-            """
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_console_sandbox_build_job_active
-                ON console_sandbox_build_job (context_id)
-                WHERE status = 'building'
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS console_sandbox_snapshots (
-                snapshot_id TEXT PRIMARY KEY,
-                tenant_name TEXT NOT NULL,
-                namespace TEXT NOT NULL,
-                sandbox_id TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                image_uri TEXT NOT NULL DEFAULT '',
-                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_console_sandbox_snapshots_sandbox
-                ON console_sandbox_snapshots (tenant_name, sandbox_id, created_at DESC)
-            """
-        )
-
 
 def history_pool_available() -> bool:
     return _pool is not None
@@ -803,27 +669,30 @@ def upsert_from_sandbox(
     with _pool.connection() as conn:
         existing_cr: dict[str, Any] | None = None
         prev_row: dict[str, Any] | None = None
-        if create_request is None:
-            prev = conn.execute(
-                """
-                SELECT create_request, cpu_limit, memory_limit, cpu_cores, memory_gi, source
-                FROM sandbox_lifecycle_history WHERE sandbox_id = %s
-                """,
-                (sandbox_id,),
-            ).fetchone()
-            if prev:
-                prev_row = dict(prev)
-            if prev_row and prev_row.get("create_request") is not None:
-                raw = prev_row["create_request"]
-                if isinstance(raw, str):
-                    try:
-                        existing_cr = json.loads(raw)
-                    except json.JSONDecodeError:
-                        existing_cr = None
-                elif isinstance(raw, dict):
-                    existing_cr = raw
+        prev = conn.execute(
+            """
+            SELECT create_request, cpu_limit, memory_limit, cpu_cores, memory_gi, source
+            FROM sandbox_lifecycle_history WHERE sandbox_id = %s
+            """,
+            (sandbox_id,),
+        ).fetchone()
+        if prev:
+            prev_row = dict(prev)
+        if prev_row and prev_row.get("create_request") is not None:
+            raw = prev_row["create_request"]
+            if isinstance(raw, str):
+                try:
+                    existing_cr = json.loads(raw)
+                except json.JSONDecodeError:
+                    existing_cr = None
+            elif isinstance(raw, dict):
+                existing_cr = raw
 
-        merged_create_request = create_request if create_request is not None else existing_cr
+        merged_create_request = (
+            merge_create_request_for_upsert(existing_cr, create_request)
+            if create_request is not None
+            else existing_cr
+        )
         explicit_from_sandbox = explicit_resource_limits(enriched, None)
         explicit = explicit_resource_limits(enriched, merged_create_request)
         preserve_server_limits = (
@@ -883,9 +752,17 @@ def upsert_from_sandbox(
                 ended_at = COALESCE(EXCLUDED.ended_at, sandbox_lifecycle_history.ended_at),
                 wall_clock_seconds = COALESCE(EXCLUDED.wall_clock_seconds, sandbox_lifecycle_history.wall_clock_seconds),
                 last_seen_at = EXCLUDED.last_seen_at,
-                create_request = COALESCE(
-                    EXCLUDED.create_request, sandbox_lifecycle_history.create_request
-                ),
+                create_request = CASE
+                    WHEN EXCLUDED.create_request IS NULL
+                        THEN sandbox_lifecycle_history.create_request
+                    WHEN sandbox_lifecycle_history.create_request IS NOT NULL
+                         AND sandbox_lifecycle_history.create_request ? 'provisioning_kind'
+                         AND NOT (EXCLUDED.create_request ? 'resolved_image_uri')
+                        THEN sandbox_lifecycle_history.create_request
+                    ELSE COALESCE(
+                        EXCLUDED.create_request, sandbox_lifecycle_history.create_request
+                    )
+                END,
                 cpu_limit = COALESCE(EXCLUDED.cpu_limit, sandbox_lifecycle_history.cpu_limit),
                 memory_limit = COALESCE(
                     EXCLUDED.memory_limit, sandbox_lifecycle_history.memory_limit
@@ -1968,18 +1845,25 @@ def usage_allocation(
     period_to = period_to.astimezone(timezone.utc)
     now = datetime.now(timezone.utc)
 
+    scope_tenant = (viewer_tenant_only or display_tenant or "").strip() or None
+    where = "COALESCE(lifecycle_created_at, first_recorded_at) < %s"
+    params: list[Any] = [period_to]
+    if scope_tenant:
+        where += " AND tenant_name = %s"
+        params.append(scope_tenant)
+
     with _pool.connection() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT
                 sandbox_id, tenant_name, state,
                 lifecycle_created_at, first_recorded_at,
                 ended_at, deleted_at, last_seen_at, wall_clock_seconds,
                 cpu_cores, memory_gi, create_request
             FROM sandbox_lifecycle_history
-            WHERE COALESCE(lifecycle_created_at, first_recorded_at) < %s
+            WHERE {where}
             """,
-            (period_to,),
+            tuple(params),
         ).fetchall()
 
     by_tenant: dict[str, dict[str, float | int]] = {}

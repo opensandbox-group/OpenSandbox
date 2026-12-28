@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     bff_snapshot_image_registry: str = ""
     # When false, persisted prometheusUrl must resolve to non-RFC1918 targets (BFF_PROMETHEUS_ALLOW_INTERNAL).
     bff_prometheus_allow_internal: bool = True
+    # PR1 resource recommendations: env fallback before PR2 platform settings UI/API.
+    bff_resource_recommendation_enabled: bool = False
+    bff_prometheus_url: str = ""
     # Optional JSON file when history DB is disabled (Admin PATCH persistence)
     bff_platform_settings_path: str = ""
 

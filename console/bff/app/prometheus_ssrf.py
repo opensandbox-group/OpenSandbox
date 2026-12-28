@@ -23,11 +23,16 @@ _BLOCKED_HOSTNAMES = frozenset(
         "localhost",
         "metadata.google.internal",
         "metadata.google",
+        "100.100.100.200",
     },
 )
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
 
 def _ip_always_forbidden(addr: ipaddress._BaseAddress) -> bool:
+    if addr in _CGNAT_NETWORK:
+        return True
     return bool(
         addr.is_loopback
         or addr.is_link_local
@@ -106,6 +111,9 @@ def validate_prometheus_base_url(raw: str, *, allow_internal: bool = True) -> st
                 "prometheusUrl must not target private addresses (set BFF_PROMETHEUS_ALLOW_INTERNAL=true for in-cluster Prometheus)",
             )
         return url
+
+    if "." not in lowered and not _kubernetes_internal_hostname(host):
+        raise ValueError("prometheusUrl must use a fully qualified hostname")
 
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:

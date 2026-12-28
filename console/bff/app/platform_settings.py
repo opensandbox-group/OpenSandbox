@@ -97,21 +97,22 @@ def persistence_available() -> bool:
     return _PERSIST_MODE in ("file", "db")
 
 
-def _grafana_defaults(settings: Settings) -> dict[str, Any]:
+def _grafana_defaults(_settings: Settings) -> dict[str, Any]:
+    """Grafana embed defaults (PR2 wires env + admin settings API)."""
     return {
-        "enabled": settings.bff_grafana_enabled,
-        "baseUrl": settings.bff_grafana_base_url.rstrip("/"),
-        "dashboardSlug": settings.bff_grafana_dashboard_slug,
-        "dashboardUid": settings.bff_grafana_dashboard_uid,
-        "refresh": settings.bff_grafana_refresh,
-        "embedMode": settings.bff_grafana_embed_mode,
-        "varNamespace": settings.bff_grafana_var_namespace,
-        "varPod": settings.bff_grafana_var_pod,
-        "varNode": settings.bff_grafana_var_node,
-        "varDatasource": settings.bff_grafana_var_datasource,
-        "datasourceUid": settings.bff_grafana_datasource_uid,
-        "authProxyEnabled": settings.bff_grafana_auth_proxy_enabled,
-        "authProxyUserHeader": settings.bff_grafana_auth_proxy_user_header,
+        "enabled": False,
+        "baseUrl": "",
+        "dashboardSlug": "opensandbox-pod-node",
+        "dashboardUid": "",
+        "refresh": "30s",
+        "embedMode": "direct",
+        "varNamespace": "var-namespace",
+        "varPod": "var-pod",
+        "varNode": "var-node",
+        "varDatasource": "var-DS_PROM",
+        "datasourceUid": "prometheus",
+        "authProxyEnabled": False,
+        "authProxyUserHeader": "X-WEBAUTH-USER",
         "embedExpandRows": True,
     }
 
@@ -220,9 +221,14 @@ def _merged_resource_recommendation() -> dict[str, Any]:
 
 def get_resource_recommendation_runtime(settings: Settings) -> tuple[dict[str, Any], list[str]]:
     """Effective recommendation settings plus compute warnings caused by migration."""
-    _ = settings
     nested = _OVERRIDES.get("resourceRecommendation")
     merged, headroom_reset = merge_resource_recommendation(nested if isinstance(nested, dict) else None)
+    if settings.bff_resource_recommendation_enabled:
+        merged["enabled"] = True
+    prom = str(merged.get("prometheusUrl") or "").strip()
+    env_prom = settings.bff_prometheus_url.strip()
+    if not prom and env_prom:
+        merged["prometheusUrl"] = env_prom
     warnings = ["headroom_defaults_applied"] if headroom_reset else []
     return merged, warnings
 

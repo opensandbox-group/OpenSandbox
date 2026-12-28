@@ -52,6 +52,7 @@ export interface PaginatedSandboxes {
     page?: number;
     pageSize?: number;
     totalItems?: number;
+    capped?: boolean;
     tenantErrors?: { tenant: string; code: string; message: string }[];
   };
 }

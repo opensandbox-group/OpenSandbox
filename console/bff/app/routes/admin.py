@@ -33,12 +33,6 @@ from app.routes.proxy_utils import passthrough_json
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
 from app.runtime import aggregate_runtime_stats, attach_runtime_summary
-from app.snapshot_records import (
-    SnapshotRecordError,
-    enrich_snapshot_response,
-    remember_created_snapshot,
-    split_snapshot_create_body,
-)
 from app.tenants import load_tenants
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -320,29 +314,13 @@ async def admin_create_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    try:
-        upstream_body, description = split_snapshot_create_body(body)
-    except SnapshotRecordError as exc:
-        raise HTTPException(
-            status_code=exc.status_code,
-            detail={"code": exc.code, "message": exc.message},
-        ) from exc
-    result = await admin_lifecycle_request(
+    return await admin_lifecycle_request(
         tenant,
         "POST",
         f"/sandboxes/{sandbox_id}/snapshots",
         request=request,
-        json_body=upstream_body,
+        json_body=body,
     )
-    if isinstance(result, dict):
-        return remember_created_snapshot(
-            result,
-            tenant_name=tenant,
-            namespace=tenant_namespace_for_name(tenant),
-            sandbox_id=sandbox_id,
-            description=description,
-        )
-    return result
 
 @router.get("/snapshots")
 async def admin_list_snapshots(
@@ -377,14 +355,8 @@ async def admin_list_snapshots(
         batch = data.get("items") or []
         if not isinstance(batch, list):
             batch = []
-        enriched = enrich_snapshot_response(
-            {"items": batch},
-            namespace=tenant.namespace,
-            namespaces_by_tenant={tenant.name: tenant.namespace},
-        )
-        items = enriched.get("items") if isinstance(enriched, dict) else batch
         rows: list[dict[str, Any]] = []
-        for item in items or []:
+        for item in batch or []:
             if isinstance(item, dict):
                 row = dict(item)
                 row["tenant"] = tenant.name
