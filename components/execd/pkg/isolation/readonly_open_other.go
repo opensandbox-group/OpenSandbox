@@ -16,5 +16,11 @@
 
 package isolation
 
+import "os"
+
 // readOnlyNonBlockingFlags is zero on platforms without a blocking FIFO open.
 const readOnlyNonBlockingFlags = 0
+
+func openReadOnlyFile(name string) (*os.File, error) {
+	return os.OpenFile(name, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
+}

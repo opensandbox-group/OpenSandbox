@@ -16,8 +16,15 @@
 
 package isolation
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
 
 // readOnlyNonBlockingFlags keeps a FIFO swapped into a path after a caller's
 // check from blocking open. It has no effect on regular files.
 const readOnlyNonBlockingFlags = syscall.O_NONBLOCK
+
+func openReadOnlyFile(name string) (*os.File, error) {
+	return os.OpenFile(name, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
+}
