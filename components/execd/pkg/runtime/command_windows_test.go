@@ -144,7 +144,9 @@ func TestRunCommand_WindowsRunsEveryLine(t *testing.T) {
 				require.NotNil(t, gotErr)
 				require.Equal(t, tc.exit, gotErr.EValue)
 			}
-			left, err := filepath.Glob(filepath.Join(NewController("", "").commandOutputDir(), "*.cmd"))
+			dir := NewController("", "").commandOutputDir()
+			require.DirExists(t, dir)
+			left, err := filepath.Glob(filepath.Join(dir, "*.cmd"))
 			require.NoError(t, err)
 			require.Empty(t, left)
 		})

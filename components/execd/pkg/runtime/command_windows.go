@@ -59,7 +59,12 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	if err != nil {
 		return fmt.Errorf("resolve cwd: %w", err)
 	}
-	scriptPath := c.useBatchScript(cmd, session, request)
+	scriptPath, err := c.useBatchScript(cmd, session, request)
+	if err != nil {
+		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "CommandExecError", EValue: err.Error()})
+		log.ErrorWithCommandID(session, "command: start failed: %v", err)
+		return nil
+	}
 	defer removeCommandOutputFilesWithID(session, scriptPath)
 
 	var timedOut bool
@@ -172,7 +177,13 @@ func (c *Controller) runBackgroundCommand(ctx context.Context, cancel context.Ca
 		pipe.Close() // best-effort
 		return fmt.Errorf("resolve cwd: %w", err)
 	}
-	scriptPath := c.useBatchScript(cmd, session, request)
+	scriptPath, err := c.useBatchScript(cmd, session, request)
+	if err != nil {
+		log.ErrorWithCommandID(session, "command: start failed: %v", err)
+		pipe.Close() // best-effort
+		cancel()
+		return fmt.Errorf("failed to start commands: %w", err)
+	}
 
 	cmd.Stdout = pipe
 	cmd.Stderr = pipe
@@ -248,23 +259,21 @@ func newShellCommand(ctx context.Context, code string) *exec.Cmd {
 // file and returns the file's path, or "" for any other command. cmd.exe /C
 // runs only the first line and drops the rest without an error. The file must
 // stay until cmd.exe exits, because cmd.exe reads it line by line.
-func (c *Controller) useBatchScript(cmd *exec.Cmd, session string, request *ExecuteCodeRequest) string {
+func (c *Controller) useBatchScript(cmd *exec.Cmd, session string, request *ExecuteCodeRequest) (string, error) {
 	code := strings.Trim(request.Code, "\r\n")
 	if request.Argv != nil || !strings.Contains(code, "\n") {
-		return ""
+		return "", nil
 	}
 	// cmd.exe decodes batch files with the console code page, and loses its
 	// place in UTF-8 files, so it could run parts of a line.
 	if strings.IndexFunc(code, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
-		cmd.Err = errors.New("a multi-line command must be ASCII on Windows; upload a script and run it, or send one line")
-		return ""
+		return "", errors.New("a multi-line command must be ASCII on Windows; upload a script and run it, or send one line")
 	}
 
 	path := filepath.Join(c.commandOutputDir(), session+".cmd")
 	file, err := openNewCommandOutput(path)
 	if err != nil {
-		cmd.Err = err
-		return ""
+		return "", err
 	}
 	lines := strings.ReplaceAll(code, "\r\n", "\n")
 	_, err = file.WriteString(strings.ReplaceAll(lines, "\n", "\r\n") + "\r\n")
@@ -272,8 +281,9 @@ func (c *Controller) useBatchScript(cmd *exec.Cmd, session string, request *Exec
 		err = closeErr
 	}
 	if err != nil {
-		cmd.Err = fmt.Errorf("write command script %s: %w", path, err)
+		removeCommandOutputFilesWithID(session, path)
+		return "", fmt.Errorf("write command script %s: %w", path, err)
 	}
 	cmd.SysProcAttr.CmdLine = `cmd /Q /S /C ""` + path + `""`
-	return path
+	return path, nil
 }
