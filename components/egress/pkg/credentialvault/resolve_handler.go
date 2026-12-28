@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,9 +34,10 @@ import (
 
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 )
 
 // Addon → egress resolve RPC (OSEP-0025): the addon owns binding evaluation,
@@ -1142,12 +1142,12 @@ func resolveFingerprint(binding Binding, credentialRaw json.RawMessage) [sha256.
 // env: timeout applies to all exchange endpoints, while the ES512 signing key
 // gates TCP (https:// and loopback http://) endpoints only.
 func ResolverConfigFromEnv() (ResolverConfig, error) {
-	config := ResolverConfig{TimeoutConfigured: true}
+	cfg := ResolverConfig{TimeoutConfigured: true}
 	var diags []string
-	if raw := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverTimeout)); raw != "" {
+	if raw := config.EnvGet(constants.EnvCredentialResolverTimeout); raw != "" {
 		seconds, err := strconv.Atoi(raw)
 		if err != nil || seconds < 1 || seconds > 120 {
-			config.TimeoutConfigured = false
+			cfg.TimeoutConfigured = false
 			diags = append(diags, fmt.Sprintf("%s value is not an integer in [1,120]", constants.EnvCredentialResolverTimeout))
 		}
 	}
@@ -1155,12 +1155,12 @@ func ResolverConfigFromEnv() (ResolverConfig, error) {
 	if err != nil {
 		diags = append(diags, err.Error())
 	} else if mgr != nil {
-		config.SigningKeyReady = true
+		cfg.SigningKeyReady = true
 	}
 	if len(diags) > 0 {
-		return config, errors.New(strings.Join(diags, "; "))
+		return cfg, errors.New(strings.Join(diags, "; "))
 	}
-	return config, nil
+	return cfg, nil
 }
 
 // NewSubjectStore creates a per-subject store (fast-sandbox) with the D13

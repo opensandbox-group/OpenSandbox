@@ -85,7 +85,7 @@ func (b *BindView) rawResolve(path string) (string, error) {
 	} else if cleaned == b.Source {
 		cleaned = "."
 	}
-	if strings.HasPrefix(cleaned, "..") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal denied: %s", path)
 	}
 	return filepath.Join(b.Source, cleaned), nil

@@ -18,10 +18,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 	"golang.org/x/sync/singleflight"
@@ -250,11 +250,11 @@ func sameFileSnapshot(a, b os.FileInfo) bool {
 }
 
 func (p *lazyDefaultCredentialProvider) managerForEnv() (*resolverCredentialManager, error) {
-	dir := strings.TrimSpace(os.Getenv(constants.EnvCredentialResolverSigningKeyDir))
+	dir := config.EnvGet(constants.EnvCredentialResolverSigningKeyDir)
 	if dir == "" {
 		return nil, nil
 	}
-	sandboxID := strings.TrimSpace(os.Getenv(constants.EnvSandboxID))
+	sandboxID := config.EnvGet(constants.EnvSandboxID)
 
 	keyPath := filepath.Join(dir, constants.CredentialResolverSigningKeyFile)
 	kidPath := filepath.Join(dir, constants.CredentialResolverSigningKidFile)

@@ -45,7 +45,7 @@ done
 test_pattern="^($(IFS='|'; echo "${tests[*]}"))$"
 sudo env OPENSANDBOX_NFT_TEST=1 \
   "$test_binary" -test.run "$test_pattern" -test.v -test.timeout=5m | tee "$log_file"
-if [[ "$package" == "./pkg/droptelemetry" ]]; then
+if [[ "$package" == "./pkg/observability/droptelemetry" ]]; then
   for test_name in "${tests[@]}"; do
     grep -Fx -- "=== RUN   $test_name" "$log_file"
     awk -v name="$test_name" '

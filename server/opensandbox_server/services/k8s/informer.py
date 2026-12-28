@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 _WATCH_READ_TIMEOUT_BUFFER_SECONDS = 10
 _WATCH_CONNECT_TIMEOUT_SECONDS = 10
 _MAX_BACKOFF_SECONDS = 30.0
+_SHORT_WATCH_SECONDS = 1.0
 # Per-object resourceVersions applied since the last LIST, kept so a write
 # response that arrives after its own WATCH event is recognised as observed.
 _OBSERVED_RESOURCE_VERSIONS_PER_OBJECT = 16
@@ -253,8 +254,9 @@ class WorkloadInformer:
         if tokens is None:
             return
         if deleted:
-            self._pending_writes.pop(name, None)
-            return
+            # A same-name create can return before the old DELETED arrives.
+            # Keep unmatched versions pending until their watch event or a LIST.
+            tokens.pop(_DELETED, None)
         if resource_version:
             tokens.pop(resource_version, None)
         if not tokens:
@@ -293,9 +295,20 @@ class WorkloadInformer:
                     self.watch_timeout_seconds,
                     max(1, math.ceil(remaining_resync_seconds)),
                 )
-                self._run_watch_loop(watch_timeout_seconds)
-                if time.monotonic() - last_full_resync_at >= self.resync_period_seconds:
+                started_at = time.monotonic()
+                saw_event = self._run_watch_loop(watch_timeout_seconds)
+                if self._stop_event.is_set():
+                    break
+
+                now = time.monotonic()
+                until_resync = self.resync_period_seconds - (now - last_full_resync_at)
+                if until_resync <= 0:
                     self._has_synced = False
+                elif self._has_synced and not saw_event and now - started_at < _SHORT_WATCH_SECONDS:
+                    # A proxy can close an empty stream without raising. Avoid a
+                    # reconnect loop without delaying the next scheduled LIST.
+                    backoff = self._wait_before_retry(min(backoff, until_resync))
+                    continue
                 backoff = 1.0
             except ApiException as exc:
                 if exc.status == 410:
@@ -391,13 +404,15 @@ class WorkloadInformer:
                 self._dispatch_event("SYNC", item)
         return True
 
-    def _run_watch_loop(self, timeout_seconds: int) -> None:
+    def _run_watch_loop(self, timeout_seconds: int) -> bool:
+        """Run one watch and report whether it delivered any events."""
+        saw_event = False
         w = watch.Watch()
         with self._lock:
             self._active_watch = w
             if self._stop_event.is_set():
                 self._active_watch = None
-                return
+                return False
         try:
             for event in w.stream(
                 self.list_fn,
@@ -413,6 +428,7 @@ class WorkloadInformer:
                     break
                 if not isinstance(event, dict):
                     raise TypeError("Informer watch returned a non-dict event")
+                saw_event = True
                 self._handle_event(event)
         finally:
             with self._lock:
@@ -423,6 +439,7 @@ class WorkloadInformer:
         # The stream ran to completion, so the API server is still reachable.
         with self._lock:
             self._last_contact_at = time.monotonic()
+        return saw_event
 
     def _handle_event(self, event: Dict[str, Any]) -> None:
         obj = event.get("object")

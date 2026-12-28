@@ -30,21 +30,34 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/internal/scan"
+	"github.com/alibaba/opensandbox/egress/internal/sidecar"
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
-	"github.com/alibaba/opensandbox/egress/pkg/iptables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/iptables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/droptelemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/scandetection"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/scandetection"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
+
+type fakeScanFence struct{}
+
+func (*fakeScanFence) Present(context.Context) (bool, error) { return false, nil }
+func (*fakeScanFence) Ensure(context.Context) error          { return nil }
+
+type fakeScanDNS struct{ active atomic.Bool }
+
+func (d *fakeScanDNS) SetQuarantined(v bool) { d.active.Store(v) }
 
 func TestScanDetectPolicyPeer(t *testing.T) {
 	if target := os.Getenv("OSB_SCAN_READY_URL"); target != "" {
@@ -204,7 +217,7 @@ func TestScanDetectPolicyKernelPrivateNS(t *testing.T) {
 			}
 			parsed, err := policy.ParsePolicy(rules)
 			require.NoError(t, err)
-			mgr := nftables.NewManagerWithOptions(nftables.Options{ControlTraffic: len(constants.ScanControlMarks()) > 0})
+			mgr := nftables.NewManagerWithOptions(nftables.Options{ControlTraffic: len(config.ScanControlMarksFromEnv()) > 0})
 			require.NoError(t, mgr.ApplyStatic(ctx, parsed))
 			if tc.mode == "forward" {
 				require.NoError(t, iptables.SetupForwardRedirect(15001))
@@ -223,22 +236,22 @@ func TestScanDetectPolicyKernelPrivateNS(t *testing.T) {
 			logfile := filepath.Join(dir, strings.ReplaceAll(tc.name, " ", "-")+".log")
 			logger := slogger.MustNew(slogger.Config{Level: "info", OutputPaths: []string{logfile}})
 			log.Logger = logger
-			cfg := scanConfiguration{mode: "detect", detector: scandetection.DefaultConfig(), webhook: "http://notify.invalid:19090"}
-			cfg.detector.CanaryCIDRHits = 1
-			scan, err := newScanRuntime(ctx, cfg, &fakeScanFence{})
+			cfg := scan.Config{Mode: "detect", Detector: scandetection.DefaultConfig(), Webhook: "http://notify.invalid:19090"}
+			cfg.Detector.CanaryCIDRHits = 1
+			scanRt, err := scan.NewRuntime(ctx, cfg, &fakeScanFence{})
 			require.NoError(t, err)
-			require.NoError(t, scan.configureDNS())
+			require.NoError(t, scanRt.ConfigureDNS())
 			attempt, stop := context.WithTimeout(ctx, time.Second)
-			scan.start(attempt, &fakeScanDNS{})
-			scan.observe(droptelemetry.Packet{DstIP: netip.MustParseAddr("169.254.169.254"), DstPort: 443, Proto: "tcp"})
-			<-scan.done
+			scanRt.Start(attempt, &fakeScanDNS{})
+			scanRt.Observe(droptelemetry.Packet{DstIP: netip.MustParseAddr("169.254.169.254"), DstPort: 443, Proto: "tcp"})
+			<-scanRt.Done()
 			stop()
-			scan.close()
+			scanRt.Close()
 			_ = logger.Sync()
 			data, err := os.ReadFile(logfile)
 			require.NoError(t, err)
 			require.Contains(t, string(data), `"opensandbox.event":"egress.scan_detected"`)
-			require.False(t, scan.active.Load())
+			require.False(t, scanRt.Active())
 			_, err = os.Stat(filepath.Join(dir, "delivered"))
 			require.Equal(t, tc.deliver, err == nil)
 			_, err = os.Stat(filepath.Join(dir, "dns"))
@@ -253,10 +266,10 @@ func TestScanDetectPolicyKernelPrivateNS(t *testing.T) {
 		t.Setenv(droptelemetry.EnvMode, "sample")
 		t.Setenv(constants.EnvEgressHTTPAddr, ":18443")
 		t.Setenv("OPENSANDBOX_EGRESS_QUARANTINE_ALLOW_INGRESS_PORTS", "19090")
-		cfg, err := scanConfigFromEnv("", "dns+nft", os.LookupEnv)
+		cfg, err := scan.ConfigFromEnv("", "dns+nft", os.LookupEnv)
 		require.NoError(t, err)
-		cfg.detector.CanaryCIDRHits = 1
-		for _, port := range cfg.ingress {
+		cfg.Detector.CanaryCIDRHits = 1
+		for _, port := range cfg.Ingress {
 			listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 			require.NoError(t, err)
 			defer listener.Close()
@@ -270,13 +283,13 @@ func TestScanDetectPolicyKernelPrivateNS(t *testing.T) {
 				}
 			}()
 		}
-		scan, err := newScanRuntime(ctx, cfg, nil)
+		scanRt, err := scan.NewRuntime(ctx, cfg, nil)
 		require.NoError(t, err)
-		scan.start(ctx, &fakeScanDNS{})
-		defer scan.close()
-		scan.observe(droptelemetry.Packet{DstIP: netip.MustParseAddr("169.254.169.254"), DstPort: 443, Proto: "tcp"})
-		<-scan.done
-		require.True(t, scan.active.Load())
+		scanRt.Start(ctx, &fakeScanDNS{})
+		defer scanRt.Close()
+		scanRt.Observe(droptelemetry.Packet{DstIP: netip.MustParseAddr("169.254.169.254"), DstPort: 443, Proto: "tcp"})
+		<-scanRt.Done()
+		require.True(t, scanRt.Active())
 		check := func() {
 			for _, port := range []int{18443, 19090, 18081} {
 				probe := exec.CommandContext(ctx, "nsenter", "--target", strconv.Itoa(peer.Process.Pid), "--net", os.Args[0], "-test.run=^TestScanDetectPolicyPeer$")
@@ -288,11 +301,9 @@ func TestScanDetectPolicyKernelPrivateNS(t *testing.T) {
 				require.NoError(t, err, "configured ingress %d: %s", port, out)
 			}
 		}
-		apply := func(scan *scanRuntime) *nftables.Manager {
-			applier, err := createNftManager("dns+nft", nil, nil, scan.controlReplyPorts())
+		apply := func(rt *scan.Runtime) *nftables.Manager {
+			manager, err := sidecar.CreateNftManager("dns+nft", nil, nil, rt.ControlReplyPorts())
 			require.NoError(t, err)
-			manager, ok := applier.(*nftables.Manager)
-			require.True(t, ok)
 			allow, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
 			require.NoError(t, err)
 			require.NoError(t, manager.ApplyStatic(ctx, allow))
@@ -300,17 +311,17 @@ func TestScanDetectPolicyKernelPrivateNS(t *testing.T) {
 			require.NoError(t, err)
 			return manager
 		}
-		manager := apply(scan)
+		manager := apply(scanRt)
 		check()
 		require.NoError(t, manager.ApplyStatic(ctx, policy.DefaultDenyPolicy()))
 		check()
-		restored, err := newScanRuntime(ctx, cfg, nil)
+		restored, err := scan.NewRuntime(ctx, cfg, nil)
 		require.NoError(t, err)
 		restoredDNS := &fakeScanDNS{}
-		restored.start(ctx, restoredDNS)
-		defer restored.close()
+		restored.Start(ctx, restoredDNS)
+		defer restored.Close()
 		require.True(t, restoredDNS.active.Load())
-		require.True(t, restored.active.Load())
+		require.True(t, restored.Active())
 		apply(restored)
 		check()
 		denied, cancel := context.WithTimeout(ctx, 150*time.Millisecond)

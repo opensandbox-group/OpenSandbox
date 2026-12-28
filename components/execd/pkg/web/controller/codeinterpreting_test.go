@@ -182,6 +182,45 @@ func TestBuildExecuteCodeRequestRespectsLanguage(t *testing.T) {
 	require.Equal(t, runtime.Language("python"), execReq.Language)
 }
 
+func TestBuildExecuteCodeRequestForwardsCancelOnDisconnect(t *testing.T) {
+	ctrl := &CodeInterpretingController{}
+	req := model.RunCodeRequest{Code: "echo 1", CancelOnDisconnect: true}
+
+	execReq := ctrl.buildExecuteCodeRequest(req)
+
+	require.True(t, execReq.CancelOnDisconnect)
+}
+
+func TestRunCodePassesRequestContext(t *testing.T) {
+	previousRunner := codeRunner
+	previousTimeout := flag.ApiGracefulShutdownTimeout
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	var got context.Context
+	codeRunner = &fakeCodeRunner{
+		execute: func(request *runtime.ExecuteCodeRequest) error {
+			got = request.RequestContext
+			request.Hooks.OnExecuteComplete(time.Millisecond)
+			return nil
+		},
+	}
+	flag.ApiGracefulShutdownTimeout = 0
+	t.Cleanup(func() {
+		codeRunner = previousRunner
+		flag.ApiGracefulShutdownTimeout = previousTimeout
+	})
+
+	body := []byte(`{"code":"print(1)","context":{"id":"ctx-1","language":"python"},"cancel_on_disconnect":true}`)
+	ctx, w := newTestContext(http.MethodPost, "/code/run", body)
+	ctx.Request = ctx.Request.WithContext(reqCtx)
+	NewCodeInterpretingController(ctx).RunCode()
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.NotNil(t, got)
+	cancelReq()
+	require.ErrorIs(t, got.Err(), context.Canceled)
+}
+
 func TestGetContext_NotFoundReturns404(t *testing.T) {
 	ctx, w := newTestContext(http.MethodGet, "/code/contexts/missing", nil)
 	ctx.Params = append(ctx.Params, gin.Param{Key: "contextId", Value: "missing"})
@@ -217,6 +256,22 @@ func TestRunCode_UnknownContextReturns404(t *testing.T) {
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, model.ErrorCodeContextNotFound, resp.Code)
 	require.Equal(t, "context missing not found", resp.Message)
+}
+
+func TestRunCode_UnknownLanguageReturns400(t *testing.T) {
+	previous := codeRunner
+	codeRunner = runtime.NewController("", "")
+	t.Cleanup(func() { codeRunner = previous })
+
+	body := []byte(`{"context":{"language":"cobol"},"code":"1"}`)
+	ctx, w := newTestContext(http.MethodPost, "/code", body)
+	NewCodeInterpretingController(ctx).RunCode()
+
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	var resp model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	require.Equal(t, model.ErrorCodeInvalidRequest, resp.Code)
+	require.Contains(t, resp.Message, "cobol")
 }
 
 func TestGetContext_MissingIDReturns400(t *testing.T) {

@@ -17,7 +17,7 @@ package policy
 import (
 	"strings"
 
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 )
 
 // AllowsEntireHostSelector conservatively proves that every hostname in a

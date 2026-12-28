@@ -20,8 +20,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
-	"github.com/alibaba/opensandbox/egress/pkg/mitmpassthrough"
+	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,7 +29,7 @@ func TestStaticPassthroughCandidates(t *testing.T) {
 	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"},{"action":"allow","target":"example.com"}]}`)
 	for _, pair := range [][2]string{{"code.example.com", "code.example.com"}, {"*.example.com", "code.example.com"}, {"code.example.com", "*.example.com"}, {"*.sub.example.com", "*.example.com"}} {
 		t.Run(pair[0]+"/"+pair[1], func(t *testing.T) {
-			cfg, err := mitmpassthrough.Parse(`["`+pair[0]+`"]`, true)
+			cfg, err := passthrough.Parse(`["`+pair[0]+`"]`, true)
 			require.NoError(t, err)
 			store := NewLiveStore(nil, nil, cfg)
 			req := testCredentialVaultRequest()
@@ -74,7 +74,7 @@ func TestStaticPassthroughCandidates(t *testing.T) {
 }
 
 func TestCredentialTLSSelectorErrorPreservesContextAndCause(t *testing.T) {
-	store := NewLiveStore(nil, nil, mitmpassthrough.Config{})
+	store := NewLiveStore(nil, nil, passthrough.Config{})
 	binding := testCredentialVaultRequest().Bindings[0]
 	binding.Match.Schemes = []string{"https"}
 	binding.Match.Hosts = []string{"invalid..example.com"}
@@ -89,7 +89,7 @@ func TestCredentialTLSSelectorErrorPreservesContextAndCause(t *testing.T) {
 }
 
 func TestStaticPassthroughApexAndEmptyWildcard(t *testing.T) {
-	cfg, err := mitmpassthrough.Parse(`["*.example.com"]`, true)
+	cfg, err := passthrough.Parse(`["*.example.com"]`, true)
 	require.NoError(t, err)
 	store := NewLiveStore(nil, nil, cfg)
 	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
@@ -100,7 +100,7 @@ func TestStaticPassthroughApexAndEmptyWildcard(t *testing.T) {
 }
 
 func TestStaticPassthroughEmptyWildcardLanguage(t *testing.T) {
-	cfg, err := mitmpassthrough.Parse(`["*.example.com"]`, true)
+	cfg, err := passthrough.Parse(`["*.example.com"]`, true)
 	require.NoError(t, err)
 	store := NewLiveStore(nil, nil, cfg)
 	// A 252-byte suffix leaves no room for even a one-character subdomain.

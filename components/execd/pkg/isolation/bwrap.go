@@ -222,7 +222,68 @@ func validateWrapOptions(opts WrapOptions) error {
 			)
 		}
 	}
+	if err := validateExtraWritableOpts(opts.ExtraWritable, opts.Overlays, tmpRoot); err != nil {
+		return err
+	}
 	return validateBinds(opts.Binds)
+}
+
+func validateExtraWritableOpts(extraWritable []string, overlays []OverlaySpec, extraHideRoot string) error {
+	hideRoots := distinctUpperRoots(overlays)
+	if extraHideRoot != "" {
+		hideRoots = append(hideRoots, extraHideRoot)
+	}
+	for _, p := range extraWritable {
+		if p == "" {
+			return errors.New("isolation: extra_writable path is required")
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("isolation: extra_writable %q must be an absolute path", p)
+		}
+		extra := filepath.Clean(p)
+		if extra == "/" {
+			return fmt.Errorf(`isolation: extra_writable "/" would shadow the namespace root`)
+		}
+		for _, upperRoot := range hideRoots {
+			cleanedRoot := filepath.Clean(upperRoot)
+			if extra == cleanedRoot || strings.HasPrefix(extra, cleanedRoot+"/") || pathStrictAncestor(extra, cleanedRoot) {
+				return fmt.Errorf(
+					"isolation: extra_writable %q conflicts with upper-root tmpfs at %s",
+					p,
+					upperRoot,
+				)
+			}
+		}
+		for _, ov := range overlays {
+			ovPath := filepath.Clean(ov.Path)
+			if pathStrictAncestor(extra, ovPath) {
+				return fmt.Errorf(
+					"isolation: extra_writable %q shadows overlay %q",
+					p,
+					ov.Path,
+				)
+			}
+			if extra == ovPath && ov.Mode != WorkspaceRW {
+				return fmt.Errorf(
+					"isolation: extra_writable %q overrides %s overlay %q",
+					p,
+					ov.Mode,
+					ov.Path,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+func pathStrictAncestor(ancestor, descendant string) bool {
+	if ancestor == descendant {
+		return false
+	}
+	if ancestor == "/" {
+		return descendant != "/"
+	}
+	return strings.HasPrefix(descendant, ancestor+"/")
 }
 
 func validateOverlaySpecs(overlays []OverlaySpec, extraHideRoot string) error {

@@ -64,7 +64,13 @@ jobs:
           OPENSANDBOX_TEST_DEBIAN_CA_UPDATER: /usr/sbin/update-ca-certificates
         run: |
           test -x "$OPENSANDBOX_TEST_DEBIAN_CA_UPDATER"
-          go test ./...
+          go test -race ./...
+
+      - name: Run fuzz smoke tests
+        working-directory: components/egress
+        run: |
+          go test -fuzz='^FuzzParse$' -fuzztime=5s ./pkg/policy/hostselector
+          go test -fuzz='^FuzzParsePacket$' -fuzztime=5s ./pkg/observability/droptelemetry
 
       - name: Test privileged regression runners
         working-directory: components/egress
@@ -84,14 +90,14 @@ jobs:
       - name: Run privileged private CA mount regression
         working-directory: components/egress
         run: |
-          bash scripts/ci-privileged-go-test.sh ./pkg/mitmproxy \
+          bash scripts/ci-privileged-go-test.sh ./pkg/mitm/mitmproxy \
             TestPrivateCACertDirectoryBindMountRejected
 
       - name: Run privileged atomic policy owner regressions
         working-directory: components/egress
         shell: bash
         run: |
-          bash scripts/ci-privileged-go-test.sh . \
+          bash scripts/ci-privileged-go-test.sh ./internal/sidecar \
             TestRevisionAtomicPolicyDirectoryBindMount \
             TestRevisionAtomicPolicySingleFileBindMountRejected
 
@@ -100,8 +106,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y nftables iproute2 util-linux
-          bash scripts/ci-nft-go-test.sh ./pkg/nftables \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables \
             TestDynamicElementRenewal \
+            TestNftDynamicNetlinkLeases \
             TestNftDomainAnswerDoesNotShortenSharedLease \
             TestNftPolicyReplacementKeepsOnlySurvivingDomainLeases \
             TestNftSharedIPTeardownCountsOnlyDroppedLeases \
@@ -114,23 +121,26 @@ jobs:
             TestNftRealMissingTableFallback \
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
-            TestNftOrdinaryPortDenyPreservesLiveDNSStream
-          bash scripts/ci-nft-go-test.sh ./pkg/fastsandboxnft \
+            TestNftOrdinaryPortDenyPreservesLiveDNSStream \
+            TestNftPreInboundReplySurvivesColdStartDeny
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \
             TestSubjectQuarantineKernelPrivateNS
-          bash scripts/ci-nft-go-test.sh ./pkg/iptables \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/iptables \
             TestGatewayDNSRedirectKernelPrivateNS
-          bash scripts/ci-nft-go-test.sh . \
-            TestRevisionNftEffectsRealFileAndKernel \
+          bash scripts/ci-nft-go-test.sh ./internal/sidecar \
+            TestRevisionNftEffectsRealFileAndKernel
+          bash scripts/ci-nft-go-test.sh ./internal/fastsandbox \
             TestTransitionRealNftChangedIPKernelRules
+          bash scripts/ci-nft-go-test.sh ./internal/forward TestForwardGatewayDialKernelPrivateNS
 
       - name: Run privileged drop telemetry regressions
         working-directory: components/egress
         run: |
           # Built-in support also works when modprobe is unavailable.
           sudo modprobe nfnetlink_log || true
-          bash scripts/ci-nft-go-test.sh ./pkg/droptelemetry \
+          bash scripts/ci-nft-go-test.sh ./pkg/observability/droptelemetry \
             TestDropTelemetryKernel \
             TestDropTelemetryRulesetKernel \
             TestDropTelemetrySidecarDataPlaneKernel \
@@ -143,14 +153,14 @@ jobs:
       - name: Run privileged scan containment regressions
         working-directory: components/egress
         run: |
-          bash scripts/ci-nft-go-test.sh ./pkg/containment \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/containment \
             TestContainmentKernelPrivateNS \
             TestContainmentIPv6KernelPrivateNS
 
       - name: Run privileged quarantine packet regressions
         working-directory: components/egress
         run: |
-          bash scripts/ci-nft-go-test.sh ./pkg/quarantine \
+          bash scripts/ci-nft-go-test.sh ./pkg/firewall/quarantine \
             TestQuarantineFenceKernelTraffic \
             TestQuarantineFenceKernelFaults
 
@@ -196,6 +206,24 @@ jobs:
           python -m venv "$RUNNER_TEMP/h2-runtime-venv"
           "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m pip install \
             -r components/egress/requirements-mitmproxy.txt
+
+      - name: Run full mitmscripts unit and runtime suite on Python 3.11
+        # Mirrors the Debian Bookworm egress image runtime (Python 3.11) rather
+        # than only running the H2 subset above 3.10.
+        run: |
+          "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m unittest discover -v \
+            -s components/egress/tests -p "test_*.py"
+
+      - name: Run deterministic SSE truncation controls
+        # Verify mitmproxy does not truncate clean-FIN or plain-TCP SSE streams.
+        run: |
+          chmod +x components/egress/tests/mitm-sse-truncation/run.sh
+          MITMDUMP="$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump" \
+          PYTHON="$RUNNER_TEMP/h2-runtime-venv/bin/python" \
+            components/egress/tests/mitm-sse-truncation/run.sh --plain --iterations 2
+          MITMDUMP="$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump" \
+          PYTHON="$RUNNER_TEMP/h2-runtime-venv/bin/python" \
+            components/egress/tests/mitm-sse-truncation/run.sh --read-request --iterations 2
 
       - name: Run pinned H2 lifecycle and watchdog regressions
         run: |
@@ -323,7 +351,7 @@ jobs:
       - name: Run production CA trust recovery regressions
         working-directory: components/egress
         run: |
-          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitmproxy
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/mitmproxy-ca.test" ./pkg/mitm/mitmproxy
           docker run --rm --network none --user 65534:65534 \
             -v "$RUNNER_TEMP/mitmproxy-ca.test:/ca-tests:ro" \
             -e OPENSANDBOX_TEST_DEBIAN_CA_UPDATER=/usr/sbin/update-ca-certificates \
@@ -434,6 +462,12 @@ jobs:
         run: |
           chmod +x tests/smoke-dns-upstream-blackhole.sh
           ./tests/smoke-dns-upstream-blackhole.sh
+
+      - name: Run blocked webhook smoke test
+        working-directory: components/egress
+        run: |
+          chmod +x tests/smoke-webhook.sh
+          ./tests/smoke-webhook.sh
 
       - name: Upload blackhole smoke egress log
         if: failure()

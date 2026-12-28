@@ -53,86 +53,8 @@ export interface paths {
                 500: components["responses"]["InternalServerError"];
             };
         };
-        /**
-         * Replace egress policy (idempotent alias)
-         * @description Idempotent alias of `POST /policy`. Replaces the currently enforced
-         *     egress policy in full, or resets to default deny-all when the request
-         *     body is empty.
-         */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": components["schemas"]["NetworkPolicy"];
-                };
-            };
-            responses: {
-                /** @description Policy replaced successfully. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["PolicyStatusResponse"];
-                    };
-                };
-                400: components["responses"]["BadRequest"];
-                401: components["responses"]["Unauthorized"];
-                409: components["responses"]["Conflict"];
-                413: components["responses"]["PayloadTooLarge"];
-                500: components["responses"]["InternalServerError"];
-                503: components["responses"]["ServiceUnavailable"];
-            };
-        };
-        /**
-         * Replace egress policy
-         * @description Replace the currently enforced egress policy in full.
-         *
-         *     - Sending an empty request body resets the policy to default deny-all
-         *       (`defaultAction: deny` with an empty `egress` rule list).
-         *     - Any `dropEstablished` query parameter is ignored by `POST /policy`
-         *       and `PUT /policy`.
-         */
-        post: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: {
-                content: {
-                    "application/json": components["schemas"]["NetworkPolicy"];
-                };
-            };
-            responses: {
-                /**
-                 * @description Policy replaced successfully. With the internal experimental revision
-                 *     runtime enabled, success follows optional policy-file persistence,
-                 *     nft application, exact receiver confirmation and local policy
-                 *     publication.
-                 */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["PolicyStatusResponse"];
-                    };
-                };
-                400: components["responses"]["BadRequest"];
-                401: components["responses"]["Unauthorized"];
-                409: components["responses"]["Conflict"];
-                413: components["responses"]["PayloadTooLarge"];
-                500: components["responses"]["InternalServerError"];
-                503: components["responses"]["ServiceUnavailable"];
-            };
-        };
+        put?: never;
+        post?: never;
         /**
          * Delete egress rules
          * @description Remove specific egress rules from the currently enforced policy by target.
@@ -157,8 +79,7 @@ export interface paths {
                      *     The teardown rules stay installed across later policy applies until
                      *     the destination is allowed again or the kernel's established-flow
                      *     conntrack timeout (`nf_conntrack_tcp_timeout_established`, 5 days by
-                     *     default) has passed since the change. `POST /policy` ignores this
-                     *     parameter.
+                     *     default) has passed since the change.
                      *
                      *     Unsupported configurations return `501 Not Implemented` without
                      *     changing the policy: `dns`-only enforcement (no nftables chain), the
@@ -225,8 +146,7 @@ export interface paths {
                      *     The teardown rules stay installed across later policy applies until
                      *     the destination is allowed again or the kernel's established-flow
                      *     conntrack timeout (`nf_conntrack_tcp_timeout_established`, 5 days by
-                     *     default) has passed since the change. `POST /policy` ignores this
-                     *     parameter.
+                     *     default) has passed since the change.
                      *
                      *     Unsupported configurations return `501 Not Implemented` without
                      *     changing the policy: `dns`-only enforcement (no nftables chain), the

@@ -37,12 +37,15 @@ class CreateSnapshotRequest:
 
             - `full` (default): the most complete capture the runtime
               supports. On the fast-sandbox backend that includes memory and
-              process state, and restoring resumes the sandbox in place;
+              process state, and restoring resumes the sandbox in place
+              (rejected with 409 when the sandbox has attached `volumes`);
               Docker and Kubernetes snapshots capture the filesystem only and
               do not restore running processes.
             - `rootfsOnly`: only the writable filesystem; restoring boots a
               fresh sandbox from the disk. Running processes and in-memory
-              state are discarded, and the entrypoint re-runs on restore.
+              state are discarded, and the entrypoint re-runs on restore
+              (external mounted `volumes` are excluded from the rootfs capture
+              and follow their own lifecycle).
               Supported only on the fast-sandbox backend, for sandboxes on
               either artifact path (native S3 templates and OCI/OverlayBD
               templates); Docker and Kubernetes reject the mode before any

@@ -230,7 +230,7 @@ func defaultServerDomain(prof *profile.BenchmarkProfile) string {
 	if ns == "" {
 		ns = "opensandbox-system"
 	}
-	return fmt.Sprintf("opensandbox-server.%s.svc:80", ns)
+	return fmt.Sprintf("opensandbox-server.%s.svc.cluster.local:80", ns)
 }
 
 func splitCSV(v string) []string {

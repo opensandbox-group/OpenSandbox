@@ -272,6 +272,15 @@ class TestPVC:
         backend = PVC(claim_name="my-pvc")
         assert backend.claim_name == "my-pvc"
 
+    @pytest.mark.parametrize("name", ["my.models", "model.v2-cache", "a." + "b" * 251])
+    def test_dns_subdomain_claim_name(self, name):
+        assert PVC.model_validate({"claimName": name}).claim_name == name
+
+    @pytest.mark.parametrize("name", [".models", "my..models", "models.", "bad-.models", "my.Models", "my_models"])
+    def test_rejects_malformed_subdomain_claim_name(self, name):
+        with pytest.raises(ValidationError):
+            PVC.model_validate({"claimName": name})
+
     def test_claim_name_alias(self):
         data = {"claimName": "my-pvc"}
         backend = PVC.model_validate(data)

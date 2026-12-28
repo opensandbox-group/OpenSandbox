@@ -541,13 +541,14 @@ def test_k8s_error_helpers_informer_windows_env_and_agent_sandbox() -> None:
     informer.track_write({"metadata": {"name": "sbx-1", "resourceVersion": "10"}})
     assert informer.list_if_synced() is None
 
-    # A DELETED watch event with a newer RV clears all pending writes for sbx-1
-    informer._handle_event(
-        {
-            "type": "DELETED",
-            "object": {"metadata": {"name": "sbx-1", "resourceVersion": "11"}},
-        }
-    )
+    # The write stays pending until its own watch event, which comes before the DELETED one
+    for event_type, version in (("MODIFIED", "10"), ("DELETED", "11")):
+        informer._handle_event(
+            {
+                "type": event_type,
+                "object": {"metadata": {"name": "sbx-1", "resourceVersion": version}},
+            }
+        )
     assert informer.list_if_synced() == []
 
     win_env = build_windows_profile_env({"FOO": "bar", "UNSET": None}, {})
@@ -763,14 +764,14 @@ def test_template_id_allows_credential_proxy_extra_forbid_and_create_location_he
     assert req.template_id == "tpl-00000000-0000-0000-0000-000000000001"
     assert req.credential_proxy == CredentialProxyConfig(enabled=True)
 
-    with pytest.raises(ValidationError, match="secureAccess"):
-        CreateSandboxRequest.model_validate(
-            {
-                "templateId": "tpl-00000000-0000-0000-0000-000000000001",
-                "timeout": 300,
-                "secureAccess": True,
-            }
-        )
+    secure_req = CreateSandboxRequest.model_validate(
+        {
+            "templateId": "tpl-00000000-0000-0000-0000-000000000001",
+            "timeout": 300,
+            "secureAccess": True,
+        }
+    )
+    assert secure_req.secure_access is True
 
     for model_cls, bad_payload in (
         (FsbTemplateReadiness, {"probe": "tcp://127.0.0.1:44772", "unexpected": 1}),
@@ -870,10 +871,10 @@ def test_internal_proxy_normalizes_sidecar_text_errors_to_json_except_501(
         server_main.app.state.http_client = make_client(
             400, "text/plain; charset=utf-8", b"invalid policy rule\n"
         )
-        r400 = client.put(
+        r400 = client.patch(
             "/v1/sandboxes/sbx-1/networkpolicy",
             headers=headers,
-            json={"defaultAction": "deny", "egress": []},
+            json=[{"action": "deny", "target": "example.com"}],
         )
         assert r400.status_code == 400
         assert r400.headers["content-type"].startswith("application/json")
@@ -886,10 +887,10 @@ def test_internal_proxy_normalizes_sidecar_text_errors_to_json_except_501(
         server_main.app.state.http_client = make_client(
             501, "text/plain; charset=utf-8", b"conntrack flush unsupported"
         )
-        r501 = client.put(
+        r501 = client.patch(
             "/v1/sandboxes/sbx-1/networkpolicy?dropEstablished=true",
             headers=headers,
-            json={"defaultAction": "deny", "egress": []},
+            json=[{"action": "deny", "target": "example.com"}],
         )
         assert r501.status_code == 501
         assert r501.headers["content-type"].startswith("text/plain")

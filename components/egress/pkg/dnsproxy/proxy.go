@@ -29,20 +29,21 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/events"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/events"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 	slogger "github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/internal/safego"
 )
 
 const (
-	defaultListenAddr      = "127.0.0.1:15353"
-	sandboxHostLocalDomain = "sandbox.host.local"
-	envHostIP              = "HOST_IP"
+	defaultListenAddr      = constants.DefaultDNSProxyListenAddr
+	sandboxHostLocalDomain = constants.SandboxHostLocalDomain
+	envHostIP              = constants.EnvHostIP
 	sandboxHostLocalTTL    = 300
 )
 
@@ -134,7 +135,7 @@ func (p *Proxy) refreshEffectivePolicy() {
 }
 
 func upstreamExchangeTimeoutFromEnv() time.Duration {
-	s := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstreamTimeout))
+	s := config.EnvGet(constants.EnvDNSUpstreamTimeout)
 	if s == "" {
 		return time.Duration(constants.DefaultDNSUpstreamTimeoutSec) * time.Second
 	}
@@ -272,7 +273,7 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 	// infra name stays resolvable even under a deny-all policy; reachability
 	// remains gated by the uid-scoped nft rule, not by DNS secrecy.
 	if cb := p.infraCallback(host); cb != nil {
-		p.forwardAndReply(w, r, domain, host, false, func(domain string, ips []nftables.ResolvedIP) error {
+		p.forwardAndReply(w, r, domain, host, false, false, func(domain string, ips []nftables.ResolvedIP) error {
 			cb(domain, ips)
 			return nil
 		})
@@ -318,14 +319,15 @@ func (p *Proxy) serveDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	p.forwardAndReply(w, r, domain, host, policyToEval != nil, notifyResolved)
+	clampClientTTL := policyToEval != nil && policyToEval.DefaultAction == policy.ActionDeny && notifyResolved != nil
+	p.forwardAndReply(w, r, domain, host, policyToEval != nil, clampClientTTL, notifyResolved)
 }
 
 // forwardAndReply resolves r (locally for sandbox.host.local, otherwise upstream)
 // and answers w; a successful answer feeds notify (infra callback or the policy's
 // resolved-IP callback) before the reply is written. Failed policy installation
 // returns SERVFAIL without addresses.
-func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated bool, notify func(string, []nftables.ResolvedIP) error) {
+func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host string, policyEvaluated, clampClientTTL bool, notify func(string, []nftables.ResolvedIP) error) {
 	// The root's policy key is empty, but its name in a log record is ".".
 	logHost := cmp.Or(host, domain)
 	var resp *dns.Msg
@@ -363,11 +365,30 @@ func (p *Proxy) forwardAndReply(w dns.ResponseWriter, r *dns.Msg, domain, host s
 	if upstreamNetwork(w) == "udp" && r.IsEdns0() == nil {
 		fitClassicUDPReply(resp)
 	}
+	if clampClientTTL {
+		clampAnswerTTL(resp, nftables.MaxClientDNSTTLSec)
+	}
 	p.writeReply(w, r, resp, telemetry.DNSReplyStageAnswer)
 }
 
+// clampAnswerTTL caps client-visible A/AAAA/CNAME TTLs so workloads re-query
+// before idle DNS leases stop background revalidation (issue #4062).
+func clampAnswerTTL(resp *dns.Msg, maxTTL uint32) {
+	if resp == nil || resp.Rcode != dns.RcodeSuccess || maxTTL == 0 {
+		return
+	}
+	for _, rr := range resp.Answer {
+		switch rr.(type) {
+		case *dns.A, *dns.AAAA, *dns.CNAME:
+			if hdr := rr.Header(); hdr != nil && hdr.Ttl > maxTTL {
+				hdr.Ttl = maxTTL
+			}
+		}
+	}
+}
+
 func resolveSandboxHostLocalIP() (netip.Addr, bool) {
-	raw := strings.TrimSpace(os.Getenv(envHostIP))
+	raw := config.EnvGet(envHostIP)
 	if raw == "" {
 		return netip.Addr{}, false
 	}
@@ -873,7 +894,7 @@ func DiscoverUpstreams() ([]string, error) {
 
 // DiscoverUpstreamsFrom is env OPENSANDBOX_EGRESS_DNS_UPSTREAM if set, else resolvPath (with caps/fallbacks).
 func DiscoverUpstreamsFrom(resolvPath string) ([]string, error) {
-	raw := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstream))
+	raw := config.EnvGet(constants.EnvDNSUpstream)
 	if raw != "" {
 		return parseEnvDNSUpstreams(raw)
 	}

@@ -22,7 +22,7 @@ import {
   SandboxReadyTimeoutException,
 } from "./core/exceptions.js";
 import { subscribeAbort } from "./internal/abort.js";
-import { ReadinessBudget } from "./internal/readiness.js";
+import { isReadinessAuthError, ReadinessBudget } from "./internal/readiness.js";
 import { PoolTracer, POOL_WARMUP_SPANS } from "./internal/poolTracing.js";
 import { InMemoryPoolStateStore } from "./poolStore.js";
 import {
@@ -474,6 +474,8 @@ export class SandboxPool {
             error: cause,
           });
           await this.ensureAcquireStillRunning(generation);
+          // The taken idle needs cleanup to avoid a leak, but another idle cannot fix rejected credentials.
+          if (isReadinessAuthError(cause)) throw cause;
           const namespaceConfirmed = await this.ensurePoolNamespaceActiveForAcquire(policy);
           if (!namespaceConfirmed || !policyRetries(policy)) break;
           continue;

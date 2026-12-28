@@ -450,6 +450,67 @@ func TestValidateBindMountStack(t *testing.T) {
 			overlays: []IsolatedOverlayOptions{{Path: "/workspace"}},
 			binds:    []BindMountSpec{{source: "/a", dest: "/mnt/data"}},
 		},
+		{
+			name:        "extra_writable equal to ro overlay rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "ro"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "(mode ro)",
+		},
+		{
+			name:        "extra_writable equal to overlay-mode mount rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "overlay"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "(mode overlay)",
+		},
+		{
+			name:        "extra_writable equal to default-mode overlay rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "(mode overlay)",
+		},
+		{
+			name:     "extra_writable equal to rw overlay allowed",
+			overlays: []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:    []string{"/workspace"},
+		},
+		{
+			name:     "extra_writable inside rw overlay allowed",
+			overlays: []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:    []string{"/workspace/cache"},
+		},
+		{
+			name:     "extra_writable inside root overlay allowed",
+			overlays: []IsolatedOverlayOptions{{Path: "/", Mode: "overlay"}},
+			extra:    []string{"/data"},
+		},
+		{
+			name:        "extra_writable ancestor of overlay rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace/secrets", Mode: "ro"}},
+			extra:       []string{"/workspace"},
+			wantFailure: "shadows overlay mount",
+		},
+		{
+			name:        "extra_writable at root rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:       []string{"/"},
+			wantFailure: "shadow the namespace root",
+		},
+		{
+			name:        "extra_writable under /run rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/workspace", Mode: "rw"}},
+			extra:       []string{"/run/secrets"},
+			wantFailure: "trusted base mount",
+		},
+		{
+			name:        "overlay under /run rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/run/work", Mode: "overlay"}},
+			wantFailure: "trusted base mount",
+		},
+		{
+			name:        "overlay at /dev rejected",
+			overlays:    []IsolatedOverlayOptions{{Path: "/dev", Mode: "rw"}},
+			wantFailure: "trusted base mount",
+		},
 	}
 
 	for _, tc := range cases {
@@ -630,4 +691,192 @@ func TestNewMergedView_TmpMountRootRemovalRejected(t *testing.T) {
 	if err := view.Remove("/tmp/f.txt"); err != nil {
 		t.Fatalf("child removal = %v, want nil", err)
 	}
+}
+
+func TestCreateIsolatedSession_ExtraWritableOverlayOverlapRejected(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsDir := filepath.Join(base, "ws")
+	nestedDir := filepath.Join(wsDir, "secrets")
+	for _, dir := range []string{wsDir, nestedDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runner := newTestRunner(t)
+	runner.allowedWritable = []string{base}
+
+	for _, mode := range []string{"", "ro", "overlay"} {
+		t.Run("equal_"+mode, func(t *testing.T) {
+			_, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+				Profile:       string(isolation.ProfileBalanced),
+				Overlays:      []IsolatedOverlayOptions{{Path: wsDir, Mode: mode}},
+				ExtraWritable: []string{wsDir},
+			})
+			if err == nil || !strings.Contains(err.Error(), "not allowed") {
+				t.Fatalf("CreateIsolatedSession error = %v, want not allowed", err)
+			}
+		})
+	}
+
+	t.Run("ancestor_shadows_nested_ro", func(t *testing.T) {
+		_, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+			Profile: string(isolation.ProfileBalanced),
+			Overlays: []IsolatedOverlayOptions{
+				{Path: wsDir, Mode: "rw"},
+				{Path: nestedDir, Mode: "ro"},
+			},
+			ExtraWritable: []string{wsDir},
+		})
+		if err == nil || !strings.Contains(err.Error(), "shadows overlay mount") {
+			t.Fatalf("CreateIsolatedSession error = %v, want shadows overlay mount", err)
+		}
+	})
+
+	t.Run("root_strict_ancestor_of_workspace", func(t *testing.T) {
+		if !pathIsStrictAncestor("/", "/workspace") {
+			t.Fatal(`pathIsStrictAncestor("/", "/workspace") = false, want true`)
+		}
+		if pathIsStrictAncestor("/", "/") {
+			t.Fatal(`pathIsStrictAncestor("/", "/") = true, want false`)
+		}
+	})
+}
+
+func TestCreateIsolatedSession_ExtraWritableUpperRootConflictRejected(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperRoot := filepath.Join(base, "isolation")
+	upperSub := filepath.Join(upperRoot, "sub")
+	sibling := filepath.Join(base, "isolation-other")
+	wsDir := filepath.Join(wsRoot, "ws")
+	for _, dir := range []string{upperSub, sibling, wsDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctrl := NewController("", "")
+	runner, err := NewIsolatedRunner(ctrl, newStubIsolator(), isolation.Config{
+		UpperRoot:       upperRoot,
+		UpperMaxBytes:   8 << 30,
+		AllowedWritable: []string{base},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(runner.StopGC)
+
+	persist := true
+	for _, tc := range []struct {
+		name    string
+		profile string
+		ov      IsolatedOverlayOptions
+		extra   string
+	}{
+		{
+			name:    "ancestor_of_upper_root_with_persistent_overlay",
+			profile: string(isolation.ProfileBalanced),
+			ov:      IsolatedOverlayOptions{Path: wsDir, Mode: "overlay", Persist: &persist},
+			extra:   base,
+		},
+		{
+			name:    "equal_to_upper_root_with_persistent_overlay",
+			profile: string(isolation.ProfileBalanced),
+			ov:      IsolatedOverlayOptions{Path: wsDir, Mode: "overlay", Persist: &persist},
+			extra:   upperRoot,
+		},
+		{
+			name:    "child_of_upper_root_with_persistent_overlay",
+			profile: string(isolation.ProfileBalanced),
+			ov:      IsolatedOverlayOptions{Path: wsDir, Mode: "overlay", Persist: &persist},
+			extra:   upperSub,
+		},
+		{
+			name:    "ancestor_of_upper_root_with_strict_hosted_tmp",
+			profile: string(isolation.ProfileStrict),
+			ov:      IsolatedOverlayOptions{Path: wsDir, Mode: "ro"},
+			extra:   base,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before, err := os.ReadDir(upperRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = runner.CreateIsolatedSession(&IsolatedSessionOptions{
+				Profile:       tc.profile,
+				Overlays:      []IsolatedOverlayOptions{tc.ov},
+				ExtraWritable: []string{tc.extra},
+			})
+			if err == nil || !strings.Contains(err.Error(), "conflicts with upper-root tmpfs") || !strings.Contains(err.Error(), "not allowed") {
+				t.Fatalf("CreateIsolatedSession error = %v, want upper-root conflict not allowed", err)
+			}
+			after, err := os.ReadDir(upperRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(after) != len(before) {
+				t.Fatalf("upperRoot entries changed from %d to %d after rejected create", len(before), len(after))
+			}
+		})
+	}
+
+	t.Run("symlinked_upper_root_conflict_rejected", func(t *testing.T) {
+		linkDir := filepath.Join(wsRoot, "data-link")
+		if err := os.Symlink(base, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		symlinkRunner, err := NewIsolatedRunner(NewController("", ""), newStubIsolator(), isolation.Config{
+			UpperRoot:       filepath.Join(linkDir, "isolation"),
+			UpperMaxBytes:   8 << 30,
+			AllowedWritable: []string{base},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(symlinkRunner.StopGC)
+
+		_, err = symlinkRunner.CreateIsolatedSession(&IsolatedSessionOptions{
+			Profile:       string(isolation.ProfileBalanced),
+			Overlays:      []IsolatedOverlayOptions{{Path: wsDir, Mode: "overlay", Persist: &persist}},
+			ExtraWritable: []string{base},
+		})
+		if err == nil || !strings.Contains(err.Error(), "conflicts with upper-root tmpfs") || !strings.Contains(err.Error(), "not allowed") {
+			t.Fatalf("CreateIsolatedSession error = %v, want upper-root conflict not allowed", err)
+		}
+	})
+
+	t.Run("sibling_prefix_allowed_with_persistent_overlay", func(t *testing.T) {
+		id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+			Profile:       string(isolation.ProfileBalanced),
+			Overlays:      []IsolatedOverlayOptions{{Path: wsDir, Mode: "overlay", Persist: &persist}},
+			ExtraWritable: []string{sibling},
+		})
+		if err != nil {
+			t.Fatalf("CreateIsolatedSession error = %v, want nil", err)
+		}
+		_ = runner.DeleteIsolatedSession(id)
+	})
+
+	t.Run("no_upper_allocation_session_allowed", func(t *testing.T) {
+		id, err := runner.CreateIsolatedSession(&IsolatedSessionOptions{
+			Profile:       string(isolation.ProfileBalanced),
+			Overlays:      []IsolatedOverlayOptions{{Path: wsDir, Mode: "ro"}},
+			ExtraWritable: []string{base},
+		})
+		if err != nil {
+			t.Fatalf("CreateIsolatedSession error = %v, want nil", err)
+		}
+		_ = runner.DeleteIsolatedSession(id)
+	})
 }
