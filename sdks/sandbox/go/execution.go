@@ -84,6 +84,10 @@ type Execution struct {
 	// Results contains execution results (for code interpreter).
 	Results []ExecutionResult
 
+	// ExecutionCount is the kernel's cell execution number in the session (for
+	// code interpreter). Nil for commands and when the server reports no count.
+	ExecutionCount *int
+
 	// Error is set if the execution failed.
 	Error *ExecutionError
 
@@ -149,6 +153,9 @@ type sseEvent struct {
 	ExitCode      *int   `json:"exit_code,omitempty"`
 	ExecutionTime int64  `json:"execution_time,omitempty"`
 
+	// Cell number carried by execution_count events.
+	ExecutionCount *int `json:"execution_count,omitempty"`
+
 	// Nested error object (spec: {"type":"error","error":{...}})
 	Error *sseErrorPayload `json:"error,omitempty"`
 	// Nested results object (spec: {"type":"result","results":{"text/plain":"..."}}).
@@ -170,7 +177,8 @@ func decodeResults(raw map[string]json.RawMessage) map[string]string {
 	results := make(map[string]string, len(raw)+1)
 	for key, value := range raw {
 		var text string
-		if err := json.Unmarshal(value, &text); err != nil {
+		// Unmarshaling JSON null into a string succeeds without assigning to it.
+		if string(value) == "null" || json.Unmarshal(value, &text) != nil {
 			text = string(value)
 		}
 		results[key] = text
@@ -277,6 +285,11 @@ func processStreamEvent(exec *Execution, event StreamEvent, handlers *ExecutionH
 		}
 		if handlers != nil && handlers.OnError != nil {
 			return handlers.OnError(execErr)
+		}
+
+	case "execution_count":
+		if ev.ExecutionCount != nil {
+			exec.ExecutionCount = ev.ExecutionCount
 		}
 
 	case "execution_complete":

@@ -569,4 +569,22 @@ public class ModelsTests
         pagination.TotalPages.Should().Be(10);
         pagination.HasNextPage.Should().BeTrue();
     }
+
+    [Fact]
+    public void RunCommandRequest_OmitsDefaultCancelOnDisconnectAndSerializesOptIn()
+    {
+        var omitted = JsonSerializer.Serialize(new RunCommandRequest
+        {
+            Command = "echo hi",
+            CancelOnDisconnect = false
+        });
+        omitted.Should().NotContain("cancel_on_disconnect");
+
+        var optedIn = JsonSerializer.Serialize(new RunCommandRequest
+        {
+            Command = "echo hi",
+            CancelOnDisconnect = true
+        });
+        optedIn.Should().Contain("\"cancel_on_disconnect\":true");
+    }
 }

@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/alibaba/opensandbox/internal/safego"
@@ -166,6 +167,16 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 	}
 	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now); err != nil {
 		return err
+	}
+	// Never let a domain's dnsUntil outrun the installed kernel lease when
+	// addResolvedDeadlinesLocked skips a sub-leaseExtendMinDelta extension.
+	for addr := range deadlines {
+		if installed := m.tracker.dynamicIPs[addr]; !installed.IsZero() {
+			if lease := entry.addresses[addr]; lease.dnsUntil.After(installed) {
+				lease.dnsUntil = installed
+				entry.addresses[addr] = lease
+			}
+		}
 	}
 	if victim != "" {
 		m.recordRetiredDomainLocked(victim, m.domains[victim])
@@ -449,6 +460,9 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 	}
 	for addr, lease := range entry.addresses {
 		if expiry, stillObserved := confirmed[addr]; stillObserved {
+			if installed := m.tracker.dynamicIPs[addr]; !installed.IsZero() && expiry.After(installed) {
+				expiry = installed
+			}
 			if expiry.After(lease.dnsUntil) {
 				lease.dnsUntil = expiry
 			}
@@ -471,8 +485,8 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 }
 
 const (
-	dynAllowV4Set  = "dyn_allow_v4"
-	dynAllowV6Set  = "dyn_allow_v6"
+	dynAllowV4Set  = constants.NftSetDynamicAllowV4
+	dynAllowV6Set  = constants.NftSetDynamicAllowV6
 	dynSetTimeoutS = 360
 	// nftTTLSlackSec is added to the DNS TTL before clamping, so allow entries
 	// slightly outlive the resolver cache and reduce races with short TTLs.

@@ -1274,9 +1274,8 @@ func TestFastSandboxSubjectSnapshotFlagDifferential(t *testing.T) {
 	require.NotContains(t, string(raw), "subjectLifecycle")
 }
 
-func TestFastSandboxSubjectSnapshotRegisterFailureDropsInstall(t *testing.T) {
-	s, _, _ := fastSandboxTestServer(t)
-	o := subjectTestOwner(t)
+func launchSingleSlotSubjectAddon(t *testing.T, o *fastSandboxSubjectLaunchOwner) (*mitmproxy.Running, *mitmproxy.SubjectRevisionIPCConfig) {
+	t.Helper()
 	launch, configs := subjectAddonLauncher(t, o)
 	child, err := o.launch(context.Background(), mitmproxy.Config{}, func(cfg mitmproxy.Config) (*mitmproxy.Running, error) {
 		h := *cfg.SubjectRevisionIPC
@@ -1285,9 +1284,18 @@ func TestFastSandboxSubjectSnapshotRegisterFailureDropsInstall(t *testing.T) {
 		return launch(cfg)
 	})
 	require.NoError(t, err)
+	h := (*configs)[0].SubjectRevisionIPC
+	// Replay must see the same capacity as the child we launched.
+	o.sessions[child].handoff.MaxSubjects = h.MaxSubjects
+	return child, h
+}
+
+func TestFastSandboxSubjectSnapshotRegisterFailureDropsInstall(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	o := subjectTestOwner(t)
+	child, h := launchSingleSlotSubjectAddon(t, o)
 	o.attach(s, child)
 	t.Cleanup(o.stopDrain)
-	h := (*configs)[0].SubjectRevisionIPC
 	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 	waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
 	require.Equal(t, 200, doAction(t, s, bindBody(t, "overflow", "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
@@ -1567,17 +1575,9 @@ func TestFastSandboxSubjectSnapshotRegisterCapacityRecovery(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			s, _, _ := fastSandboxTestServer(t)
 			o := subjectTestOwner(t)
-			launch, configs := subjectAddonLauncher(t, o)
-			child, err := o.launch(context.Background(), mitmproxy.Config{}, func(cfg mitmproxy.Config) (*mitmproxy.Running, error) {
-				h := *cfg.SubjectRevisionIPC
-				h.MaxSubjects = 1
-				cfg.SubjectRevisionIPC = &h
-				return launch(cfg)
-			})
-			require.NoError(t, err)
+			child, h := launchSingleSlotSubjectAddon(t, o)
 			o.attach(s, child)
 			t.Cleanup(o.stopDrain)
-			h := (*configs)[0].SubjectRevisionIPC
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
 			waitSubjectInstalled(t, h, lifecycleTarget(t, testUID, testFenceR, testFenceA), latestSubjectSnapshot(t, s, testUID))
 			require.Equal(t, 200, doAction(t, s, bindBody(t, "overflow", "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
@@ -1607,6 +1607,116 @@ func TestFastSandboxSubjectSnapshotRegisterCapacityRecovery(t *testing.T) {
 			waitSubjectInstalled(t, h, target, latestSubjectSnapshot(t, s, uid))
 		})
 	}
+}
+
+func TestFastSandboxSubjectReplayAtCapacity(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	o := subjectTestOwner(t)
+	child, first := launchSingleSlotSubjectAddon(t, o)
+	o.attach(s, child)
+	t.Cleanup(o.stopDrain)
+	target := lifecycleTarget(t, testUID, testFenceR, testFenceA)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	snap := latestSubjectSnapshot(t, s, testUID)
+	waitSubjectInstalled(t, first, target, snap)
+
+	// Fill the remaining Go mirror budget to match the single-slot receiver.
+	// The overflow UID sorts before the subject that is already serving.
+	s.mu.Lock()
+	for i := 1; i < fastSandboxRevisionMaxSubjects; i++ {
+		s.subjectDrain.snapshots[subject.Subject("s-budget-"+strconv.Itoa(i))] = &fastSandboxSubjectSnapshot{}
+	}
+	s.mu.Unlock()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "overflow", "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
+	overflow := lifecycleTarget(t, "overflow", "r2", "a2")
+	waitLifecycleIdle(t, s, first, 2)
+	waitSubjectKnown(t, first, overflow, false)
+
+	o.stop(child)
+	require.NoError(t, o.close(child))
+	next, second := launchSingleSlotSubjectAddon(t, o)
+	require.NotEqual(t, first.ControlGeneration, second.ControlGeneration)
+	o.published(next)
+	waitLifecycleIdle(t, s, second, 2)
+	active := waitSubjectInstalled(t, second, target, snap)
+	require.Equal(t, second.ControlGeneration, active.ControlGeneration)
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	waitSubjectKnown(t, second, overflow, false)
+	requireReadinessBlocked(t, s, "overflow", "r2", "a2")
+
+	require.Equal(t, 200, doAction(t, s, removeBody(t, testUID, testFenceR, testFenceA)).Code)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "overflow", "10.0.0.9", "r2", "a2", 2, vaultAllowPolicy())).Code)
+	waitReadiness(t, s, "overflow", "r2", "a2")
+}
+
+func TestFastSandboxSubjectReplayAtCapacityWithRetainedSnapshot(t *testing.T) {
+	s, _, _, _, configs := snapshotDrainHarness(t)
+	first := (*configs)[0].SubjectRevisionIPC
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	snap := latestSubjectSnapshot(t, s, testUID)
+
+	// The earlier UID keeps its last snapshot when its Vault loses authority.
+	const uid = "suspended"
+	require.Equal(t, 200, doAction(t, s, bindBody(t, uid, "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
+	require.Equal(t, 201, doVault(t, s, http.MethodPost, uid, vaultCredential(), "").Code)
+	target := lifecycleTarget(t, uid, "r2", "a2")
+	retained := latestSubjectSnapshot(t, s, uid)
+	waitSubjectInstalled(t, first, target, retained)
+	subj := subject.FromSandboxUID(uid)
+	s.mu.Lock()
+	entry := s.vaults[subj]
+	entry.vaultStateUnknown = true
+	s.setSubjectVaultEntryLocked(subj, entry)
+	s.mu.Unlock()
+	waitLifecycleIdle(t, s, first, 3)
+	require.Same(t, retained, latestSubjectSnapshot(t, s, uid))
+
+	// Only the authoritative snapshot can use the replacement child's one slot.
+	o := subjectTestOwner(t)
+	child, second := launchSingleSlotSubjectAddon(t, o)
+	s.publishSubjectClient(o.sessions[child].client, o.sessions[child].handoff)
+	waitLifecycleIdle(t, s, second, 2)
+	active := waitSubjectInstalled(t, second, lifecycleTarget(t, testUID, testFenceR, testFenceA), snap)
+	require.Equal(t, second.ControlGeneration, active.ControlGeneration)
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
+	waitSubjectKnown(t, second, target, false)
+	requireReadinessBlocked(t, s, uid, "r2", "a2")
+}
+
+func TestFastSandboxSubjectSnapshotQueuedCapacityRecovery(t *testing.T) {
+	s, _, _ := fastSandboxTestServer(t)
+	_, h := launchSingleSlotSubjectAddon(t, subjectTestOwner(t))
+	fault, path := startLifecycleFaultProxy(t, h, false)
+	client, err := revision.NewSubjectLifecycleClient(path, h.SessionToken, h.ControlGeneration)
+	require.NoError(t, err)
+	s.startSubjectDrainWithTLSAdmission(true)
+	defer func() { s.subjectDrain.cancel(); <-s.subjectDrain.done }()
+	s.mu.Lock()
+	s.subjectDrain.deadline = 100 * time.Millisecond
+	s.mu.Unlock()
+	s.publishSubjectClient(client, *h)
+
+	// Hold the worker after the receiver consumes its only slot. Both SETs
+	// reuse the same fence, but only the second Register can succeed.
+	require.Equal(t, 200, doAction(t, s, bindBody(t, "other", "10.0.0.9", "r2", "a2", 1, vaultAllowPolicy())).Code)
+	select {
+	case <-fault.consumed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Register not consumed")
+	}
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())).Code)
+	require.Equal(t, 200, doAction(t, s, removeBody(t, "other", "r2", "a2")).Code)
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, vaultAllowPolicy())).Code)
+	close(fault.release)
+
+	waitLifecycleIdle(t, s, h, 4)
+	require.Contains(t, s.subjectLifecycleDegraded(), "subject_capacity_exhausted")
+	target := lifecycleTarget(t, testUID, testFenceR, testFenceA)
+	waitSubjectKnown(t, h, target, true)
+	waitSubjectInstalled(t, h, target, latestSubjectSnapshot(t, s, testUID))
+	waitReadiness(t, s, testUID, testFenceR, testFenceA)
 }
 
 func TestFastSandboxSubjectSnapshotCommitInternalErrorReadback(t *testing.T) {

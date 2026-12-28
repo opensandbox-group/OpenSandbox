@@ -124,6 +124,7 @@ internal object TemplateModelConverter {
         extensions: Map<String, String>,
         idlePolicy: IdlePolicy? = null,
         env: Map<String, String> = emptyMap(),
+        secureAccess: Boolean = false,
     ): CreateSandboxRequest {
         return CreateSandboxRequest(
             templateId = templateId,
@@ -132,6 +133,7 @@ internal object TemplateModelConverter {
             metadata = metadata,
             networkPolicy = networkPolicy?.toApiNetworkPolicy(),
             extensions = extensions,
+            secureAccess = secureAccess,
             // Same guard as the standard create path: an empty policy is
             // omitted rather than serialized as `"idlePolicy": {}`.
             lifecycle =

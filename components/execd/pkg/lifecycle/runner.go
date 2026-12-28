@@ -26,6 +26,7 @@ import (
 )
 
 type Result struct {
+	StartedAt  time.Time
 	ExitCode   int
 	Duration   time.Duration
 	TimedOut   bool
@@ -49,7 +50,7 @@ func RunHook(parent context.Context, hook Hook) Result {
 	started := time.Now()
 	exitCode, err := runtime.RunManagedCommand(ctx, cmd, func() { terminateCommand(cmd) })
 
-	result := Result{ExitCode: exitCode, Duration: time.Since(started), Err: err}
+	result := Result{StartedAt: started, ExitCode: exitCode, Duration: time.Since(started), Err: err}
 	if err != nil && errors.Is(err, context.DeadlineExceeded) {
 		result.TimedOut = true
 	}
@@ -61,11 +62,16 @@ func sanitizedHookEnvironment() []string {
 	return runtime.UserProcessEnvironment()
 }
 
-func RunPreStart(ctx context.Context, cfg *Config) error {
+// RunPreStart runs the configured preStart hook, if any, and tracks the outcome
+// as the startup state.
+func (s *Startup) RunPreStart(ctx context.Context, cfg *Config) error {
 	if cfg == nil || cfg.PreStart == nil {
+		s.setState(StartupSucceeded)
 		return nil
 	}
+	s.setState(StartupRunning)
 	result := RunHook(ctx, *cfg.PreStart)
+	s.finishPreStart(result)
 	if result.TimedOut {
 		return fmt.Errorf("command %v timed out after %s: %w", cfg.PreStart.Command, cfg.PreStart.timeout(), result.Err)
 	}

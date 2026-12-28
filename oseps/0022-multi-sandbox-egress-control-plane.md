@@ -4,8 +4,8 @@ authors:
   - "@Pangjiping"
   - "@hpliStartAgain"
 creation-date: 2026-08-21
-last-updated: 2026-12-18
-status: implementing
+last-updated: 2026-12-26
+status: implemented
 ---
 
 # OSEP-0022: Multi-Sandbox Egress Control Plane
