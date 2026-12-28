@@ -1921,6 +1921,10 @@ func (v *collectorVolumeOps) SandboxUID(ctx context.Context, sandboxID string) (
 	return v.ops.SandboxUID(ctx, sandboxID)
 }
 
+func (v *collectorVolumeOps) SandboxFastletPod(ctx context.Context, sandboxID string) (string, error) {
+	return v.ops.SandboxFastletPod(ctx, sandboxID)
+}
+
 func (v *collectorVolumeOps) RunE2fsck(ctx context.Context, storeRoot, claim string) (*suite.VolumeE2fsckResult, error) {
 	res, err := v.ops.RunE2fsck(ctx, storeRoot, claim)
 	if res == nil {
@@ -1961,8 +1965,8 @@ func (v *collectorVolumeOps) InjectOrphanArtifacts(ctx context.Context, storeRoo
 	return v.ops.InjectOrphanArtifacts(ctx, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode, staleAge, freshAge)
 }
 
-func (v *collectorVolumeOps) ForceDeleteFastletOnNode(ctx context.Context, nodeName string) (string, error) {
-	return v.ops.ForceDeleteFastletOnNode(ctx, nodeName)
+func (v *collectorVolumeOps) ForceDeleteFastletPod(ctx context.Context, podName string) error {
+	return v.ops.ForceDeleteFastletPod(ctx, podName)
 }
 
 func (v *collectorVolumeOps) WaitPoolFastletsReady(ctx context.Context, minReady int, timeout time.Duration) error {

@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -181,21 +182,37 @@ func computeVolumeMetricsDelta(before, after map[string]string) map[string]any {
 	}
 	totals := make(map[string]float64, len(counterKeys))
 	gauges := make(map[string]map[string]float64, len(after))
+	matchedNodes := 0
+	var incompleteNodes []string
+	for node := range before {
+		if _, ok := after[node]; !ok {
+			incompleteNodes = append(incompleteNodes, node)
+		}
+	}
 	for node, rawAfter := range after {
 		pa := parseJuiceFSMetrics(rawAfter)
-		pb := parseJuiceFSMetrics(before[node])
-		for _, k := range counterKeys {
-			if d := pa[k] - pb[k]; d >= 0 {
-				totals[k] += d
-			}
-		}
 		gauges[node] = map[string]float64{
 			"rss_mib":            math.Round(pa["rss_mib"]*10) / 10,
 			"open_fds":           pa["open_fds"],
 			"fuse_open_handlers": pa["fuse_open_handlers"],
 		}
+		rawBefore, ok := before[node]
+		if !ok {
+			incompleteNodes = append(incompleteNodes, node)
+			continue
+		}
+		pb := parseJuiceFSMetrics(rawBefore)
+		matchedNodes++
+		for _, k := range counterKeys {
+			if d := pa[k] - pb[k]; d >= 0 {
+				totals[k] += d
+			}
+		}
 	}
-	out := make(map[string]any, len(counterKeys)+3)
+	if matchedNodes == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(counterKeys)+5)
 	for _, k := range counterKeys {
 		out[k] = totals[k]
 	}
@@ -206,5 +223,9 @@ func computeVolumeMetricsDelta(before, after map[string]string) map[string]any {
 		out["block_cache_hit_ratio"] = math.Round((hitC/(hitC+missC))*10000) / 10000
 	}
 	out["node_gauges"] = gauges
+	if len(incompleteNodes) > 0 {
+		sort.Strings(incompleteNodes)
+		out["incomplete_nodes"] = incompleteNodes
+	}
 	return out
 }

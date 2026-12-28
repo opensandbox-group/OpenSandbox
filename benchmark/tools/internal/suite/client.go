@@ -477,6 +477,7 @@ type VolumeStoreHealth struct {
 type VolumeOps interface {
 	VolumeReadyNodes(ctx context.Context) ([]string, error)
 	SandboxUID(ctx context.Context, sandboxID string) (string, error)
+	SandboxFastletPod(ctx context.Context, sandboxID string) (string, error)
 	RunE2fsck(ctx context.Context, storeRoot, claim string) (*VolumeE2fsckResult, error)
 	ReadClaimMeta(ctx context.Context, storeRoot, claim string) (*VolumeClaimMeta, error)
 	ListClaimLeases(ctx context.Context, storeRoot, claim string) ([]string, error)
@@ -484,7 +485,7 @@ type VolumeOps interface {
 	RemoveClaimDir(ctx context.Context, storeRoot, name string) error
 	StoreHealth(ctx context.Context, storeRoot string) (*VolumeStoreHealth, error)
 	InjectOrphanArtifacts(ctx context.Context, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode string, staleAge, freshAge time.Duration) error
-	ForceDeleteFastletOnNode(ctx context.Context, nodeName string) (podName string, err error)
+	ForceDeleteFastletPod(ctx context.Context, podName string) error
 	WaitPoolFastletsReady(ctx context.Context, minReady int, timeout time.Duration) error
 	RestartController(ctx context.Context, deploymentName string, timeout time.Duration) error
 	ScrapeNodeMetrics(ctx context.Context, port int) map[string]string

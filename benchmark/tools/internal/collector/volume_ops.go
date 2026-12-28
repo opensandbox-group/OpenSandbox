@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -186,6 +187,34 @@ func (v *VolumeOps) SandboxUID(ctx context.Context, sandboxID string) (string, e
 		return "", fmt.Errorf("get sandbox %s uid: %w", sandboxID, err)
 	}
 	return string(obj.GetUID()), nil
+}
+
+// SandboxFastletPod returns the exact assigned Fastlet Pod name from the Sandbox CR status.
+func (v *VolumeOps) SandboxFastletPod(ctx context.Context, sandboxID string) (string, error) {
+	if v == nil || v.clients == nil || v.clients.DynamicClient == nil {
+		return "", fmt.Errorf("VolumeOps requires dynamic client")
+	}
+	obj, err := v.clients.DynamicClient.Resource(SandboxGVRV1Alpha2).Namespace(v.cfg.ResourceNamespace).Get(ctx, sandboxID, metav1.GetOptions{})
+	if err != nil && apierrors.IsNotFound(err) {
+		obj, err = v.clients.DynamicClient.Resource(SandboxGVRV1Alpha1).Namespace(v.cfg.ResourceNamespace).Get(ctx, sandboxID, metav1.GetOptions{})
+	}
+	if err != nil {
+		return "", fmt.Errorf("get sandbox %s assigned fastlet pod: %w", sandboxID, err)
+	}
+	for _, fields := range [][]string{
+		{"status", "placement", "fastletName"},
+		{"status", "assignment", "fastletPod"},
+		{"status", "assignment", "fastletName"},
+		{"status", "fastletName"},
+		{"status", "assignedPod"},
+		{"status", "podName"},
+		{"status", "pod"},
+	} {
+		if pod, found, _ := unstructured.NestedString(obj.Object, fields...); found && strings.TrimSpace(pod) != "" {
+			return strings.TrimSpace(pod), nil
+		}
+	}
+	return "", fmt.Errorf("sandbox %s has no assigned fastlet pod in status", sandboxID)
 }
 
 // RunE2fsck runs offline read-only `e2fsck -fn` against a claim's disk.ext4 image.
@@ -426,35 +455,22 @@ TZ=UTC touch -t %s %s`,
 	return nil
 }
 
-// ForceDeleteFastletOnNode immediately force-deletes (gracePeriodSeconds=0) the active Fastlet Pod on nodeName.
-func (v *VolumeOps) ForceDeleteFastletOnNode(ctx context.Context, nodeName string) (string, error) {
+// ForceDeleteFastletPod immediately force-deletes (gracePeriodSeconds=0) the exact Fastlet Pod by name.
+func (v *VolumeOps) ForceDeleteFastletPod(ctx context.Context, podName string) error {
 	if v == nil || v.clients == nil || v.clients.Clientset == nil {
-		return "", fmt.Errorf("VolumeOps requires kubernetes clientset")
+		return fmt.Errorf("VolumeOps requires kubernetes clientset")
 	}
-	pods, err := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "fast-sandbox.io/pool",
-	})
-	if err != nil {
-		return "", fmt.Errorf("list fastlet pods: %w", err)
-	}
-	var target *corev1.Pod
-	for i := range pods.Items {
-		p := &pods.Items[i]
-		if p.Spec.NodeName == nodeName && p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning {
-			target = p
-			break
-		}
-	}
-	if target == nil {
-		return "", fmt.Errorf("no running fastlet pod found on node %q", nodeName)
+	podName = strings.TrimSpace(podName)
+	if podName == "" {
+		return fmt.Errorf("fastlet pod name must be non-empty")
 	}
 	zero := int64(0)
-	if err := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).Delete(ctx, target.Name, metav1.DeleteOptions{
+	if err := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).Delete(ctx, podName, metav1.DeleteOptions{
 		GracePeriodSeconds: &zero,
 	}); err != nil && !apierrors.IsNotFound(err) {
-		return "", fmt.Errorf("force-delete fastlet pod %s: %w", target.Name, err)
+		return fmt.Errorf("force-delete fastlet pod %s: %w", podName, err)
 	}
-	return target.Name, nil
+	return nil
 }
 
 // WaitPoolFastletsReady polls until at least minReady Fastlet Pods in ResourceNamespace are Ready.

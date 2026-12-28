@@ -470,8 +470,18 @@ func (r *volumeFaultRunner) runBusyRWOIsolation(ctx context.Context) (map[string
 	if err != nil {
 		return nil, fmt.Errorf("case D rox mount: %w", err)
 	}
-	roBusyCmd := fmt.Sprintf(`python3 -c 'import subprocess, sys, time; p = subprocess.Popen([sys.executable, "-c", "import time; f=open(%q + \"/keep.txt\", \"rb\"); time.sleep(600)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True); time.sleep(0.4); assert p.poll() is None'`, r.cfg.MountPath)
-	_, _ = r.client.ExecCommandWithRetry(ctx, hDR.Execd, roBusyCmd, 3, 150*time.Millisecond)
+	roBusyCmd := fmt.Sprintf(`python3 - <<'PY'
+import os, subprocess, sys, time
+target = os.path.join(%q, "keep.txt")
+code = "import sys, time\nf = open(sys.argv[1], 'rb')\ntime.sleep(600)\n"
+proc = subprocess.Popen([sys.executable, "-c", code, target], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+time.sleep(0.4)
+assert proc.poll() is None, f"busy ROX reader exited early: {proc.returncode}"
+PY`, r.cfg.MountPath)
+	if _, err := r.client.ExecCommandWithRetry(ctx, hDR.Execd, roBusyCmd, 3, 150*time.Millisecond); err != nil {
+		r.client.BestEffortDelete(hDR.SandboxID)
+		return nil, fmt.Errorf("case D start busy ROX reader: %w", err)
+	}
 	_, _ = r.client.DeleteAndWaitGone(ctx, hDR.SandboxID, 90*time.Second)
 	metaD, err := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, claimD)
 	if err != nil {
@@ -509,6 +519,7 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		id    string
 		uid   string
 		node  string
+		pod   string
 		execd *opensandbox.ExecdClient
 	}
 
@@ -537,11 +548,16 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 			return nil, fmt.Errorf("phase A rwo %d: %w", i, err)
 		}
 		node, _ := r.hooks.NodeResolver.SandboxNode(ctx, h.SandboxID)
+		pod, pErr := r.hooks.VolumeOps.SandboxFastletPod(ctx, h.SandboxID)
+		if pErr != nil {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("phase A rwo %d resolve assigned fastlet pod: %w", i, pErr)
+		}
 		if _, err := r.client.ExecCommandWithRetry(ctx, h.Execd, startBusyUnlinkCmd(r.cfg.MountPath, "fk-rwo-ok"), 3, 150*time.Millisecond); err != nil {
 			r.client.BestEffortDelete(h.SandboxID)
 			return nil, err
 		}
-		rwoList = append(rwoList, placed{claim: c, id: h.SandboxID, node: node, execd: h.Execd})
+		rwoList = append(rwoList, placed{claim: c, id: h.SandboxID, node: node, pod: pod, execd: h.Execd})
 	}
 	for i := 0; i < 8; i++ {
 		c := fmt.Sprintf("%s-fk-auto-%d", r.tag, i)
@@ -550,72 +566,91 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 			return nil, fmt.Errorf("phase A autoDelete %d: %w", i, err)
 		}
 		node, _ := r.hooks.NodeResolver.SandboxNode(ctx, h.SandboxID)
+		pod, pErr := r.hooks.VolumeOps.SandboxFastletPod(ctx, h.SandboxID)
+		if pErr != nil {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("phase A autoDelete %d resolve assigned fastlet pod: %w", i, pErr)
+		}
 		_, _ = r.client.ExecCommandWithRetry(ctx, h.Execd, fmt.Sprintf("echo auto > %s/a.txt && sync", r.cfg.MountPath), 3, 150*time.Millisecond)
-		autoList = append(autoList, placed{claim: c, id: h.SandboxID, node: node, execd: h.Execd})
+		autoList = append(autoList, placed{claim: c, id: h.SandboxID, node: node, pod: pod, execd: h.Execd})
 	}
-	// Select killNodeA dynamically from volume-ready nodes based on actual placement so
-	// clusters with >=3 nodes do not flake when a static node receives zero sandboxes.
-	rwoByNode := make(map[string]int, len(r.readyNodes))
+	// Select killPodA dynamically from the exact Fastlet Pods hosting the seeded sandboxes
+	// so multi-pool nodes or >=3-node clusters never target an unrelated Fastlet.
+	rwoByPod := make(map[string]int)
+	autoByPod := make(map[string]int)
+	podNodeA := make(map[string]string)
 	for _, p := range rwoList {
-		if p.node != "" {
-			rwoByNode[p.node]++
+		if p.pod != "" {
+			rwoByPod[p.pod]++
+			podNodeA[p.pod] = p.node
 		}
 	}
-	autoByNode := make(map[string]int, len(r.readyNodes))
 	for _, p := range autoList {
-		if p.node != "" {
-			autoByNode[p.node]++
+		if p.pod != "" {
+			autoByPod[p.pod]++
+			podNodeA[p.pod] = p.node
 		}
 	}
-	var killNodeA string
-	for i := len(r.readyNodes) - 1; i >= 0; i-- {
-		n := r.readyNodes[i]
-		if rwoByNode[n] > 0 && autoByNode[n] > 0 && rwoByNode[n] < len(rwoList) {
-			killNodeA = n
+	candidatePodsA := make([]string, 0, len(rwoByPod))
+	for pod := range rwoByPod {
+		candidatePodsA = append(candidatePodsA, pod)
+	}
+	slices.Sort(candidatePodsA)
+	var killPodA string
+	for i := len(candidatePodsA) - 1; i >= 0; i-- {
+		pod := candidatePodsA[i]
+		if rwoByPod[pod] > 0 && autoByPod[pod] > 0 && rwoByPod[pod] < len(rwoList) {
+			killPodA = pod
 			break
 		}
 	}
-	if killNodeA == "" {
-		for i := len(r.readyNodes) - 1; i >= 0; i-- {
-			n := r.readyNodes[i]
-			if rwoByNode[n] > 0 && autoByNode[n] > 0 {
-				killNodeA = n
+	if killPodA == "" {
+		for i := len(candidatePodsA) - 1; i >= 0; i-- {
+			pod := candidatePodsA[i]
+			if rwoByPod[pod] > 0 && autoByPod[pod] > 0 {
+				killPodA = pod
 				break
 			}
 		}
 	}
-	if killNodeA == "" {
-		return nil, fmt.Errorf("phase A placement: no volume-ready node received both RWO and autoDelete sandboxes (rwo=%v auto=%v)", rwoByNode, autoByNode)
+	if killPodA == "" {
+		return nil, fmt.Errorf("phase A placement: no Fastlet Pod received both RWO and autoDelete sandboxes (rwo=%v auto=%v)", rwoByPod, autoByPod)
 	}
+	killNodeA := podNodeA[killPodA]
 
-	// Spawn ROX readers until we have >=1 on killNodeA and >=1 on peer
-	nodesSeen := make(map[string]bool)
+	// Spawn ROX readers until we have >=1 on killPodA and >=1 on a distinct peer Fastlet Pod.
+	podsSeen := make(map[string]bool)
 	for i := 0; i < 16; i++ {
 		h, err := r.createVol(ctx, []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, roxClaim, "", "", false, false, true)})
 		if err != nil {
 			return nil, fmt.Errorf("phase A rox %d: %w", i, err)
 		}
 		node, _ := r.hooks.NodeResolver.SandboxNode(ctx, h.SandboxID)
-		uid, _ := r.hooks.VolumeOps.SandboxUID(ctx, h.SandboxID)
-		roxList = append(roxList, placed{claim: roxClaim, id: h.SandboxID, uid: uid, node: node, execd: h.Execd})
-		if node != "" {
-			nodesSeen[node] = true
+		pod, pErr := r.hooks.VolumeOps.SandboxFastletPod(ctx, h.SandboxID)
+		if pErr != nil {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("phase A rox %d resolve assigned fastlet pod: %w", i, pErr)
 		}
-		if nodesSeen[killNodeA] && len(nodesSeen) >= 2 {
+		uid, _ := r.hooks.VolumeOps.SandboxUID(ctx, h.SandboxID)
+		roxList = append(roxList, placed{claim: roxClaim, id: h.SandboxID, uid: uid, node: node, pod: pod, execd: h.Execd})
+		if pod != "" {
+			podsSeen[pod] = true
+		}
+		if podsSeen[killPodA] && len(podsSeen) >= 2 {
 			break
 		}
 	}
 
-	killedPodA, err := r.hooks.VolumeOps.ForceDeleteFastletOnNode(ctx, killNodeA)
-	if err != nil {
-		return nil, fmt.Errorf("phase A force-delete fastlet on %s: %w", killNodeA, err)
+	if err := r.hooks.VolumeOps.ForceDeleteFastletPod(ctx, killPodA); err != nil {
+		return nil, fmt.Errorf("phase A force-delete fastlet pod %s: %w", killPodA, err)
 	}
+	killedPodA := killPodA
 
 	// Verify 0s immediate reclamation on killed RWO, survivor RWO, shared ROX, and autoDelete
 	killedRWOCount, killedRWOPass := 0, 0
 	survivorRWOCount, survivorRWOPass := 0, 0
 	for _, p := range rwoList {
-		if p.node == killNodeA {
+		if p.pod == killPodA {
 			killedRWOCount++
 			_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 			leases, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, p.claim)
@@ -651,7 +686,7 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	// Shared ROX: delete dead readers while live survivor still holds LOCK_SH
 	var deadROX, liveROX []placed
 	for _, p := range roxList {
-		if p.node == killNodeA {
+		if p.pod == killPodA {
 			deadROX = append(deadROX, p)
 		} else {
 			liveROX = append(liveROX, p)
@@ -684,11 +719,11 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	ckROX, _ := r.hooks.VolumeOps.RunE2fsck(ctx, r.cfg.VolumeStoreRoot, roxClaim)
 	roxSharedPass := len(deadROX) > 0 && len(liveROX) > 0 && deadRemoved && livePreserved && liveReadOK && len(leasesAfterROX) == 0 && rwoAfterROXOK && ckROX != nil && ckROX.ExitCode == 0
 
-	// autoDelete claims on killed node
+	// autoDelete claims on killed Fastlet Pod
 	killedAutoCount, killedAutoPass := 0, 0
 	for _, p := range autoList {
 		_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
-		if p.node == killNodeA {
+		if p.pod == killPodA {
 			killedAutoCount++
 			exists, _ := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, p.claim)
 			if !exists {
@@ -720,9 +755,29 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 			return nil, fmt.Errorf("phase B running %d: %w", i, err)
 		}
 		node, _ := r.hooks.NodeResolver.SandboxNode(ctx, h.SandboxID)
-		activeWriterCmd := fmt.Sprintf(`python3 -c 'import os, subprocess, sys, time; f=open(%q+"/keep.txt","w"); f.write("fkb-run-ok\n"); f.flush(); os.fsync(f.fileno()); f.close(); code="import os, time\nf=open(\"%s/active.log\",\"a\")\ni=0\nwhile True:\n i+=1; f.write(f\"tick-{i}\\n\"); f.flush(); time.sleep(0.1)\n"; p=subprocess.Popen([sys.executable,"-c",code], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True); time.sleep(0.3); assert p.poll() is None'`, r.cfg.MountPath, r.cfg.MountPath)
-		_, _ = r.client.ExecCommandWithRetry(ctx, h.Execd, activeWriterCmd, 3, 150*time.Millisecond)
-		bRun = append(bRun, placed{claim: c, id: h.SandboxID, node: node, execd: h.Execd})
+		pod, pErr := r.hooks.VolumeOps.SandboxFastletPod(ctx, h.SandboxID)
+		if pErr != nil {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("phase B running %d resolve assigned fastlet pod: %w", i, pErr)
+		}
+		activeWriterCmd := fmt.Sprintf(`python3 - <<'PY'
+import os, subprocess, sys, time
+mount_dir = %q
+with open(os.path.join(mount_dir, "keep.txt"), "w") as f:
+    f.write("fkb-run-ok\n")
+    f.flush()
+    os.fsync(f.fileno())
+log_path = os.path.join(mount_dir, "active.log")
+code = "import sys, time\nf = open(sys.argv[1], 'a')\ni = 0\nwhile True:\n    i += 1\n    f.write(f'tick-{i}\\n')\n    f.flush()\n    time.sleep(0.1)\n"
+proc = subprocess.Popen([sys.executable, "-c", code, log_path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+time.sleep(0.3)
+assert proc.poll() is None, f"phase B active writer exited early: {proc.returncode}"
+PY`, r.cfg.MountPath)
+		if _, err := r.client.ExecCommandWithRetry(ctx, h.Execd, activeWriterCmd, 3, 150*time.Millisecond); err != nil {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("phase B start active writer %d: %w", i, err)
+		}
+		bRun = append(bRun, placed{claim: c, id: h.SandboxID, node: node, pod: pod, execd: h.Execd})
 	}
 	for i := 0; i < 4; i++ {
 		c := fmt.Sprintf("%s-fkb-pause-%d", r.tag, i)
@@ -742,37 +797,45 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		bPaused = append(bPaused, placed{claim: c, id: h.SandboxID, node: node})
 	}
 
-	bRunByNode := make(map[string]int, len(r.readyNodes))
+	bRunByPod := make(map[string]int)
+	podNodeB := make(map[string]string)
 	for _, p := range bRun {
-		if p.node != "" {
-			bRunByNode[p.node]++
+		if p.pod != "" {
+			bRunByPod[p.pod]++
+			podNodeB[p.pod] = p.node
 		}
 	}
-	var killNodeB string
-	for i := len(r.readyNodes) - 1; i >= 0; i-- {
-		n := r.readyNodes[i]
-		if bRunByNode[n] > 0 && bRunByNode[n] < len(bRun) {
-			killNodeB = n
+	candidatePodsB := make([]string, 0, len(bRunByPod))
+	for pod := range bRunByPod {
+		candidatePodsB = append(candidatePodsB, pod)
+	}
+	slices.Sort(candidatePodsB)
+	var killPodB string
+	for i := len(candidatePodsB) - 1; i >= 0; i-- {
+		pod := candidatePodsB[i]
+		if bRunByPod[pod] > 0 && bRunByPod[pod] < len(bRun) {
+			killPodB = pod
 			break
 		}
 	}
-	if killNodeB == "" {
-		for i := len(r.readyNodes) - 1; i >= 0; i-- {
-			n := r.readyNodes[i]
-			if bRunByNode[n] > 0 {
-				killNodeB = n
+	if killPodB == "" {
+		for i := len(candidatePodsB) - 1; i >= 0; i-- {
+			pod := candidatePodsB[i]
+			if bRunByPod[pod] > 0 {
+				killPodB = pod
 				break
 			}
 		}
 	}
-	if killNodeB == "" {
-		return nil, fmt.Errorf("phase B placement: no volume-ready node received any running RWO sandbox (placed=%v)", bRunByNode)
+	if killPodB == "" {
+		return nil, fmt.Errorf("phase B placement: no Fastlet Pod received any running RWO sandbox (placed=%v)", bRunByPod)
 	}
+	killNodeB := podNodeB[killPodB]
 
-	killedPodB, err := r.hooks.VolumeOps.ForceDeleteFastletOnNode(ctx, killNodeB)
-	if err != nil {
-		return nil, fmt.Errorf("phase B force-delete fastlet on %s: %w", killNodeB, err)
+	if err := r.hooks.VolumeOps.ForceDeleteFastletPod(ctx, killPodB); err != nil {
+		return nil, fmt.Errorf("phase B force-delete fastlet pod %s: %w", killPodB, err)
 	}
+	killedPodB := killPodB
 	if err := r.hooks.VolumeOps.RestartController(ctx, r.cfg.ControllerDeploymentName, 3*time.Minute); err != nil {
 		return nil, fmt.Errorf("phase B controller restart: %w", err)
 	}
@@ -805,7 +868,7 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	bKilledOK, bKilledTotal := 0, 0
 	bSurvOK, bSurvTotal := 0, 0
 	for _, p := range bRun {
-		if p.node == killNodeB {
+		if p.pod == killPodB {
 			bKilledTotal++
 			_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 			hHeal, hErr := r.createVol(ctx, []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, p.claim, "", "", false, false, false)})

@@ -574,18 +574,41 @@ func (r *volumeBenchRunner) runLifecycleScenario(ctx context.Context, _ RunConte
 }
 
 func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, payloadMiB int) (map[string]any, error) {
-	nodeA, nodeB := r.readyNodes[0], r.readyNodes[1]
-
 	type reattachSeed struct {
 		claim   string
 		wantSHA string
+		srcNode string
 	}
 	type pausedSeed struct {
 		sandboxID string
 		claim     string
 		wantSHA   string
+		srcNode   string
 		pauseMs   float64
 	}
+	type isolatedNode struct {
+		name     string
+		restore  func(context.Context) error
+		restored bool
+	}
+	restoreNodes := func(rctx context.Context, list []*isolatedNode) error {
+		var firstErr error
+		for i := len(list) - 1; i >= 0; i-- {
+			iso := list[i]
+			if iso.restored {
+				continue
+			}
+			if err := iso.restore(rctx); err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("restore isolated node %s: %w", iso.name, err)
+				}
+			} else {
+				iso.restored = true
+			}
+		}
+		return firstErr
+	}
+
 	prLabels := []struct {
 		key string
 		sc  string
@@ -612,35 +635,48 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 		}
 	}()
 
-	// Phase 1: Isolate nodeB so all source-node creates/writes/pauses land deterministically on nodeA.
-	restoreB, err := r.hooks.NodeIsolator.IsolateNodeFastlets(ctx, nodeB)
-	if err != nil {
-		return nil, fmt.Errorf("isolate peer %s for source seeding: %w", nodeB, err)
+	// Phase 1: Isolate all peer ready nodes (r.readyNodes[1:]) so source creates/writes/pauses
+	// land on r.readyNodes[0] even on >=3-node clusters; register bounded deferred restoration
+	// immediately after each isolation so no node is left tainted on error or cancellation.
+	var phase1Isolated []*isolatedNode
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = restoreNodes(rctx, phase1Isolated)
+	}()
+	for _, peer := range r.readyNodes[1:] {
+		restoreFn, err := r.hooks.NodeIsolator.IsolateNodeFastlets(ctx, peer)
+		if err != nil {
+			return nil, fmt.Errorf("isolate peer %s for source seeding: %w", peer, err)
+		}
+		phase1Isolated = append(phase1Isolated, &isolatedNode{name: peer, restore: restoreFn})
 	}
+
 	for i := 0; i < samples; i++ {
 		claim := fmt.Sprintf("%s-xre-%02d", r.tag, i)
 		r.trackClaim(claim)
 		volsCreate := []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, claim, r.cfg.StorageClass, "1Gi", true, false, false)}
 		h1, cErr := r.createVolumeSandbox(ctx, volsCreate, true)
 		if cErr != nil {
-			_ = restoreB(context.Background())
 			if h1 != nil && h1.SandboxID != "" {
 				r.client.BestEffortDelete(h1.SandboxID)
 			}
 			return nil, fmt.Errorf("xnode reattach seed %d: %w", i, cErr)
 		}
+		srcNode, nErr := r.hooks.NodeResolver.SandboxNode(ctx, h1.SandboxID)
 		writeCmd := fmt.Sprintf("dd if=/dev/urandom of=%s/payload.bin bs=1M count=%d status=none && sync && sha256sum %s/payload.bin | awk '{print $1}'", r.cfg.MountPath, payloadMiB, r.cfg.MountPath)
 		wr, wErr := r.client.ExecCommandWithRetry(ctx, h1.Execd, writeCmd, 3, 150*time.Millisecond)
 		_, dErr := r.client.DeleteAndWaitGone(ctx, h1.SandboxID, 90*time.Second)
+		if nErr != nil || srcNode == "" {
+			return nil, fmt.Errorf("xnode reattach seed %d resolve source node: %v", i, nErr)
+		}
 		if wErr != nil {
-			_ = restoreB(context.Background())
 			return nil, wErr
 		}
 		if dErr != nil {
-			_ = restoreB(context.Background())
 			return nil, dErr
 		}
-		reattachSeeds = append(reattachSeeds, reattachSeed{claim: claim, wantSHA: strings.TrimSpace(wr.Stdout)})
+		reattachSeeds = append(reattachSeeds, reattachSeed{claim: claim, wantSHA: strings.TrimSpace(wr.Stdout), srcNode: srcNode})
 	}
 
 	for _, prDef := range prLabels {
@@ -654,11 +690,15 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 			}
 			h, cErr := r.createVolumeSandbox(ctx, vols, true)
 			if cErr != nil {
-				_ = restoreB(context.Background())
 				if h != nil && h.SandboxID != "" {
 					r.client.BestEffortDelete(h.SandboxID)
 				}
 				return nil, fmt.Errorf("%s seed %d: %w", prDef.key, i, cErr)
+			}
+			srcNode, nErr := r.hooks.NodeResolver.SandboxNode(ctx, h.SandboxID)
+			if nErr != nil || srcNode == "" {
+				r.client.BestEffortDelete(h.SandboxID)
+				return nil, fmt.Errorf("%s seed %d resolve source node: %v", prDef.key, i, nErr)
 			}
 			wantSHA := ""
 			if prDef.sc != "" {
@@ -666,7 +706,6 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 				wr, wErr := r.client.ExecCommandWithRetry(ctx, h.Execd, writeCmd, 3, 150*time.Millisecond)
 				if wErr != nil {
 					r.client.BestEffortDelete(h.SandboxID)
-					_ = restoreB(context.Background())
 					return nil, wErr
 				}
 				wantSHA = strings.TrimSpace(wr.Stdout)
@@ -675,13 +714,11 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 			r.recordSimpleOp(prDef.key+"_pause", pr.TotalMs, pErr)
 			if pErr != nil {
 				r.client.BestEffortDelete(h.SandboxID)
-				_ = restoreB(context.Background())
 				return nil, pErr
 			}
 			if r.hooks.PublishWaiter != nil {
 				if wErr := r.hooks.PublishWaiter.WaitSandboxPublished(ctx, h.SandboxID, 50*time.Millisecond); wErr != nil {
 					r.client.BestEffortDelete(h.SandboxID)
-					_ = restoreB(context.Background())
 					return nil, wErr
 				}
 			}
@@ -689,22 +726,48 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 				sandboxID: h.SandboxID,
 				claim:     claim,
 				wantSHA:   wantSHA,
+				srcNode:   srcNode,
 				pauseMs:   pr.TotalMs,
 			})
 		}
 	}
-	if err := restoreB(ctx); err != nil {
-		return nil, fmt.Errorf("restore peer %s after source seeding: %w", nodeB, err)
+	if err := restoreNodes(ctx, phase1Isolated); err != nil {
+		return nil, fmt.Errorf("restore peers after source seeding: %w", err)
 	}
 
-	// Phase 2: Isolate nodeA so all cold reattaches and Resumes land deterministically on nodeB.
-	restoreA, err := r.hooks.NodeIsolator.IsolateNodeFastlets(ctx, nodeA)
-	if err != nil {
-		return nil, fmt.Errorf("isolate source %s for peer restore: %w", nodeA, err)
+	// Phase 2: Isolate every distinct actual source node observed in Phase 1 (leaving >=1
+	// ready peer node unisolated) so all reattaches and Resumes migrate off their real source.
+	srcNodeSet := make(map[string]struct{})
+	for _, sd := range reattachSeeds {
+		srcNodeSet[sd.srcNode] = struct{}{}
 	}
+	for _, list := range pausedByKey {
+		for _, ps := range list {
+			srcNodeSet[ps.srcNode] = struct{}{}
+		}
+	}
+	if len(srcNodeSet) >= len(r.readyNodes) {
+		return nil, fmt.Errorf("cross-node seeding spanned %d/%d ready nodes; no peer left for migration", len(srcNodeSet), len(r.readyNodes))
+	}
+	srcNodes := make([]string, 0, len(srcNodeSet))
+	for n := range srcNodeSet {
+		srcNodes = append(srcNodes, n)
+	}
+	sort.Strings(srcNodes)
+
+	var phase2Isolated []*isolatedNode
 	defer func() {
-		_ = restoreA(context.Background())
+		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		_ = restoreNodes(rctx, phase2Isolated)
 	}()
+	for _, src := range srcNodes {
+		restoreFn, err := r.hooks.NodeIsolator.IsolateNodeFastlets(ctx, src)
+		if err != nil {
+			return nil, fmt.Errorf("isolate source %s for peer restore: %w", src, err)
+		}
+		phase2Isolated = append(phase2Isolated, &isolatedNode{name: src, restore: restoreFn})
+	}
 
 	results := make(map[string]any, 1+len(prLabels))
 
@@ -731,8 +794,8 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 		if strings.TrimSpace(rr.Stdout) != sd.wantSHA {
 			return nil, fmt.Errorf("xnode reattach iter %d SHA mismatch", i)
 		}
-		if dstNode == nodeA {
-			return nil, fmt.Errorf("xnode reattach iter %d landed on source node %s", i, dstNode)
+		if dstNode == "" || dstNode == sd.srcNode {
+			return nil, fmt.Errorf("xnode reattach iter %d did not migrate off source node (src=%q dst=%q)", i, sd.srcNode, dstNode)
 		}
 		reattachVerified++
 		readyMs = append(readyMs, h2.FirstPingMs)
@@ -773,8 +836,8 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 				_, _ = r.client.DeleteAndWaitGone(ctx, ps.sandboxID, 90*time.Second)
 				ps.sandboxID = ""
 			}
-			if dstNode == nodeA {
-				return nil, fmt.Errorf("%s iter %d resumed on source node %s", prDef.key, i, dstNode)
+			if dstNode == "" || dstNode == ps.srcNode {
+				return nil, fmt.Errorf("%s iter %d did not resume off source node (src=%q dst=%q)", prDef.key, i, ps.srcNode, dstNode)
 			}
 			pauseLats = append(pauseLats, ps.pauseMs)
 			resumeLats = append(resumeLats, rr.FirstPingMs)
@@ -917,11 +980,18 @@ PY`, r.cfg.MountPath)
 			return nil, fmt.Errorf("dataplane-io sqlite %s: %w", sc, err)
 		}
 		var sqlMap map[string]any
-		_ = json.Unmarshal([]byte(lastJSONLine(qOut.Stdout)), &sqlMap)
-		if md := computeVolumeMetricsDelta(mB, mA); md != nil && sqlMap != nil {
+		if err := json.Unmarshal([]byte(lastJSONLine(qOut.Stdout)), &sqlMap); err != nil {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("dataplane-io sqlite %s parse output: %w", sc, err)
+		}
+		if md := computeVolumeMetricsDelta(mB, mA); md != nil {
 			sqlMap["metrics_delta"] = md
 		}
 		scRes["sqlite_wal"] = sqlMap
+		if chk, _ := sqlMap["integrity_check"].(string); strings.ToLower(strings.TrimSpace(chk)) != "ok" {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("dataplane-io sqlite %s integrity_check failed: %q", sc, chk)
+		}
 
 		if _, err := r.client.DeleteAndWaitGone(ctx, h.SandboxID, 90*time.Second); err != nil {
 			return nil, err
@@ -1604,53 +1674,64 @@ func (r *volumeBenchRunner) runMixedSoakScenario(ctx context.Context, _ RunConte
 
 				// Every 3rd cycle: rootfsOnly snapshot -> delete -> clone with same volume claim
 				if cycle%3 == 0 && soakCtx.Err() == nil {
-					if wRunErr := r.client.WaitRunning(soakCtx, curID, 50*time.Millisecond, 30*time.Second); wRunErr == nil {
-						tSnap := time.Now()
-						snap, sErr := r.client.Lifecycle().CreateSnapshot(soakCtx, curID, opensandbox.CreateSnapshotRequest{
-							Mode: opensandbox.SnapshotModeRootfsOnly,
-						})
-						if sErr == nil {
-							_, wsErr := r.client.WaitSnapshotConsumable(soakCtx, snap.ID, 100*time.Millisecond)
-							snapMs := msSince(tSnap)
-							if wsErr == nil {
-								_, _ = r.client.DeleteAndWaitGone(context.Background(), curID, 90*time.Second)
-								curID = ""
-								clRes, clErr := r.client.CreateSandbox(soakCtx, CreateOptions{
-									SnapshotID:            snap.ID,
-									TimeoutSeconds:        r.cfg.SandboxTimeoutSeconds,
-									Volumes:               []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, claim, "", "", false, false, false)},
-									ReadinessPollInterval: r.poll,
-									ReadyTimeout:          120 * time.Second,
-									SkipFirstExec:         true,
-								})
-								pendingSnaps = append(pendingSnaps, snap.ID)
-								if clErr != nil {
-									if soakCtx.Err() == nil {
-										recordErr(fmt.Sprintf("s2-ws%d snap clone: %v", wsIdx, clErr))
-									}
-									if clRes != nil && clRes.SandboxID != "" {
-										r.client.BestEffortDelete(clRes.SandboxID)
-									}
-									return
-								}
-								curID = clRes.SandboxID
-								curExecd = clRes.Execd
-								ver2, v2Err := r.client.ExecCommandWithRetry(soakCtx, curExecd, fmt.Sprintf("sha256sum %s/chain.bin | awk '{print $1}'", r.cfg.MountPath), 3, 200*time.Millisecond)
-								if v2Err != nil || strings.TrimSpace(ver2.Stdout) != wantSHA {
-									if soakCtx.Err() == nil {
-										recordErr(fmt.Sprintf("s2-ws%d post-clone sha mismatch: %v", wsIdx, v2Err))
-									}
-									return
-								}
-								atomic.AddInt64(&s2SnapOK, 1)
-								mu.Lock()
-								s2SnapLat = append(s2SnapLat, snapMs)
-								mu.Unlock()
-							} else {
-								r.client.BestEffortDeleteSnapshot(snap.ID)
-							}
+					if wRunErr := r.client.WaitRunning(soakCtx, curID, 50*time.Millisecond, 30*time.Second); wRunErr != nil {
+						if soakCtx.Err() == nil {
+							recordErr(fmt.Sprintf("s2-ws%d wait-running before snapshot: %v", wsIdx, wRunErr))
 						}
+						return
 					}
+					tSnap := time.Now()
+					snap, sErr := r.client.Lifecycle().CreateSnapshot(soakCtx, curID, opensandbox.CreateSnapshotRequest{
+						Mode: opensandbox.SnapshotModeRootfsOnly,
+					})
+					if sErr != nil {
+						if soakCtx.Err() == nil {
+							recordErr(fmt.Sprintf("s2-ws%d create snapshot: %v", wsIdx, sErr))
+						}
+						return
+					}
+					_, wsErr := r.client.WaitSnapshotConsumable(soakCtx, snap.ID, 100*time.Millisecond)
+					snapMs := msSince(tSnap)
+					if wsErr != nil {
+						r.client.BestEffortDeleteSnapshot(snap.ID)
+						if soakCtx.Err() == nil {
+							recordErr(fmt.Sprintf("s2-ws%d wait snapshot consumable (%s): %v", wsIdx, snap.ID, wsErr))
+						}
+						return
+					}
+					_, _ = r.client.DeleteAndWaitGone(context.Background(), curID, 90*time.Second)
+					curID = ""
+					clRes, clErr := r.client.CreateSandbox(soakCtx, CreateOptions{
+						SnapshotID:            snap.ID,
+						TimeoutSeconds:        r.cfg.SandboxTimeoutSeconds,
+						Volumes:               []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, claim, "", "", false, false, false)},
+						ReadinessPollInterval: r.poll,
+						ReadyTimeout:          120 * time.Second,
+						SkipFirstExec:         true,
+					})
+					pendingSnaps = append(pendingSnaps, snap.ID)
+					if clErr != nil {
+						if soakCtx.Err() == nil {
+							recordErr(fmt.Sprintf("s2-ws%d snap clone: %v", wsIdx, clErr))
+						}
+						if clRes != nil && clRes.SandboxID != "" {
+							r.client.BestEffortDelete(clRes.SandboxID)
+						}
+						return
+					}
+					curID = clRes.SandboxID
+					curExecd = clRes.Execd
+					ver2, v2Err := r.client.ExecCommandWithRetry(soakCtx, curExecd, fmt.Sprintf("sha256sum %s/chain.bin | awk '{print $1}'", r.cfg.MountPath), 3, 200*time.Millisecond)
+					if v2Err != nil || strings.TrimSpace(ver2.Stdout) != wantSHA {
+						if soakCtx.Err() == nil {
+							recordErr(fmt.Sprintf("s2-ws%d post-clone sha mismatch: %v", wsIdx, v2Err))
+						}
+						return
+					}
+					atomic.AddInt64(&s2SnapOK, 1)
+					mu.Lock()
+					s2SnapLat = append(s2SnapLat, snapMs)
+					mu.Unlock()
 				}
 				_ = sleepWithContext(soakCtx, 2*time.Second)
 			}
