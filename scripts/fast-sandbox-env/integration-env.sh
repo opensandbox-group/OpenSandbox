@@ -3820,10 +3820,9 @@ sandbox_state_get() {
 
 pause_resume_verify() {
 	# Optional template override (the overlaybd second pass); default native.
-	# Accepted + poll: Paused == checkpoint durable + capacity released;
-	# resume advances the route generation, so /ping needs a fresh route.
+	# Resume advances the route generation, so /ping needs a fresh route.
 	local template_id="${1:-$TEMPLATE_ID}"
-	local created t0 t1 t2 t3
+	local created t0 t1 pause_start pause_ms resume_start resume_ms
 	log "verify (pause): creating a sandbox via the opensandbox CLI (templateId=$template_id)"
 	t0="$(now_ms)"
 	created="$(osb_api sandbox create --template "$template_id" --timeout 1h \
@@ -3843,29 +3842,29 @@ pause_resume_verify() {
 	original_session="$(runtime_state_seed)" || fail "pre-pause runtime state setup failed"
 
 	log "verify (pause): osb sandbox pause $VERIFY_ID"
+	pause_start="$(now_ms)"
 	osb_api sandbox pause "$VERIFY_ID" >/dev/null 2>&1 \
 		|| fail "pause failed for $VERIFY_ID"
-	# Paused is durable-first: the checkpoint must be complete in the artifact
-	# store before the state is reported; the dump itself keeps serving.
-	wait_for "poll GET until Paused (checkpoint durable, capacity released)" 240 sandbox_paused
-	t2="$(now_ms)"
-	log "verify (pause): $VERIFY_ID pause->Paused (checkpoint durable) $(( (t2 - t1) / 1000000 ))ms"
+	# The API reports Paused for both Publishing and Paused runtimes.
+	wait_for "poll GET until Paused (resumable, capacity released)" 240 sandbox_paused
+	pause_ms=$(( ($(now_ms) - pause_start) / 1000000 ))
+	log "verify (pause): $VERIFY_ID pause->Paused (resumable) ${pause_ms}ms"
 	if execd_ping_ok; then
 		fail "paused sandbox still serves /ping through the gateway"
 	fi
 	pass "paused: execd /ping no longer served (runtime released, signed route rejected at the gateway)"
 
 	log "verify (pause): osb sandbox resume $VERIFY_ID"
-	t2="$(now_ms)"
+	resume_start="$(now_ms)"
 	osb_api sandbox resume "$VERIFY_ID" --skip-health-check >/dev/null 2>&1 \
 		|| fail "resume failed for $VERIFY_ID"
 	wait_for "poll GET until Running (checkpoint restored)" 240 sandbox_running
-	t3="$(now_ms)"
-	log "verify (pause): $VERIFY_ID resume->Running (checkpoint restored) $(( (t3 - t2) / 1000000 ))ms"
+	resume_ms=$(( ($(now_ms) - resume_start) / 1000000 ))
+	log "verify (pause): $VERIFY_ID resume->Running (checkpoint restored) ${resume_ms}ms"
 	wait_for "post-resume execd /ping 200 through a fresh route" 100 execd_ping_ok
 	runtime_auth_verify "$original_token"
 	runtime_state_verify "$VERIFY_ID" full "$original_session"
-	pass "pause/resume round-trip timings: pause->Paused $(( (t2 - t1) / 1000000 ))ms, resume->Running $(( (t3 - t2) / 1000000 ))ms (opensandbox CLI -> FastPath -> artifact store)"
+	pass "pause/resume round-trip timings: pause->Paused ${pause_ms}ms, resume->Running ${resume_ms}ms"
 
 	osb_api sandbox kill "$VERIFY_ID" >/dev/null 2>&1 \
 		|| log "verify cleanup: kill failed; remove $VERIFY_ID manually"
