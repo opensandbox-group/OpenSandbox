@@ -324,7 +324,21 @@ func finishPartial(current *partial, terminal string) ([]byte, []string) {
 	return assembleBody(current.continued, current.body, spanLimitMarker, truncatedMarker, terminal), reasons
 }
 
+func (a *assembler) earliestExpiry() (time.Time, bool) {
+	var earliest time.Time
+	for _, current := range a.streams {
+		deadline := current.updatedAt.Add(a.timeout)
+		if earliest.IsZero() || deadline.Before(earliest) {
+			earliest = deadline
+		}
+	}
+	return earliest, !earliest.IsZero()
+}
+
 func (a *assembler) expired(now time.Time) []assembled {
+	if deadline, ok := a.earliestExpiry(); !ok || now.Before(deadline) {
+		return nil
+	}
 	var out []assembled
 	for _, entry := range a.orderedPartials(func(current *partial) bool {
 		return now.Sub(current.updatedAt) >= a.timeout

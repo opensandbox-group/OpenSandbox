@@ -115,12 +115,15 @@ type containerLogSource struct {
 	onError         func(error)
 	onWatchOverflow func(bool)
 
-	mu                           sync.Mutex
-	streams                      map[string]*streamRuntime
-	out                          chan<- api.SourceEvent
-	cancel                       context.CancelFunc
-	done                         chan struct{}
-	scanCursor                   int
+	mu         sync.Mutex
+	streams    map[string]*streamRuntime
+	out        chan<- api.SourceEvent
+	cancel     context.CancelFunc
+	done       chan struct{}
+	scanCursor int
+	// Earliest possible deadline, owned by the source goroutine. It may
+	// precede the actual deadline after a partial is refreshed or finished.
+	partialDeadline              time.Time
 	overflowScope                string
 	epochID                      string
 	watches                      map[string]watchIdentity
@@ -622,9 +625,32 @@ func (s *containerLogSource) run(ctx context.Context) {
 	}
 	ticker := time.NewTicker(s.cfg.ReconcileInterval)
 	defer ticker.Stop()
+	var partialTimer *time.Timer
+	defer func() {
+		if partialTimer != nil {
+			partialTimer.Stop()
+		}
+	}()
 	s.reconcile(ctx, watcher, false)
 	for {
-		var tick time.Time
+		var partialWake <-chan time.Time
+		if deadline := s.partialDeadline; !deadline.IsZero() {
+			delay := time.Until(deadline)
+			if delay <= 0 {
+				if err := s.flushExpired(ctx, time.Now()); err != nil {
+					s.fail(err)
+				}
+				continue
+			}
+			if partialTimer == nil {
+				partialTimer = time.NewTimer(delay)
+			} else {
+				partialTimer.Reset(delay)
+			}
+			partialWake = partialTimer.C
+		} else if partialTimer != nil {
+			partialTimer.Stop()
+		}
 		var overflow bool
 		select {
 		case <-ctx.Done():
@@ -662,12 +688,14 @@ func (s *containerLogSource) run(ctx context.Context) {
 				}
 				s.fail(fmt.Errorf("fsnotify: %w", err))
 			}
-		case tick = <-ticker.C:
+		case <-ticker.C:
+		case <-partialWake:
+			if err := s.flushExpired(ctx, time.Now()); err != nil {
+				s.fail(err)
+			}
+			continue
 		}
 		s.reconcile(ctx, watcher, overflow)
-		if !tick.IsZero() {
-			s.flushExpired(ctx, tick)
-		}
 	}
 }
 
@@ -1565,6 +1593,9 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			malformedLines++
 			malformedEnd = readOffset
 			runtime.mu.Unlock()
+			if err := s.flushExpiredIfDue(ctx, time.Now()); err != nil {
+				return false, err
+			}
 			continue
 		}
 		if malformedLines > 0 {
@@ -1577,8 +1608,20 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			malformedLines = 0
 		}
 		appendPendingSpan(runtime, fileState, line, span)
-		records := runtime.assembler.consume(line, span, time.Now())
+		now := time.Now()
+		records := runtime.assembler.consume(line, span, now)
 		runtime.mu.Unlock()
+		if line.Partial {
+			deadline := now.Add(s.cfg.PartialTimeout)
+			if s.partialDeadline.IsZero() || deadline.Before(s.partialDeadline) {
+				s.partialDeadline = deadline
+			}
+		}
+		// A busy file scan can outlive the timer's deadline, even for
+		// partials belonging to a different container.
+		if err := s.flushExpiredIfDue(ctx, now); err != nil {
+			return false, err
+		}
 		if flushedMalformedLines > 0 {
 			s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, flushedMalformedLines)
 		}
@@ -1671,27 +1714,41 @@ func readPhysicalLineForScan(reader *bufio.Reader, retainLimit int) ([]byte, int
 	return raw, consumed, complete, false, nil
 }
 
-func (s *containerLogSource) flushExpired(ctx context.Context, now time.Time) {
+func (s *containerLogSource) flushExpiredIfDue(ctx context.Context, now time.Time) error {
+	if s.partialDeadline.IsZero() || now.Before(s.partialDeadline) {
+		return nil
+	}
+	return s.flushExpired(ctx, now)
+}
+
+func (s *containerLogSource) flushExpired(ctx context.Context, now time.Time) error {
 	type expiredRecord struct {
 		streamRef api.StreamRef
 		runtime   *streamRuntime
 		record    assembled
 	}
 	var expired []expiredRecord
+	s.partialDeadline = time.Time{}
 	s.mu.Lock()
 	for id, runtime := range s.streams {
 		runtime.mu.Lock()
 		for _, record := range runtime.assembler.expired(now) {
 			expired = append(expired, expiredRecord{streamRef: api.StreamRef{ID: id, Kind: api.RecordKindContainerLog}, runtime: runtime, record: record})
 		}
+		if deadline, ok := runtime.assembler.earliestExpiry(); ok &&
+			(s.partialDeadline.IsZero() || deadline.Before(s.partialDeadline)) {
+			s.partialDeadline = deadline
+		}
 		runtime.mu.Unlock()
 	}
 	s.mu.Unlock()
+	var emitErr error
 	for _, item := range expired {
 		if err := s.emit(ctx, item.streamRef, item.runtime, item.record); err != nil {
-			s.fail(err)
+			emitErr = errors.Join(emitErr, err)
 		}
 	}
+	return emitErr
 }
 
 func (s *containerLogSource) emit(ctx context.Context, streamRef api.StreamRef, runtime *streamRuntime, record assembled) error {
