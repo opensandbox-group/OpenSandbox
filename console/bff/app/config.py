@@ -90,6 +90,18 @@ class Settings(BaseSettings):
     bff_snapshot_image_registry: str = ""
     # Pause container image used by node image preheat pods (override in air-gapped clusters).
     bff_preheat_pause_image: str = "registry.k8s.io/pause:3.9"
+    # Sandbox image build context drafts (PostgreSQL + OSS; requires BFF_HISTORY_ENABLED)
+    bff_image_build_enabled: bool = False
+    bff_image_build_max_files: int = 256
+    bff_image_build_max_file_bytes: int = 5 * 1024 * 1024
+    bff_image_build_max_total_bytes: int = 50 * 1024 * 1024
+    bff_image_build_oss_endpoint: str = ""
+    bff_image_build_oss_bucket: str = ""
+    bff_image_build_oss_key_prefix: str = "console/image-build"
+    bff_image_build_oss_access_key_id: str = ""
+    bff_image_build_oss_access_key_secret: str = ""
+    # In-cluster image builder. Empty disables remote build submission.
+    bff_image_builder_base_url: str = ""
 
     @property
     def cors_origins_list(self) -> list[str]:

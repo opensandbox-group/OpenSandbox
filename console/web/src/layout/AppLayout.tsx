@@ -97,6 +97,7 @@ export function AppLayout() {
         label: t('nav.imageMenu'),
         children: [
           { key: '/images/list', label: t('nav.imageCatalog') },
+          { key: '/images/sandbox-build', label: t('nav.imageBuild') },
           { key: '/snapshots', label: t('nav.snapshotHistory') },
           { key: '/history/images', label: t('nav.imageRunStats') },
           ...(mirrorAccelEnabled()

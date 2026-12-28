@@ -533,3 +533,59 @@ export interface PreheatStatusResponse {
   nodes: PreheatNodeStatus[];
 }
 
+export interface BuildContextManifestFile {
+  encoding: 'utf-8' | 'base64';
+  size: number;
+  sha256?: string;
+  ossKey?: string;
+}
+
+export interface BuildContextManifest {
+  version: number;
+  dockerfile: string;
+  buildVersion?: string;
+  remark?: string;
+  files: Record<string, BuildContextManifestFile>;
+}
+
+export interface BuildJob {
+  taskId: string;
+  imageName: string;
+  basicStruct: string;
+  status: 'building' | 'success' | 'failed' | 'cleaned' | string;
+  message: string;
+  createdAt?: string;
+  finishedAt?: string | null;
+}
+
+export interface BuildContextItem {
+  id: string;
+  tenantId: string;
+  displayName: string;
+  buildVersion?: string;
+  remark?: string;
+  status: string;
+  manifest: BuildContextManifest;
+  dockerfilePath: string;
+  tarOssKey?: string | null;
+  tarSha256?: string | null;
+  tarSizeBytes?: number | null;
+  latestBuild?: BuildJob | null;
+  createdBy?: string;
+  updatedBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface BuildContextListResponse {
+  persisted: boolean;
+  source: string;
+  items: BuildContextItem[];
+}
+
+export interface BuildContextFileResponse {
+  path: string;
+  encoding: 'utf-8' | 'base64';
+  content: string;
+}
+
