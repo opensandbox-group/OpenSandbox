@@ -389,15 +389,8 @@ func (r *reaper) drainOwned() bool {
 			mp.deliver(ws)
 			continue
 		}
-		// Unknown child: reparented orphan. Reap it so the process table
-		// stays bounded; its status is not delivered to anyone.
-		ws, consumed, err := waitidConsumeRetry(pid)
-		if err != nil {
-			log.Error("init: reaper consume orphan pid %d: %v", pid, err)
+		if !reapOrphan(pid) {
 			return false
-		}
-		if consumed {
-			log.Info("init: reaped orphan pid=%d status=%s", pid, ws)
 		}
 	}
 	if len(r.held) > 0 {
@@ -405,6 +398,21 @@ func (r *reaper) drainOwned() bool {
 		return true
 	}
 	return false
+}
+
+// reapOrphan reaps a reparented child unknown to the registry so the process
+// table stays bounded; its status is not delivered to anyone. It returns false
+// when the consuming wait fails and draining should stop.
+func reapOrphan(pid int) bool {
+	ws, consumed, err := waitidConsumeRetry(pid)
+	if err != nil {
+		log.Error("init: reaper consume orphan pid %d: %v", pid, err)
+		return false
+	}
+	if consumed {
+		log.Info("init: reaped orphan pid=%d status=%s", pid, ws)
+	}
+	return true
 }
 
 // drainOwnedWithHeldLocked reaps non-held owned children while at least one
