@@ -83,6 +83,7 @@ func (e *processExecutor) Start(ctx context.Context, task *types.Task) error {
 		klog.InfoS("Executing preStart lifecycle hook", "task", task.Name)
 		// The hook must outlive the request that starts the task: a controller
 		// restart drops the connection, and a killed hook fails the task for good.
+		// Only the hook's own timeout limits it, not a deadline in ctx.
 		hookCtx := context.WithoutCancel(ctx)
 		if err := e.execLifecycleHook(hookCtx, task, task.Process.Lifecycle.PreStart, defaultPreStartTimeout); err != nil {
 			return &types.StartError{
@@ -562,12 +563,9 @@ func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Tas
 	err := cmd.Run()
 	capturedOutput := strings.TrimSpace(output.String())
 	if err != nil {
-		// When a timeout applies and the hook context has been
-		// canceled (either DeadlineExceeded or Canceled propagated from the
-		// timeout), treat it as a timeout error.  We avoid comparing with
-		// context.DeadlineExceeded directly because the Go exec package may
-		// wrap or race with the context error after cmd.Cancel fires.
-		if timeout > 0 && hookCtx.Err() != nil {
+		// Check the context, not err: a hook killed at the deadline usually
+		// returns "signal: killed".
+		if timeout > 0 && errors.Is(hookCtx.Err(), context.DeadlineExceeded) {
 			return fmt.Errorf("lifecycle hook timed out after %ds: %w; output: %s",
 				int64(timeout.Seconds()), context.DeadlineExceeded, capturedOutput)
 		}

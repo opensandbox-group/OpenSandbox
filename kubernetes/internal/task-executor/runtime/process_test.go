@@ -606,6 +606,51 @@ func TestProcessExecutor_PreStartHookOutlivesCanceledRequest(t *testing.T) {
 	require.FileExists(t, filepath.Join(taskDir, pidFile), "main process should start after the hook")
 }
 
+func TestProcessExecutor_PreStartHookIgnoresCallerDeadline(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+	task := &types.Task{
+		Name: "prestart-caller-deadline",
+		Process: &api.Process{
+			Command: []string{"true"},
+			Lifecycle: &api.ProcessLifecycle{
+				PreStart: &api.LifecycleHandler{
+					Exec: &api.ExecAction{Command: []string{"sleep", "0.3"}},
+				},
+			},
+		},
+	}
+	taskDir, err := utils.SafeJoin(pExecutor.rootDir, task.Name)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(taskDir, 0755))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	require.NoError(t, executor.Start(ctx, task))
+	require.Error(t, ctx.Err(), "the deadline should pass while the hook runs")
+}
+
+func TestExecLifecycleHook_CancellationIsNotTimeout(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+	task := &types.Task{Name: "hook-canceled"}
+	hook := &api.LifecycleHandler{
+		Exec:           &api.ExecAction{Command: []string{"sleep", "30"}},
+		TimeoutSeconds: ptr.To(int64(10)),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	time.AfterFunc(100*time.Millisecond, cancel)
+	err := pExecutor.execLifecycleHook(ctx, task, hook, 0)
+	require.ErrorContains(t, err, "lifecycle hook failed")
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+}
+
 func TestExecLifecycleHook_DefaultTimeout(t *testing.T) {
 	skipIfBinaryMissing(t, "sh")
 

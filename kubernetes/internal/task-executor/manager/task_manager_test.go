@@ -17,7 +17,10 @@ package manager
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/config"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/runtime"
@@ -662,6 +666,63 @@ func TestTaskManager_RecoverPreservesPersistedFailedStartStatus(t *testing.T) {
 	assert.Equal(t, types.TaskStateFailed, got.Status.State)
 	require.NotEmpty(t, got.Status.SubStatuses)
 	assert.Equal(t, types.ReasonPreStartHookFailed, got.Status.SubStatuses[0].Reason)
+}
+
+func TestTaskManager_SyncCanceledDuringPreStartStartsTaskOnce(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+
+	mgr, _ := setupTestManager(t)
+	dir := t.TempDir()
+	hookRuns := filepath.Join(dir, "runs")
+	hookRelease := filepath.Join(dir, "release")
+	desired := []*types.Task{{
+		Name: "prestart-canceled-sync",
+		Process: &api.Process{
+			Command: []string{"sleep", "30"},
+			Lifecycle: &api.ProcessLifecycle{
+				PreStart: &api.LifecycleHandler{
+					Exec: &api.ExecAction{
+						Command: []string{"/bin/sh", "-c", fmt.Sprintf(
+							"echo run >> %s; while [ ! -e %s ]; do sleep 0.02; done", hookRuns, hookRelease)},
+					},
+					TimeoutSeconds: ptr.To(int64(10)),
+				},
+			},
+		},
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	syncErr := make(chan error, 1)
+	go func() {
+		_, err := mgr.Sync(ctx, desired)
+		syncErr <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(hookRuns)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond, "hook should start")
+	cancel()
+	select {
+	case err := <-syncErr:
+		t.Fatalf("Sync returned before the hook finished: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.NoError(t, os.WriteFile(hookRelease, nil, 0644))
+	require.NoError(t, <-syncErr)
+	t.Cleanup(func() {
+		mgr.Start(context.Background())
+		cleanupTask(t, mgr, desired[0].Name)
+		mgr.Stop()
+	})
+
+	tasks, err := mgr.Sync(context.Background(), desired)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Equal(t, types.TaskStateRunning, tasks[0].Status.State)
+	runs, err := os.ReadFile(hookRuns)
+	require.NoError(t, err)
+	require.Equal(t, "run\n", string(runs), "the hook should run once")
 }
 
 func TestTaskManager_DeleteTerminalTaskRunsPostStopBeforeFinalizing(t *testing.T) {
