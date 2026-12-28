@@ -562,6 +562,129 @@ func TestBashSession_requestCwdOverridesAfterCd(t *testing.T) {
 	require.Equal(t, overrideDir, finalCwd, "expected session cwd updated to override dir %q", overrideDir)
 }
 
+func TestBashSession_MarkerTextIsOutput(t *testing.T) {
+	for _, shell := range []string{"bash", "sh"} {
+		t.Run(shell, func(t *testing.T) {
+			if shell == "sh" {
+				useShOnlyPath(t)
+			} else {
+				requireBash(t)
+			}
+			s := newBashSession(t.TempDir(), nil)
+			require.NoError(t, s.start())
+			t.Cleanup(func() { _ = s.close() })
+
+			var stdout strings.Builder
+			var code *int
+			require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+				Code: `printf 'one\n__ENV_DUMP_START__\ntwo\n__ENV_DUMP_END__\n__PWD__:ignored\n__EXIT_CODE__:0\nthree'
+exit 7`,
+				Timeout: 5 * time.Second,
+				Hooks: ExecuteResultHook{
+					OnExecuteStdout: func(s string) { stdout.WriteString(s) },
+					OnExecuteError:  func(e *execute.ErrorOutput) { code = e.ExitCode },
+				},
+			}))
+			require.Equal(t, "one\n__ENV_DUMP_START__\ntwo\n__ENV_DUMP_END__\n__PWD__:ignored\n__EXIT_CODE__:0\nthree", stdout.String())
+			require.NotNil(t, code)
+			require.Equal(t, 7, *code)
+		})
+	}
+}
+
+func TestBashSession_DirectoryWithMarkerSuffix(t *testing.T) {
+	root := t.TempDir()
+	s := newBashSession(root, nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+	for _, name := range []string{"demo__ENV_DUMP_START__", "part\rnext\nline\n"} {
+		dir := filepath.Join(root, name)
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		var out strings.Builder
+		hooks := ExecuteResultHook{OnExecuteStdout: func(s string) { out.WriteString(s) }}
+		require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+			Code:    "cd " + shellEscape(dir) + "; export SESSION_COLOR=blue; printf hello",
+			Timeout: 5 * time.Second,
+			Hooks:   hooks,
+		}))
+		require.Equal(t, "hello", out.String())
+		out.Reset()
+		require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+			Code:    `printf '%s:%s' "$SESSION_COLOR" "$PWD"`,
+			Timeout: 5 * time.Second,
+			Hooks:   hooks,
+		}))
+		require.Equal(t, "blue:"+dir, out.String())
+	}
+}
+
+func TestBashSession_ParsesUserCommandsIncrementally(t *testing.T) {
+	requireBash(t)
+	s := newBashSession("", nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+
+	var out strings.Builder
+	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+		Code:    "shopt -s expand_aliases\nalias greet='echo hello'\ngreet",
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(s string) { out.WriteString(s) }},
+	}))
+	require.Equal(t, "hello\n", out.String())
+}
+
+func TestBashSession_LargeStateWithUserFD(t *testing.T) {
+	s := newBashSession(t.TempDir(), nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+
+	// The user may reuse FD 3. A dump larger than the pipe capacity must
+	// drain even while the shell still has stdout open.
+	var script strings.Builder
+	script.WriteString("exec 3>&1\nprintf hello >&3\n")
+	value := strings.Repeat("v", 4096)
+	for i := range 128 {
+		fmt.Fprintf(&script, "export LARGE_%d=%s\n", i, value)
+	}
+	var out strings.Builder
+	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+		Code:    script.String(),
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(s string) { out.WriteString(s) }},
+	}))
+	require.Equal(t, "hello", out.String())
+	require.Equal(t, value, s.env["LARGE_127"])
+}
+
+func TestBashSession_EarlyExitWithBackgroundSubshell(t *testing.T) {
+	requireBash(t)
+	root := t.TempDir()
+	s := newBashSession(root, nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+
+	// The subshell can retain Bash's saved copy of the state descriptor
+	// until the test releases it, even though it redirected stdout.
+	defer func() { _ = os.WriteFile(filepath.Join(root, "release"), nil, 0o600) }()
+	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+		Code:    "(for i in {1..100}; do test -e release && break; sleep 0.05; done) >/dev/null 2>&1 &\nexit 0",
+		Timeout: 2 * time.Second,
+	}))
+}
+
+func TestReadBashSessionState_PartialDump(t *testing.T) {
+	for _, partial := range []string{
+		"export ONLY=partial\n",
+		"export ONLY=partial\n\x00/tmp\n",
+		"export ONLY=partial\n\x00/tmp\n\x00",
+		"export ONLY=partial\n\x00/tmp\n\x001",
+	} {
+		state, err := readBashSessionState(strings.NewReader(partial + "\x00\x00"))
+		require.NoError(t, err)
+		require.Empty(t, state)
+	}
+}
+
 func TestBashSession_envDumpNotLeakedWhenNoTrailingNewline(t *testing.T) {
 	session := newBashSession("", nil)
 	t.Cleanup(func() { _ = session.close() })
@@ -585,7 +708,7 @@ func TestBashSession_envDumpNotLeakedWhenNoTrailingNewline(t *testing.T) {
 	require.Len(t, stdoutLines, 1, "expected exactly one stdout line")
 	require.Equal(t, `{"foo":1}`, strings.TrimSpace(stdoutLines[0]))
 	for _, line := range stdoutLines {
-		require.NotContains(t, line, envDumpStartMarker, "env dump leaked into stdout: %v", stdoutLines)
+		require.NotContains(t, line, "__ENV_DUMP_START__", "env dump leaked into stdout: %v", stdoutLines)
 		require.NotContains(t, line, "declare -x", "env dump leaked into stdout: %v", stdoutLines)
 	}
 }
@@ -615,7 +738,7 @@ func TestBashSession_envDumpNotLeakedWhenNoOutput(t *testing.T) {
 		require.Empty(t, strings.TrimSpace(stdoutLines[0]), "expected empty stdout")
 	}
 	for _, line := range stdoutLines {
-		require.NotContains(t, line, envDumpStartMarker, "env dump leaked into stdout: %v", stdoutLines)
+		require.NotContains(t, line, "__ENV_DUMP_START__", "env dump leaked into stdout: %v", stdoutLines)
 		require.NotContains(t, line, "declare -x", "env dump leaked into stdout: %v", stdoutLines)
 	}
 }
@@ -1087,8 +1210,7 @@ func TestBashSession_InterruptStopsRunStillStarting(t *testing.T) {
 	require.Less(t, time.Since(start), 10*time.Second, "the interrupted run kept running")
 }
 
-// A run killed partway through the wrapper's environment dump leaves the
-// session environment as it was.
+// A shell killed before its state dump leaves the session as it was.
 func TestBashSession_IncompleteEnvDumpKeepsEnv(t *testing.T) {
 	session := newBashSession("", nil)
 	require.NoError(t, session.start())
@@ -1100,7 +1222,7 @@ func TestBashSession_IncompleteEnvDumpKeepsEnv(t *testing.T) {
 	}
 
 	run("export FOO=kept", ExecuteResultHook{})
-	run(fmt.Sprintf("printf '%%s\\n' %s 'declare -x ONLY=partial'; kill -KILL $$", envDumpStartMarker), ExecuteResultHook{})
+	run("export FOO=partial; kill -KILL $$", ExecuteResultHook{})
 
 	var stdout []string
 	run("echo $FOO", ExecuteResultHook{
@@ -1414,9 +1536,9 @@ func TestBashSession_PreservesLineEndings(t *testing.T) {
 
 			require.Equal(t, tt.want, got)
 			for _, fragment := range got {
-				require.NotContains(t, fragment, envDumpStartMarker)
-				require.NotContains(t, fragment, exitMarkerPrefix)
-				require.NotContains(t, fragment, pwdMarkerPrefix)
+				require.NotContains(t, fragment, "__ENV_DUMP_START__")
+				require.NotContains(t, fragment, "__EXIT_CODE__:")
+				require.NotContains(t, fragment, "__PWD__:")
 				require.NotContains(t, fragment, "declare -x")
 			}
 		})
@@ -1484,17 +1606,15 @@ func TestBashSession_LineLongerThanMaxScanLine(t *testing.T) {
 	require.True(t, stdout.String() == want.String(), "stdout has %d bytes, want %d", stdout.Len(), want.Len())
 }
 
-// Output without a trailing newline puts the env-dump marker on the same line.
-// With this length the piece boundary falls inside the marker, which must
-// still be recognized so the env dump is not sent as output.
-func TestBashSession_EnvDumpMarkerSplitByLongLine(t *testing.T) {
+// A long, unterminated output line must not interfere with the state dump.
+func TestBashSession_LongOutputPreservesEnvironment(t *testing.T) {
 	requireBash(t)
 
 	session := newBashSession("", nil)
 	t.Cleanup(func() { _ = session.close() })
 	require.NoError(t, session.start())
 
-	const outputBytes = maxScanLineBytes - 5
+	const outputBytes = maxScanLineBytes + 5
 	var stdout strings.Builder
 	require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
 		Code:    fmt.Sprintf(`export SPLIT_MARKER_VAR=kept; head -c %d /dev/zero | tr '\0' 'x'`, outputBytes),
