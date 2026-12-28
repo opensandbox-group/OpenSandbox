@@ -25,11 +25,9 @@ This eliminates the need to repeat response handling logic in each adapter metho
 """
 
 import logging
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import timedelta
 from http import HTTPStatus
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 import httpx
 
@@ -216,15 +214,22 @@ def build_api_exception_from_httpx(
     )
 
 
-@contextmanager
-def handle_stream_error(response: httpx.Response, operation_name: str) -> Iterator[None]:
-    """Read an unsuccessful response inside this block, then raise its API error."""
+def raise_api_error_after_read(response: httpx.Response, operation_name: str) -> NoReturn:
+    """Read a non-200 command response and raise its API error, even if the body fails."""
     try:
-        yield
-    except httpx.RequestError as exc:
-        # A broken error body must not hide the status or Retry-After headers.
-        if not response.is_error:
-            raise
+        response.read()
+    except Exception as exc:
+        raise build_api_exception_from_httpx(response, operation_name) from exc
+    raise build_api_exception_from_httpx(response, operation_name)
+
+
+async def raise_api_error_after_read_async(
+    response: httpx.Response, operation_name: str
+) -> NoReturn:
+    """Async counterpart of ``raise_api_error_after_read``."""
+    try:
+        await response.aread()
+    except Exception as exc:
         raise build_api_exception_from_httpx(response, operation_name) from exc
     raise build_api_exception_from_httpx(response, operation_name)
 

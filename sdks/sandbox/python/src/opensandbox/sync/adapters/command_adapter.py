@@ -51,11 +51,11 @@ from opensandbox.adapters.converter.exception_converter import (
 )
 from opensandbox.adapters.converter.response_handler import (
     handle_api_error,
-    handle_stream_error,
+    raise_api_error_after_read,
 )
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
+from opensandbox.exceptions import InvalidArgumentException, SandboxException
 from opensandbox.models.execd import (
     CommandLogs,
     CommandStatus,
@@ -167,8 +167,7 @@ class CommandsAdapterSync(CommandsSync):
 
         with self._sse_client.stream("POST", url, json=json_body) as response:
             if response.status_code != 200:
-                with handle_stream_error(response, failure_message):
-                    response.read()
+                raise_api_error_after_read(response, failure_message)
 
             for event in iter_sse_events(response):
                 event_node = _decode_sse_event_data(event.data)
@@ -224,7 +223,7 @@ class CommandsAdapterSync(CommandsSync):
                 is_background=opts.background,
             )
 
-        except SandboxApiException:
+        except SandboxException:
             raise
         except Exception as e:
             logger.debug("Failed to run command", exc_info=e)
@@ -233,13 +232,7 @@ class CommandsAdapterSync(CommandsSync):
     def set_env(self, key: str, value: str) -> None:
         """Persist an environment variable for future commands and sessions."""
         command = build_set_env_command(key, value)
-        try:
-            execution = self._run_command(command, RunCommandOpts(), None)
-        except SandboxApiException:
-            raise
-        except Exception as e:
-            logger.debug("Failed to run command", exc_info=e)
-            raise ExceptionConverter.to_sandbox_exception(e) from e
+        execution = self._run_command(command, RunCommandOpts(), None)
         raise_for_set_env_failure(key, execution)
 
     def interrupt(self, execution_id: str) -> None:
@@ -366,7 +359,7 @@ class CommandsAdapterSync(CommandsSync):
                 infer_exit_code=True,
                 failure_message="run_in_session failed",
             )
-        except SandboxApiException:
+        except SandboxException:
             raise
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
