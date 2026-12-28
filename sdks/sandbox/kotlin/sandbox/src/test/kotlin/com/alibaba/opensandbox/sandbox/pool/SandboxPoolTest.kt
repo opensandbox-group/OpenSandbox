@@ -1773,11 +1773,13 @@ class SandboxPoolTest {
             try {
                 val release = caller.submit<Int> { if (concurrency == 1) pool.releaseAllIdle() else pool.releaseAllIdle(concurrency) }
                 assertEquals(3, release.get(5, TimeUnit.SECONDS))
+                assertFalse(pool.awaitSandboxDestroyerCallbacks(Duration.ZERO))
                 resumeCallback.countDown()
                 val received = List(3) { requireNotNull(events.poll(5, TimeUnit.SECONDS)) }
                 assertEquals(outcomes, received.associate { it.sandboxId to it.killOutcome })
                 assertTrue(received.all { it.poolName == "release" && it.ownerId == "owner" && it.sandbox == null })
                 assertTrue(received.all { it.reason == PooledSandboxDestroyReason.RELEASE_ALL_IDLE })
+                assertTrue(pool.awaitSandboxDestroyerCallbacks(Duration.ofSeconds(5)))
             } finally {
                 resumeCallback.countDown()
                 caller.shutdownNow()

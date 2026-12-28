@@ -413,6 +413,8 @@ poolManager.destroy(
 
 Both pool builders accept `sandboxDestroyer { context -> ... }` for cleaning up per-slot resources when the pool discards an unclaimed sandbox. The callback runs asynchronously after the best-effort delete and receives the pool name, owner ID, sandbox ID, discard reason, kill outcome, and a local sandbox handle when available. Use the ID for cleanup because the pool closes local handles independently. `KILLED` means deletion was accepted and volume detachment may still be in progress. `NOT_FOUND` means the backend reported the sandbox missing. On `FAILED`, defer destructive cleanup until you confirm termination. Applications remain responsible for acquired sandboxes and for resources belonging to entries that expired before the pool could observe them.
 
+Before a short-lived process exits, call `poolManager.awaitSandboxDestroyerCallbacks(Duration.ofSeconds(10))` after `destroy()`. The same method on `SandboxPool` can wait for submitted callbacks after `releaseAllIdle()` and graceful `shutdown()`. A return value of `false` means callbacks were still pending at the deadline and can be awaited again. A completed callback may have logged a failure. Cleanup still running after a forced stop can submit more callbacks later.
+
 Pool lifecycle semantics:
 - `acquire()` is only allowed when pool state is `RUNNING`.
 - In `DRAINING` / `STOPPED`, `acquire()` throws `PoolNotRunningException`.

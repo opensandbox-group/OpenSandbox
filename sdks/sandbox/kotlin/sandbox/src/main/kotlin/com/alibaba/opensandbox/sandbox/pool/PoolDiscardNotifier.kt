@@ -23,14 +23,33 @@ import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyer
 import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxKillOutcome
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.isSandboxNotFound
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal class PoolDiscardNotifier(
-    private val poolName: String,
     private val ownerId: String,
     private val destroyer: PooledSandboxDestroyer?,
 ) {
+    private val lock = ReentrantLock()
+    private val drained = lock.newCondition()
+    private var pending = 0
+
+    fun awaitCallbacks(timeout: Duration): Boolean {
+        require(!timeout.isNegative) { "timeout must be non-negative" }
+        var remaining = timeout.coerceAtMost(Duration.ofNanos(Long.MAX_VALUE)).toNanos()
+        return lock.withLock {
+            while (pending > 0 && remaining > 0) {
+                remaining = drained.awaitNanos(remaining)
+            }
+            pending == 0
+        }
+    }
+
     fun afterKill(
+        poolName: String,
         sandboxId: String,
         reason: PooledSandboxDestroyReason,
         failure: Throwable?,
@@ -42,17 +61,19 @@ internal class PoolDiscardNotifier(
                 failure.isSandboxNotFound() -> PooledSandboxKillOutcome.NOT_FOUND
                 else -> PooledSandboxKillOutcome.FAILED
             }
-        dispatch(sandboxId, reason, outcome, sandbox)
+        dispatch(poolName, sandboxId, reason, outcome, sandbox)
     }
 
     fun skipped(
+        poolName: String,
         sandboxId: String,
         reason: PooledSandboxDestroyReason,
     ) {
-        dispatch(sandboxId, reason, PooledSandboxKillOutcome.FAILED, null)
+        dispatch(poolName, sandboxId, reason, PooledSandboxKillOutcome.FAILED, null)
     }
 
     private fun dispatch(
+        poolName: String,
         sandboxId: String,
         reason: PooledSandboxDestroyReason,
         outcome: PooledSandboxKillOutcome,
@@ -60,23 +81,40 @@ internal class PoolDiscardNotifier(
     ) {
         val callback = destroyer ?: return
         val context = PooledSandboxDestroyContext(poolName, ownerId, sandboxId, reason, outcome, sandbox)
-        CompletableFuture.runAsync {
-            try {
-                callback.destroy(context)
-            } catch (failure: Throwable) {
-                logger.warn("Pool discard callback failed: pool_name={} sandbox_id={}", poolName, sandboxId, failure)
+        lock.withLock { pending++ }
+        try {
+            CompletableFuture.runAsync {
+                try {
+                    callback.destroy(context)
+                } catch (failure: Throwable) {
+                    logger.warn("Pool discard callback failed: pool_name={} sandbox_id={}", poolName, sandboxId, failure)
+                } finally {
+                    completeCallback()
+                }
             }
+        } catch (failure: RejectedExecutionException) {
+            completeCallback()
+            logger.warn("Pool discard callback was rejected: pool_name={} sandbox_id={}", poolName, sandboxId, failure)
+        }
+    }
+
+    private fun completeCallback() {
+        lock.withLock {
+            pending--
+            if (pending == 0) drained.signalAll()
         }
     }
 
     fun kill(
+        poolName: String,
         sandbox: Sandbox,
         reason: PooledSandboxDestroyReason,
     ) {
-        if (destroyer == null) sandbox.kill() else kill(sandbox.id, reason, sandbox) { sandbox.kill() }
+        if (destroyer == null) sandbox.kill() else kill(poolName, sandbox.id, reason, sandbox) { sandbox.kill() }
     }
 
     inline fun kill(
+        poolName: String,
         sandboxId: String,
         reason: PooledSandboxDestroyReason,
         sandbox: Sandbox? = null,
@@ -85,10 +123,10 @@ internal class PoolDiscardNotifier(
         try {
             action()
         } catch (failure: Throwable) {
-            afterKill(sandboxId, reason, failure, sandbox)
+            afterKill(poolName, sandboxId, reason, failure, sandbox)
             throw failure
         }
-        afterKill(sandboxId, reason, null, sandbox)
+        afterKill(poolName, sandboxId, reason, null, sandbox)
     }
 
     companion object {

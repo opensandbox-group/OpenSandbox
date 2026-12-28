@@ -130,7 +130,7 @@ class SandboxPool internal constructor(
     private val connectionConfig: ConnectionConfig = config.connectionConfig
     private val creationSpec: PoolCreationSpec = config.creationSpec
     private val sandboxCreator: PooledSandboxCreator? = config.sandboxCreator
-    private val notifier = PoolDiscardNotifier(config.poolName, config.ownerId, config.sandboxDestroyer)
+    private val notifier = PoolDiscardNotifier(config.ownerId, config.sandboxDestroyer)
     private val reconcileState = ReconcileState(config.degradedThreshold)
     private val poolTracer = PoolTracer.from(config.connectionConfig)
 
@@ -566,10 +566,14 @@ class SandboxPool internal constructor(
                             null
                         }
                     if (manager == null) {
-                        notifier.skipped(sandboxId, PooledSandboxDestroyReason.RELEASE_ALL_IDLE)
+                        notifier.skipped(config.poolName, sandboxId, PooledSandboxDestroyReason.RELEASE_ALL_IDLE)
                         continue
                     }
-                    notifier.kill(sandboxId, PooledSandboxDestroyReason.RELEASE_ALL_IDLE) { manager.killSandbox(sandboxId) }
+                    notifier.kill(
+                        config.poolName,
+                        sandboxId,
+                        PooledSandboxDestroyReason.RELEASE_ALL_IDLE,
+                    ) { manager.killSandbox(sandboxId) }
                 } catch (e: Exception) {
                     logger.warn(
                         "releaseAllIdle: failed to kill sandbox (best-effort): pool_name={} sandbox_id={} error={}",
@@ -628,7 +632,7 @@ class SandboxPool internal constructor(
                         null
                     }
                 if (manager == null) {
-                    sandboxIds.forEach { notifier.skipped(it, PooledSandboxDestroyReason.RELEASE_ALL_IDLE) }
+                    sandboxIds.forEach { notifier.skipped(config.poolName, it, PooledSandboxDestroyReason.RELEASE_ALL_IDLE) }
                 } else {
                     val threadIndex = AtomicInteger()
                     val executor =
@@ -642,7 +646,11 @@ class SandboxPool internal constructor(
                         sandboxIds.forEach { sandboxId ->
                             executor.submit {
                                 try {
-                                    notifier.kill(sandboxId, PooledSandboxDestroyReason.RELEASE_ALL_IDLE) { manager.killSandbox(sandboxId) }
+                                    notifier.kill(
+                                        config.poolName,
+                                        sandboxId,
+                                        PooledSandboxDestroyReason.RELEASE_ALL_IDLE,
+                                    ) { manager.killSandbox(sandboxId) }
                                 } catch (e: Exception) {
                                     logger.warn(
                                         "releaseAllIdle(concurrency): failed to kill sandbox (best-effort): " +
@@ -765,6 +773,18 @@ class SandboxPool internal constructor(
         }
     }
 
+    /**
+     * Waits up to [timeout] for this pool's queued and running destroyer callbacks to finish.
+     * Call after stopping the operations that discard sandboxes, such as [releaseAllIdle] and
+     * [shutdown]. This waits for submitted callbacks. Remote cleanup still running after a forced
+     * stop can submit callbacks later. A zero timeout checks for pending callbacks without waiting.
+     *
+     * @return True when no callbacks are pending, or false if the timeout elapsed.
+     * @throws InterruptedException if interrupted while waiting.
+     */
+    @Throws(InterruptedException::class)
+    fun awaitSandboxDestroyerCallbacks(timeout: Duration): Boolean = notifier.awaitCallbacks(timeout)
+
     private fun resolveMaxIdle(): Int = stateStore.getMaxIdle(config.poolName) ?: currentMaxIdle
 
     private fun ensureAcquireRunActive(
@@ -829,7 +849,7 @@ class SandboxPool internal constructor(
         val restoreInterrupt = Thread.interrupted() || failure.isCausedByInterruption()
         try {
             try {
-                notifier.kill(sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK)
+                notifier.kill(config.poolName, sandbox, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK)
             } catch (cleanupFailure: Throwable) {
                 if (cleanupFailure !== failure) {
                     failure.addSuppressed(cleanupFailure)
@@ -919,7 +939,7 @@ class SandboxPool internal constructor(
         }
 
         fun completeIfDropped() {
-            sandboxIds.forEach { notifier.skipped(it, reason) }
+            sandboxIds.forEach { notifier.skipped(config.poolName, it, reason) }
             complete()
         }
 
@@ -967,13 +987,13 @@ class SandboxPool internal constructor(
                     reason,
                     e.message,
                 )
-                sandboxIds.forEach { notifier.skipped(it, reason) }
+                sandboxIds.forEach { notifier.skipped(config.poolName, it, reason) }
                 return
             }
         try {
             for (sandboxId in sandboxIds) {
                 try {
-                    notifier.kill(sandboxId, reason) { manager.killSandbox(sandboxId) }
+                    notifier.kill(config.poolName, sandboxId, reason) { manager.killSandbox(sandboxId) }
                     logger.debug(
                         "Killed discarded sandbox: pool_name={} sandbox_id={} source={}",
                         poolName,
@@ -1277,7 +1297,7 @@ class SandboxPool internal constructor(
                     killCancelledWarmups(chunk, source)
                 }
             } catch (e: RejectedExecutionException) {
-                chunk.forEach { notifier.skipped(it, PooledSandboxDestroyReason.WARMUP_ROLLBACK) }
+                chunk.forEach { notifier.skipped(config.poolName, it, PooledSandboxDestroyReason.WARMUP_ROLLBACK) }
                 logger.warn(
                     "Cancelled warmup cleanup rejected (best-effort, will expire server-side): " +
                         "pool_name={} count={} source={} error={}",
@@ -1307,13 +1327,13 @@ class SandboxPool internal constructor(
                     source,
                     e.message,
                 )
-                sandboxIds.forEach { notifier.skipped(it, PooledSandboxDestroyReason.WARMUP_ROLLBACK) }
+                sandboxIds.forEach { notifier.skipped(config.poolName, it, PooledSandboxDestroyReason.WARMUP_ROLLBACK) }
                 return
             }
         try {
             sandboxIds.forEach { sandboxId ->
                 try {
-                    notifier.kill(sandboxId, PooledSandboxDestroyReason.WARMUP_ROLLBACK) { manager.killSandbox(sandboxId) }
+                    notifier.kill(config.poolName, sandboxId, PooledSandboxDestroyReason.WARMUP_ROLLBACK) { manager.killSandbox(sandboxId) }
                     logger.debug(
                         "Killed cancelled warmup sandbox: pool_name={} sandbox_id={} source={}",
                         config.poolName,
@@ -2053,7 +2073,7 @@ class SandboxPool internal constructor(
         // cleanup, then restore it so executor shutdown semantics are preserved.
         val restoreInterrupt = Thread.interrupted() || failure.isCausedByInterruption()
         try {
-            notifier.kill(sandbox, PooledSandboxDestroyReason.WARMUP_ROLLBACK)
+            notifier.kill(config.poolName, sandbox, PooledSandboxDestroyReason.WARMUP_ROLLBACK)
         } catch (cleanupFailure: Throwable) {
             logger.warn(
                 "Pool warmup sandbox preparer cleanup failed: pool_name={} sandbox_id={} error={}",
@@ -2095,7 +2115,12 @@ class SandboxPool internal constructor(
                     .initializationConnectionConfig(warmupConnectionConfig.copyForSingleAttempt()),
             )
         config.warmupHealthCheck?.let { builder.healthCheck(it) }
-        builder.onCreateRollback = { id, failure -> notifier.afterKill(id, PooledSandboxDestroyReason.WARMUP_ROLLBACK, failure) }
+        builder.onCreateRollback = {
+                id,
+                failure,
+            ->
+            notifier.afterKill(config.poolName, id, PooledSandboxDestroyReason.WARMUP_ROLLBACK, failure)
+        }
         return builder.build()
     }
 
@@ -2141,7 +2166,12 @@ class SandboxPool internal constructor(
                     .connectionConfig(poolConnectionConfig),
             )
         config.acquireHealthCheck?.let { builder.healthCheck(it) }
-        builder.onCreateRollback = { id, failure -> notifier.afterKill(id, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK, failure) }
+        builder.onCreateRollback = {
+                id,
+                failure,
+            ->
+            notifier.afterKill(config.poolName, id, PooledSandboxDestroyReason.ACQUIRE_ROLLBACK, failure)
+        }
         val sandbox = builder.build()
         // Renew is a candidate-specific step; failure means kill+close and rethrow.
         try {

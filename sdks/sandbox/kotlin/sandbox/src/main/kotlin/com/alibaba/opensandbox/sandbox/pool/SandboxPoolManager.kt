@@ -28,6 +28,7 @@ import com.alibaba.opensandbox.sandbox.domain.pool.PoolStateStore
 import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyReason
 import com.alibaba.opensandbox.sandbox.domain.pool.PooledSandboxDestroyer
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -43,7 +44,7 @@ class SandboxPoolManager
         private val stateStore: PoolStateStore,
         private val connectionConfig: ConnectionConfig,
         private val ownerId: String,
-        private val sandboxDestroyer: PooledSandboxDestroyer?,
+        sandboxDestroyer: PooledSandboxDestroyer?,
     ) {
         @JvmOverloads
         constructor(
@@ -53,6 +54,7 @@ class SandboxPoolManager
         ) : this(stateStore, connectionConfig, ownerId, null)
 
         private val logger = LoggerFactory.getLogger(SandboxPoolManager::class.java)
+        private val notifier = PoolDiscardNotifier(ownerId, sandboxDestroyer)
 
         /**
          * Destroys a pool namespace.
@@ -82,7 +84,6 @@ class SandboxPoolManager
                     .connectionConfig(connectionConfig.copyWithoutConnectionPool())
                     .build()
 
-            val notifier = PoolDiscardNotifier(poolName, ownerId, sandboxDestroyer)
             var drained = 0
             var killed = 0
             try {
@@ -96,7 +97,7 @@ class SandboxPoolManager
                     val sandboxId = stateStore.tryTakeIdle(poolName) ?: break
                     drained++
                     try {
-                        notifier.kill(sandboxId, PooledSandboxDestroyReason.POOL_DESTROY) { manager.killSandbox(sandboxId) }
+                        notifier.kill(poolName, sandboxId, PooledSandboxDestroyReason.POOL_DESTROY) { manager.killSandbox(sandboxId) }
                         killed++
                     } catch (e: Exception) {
                         logger.warn(
@@ -140,6 +141,17 @@ class SandboxPoolManager
                 manager.close()
             }
         }
+
+        /**
+         * Waits up to [timeout] for this manager's queued and running destroyer callbacks across
+         * pool namespaces. Call after [destroy] returns and before exiting a short-lived process.
+         * A zero timeout checks for pending callbacks without waiting.
+         *
+         * @return True when no callbacks are pending, or false if the timeout elapsed.
+         * @throws InterruptedException if interrupted while waiting.
+         */
+        @Throws(InterruptedException::class)
+        fun awaitSandboxDestroyerCallbacks(timeout: Duration): Boolean = notifier.awaitCallbacks(timeout)
 
         private fun destroyedResult(poolName: String): PoolDestroyResult =
             PoolDestroyResult(
