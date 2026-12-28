@@ -174,3 +174,70 @@ func TestDefaultAllow_SkipsNoopKernelWritesAndPreservesTightening(t *testing.T) 
 	require.Len(t, scripts, 4)
 	require.Contains(t, scripts[3], "dyn_allow_v4 { 198.51.100.43 timeout 360s }")
 }
+
+func TestSkippedSubDeltaRenewalClampsDomainLedger(t *testing.T) {
+	ctx := context.Background()
+	var scripts []string
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+		scripts = append(scripts, script)
+		return nil, nil
+	})
+	now := time.Unix(1_000, 0)
+	m.tracker.now = func() time.Time { return now }
+
+	p, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	require.NoError(t, m.ApplyStatic(ctx, p))
+	scripts = nil
+
+	ip := netip.MustParseAddr("192.0.2.55")
+	shortAnswer := []ResolvedIP{{Addr: ip, TTL: 5 * time.Second}}
+
+	// T=0: install initial lease (1000 + 65 = 1065).
+	require.NoError(t, m.AddResolvedDomain(ctx, "a.example.com", shortAnswer))
+	require.Len(t, scripts, 1)
+	installed := m.tracker.dynamicIPs[ip]
+	require.Equal(t, now.Add(ClampTTL(5*time.Second)), installed)
+	require.Equal(t, installed, m.domains["a.example.com"].addresses[ip].dnsUntil)
+
+	// T=9s (< leaseExtendMinDelta): kernel write skipped; domain dnsUntil must
+	// remain clamped to the actual installed kernel deadline (no drift).
+	now = now.Add(leaseExtendMinDelta - time.Second)
+	require.NoError(t, m.AddResolvedDomain(ctx, "a.example.com", shortAnswer))
+	require.Len(t, scripts, 1)
+	require.Equal(t, installed, m.tracker.dynamicIPs[ip])
+	require.Equal(t, installed, m.domains["a.example.com"].addresses[ip].dnsUntil)
+
+	// Background applyDomainRefresh with a <10s delta must also stay clamped.
+	require.NoError(t, m.applyDomainRefresh(ctx, "a.example.com", m.domains["a.example.com"], shortAnswer))
+	require.Len(t, scripts, 1)
+	require.Equal(t, installed, m.tracker.dynamicIPs[ip])
+	require.Equal(t, installed, m.domains["a.example.com"].addresses[ip].dnsUntil)
+
+	// T=13s (52s real lease left < 60s domainRefreshLead): refreshDomains must
+	// trigger on time and extend both kernel and domain deadlines.
+	now = time.Unix(1_013, 0)
+	lookups := 0
+	m.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return shortAnswer, nil
+	})
+	require.Equal(t, 1, lookups, "clamped dnsUntil must not delay background revalidation")
+	require.Len(t, scripts, 2)
+	refreshed := now.Add(ClampTTL(5 * time.Second))
+	require.Equal(t, refreshed, m.tracker.dynamicIPs[ip])
+	require.Equal(t, refreshed, m.domains["a.example.com"].addresses[ip].dnsUntil)
+
+	// Repeat the <10s skip and advance past real kernel expiry without refresh:
+	// ApplyStatic must not resurrect the expired kernel lease.
+	now = now.Add(leaseExtendMinDelta - time.Second)
+	require.NoError(t, m.AddResolvedDomain(ctx, "a.example.com", shortAnswer))
+	require.Len(t, scripts, 2)
+	require.Equal(t, refreshed, m.domains["a.example.com"].addresses[ip].dnsUntil)
+
+	now = refreshed.Add(3 * time.Second)
+	require.NoError(t, m.ApplyStatic(ctx, p))
+	require.Len(t, scripts, 3)
+	require.NotContains(t, scripts[2], ip.String(), "expired kernel lease must not be resurrected by ApplyStatic")
+	require.NotContains(t, m.tracker.dynamicIPs, ip)
+}
