@@ -849,6 +849,10 @@ func (r *BatchSandboxReconciler) assignPool(ctx context.Context, batchSbx *sandb
 
 	oldSbx := batchSbx.DeepCopy()
 	batchSbx.Spec.PoolRef = poolName
+	// The template only feeds the assignment predicates (image, nodeSelector,
+	// resources). A pooled sandbox runs on Pool pods, and PoolReconciler only
+	// allocates sandboxes without a template, so drop it once a Pool is chosen.
+	batchSbx.Spec.Template = nil
 	patch := client.MergeFrom(oldSbx)
 	if err := r.Patch(ctx, batchSbx, patch); err != nil {
 		return false, fmt.Errorf("failed to patch poolRef: %w", err)
