@@ -514,6 +514,12 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 
 		// Once we leave Pausing, reconciliation no longer visits this snapshot.
 		// Publish PauseFailed with the phase so the server can retry the pause.
+		// This intentionally diverges from the RetryOnConflict helpers above:
+		// a status write conflict returns to controller-runtime and the fresh
+		// reconcile recomputes the pod check instead of retrying in place.
+		// PauseObservedGeneration is the generation that informed this decision;
+		// Status().Update carries that same version, so a conflict cannot leave
+		// the acknowledgement ahead of the observed spec.
 		updated := bs.DeepCopy()
 		updated.Status.Phase = phase
 		updated.Status.PauseObservedGeneration = bs.Generation

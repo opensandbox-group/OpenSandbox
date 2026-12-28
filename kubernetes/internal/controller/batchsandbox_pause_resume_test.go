@@ -1898,48 +1898,75 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 }
 
 func TestReconcile_PauseRetryAfterFailedConditionWrite(t *testing.T) {
-	ctx := context.Background()
-	r, bs, _, snapshot := newFailedPooledPause(t)
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(bs)}
-	apiClient := r.Client.(client.WithWatch)
-	r.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
-		SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-			if b, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && name == "status" &&
-				hasTrueBatchSandboxCondition(b.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed) {
+	for _, tc := range []struct {
+		name        string
+		transient   func(*sandboxv1alpha1.BatchSandbox) error
+		isTransient func(error) bool
+	}{
+		{
+			name: "ServiceUnavailable",
+			transient: func(*sandboxv1alpha1.BatchSandbox) error {
 				return apierrors.NewServiceUnavailable("failed to record PauseFailed")
-			}
-			return c.SubResource(name).Update(ctx, obj, opts...)
+			},
+			isTransient: apierrors.IsServiceUnavailable,
 		},
-	})
-	_, err := r.Reconcile(ctx, req)
-	require.True(t, apierrors.IsServiceUnavailable(err), "unexpected error: %v", err)
-	require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
-	require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, bs.Status.Phase)
+		{
+			name: "Conflict",
+			transient: func(bs *sandboxv1alpha1.BatchSandbox) error {
+				return apierrors.NewConflict(
+					sandboxv1alpha1.GroupVersion.WithResource("batchsandboxes").GroupResource(),
+					bs.Name,
+					fmt.Errorf("failed to record PauseFailed"),
+				)
+			},
+			isTransient: apierrors.IsConflict,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r, bs, _, snapshot := newFailedPooledPause(t)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(bs)}
+			apiClient := r.Client.(client.WithWatch)
+			r.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if b, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && name == "status" &&
+						hasTrueBatchSandboxCondition(b.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed) {
+						return tc.transient(b)
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+			})
+			_, err := r.Reconcile(ctx, req)
+			require.True(t, tc.isTransient(err), "unexpected error: %v", err)
+			require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
+			require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, bs.Status.Phase)
 
-	r.Client = apiClient
-	_, err = r.Reconcile(ctx, req)
-	require.NoError(t, err)
-	require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
-	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, bs.Status.Phase)
-	require.Equal(t, bs.Generation, bs.Status.PauseObservedGeneration)
-	require.True(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
+			r.Client = apiClient
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
+			require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, bs.Status.Phase)
+			require.Equal(t, bs.Generation, bs.Status.PauseObservedGeneration)
+			require.True(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
 
-	// The server clears spec.pause before setting it again only when it sees PauseFailed.
-	bs.Spec.Pause = nil
-	require.NoError(t, apiClient.Update(ctx, bs))
-	bs.Spec.Pause = ptr.To(true)
-	require.NoError(t, apiClient.Update(ctx, bs))
-	// One pass deletes the failed snapshot, the next starts the new attempt.
-	for range 2 {
-		_, err = r.Reconcile(ctx, req)
-		require.NoError(t, err)
+			// The server clears spec.pause before setting it again only when it sees PauseFailed.
+			bs.Spec.Pause = nil
+			require.NoError(t, apiClient.Update(ctx, bs))
+			bs.Spec.Pause = ptr.To(true)
+			require.NoError(t, apiClient.Update(ctx, bs))
+			// One pass deletes the failed snapshot, the next starts the new attempt.
+			for range 2 {
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+			replacement := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(snapshot), replacement))
+			require.NotEqual(t, snapshot.UID, replacement.UID)
+			require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, bs.Status.Phase)
+			assert.False(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
+		})
 	}
-	replacement := &sandboxv1alpha1.SandboxSnapshot{}
-	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(snapshot), replacement))
-	require.NotEqual(t, snapshot.UID, replacement.UID)
-	require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
-	assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, bs.Status.Phase)
-	assert.False(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
 }
 
 func TestPersistRuntimeView_PreservesPauseFailedConditionFromLatestStatus(t *testing.T) {
