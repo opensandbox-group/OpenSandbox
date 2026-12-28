@@ -17,7 +17,6 @@ package iptables
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
@@ -32,32 +31,41 @@ import (
 // redirected. `meta skuid` is nft-native — no `owner` xtables extension involved.
 const mitmRedirectNftTable = constants.NftTableMitmRedirect
 
-func transparentHTTPRules(localPort int, mitmUID uint32, dports, op string) [][]string {
+func transparentHTTPRulesForFamily(binary, loopbackCIDR string, localPort int, mitmUID uint32, dports, op string) [][]string {
 	target := strconv.Itoa(localPort)
 	uid := strconv.FormatUint(uint64(mitmUID), 10)
-	loopRules := [][]string{
-		{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-m", "multiport", "--dports", dports, "-j", "RETURN"},
+	rules := [][]string{
+		{binary, "-t", "nat", op, "OUTPUT", "-p", "tcp", "-d", loopbackCIDR, "-m", "multiport", "--dports", dports, "-j", "RETURN"},
 	}
 	for _, mark := range scanRuleMarks(op) {
-		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", mark, "-j", "RETURN"})
+		rules = append(rules, []string{binary, "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", mark, "-j", "RETURN"})
 	}
 	if op == "-D" || config.EnvGet(constants.EnvBlockedWebhook) != "" {
-		loopRules = append(loopRules, []string{"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", constants.BlockedWebhookMarkHex, "-j", "RETURN"})
+		rules = append(rules, []string{binary, "-t", "nat", op, "OUTPUT", "-p", "tcp", "-m", "mark", "--mark", constants.BlockedWebhookMarkHex, "-j", "RETURN"})
 	}
-	redir := [][]string{
-		{
-			"iptables", "-t", "nat", op, "OUTPUT", "-p", "tcp",
-			"-m", "owner", "!", "--uid-owner", uid,
-			"-m", "multiport", "--dports", dports,
-			"-j", "REDIRECT", "--to-ports", target,
-		},
-	}
-	return append(loopRules, redir...)
+	rules = append(rules, []string{
+		binary, "-t", "nat", op, "OUTPUT", "-p", "tcp",
+		"-m", "owner", "!", "--uid-owner", uid,
+		"-m", "multiport", "--dports", dports,
+		"-j", "REDIRECT", "--to-ports", target,
+	})
+	return rules
 }
 
-// transparentNftScript renders the same policy as transparentHTTPRules for nft, for BOTH address
-// families (the iptables path only ever covered IPv4; on an IPv6-only network that is the whole
-// traffic). Idempotent: the tables are deleted first (a missing table is retried without the delete).
+func transparentHTTPRules(localPort int, mitmUID uint32, dports, op string) [][]string {
+	return transparentHTTPRulesWithIPv6(localPort, mitmUID, dports, op, true)
+}
+
+func transparentHTTPRulesWithIPv6(localPort int, mitmUID uint32, dports, op string, includeIPv6 bool) [][]string {
+	rules := transparentHTTPRulesForFamily("iptables", "127.0.0.0/8", localPort, mitmUID, dports, op)
+	if includeIPv6 {
+		rules = append(rules, transparentHTTPRulesForFamily("ip6tables", "::1/128", localPort, mitmUID, dports, op)...)
+	}
+	return rules
+}
+
+// transparentNftScript renders the same policy as transparentHTTPRules for nft across both address
+// families. Idempotent: the tables are deleted first (a missing table is retried without the delete).
 func transparentNftScript(localPort int, mitmUID uint32, dports string) string {
 	ports := strings.Join(strings.Split(dports, ","), ", ")
 	uid := strconv.FormatUint(uint64(mitmUID), 10)
@@ -127,45 +135,48 @@ func SetupTransparentHTTP(localPort int, mitmUID uint32, dports string) error {
 	if strings.TrimSpace(dports) == "" {
 		return fmt.Errorf("iptables transparent: empty dports")
 	}
-	target := strconv.Itoa(localPort)
-	uid := strconv.FormatUint(uint64(mitmUID), 10)
-	ctx := context.Background()
-	r := defaultRedirectRunner()
+	return defaultRedirectRunner().setupTransparentHTTP(context.Background(), localPort, mitmUID, dports)
+}
+
+func (r redirectRunner) setupTransparentHTTP(ctx context.Context, localPort int, mitmUID uint32, dports string) error {
 	if redirectBackend() == backendNft {
 		return setupTransparentNft(ctx, r, localPort, mitmUID, dports)
 	}
 	removeTransparentNft(ctx, r)
-	log.Infof("installing iptables transparent: OUTPUT tcp dport %s -> 127.0.0.1:%s (skip uid %s)", dports, target, uid)
+	includeIPv6 := r.ipv6Available()
+	families := "ip"
+	if includeIPv6 {
+		families = "ip + ip6"
+	}
+	log.Infof("installing iptables transparent: OUTPUT tcp dport %s -> :%d (skip uid %d), %s", dports, localPort, mitmUID, families)
 
 	// Remove any pre-existing duplicate rules (including legacy unscoped loopback RETURN) before appending.
-	for _, old := range append(
-		[][]string{{"iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"}},
-		transparentHTTPRules(localPort, mitmUID, dports, "-D")...,
-	) {
-		_, _ = exec.Command(old[0], old[1:]...).CombinedOutput()
+	stale := [][]string{{"iptables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-d", "127.0.0.0/8", "-j", "RETURN"}}
+	if includeIPv6 {
+		stale = append(stale, []string{"ip6tables", "-t", "nat", "-D", "OUTPUT", "-p", "tcp", "-d", "::1/128", "-j", "RETURN"})
+	}
+	stale = append(stale, transparentHTTPRulesWithIPv6(localPort, mitmUID, dports, "-D", includeIPv6)...)
+	for _, old := range stale {
+		_, _ = r.runCommand(ctx, old)
 	}
 
-	rules := transparentHTTPRules(localPort, mitmUID, dports, "-A")
+	rules := transparentHTTPRulesWithIPv6(localPort, mitmUID, dports, "-A", includeIPv6)
 	var applied [][]string
 	for _, args := range rules {
-		if output, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+		if output, err := r.runCommand(ctx, args); err != nil {
 			wrapped := fmt.Errorf("iptables transparent: %v (output: %s)", err, output)
-			if redirectBackend() == backendIptables || !isIptablesXtExtensionError(wrapped) {
+			_ = r.rollbackRedirectRules(ctx, applied)
+			if redirectBackend() == backendIptables || !(isIptablesXtExtensionError(wrapped) || isIptablesNftOutputAppendMissingChain(wrapped)) {
 				return wrapped
 			}
 			// The kernel has nf_tables but not the xtables extension the rule needs: undo what
-			// was appended and express the same rules natively.
+			// was appended and express the same rules natively across both families.
 			log.Warnf("iptables transparent failed in nft backend; falling back to native nft redirect: %v", wrapped)
-			for i := len(applied) - 1; i >= 0; i-- {
-				del := append([]string{}, applied[i]...)
-				del[3] = "-D"
-				_, _ = exec.Command(del[0], del[1:]...).CombinedOutput()
-			}
 			return setupTransparentNft(ctx, r, localPort, mitmUID, dports)
 		}
 		applied = append(applied, args)
 	}
-	log.Infof("iptables transparent rules installed successfully")
+	log.Infof("iptables transparent rules installed successfully (%s)", families)
 	return nil
 }
 
@@ -176,11 +187,15 @@ func RemoveTransparentHTTP(localPort int, mitmUID uint32, dports string) {
 	if localPort <= 0 || strings.TrimSpace(dports) == "" {
 		return
 	}
-	removeTransparentNft(context.Background(), defaultRedirectRunner())
-	rules := transparentHTTPRules(localPort, mitmUID, dports, "-D")
+	defaultRedirectRunner().removeTransparentHTTP(context.Background(), localPort, mitmUID, dports)
+}
+
+func (r redirectRunner) removeTransparentHTTP(ctx context.Context, localPort int, mitmUID uint32, dports string) {
+	removeTransparentNft(ctx, r)
+	rules := transparentHTTPRulesWithIPv6(localPort, mitmUID, dports, "-D", r.ipv6Available())
 	for i := len(rules) - 1; i >= 0; i-- {
 		args := rules[i]
-		if output, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+		if output, err := r.runCommand(ctx, args); err != nil {
 			log.Warnf("iptables transparent remove rule (ignored): %v (output: %s)", err, strings.TrimSpace(string(output)))
 		}
 	}

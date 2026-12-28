@@ -67,6 +67,45 @@ exit 1
 	require.Equal(t, "nft", order[0])
 }
 
+func TestCleanupScriptRemovesStaleIPv6TransparentLoopbackRule(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "bin")
+	require.NoError(t, os.Mkdir(binDir, 0o755))
+	v6Log := filepath.Join(tmpDir, "ip6tables.log")
+
+	writeExecutable(t, filepath.Join(binDir, "nft"), `#!/bin/sh
+exit 0
+`)
+	writeExecutable(t, filepath.Join(binDir, "iptables"), `#!/bin/sh
+exit 0
+`)
+	writeExecutable(t, filepath.Join(binDir, "ip6tables"), `#!/bin/sh
+if [ "$1" = "-t" ] && [ "$2" = "nat" ] && [ "$3" = "-S" ] && [ "$4" = "OUTPUT" ]; then
+  printf '%s\n' \
+    '-P OUTPUT ACCEPT' \
+    '-A OUTPUT -d ::1/128 -p tcp -m multiport --dports 80,443 -j RETURN' \
+    '-A OUTPUT -p tcp -m owner ! --uid-owner 10042 -m multiport --dports 80,443 -j REDIRECT --to-ports 18081'
+  exit 0
+fi
+printf '%s\n' "$*" >> "`+v6Log+`"
+exit 0
+`)
+	writeExecutable(t, filepath.Join(binDir, "pkill"), `#!/bin/sh
+exit 1
+`)
+
+	cmd := exec.Command("sh", "scripts/cleanup.sh")
+	cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	gotBytes, err := os.ReadFile(v6Log)
+	require.NoError(t, err)
+	got := string(gotBytes)
+	require.Contains(t, got, "-t nat -D OUTPUT -d ::1/128 -p tcp -m multiport --dports 80,443 -j RETURN")
+	require.Contains(t, got, "-t nat -D OUTPUT -p tcp -m owner ! --uid-owner 10042 -m multiport --dports 80,443 -j REDIRECT --to-ports 18081")
+}
+
 func writeExecutable(t *testing.T, path string, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(strings.TrimLeft(content, "\n")), 0o755))
