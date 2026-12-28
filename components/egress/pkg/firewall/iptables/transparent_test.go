@@ -324,3 +324,37 @@ func TestRemoveTransparentHTTPRemovesBothFamiliesInReverseOrder(t *testing.T) {
 		t.Fatalf("expected iptables loopback RETURN removed last, got %q", deletes[len(deletes)-1])
 	}
 }
+
+func TestSetupTransparentHTTPAbortsNftFallbackWhenRollbackFails(t *testing.T) {
+	t.Setenv(RedirectBackendEnv, "auto")
+	var nftSetupCalled bool
+	sawAppendFail := false
+	r := redirectRunner{
+		runCommand: func(_ context.Context, args []string) ([]byte, error) {
+			cmd := joinRule(args)
+			if args[0] == "ip6tables" && args[3] == "-A" && strings.Contains(cmd, "--uid-owner") {
+				sawAppendFail = true
+				return []byte("ip6tables: No chain/target/match by that name."), errors.New("exit status 1")
+			}
+			if sawAppendFail && args[0] == "iptables" && args[3] == "-D" && strings.Contains(cmd, "-j REDIRECT") {
+				return []byte("iptables: Resource temporarily unavailable"), errors.New("exit status 4")
+			}
+			return nil, nil
+		},
+		runNft: func(_ context.Context, script string) ([]byte, error) {
+			if strings.Contains(script, "add table ") {
+				nftSetupCalled = true
+			}
+			return nil, nil
+		},
+		hasIPv6: func() bool { return true },
+	}
+
+	err := r.setupTransparentHTTP(context.Background(), 18081, 10042, "80,443")
+	if err == nil || !strings.Contains(err.Error(), "rollback failed before nft fallback") {
+		t.Fatalf("expected rollback failure error before nft fallback, got: %v", err)
+	}
+	if nftSetupCalled {
+		t.Fatal("must not install nft fallback when IPv4 REDIRECT rollback failed")
+	}
+}

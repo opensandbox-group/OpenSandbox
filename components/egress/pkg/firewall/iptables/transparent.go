@@ -165,13 +165,18 @@ func (r redirectRunner) setupTransparentHTTP(ctx context.Context, localPort int,
 	for _, args := range rules {
 		if output, err := r.runCommand(ctx, args); err != nil {
 			wrapped := fmt.Errorf("iptables transparent: %v (output: %s)", err, output)
-			_ = r.rollbackRedirectRules(ctx, applied)
 			if redirectBackend() == backendIptables || !(isIptablesXtExtensionError(wrapped) || isIptablesNftOutputAppendMissingChain(wrapped)) {
+				if rollbackErr := r.rollbackRedirectRules(ctx, applied); rollbackErr != nil {
+					return fmt.Errorf("iptables transparent rollback failed (%v) after error: %w", rollbackErr, wrapped)
+				}
 				return wrapped
 			}
 			// The kernel has nf_tables but not the xtables extension the rule needs: undo what
 			// was appended and express the same rules natively across both families.
 			log.Warnf("iptables transparent failed in nft backend; falling back to native nft redirect: %v", wrapped)
+			if rollbackErr := r.rollbackRedirectRules(ctx, applied); rollbackErr != nil {
+				return fmt.Errorf("iptables transparent rollback failed before nft fallback after iptables error %v: %w", wrapped, rollbackErr)
+			}
 			return setupTransparentNft(ctx, r, localPort, mitmUID, dports)
 		}
 		applied = append(applied, args)
