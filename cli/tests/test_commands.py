@@ -1660,18 +1660,19 @@ class TestFileWrite:
         assert result.exit_code == 0
         mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="utf-8")
 
-    def test_write_converts_piped_utf8_to_encoding(self) -> None:
+    @pytest.mark.parametrize("source", ["gbk", "utf-8"])
+    def test_write_does_not_convert_piped_bytes_to_encoding(self, source: str) -> None:
         mock_sb = MagicMock()
+        data = "中文\r\n".encode(source)
         result = _invoke(
-            CliRunner(charset="cp1252"),
+            CliRunner(charset="cp936"),
             ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "gbk"],
             sandbox=mock_sb,
-            input="中文\n".encode(),
+            input=data,
         )
         assert result.exit_code == 0
-        mock_sb.files.write_file.assert_called_once_with(
-            "/tmp/test.txt", "中文\n", encoding="gbk"
-        )
+        assert "--encoding does not convert piped input" in result.stderr
+        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="gbk")
 
 
 class TestFileTransfer:
@@ -2197,6 +2198,15 @@ bindings: []
         mock_sb.credential_vault.create.assert_called_once_with(
             credentials=credentials, bindings=[]
         )
+
+    def test_create_rejects_stdin_that_is_not_utf8(self) -> None:
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["credential-vault", "create", "sb-1", "--file", "-", "-o", "json"],
+            input="名称: 值\n".encode("gbk"),
+        )
+        assert result.exit_code == 1
+        assert "Failed to read credential vault payload from -" in result.output
 
     def test_delete_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()

@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +44,7 @@ def _read_payload(payload_file: str) -> dict[str, Any]:
         if payload_file == "-":
             # UTF-8 like the file branch; the text stream uses the ANSI code
             # page on Windows.
-            raw = sys.stdin.buffer.read().decode("utf-8")
+            raw = click.get_binary_stream("stdin").read().decode("utf-8")
         else:
             path = Path(payload_file)
             if path.is_dir():

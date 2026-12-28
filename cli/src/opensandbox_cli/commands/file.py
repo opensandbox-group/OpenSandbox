@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import codecs
 import os
 import stat
 import sys
@@ -86,7 +85,11 @@ def file_cat(
 @click.argument("sandbox_id")
 @click.argument("path")
 @click.option("--content", "-c", default=None, help="Content to write. Reads from stdin if not provided.")
-@click.option("--encoding", default="utf-8", help="File encoding.")
+@click.option(
+    "--encoding",
+    default="utf-8",
+    help="Encoding for --content or typed input. Piped input is written unchanged.",
+)
 @_mode_option()
 @click.option("--owner", default=None, help="File owner.")
 @click.option("--group", default=None, help="File group.")
@@ -113,11 +116,11 @@ def file_write(
         click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
         file_content = sys.stdin.read()
     else:
-        # On Windows sys.stdin decodes piped UTF-8 with the ANSI code page and
-        # rewrites line endings, so take the bytes as they are.
-        piped = sys.stdin.buffer.read()
-        utf8 = codecs.lookup(encoding).name == "utf-8"
-        file_content = piped if utf8 else piped.decode("utf-8")
+        # Text mode would decode the pipe with the ANSI code page on Windows
+        # and rewrite line endings, so keep the bytes.
+        if encoding != "utf-8":
+            obj.output.warning("--encoding does not convert piped input")
+        file_content = click.get_binary_stream("stdin").read()
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
