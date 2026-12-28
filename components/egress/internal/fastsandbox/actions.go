@@ -368,7 +368,14 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			return http.StatusInternalServerError, err
 		}
 	}
-	if !registered || env.Binding.IsRemoval() {
+	// A failed deny-first install can leave a registry entry whose fence was
+	// never published here. Its retry is still a new registration. Input for
+	// a published subject also waits for an unconfirmed Policy abort.
+	s.mu.RLock()
+	published := s.fenceMatchesLocked(subj, fence)
+	unconfirmed := s.checkpointFences[subj].policy != nil
+	s.mu.RUnlock()
+	if !published || unconfirmed || env.Binding.IsRemoval() {
 		if err := s.checkBindingSeals(subj, fence, env.Binding.IsRemoval()); err != nil {
 			if errors.Is(err, errSealConflict) {
 				return http.StatusConflict, err
@@ -376,6 +383,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			return http.StatusServiceUnavailable, err
 		}
 	}
+	var inputErr error
 	if !env.Binding.IsRemoval() {
 		// Policy first: its reload result is the validation policy for the
 		// vault reload (a template clone's vault hosts are covered by the
@@ -387,7 +395,11 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if seed == nil {
 			seed = pol
 		}
-		s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		// Input that has to wait only installs deny-first. Loading the Vault
+		// now would hold it degraded beyond the pause.
+		if inputErr = s.checkBindingInput(subj, fence); inputErr == nil {
+			s.rehydrateVaultReload(subj, fence, seed, policyDegraded)
+		}
 	}
 	setBindingStarted := time.Now()
 	installStarted := time.Now()
@@ -456,13 +468,16 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		log.Infof("subject %s: binding removed (deny-first)", subj)
 		return http.StatusOK, nil
 	}
+	if inputErr != nil {
+		if errors.Is(inputErr, errSealConflict) {
+			return http.StatusConflict, inputErr
+		}
+		return http.StatusServiceUnavailable, inputErr
+	}
 	// Install the binding policy (or honor the file-backed record that
 	// supersedes it) through the policy commit protocol.
 	policyStarted := time.Now()
 	if err := s.applyBindingPolicyLocked(subj, fence, pol, state == subject.StateActive); err != nil {
-		if errors.Is(err, errSealConflict) {
-			return http.StatusConflict, err
-		}
 		log.Errorf("subject %s: binding policy commit failed: %v", subj, err)
 		return http.StatusInternalServerError, fmt.Errorf("binding policy commit: %w", err)
 	}

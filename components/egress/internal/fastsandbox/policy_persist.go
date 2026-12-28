@@ -384,22 +384,7 @@ func (s *fastSandboxPolicyServer) applyBindingPolicyLocked(subj subject.Subject,
 		s.mu.Lock()
 		entry = nil
 	}
-	pp, unconfirmed := s.policyFiles, s.checkpointFences[subj].policy != nil
-	sealsNothing := entry != nil && entry.sealsNothing()
 	s.mu.Unlock()
-	if sealsNothing && pp != nil {
-		// Nothing recorded supersedes this input, but the pause that owns the
-		// seal exported the subject without a policy. The input has to wait
-		// for its cancellation; deny-first is already installed. A seal of
-		// another attachment is released by its import instead.
-		owner, _, err := pp.readSeal(subj)
-		if err != nil {
-			return fmt.Errorf("policy seal: %w", err)
-		}
-		if unconfirmed || (owner != nil && owner.Fence == fence) {
-			return errSealConflict
-		}
-	}
 	if entry != nil {
 		log.Infof("subject %s: binding input superseded by the recorded policy (revision %d)", subj, entry.revision)
 		return nil

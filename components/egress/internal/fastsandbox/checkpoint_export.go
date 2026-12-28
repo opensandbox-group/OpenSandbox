@@ -92,6 +92,28 @@ func (s *fastSandboxPolicyServer) checkBindingSeals(subj subject.Subject, fence 
 	return nil
 }
 
+// checkBindingInput refuses input that no recorded policy supersedes while a
+// pause of the same attachment holds the seal of an empty Policy export. The
+// input has to wait for the cancellation. A seal of another attachment is
+// released by its import instead. The caller holds the subject commit lock.
+func (s *fastSandboxPolicyServer) checkBindingInput(subj subject.Subject, fence subject.Fencing) error {
+	s.mu.RLock()
+	pp, entry := s.policyFiles, s.policies[subj]
+	held := pp != nil && entry != nil && entry.fence == fence && entry.sealsNothing()
+	s.mu.RUnlock()
+	if !held {
+		return nil
+	}
+	owner, _, err := pp.readSeal(subj)
+	if err != nil {
+		return err
+	}
+	if owner != nil && owner.Fence == fence {
+		return errSealConflict
+	}
+	return nil
+}
+
 func (p *subjectStateDir) checkBindingSeal(subj subject.Subject, fence subject.Fencing, purge bool, requireRecovery func(string)) error {
 	owner, marker, err := p.readSeal(subj)
 	if err != nil && !purge {

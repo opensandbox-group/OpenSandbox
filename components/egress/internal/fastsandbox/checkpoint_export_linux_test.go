@@ -211,6 +211,45 @@ func TestCheckpointExportAbortBeforeRegistrationRetriesUnconfirmedRemoval(t *tes
 	}
 }
 
+// A failed deny-first install leaves the subject in the registry without a
+// published fence. Its retry must not overwrite the pending abort.
+func TestCheckpointExportAbortSurvivesFailedRegistration(t *testing.T) {
+	for _, kind := range []string{"VAULT", "POLICY"} {
+		t.Run(kind, func(t *testing.T) {
+			s, reg, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+			require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+			c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+			checkpointAction(t, s, kind+"_EXPORT", filepath.Join(t.TempDir(), "bundle.json"), c, 200)
+
+			next, nextReg, nft := fastSandboxTestServer(t)
+			next.SetVaultFiles(s.vaultFiles)
+			next.SetPolicyFiles(s.policyFiles)
+			bind := bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())
+			nft.denyFirstErr = errors.New("nft busy")
+			require.Equal(t, 500, doAction(t, next, bind).Code)
+			nft.denyFirstErr = nil
+			dir := &next.vaultFiles.subjectStateDir
+			if kind == "POLICY" {
+				dir = &next.policyFiles.subjectStateDir
+			}
+			open := dir.newFile
+			dir.newFile = func(path string) (vaultFileStore, error) {
+				f, err := open(path)
+				return unconfirmedSealRemoval{f}, err
+			}
+			checkpointAction(t, next, kind+"_ABORT_EXPORT", "", c, 503)
+			dir.newFile = open
+			require.Equal(t, 503, doAction(t, next, bind).Code)
+			checkpointAction(t, next, kind+"_ABORT_EXPORT", "", c, 200)
+			setBindingAndReady(t, next, nextReg, testUID, testIP, vaultAllowPolicy())
+			require.Equal(t, 200, doVault(t, next, "GET", testUID, "", "").Code)
+			require.Equal(t, 200, doPolicy(t, next, "GET", testUID, "", "").Code)
+		})
+	}
+}
+
 // A canceled pause must leave a policy-less subject exactly as it was, or a
 // later binding would count as superseded and never reach data-plane-ready.
 func TestCheckpointExportAbortFilelessPolicyAllowsRebind(t *testing.T) {
@@ -226,6 +265,8 @@ func TestCheckpointExportAbortFilelessPolicyAllowsRebind(t *testing.T) {
 			s, reg, _ := fastSandboxTestServer(t)
 			mutationPersistence(t, s)
 			setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+			require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+			vault := doVault(t, s, "GET", testUID, "", "").Body.String()
 			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, nil)).Code)
 			require.Equal(t, 404, doPolicy(t, s, "GET", testUID, "", "").Code)
 			c := actionhandler.CheckpointExport{UID: "pause", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
@@ -249,6 +290,10 @@ func TestCheckpointExportAbortFilelessPolicyAllowsRebind(t *testing.T) {
 			require.Equal(t, 200, rec.Code)
 			require.Contains(t, rec.Body.String(), `"revision":1`)
 			require.FileExists(t, filepath.Join(s.policyFiles.dir, testUID+".json"))
+			rec = doVault(t, s, "GET", testUID, "", "")
+			require.Equal(t, 200, rec.Code)
+			require.JSONEq(t, vault, rec.Body.String())
+			require.Empty(t, s.actionStatusResponse().DegradedVaults)
 		})
 	}
 }
