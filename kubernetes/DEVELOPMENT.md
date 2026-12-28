@@ -22,7 +22,7 @@ Repeat steps 2–6 until the feature is complete and all tests pass.
 
 ## Prerequisites
 
-- **Go 1.24+** — match the version in `go.mod`
+- **Go 1.26+** — match the version in `go.mod`
 - **Docker** — for building images and running e2e tests
 - **Kind** — for e2e test clusters (`go install sigs.k8s.io/kind@v0.20.0`)
 - **kubectl** — for manual cluster interaction
@@ -53,19 +53,28 @@ make run
 kubernetes/
 ├── apis/sandbox/v1alpha1/         # CRD type definitions (source of truth for API shapes)
 │   ├── batchsandbox_types.go
-│   └── pool_types.go
+│   ├── pool_types.go
+│   └── sandboxsnapshot_types.go
 ├── cmd/
 │   ├── controller/main.go         # Controller manager entry point
-│   └── task-executor/main.go      # Task-executor entry point
+│   ├── task-executor/main.go      # Task-executor entry point
+│   ├── image-committer/           # Snapshot commit Job binary
+│   ├── qemu-checkpoint-helper/    # QEMU VM-state export and resume helper
+│   └── vmstate-loader/            # QEMU VM-state restore helper
 ├── internal/
 │   ├── controller/                # Core reconcilers and allocator
 │   │   ├── batchsandbox_controller.go   # BatchSandbox reconciler
+│   │   ├── batchsandbox_pause_resume.go # Pause and resume handling
 │   │   ├── pool_controller.go          # Pool reconciler
+│   │   ├── sandboxsnapshot_controller.go # SandboxSnapshot reconciler
 │   │   ├── allocator.go               # In-memory allocation store + annotation syncer
-│   │   ├── allocator_mock.go          # gomock-generated mocks
+│   │   ├── allocator_mock_test.go     # gomock-generated mocks
 │   │   ├── apis.go                    # Annotation/label constants, parse helpers
 │   │   ├── pool_update.go            # Rolling update strategy
+│   │   ├── algorithm/                 # Pod allocation algorithm
 │   │   ├── eviction/                  # Pod eviction interface + factory + default
+│   │   ├── poolassign/                # Automatic pool assignment
+│   │   ├── recycle/                   # Recycling of pods returned to a pool
 │   │   └── strategy/                  # Strategy interfaces + factories + defaults
 │   │       ├── pool_strategy.go
 │   │       └── task_scheduling_strategy.go
@@ -73,6 +82,7 @@ kubernetes/
 │   │   ├── interface.go           # TaskScheduler interface
 │   │   ├── types.go               # Task, TaskState types
 │   │   └── default_scheduler.go
+│   ├── snapshot/                  # Snapshot contracts, image building, QEMU VM state
 │   ├── task-executor/             # Task execution runtime (runs inside sandbox pods)
 │   │   ├── config/                # CLI flags, env vars, klog setup
 │   │   ├── manager/               # TaskManager interface + in-memory implementation
@@ -81,6 +91,7 @@ kubernetes/
 │   │   ├── storage/               # File-based task persistence
 │   │   ├── types/                 # Internal task and status types
 │   │   └── utils/
+│   ├── telemetry/                 # OpenTelemetry setup
 │   └── utils/
 │       ├── expectations/          # Scale expectation tracking
 │       ├── fieldindex/            # Cache field index registration
@@ -89,21 +100,26 @@ kubernetes/
 │       └── requeueduration/       # Per-key requeue duration store
 ├── pkg/
 │   ├── client/                    # Generated clientset, informer, lister
+│   ├── imagecommitter/            # Shared image-committer code
 │   ├── task-executor/             # Public task types (Task, Process) consumed by scheduler
 │   └── utils/                     # Shared utilities (AnnotationEndpoints, etc.)
 ├── config/                        # Kustomize overlays
 │   ├── crd/bases/                 # Generated CRD YAML
 │   ├── default/                   # Default deployment overlay
 │   ├── manager/                   # Controller manager deployment
+│   ├── network-policy/            # NetworkPolicy for the metrics endpoint
+│   ├── prometheus/                # ServiceMonitor
 │   ├── rbac/                      # ClusterRole bindings
 │   └── samples/                   # Example resources
 ├── ../manifests/charts/           # Helm charts (base, controller, server,
-│                                  #  ingress-gateway, node-agent, opensandbox umbrella)
+│                                  #  ingress-gateway, node-agent, fast-sandbox,
+│                                  #  opensandbox umbrella)
 ├── test/
 │   ├── e2e/                       # Core e2e tests (Kind-based)
 │   ├── e2e_task/                  # Task-executor e2e tests
 │   ├── e2e_runtime/               # RuntimeClass e2e (gVisor)
-│   └── kind/                      # Kind cluster configs
+│   ├── e2e_qemu/                  # QEMU VM-state pause/resume e2e
+│   └── utils/                     # Shared e2e helpers
 └── docs/                          # Design documents
     ├── proposals/                 # Design proposals for new features and significant changes
     │   ├── YYYYMMDD-template.md   # Proposal template
@@ -115,39 +131,49 @@ kubernetes/
 
 ### Controller Manager
 
-Two controllers run inside the controller manager (`cmd/controller/main.go`):
+Three controllers run inside the controller manager (`cmd/controller/main.go`):
 
-1. **BatchSandboxReconciler** — owns Pod objects
+1. **BatchSandboxReconciler** — owns Pod and SandboxSnapshot objects
    - Scales pods in non-pooled mode
    - Parses pool allocation from annotations
    - Drives in-process task scheduling
    - Updates status (replicas, allocated, ready, task counts)
    - Handles expiry and finalizer cleanup
+   - Handles pause and resume, creating a SandboxSnapshot on pause
 
 2. **PoolReconciler** — owns Pod objects, watches BatchSandbox objects
-   - Schedules sandbox allocation (compute → persist → sync)
+   - Schedules sandbox allocation (compute, then apply allocations and releases)
    - Manages pool scaling (buffer min/max, pool min/max)
    - Handles rolling updates when pool template changes
    - Handles pod eviction
    - Updates pool status (total, allocated, available, updated)
 
+3. **SandboxSnapshotReconciler** — owns Job objects
+   - Runs a commit Job that saves the sandbox's containers as images
+   - Records the resulting images and phase in the snapshot status
+   - Runs an unpause Job to recover the source sandbox if the commit fails
+
 ### Allocation Flow
 
 ```
 PoolReconciler.Reconcile
-  └─ scheduleSandbox
-       └─ Allocator.Schedule
-            ├─ allocate  (assign available pods to sandboxes)
-            ├─ deallocate (release pods from sandboxes)
-            ├─ PersistPoolAllocation (write to in-memory store)
-            └─ SyncSandboxAllocation (write annotation to BatchSandbox, concurrent)
+  └─ reconcilePool
+       ├─ computeSchedule
+       │    └─ Allocator.Schedule (decide which pods to allocate and release)
+       └─ applySchedule
+            ├─ doAllocate
+            │    └─ Allocator.SyncSandboxAllocation (update in-memory store, then write alloc-status, concurrent)
+            └─ doRelease
+                 ├─ doRecycle (recycle pods being returned to the pool)
+                 └─ Allocator.SyncSandboxReleased (write alloc-released, then update in-memory store, concurrent)
 ```
 
-Allocation state is stored in memory (`InMemoryAllocationStore`) and persisted to BatchSandbox annotations:
+Allocation state is stored in memory (`inMemoryAllocationStore`) and persisted to BatchSandbox annotations:
 - `sandbox.opensandbox.io/alloc-status`: current pool allocation. Legacy `{"pods":["pod-1","pod-2"]}` remains accepted and readable. Current controller writes include additive `poolRef` and `generation` fields, for example `{"pods":["pod-1","pod-2"],"poolRef":"pool-a","generation":42}`. `generation` records the BatchSandbox generation associated with the write; it is not an evidence-freshness predicate.
-- `sandbox.opensandbox.io/alloc-release`: `{"pods":["pod-3"]}`
+- `sandbox.opensandbox.io/alloc-release`: pods the BatchSandboxReconciler asks to return to the pool, for example `{"pods":["pod-3"]}`.
+- `sandbox.opensandbox.io/alloc-released`: pods the PoolReconciler has finished returning, in the same shape.
 
-On startup, `InMemoryAllocationStore.Recover` rebuilds the in-memory state from all BatchSandbox annotations.
+When the allocator is first used after startup, `inMemoryAllocationStore.Recover` rebuilds the in-memory state from the `alloc-status` and `alloc-released` annotations of every BatchSandbox that has a `poolRef`.
 
 ### Task Execution
 
@@ -160,11 +186,11 @@ BatchSandboxReconciler.Reconcile
             └─ assigns tasks to pods via task-executor HTTP API
 ```
 
-The `task-executor` binary runs as a sidecar inside sandbox pods. It exposes an HTTP API on port 5758 for task lifecycle management (create, list, stop). It supports two runtime modes:
-- **Process executor**: runs commands directly on the host
-- **Container executor**: manages containers via CRI
+The `task-executor` binary runs as a sidecar inside sandbox pods. It exposes an HTTP API on port 5758 for task lifecycle management (create, list, stop). It has two executors, but only the process executor works today:
+- **Process executor**: runs commands in the task-executor container, or in the main container through `nsenter` when sidecar mode is on. A task's `execMode` (`Local` or `Remote`) overrides this.
+- **Container executor**: a placeholder that returns a "not implemented" error
 
-The `compositeExecutor` dispatches to the appropriate runtime based on the task type (tasks with `Process` field use process executor, tasks with `PodTemplateSpec` use container executor).
+The `compositeExecutor` dispatches to the appropriate runtime based on the task type (tasks with a `Process` field use the process executor; all others go to the container executor and fail).
 
 ### Strategy Pattern
 
@@ -172,10 +198,10 @@ Extensible strategy interfaces with factory functions:
 
 | Interface | Factory | Default | Location |
 |-----------|---------|---------|----------|
-| `PoolStrategy` | `NewPoolStrategy()` | `DefaultPoolStrategy` | `strategy/` |
-| `TaskSchedulingStrategy` | `NewTaskSchedulingStrategy()` | `DefaultTaskSchedulingStrategy` | `strategy/` |
-| `EvictionHandler` | `NewEvictionHandler()` | `defaultEvictionHandler` | `eviction/` |
-| `PoolUpdateStrategy` | `NewPoolUpdateStrategy()` | `recreateUpdateStrategy` | `pool_update.go` |
+| `PoolStrategy` | `NewPoolStrategy()` | `defaultPoolStrategy` | `strategy/` |
+| `taskSchedulingStrategy` | `NewTaskSchedulingStrategy()` | `defaultTaskSchedulingStrategy` | `strategy/` |
+| `evictionHandler` | `NewEvictionHandler()` | `defaultEvictionHandler` | `eviction/` |
+| `poolUpdateStrategy` | `newPoolUpdateStrategy()` | `recreateUpdateStrategy` | `pool_update.go` |
 | `Allocator` | `NewDefaultAllocator()` | `defaultAllocator` | `allocator.go` |
 
 To add a custom strategy implementation:
@@ -257,10 +283,10 @@ klog.ErrorS(err, "failed to inspect task", "name", name)
 
 ### Reconciler Idempotency
 
-Controllers may reconcile the same object concurrently. Reconcilers must be idempotent:
+A controller never runs two reconciles of the same object at once, but different controllers can write to the same object concurrently (PoolReconciler and BatchSandboxReconciler both update BatchSandbox), and any reconcile can be retried. Reconcilers must be idempotent:
 - Always re-fetch the latest state before mutating
 - Use `retry.RetryOnConflict` for status updates (see `pool_controller.go`)
-- Use expectation tracking (`ScaleExpectations`) to avoid duplicate creates
+- Use expectation tracking (`expectations.NewScaleExpectations()`) to avoid duplicate creates
 
 ### Interface + Factory + Default Pattern
 
@@ -268,22 +294,22 @@ Follow the existing pattern for extensible subsystems:
 
 ```go
 // 1. Define interface
-type EvictionHandler interface {
+type evictionHandler interface {
     NeedsEviction(pod *corev1.Pod) bool
     Evict(ctx context.Context, pod *corev1.Pod) error
 }
 
 // 2. Factory function dispatches based on object labels
-func NewEvictionHandler(_ context.Context, c client.Client, pool *sandboxv1alpha1.Pool) EvictionHandler {
-    switch pool.Labels[LabelEvictionHandler] {
+func NewEvictionHandler(_ context.Context, c client.Client, pool *sandboxv1alpha1.Pool) evictionHandler {
+    switch pool.Labels[labelEvictionHandler] {
     default:
         return newDefaultEvictionHandler(c)
     }
 }
 
-// 3. Default implementation (unexported struct, exported constructor)
+// 3. Default implementation (unexported struct and constructor)
 type defaultEvictionHandler struct { client client.Client }
-func newDefaultEvictionHandler(c client.Client) EvictionHandler { ... }
+func newDefaultEvictionHandler(c client.Client) evictionHandler { ... }
 ```
 
 ### Generated Code
@@ -297,7 +323,7 @@ make generate    # DeepCopy methods
 
 Generated paths:
 - `config/crd/bases/` — CRD YAML from `apis/` type annotations
-- `pkg/client/` — clientset, informer, lister (codegen)
+- `pkg/client/` — clientset, informer, lister (regenerate with `./hack/update-codegen.sh`)
 - `internal/controller/allocator_mock_test.go` — gomock mocks (regenerate with `mockgen`)
 
 ## Testing
@@ -311,12 +337,12 @@ Unit tests use `envtest` (local API server + etcd) with Ginkgo BDD framework. Te
 make test
 
 # Focused test (standard testing functions)
-go test ./internal/controller/ -run TestAllocatorSchedule -v
+go test ./internal/controller/ -run TestSchedule -v
 go test ./internal/controller/eviction/ -run TestDefaultEvictionHandler -v
+go test ./internal/scheduler/ -run Test_defaultTaskScheduler -v
 
 # Focused test (Ginkgo suite — entrypoint is TestControllers, use -ginkgo.focus)
 go test ./internal/controller/ -run TestControllers -v -ginkgo.focus='Pool allocate'
-go test ./internal/scheduler/ -run TestDefaultScheduler -v
 
 # With coverage
 go test -coverprofile=cover.out ./internal/controller/
@@ -374,8 +400,8 @@ For allocator tests, use gomock mocks:
 
 ```go
 ctrl := gomock.NewController(t)
-mockStore := NewMockAllocationStore(ctrl)
-mockStore.EXPECT().GetAllocation(gomock.Any(), gomock.Any()).Return(&PoolAllocation{...}, nil)
+mockStore := NewMockallocationStore(ctrl)
+mockStore.EXPECT().GetAllocation(gomock.Any(), gomock.Any()).Return(&poolAllocation{...}, nil)
 ```
 
 ## Common Development Tasks
@@ -389,11 +415,11 @@ mockStore.EXPECT().GetAllocation(gomock.Any(), gomock.Any()).Return(&PoolAllocat
    ```
 3. Implement controller logic to handle the new field
 4. Add unit tests
-5. Sync CRDs into the base Helm chart (`make -C manifests helm-gen-crds` updates `manifests/charts/base/files/crds.yaml`; `make manifests` runs it automatically)
+5. Sync CRDs into the base Helm chart (`make -C ../manifests helm-gen-crds` updates `../manifests/charts/base/files/crds.yaml`; `make manifests` runs it automatically)
 
 ### Adding a New Strategy Implementation
 
-1. Implement the existing interface (e.g., `PoolStrategy`, `EvictionHandler`)
+1. Implement the existing interface (e.g., `PoolStrategy`, `evictionHandler`)
 2. Add a case to the factory function based on a label key
 3. Add unit tests for the new implementation
 4. Update the factory test
@@ -410,8 +436,9 @@ The controller communicates allocation state through annotations on BatchSandbox
 
 | Annotation Key | JSON Shape | Writer | Reader |
 |---|---|---|---|
-| `sandbox.opensandbox.io/alloc-status` | Legacy: `{"pods":["pod-1"]}`; current writer: `{"pods":["pod-1"],"poolRef":"pool-a","generation":42}` | `allocator.go` via `apis.go` | `batchsandbox_controller.go` |
-| `sandbox.opensandbox.io/alloc-release` | `{"pods":["pod-3"]}` | `batchsandbox_controller.go` | `allocator.go` |
+| `sandbox.opensandbox.io/alloc-status` | Legacy: `{"pods":["pod-1"]}`; current writer: `{"pods":["pod-1"],"poolRef":"pool-a","generation":42}` | `allocator.go`, `pool_controller.go` | `allocator.go`, `pool_controller.go`, `batchsandbox_controller.go`, `batchsandbox_pause_resume.go`, `sandboxsnapshot_lifecycle.go`, server `workload_mapper.py` |
+| `sandbox.opensandbox.io/alloc-release` | `{"pods":["pod-3"]}` | `batchsandbox_controller.go`; cleared by `batchsandbox_pause_resume.go` | `allocator.go`, `pool_controller.go`, `batchsandbox_controller.go`, server `workload_mapper.py` |
+| `sandbox.opensandbox.io/alloc-released` | `{"pods":["pod-3"]}` | `allocator.go` | `allocator.go`, `pool_controller.go`, server `workload_mapper.py` |
 
 The `poolRef` and `generation` fields in `alloc-status` are additive. Continue to accept and read the legacy pods-only shape. `generation` traces the BatchSandbox generation for the annotation write; do not use it as an evidence-freshness predicate. When changing annotation shapes, update all readers and writers, and add migration logic if the change is not backward-compatible.
 
@@ -449,8 +476,9 @@ make undeploy    # Remove controller
 ### Deploying with Helm
 
 ```bash
-make -C manifests helm-install
-# Or with custom values
+make -C ../manifests helm-install
+# Or with custom values (the base chart provides the CRDs)
+helm upgrade --install base ../manifests/charts/base
 helm install opensandbox-controller ../manifests/charts/controller \
   --set controller.image.repository=myregistry/controller \
   --set controller.image.tag=v0.1.0 \
@@ -507,15 +535,6 @@ go run ./cmd/controller/main.go \
   --zap-log-level=debug
 ```
 
-### Remote Controller Debugging with Delve
-
-Use the debug Dockerfile:
-
-```bash
-docker build -f Dockerfile.debug -t opensandbox-controller:debug .
-# Then attach Delve to port 2345
-```
-
 ### Task-Executor Debugging
 
 Port-forward to the task-executor in a sandbox pod:
@@ -524,19 +543,27 @@ Port-forward to the task-executor in a sandbox pod:
 kubectl port-forward <sandbox-pod> 5758:5758
 
 # List tasks
-curl http://localhost:5758/tasks
+curl http://localhost:5758/getTasks
 
 # Create task
 curl -X POST http://localhost:5758/tasks -d '{"name":"test","process":{"command":["echo","hello"]}}'
 ```
 
+To step through the task-executor with Delve, run it in a local container (requires Docker):
+
+```bash
+./hack/debug-task.sh
+```
+
+The script builds `Dockerfile.debug`, runs the task-executor under Delve, and rebuilds it when a `.go` file changes. Connect a debugger to `localhost:2345` and continue; the API on port 5758 does not respond until you do.
+
 ### Common Issues
 
 **Controller not receiving BatchSandbox events for pool scheduling**: Check that `spec.poolRef` is set. The PoolReconciler's watch predicate filters BatchSandboxes where `poolRef` is empty.
 
-**Allocation recovery fails on startup**: `InMemoryAllocationStore.Recover` reads all BatchSandbox annotations. If annotations are malformed, the controller will exit. Check `sandbox.opensandbox.io/alloc-status` annotation format.
+**Controller exits during allocation recovery**: `inMemoryAllocationStore.Recover` reads the annotations of every BatchSandbox that has a `poolRef`, and the controller exits if one is malformed. Check the format of the `sandbox.opensandbox.io/alloc-status` and `sandbox.opensandbox.io/alloc-released` annotations.
 
-**Scale expectations blocking creates**: If the controller restarts mid-scale, expectations may be stale. They time out after `expectationTimeout` (default 30s).
+**Scale expectations blocking creates**: If the controller never observes a pod it created or deleted, scaling of that object waits until the expectation times out (`--expectation-timeout`, default 5m). Expectations are kept in memory, so a controller restart clears them.
 
 ## Telemetry
 

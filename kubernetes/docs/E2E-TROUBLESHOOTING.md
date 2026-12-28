@@ -184,7 +184,7 @@ docker volume rm task-e2e-vol
 
 ```bash
 # Access the task-executor API directly (when container is running)
-curl http://localhost:5758/tasks
+curl http://localhost:5758/getTasks
 
 # Check a specific task
 curl http://localhost:5758/tasks/<task-name>
