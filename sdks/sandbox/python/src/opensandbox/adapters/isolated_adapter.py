@@ -133,17 +133,19 @@ def _build_background_event_stream_error(
     """Build a non-retryable error when run_background gets a foreground SSE stream.
 
     execd before v1.0.22 ignores ``background: true`` and streams the command in
-    the foreground with HTTP 200. Closing the stream without reading cancels
-    that foreground execution; surfacing why prevents callers from blindly
-    retrying and running code partway again.
+    the foreground with HTTP 200, sending SSE headers with the first event. By
+    the time headers arrive the code may already have partly or fully completed,
+    and if it is still running, closing the stream triggers a process-group
+    SIGINT in v1.0.20/v1.0.21 that can end the isolated session itself (requiring
+    the caller to recreate it).
     """
     status_code = int(response.status_code)
     request_id = extract_request_id(response.headers)
     message = (
         "run background in isolated session failed: execd does not support "
         "background runs (v1.0.22 or later) and returned an event stream "
-        f"(HTTP {status_code}); the code started in the foreground and was "
-        "cancelled when the stream was closed"
+        f"(HTTP {status_code}); the code ran in the foreground and may have "
+        "partly or fully completed, and the session may have ended"
     )
     return SandboxApiException(
         message=message,

@@ -412,8 +412,12 @@ async def test_run_background_rejects_event_stream_without_draining():
         assert exc_info.value.status_code == 200
         assert exc_info.value.request_id == "req-old-execd-async"
         assert exc_info.value.is_retryable is False
-        assert "event stream" in str(exc_info.value).lower()
-        assert "v1.0.22" in str(exc_info.value)
+        msg = str(exc_info.value).lower()
+        assert "event stream" in msg
+        assert "v1.0.22" in msg
+        assert "partly or fully completed" in msg
+        assert "session may have ended" in msg
+        assert "was cancelled" not in msg
         assert stream.read_called is False
         assert stream.closed is True
     finally:
@@ -461,8 +465,12 @@ def test_sync_run_background_rejects_event_stream_without_draining():
         assert exc_info.value.status_code == 200
         assert exc_info.value.request_id == "req-old-execd-sync"
         assert exc_info.value.is_retryable is False
-        assert "event stream" in str(exc_info.value).lower()
-        assert "v1.0.22" in str(exc_info.value)
+        msg = str(exc_info.value).lower()
+        assert "event stream" in msg
+        assert "v1.0.22" in msg
+        assert "partly or fully completed" in msg
+        assert "session may have ended" in msg
+        assert "was cancelled" not in msg
         assert stream.read_called is False
         assert stream.closed is True
     finally:
