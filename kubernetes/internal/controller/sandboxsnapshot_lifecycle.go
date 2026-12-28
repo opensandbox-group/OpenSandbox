@@ -1022,7 +1022,9 @@ func findCommitJobResult(ctx context.Context, reader client.Reader, job *batchv1
 			// Completed commit Pods can outlive their Job: snapshot cleanup uses
 			// background propagation and the garbage collector may still hold the
 			// previous Job's Pod when a same-name Job runs again. Only the current
-			// Job's own Pod may contribute its termination-message result.
+			// Job's own Pod may contribute its termination-message result; Job
+			// controller-created Pods carry this controller owner reference, while
+			// label-only Pods do not.
 			if !metav1.IsControlledBy(pod, job) {
 				continue
 			}

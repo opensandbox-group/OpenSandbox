@@ -496,6 +496,50 @@ func TestSandboxSnapshotHandleCommitting_IgnoresPreviousJobPod(t *testing.T) {
 	assert.Equal(t, "sha256:current", updated.Status.Containers[0].ImageDigest)
 }
 
+func TestSandboxSnapshotHandleCommitting_IgnoresUncontrolledLabelOnlyPod(t *testing.T) {
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-snapshot", Namespace: "default"},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Phase:      sandboxv1alpha1.SandboxSnapshotPhaseCommitting,
+			Format:     sandboxv1alpha1.SandboxSnapshotFormatRootfsV1,
+			Containers: []sandboxv1alpha1.ContainerSnapshot{{ContainerName: "main", ImageURI: "registry/test-main:tag"}},
+		},
+	}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-snapshot-commit", Namespace: "default", UID: types.UID("current-job-uid")},
+		Status:     batchv1.JobStatus{Succeeded: 1},
+	}
+	// A matching label without the Job controller owner reference is not proof
+	// that the Pod belongs to this Job.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-commit-pod",
+			Namespace: "default",
+			Labels:    map[string]string{"job-name": "test-snapshot-commit"},
+		},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: commitJobContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				ExitCode: 0,
+				Message:  `{"containers":[{"name":"main","image":"registry/test-main:tag","digest":"sha256:uncontrolled"}]}`,
+			}},
+		}}},
+	}
+
+	r := newTestSnapshotReconciler(snapshot, job, pod)
+	_, err := r.handleCommitting(context.Background(), snapshot)
+	require.NoError(t, err)
+
+	updated := &sandboxv1alpha1.SandboxSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "test-snapshot", Namespace: "default"}, updated))
+	assert.Equal(t, sandboxv1alpha1.SandboxSnapshotPhaseFailed, updated.Status.Phase)
+	require.Len(t, updated.Status.Containers, 1)
+	assert.Empty(t, updated.Status.Containers[0].ImageDigest)
+	failed := findSnapshotCondition(updated.Status.Conditions, sandboxv1alpha1.SandboxSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "CommitResultUnavailable", failed.Reason)
+}
+
 func findSnapshotCondition(conditions []sandboxv1alpha1.SandboxSnapshotCondition, conditionType sandboxv1alpha1.SandboxSnapshotConditionType) *sandboxv1alpha1.SandboxSnapshotCondition {
 	for i := range conditions {
 		if conditions[i].Type == conditionType {
@@ -675,7 +719,7 @@ func TestSandboxSnapshotHandleCommitting_ReusedJobName(t *testing.T) {
 	// Model an informer that has seen the new Job succeed but still only
 	// knows about the previous Job's Pod.
 	live, mgr := newSnapshotEnvtest(t, cache.Options{ByObject: map[client.Object]cache.ByObject{
-		&corev1.Pod{}: {Field: fields.OneTermEqualSelector("metadata.name", "old-commit")},
+		&corev1.Pod{}: {Field: fields.OneTermEqualSelector("metadata.name", "a-old-commit")},
 	}})
 	ctx := t.Context()
 	r := &SandboxSnapshotReconciler{
@@ -730,9 +774,9 @@ func TestSandboxSnapshotHandleCommitting_ReusedJobName(t *testing.T) {
 		require.NoError(t, live.Status().Update(ctx, job))
 		return job
 	}
-	old := commit("old-commit", "sha256:old")
+	old := commit("a-old-commit", "sha256:old")
 	require.NoError(t, live.Delete(ctx, old, client.PropagationPolicy(metav1.DeletePropagationBackground)))
-	current := commit("current-commit", "sha256:current")
+	current := commit("z-current-commit", "sha256:current")
 	require.Equal(t, old.Name, current.Name)
 	require.NotEqual(t, old.UID, current.UID)
 
@@ -748,6 +792,19 @@ func TestSandboxSnapshotHandleCommitting_ReusedJobName(t *testing.T) {
 	require.NoError(t, r.List(ctx, &cached, client.InNamespace(snapshot.Namespace)))
 	require.Len(t, cached.Items, 1)
 	require.True(t, metav1.IsControlledBy(&cached.Items[0], old))
+
+	// The API server returns both Pods for the same label, with the previous
+	// Job's Pod sorting first, so the scan must skip it and keep looking.
+	var livePods corev1.PodList
+	require.NoError(t, live.List(ctx, &livePods,
+		client.InNamespace(snapshot.Namespace),
+		client.MatchingLabels{"job-name": current.Name},
+	))
+	require.Len(t, livePods.Items, 2)
+	require.Equal(t, "a-old-commit", livePods.Items[0].Name)
+	require.True(t, metav1.IsControlledBy(&livePods.Items[0], old))
+	require.Equal(t, "z-current-commit", livePods.Items[1].Name)
+	require.True(t, metav1.IsControlledBy(&livePods.Items[1], current))
 
 	_, err := r.handleCommitting(ctx, snapshot)
 	require.NoError(t, err)
