@@ -55,6 +55,16 @@ func (e *ExecdClient) Ping(ctx context.Context) error {
 	return e.client.withTimeoutCap(healthPingTimeout).doRequest(ctx, http.MethodGet, "/ping", nil, nil)
 }
 
+// GetLifecycleStatus returns the current execd startup state and hook results.
+// Older execd versions return an [APIError] with status 404.
+func (e *ExecdClient) GetLifecycleStatus(ctx context.Context) (*LifecycleStatus, error) {
+	var result LifecycleStatus
+	if err := e.client.doRequest(ctx, http.MethodGet, "/v1/lifecycle/status", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // ListContexts returns all active code execution contexts for the given language.
 func (e *ExecdClient) ListContexts(ctx context.Context, language string) ([]CodeContext, error) {
 	var result []CodeContext
@@ -647,10 +657,14 @@ func (e *ExecdClient) DownloadFileResponse(ctx context.Context, remotePath strin
 // CreateDirectory creates a directory at the given path with the specified mode.
 // Parent directories are created as needed (like mkdir -p).
 // Mode is specified as octal digits in decimal form (e.g. 755 for rwxr-xr-x).
+// A zero mode is omitted so the server uses its default creation mode.
 // Use OctalMode() to convert Go os.FileMode to the expected format.
 func (e *ExecdClient) CreateDirectory(ctx context.Context, path string, mode int) error {
 	body := map[string]map[string]int{
-		path: {"mode": mode},
+		path: {},
+	}
+	if mode != 0 {
+		body[path]["mode"] = mode
 	}
 	return e.client.doRequest(ctx, http.MethodPost, "/directories", body, nil)
 }

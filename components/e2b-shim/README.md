@@ -15,7 +15,11 @@ The client honors the caller's context deadline. A positive `ClientConfig.Reques
 - `DELETE /sandboxes/{id}` checks ownership and revokes access before requesting deletion. A `204` requires confirmed revocation and either native acceptance or confirmation that the sandbox has terminated or no longer exists. If DELETE returns `404` for a previously live sandbox or loses its reply, the handler checks native state without repeating the mutation. An unresolved outcome returns `503` with `Should-Retry: false`. Physical cleanup can continue asynchronously.
 - A conflicting delete for the same ID on the same handler returns `409`. List, info, connect, pause and timeout changes return `501`.
 
-The caller supplies the native client, envd initializer and admission controller. Tests use an in-memory native backend and stand-ins for initialization and admission. Neither subcommand mounts this handler.
+The caller supplies the native client, envd initializer and admission controller. Its own tests use an in-memory native backend and stand-ins for initialization and admission. Neither subcommand mounts this handler.
+
+[`pkg/envdinit`](pkg/envdinit) is the envd initializer for newly created sandboxes. Through the native endpoint, it sends one `POST /init` with the access token, the template's `default_user` and `envVars`. envd must report the template's `expected_envd_version` in `X-Envd-Version` and the same user in `X-Envd-Defaults`. envd accepts every request until it has a token, so the initializer also requires `GET /metrics` to succeed with the token and to return `401` with a wrong token and without one. It does not retry any request. By default, it connects directly and ignores proxy environment variables. If any step fails, the adapter runs the cleanup described above.
+
+With envd `0.4.0` or later, the pinned SDK names no user unless the caller does. envd would then run commands and file operations as `root`, so every template needs an explicit `default_user`. This is a default, not a restriction: a client with the access token can still name another user, including `root`. The initializer does not check that the user exists in the guest image. If it does not, envd rejects requests that name no user. Sandboxes resumed from a pause need separate handling.
 
 Development commands and dependency guidelines: [DEVELOPMENT.md](DEVELOPMENT.md)
 
@@ -67,7 +71,8 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
       "aliases": ["base-envd"],
       "native_template_id": "envd-only-base",
       "revision": "envd-only-base.rev-1",
-      "expected_envd_version": "0.8.0"
+      "expected_envd_version": "0.8.0",
+      "default_user": "user"
     }
   ],
   "adapter_api_key": { "env": "MY_ADAPTER_API_KEY" },
@@ -92,7 +97,7 @@ The file must contain a JSON object. The loader rejects unknown fields, trailing
 
 Timeouts must be integer seconds and satisfy `timeout_min_seconds` ≤ `timeout_default_seconds` ≤ `timeout_max_seconds`. Each value must fit in a Go `time.Duration` after conversion to nanoseconds (at most `9223372036` seconds). Request-level timeout evaluation is implemented as pure functions in `pkg/rules` and is not yet wired to HTTP endpoints.
 
-Each element of `templates` must be an object with a non-empty `template_id`, `native_template_id`, `revision`, and `expected_envd_version`. `revision` is persisted as a native sandbox metadata label value and must match Fast Sandbox label-value syntax `^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$` (1–63 ASCII characters; `@` is disallowed). Omitting `aliases` or setting it to `null` means an empty list, and each alias must be non-empty. Whitespace and control characters are disallowed in the four required fields and in aliases. Template IDs and aliases share one selector namespace and must be unique across all mappings, and each `revision` must be unique. Three optional per-template fields are also supported (explicit JSON `null` is rejected on all three): `ready` (boolean, default `true`; `false` blocks new creates while keeping `revision` lookup available for existing owned instances), `profile_compatible` (boolean, default `true`; `false` blocks new creates for incompatible mappings), and `timeout_max_seconds` (integer tightening the per-template ceiling within `timeout_min_seconds`..`timeout_max_seconds`). The configuration loader does not query native template readiness over the network.
+Each element of `templates` must be an object with a non-empty `template_id`, `native_template_id`, `revision`, `expected_envd_version`, and `default_user`. `revision` is persisted as a native sandbox metadata label value and must match Fast Sandbox label-value syntax `^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$` (1–63 ASCII characters; `@` is disallowed). Omitting `aliases` or setting it to `null` means an empty list, and each alias must be non-empty. Whitespace and control characters are disallowed in the five required fields and in aliases. Template IDs and aliases share one selector namespace and must be unique across all mappings, and each `revision` must be unique. Three optional per-template fields are also supported (explicit JSON `null` is rejected on all three): `ready` (boolean, default `true`; `false` blocks new creates while keeping `revision` lookup available for existing owned instances), `profile_compatible` (boolean, default `true`; `false` blocks new creates for incompatible mappings), and `timeout_max_seconds` (integer tightening the per-template ceiling within `timeout_min_seconds`..`timeout_max_seconds`). The configuration loader does not query native template readiness over the network.
 
 ## Gate 1a Create Options Inventory
 
@@ -103,7 +108,7 @@ Each element of `templates` must be an object with a non-empty `template_id`, `n
 | `templateID` | Accept | Required non-empty JSON string; resolved against approved, ready, profile-compatible `templates` (`template_id` or `aliases`) and recorded by canonical `revision`. |
 | `timeout` | Accept | Optional JSON integer seconds (`timeout_default_seconds` = `300` when omitted); must satisfy `timeout_min_seconds`..effective template/profile max without clamping or rounding; `null`, booleans, floats (including `60.0`), scientific notation, strings, and overflow are rejected. |
 | `metadata` | Accept | Optional `map[string]string` (`{}` or omitted accepted; `null`, non-object, duplicate keys, or non-string values rejected); keys must be 1–63 character Fast Sandbox DNS labels (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`) outside reserved `opensandbox.io/` and `e2b-shim-` prefixes, and values must be 1–63 character label values (`^[A-Za-z0-9]([-_.A-Za-z0-9]*[A-Za-z0-9])?$`). |
-| `envVars` | Accept | Optional `map[string]string` (`{}` or omitted accepted; `null`, non-object, duplicate keys, or non-string values rejected); keys must be non-empty without `=` or NUL bytes, and values must contain no NUL bytes. Planned for private envd `POST /init` rather than native template-mode `env` overrides; untested against real envd and Fast Sandbox until E8/E10. |
+| `envVars` | Accept | Optional `map[string]string` (`{}` or omitted accepted; `null`, non-object, duplicate keys, or non-string values rejected); keys must be non-empty without `=` or NUL bytes, and values must contain no NUL bytes. `pkg/envdinit` sends them in the private envd `POST /init` rather than as native template-mode `env` overrides. Not yet accepted on Fast Sandbox (E10). |
 | `autoPause` | Accept default only | Omitted or `false` accepted; `true` rejected (`ErrUnsupportedOption`) because automatic pause on timeout is excluded from Gate 1a; `null` or non-boolean rejected. |
 | `autoPauseMemory` | Reject | Omitted only; any explicit value (`true`, `false`, `null`, etc.) rejected (`ErrUnsupportedOption`) because auto-pause snapshot modes are excluded. |
 | `autoResume` | Reject | Omitted only; any explicit value rejected (`ErrUnsupportedOption`) because automatic resume is excluded. |
@@ -147,7 +152,7 @@ Precedence, highest first: `--listen` flag, environment variable, configuration 
 
 ## Limitations
 
-- The binary exposes no E2B routes. The handler tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
+- The binary exposes no E2B routes. The handler and initializer tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.

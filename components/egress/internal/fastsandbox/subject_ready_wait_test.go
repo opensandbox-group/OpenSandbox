@@ -154,6 +154,28 @@ func TestFastSandboxReadyWaitRemovalWakes(t *testing.T) {
 	requireReadyHookResult(t, out, 409)
 }
 
+func TestFastSandboxReadyWaitFailureWakes(t *testing.T) {
+	for _, stage := range []string{"snapshot", "install"} {
+		t.Run(stage, func(t *testing.T) {
+			s := readyWaitServer(t, 10*time.Second)
+			out := startReadyHook(t, s, testUID, testFenceR, testFenceA)
+			subj := subject.FromSandboxUID(testUID)
+			s.mu.Lock()
+			d := s.subjectDrain
+			if stage == "snapshot" {
+				d.markSnapshotFailureLocked(subj, "subject_snapshot_invalid")
+			} else {
+				d.markInstallFailedLocked(d.current, fastSandboxSubjectIntent{subj: subj, registration: d.registrations[subj]})
+			}
+			s.mu.Unlock()
+			rec := requireReadyHookResult(t, out, 503)
+			require.Contains(t, rec.Body.String(), "subject snapshot not acknowledged")
+			state, _ := s.reg.Get(subj)
+			require.Equal(t, subject.StateDenying, state)
+		})
+	}
+}
+
 // Caller cancellation ends the wait without consulting the gate.
 func TestFastSandboxReadyWaitHonorsContext(t *testing.T) {
 	s := readyWaitServer(t, 10*time.Second)

@@ -42,6 +42,12 @@ from opensandbox.manager import SandboxManager
 from opensandbox.models.sandboxes import IdlePolicy, SandboxOrigin
 from opensandbox.sandbox import Sandbox
 
+from tests.support.secure_access_assertions import (
+    SECURE_ACCESS_HEADER,
+    assert_paused_wake_requires_secure_access_async,
+    header_value,
+)
+
 logger = logging.getLogger(__name__)
 
 FSB_TEMPLATE_ID = os.getenv("OPENSANDBOX_TEST_FSB_TEMPLATE_ID", "")
@@ -51,6 +57,10 @@ FSB_PROTOCOL = os.getenv("OPENSANDBOX_TEST_PROTOCOL", "http")
 FSB_API_KEY = os.getenv("OPENSANDBOX_TEST_API_KEY", "fast-sandbox-env")
 # The server rejects X < 30, so 30 is the fastest workable value.
 IDLE_TIMEOUT = int(os.getenv("OPENSANDBOX_TEST_IDLE_TIMEOUT", "30"))
+FSB_SECURE_ACCESS = (
+    os.getenv("OPENSANDBOX_TEST_FSB_SECURE_ACCESS", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 
 pytestmark = pytest.mark.skipif(
     not FSB_TEMPLATE_ID or not IDLE_PAUSE_ENABLED,
@@ -180,10 +190,15 @@ class TestFsbIdlePauseE2E:
                 idle_timeout_seconds=IDLE_TIMEOUT, on_idle="pause"
             ),
             metadata={"origin": "fsb-idle-pause-e2e"},
+            secure_access=FSB_SECURE_ACCESS,
         )
         logger.info("opted-in sandbox ready: %s", sandbox.id)
         try:
             assert sandbox.origin == SandboxOrigin.TEMPLATE
+            ep_before_pause = await sandbox.get_endpoint(44772)
+            if FSB_SECURE_ACCESS:
+                token = header_value(ep_before_pause.headers, SECURE_ACCESS_HEADER)
+                assert token and token.strip()
 
             result = await sandbox.commands.run("echo pre-idle")
             assert result.error is None
@@ -193,6 +208,14 @@ class TestFsbIdlePauseE2E:
                 PAUSE_BUDGET,
                 "auto-paused",
             )
+
+            if FSB_SECURE_ACCESS:
+                await assert_paused_wake_requires_secure_access_async(
+                    ep_before_pause,
+                    manager,
+                    sandbox.id,
+                    protocol=FSB_PROTOCOL,
+                )
 
             await _wake_and_run(sandbox.id, connection_config, "wake-ok")
         finally:

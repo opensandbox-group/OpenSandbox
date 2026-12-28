@@ -46,6 +46,19 @@ export const zhCN: Messages = {
   'nav.admin': '管理员',
   'nav.platformFallback': '平台',
   'nav.signOut': '退出登录',
+  'nav.sandboxMenu': '沙箱',
+  'nav.applyHistory': '申请历史',
+  'nav.resourceRecommendations': '资源推荐',
+  'nav.labelStats': '标签统计',
+  'nav.imageMenu': '沙箱镜像管理',
+  'nav.imageCatalog': '沙箱镜像列表',
+  'nav.snapshotHistory': '快照镜像历史',
+  'nav.imageRunStats': '镜像运行统计',
+  'nav.mirrorAccel': '依赖包加速器',
+  'nav.imageBuild': '沙箱镜像制作',
+  'nav.usageAllocation': '用量分摊',
+  'nav.systemSettings': '系统设置',
+  'breadcrumb.recommendationDetail': '记录详情',
 
   // Login page.
   'login.title': 'OpenSandbox 控制台',
@@ -167,4 +180,9 @@ export const zhCN: Messages = {
   'logViewer.filterLinesTitle': '仅显示匹配行',
   'logViewer.previousMatch': '上一个匹配项',
   'logViewer.nextMatch': '下一个匹配项',
+
+  'mirrorAccel.notConfigured':
+    '在 Web 构建时设置 VITE_MIRROR_PIP_URL 和/或 VITE_MIRROR_NPM_URL 后，侧边栏才会显示依赖包加速器入口。',
+  'mirrorAccel.description':
+    '可选的集群内依赖镜像地址，供沙箱内安装依赖使用；默认上游构建不启用，请按部署环境配置。',
 };

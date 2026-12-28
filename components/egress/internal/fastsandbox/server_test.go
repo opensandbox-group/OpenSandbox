@@ -1397,6 +1397,34 @@ func TestFastSandboxServerGatewayDNSDedupSkipsRedundantApplies(t *testing.T) {
 	assert.Equal(t, 2, calls, "unloading final sandbox removes gateway DNS table")
 }
 
+func TestGatewayDNSSharedRebindAfterLostResult(t *testing.T) {
+	ctx := t.Context()
+	srv := newFastSandboxPolicyServer(ctx, nil, nil)
+	dns := newFakeGatewayDNSRedirectApplier()
+	srv.dnsRedirectApply = dns.apply
+	gw1 := netip.MustParseAddr("10.10.0.1")
+	gw2 := netip.MustParseAddr("10.20.0.1")
+	require.NoError(t, srv.installGatewayDNSRedirect(ctx, "a", gw1))
+	require.NoError(t, srv.installGatewayDNSRedirect(ctx, "b", gw1))
+	require.NoError(t, srv.installGatewayDNSRedirect(ctx, "c", gw2))
+	require.NoError(t, srv.installGatewayDNSRedirect(ctx, "a", netip.AddrFrom16(gw2.As16())))
+	require.Equal(t, 2, dns.callCount(), "moving between two shared gateways keeps the same set")
+
+	dns.failOnCall(3, errors.New("result lost"), true)
+	require.Error(t, srv.installGatewayDNSRedirect(ctx, "b", gw2))
+	require.Equal(t, map[netip.Addr]struct{}{gw2: {}}, dns.snapshot())
+
+	// A duplicate for an unrelated subject must restore b's last confirmed gateway.
+	require.NoError(t, srv.installGatewayDNSRedirect(ctx, "c", gw2))
+	require.Equal(t, map[netip.Addr]struct{}{gw1: {}, gw2: {}}, dns.snapshot())
+	require.NoError(t, srv.releaseGatewayDNSRedirect(ctx, "c"))
+	require.Equal(t, 4, dns.callCount(), "a still owns the normalized second gateway")
+	require.NoError(t, srv.releaseGatewayDNSRedirect(ctx, "b"))
+	require.Equal(t, map[netip.Addr]struct{}{gw2: {}}, dns.snapshot())
+	require.NoError(t, srv.releaseGatewayDNSRedirect(ctx, "a"))
+	require.Empty(t, dns.snapshot())
+}
+
 func TestFastSandboxServerMitmBatchedWithDenyFirstAndIncrementalDelete(t *testing.T) {
 	var scripts []string
 	applier := fastsandboxnft.NewApplier(func(_ context.Context, script string) ([]byte, error) {

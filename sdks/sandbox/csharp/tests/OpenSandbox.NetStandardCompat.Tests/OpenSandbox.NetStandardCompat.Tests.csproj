@@ -37,6 +37,7 @@
     <Compile Include="..\OpenSandbox.Tests\AssemblyInfo.cs" Link="AssemblyInfo.cs" />
     <Compile Include="..\OpenSandbox.Tests\FilesystemTransferTimeoutTests.cs" Link="FilesystemTransferTimeoutTests.cs" />
     <Compile Include="..\OpenSandbox.Tests\FilesystemWatchTests.cs" Link="FilesystemWatchTests.cs" />
+    <Compile Include="..\OpenSandbox.Tests\ProtectedRedirectHandlerTests.cs" Link="ProtectedRedirectHandlerTests.cs" />
   </ItemGroup>
 
 </Project>

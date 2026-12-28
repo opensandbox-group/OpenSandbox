@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
@@ -169,8 +170,12 @@ func (m *Manager) SnapshotResolvedDomains() map[string][]netip.Addr {
 // but only live leases can keep a connection. A zero liveAt returns only
 // the renewal view.
 func (m *Manager) snapshotResolvedDomainsLocked(liveAt time.Time) (history, live map[string][]netip.Addr) {
-	history = make(map[string][]netip.Addr, len(m.domains))
 	teardown := !liveAt.IsZero()
+	capacity := len(m.domains)
+	if teardown {
+		capacity += len(m.retiredDomains)
+	}
+	history = make(map[string][]netip.Addr, capacity)
 	if teardown {
 		live = make(map[string][]netip.Addr, len(m.domains))
 	}
@@ -194,6 +199,29 @@ func (m *Manager) snapshotResolvedDomainsLocked(liveAt time.Time) (history, live
 			sort.Slice(addrs, func(i, j int) bool { return addrs[i].Compare(addrs[j]) < 0 })
 		}
 		history[domain] = addrs
+	}
+	if teardown {
+		for domain, retired := range m.retiredDomains {
+			if len(retired) == 0 {
+				continue
+			}
+			addrs := history[domain]
+			var seen map[netip.Addr]struct{}
+			if len(addrs) > 0 {
+				seen = make(map[netip.Addr]struct{}, len(addrs))
+				for _, addr := range addrs {
+					seen[addr] = struct{}{}
+				}
+			}
+			for addr := range retired {
+				if _, dup := seen[addr]; !dup {
+					addrs = append(addrs, addr)
+				}
+			}
+			if len(addrs) > 0 {
+				history[domain] = addrs
+			}
+		}
 	}
 	return history, live
 }
@@ -360,6 +388,48 @@ func computeEstablishedDrops(oldPol, newPol *policy.NetworkPolicy, priorDomains,
 	out.KeepAddrs = keepAddrs.sorted()
 	out.KeepPrefixes = keepPrefixes.sorted()
 	return out
+}
+
+// domainRulesPreserveAllAllows conservatively reports whether every domain
+// allowed by oldPol is guaranteed to remain allowed by newPol. Used to decide
+// whether an overflowed retiredDomains table must fail closed with CatchAll on
+// dropEstablished=true (issue #4062).
+func domainRulesPreserveAllAllows(oldPol, newPol *policy.NetworkPolicy) bool {
+	if oldPol == nil || newPol == nil || oldPol.DefaultAction != newPol.DefaultAction {
+		return false
+	}
+	oldDomain := domainOnlyRules(oldPol.Egress)
+	newDomain := domainOnlyRules(newPol.Egress)
+	if len(newDomain) < len(oldDomain) {
+		return false
+	}
+	for i, r := range oldDomain {
+		nr := newDomain[i]
+		if r.Action != nr.Action || normalizeRuleDomain(r.Target) != normalizeRuleDomain(nr.Target) {
+			return false
+		}
+	}
+	for _, nr := range newDomain[len(oldDomain):] {
+		if nr.Action != policy.ActionAllow {
+			return false
+		}
+	}
+	return true
+}
+
+func domainOnlyRules(rules []policy.EgressRule) []policy.EgressRule {
+	var out []policy.EgressRule
+	for _, r := range rules {
+		if strings.TrimSpace(r.Target) == "" || looksLikeIP(r) || looksLikeCIDR(r) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func normalizeRuleDomain(target string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(target), "."))
 }
 
 // stillRelevant returns the part of a previously applied teardown set that

@@ -276,6 +276,68 @@ class TestBackoff:
         assert compute_backoff(0, p, timedelta(0), r) == timedelta(0)
 
 
+@pytest.mark.parametrize("jitter", list(JitterMode))
+@pytest.mark.parametrize("retry_index,multiplier", [(1024, 2.0), (2, 1e200)])
+@pytest.mark.parametrize(
+    "cap", [timedelta(0), timedelta(milliseconds=1), timedelta(milliseconds=10)]
+)
+def test_large_retry_index_respects_cap(
+    jitter: JitterMode, retry_index: int, multiplier: float, cap: timedelta
+) -> None:
+    policy = RetryPolicy(
+        max_retries=retry_index + 1,
+        initial_backoff=timedelta(milliseconds=1),
+        max_backoff=cap,
+        jitter=jitter,
+        backoff_multiplier=multiplier,
+    )
+    delay = compute_backoff(retry_index, policy, cap, random.Random(0))
+    assert timedelta(0) <= delay <= cap
+    if jitter is JitterMode.NONE:
+        assert delay == cap
+    elif jitter is JitterMode.FULL:
+        assert delay == timedelta(
+            seconds=random.Random(0).uniform(0, cap.total_seconds())
+        )
+    else:
+        base = policy.initial_backoff
+        if cap < base:
+            assert delay == cap
+        else:
+            assert delay == timedelta(
+                seconds=random.Random(0).uniform(
+                    base.total_seconds(), cap.total_seconds()
+                )
+            )
+
+
+@pytest.mark.parametrize(
+    "cap", [timedelta.max, timedelta.max - timedelta(microseconds=1)]
+)
+@pytest.mark.parametrize("jitter", list(JitterMode))
+def test_maximum_timedelta_cap_is_returned_exactly(
+    cap: timedelta, jitter: JitterMode
+) -> None:
+    class UpperEndpointRandom(random.Random):
+        def __init__(self) -> None:
+            super().__init__(0)
+            self.calls = 0
+
+        def uniform(self, a: float, b: float) -> float:
+            self.calls += 1
+            return b
+
+    rng = UpperEndpointRandom()
+    policy = RetryPolicy(
+        initial_backoff=timedelta(milliseconds=1),
+        max_backoff=cap,
+        backoff_multiplier=1e200,
+        jitter=jitter,
+    )
+    assert compute_backoff(2, policy, cap, rng) == cap
+    assert rng.calls == (0 if jitter is JitterMode.NONE else 1)
+
+
 class TestRetryAfter:
     def test_parse_delta_seconds(self) -> None:
         assert parse_retry_after("5") == timedelta(seconds=5)

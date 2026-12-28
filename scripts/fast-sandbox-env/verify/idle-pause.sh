@@ -187,8 +187,10 @@ idle_pause_verify() {
 	idle_wake_wait "pre-redis-down wake"
 	t0="$(now_ms)"
 	kubectl -n "$OSB_NS" scale deploy/idle-pause-redis --replicas=0 >/dev/null
+	# X + 3 sweeps (5s each): a healthy auto-pause lands at ~X + 1 sweep +
+	# checkpoint, so a Redis-down pause would show up well inside this window.
 	while sandbox_running; do
-		(( $(now_ms) - t0 >= 90000000000 )) && break
+		(( $(now_ms) - t0 >= (x + 15) * 1000000000 )) && break
 		sleep 5
 	done
 	sandbox_running || fail "sandbox paused while Redis was scaled down"

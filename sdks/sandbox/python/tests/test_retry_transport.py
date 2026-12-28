@@ -743,3 +743,87 @@ class TestStreamingTransport:
         raw = httpx.AsyncHTTPTransport()
         assert streaming_transport(raw) is raw
         assert streaming_transport(None) is None
+
+
+@pytest.mark.parametrize("jitter", list(JitterMode))
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_long_capped_retry_sequence_reaches_success(
+    jitter: JitterMode, asynchronous: bool
+) -> None:
+    responses: list[httpx.Response] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        response = httpx.Response(
+            503 if len(responses) < 1026 else 200, stream=httpx.ByteStream(b"ok")
+        )
+        responses.append(response)
+        return response
+
+    policy = RetryPolicy(max_retries=1026, max_backoff=timedelta(0), jitter=jitter)
+    inner = httpx.MockTransport(respond)
+    if asynchronous:
+        async with httpx.AsyncClient(
+            transport=RetryAsyncTransport(inner, policy)
+        ) as client:
+            response = await client.get("https://sandbox.test/ping")
+    else:
+        with httpx.Client(transport=RetrySyncTransport(inner, policy)) as client:
+            response = client.get("https://sandbox.test/ping")
+    assert response.status_code == 200
+    assert len(responses) == 1027
+    assert all(response.is_closed for response in responses)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_maximum_backoff_is_limited_by_overall_deadline(
+    monkeypatch: pytest.MonkeyPatch, asynchronous: bool
+) -> None:
+    import opensandbox.transport._async_retry as async_retry_mod
+    import opensandbox.transport._sync_retry as sync_retry_mod
+
+    clock = {"elapsed": 0.0}
+    base = sync_retry_mod.time.monotonic()
+    sleeps: list[float] = []
+    calls = 0
+
+    def monotonic() -> float:
+        return base + clock["elapsed"]
+
+    def sleep(seconds: float) -> None:
+        assert 0 < seconds <= 1
+        sleeps.append(seconds)
+        clock["elapsed"] += seconds
+
+    async def async_sleep(seconds: float) -> None:
+        sleep(seconds)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(503)
+
+    monkeypatch.setattr(sync_retry_mod.time, "monotonic", monotonic)
+    monkeypatch.setattr(sync_retry_mod.time, "sleep", sleep)
+    monkeypatch.setattr(async_retry_mod.asyncio, "sleep", async_sleep)
+    policy = RetryPolicy(
+        max_retries=5,
+        initial_backoff=timedelta(milliseconds=1),
+        max_backoff=timedelta.max,
+        overall_deadline=timedelta(seconds=1),
+        backoff_multiplier=1e200,
+        jitter=JitterMode.NONE,
+    )
+    inner = httpx.MockTransport(respond)
+    with pytest.raises(httpx.ReadTimeout):
+        if asynchronous:
+            async with httpx.AsyncClient(
+                transport=RetryAsyncTransport(inner, policy)
+            ) as client:
+                await client.get("https://sandbox.test/ping")
+        else:
+            with httpx.Client(transport=RetrySyncTransport(inner, policy)) as client:
+                client.get("https://sandbox.test/ping")
+    assert calls == 2
+    assert sleeps == pytest.approx([0.001, 0.999])

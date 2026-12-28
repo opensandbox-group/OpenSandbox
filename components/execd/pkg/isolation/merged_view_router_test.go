@@ -495,3 +495,133 @@ func TestMultiMergedView_EqualPrefixInsertionOrderWins(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "bind", string(data))
 }
+
+func TestMultiMergedView_StaticFileViewOverridesOverlay(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	etcDir := filepath.Join(base, "etc")
+	require.NoError(t, os.MkdirAll(etcDir, 0o755))
+	origPasswd := "root:x:0:0:root:/root:/bin/sh\n"
+	require.NoError(t, os.WriteFile(filepath.Join(etcDir, "passwd"), []byte(origPasswd), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(etcDir, "hosts"), []byte("127.0.0.1 localhost\n"), 0o644))
+
+	synthPasswd := origPasswd + "session_100000:x:100000:100000:isolated session user:/tmp/home:/bin/sh\n"
+	passwdMount := filepath.Join(etcDir, "passwd")
+
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+	router := NewMultiMergedView([]OverlayView{
+		{
+			Path: passwdMount,
+			FS:   NewStaticFileView(passwdMount, []byte(synthPasswd)),
+		},
+		{
+			Path:         etcDir,
+			FS:           NewMergedView(etcDir, etcDir, WorkspaceRW, uid, gid),
+			RelativeBase: true,
+		},
+	})
+
+	// Both absolute and relative reads resolve to the synthesized snapshot.
+	gotAbs, err := router.ReadFile(passwdMount)
+	require.NoError(t, err)
+	assert.Equal(t, synthPasswd, string(gotAbs))
+
+	gotRel, err := router.ReadFile("passwd")
+	require.NoError(t, err)
+	assert.Equal(t, synthPasswd, string(gotRel))
+
+	// Stat and Open expose a seekable 0444 regular file of synthesized length.
+	info, err := router.Stat(passwdMount)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o444), info.Mode().Perm())
+	assert.Equal(t, int64(len(synthPasswd)), info.Size())
+
+	f, err := router.Open(passwdMount)
+	require.NoError(t, err)
+	defer f.Close()
+	fInfo, err := f.Stat()
+	require.NoError(t, err)
+	assert.True(t, fInfo.Mode().IsRegular())
+	assert.Equal(t, int64(len(synthPasswd)), fInfo.Size())
+	streamed, err := io.ReadAll(f)
+	require.NoError(t, err)
+	assert.Equal(t, synthPasswd, string(streamed))
+
+	// ReadDir and Search reflect the synthesized size and mode.
+	entries, err := router.ReadDir(etcDir)
+	require.NoError(t, err)
+	var passwdEntry os.DirEntry
+	for _, e := range entries {
+		if e.Name() == "passwd" {
+			passwdEntry = e
+		}
+	}
+	require.NotNil(t, passwdEntry)
+	eInfo, err := passwdEntry.Info()
+	require.NoError(t, err)
+	assert.Equal(t, int64(len(synthPasswd)), eInfo.Size())
+
+	hits, err := router.Search(etcDir, "*passwd*")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"passwd"}, hits)
+
+	// Mutations to the read-only override (or its ancestor dir) are rejected,
+	// leaving the underlying rw host file untouched.
+	require.Error(t, router.WriteFile(passwdMount, []byte("evil"), 0o644))
+	require.Error(t, router.WriteFile("passwd", []byte("evil"), 0o644))
+	require.Error(t, router.Remove(passwdMount))
+	require.Error(t, router.RemoveAll(etcDir))
+	require.Error(t, router.Chmod(passwdMount, 0o666))
+	require.Error(t, router.ReplaceContent(passwdMount, "root", "evil"))
+
+	diskBytes, err := os.ReadFile(filepath.Join(etcDir, "passwd"))
+	require.NoError(t, err)
+	assert.Equal(t, origPasswd, string(diskBytes))
+}
+
+func TestMultiMergedView_RelativeMountRootRemovalRejected(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	wsDir := filepath.Join(base, "ws")
+	wsUpper := filepath.Join(base, "upper-ws")
+	bindSrc := filepath.Join(base, "bind-src")
+	for _, d := range []string{wsDir, wsUpper, bindSrc} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	keepFile := filepath.Join(bindSrc, "keep.txt")
+	require.NoError(t, os.WriteFile(keepFile, []byte("precious"), 0o644))
+
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+	bindDest := filepath.Join(wsDir, "data")
+	router := NewMultiMergedView([]OverlayView{
+		{
+			Path: bindDest,
+			Root: bindSrc,
+			FS:   NewBindView(bindSrc, false, uid, gid),
+		},
+		{
+			Path:         wsDir,
+			FS:           NewMergedView(wsDir, wsUpper, WorkspaceOverlay, uid, gid),
+			RelativeBase: true,
+		},
+	})
+
+	for _, target := range []string{"data", bindDest} {
+		err := router.Remove(target)
+		require.Error(t, err, "Remove(%q) must reject mount root", target)
+		assert.Contains(t, err.Error(), "cannot remove mount root")
+
+		err = router.RemoveAll(target)
+		require.Error(t, err, "RemoveAll(%q) must reject mount root", target)
+		assert.Contains(t, err.Error(), "cannot remove mount root")
+	}
+
+	got, err := os.ReadFile(keepFile)
+	require.NoError(t, err)
+	assert.Equal(t, "precious", string(got))
+
+	// Removing a child inside the bind via relative path still works.
+	require.NoError(t, router.Remove("data/keep.txt"))
+	_, err = os.Stat(keepFile)
+	assert.True(t, os.IsNotExist(err))
+}

@@ -4,7 +4,7 @@ authors:
   - "@Pangjiping"
   - "@peijianping"
 creation-date: 2026-08-17
-last-updated: 2026-08-26
+last-updated: 2026-12-22
 status: implementing
 ---
 
@@ -224,7 +224,7 @@ POST /v1/lifecycle/config # replace the whole in-sandbox config (hot update on P
   # stored state — omitting a section removes it (incl. immutable preStart
   # and unchanged postResume must be re-sent).
 
-GET  /v1/lifecycle/status
+GET  /v1/lifecycle/status # implemented for preStart and periodic; schema in specs/execd-api.yaml
   # startup.state: pending | running | succeeded | failed
   # plus per-hook state: lastRunAt, lastExitCode, consecutiveFailures, nextRunAt
 ```
@@ -325,8 +325,9 @@ Properties:
 
 1. execd: config persistence plus execd-owned `preStart` and `periodic`; tests and execd image release.
 2. `specs/sandbox-lifecycle.yml`: additive `CreateSandboxRequest.lifecycle` with `preStart` and `periodic`; regenerate SDKs and add server create-time transport.
-3. Future phase: `run`/`config`/`status` endpoints (including lifecycle startup readiness), PATCH, and the remaining transition hooks after their deferred persistence/failure semantics are resolved.
-4. Docker and K8s provider orchestration, grace-period wiring, and transition E2E coverage.
-5. Pool-mode parity via per-sandbox `spec.taskTemplate` injection (R11), with `preTerminate` gated on `execd_run_as_init` until another explicit TERM route exists (R13).
+3. execd: read-only `GET /v1/lifecycle/status` with the startup state and the `preStart`/`periodic` results.
+4. Future phase: `run`/`config` endpoints, PATCH, and the remaining transition hooks after their deferred persistence/failure semantics are resolved.
+5. Docker and K8s provider orchestration, grace-period wiring, and transition E2E coverage.
+6. Pool-mode parity via per-sandbox `spec.taskTemplate` injection (R11), with `preTerminate` gated on `execd_run_as_init` until another explicit TERM route exists (R13).
 
 **Docs**: `docs/` lifecycle hook guide (hooks, failure policies, idempotency, cron reference), `kubernetes/AGENTS.md` annotation contract note, SDK regeneration for the `lifecycle` field and PATCH endpoint.

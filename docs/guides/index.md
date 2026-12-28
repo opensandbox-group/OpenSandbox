@@ -17,8 +17,10 @@ Manage sandbox startup, expiration, snapshots, and client-side warm pools:
 - [Rootfs-Only Snapshots](/guides/rootfs-only-snapshots) — Capture near-zero-downtime, CPU-portable disk snapshots on Fast Sandbox.
 - [QEMU VMState Snapshots](/guides/qemu-vmstate-snapshots) — Experimental process-level memory and device snapshots for QEMU workloads in `runc` containers.
 - [OCI Templates](/guides/oci-templates) — Build and publish Golden Image templates to an OCI registry with `osb template create`.
+- [Fast Sandbox Volumes](/guides/fast-sandbox-volumes) — Attach persistent `ext4` `virtio-blk` workspaces and shared read-only datasets to Fast Sandbox microVMs.
 - [Lifecycle Hooks](/guides/lifecycle-hooks) — Run declarative `preStart` setup commands and `periodic` background jobs.
 - [Client Pool](/guides/client-pool) — Maintain a client-side buffer of pre-created sandboxes for low-latency acquisition.
+- [Sandbox Extensions](/guides/sandbox-extensions) — Pass provider-specific, experimental, and pool-selection parameters via `CreateSandboxRequest.extensions`.
 
 ## Workload Isolation & Runtimes
 
@@ -45,6 +47,7 @@ Configure multi-tenancy, cluster network guardrails, scheduling, and failure rec
 - [Developer Console](/guides/developer-console) — Deploy the optional web UI and BFF for sandbox lifecycle management.
 - [Multi-Tenancy](/guides/multi-tenancy) — Isolate tenants across Kubernetes namespaces with per-tenant API keys.
 - [Fast Sandbox System Authentication](/guides/fast-sandbox-system-auth) — Enable verified TLS and Kubernetes TokenRequest auth between Server, Ingress, and FastPath.
+- [Fast Sandbox Volume Store](/guides/fast-sandbox-volume-setup) — Configure shared-filesystem `volumeStore` mounts, Helm values, volume-enabled `SandboxPool`s, and VirtIO-PCI template builds.
 - [Sandbox Network Security](/guides/network-security) — Enforce cluster-wide private CIDR isolation, dangerous-domain blocks, and port caps.
 - [Chained Upstream Proxy](/guides/egress-upstream-proxy) — Route sandbox outbound traffic through a mandatory corporate forward proxy.
 - [Scan Detection and Quarantine](/guides/scan-detection) — Detect blocked network scans and automatically quarantine offending sidecars.

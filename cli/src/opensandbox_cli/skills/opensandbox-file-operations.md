@@ -72,6 +72,12 @@ osb file info <sandbox-id> /workspace/main.py -o json
 
 ## Sandbox-Only File Edits
 
+For large text files, request only the lines you need. `--offset` starts at line 1 by default and `--limit` caps the number of lines returned.
+
+```bash
+osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw
+```
+
 Read and write:
 
 ```bash

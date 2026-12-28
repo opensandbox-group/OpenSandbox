@@ -26,6 +26,16 @@ type tcpConnection struct {
 	state  string
 }
 
+type preInboundTuple struct {
+	remote     netip.Addr
+	localPort  uint16
+	remotePort uint16
+}
+
 func listTCPConnections(context.Context) ([]tcpConnection, error) {
+	return nil, nil
+}
+
+func listPreInboundTCP(context.Context) ([]preInboundTuple, error) {
 	return nil, nil
 }

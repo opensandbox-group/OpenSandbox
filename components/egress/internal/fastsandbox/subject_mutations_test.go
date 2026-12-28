@@ -463,6 +463,35 @@ func TestFastSandboxCredentialBoundPolicyWriteNonAuthoritativeVault(t *testing.T
 	}
 }
 
+func TestFastSandboxCredentialBoundVaultWriteSameFenceReplay(t *testing.T) {
+	s, _, fault := metricsSnapshotHarness(t, "", "vault-write", 10*time.Second)
+	bind := bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())
+	require.Equal(t, http.StatusOK, doAction(t, s, bind).Code)
+	waitReadinessACK(t, s)
+
+	// Hold Prepare so neither the write nor the replay can get an ACK.
+	result := make(chan int, 1)
+	go func() { result <- doVault(t, s, http.MethodPost, testUID, vaultCredential(), "").Code }()
+	awaitMetricsFault(t, fault.retryReached, "Vault Prepare")
+	subj := subject.FromSandboxUID(testUID)
+	var waiter <-chan struct{}
+	require.Eventually(t, func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		waiter = s.subjectDrain.ackWaiters[subj]
+		return waiter != nil
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, http.StatusOK, doAction(t, s, bind).Code)
+	select {
+	case <-waiter:
+	default:
+		t.Fatal("retired write still waiting for an ACK after same-fence SET_BINDING")
+	}
+	require.Equal(t, http.StatusServiceUnavailable, <-result)
+	close(fault.retryRelease)
+	waitReadinessACK(t, s)
+}
+
 func TestFastSandboxCredentialBoundVaultWriteCoalescedAndConcurrent(t *testing.T) {
 	t.Run("coalesced-with-policy-update", func(t *testing.T) {
 		s, h, fault := metricsSnapshotHarness(t, "", "", 100*time.Millisecond)

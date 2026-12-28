@@ -600,7 +600,6 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- runner.RunInIsolatedSession(
@@ -612,8 +611,10 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 		)
 	}()
 
-	<-signalEntered
+	// Cancel once the script is written, so the run is underway.
 	<-scriptReceived
+	cancel()
+	<-signalEntered
 	close(allowResponse)
 	select {
 	case err := <-runDone:

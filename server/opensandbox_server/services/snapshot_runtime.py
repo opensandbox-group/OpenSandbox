@@ -48,6 +48,8 @@ class SnapshotRuntimeStatus:
     # ("full" | "rootfsOnly"); None when the runtime cannot report one and
     # the persisted request mode stays authoritative.
     mode: Optional[str] = None
+    runtime_envs: dict[str, str] | None = None
+    execd_auth_enabled: bool = False
     create_source: SnapshotCreateSource | None = None
     manifest_ref: Optional[str] = None
     artifact_digest: Optional[str] = None

@@ -15,6 +15,7 @@
 package controller
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,12 +30,15 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
+const metricSnapshotWaitTimeout = 250 * time.Millisecond
+
 var errMetricsUnavailable = errors.New("resource snapshot unavailable")
 
 type MetricController struct {
 	*basicController
 	revision     *binding.Snapshot
 	readSnapshot func() (resources.Snapshot, bool)
+	waitSnapshot func(context.Context) error
 }
 
 func NewMetricController(ctx *gin.Context, revision *binding.Snapshot) *MetricController {
@@ -42,11 +46,12 @@ func NewMetricController(ctx *gin.Context, revision *binding.Snapshot) *MetricCo
 		basicController: newBasicController(ctx),
 		revision:        revision,
 		readSnapshot:    resources.Latest,
+		waitSnapshot:    resources.WaitForSnapshot,
 	}
 }
 
 func (c *MetricController) GetMetrics() {
-	metrics, err := c.readMetrics()
+	metrics, err := c.readMetricsWithWait()
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -57,6 +62,23 @@ func (c *MetricController) GetMetrics() {
 	}
 
 	c.RespondSuccess(metrics)
+}
+
+func (c *MetricController) readMetricsWithWait() (*model.Metrics, error) {
+	metrics, err := c.readMetrics()
+	if !errors.Is(err, errMetricsUnavailable) || c.waitSnapshot == nil {
+		return metrics, err
+	}
+	// Do not wait or trigger sampling for a request whose admission already ended.
+	if !c.revision.SameAccess(binding.CurrentSnapshot()) {
+		return nil, errMetricsUnavailable
+	}
+	ctx, cancel := context.WithTimeout(c.ctx.Request.Context(), metricSnapshotWaitTimeout)
+	defer cancel()
+	if waitErr := c.waitSnapshot(ctx); waitErr != nil {
+		return nil, errMetricsUnavailable
+	}
+	return c.readMetrics()
 }
 
 func (c *MetricController) WatchMetrics() {

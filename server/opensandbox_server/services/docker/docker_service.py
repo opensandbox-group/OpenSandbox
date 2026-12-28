@@ -59,6 +59,10 @@ from opensandbox_server.services.docker.runtime import (
     DockerRuntimeMixin,
 )
 from opensandbox_server.services.docker.volumes import DockerVolumesMixin
+from opensandbox_server.services.lifecycle_history import (
+    load_sandbox_for_history_delete,
+    record_lifecycle_history_expired,
+)
 from opensandbox_server.services.docker.networking import (
     EGRESS_SIDECAR_LABEL,
     HOST_NETWORK_MODE,
@@ -481,6 +485,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             mount_keys = []
 
+        final_sandbox = load_sandbox_for_history_delete(
+            lambda: self._container_to_sandbox(container, sandbox_id)
+        )
         try:
             state = container.attrs.get("State", {})
             if state.get("Running", False):
@@ -514,6 +521,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         self._metadata_store.delete(sandbox_id)
+        record_lifecycle_history_expired(sandbox_id, final_sandbox)
 
     def _restore_existing_sandboxes(self) -> None:
         """Rebuild expiration timers and mount references from Docker list labels.
@@ -777,14 +785,17 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(
-                    request, sandbox_id
-                )
-                result = self._provision_sandbox(
-                    sandbox_id, request, created_at, expires_at, resource_limits,
-                    pvc_inspect_cache, auto_created_volumes,
-                    sandbox_env=sandbox_env, egress_env=egress_env,
-                )
+                auto_created_volumes = self._validate_volumes(request, sandbox_id)
+                # The sandbox is visible to GET and list as soon as its
+                # container exists. Hold its lifecycle lock until provisioning
+                # ends, so a delete, renew or pause sent meanwhile runs after
+                # create instead of racing its remaining steps.
+                with self._sandbox_lifecycle_lock(sandbox_id):
+                    result = self._provision_sandbox(
+                        sandbox_id, request, created_at, expires_at, resource_limits,
+                        auto_created_volumes,
+                        sandbox_env=sandbox_env, egress_env=egress_env,
+                    )
                 with state_lock:
                     if cancelled:
                         should_rollback = True
@@ -863,11 +874,15 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         created_at: datetime,
         expires_at: Optional[datetime],
         resource_limits: tuple[Optional[int], Optional[int], Optional[int], Optional[int]],
-        pvc_inspect_cache: Optional[dict[str, dict]] = None,
         auto_created_volumes: Optional[list[str]] = None,
         sandbox_env: Optional[Dict[str, Optional[str]]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
     ) -> CreateSandboxResponse:
+        """Provision a sandbox container, runtime, and initial expiration timer.
+
+        Precondition: the caller must hold ``self._sandbox_lifecycle_lock(sandbox_id)``.
+        The lock is non-reentrant, so this method and its helpers must not acquire it again.
+        """
         if sandbox_env is None and egress_env is None:
             sandbox_env, egress_env = split_egress_env(request.env)
         patched_request = request.model_copy(update={"env": sandbox_env or None})
@@ -955,9 +970,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             effective_gpu_count = None if requested_windows_profile else gpu_count
             effective_disk_quota = None if requested_windows_profile else disk_quota
 
-            # pvc_inspect_cache carries Docker volume inspect data from the
-            # validation phase, avoiding a redundant API call.
-            volume_binds = self._build_volume_binds(request.volumes, pvc_inspect_cache)
+            volume_binds = self._build_volume_binds(request.volumes)
+            volume_mounts = self._build_volume_mounts(request.volumes)
 
             host_config_kwargs: Dict[str, Any]
             exposed_ports: Optional[list[str]] = ["44772", "8080"]
@@ -1089,6 +1103,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             all_binds = list(self.app_config.docker.sandbox_binds or []) + (volume_binds or [])
             if all_binds:
                 host_config_kwargs["binds"] = all_binds
+            if volume_mounts:
+                host_config_kwargs["mounts"] = volume_mounts
             if requested_windows_profile:
                 host_config_kwargs = apply_windows_runtime_host_config_defaults(
                     host_config_kwargs,
@@ -1205,28 +1221,38 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if reserved_port_bindings:
                 release_port_bindings(reserved_port_bindings)
 
-        status_info = SandboxStatus(
-            state="Running",
-            reason="CONTAINER_RUNNING",
-            message="Sandbox container started successfully.",
-            last_transition_at=created_at,
-        )
+        try:
+            status_info = SandboxStatus(
+                state="Running",
+                reason="CONTAINER_RUNNING",
+                message="Sandbox container started successfully.",
+                last_transition_at=created_at,
+            )
 
-        if expires_at is not None:
-            with self._sandbox_lifecycle_lock(sandbox_id):
+            if expires_at is not None:
                 self._schedule_expiration(sandbox_id, expires_at)
 
-        effective_platform = self._resolve_platform_for_container(created_container, labels)
-        return CreateSandboxResponse(
-            id=sandbox_id,
-            status=status_info,
-            metadata=request.metadata,
-            extensions=extract_extensions_from_mapping(labels),
-            platform=effective_platform or request.platform,
-            expires_at=expires_at,
-            created_at=created_at,
-            entrypoint=entrypoint,
-        )
+            effective_platform = self._resolve_platform_for_container(created_container, labels)
+            return CreateSandboxResponse(
+                id=sandbox_id,
+                status=status_info,
+                metadata=request.metadata,
+                extensions=extract_extensions_from_mapping(labels),
+                platform=effective_platform or request.platform,
+                expires_at=expires_at,
+                created_at=created_at,
+                entrypoint=entrypoint,
+            )
+        except Exception:
+            # The worker still holds the lifecycle lock. The client has no sandbox ID yet.
+            try:
+                self._delete_sandbox_locked(sandbox_id)
+            except Exception as cleanup_exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to roll back create "
+                    f"after container startup: {cleanup_exc}"
+                )
+            raise
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         """List sandboxes with optional filtering and pagination.
