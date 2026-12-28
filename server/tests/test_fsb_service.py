@@ -51,6 +51,7 @@ from opensandbox_server.config import (
     RuntimeConfig,
     ServerConfig,
 )
+from opensandbox_server.integrations.idle_pause.inventory import FastSandboxInventory
 from opensandbox_server.middleware.request_id import RequestIdMiddleware
 from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 from opensandbox_server.services.snapshot_models import (
@@ -65,6 +66,7 @@ from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.fast_sandbox import create_mapping
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
+    FastPathNotFound,
     FastPathResourceExhausted,
     FastPathUnavailable,
 )
@@ -410,7 +412,12 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         if request.sandbox.expected_uid != uid:
             context.abort(grpc.StatusCode.ABORTED, "uid fence rejected")
         self.sandboxes.pop((namespace, name))
-        self.crs.pop((namespace, name), None)
+        cr = self.crs.get((namespace, name))
+        if cr and cr["metadata"].get("finalizers"):
+            cr["metadata"]["deletionTimestamp"] = datetime.now(timezone.utc).isoformat()
+            cr["metadata"]["resourceVersion"] = "deleting"
+        else:
+            self.crs.pop((namespace, name), None)
         return pb2.DeleteResponse()
 
     def _cr_runtime_state(self, namespace: str, name: str) -> str:
@@ -427,19 +434,36 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         uid, generation = current
         if request.sandbox.expected_uid and request.sandbox.expected_uid != uid:
             context.abort(grpc.StatusCode.ABORTED, "uid fence rejected")
+        previous_state = self._cr_runtime_state(namespace, name)
         # Only a terminal runtime refuses the pause.
-        if self._cr_runtime_state(namespace, name) in ("Stopped", "Stopping", "Failed"):
+        if previous_state in ("Stopped", "Stopping", "Failed"):
             context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 "only a Ready runtime can be paused",
             )
         if self.abort_pause_with is not None:
             context.abort(self.abort_pause_with, "scripted pause failure")
-        if (namespace, name) in self.crs:
-            self.crs[(namespace, name)]["status"]["runtime"]["state"] = "Pausing"
-        return pb2.PauseSandboxResponse(
-            sandbox=self._info(name, uid, namespace), generation=generation
-        )
+        generation += 1
+        self.sandboxes[(namespace, name)] = (uid, generation)
+        cr = self.crs.get((namespace, name))
+        if cr:
+            cr["spec"]["state"] = "Paused"
+            cr["metadata"].update(generation=generation, resourceVersion=f"{generation}-status")
+            cr["status"]["observedGeneration"] = generation
+            cr["status"]["runtime"]["state"] = (
+                previous_state if previous_state in ("Paused", "Publishing") else "Pausing"
+            )
+        info = self._info(name, uid, namespace)
+        if previous_state == "Paused":
+            info.runtime.state = pb2.RUNTIME_STATE_PAUSED
+            info.ready = False
+        elif previous_state == "Publishing":
+            info.runtime.state = pb2.RUNTIME_STATE_PUBLISHING
+            info.ready = False
+        elif previous_state == "Pausing":
+            info.runtime.state = pb2.RUNTIME_STATE_PAUSING
+            info.ready = False
+        return pb2.PauseSandboxResponse(sandbox=info, generation=generation)
 
     def ResumeSandbox(self, request, context):
         self.resume_requests.append(request)
@@ -461,11 +485,17 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
             )
         if self.abort_resume_with is not None:
             context.abort(self.abort_resume_with, self.abort_resume_message)
-        if (namespace, name) in self.crs:
-            self.crs[(namespace, name)]["status"]["runtime"]["state"] = "Resuming"
-        return pb2.ResumeSandboxResponse(
-            sandbox=self._info(name, uid, namespace), generation=generation
-        )
+        generation += 1
+        self.sandboxes[(namespace, name)] = (uid, generation)
+        if cr:
+            cr["spec"]["state"] = "Running"
+            cr["metadata"].update(generation=generation, resourceVersion=f"{generation}-status")
+            cr["status"]["observedGeneration"] = generation
+            cr["status"]["runtime"]["state"] = "Resuming"
+        info = self._info(name, uid, namespace)
+        info.runtime.state = pb2.RUNTIME_STATE_RESUMING
+        info.ready = False
+        return pb2.ResumeSandboxResponse(sandbox=info, generation=generation)
 
     def GetSandboxDiagnostics(self, request, context):
         sandbox = self.sandboxes.get((request.namespace, request.sandbox_name))
@@ -1202,6 +1232,737 @@ def test_cr_watch_and_fastpath_mutations_refresh_http_reads(persisted_fsb, monke
     informer._handle_event({"type": "DELETED", "object": deepcopy(cr)})
     assert client.get(url).status_code == 404
     assert client.get("/v1/sandboxes").json()["items"] == []
+
+
+def test_fastpath_mutations_preserve_other_cached_sandboxes_without_resync_invalidation(
+    persisted_fsb, monkeypatch
+):
+    """Per-object tracking keeps untouched sandboxes cached across every fsb mutation."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    def sandbox_gets() -> int:
+        return sum(
+            1
+            for call in api.get_namespaced_custom_object.call_args_list
+            if call.kwargs.get("plural") == "sandboxes"
+        )
+
+    gets_before = sandbox_gets()
+
+    # Create a second sandbox: sbx_a must stay a cache hit, and informer stays synced.
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+            "metadata": {"team": "agents"},
+        },
+    ).json()["id"]
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_before
+
+    # WATCH delivers Ready for sbx_b -> sbx_b itself is immediately confirmed in cache.
+    informer._handle_event({"type": "ADDED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Running"
+    assert sandbox_gets() == gets_before
+
+    # Metadata patch: live-reads sbx_b once (promoting to exact rv), keeps sbx_a cached.
+    patched = client.patch(f"/v1/sandboxes/{sbx_b}/metadata", json={"team": "platform"})
+    assert patched.status_code == 200
+    assert patched.json()["metadata"] == {"team": "platform"}
+    gets_after_patch = sandbox_gets()
+    assert gets_after_patch == gets_before + 1
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["metadata"] == {"team": "platform"}
+    assert sandbox_gets() == gets_after_patch
+
+    # Renew expiration: sbx_a stays cached; WATCH confirms sbx_b via committed_generation.
+    expires = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(microsecond=0)
+    assert (
+        client.post(
+            f"/v1/sandboxes/{sbx_b}/renew-expiration",
+            json={"expiresAt": expires.isoformat()},
+        ).status_code
+        == 200
+    )
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert (
+        datetime.fromisoformat(
+            client.get(f"/v1/sandboxes/{sbx_b}").json()["expiresAt"].replace("Z", "+00:00")
+        )
+        == expires
+    )
+    assert sandbox_gets() == gets_after_patch
+
+    # Pause + resume: sbx_a stays cached throughout, no full-resync invalidation.
+    assert client.post(f"/v1/sandboxes/{sbx_b}/pause").status_code == 202
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+    assert client.post(f"/v1/sandboxes/{sbx_b}/resume").status_code == 202
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(fake.crs[("ns-1", sbx_b)])})
+
+    # Delete sbx_b: uses cached CR for sbx_b, tracks per-object delete, keeps sbx_a cached.
+    deleted_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 204
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    assert sandbox_gets() == gets_after_patch
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    informer._handle_event({"type": "DELETED", "object": deleted_cr})
+    assert informer._pending_writes == {}
+
+
+def test_create_confirm_waits_for_ready_status_before_serving_from_cache(
+    persisted_fsb, monkeypatch
+):
+    """When CreateSandbox returns Running, an earlier Pending ADDED event cannot confirm it."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+
+    # WATCH may still be replaying an older object with the same name.
+    old = deepcopy(fake.crs[("ns-1", sbx_b)])
+    old["metadata"].update(uid="old", resourceVersion="old-rv")
+    informer._handle_event({"type": "ADDED", "object": old})
+    assert informer.list_if_synced() is None
+    old["metadata"]["resourceVersion"] = "old-deleted"
+    informer._handle_event({"type": "DELETED", "object": old})
+    assert informer.list_if_synced() is None
+    assert informer.get_if_synced(sbx_a) is not None
+
+    # Simulate an early ADDED event before Ready status landed.
+    pending_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    pending_cr["metadata"]["resourceVersion"] = "1-pending"
+    pending_cr["status"] = {"observedGeneration": 1, "runtime": {"state": "Starting"}}
+    informer._handle_event({"type": "ADDED", "object": pending_cr})
+
+    assert informer.get_if_synced(sbx_b) is None
+    assert informer.get_if_synced(sbx_a) is not None
+
+    # Ready MODIFIED confirms sbx_b.
+    ready_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    ready_cr["metadata"]["resourceVersion"] = "2-ready"
+    informer._handle_event({"type": "MODIFIED", "object": ready_cr})
+    assert informer.get_if_synced(sbx_b) == ready_cr
+
+
+def test_rejected_create_does_not_leave_orphaned_pending_write(persisted_fsb, monkeypatch):
+    """Pre-persistence create rejections must not block subsequent list_if_synced()."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    fake.reject_create_with = grpc.StatusCode.INVALID_ARGUMENT
+    resp = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    )
+    assert resp.status_code == 400
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
+@pytest.mark.parametrize("recreate", [False, True])
+def test_delete_watch_before_rpc_return_keeps_lists_cached(persisted_fsb, monkeypatch, recreate):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    delete = service._fastpath.delete_sandbox
+
+    def delete_with_early_watch(namespace, name, *, expected_uid):
+        deleted = deepcopy(fake.crs[(namespace, name)])
+        delete(namespace, name, expected_uid=expected_uid)
+        deleted["metadata"]["resourceVersion"] = "deleted"
+        informer._handle_event({"type": "DELETED", "object": deleted})
+        if recreate:
+            replacement = deepcopy(deleted)
+            replacement["metadata"].update(uid="new", resourceVersion="new-rv")
+            fake.crs[(namespace, name)] = replacement
+            informer._handle_event({"type": "ADDED", "object": replacement})
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox", delete_with_early_watch)
+    assert client.delete(url).status_code == 204
+    lists_before = api.list_namespaced_custom_object.call_count
+    if recreate:
+        gets_before = api.get_namespaced_custom_object.call_count
+        assert service.cr_reader.get("ns-1", sandbox_id)["metadata"]["uid"] == "new"
+        assert api.get_namespaced_custom_object.call_count == gets_before
+    expected_ids = [sandbox_id] if recreate else []
+    assert [item["id"] for item in client.get("/v1/sandboxes").json()["items"]] == expected_ids
+    inventory = FastSandboxInventory(service.cr_reader).snapshot("ns-1")
+    assert [item.sandbox_id for item in inventory] == expected_ids
+    assert api.list_namespaced_custom_object.call_count == lists_before
+    assert sandbox_id not in informer._pending_writes
+
+
+def test_delete_with_finalizer_keeps_lists_cached_after_deletion_timestamp(persisted_fsb):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    cr = fake.crs[("ns-1", sandbox_id)]
+    cr["metadata"]["finalizers"] = ["sandbox.fast.io/cleanup"]
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+
+    assert client.delete(url).status_code == 204
+    assert informer.list_if_synced() is None
+    wrong_uid = deepcopy(cr)
+    wrong_uid["metadata"].update(uid="other-uid", resourceVersion="other-deletion")
+    informer._handle_event({"type": "MODIFIED", "object": wrong_uid})
+    assert informer.list_if_synced() is None
+
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    lists_before = api.list_namespaced_custom_object.call_count
+    for _ in range(3):
+        items = client.get("/v1/sandboxes").json()["items"]
+        assert items[0]["status"]["state"] == "Stopping"
+    inventory = FastSandboxInventory(service.cr_reader)
+    assert inventory.snapshot("ns-1")[0].state == "Stopping"
+    assert api.list_namespaced_custom_object.call_count == lists_before
+
+    informer._handle_event({"type": "DELETED", "object": fake.crs.pop(("ns-1", sandbox_id))})
+    assert client.get("/v1/sandboxes").json()["items"] == []
+    assert api.list_namespaced_custom_object.call_count == lists_before
+
+
+@pytest.mark.parametrize("operation", ["create", "pause", "resume"])
+def test_deletion_supersedes_pending_status_update(http_fsb, sample_sandbox_request, operation):
+    client, fake, service = http_fsb
+    assert client.get("/v1/sandboxes").status_code == 200
+    informer = service._cr_reader._client._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
+    created = client.post("/v1/sandboxes", json={**sample_sandbox_request, "metadata": {}})
+    assert created.status_code == 202, created.text
+    sandbox_id = created.json()["id"]
+    url = f"/v1/sandboxes/{sandbox_id}"
+    cr = fake.crs[("ns-1", sandbox_id)]
+    cr["metadata"]["finalizers"] = ["sandbox.fast.io/cleanup"]
+    if operation != "create":
+        informer._handle_event({"type": "ADDED", "object": deepcopy(cr)})
+        assert client.post(f"{url}/{operation}").status_code == 202
+
+    # Deletion can reach WATCH before /status catches up to the earlier write.
+    cr["status"] = {}
+    wrong_uid = deepcopy(cr)
+    wrong_uid["metadata"].update(
+        uid="other-uid", resourceVersion="other-deletion", deletionTimestamp="2026-01-01T00:00:00Z"
+    )
+    informer._handle_event({"type": "MODIFIED", "object": wrong_uid})
+    assert informer.list_if_synced() is None
+
+    assert client.delete(url).status_code == 204
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    assert informer.get_if_synced(sandbox_id) == cr
+    assert informer.list_if_synced() == [cr]
+    assert client.get(url).json()["status"]["state"] == "Stopping"
+
+
+@pytest.mark.parametrize("previous_state", ["Pausing", "Paused", "Publishing"])
+def test_resume_waits_for_status_after_spec_watch_event(persisted_fsb, previous_state):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    cr = fake.crs[("ns-1", sandbox_id)]
+    cr["spec"]["state"] = "Paused"
+    cr["status"]["runtime"] = {"state": previous_state, "checkpoint": {"id": "checkpoint"}}
+    previous_status = deepcopy(cr["status"])
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+
+    assert client.post(url + "/resume").status_code == 202
+    # WATCH sees the spec update before the separate status write.
+    spec_only = deepcopy(cr)
+    spec_only["metadata"]["resourceVersion"] = "2-spec"
+    spec_only["status"] = previous_status
+    informer._handle_event({"type": "MODIFIED", "object": spec_only})
+    gets_before = api.get_namespaced_custom_object.call_count
+    assert client.get(url).json()["status"]["state"] == "Resuming"
+    assert api.get_namespaced_custom_object.call_count == gets_before + 1
+
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    assert client.get(url).json()["status"]["state"] == "Resuming"
+    assert api.get_namespaced_custom_object.call_count == gets_before + 1
+
+
+@pytest.mark.parametrize(
+    "state,reason",
+    [
+        ("Pausing", "ActionBindingInvalid"),
+        ("Paused", "InvalidVolumes"),
+        ("Publishing", "VolumesUnsupported"),
+    ],
+)
+def test_resume_confirm_accepts_only_current_ready_rejections(persisted_fsb, state, reason):
+    client, fake, service, sandbox_id = persisted_fsb
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.post(url + "/pause").status_code == 202
+    informer = service._cr_reader._client._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
+    assert client.post(url + "/resume").status_code == 202
+    resumed = fake.crs[("ns-1", sandbox_id)]
+    generation = resumed["metadata"]["generation"]
+    rejected = deepcopy(resumed)
+    rejected["status"]["runtime"]["state"] = state
+    condition = {
+        "type": "Ready",
+        "status": "False",
+        "reason": reason,
+        "observedGeneration": generation,
+    }
+    rejected["status"]["conditions"] = [condition]
+
+    stale_conditions = (
+        {"observedGeneration": generation - 1},
+        {"reason": "RuntimeCreating"},
+        {"status": "True"},
+        {"type": "Suspended"},
+    )
+    for index, changes in enumerate(stale_conditions):
+        stale = deepcopy(rejected)
+        stale["metadata"]["resourceVersion"] = f"stale-{index}"
+        stale["status"]["conditions"][0].update(changes)
+        informer._handle_event({"type": "MODIFIED", "object": stale})
+        assert informer.list_if_synced() is None
+
+    rejected["metadata"]["resourceVersion"] = "rejected"
+    informer._handle_event({"type": "MODIFIED", "object": rejected})
+    assert informer.get_if_synced(sandbox_id) == rejected
+    assert informer.list_if_synced() == [rejected]
+    informer._handle_event({"type": "MODIFIED", "object": resumed})
+    assert informer.list_if_synced() == [resumed]
+
+
+@pytest.mark.parametrize(
+    "stale_state,stale_observed_offset,runtime_state,expected",
+    [
+        ("Paused", 0, "Resuming", "Resuming"),
+        ("Ready", -1, "Ready", "Running"),
+        ("Pending", -1, "Pending", "Pending"),
+        ("Creating", -1, "Creating", "Pending"),
+    ],
+)
+def test_resume_confirm_accepts_watch_without_live_get(
+    persisted_fsb, stale_state, stale_observed_offset, runtime_state, expected
+):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.post(url + "/pause").status_code == 202
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    assert client.post(url + "/resume").status_code == 202
+    cr = fake.crs[("ns-1", sandbox_id)]
+    cr["status"]["runtime"]["state"] = runtime_state
+    cr["status"]["conditions"][0]["observedGeneration"] = cr["metadata"]["generation"]
+
+    stale = deepcopy(cr)
+    stale["metadata"]["resourceVersion"] = "2-stale"
+    stale["status"]["runtime"]["state"] = stale_state
+    stale["status"]["observedGeneration"] = cr["metadata"]["generation"] + stale_observed_offset
+    informer._handle_event({"type": "MODIFIED", "object": stale})
+    assert informer.get_if_synced(sandbox_id) is None
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    gets_before = api.get_namespaced_custom_object.call_count
+    assert client.get(url).json()["status"]["state"] == expected
+    assert api.get_namespaced_custom_object.call_count == gets_before
+    assert informer.list_if_synced() == [cr]
+
+
+def test_pause_waits_for_status_after_spec_watch_event(persisted_fsb):
+    """PauseSandbox returns spec generation G+1 before controller patches /status."""
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    previous_status = deepcopy(fake.crs[("ns-1", sandbox_id)]["status"])
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+
+    assert client.post(url + "/pause").status_code == 202
+    final_cr = deepcopy(fake.crs[("ns-1", sandbox_id)])
+
+    # Spec-only event (generation=2, observedGeneration=1, runtime=Ready) maps to Pending
+    # and must NOT satisfy _confirm_cr_pause or unblock the cache.
+    spec_only = deepcopy(final_cr)
+    spec_only["metadata"]["resourceVersion"] = "2-spec"
+    spec_only["status"] = deepcopy(previous_status)
+    fake.crs[("ns-1", sandbox_id)] = deepcopy(spec_only)
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(spec_only)})
+    assert informer.get_if_synced(sandbox_id) is None
+
+    # A live GET / LIST while kube-apiserver still serves spec_only must NOT clear the barrier.
+    gets_before = api.get_namespaced_custom_object.call_count
+    assert client.get(url).json()["status"]["state"] == "Pending"
+    assert api.get_namespaced_custom_object.call_count == gets_before + 1
+    assert client.get("/v1/sandboxes").json()["items"][0]["status"]["state"] == "Pending"
+    assert informer.get_if_synced(sandbox_id) is None
+
+    # Once kube-apiserver receives /status, a live GET observes Pausing rather than stale Pending.
+    fake.crs[("ns-1", sandbox_id)] = deepcopy(final_cr)
+    assert client.get(url).json()["status"]["state"] == "Pausing"
+    assert api.get_namespaced_custom_object.call_count == gets_before + 2
+
+    # WATCH delivers the /status update -> subsequent GET is served from cache.
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(final_cr)})
+    assert client.get(url).json()["status"]["state"] == "Pausing"
+    assert api.get_namespaced_custom_object.call_count == gets_before + 2
+
+
+@pytest.mark.parametrize(
+    "runtime_state,condition_type",
+    [("Ready", "Suspended"), ("Pending", "Ready"), ("Creating", "Ready"), ("Unavailable", None)],
+)
+def test_pause_confirm_accepts_controller_outcomes(persisted_fsb, runtime_state, condition_type):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    url = f"/v1/sandboxes/{sandbox_id}"
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    assert client.post(url + "/pause").status_code == 202
+    cr = fake.crs[("ns-1", sandbox_id)]
+    generation = cr["metadata"]["generation"]
+    cr["status"]["runtime"]["state"] = runtime_state
+    if condition_type:
+        # A Ready=True projection or a condition from the previous generation is insufficient.
+        stale = deepcopy(cr)
+        stale["metadata"]["resourceVersion"] = "stale"
+        stale["status"]["conditions"] = [
+            {"type": "Ready", "status": "True", "observedGeneration": generation},
+            {"type": "Suspended", "status": "False", "observedGeneration": generation - 1},
+        ]
+        informer._handle_event({"type": "MODIFIED", "object": stale})
+        assert informer.get_if_synced(sandbox_id) is None
+        cr["status"]["conditions"] = [
+            {"type": condition_type, "status": "False", "observedGeneration": generation}
+        ]
+
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+    assert informer.get_if_synced(sandbox_id) == cr
+    assert informer.list_if_synced() == [cr]
+
+
+@pytest.mark.parametrize("already_state", ["Paused", "Publishing"])
+def test_pause_confirm_require_paused_waits_for_post_pause_status(persisted_fsb, already_state):
+    """Idempotent pause on Paused/Publishing requires observedGeneration and post-pause state."""
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    url = f"/v1/sandboxes/{sandbox_id}"
+    cr = fake.crs[("ns-1", sandbox_id)]
+    cr["status"]["runtime"] = {"state": already_state, "checkpoint": {"id": "ckpt"}}
+    assert client.get(url).status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+
+    assert client.post(url + "/pause").status_code == 202
+    target_cr = deepcopy(fake.crs[("ns-1", sandbox_id)])
+    target_gen = target_cr["metadata"]["generation"]
+
+    # Older observedGeneration is rejected even if runtime.state is already Paused/Publishing.
+    stale_observed = deepcopy(target_cr)
+    stale_observed["metadata"]["resourceVersion"] = "2-stale-obs"
+    stale_observed["status"]["observedGeneration"] = target_gen - 1
+    informer._handle_event({"type": "MODIFIED", "object": stale_observed})
+    assert informer.get_if_synced(sandbox_id) is None
+
+    # Observed target_gen with Pausing is still rejected when require_paused is True.
+    still_pausing = deepcopy(target_cr)
+    still_pausing["metadata"]["resourceVersion"] = "2-pausing"
+    still_pausing["status"]["runtime"]["state"] = "Pausing"
+    still_pausing["status"]["conditions"] = [
+        {"type": "Suspended", "status": "False", "observedGeneration": target_gen}
+    ]
+    informer._handle_event({"type": "MODIFIED", "object": still_pausing})
+    assert informer.get_if_synced(sandbox_id) is None
+
+    # Observed target_gen with Paused/Publishing confirms without a live GET.
+    informer._handle_event({"type": "MODIFIED", "object": target_cr})
+    gets_before = api.get_namespaced_custom_object.call_count
+    assert client.get(url).json()["status"]["state"] == "Paused"
+    assert api.get_namespaced_custom_object.call_count == gets_before
+
+
+def test_intermediate_live_reads_do_not_drop_confirm_barrier_on_create_and_resume(
+    persisted_fsb, monkeypatch
+):
+    """Live GET/LIST reading intermediate spec-only CRs must not clear create/resume confirm."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    # 1. Create returning Running before CR /status lands on kube-apiserver.
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+    ready_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    ready_cr["metadata"]["resourceVersion"] = "2-ready"
+    pending_cr = deepcopy(ready_cr)
+    pending_cr["metadata"]["resourceVersion"] = "1-pending"
+    pending_cr["status"] = {"observedGeneration": 1, "runtime": {"state": "Starting"}}
+    fake.crs[("ns-1", sbx_b)] = deepcopy(pending_cr)
+    informer._handle_event({"type": "ADDED", "object": deepcopy(pending_cr)})
+
+    # Live GET and LIST seeing 1-pending must NOT drop the create confirm barrier.
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Pending"
+    assert FastSandboxInventory(service.cr_reader).snapshot("ns-1")
+    assert informer.get_if_synced(sbx_b) is None
+
+    # Once apiserver updates /status to Ready, live GET sees Running (not stale cached Pending).
+    fake.crs[("ns-1", sbx_b)] = deepcopy(ready_cr)
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Running"
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(ready_cr)})
+    gets_after_create = api.get_namespaced_custom_object.call_count
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Running"
+    assert api.get_namespaced_custom_object.call_count == gets_after_create
+
+    # 2. Resume returning before controller's separate /status write lands on kube-apiserver.
+    cr = fake.crs[("ns-1", sbx_b)]
+    cr["spec"]["state"] = "Paused"
+    cr["status"]["runtime"] = {"state": "Paused", "checkpoint": {"id": "ckpt"}}
+    paused_status = deepcopy(cr["status"])
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+
+    assert client.post(f"/v1/sandboxes/{sbx_b}/resume").status_code == 202
+    resuming_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+    spec_only = deepcopy(resuming_cr)
+    spec_only["metadata"]["resourceVersion"] = "3-spec"
+    spec_only["status"] = deepcopy(paused_status)
+    fake.crs[("ns-1", sbx_b)] = deepcopy(spec_only)
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(spec_only)})
+
+    # Intermediate live GET and LIST must keep the resume confirm barrier intact.
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Paused"
+    assert client.get("/v1/sandboxes").status_code == 200
+    assert informer.get_if_synced(sbx_b) is None
+
+    # Once apiserver writes /status=Resuming, live GET sees Resuming instead of stale Paused.
+    fake.crs[("ns-1", sbx_b)] = deepcopy(resuming_cr)
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Resuming"
+    informer._handle_event({"type": "MODIFIED", "object": deepcopy(resuming_cr)})
+    gets_after_resume = api.get_namespaced_custom_object.call_count
+    assert client.get(f"/v1/sandboxes/{sbx_b}").json()["status"]["state"] == "Resuming"
+    assert api.get_namespaced_custom_object.call_count == gets_after_resume
+
+
+def test_failed_delete_recovers_cache_on_subsequent_live_read(persisted_fsb, monkeypatch):
+    """A live GET/LIST can resolve an uncertain or failed FastPath delete."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    api = k8s._custom_objects_api
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    monkeypatch.setattr(
+        service._fastpath,
+        "delete_sandbox",
+        Mock(side_effect=FastPathUnavailable("UNAVAILABLE", "transient error")),
+    )
+
+    # Failed delete before persistence: untouched sbx_a stays cached, sbx_b and lists go live.
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 503
+    assert informer._has_synced is True
+    assert informer._invalidation_generation == 0
+    assert informer.get_if_synced(sbx_a) is not None
+    assert informer.get_if_synced(sbx_b) is None
+    assert informer.list_if_synced() is None
+
+    # One live LIST observes sbx_b still at its cached resourceVersion and clears the barrier.
+    lists_before = api.list_namespaced_custom_object.call_count
+    assert client.get("/v1/sandboxes").status_code == 200
+    assert api.list_namespaced_custom_object.call_count == lists_before + 1
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+    assert informer.get_if_synced(sbx_b) is not None
+    # Subsequent list is served from cache.
+    assert client.get("/v1/sandboxes").status_code == 200
+    assert api.list_namespaced_custom_object.call_count == lists_before + 1
+
+    # Same recovery via a single live GET.
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 503
+    assert informer.list_if_synced() is None
+    assert client.get(f"/v1/sandboxes/{sbx_b}").status_code == 200
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
+def test_uncertain_failed_delete_that_persisted_resolves_to_deleted(persisted_fsb, monkeypatch):
+    """A live 404 marks the target UID absent after a timed-out delete."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    sbx_b = client.post(
+        "/v1/sandboxes",
+        json={
+            "image": {"uri": "python:3.11"},
+            "entrypoint": ["python"],
+            "timeout": 3600,
+            "resourceLimits": {"cpu": "500m", "memory": "512Mi"},
+        },
+    ).json()["id"]
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    deleted_cr = deepcopy(fake.crs[("ns-1", sbx_b)])
+
+    def delete_then_timeout(namespace, name, *, expected_uid=""):
+        fake.crs.pop((namespace, name), None)
+        fake.sandboxes.pop((namespace, name), None)
+        raise FastPathUnavailable("DEADLINE_EXCEEDED", "rpc timed out after delete")
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox", delete_then_timeout)
+
+    assert client.delete(f"/v1/sandboxes/{sbx_b}").status_code == 503
+    assert client.get(f"/v1/sandboxes/{sbx_b}").status_code == 404
+    assert informer.get_if_synced(sbx_a) is not None
+    # Still cached until WATCH DELETED arrives, so list_if_synced stays conservative.
+    assert informer.list_if_synced() is None
+
+    informer._handle_event({"type": "DELETED", "object": deleted_cr})
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
+
+
+def test_missing_rollback_does_not_release_recreated_sandbox_delete(persisted_fsb, monkeypatch):
+    client, fake, service, sandbox_id = persisted_fsb
+    k8s = service._cr_reader._client
+    assert client.get(f"/v1/sandboxes/{sandbox_id}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync()
+    old = fake.crs[("ns-1", sandbox_id)]
+
+    async def not_found(namespace, name, *, expected_uid):
+        assert not expected_uid
+        raise FastPathNotFound("NOT_FOUND", "already deleted")
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox_async", not_found)
+    asyncio.run(service._rollback_create_intent("ns-1", sandbox_id))
+    new = deepcopy(old)
+    new["metadata"].update(uid="replacement", resourceVersion="created")
+    service.cr_reader.track_external_write(
+        "ns-1", sandbox_id, expected_uid="replacement", confirm=lambda cr: True
+    )
+    asyncio.run(service._rollback_create_intent("ns-1", sandbox_id))
+
+    informer._handle_event({"type": "DELETED", "object": old})
+    assert informer.list_if_synced() is None
+    informer._handle_event({"type": "ADDED", "object": new})
+    assert informer.get_if_synced(sandbox_id) is None
+    assert informer.list_if_synced() is None
+    informer._handle_event({"type": "DELETED", "object": new})
+    assert informer.list_if_synced() == []
+    assert informer._pending_writes == {}
+
+
+@pytest.mark.parametrize("delete_failed", [True, False])
+def test_create_rollback_recovers_cache_on_live_read(persisted_fsb, monkeypatch, delete_failed):
+    """An unacknowledged create can still be finalizing after rollback succeeds."""
+    client, fake, service, sbx_a = persisted_fsb
+    k8s = service._cr_reader._client
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    assert client.get(f"/v1/sandboxes/{sbx_a}").status_code == 200
+    informer = k8s._lookup_informer("sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1")
+    assert informer._full_resync() is True
+
+    async def delete_async(namespace, name, *, expected_uid):
+        assert expected_uid == ""
+        if delete_failed:
+            raise FastPathUnavailable("UNAVAILABLE", "rollback failed")
+        cr = fake.crs[(namespace, name)]
+        cr["metadata"]["deletionTimestamp"] = datetime.now(timezone.utc).isoformat()
+        cr["metadata"]["resourceVersion"] = "deleting"
+        informer._handle_event({"type": "MODIFIED", "object": deepcopy(cr)})
+
+    monkeypatch.setattr(service._fastpath, "delete_sandbox_async", delete_async)
+    asyncio.run(service._rollback_create_intent("ns-1", sbx_a))
+
+    assert informer.get_if_synced(sbx_a) is None
+    assert informer.list_if_synced() is None
+    expected = "Running" if delete_failed else "Stopping"
+    assert client.get(f"/v1/sandboxes/{sbx_a}").json()["status"]["state"] == expected
+    assert informer._pending_writes == {}
+    assert informer.list_if_synced() is not None
 
 
 def test_stale_ready_generation_is_not_running(persisted_fsb):
@@ -2677,6 +3438,10 @@ def test_fsb_secure_access_rolls_back_when_fastpath_drops_annotations(http_fsb):
     client, fake, service = http_fsb
     service._app_config.ingress = _gateway_config("header")
     fake.drop_annotations = True
+    informer = service._kubernetes_client()._get_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
 
     resp = client.post(
         "/v1/sandboxes",
@@ -2691,6 +3456,16 @@ def test_fsb_secure_access_rolls_back_when_fastpath_drops_annotations(http_fsb):
     assert resp.status_code == 503
     assert fake.last_delete is not None
     assert fake.crs == {}
+    sandbox_id = fake.last_create.request_id
+    uid = f"uid-{sandbox_id}"
+    assert fake.last_delete.sandbox.expected_uid == uid
+    assert informer.list_if_synced() is None
+    informer._handle_event({
+        "type": "DELETED",
+        "object": {"metadata": {"name": sandbox_id, "uid": uid, "resourceVersion": "gone"}},
+    })
+    assert informer.list_if_synced() == []
+    assert informer._pending_writes == {}
 
 
 def test_fsb_secure_access_requires_gateway_and_keys(http_fsb):
