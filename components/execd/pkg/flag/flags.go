@@ -54,6 +54,9 @@ var (
 	// Empty means use built-in defaults.
 	IsolationConfigPath string
 
+	// CommandOutputDir overrides the private directory for foreground and background command output.
+	CommandOutputDir string
+
 	// InitMode runs execd as the sandbox init: reap children, forward
 	// signals, and own the container lifecycle. Topology (PID 1 vs
 	// subreaper) is decided by bootstrap.sh via EXECD_INIT, which passes

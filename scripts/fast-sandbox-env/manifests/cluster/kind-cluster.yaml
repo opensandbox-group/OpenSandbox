@@ -93,6 +93,7 @@ nodes:
     containerPath: /dev/shm
   - hostPath: /var/lib/fast-sandbox/control-plane
     containerPath: /var/lib/fast-sandbox
+  # @VOLUME_STORE_MOUNT@
 - role: worker
   extraMounts:
   # @UBLK_DEV_MOUNT@
@@ -106,3 +107,4 @@ nodes:
     containerPath: /dev/shm
   - hostPath: /var/lib/fast-sandbox/worker
     containerPath: /var/lib/fast-sandbox
+  # @VOLUME_STORE_MOUNT@

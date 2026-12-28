@@ -44,6 +44,7 @@ from opensandbox_server.api.schema import (
     Snapshot,
     SnapshotFilter,
 )
+from opensandbox_server.services.composite_service import resolve_public_endpoint
 from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
     OPEN_SANDBOX_INGRESS_HEADER,
@@ -55,6 +56,7 @@ from opensandbox_server.services.factory import create_sandbox_service
 from opensandbox_server.services.helpers import run_create_with_disconnect_rollback
 from opensandbox_server.services.lifecycle_history import (
     load_sandbox_for_history_delete,
+    renew_with_lifecycle_history,
     schedule_lifecycle_history_create,
     schedule_lifecycle_history_delete,
     schedule_lifecycle_history_metadata,
@@ -108,7 +110,14 @@ snapshot_service.start_background_sync()
                 }
             },
         },
-        500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
+        500: {
+            "model": ErrorResponse,
+            "description": (
+                "Server error. With the `agent-sandbox` provider, `KUBERNETES::INVALID_CONFIGURATION` "
+                "means Kubernetes rejected a child resource for the current sandbox configuration. "
+                "Correct the resource settings or workload template before retrying."
+            ),
+        },
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
@@ -376,7 +385,9 @@ def renew_sandbox_expiration(
     This may shorten, preserve, or extend the current expiration.
     The creation-time limit server.max_sandbox_timeout_seconds does not apply.
     """
-    return sandbox_service.renew_expiration(sandbox_id, request)
+    return renew_with_lifecycle_history(
+        sandbox_id, lambda: sandbox_service.renew_expiration(sandbox_id, request)
+    )
 
 
 
@@ -505,7 +516,7 @@ def delete_snapshot(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox_endpoint(
+async def get_sandbox_endpoint(
     request: Request,
     sandbox_id: str,
     port: int,
@@ -560,7 +571,7 @@ def get_sandbox_endpoint(
                 },
             )
 
-    endpoint = sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
+    endpoint = await resolve_public_endpoint(sandbox_service, sandbox_id, port, expires)
 
     if use_server_proxy:
         # Prefer configured external address when available (it is the full

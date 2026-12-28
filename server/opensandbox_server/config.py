@@ -475,12 +475,18 @@ class SecureAccessConfig(BaseModel):
         return self
 
     def get_active_secret_bytes(self) -> bytes:
+        secret = self.get_secret_bytes(self.active_key)
+        if secret is None:
+            raise RuntimeError(
+                f"active_key {self.active_key!r} not in keys list"
+            )
+        return secret
+
+    def get_secret_bytes(self, key_id: str) -> Optional[bytes]:
         for k in self.keys:
-            if k.key_id == self.active_key:
+            if k.key_id == key_id:
                 return k.get_secret_bytes()
-        raise RuntimeError(
-            f"active_key {self.active_key!r} not in keys list"
-        )
+        return None
 
 
 class GatewayRouteModeConfig(BaseModel):

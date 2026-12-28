@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftnetlink"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/observability/droptelemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
@@ -97,13 +98,17 @@ var errStaticStateUncertain = errors.New("nftables policy state is uncertain; a 
 var errStaticPlanExpired = errors.New("nftables replacement expired before submission")
 
 type Manager struct {
-	run          runner // Raw nft runner; full table writes add telemetry at submission.
-	opts         Options
-	mu           sync.Mutex
-	quiesced     atomic.Bool
-	tracker      *connectionTracker
-	domainPolicy *policy.NetworkPolicy
-	domains      map[string]*resolvedDomain
+	run               runner // Raw nft runner; full table writes add telemetry at submission.
+	runDNSLease       runner // Netlink runner for DNS lease writes. If nil, use run.
+	opts              Options
+	mu                sync.Mutex
+	quiesced          atomic.Bool
+	tracker           *connectionTracker
+	domainPolicy      *policy.NetworkPolicy
+	domains           map[string]*resolvedDomain
+	retiredDomains    map[string]map[netip.Addr]struct{}
+	retiredAddrCount  int
+	retiredOverflowed bool
 
 	staticStateUncertain bool // Protected by mu; cleared only by a successful apply.
 
@@ -133,7 +138,9 @@ func NewManagerWithRunnerAndOptions(r runner, opts Options) *Manager {
 }
 
 func NewManagerWithOptions(opts Options) *Manager {
-	return newManager(defaultRunner, opts)
+	m := newManager(defaultRunner, opts)
+	m.runDNSLease = runner(nftnetlink.NewRunner(defaultRunner))
+	return m
 }
 
 func newManager(r runner, opts Options) *Manager {
@@ -211,7 +218,11 @@ func (m *Manager) ApplyStaticComputingEstablishedDrops(ctx context.Context, oldP
 	flows := snapshotTeardownFlows()
 	buildDrops := func(at time.Time) (EstablishedDrops, time.Time) {
 		prior, live := m.snapshotResolvedDomainsLocked(at)
-		return computeEstablishedDrops(oldPol, newPol, prior, live), time.Time{}
+		drops := computeEstablishedDrops(oldPol, newPol, prior, live)
+		if m.retiredOverflowed && newPol.DefaultAction != policy.ActionAllow && !domainRulesPreserveAllAllows(oldPol, newPol) {
+			drops.CatchAll = true
+		}
+		return drops, time.Time{}
 	}
 	return m.applyStaticDropEstablishedLocked(ctx, newPol, buildDrops, flows, m.now(), dropReason)
 }
@@ -309,6 +320,21 @@ func (m *Manager) applyStaticDropEstablishedLocked(ctx context.Context, p *polic
 	}
 	m.domainPolicy = p
 	m.domains = plan.domains
+	if p.DefaultAction == policy.ActionAllow {
+		m.retiredDomains = nil
+		m.retiredAddrCount = 0
+		m.retiredOverflowed = false
+	} else {
+		for name, addrs := range m.retiredDomains {
+			if p.Evaluate(name) != policy.ActionAllow {
+				m.retiredAddrCount -= len(addrs)
+				delete(m.retiredDomains, name)
+			}
+		}
+		if plan.drops.CatchAll {
+			m.retiredOverflowed = false
+		}
+	}
 	m.staticStateUncertain = false
 	if preInboundScanned {
 		m.preInboundDone = true
@@ -543,7 +569,11 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 	}
 	script := b.String()
 	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(deadlines), script)
-	_, err := m.run(ctx, script)
+	run := m.runDNSLease
+	if run == nil {
+		run = m.run
+	}
+	_, err := run(ctx, script)
 	if err != nil {
 		// The policy allows these destinations but the kernel does not know it yet, so
 		// the chain's final rule drops them. Indistinguishable from a policy denial
@@ -600,6 +630,9 @@ func (m *Manager) RemoveEnforcement(ctx context.Context) error {
 	m.tracker.clear()
 	m.domainPolicy = nil
 	m.domains = make(map[string]*resolvedDomain)
+	m.retiredDomains = nil
+	m.retiredAddrCount = 0
+	m.retiredOverflowed = false
 	m.preInbound = nil
 	m.preInboundExpiry = time.Time{}
 	m.setLastDropsLocked(EstablishedDrops{}, time.Time{})

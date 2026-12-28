@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using OpenSandbox.Core;
 using OpenSandbox.Internal;
 using OpenSandbox.Services;
 
@@ -52,6 +53,10 @@ internal sealed class HealthAdapter : IExecdHealth
         {
             await _client.GetAsync("/ping", cancellationToken: deadline.Token).ConfigureAwait(false);
             return true;
+        }
+        catch (SandboxApiException ex) when (ReadinessBudget.IsReadinessAuthError(ex))
+        {
+            throw;
         }
         catch
         {

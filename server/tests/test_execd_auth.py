@@ -266,7 +266,8 @@ class TestK8sExecdAuthWiring:
         _attach_execd_auth_headers(ep_legacy, legacy_workload, DEFAULT_EXECD_PORT, None)
         assert ep_legacy.headers == {OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER: "old-plain-token"}
 
-    def test_lifecycle_rejects_server_proxy_for_execd_when_enabled(
+    @pytest.mark.asyncio
+    async def test_lifecycle_rejects_server_proxy_for_execd_when_enabled(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from opensandbox_server.api import lifecycle
@@ -280,7 +281,7 @@ class TestK8sExecdAuthWiring:
         monkeypatch.setattr(lifecycle, "get_config", lambda: cfg)
 
         with pytest.raises(HTTPException) as exc_info:
-            lifecycle.get_sandbox_endpoint(
+            await lifecycle.get_sandbox_endpoint(
                 request=MagicMock(),
                 sandbox_id="sbx-1",
                 port=DEFAULT_EXECD_PORT,

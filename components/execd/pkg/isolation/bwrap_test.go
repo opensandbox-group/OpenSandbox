@@ -1001,3 +1001,52 @@ func TestBuildArgv_BindDestRootRejected(t *testing.T) {
 		t.Fatalf("error = %v, want namespace-root shadow rejection", err)
 	}
 }
+
+func TestBuildArgv_ExtraWritableStackValidation(t *testing.T) {
+	t.Run("root_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.ExtraWritable = []string{"/"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "shadow the namespace root")
+	})
+
+	t.Run("equal_ro_overlay_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/workspace", Mode: WorkspaceRO}}
+		opts.ExtraWritable = []string{"/workspace"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overrides")
+	})
+
+	t.Run("ancestor_overlay_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/workspace/secrets", Mode: WorkspaceRO}}
+		opts.ExtraWritable = []string{"/workspace"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "shadows overlay")
+	})
+
+	t.Run("upper_root_conflict_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{
+			Path:     "/workspace",
+			Mode:     WorkspaceOverlay,
+			UpperDir: "/var/lib/execd/isolation/abc/upper",
+		}}
+		opts.ExtraWritable = []string{"/var/lib/execd/isolation/other"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "upper-root tmpfs")
+	})
+
+	t.Run("rw_equal_and_root_child_allowed", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/", Mode: WorkspaceOverlay}}
+		opts.ExtraWritable = []string{"/data"}
+		_, err := buildArgv(opts, "")
+		require.NoError(t, err)
+	})
+}

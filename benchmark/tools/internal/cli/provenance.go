@@ -142,7 +142,7 @@ func renderPreflightSummary(w io.Writer, res *provisioner.PreflightResult) {
 		if n.CPUIdentity != "" {
 			cpuIdentities[n.CPUIdentity] = struct{}{}
 		}
-		fmt.Fprintf(w, "    - %s (cpu=%s mem=%s kernel=%s): kvm=%t ublk=%t fs=%s reflink=%t spill=%t cpu_id=%s\n",
+		fmt.Fprintf(w, "    - %s (cpu=%s mem=%s kernel=%s): kvm=%t ublk=%t fs=%s reflink=%t spill=%t pids_max=%s cpu_id=%s\n",
 			n.Name,
 			emptyDash(n.CPUCapacity),
 			emptyDash(n.MemoryCapacity),
@@ -152,6 +152,7 @@ func renderPreflightSummary(w io.Writer, res *provisioner.PreflightResult) {
 			emptyDash(n.StateRootFS),
 			n.ReflinkSupported,
 			n.SpillDirAvailable,
+			emptyDash(n.PodPidsMax),
 			emptyDash(n.CPUIdentity),
 		)
 	}

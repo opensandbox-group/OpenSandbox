@@ -220,6 +220,11 @@ public class SandboxCreateFromTemplateOptions
     public IdlePolicy? IdlePolicy { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to enable secured access for sandbox endpoints.
+    /// </summary>
+    public bool SecureAccess { get; set; }
+
+    /// <summary>
     /// Gets or sets whether to skip health checks during creation.
     /// </summary>
     public bool SkipHealthCheck { get; set; }
@@ -282,6 +287,7 @@ public class SandboxConnectOptions
 
     /// <summary>
     /// Total endpoint publication and health check budget in seconds.
+    /// ResumeAsync requires a positive value when specified, even when health checks are skipped.
     /// Custom checks and handlers must return tasks without synchronous blocking.
     /// Timeout stops awaiting a task but does not guarantee that its work has stopped.
     /// </summary>
@@ -309,7 +315,8 @@ public class SandboxResumeOptions
     public bool SkipHealthCheck { get; set; }
 
     /// <summary>
-    /// Gets or sets the timeout for waiting until ready in seconds.
+    /// Endpoint publication and health check budget in seconds. Must be positive when specified,
+    /// even when health checks are skipped.
     /// </summary>
     public int? ReadyTimeoutSeconds { get; set; }
 

@@ -44,7 +44,7 @@ type CreateIsolatedSessionRequest struct {
 	Uid                *uint32            `json:"uid,omitempty"`
 	Gid                *uint32            `json:"gid,omitempty"`
 	UidMode            string             `json:"uid_mode,omitempty"` // "setpriv" (default) | "userns"
-	IdleTimeoutSeconds int                `json:"idle_timeout_seconds,omitempty"`
+	IdleTimeoutSeconds int                `json:"idle_timeout_seconds,omitempty" validate:"omitempty,lte=9223372036"`
 }
 
 type WorkspaceSpec struct {

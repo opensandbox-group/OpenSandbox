@@ -22,6 +22,7 @@ import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolAcquireFailedException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolEmptyException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.PoolNotRunningException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Host
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.NetworkPolicy
@@ -1163,6 +1164,49 @@ class SandboxPoolTest {
                 pool.acquire(policy = AcquirePolicy.RETRY_NEXT_IDLE)
             }
             assertEquals(3, connectAttempts.get())
+        } finally {
+            pool.shutdown(graceful = false)
+        }
+    }
+
+    @Test
+    fun `acquire stops at the first idle whose connect is rejected for its credentials`() {
+        val store = InMemoryPoolStateStore()
+        val connectAttempts = AtomicInteger(0)
+        val rejected = SandboxApiException("unauthorized", statusCode = 401)
+        val config =
+            PoolConfig.builder()
+                .poolName("test-pool")
+                .ownerId("test-owner")
+                .maxIdle(0)
+                .stateStore(store)
+                .connectionConfig(ConnectionConfig.builder().build())
+                .creationSpec(PoolCreationSpec.builder().image("ubuntu:22.04").build())
+                .drainTimeout(Duration.ofMillis(50))
+                .maxAcquireRetries(3)
+                .build()
+        val pool =
+            SandboxPool(
+                config = config,
+                sandboxManagerFactory = { cfg ->
+                    SandboxManager.builder().connectionConfig(cfg).build()
+                },
+                idleSandboxConnector = {
+                    connectAttempts.incrementAndGet()
+                    throw rejected
+                },
+            )
+        repeat(3) { store.putIdle("test-pool", "idle-id-$it") }
+
+        pool.start()
+        try {
+            val actual =
+                assertThrows(SandboxApiException::class.java) {
+                    pool.acquire(policy = AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE)
+                }
+
+            assertSame(rejected, actual)
+            assertEquals(1, connectAttempts.get())
         } finally {
             pool.shutdown(graceful = false)
         }

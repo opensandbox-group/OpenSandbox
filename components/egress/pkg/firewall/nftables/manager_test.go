@@ -479,7 +479,7 @@ func TestAddResolvedDomain_BoundsTrackingAndRequiresSuccessfulWrite(t *testing.T
 	require.NoError(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
 	require.Len(t, manager.domains, maxResolvedDomains)
 	for index := 0; index < maxDomainAddresses+1; index++ {
-		ips = append(ips, ResolvedIP{Addr: netip.AddrFrom4([4]byte{198, 51, 100, byte(index)}), TTL: time.Minute})
+		ips = append(ips, ResolvedIP{Addr: netip.AddrFrom4([4]byte{198, 51, byte(index >> 8), byte(index)}), TTL: time.Minute})
 	}
 	before = writes
 	require.Error(t, manager.AddResolvedDomain(ctx, "new.example.com", ips))
@@ -513,7 +513,7 @@ func TestAddResolvedDomain_RejectsOverflowAcrossAnswersBeforeWrite(t *testing.T)
 	manager.tracker.now = func() time.Time { return now }
 	previous := make([]ResolvedIP, maxDomainAddresses)
 	for i := range previous {
-		previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)}), TTL: time.Minute}
+		previous[i] = ResolvedIP{Addr: netip.AddrFrom4([4]byte{192, 0, byte((i + 1) >> 8), byte(i + 1)}), TTL: time.Minute}
 	}
 	require.NoError(t, manager.AddResolvedDomain(ctx, "example.com", previous))
 	written := writes
@@ -615,7 +615,9 @@ func TestDomainRefresh_SkipsFreshLeasesAndBacksOffFailures(t *testing.T) {
 
 	// Little lease left: the retry delay must be clamped so one retry stays
 	// possible before the earliest lease expires (less one lookup timeout).
+	// Keep the domain recently queried so idle-expiry does not skip it here.
 	now = now.Add(ClampTTL(ips[0].TTL) - 30*time.Second)
+	manager.domains["example.com"].lastQueried = now
 	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
 		lookups++
 		return nil, fmt.Errorf("upstream unavailable")
@@ -624,6 +626,232 @@ func TestDomainRefresh_SkipsFreshLeasesAndBacksOffFailures(t *testing.T) {
 	entry = manager.domains["example.com"]
 	require.Equal(t, 1, entry.failures)
 	require.Equal(t, now.Add(25*time.Second), entry.retryAt, "retry must stay possible before the lease lapses")
+}
+
+func TestDomainRefresh_StopsRefreshingIdleDomainsAndPrunesAfterExpiry(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	ips := []ResolvedIP{{Addr: netip.MustParseAddr("192.0.2.1"), TTL: 5 * time.Minute}}
+	require.NoError(t, manager.AddResolvedDomain(ctx, "idle.example.com", ips))
+
+	// Past idle window, lease still live: stop refreshing, keep live grant tracked.
+	now = now.Add(domainIdleRefreshTTL + time.Second)
+	lookups := 0
+	manager.domains["idle.example.com"].addresses[ips[0].Addr] = domainLease{
+		dnsUntil:  now.Add(10 * time.Second),
+		renewable: true,
+	}
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return ips, nil
+	})
+	require.Zero(t, lookups, "idle domain must not be revalidated in background")
+	require.Contains(t, manager.domains, "idle.example.com", "live lease must remain tracked until expiry")
+
+	// Once remaining lease expires, idle domain is pruned immediately.
+	now = now.Add(11 * time.Second)
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return ips, nil
+	})
+	require.Zero(t, lookups)
+	require.NotContains(t, manager.domains, "idle.example.com", "expired idle domain must be pruned")
+	require.Contains(t, manager.retiredDomains, "idle.example.com", "expired idle mapping must stay in revocation history")
+}
+
+func TestDomainRefresh_RetainsRevocationHistoryAfterIdlePrune(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	wide, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	tight, err := policy.ParsePolicy(`{"defaultAction":"deny"}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, wide))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	addr := netip.MustParseAddr("192.0.2.55")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "udp.example.com", []ResolvedIP{{Addr: addr, TTL: time.Minute}}))
+
+	// Idle past both domainIdleRefreshTTL and the DNS lease: pruned from active slots.
+	now = now.Add(domainIdleRefreshTTL + ClampTTL(time.Minute) + time.Second)
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		t.Fatal("expired idle domain must not be refreshed")
+		return nil, nil
+	})
+	require.NotContains(t, manager.domains, "udp.example.com")
+
+	// Renewal view ignores retired domains.
+	renewable, _ := manager.snapshotResolvedDomainsLocked(time.Time{})
+	require.NotContains(t, renewable, "udp.example.com")
+
+	// Teardown view includes retired mappings so dropEstablished tears down non-TCP flows.
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, wide, tight)
+	require.NoError(t, err)
+	require.Contains(t, manager.lastDrops.Addrs, addr)
+	require.Empty(t, manager.retiredDomains, "revoked domain history is cleared after commit")
+	require.Zero(t, manager.retiredAddrCount)
+}
+
+func TestApplyStaticComputingEstablishedDrops_RetiredHistoryOverflowFailsClosed(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	wide, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	expanded, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"},{"action":"allow","target":"*.other.example"}]}`)
+	require.NoError(t, err)
+	tight, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"keep.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	now := time.Unix(1_000, 0)
+	manager.now = func() time.Time { return now }
+	manager.tracker.now = func() time.Time { return now }
+
+	require.NoError(t, manager.ApplyStatic(ctx, wide))
+	// Saturate retired history budget, then prune an idle domain so it overflows.
+	manager.retiredAddrCount = maxRetiredDomainAddrs
+	overflowAddr := netip.MustParseAddr("192.0.2.77")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "overflow.example.com", []ResolvedIP{{Addr: overflowAddr, TTL: time.Minute}}))
+	now = now.Add(domainIdleRefreshTTL + ClampTTL(time.Minute) + time.Second)
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) { return nil, nil })
+	require.True(t, manager.retiredOverflowed)
+	require.NotContains(t, manager.retiredDomains, "overflow.example.com")
+
+	// Still-live surviving domain stays protected by KeepAddrs even on CatchAll.
+	keepAddr := netip.MustParseAddr("192.0.2.88")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "keep.example.com", []ResolvedIP{{Addr: keepAddr, TTL: time.Minute}}))
+
+	// Appending a new domain allow rule cannot revoke any domain: no CatchAll,
+	// and retiredOverflowed remains set for a future narrowing change.
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, wide, expanded)
+	require.NoError(t, err)
+	require.False(t, manager.lastDrops.CatchAll)
+	require.True(t, manager.retiredOverflowed)
+
+	// Narrowing domain rules with dropEstablished=true fails closed via CatchAll
+	// so unrecorded retired non-TCP flows are torn down while surviving grants stay kept.
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, expanded, tight)
+	require.NoError(t, err)
+	require.True(t, manager.lastDrops.CatchAll)
+	require.True(t, manager.lastDrops.Matches(overflowAddr))
+	require.False(t, manager.lastDrops.Matches(keepAddr))
+	require.False(t, manager.retiredOverflowed, "CatchAll teardown clears overflow flag after commit")
+}
+
+func TestDomainRefresh_PreservesPostTeardownUDPGrantPastIdleWindow(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	initial, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"192.0.2.0/24"},{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	afterTeardown, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	now := time.Unix(1_000, 0)
+	manager.now = func() time.Time { return now }
+	manager.tracker.now = func() time.Time { return now }
+
+	require.NoError(t, manager.ApplyStatic(ctx, initial))
+	_, err = manager.ApplyStaticComputingEstablishedDrops(ctx, initial, afterTeardown)
+	require.NoError(t, err)
+	require.NotEmpty(t, manager.lastDrops.Prefixes)
+
+	// Admit a domain resolving inside the removed CIDR (e.g. long-lived UDP/QUIC)
+	// and another outside it.
+	inCIDR := netip.MustParseAddr("192.0.2.55")
+	outsideCIDR := netip.MustParseAddr("198.51.100.10")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "udp.example.com", []ResolvedIP{{Addr: inCIDR, TTL: time.Minute}}))
+	require.NoError(t, manager.AddResolvedDomain(ctx, "other.example.com", []ResolvedIP{{Addr: outsideCIDR, TTL: time.Minute}}))
+
+	// Past idle window with both leases near expiry and no TCP credit:
+	// udp.example.com must keep refreshing because dyn_allow bypasses the
+	// carried CIDR drop; other.example.com is idle and must be skipped.
+	now = now.Add(domainIdleRefreshTTL + time.Second)
+	manager.domains["udp.example.com"].addresses[inCIDR] = domainLease{dnsUntil: now.Add(10 * time.Second), renewable: true}
+	manager.domains["other.example.com"].addresses[outsideCIDR] = domainLease{dnsUntil: now.Add(10 * time.Second), renewable: true}
+
+	var refreshed []string
+	var mu sync.Mutex
+	manager.refreshDomains(ctx, func(_ context.Context, domain string) ([]ResolvedIP, error) {
+		mu.Lock()
+		refreshed = append(refreshed, domain)
+		mu.Unlock()
+		if domain == "udp.example.com" {
+			return []ResolvedIP{{Addr: inCIDR, TTL: time.Minute}}, nil
+		}
+		return nil, nil
+	})
+	require.Equal(t, []string{"udp.example.com"}, refreshed)
+
+	// Once an ordinary ApplyStatic captures udp.example.com into wholeDNSKeeps,
+	// established non-TCP traffic is preserved independently of dyn_allow, so
+	// idle expiry resumes.
+	require.NoError(t, manager.ApplyStatic(ctx, afterTeardown))
+	require.False(t, manager.lastDrops.Matches(inCIDR))
+	now = now.Add(ClampTTL(time.Minute) + time.Second)
+	lookups := 0
+	manager.refreshDomains(ctx, func(context.Context, string) ([]ResolvedIP, error) {
+		lookups++
+		return nil, nil
+	})
+	require.Zero(t, lookups)
+	require.NotContains(t, manager.domains, "udp.example.com")
+}
+
+func TestDomainRefresh_KeepsActiveTCPAndQueriedDomainsPastIdleWindow(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	tcpAddr := netip.MustParseAddr("192.0.2.10")
+	queriedAddr := netip.MustParseAddr("192.0.2.11")
+	require.NoError(t, manager.AddResolvedDomain(ctx, "tcp.example.com", []ResolvedIP{{Addr: tcpAddr, TTL: time.Minute}}))
+	require.NoError(t, manager.AddResolvedDomain(ctx, "queried.example.com", []ResolvedIP{{Addr: queriedAddr, TTL: time.Minute}}))
+
+	now = now.Add(domainIdleRefreshTTL + time.Second)
+	// A foreground query keeps queried.example.com refreshing once near expiry.
+	require.NoError(t, manager.AddResolvedDomain(ctx, "queried.example.com", []ResolvedIP{{Addr: queriedAddr, TTL: time.Minute}}))
+	now = now.Add(domainRefreshLead)
+	// Active TCP lease keeps tcp.example.com refreshing even without a recent query.
+	tcpEntry := manager.domains["tcp.example.com"]
+	tcpEntry.addresses[tcpAddr] = domainLease{
+		dnsUntil:  now.Add(10 * time.Second),
+		tcpUntil:  now.Add(10 * time.Second),
+		renewable: true,
+	}
+
+	var refreshed []string
+	var mu sync.Mutex
+	manager.refreshDomains(ctx, func(_ context.Context, domain string) ([]ResolvedIP, error) {
+		mu.Lock()
+		refreshed = append(refreshed, domain)
+		mu.Unlock()
+		return nil, nil
+	})
+	require.ElementsMatch(t, []string{"tcp.example.com", "queried.example.com"}, refreshed)
+}
+
+func TestAddResolvedDomain_AllowsRotatingCDNAddressesPastOldLimit(t *testing.T) {
+	manager := NewManagerWithRunner(func(context.Context, string) ([]byte, error) { return nil, nil })
+	allowed, err := policy.ParsePolicy(`{"egress":[{"action":"allow","target":"cdn.example.com"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	require.NoError(t, manager.ApplyStatic(ctx, allowed))
+	now := time.Unix(1_000, 0)
+	manager.tracker.now = func() time.Time { return now }
+
+	for i := range 128 {
+		addr := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+		require.NoError(t, manager.AddResolvedDomain(ctx, "cdn.example.com", []ResolvedIP{{Addr: addr, TTL: time.Minute}}))
+	}
+	require.Len(t, manager.domains["cdn.example.com"].addresses, 128)
 }
 
 func TestApplyStatic_NormalizesOverlappingAllow(t *testing.T) {

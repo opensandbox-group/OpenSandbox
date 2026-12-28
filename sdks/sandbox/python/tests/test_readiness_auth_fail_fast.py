@@ -49,7 +49,7 @@ def responder(status, calls, recover=False):
 
 def assert_auth_error(exc, status, calls):
     assert exc.status_code == status
-    assert exc.error.code == "UNEXPECTED_RESPONSE"
+    assert exc.error.code == "PROBE_ERROR"
     assert exc.request_id == "auth-probe-123"
     assert "probe rejected" in str(exc)
     assert calls == ["/ping"]

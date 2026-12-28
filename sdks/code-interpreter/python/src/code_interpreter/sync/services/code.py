@@ -96,6 +96,7 @@ class CodesSync(Protocol):
         *,
         context: CodeContextSync,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     @overload
@@ -105,6 +106,7 @@ class CodesSync(Protocol):
         *,
         language: str,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     @overload
@@ -115,6 +117,7 @@ class CodesSync(Protocol):
         language: str | None = None,
         context: CodeContextSync | None = None,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution: ...
 
     def run(
@@ -124,6 +127,7 @@ class CodesSync(Protocol):
         language: str | None = None,
         context: CodeContextSync | None = None,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution:
         """
         Execute code within the specified context (blocking).
@@ -146,6 +150,7 @@ class CodesSync(Protocol):
                 provided, they must match.
             context: Execution context (language + optional id). If None, the default Python context is used.
             handlers: Optional streaming handlers for stdout/stderr/events.
+            cancel_on_disconnect: Cancel the foreground execution when the HTTP/SSE client disconnects.
 
         Returns:
             Execution with stdout/stderr/events and execution metadata.

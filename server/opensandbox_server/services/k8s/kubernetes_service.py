@@ -58,7 +58,10 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.egress_signing import parse_recorded_jwk
 from opensandbox_server.services.jwks import JWKSBackendError
-from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
+from opensandbox_server.services.endpoint_auth import (
+    generate_egress_token,
+    generate_execd_access_token,
+)
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.helpers import (
@@ -66,12 +69,14 @@ from opensandbox_server.services.helpers import (
     format_ingress_endpoint,
     is_egress_forward_mode,
 )
+from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
 from opensandbox_server.services.k8s.create_helpers import _build_create_workload_context
 from opensandbox_server.services.k8s.error_helpers import (
     _build_k8s_api_error,
     _build_quota_exceeded_error,
     _build_sandbox_not_found_error,
     _is_not_found_error,
+    _is_retryable_api_error,
     _quota_rejection_message,
 )
 from opensandbox_server.services.k8s.k8s_diagnostics import (
@@ -149,6 +154,9 @@ _UNSCHEDULABLE_PROBE_INTERVAL_SECONDS = 5.0
 #: Upper bound on the extra time a create timeout spends reading Pod details.
 _STARTUP_DETAILS_TIMEOUT_SECONDS = 5.0
 
+# Waits between attempts of one API call during managed-PVC cleanup.
+_PVC_CLEANUP_RETRY_DELAYS_SECONDS = (0.5, 1.0)
+
 
 def _is_namespace_not_found(exc: Exception) -> bool:
     """True when a K8s ApiException indicates the target namespace does not exist."""
@@ -158,6 +166,30 @@ def _is_namespace_not_found(exc: Exception) -> bool:
         return exc.status == 404 and "namespace" in str(exc).lower()
     except Exception:
         return False
+
+
+_PvcResult = TypeVar("_PvcResult")
+
+
+def _call_pvc_cleanup_api(
+    action: str, call: Callable[..., _PvcResult], *args: Any, **kwargs: Any
+) -> _PvcResult:
+    """Call the Kubernetes API, retrying transient errors.
+
+    After a failed create the caller has no sandbox ID to repeat the cleanup
+    with, so one failed request would leave the claim behind. The waits are
+    short because the caller blocks on them: they cover a brief error,
+    not an API server outage.
+    """
+    for delay in _PVC_CLEANUP_RETRY_DELAYS_SECONDS:
+        try:
+            return call(*args, **kwargs)
+        except ApiException as exc:
+            if not _is_retryable_api_error(exc):
+                raise
+            logger.info(f"Failed to {action} (HTTP {exc.status}), retrying in {delay}s")
+        time.sleep(delay)
+    return call(*args, **kwargs)
 
 
 def _pvc_uid(pvc: Any) -> Optional[str]:
@@ -615,6 +647,25 @@ class KubernetesSandboxService(
                         logger.debug(f"Workload not found yet for sandbox {sandbox_id}")
                         await wait_for_change()
                         continue
+                    if isinstance(self.workload_provider, AgentSandboxProvider) and last_workload:
+                        # A delayed LIST can follow a newer direct GET. The older
+                        # object's Ready condition may match its own generation.
+                        # LIST preserves the UID. A name can be reused, so only
+                        # compare generations when both UIDs identify the same object.
+                        previous = last_workload.get("metadata") or {}
+                        current = workload.get("metadata") or {}
+                        previous_generation = previous.get("generation")
+                        generation = current.get("generation")
+                        if (
+                            current.get("uid")
+                            and current["uid"] == previous.get("uid")
+                            and not current.get("deletionTimestamp")
+                            and previous_generation is not None
+                            and generation is not None
+                            and generation < previous_generation
+                        ):
+                            await wait_for_change()
+                            continue
                     last_workload = workload
                     workload_seen = True
 
@@ -659,10 +710,16 @@ class KubernetesSandboxService(
                             },
                         )
                     if current_state == "Failed":
+                        error_code = SandboxErrorCodes.K8S_POD_FAILED
+                        if (
+                            isinstance(self.workload_provider, AgentSandboxProvider)
+                            and current_reason == AgentSandboxProvider.INVALID_CONFIGURATION_REASON
+                        ):
+                            error_code = SandboxErrorCodes.K8S_INVALID_CONFIGURATION
                         raise HTTPException(
                             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail={
-                                "code": SandboxErrorCodes.K8S_POD_FAILED,
+                                "code": error_code,
                                 "message": (
                                     f"Sandbox {sandbox_id} failed: "
                                     f"{current_message or current_reason or 'no failure details'}"
@@ -843,25 +900,28 @@ class KubernetesSandboxService(
             },
         )
 
-    def _ensure_secure_access_support(self, request: CreateSandboxRequest) -> None:
-        """Validate that secure access can be enforced for the configured exposure mode."""
+    def _ensure_secure_access_support(self, request: CreateSandboxRequest) -> Optional[str]:
+        """Validate that secure access can be enforced and return the active signing key ID."""
         if not request.secure_access:
-            return
+            return None
         if (
             self.ingress_config
             and self.ingress_config.mode == INGRESS_MODE_GATEWAY
             and getattr(self.workload_provider, "ingress_enabled", True)
+            and self.ingress_config.secure_access is not None
         ):
-            return
+            return self.ingress_config.secure_access.active_key
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": SandboxErrorCodes.INVALID_PARAMETER,
                 "message": (
                     "secureAccess is currently supported only for Kubernetes sandboxes exposed "
-                    "through ingress.mode='gateway' with workload ingress routing enabled. "
-                    "Configure ingress gateway mode (and agent_sandbox.ingress_enabled=true when using "
-                    "agent-sandbox) or disable secureAccess."
+                    "through ingress.mode='gateway' with workload ingress routing enabled and "
+                    "[ingress.secure_access] signing keys configured. "
+                    "Configure ingress gateway mode with [ingress.secure_access] keys "
+                    "(and agent_sandbox.ingress_enabled=true when using agent-sandbox) "
+                    "or disable secureAccess."
                 ),
             },
         )
@@ -1245,7 +1305,7 @@ class KubernetesSandboxService(
             request.timeout,
             self.app_config.server.max_sandbox_timeout_seconds,
         )
-        self._ensure_secure_access_support(request)
+        secure_access_key_id = self._ensure_secure_access_support(request)
         self._ensure_image_auth_support(request)
         self._ensure_idle_policy_support(request)
         self._ensure_execd_auth_env_allowed(request)
@@ -1307,7 +1367,8 @@ class KubernetesSandboxService(
                 sandbox_id=sandbox_id,
                 created_at=created_at,
                 egress_token_factory=generate_egress_token,
-                secure_access_token_factory=generate_secure_access_token,
+                secure_access_key_id=secure_access_key_id,
+                execd_token_factory=generate_execd_access_token,
                 sandbox_namespace=resolved_ns,
                 tenant_name=tenant.name if tenant is not None else None,
             )
@@ -1609,7 +1670,12 @@ class KubernetesSandboxService(
             f"{SANDBOX_ID_LABEL}={sandbox_id}"
         )
         try:
-            pvcs = self.k8s_client.list_pvcs(self._resolve_namespace(), label_selector=selector)
+            pvcs = _call_pvc_cleanup_api(
+                f"list managed PVCs for sandbox {sandbox_id}",
+                self.k8s_client.list_pvcs,
+                self._resolve_namespace(),
+                label_selector=selector,
+            )
         except ApiException as e:
             if e.status == 403:
                 logger.debug(
@@ -1639,7 +1705,9 @@ class KubernetesSandboxService(
         namespace = self._resolve_namespace()
         for known in known_pvcs:
             try:
-                pvc = self.k8s_client.get_pvc(namespace, known.name)
+                pvc = _call_pvc_cleanup_api(
+                    f"read managed PVC '{known.name}'", self.k8s_client.get_pvc, namespace, known.name
+                )
             except ApiException as e:
                 if e.status == 403:
                     logger.warning(
@@ -1677,7 +1745,10 @@ class KubernetesSandboxService(
         """Delete one managed claim. Return False when the remaining claims must be skipped."""
         namespace = self._resolve_namespace()
         try:
-            if self.k8s_client.delete_pvc(namespace, name, uid=uid):
+            deleted = _call_pvc_cleanup_api(
+                f"delete managed PVC '{name}'", self.k8s_client.delete_pvc, namespace, name, uid=uid
+            )
+            if deleted:
                 logger.info(
                     f"sandbox={sandbox_id} | deleted managed PVC '{name}' in namespace '{namespace}'"
                 )
@@ -2087,7 +2158,8 @@ class KubernetesSandboxService(
                     },
                 )
             if expires is None:
-                _attach_secure_access_headers(endpoint, workload)
+                secure_cfg = self.ingress_config.secure_access if self.ingress_config else None
+                _attach_secure_access_headers(endpoint, workload, secure_cfg)
             _attach_egress_auth_headers(endpoint, workload, port)
             _attach_execd_auth_headers(endpoint, workload, port, self._execd_token_manager)
             return endpoint
