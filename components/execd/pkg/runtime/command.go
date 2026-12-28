@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"os/user"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -247,15 +248,16 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	cmd.Stderr = stderr
 
 	done := make(chan struct{}, 1)
+	var stdoutErr, stderrErr error
 	var wg sync.WaitGroup
 	wg.Add(2)
 	safego.Go(func() {
 		defer wg.Done()
-		c.tailStdPipe(stdoutPath, request.Hooks.OnExecuteStdout, done)
+		stdoutErr = c.tailStdPipe(stdoutPath, request.Hooks.OnExecuteStdout, done)
 	})
 	safego.Go(func() {
 		defer wg.Done()
-		c.tailStdPipe(stderrPath, request.Hooks.OnExecuteStderr, done)
+		stderrErr = c.tailStdPipe(stderrPath, request.Hooks.OnExecuteStderr, done)
 	})
 
 	groupTracker := newCommandGroupTracker()
@@ -359,8 +361,13 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	<-done
 	<-watcherDone
 	wg.Wait()
+	outputErrors := commandOutputErrors(session, stdoutErr, stderrErr)
 	if waitErr == nil {
-		c.markCommandFinished(session, 0, "")
+		message := strings.Join(outputErrors, "; ")
+		c.markCommandFinished(session, 0, message)
+		if message != "" {
+			return errors.New(message)
+		}
 		request.Hooks.OnExecuteComplete(time.Since(startAt))
 		return nil
 	}
@@ -392,7 +399,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	request.Hooks.OnExecuteError(&execute.ErrorOutput{
 		EName:     eName,
 		EValue:    eValue,
-		Traceback: []string{errorMessage},
+		Traceback: append([]string{errorMessage}, outputErrors...),
 		ExitCode:  exitCodePtr,
 	})
 
