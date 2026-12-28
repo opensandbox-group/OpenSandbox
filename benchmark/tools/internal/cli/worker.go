@@ -622,7 +622,7 @@ func (a *App) runWorker(ctx context.Context, opts workerRunOptions) (*workerRunS
 
 func shouldRunLoadSampler(suiteName string) bool {
 	switch suiteName {
-	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim", "mixed-workload", "mixed-oom-isolation", "runtime-init-overhead":
+	case "high-density-soak", "schedule-burst", "steady-churn", "density-ramp", "rollout-disruption", "egress-scale", "soft-memory-reclaim", "mixed-workload", "mixed-oom-isolation", "runtime-init-overhead", "volume-benchmark":
 		return true
 	default:
 		return false
@@ -751,6 +751,7 @@ func buildClusterBenchHooks(
 		RolloutTrigger:       &collectorRolloutTrigger{ops: ops},
 		EgressScaleTelemetry: &collectorEgressScaleTelemetry{probe: collector.NewEgressPodProbe(cfg, clients, scraper)},
 		SoftReclaimOps:       &collectorSoftReclaimOps{ops: ops, clients: clients, scraper: scraper},
+		VolumeOps:            &collectorVolumeOps{ops: collector.NewVolumeOps(cfg, clients)},
 		OOMBlastRadiusInspector: func(rCtx context.Context, fastletNS, fastletPodName, nodeName string) (*suite.OOMBlastRadiusSnapshot, error) {
 			if ops == nil {
 				return nil, fmt.Errorf("cluster ops unavailable")
@@ -1906,4 +1907,72 @@ func waitForServerTemplate(ctx context.Context, lc *opensandbox.LifecycleClient,
 
 func pickSucceededTemplate(items []opensandbox.TemplateInfo, preferredImage string, wantDiskGiB int) string {
 	return suite.PickBestSucceededTemplate(items, preferredImage, wantDiskGiB)
+}
+
+type collectorVolumeOps struct {
+	ops *collector.VolumeOps
+}
+
+func (v *collectorVolumeOps) VolumeReadyNodes(ctx context.Context) ([]string, error) {
+	return v.ops.VolumeReadyNodes(ctx)
+}
+
+func (v *collectorVolumeOps) SandboxUID(ctx context.Context, sandboxID string) (string, error) {
+	return v.ops.SandboxUID(ctx, sandboxID)
+}
+
+func (v *collectorVolumeOps) RunE2fsck(ctx context.Context, storeRoot, claim string) (*suite.VolumeE2fsckResult, error) {
+	res, err := v.ops.RunE2fsck(ctx, storeRoot, claim)
+	if res == nil {
+		return nil, err
+	}
+	return &suite.VolumeE2fsckResult{ExitCode: res.ExitCode, Output: res.Output}, err
+}
+
+func (v *collectorVolumeOps) ReadClaimMeta(ctx context.Context, storeRoot, claim string) (*suite.VolumeClaimMeta, error) {
+	res, err := v.ops.ReadClaimMeta(ctx, storeRoot, claim)
+	if res == nil {
+		return nil, err
+	}
+	return &suite.VolumeClaimMeta{Missing: res.Missing, NeedsRecovery: res.NeedsRecovery, RawJSON: res.RawJSON}, err
+}
+
+func (v *collectorVolumeOps) ListClaimLeases(ctx context.Context, storeRoot, claim string) ([]string, error) {
+	return v.ops.ListClaimLeases(ctx, storeRoot, claim)
+}
+
+func (v *collectorVolumeOps) ClaimExists(ctx context.Context, storeRoot, name string) (bool, error) {
+	return v.ops.ClaimExists(ctx, storeRoot, name)
+}
+
+func (v *collectorVolumeOps) RemoveClaimDir(ctx context.Context, storeRoot, name string) error {
+	return v.ops.RemoveClaimDir(ctx, storeRoot, name)
+}
+
+func (v *collectorVolumeOps) StoreHealth(ctx context.Context, storeRoot string) (*suite.VolumeStoreHealth, error) {
+	h, err := v.ops.StoreHealth(ctx, storeRoot)
+	if h == nil {
+		return nil, err
+	}
+	return &suite.VolumeStoreHealth{ClaimCount: h.ClaimCount, DeletingDirCount: h.DeletingDirCount, Seeds: h.Seeds}, err
+}
+
+func (v *collectorVolumeOps) InjectOrphanArtifacts(ctx context.Context, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode string, staleAge, freshAge time.Duration) error {
+	return v.ops.InjectOrphanArtifacts(ctx, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode, staleAge, freshAge)
+}
+
+func (v *collectorVolumeOps) ForceDeleteFastletOnNode(ctx context.Context, nodeName string) (string, error) {
+	return v.ops.ForceDeleteFastletOnNode(ctx, nodeName)
+}
+
+func (v *collectorVolumeOps) WaitPoolFastletsReady(ctx context.Context, minReady int, timeout time.Duration) error {
+	return v.ops.WaitPoolFastletsReady(ctx, minReady, timeout)
+}
+
+func (v *collectorVolumeOps) RestartController(ctx context.Context, deploymentName string, timeout time.Duration) error {
+	return v.ops.RestartController(ctx, deploymentName, timeout)
+}
+
+func (v *collectorVolumeOps) ScrapeNodeMetrics(ctx context.Context, port int) map[string]string {
+	return v.ops.ScrapeNodeMetrics(ctx, port)
 }

@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -67,6 +68,7 @@ func RenderSummaryMarkdown(r *Report) string {
 	renderRootfsOnlyRestoreMarkdown(&b, suiteNames, r.Suites)
 	renderSoftMemoryReclaimMarkdown(&b, suiteNames, r.Suites)
 	renderMixedWorkloadMarkdown(&b, suiteNames, r.Suites)
+	renderVolumeSuitesMarkdown(&b, suiteNames, r.Suites)
 	renderErrorBreakdownMarkdown(&b, suiteNames, r.Suites)
 
 	for _, name := range suiteNames {
@@ -1109,4 +1111,142 @@ func renderMixedWorkloadMarkdown(b *strings.Builder, suiteNames []string, suites
 			}
 		}
 	}
+}
+
+func renderVolumeSuitesMarkdown(b *strings.Builder, suiteNames []string, suites map[string]SuiteResult) {
+	for _, name := range suiteNames {
+		s := suites[name]
+		if s.Extra == nil {
+			continue
+		}
+		switch name {
+		case "volume-benchmark":
+			scenarios, _ := s.Extra["scenarios"].(map[string]any)
+			if len(scenarios) == 0 {
+				continue
+			}
+			b.WriteString("### VirtIO-BLK Volume Benchmark (`volume-benchmark`)\n\n")
+			keys := make([]string, 0, len(scenarios))
+			for k := range scenarios {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			b.WriteString("| Scenario | Status | Key Metrics |\n")
+			b.WriteString("|---|---|---|\n")
+			for _, k := range keys {
+				scMap, _ := scenarios[k].(map[string]any)
+				st, _ := scMap["status"].(string)
+				if st == "" {
+					st = "unknown"
+				}
+				summary := formatVolumeScenarioSummary(k, scMap)
+				fmt.Fprintf(b, "| `%s` | %s | %s |\n", k, st, summary)
+			}
+			b.WriteString("\n")
+		case "volume-fault":
+			scenarios, _ := s.Extra["scenarios"].(map[string]any)
+			if len(scenarios) == 0 {
+				continue
+			}
+			b.WriteString("### VirtIO-BLK Volume Fault Recovery (`volume-fault`)\n\n")
+			keys := make([]string, 0, len(scenarios))
+			for k := range scenarios {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			b.WriteString("| Drill | Status | Duration (s) | Detail |\n")
+			b.WriteString("|---|---|---:|---|\n")
+			for _, k := range keys {
+				scMap, _ := scenarios[k].(map[string]any)
+				st, _ := scMap["status"].(string)
+				dur, _ := scMap["duration_s"].(float64)
+				detail, _ := scMap["error"].(string)
+				if detail == "" {
+					detail = "all invariants verified"
+				}
+				fmt.Fprintf(b, "| `%s` | %s | %.2f | %s |\n", k, st, dur, detail)
+			}
+			b.WriteString("\n")
+		}
+	}
+}
+
+func formatVolumeScenarioSummary(scenario string, sc map[string]any) string {
+	if sc == nil {
+		return "-"
+	}
+	if errMsg, _ := sc["error"].(string); errMsg != "" {
+		return errMsg
+	}
+	switch scenario {
+	case "lifecycle":
+		if cases, ok := sc["cases"].(map[string]any); ok {
+			var parts []string
+			for _, k := range []string{"no_volume", "cold_new_default", "cold_new_sync", "warm_reattach", "cross_node_cold_reattach"} {
+				if cm, ok := cases[k].(map[string]any); ok {
+					if d := decodeExtraObject[LatencyDist](cm, "ready_ms"); d != nil {
+						parts = append(parts, fmt.Sprintf("%s=%.1fms P50", k, d.P50Ms))
+					}
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, ", ")
+			}
+		}
+	case "burst-rwo", "rox-fanout":
+		if tiers, ok := sc["tiers"].(map[string]any); ok {
+			var tKeys []string
+			for k := range tiers {
+				tKeys = append(tKeys, k)
+			}
+			sort.Slice(tKeys, func(i, j int) bool {
+				ai, ei := strconv.Atoi(tKeys[i])
+				aj, ej := strconv.Atoi(tKeys[j])
+				if ei == nil && ej == nil {
+					return ai < aj
+				}
+				return tKeys[i] < tKeys[j]
+			})
+			var parts []string
+			for _, k := range tKeys {
+				if tm, ok := tiers[k].(map[string]any); ok {
+					if d := decodeExtraObject[LatencyDist](tm, "ready_ms"); d != nil {
+						parts = append(parts, fmt.Sprintf("c=%s: %.1fms P50", k, d.P50Ms))
+					}
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, ", ")
+			}
+		}
+	case "density-ramp":
+		if drain, ok := sc["drain_wall_s"].(float64); ok {
+			return fmt.Sprintf("drain=%.2fs", drain)
+		}
+	case "mixed-soak":
+		if total, ok := sc["total_soak_operations"].(float64); ok {
+			return fmt.Sprintf("%.0f soak ops", total)
+		}
+		if total, ok := sc["total_soak_operations"].(int64); ok {
+			return fmt.Sprintf("%d soak ops", total)
+		}
+	case "dataplane-io":
+		if scs, ok := sc["storage_classes"].(map[string]any); ok {
+			var parts []string
+			for scName, raw := range scs {
+				if m, ok := raw.(map[string]any); ok {
+					if sq, ok := m["sqlite_wal"].(map[string]any); ok {
+						if tps, ok := sq["tps"].(float64); ok {
+							parts = append(parts, fmt.Sprintf("%s sqlite=%.1f TPS", scName, tps))
+						}
+					}
+				}
+			}
+			sort.Strings(parts)
+			if len(parts) > 0 {
+				return strings.Join(parts, ", ")
+			}
+		}
+	}
+	return "completed"
 }
