@@ -8,5 +8,5 @@ Execd checks for `waitid(WNOWAIT)` and `wait4` at startup in both init and non-i
 
 ## Known issue / TODO: execd-ebpf selection is not wired end to end
 
-The default image ships both the minimal `execd` binary and the `execd-ebpf` observation variant (root `/execd` and `/execd-ebpf`), but the **server-side selection is not implemented yet**: nothing in the server injects the `EXECD` env var (which `bootstrap.sh` honors to pick a binary, defaulting to `/opt/opensandbox/execd`), and the Docker / K8s distribution paths only install `/execd` into `/opt/opensandbox`. Until that lands, using `execd-ebpf` requires manually staging the binary (or overriding `EXECD`) — do not rely on it in production.
+The default image ships both the minimal `execd` binary and the `execd-ebpf` observation variant (root `/execd` and `/execd-ebpf`), but the **server-side selection is not implemented yet**: the server has no setting to choose between them, and the Docker / K8s distribution paths only install `/execd` into `/opt/opensandbox`. `bootstrap.sh` runs the binary named by the `EXECD` env var (default `/opt/opensandbox/execd`), but the server already sets `EXECD` to that default for non-pooled Kubernetes sandboxes. Until server-side selection lands, using `execd-ebpf` requires manually staging the binary (or overriding `EXECD`) — do not rely on it in production.
 
