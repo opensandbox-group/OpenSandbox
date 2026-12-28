@@ -75,7 +75,12 @@ func pickUnmappedIDs(t *testing.T) (uint32, uint32) {
 
 func newTraversableWorkspace(t *testing.T, uid, gid uint32, chown bool) string {
 	t.Helper()
-	wsDir, err := os.MkdirTemp("/tmp", "bwrap-acct-ws-*")
+	return newTraversableWorkspaceIn(t, "/tmp", uid, gid, chown)
+}
+
+func newTraversableWorkspaceIn(t *testing.T, baseDir string, uid, gid uint32, chown bool) string {
+	t.Helper()
+	wsDir, err := os.MkdirTemp(baseDir, "bwrap-acct-ws-*")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(wsDir) })
 	require.NoError(t, os.Chmod(wsDir, 0o755))
@@ -225,27 +230,40 @@ func TestUnmappedUID_StrictTmpBindFallsBackToRuntimeHome(t *testing.T) {
 		uidMode = "userns"
 	}
 
-	wsDir := newTraversableWorkspace(t, uid, gid, uidMode == "setpriv")
-	boundTmp := newTraversableWorkspace(t, uid, gid, uidMode == "setpriv")
+	for _, tc := range []struct {
+		name   string
+		wsBase string
+		dest   string
+	}{
+		// Workspace must live outside /tmp when binding Dest="/tmp", because
+		// runtime validation rejects binds that are strict ancestors of an overlay.
+		{name: "bind_tmp", wsBase: "/var/tmp", dest: "/tmp"},
+		{name: "bind_tmp_home", wsBase: "/tmp", dest: "/tmp/home"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wsDir := newTraversableWorkspaceIn(t, tc.wsBase, uid, gid, uidMode == "setpriv")
+			boundTmp := newTraversableWorkspace(t, uid, gid, false)
 
-	id, err := r.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
-		Profile:       "strict",
-		WorkspacePath: wsDir,
-		WorkspaceMode: "rw",
-		Uid:           &uid,
-		Gid:           &gid,
-		UidMode:       uidMode,
-		Binds:         []isolation.BindMount{{Source: boundTmp, Dest: "/tmp"}},
-	})
-	require.NoError(t, err)
-	defer r.DeleteIsolatedSession(id)
+			id, err := r.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+				Profile:       "strict",
+				WorkspacePath: wsDir,
+				WorkspaceMode: "rw",
+				Uid:           &uid,
+				Gid:           &gid,
+				UidMode:       uidMode,
+				Binds:         []isolation.BindMount{{Source: boundTmp, Dest: tc.dest, ReadOnly: true}},
+			})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = r.DeleteIsolatedSession(id) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 
-	var lines []string
-	require.NoError(t, r.RunInIsolatedSession(ctx, id, "echo HOME=$HOME && echo -n ok > \"$HOME/.rc\" && cat \"$HOME/.rc\"", nil, func(line string) {
-		lines = append(lines, line)
-	}))
-	assert.Equal(t, []string{"HOME=" + isolation.DefaultRuntimeHomeMount, "ok"}, lines)
+			var lines []string
+			require.NoError(t, r.RunInIsolatedSession(ctx, id, "echo HOME=$HOME && echo -n ok > \"$HOME/.rc\" && cat \"$HOME/.rc\"", nil, func(line string) {
+				lines = append(lines, line)
+			}))
+			assert.Equal(t, []string{"HOME=" + isolation.DefaultRuntimeHomeMount, "ok"}, lines)
+		})
+	}
 }
