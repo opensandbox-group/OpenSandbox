@@ -73,47 +73,23 @@ func (w *failedDownloadWriter) Write([]byte) (int, error) {
 func TestLineRangeStopsOnWriteError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data")
 	require.NoError(t, os.WriteFile(path, []byte(strings.Repeat("x", 64<<10)+"\nnext\n"), 0o600))
-	file, err := os.Open(path)
-	require.NoError(t, err)
-	defer file.Close()
-	ctx, _ := newTestContext(http.MethodGet, "/", nil)
-	writer := &failedDownloadWriter{ResponseWriter: ctx.Writer}
-	ctx.Writer = writer
-	NewFilesystemController(ctx).serveLineRange(file, "1", "")
-	require.Equal(t, 1, writer.writes)
-	pos, err := file.Seek(0, io.SeekCurrent)
-	require.NoError(t, err)
-	require.Less(t, pos, int64(64<<10))
-}
-
-func BenchmarkDownloadSelectedLines(b *testing.B) {
-	for _, tc := range []struct {
-		name    string
-		content string
-	}{
-		{"one", "hello"},
-		{"short", strings.Repeat("short line\n", 8192) + "last"},
-		{"long", strings.Repeat("x", 8<<20)},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			path := filepath.Join(b.TempDir(), "data")
-			require.NoError(b, os.WriteFile(path, []byte(tc.content), 0o600))
+	for _, isolated := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary", true: "isolated"}[isolated], func(t *testing.T) {
 			file, err := os.Open(path)
-			require.NoError(b, err)
+			require.NoError(t, err)
 			defer file.Close()
-			b.SetBytes(int64(len(tc.content)))
-			b.ReportAllocs()
-			for b.Loop() {
-				if _, err := file.Seek(0, io.SeekStart); err != nil {
-					b.Fatal(err)
-				}
-				ctx, rec := newTestContext(http.MethodGet, "/", nil)
-				rec.Body = nil
+			ctx, _ := newTestContext(http.MethodGet, "/", nil)
+			writer := &failedDownloadWriter{ResponseWriter: ctx.Writer}
+			ctx.Writer = writer
+			if isolated {
+				NewIsolatedSessionController(ctx).serveIsolatedLineRange(file, "1", "")
+			} else {
 				NewFilesystemController(ctx).serveLineRange(file, "1", "")
-				if ctx.Writer.Size() != len(tc.content) {
-					b.Fatalf("wrote %d bytes, want %d", ctx.Writer.Size(), len(tc.content))
-				}
 			}
+			require.Equal(t, 1, writer.writes)
+			pos, err := file.Seek(0, io.SeekCurrent)
+			require.NoError(t, err)
+			require.Less(t, pos, int64(64<<10))
 		})
 	}
 }

@@ -229,11 +229,13 @@ func writeDownloadLines(w io.Writer, file *os.File, offset, limit int64) {
 	}
 }
 
+// Writers must not modify the slice, so concurrent downloads can share this block.
+var carriageReturnBlock = bytes.Repeat([]byte{'\r'}, 4096)
+
 func writeCarriageReturns(w io.Writer, count int64) error {
-	block := bytes.Repeat([]byte{'\r'}, int(min(count, 4096)))
 	for count > 0 {
-		n := min(count, int64(len(block)))
-		if _, err := w.Write(block[:n]); err != nil {
+		n := min(count, int64(len(carriageReturnBlock)))
+		if _, err := w.Write(carriageReturnBlock[:n]); err != nil {
 			return err
 		}
 		count -= n

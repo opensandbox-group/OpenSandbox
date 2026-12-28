@@ -17,11 +17,15 @@ package controller
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkSkipLongLineDownload(b *testing.B) {
@@ -51,6 +55,40 @@ func BenchmarkSkipLongLineDownload(b *testing.B) {
 				NewFilesystemController(ctx).DownloadFile()
 				if rec.Code != http.StatusOK || rec.Body.String() != "second" {
 					b.Fatalf("unexpected response: %d %q", rec.Code, rec.Body.String())
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDownloadSelectedLines(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"one", "hello"},
+		{"short", strings.Repeat("short line\n", 8192) + "last"},
+		{"long", strings.Repeat("x", 8<<20)},
+		// End each full reader buffer with CRs that the following text must preserve.
+		{"interior_cr", strings.Repeat("x"+strings.Repeat("\r", 4095), 256) + "x"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			path := filepath.Join(b.TempDir(), "data")
+			require.NoError(b, os.WriteFile(path, []byte(tc.content), 0o600))
+			file, err := os.Open(path)
+			require.NoError(b, err)
+			defer file.Close()
+			b.SetBytes(int64(len(tc.content)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := file.Seek(0, io.SeekStart); err != nil {
+					b.Fatal(err)
+				}
+				ctx, rec := newTestContext(http.MethodGet, "/", nil)
+				rec.Body = nil
+				NewFilesystemController(ctx).serveLineRange(file, "1", "")
+				if ctx.Writer.Size() != len(tc.content) {
+					b.Fatalf("wrote %d bytes, want %d", ctx.Writer.Size(), len(tc.content))
 				}
 			}
 		})
