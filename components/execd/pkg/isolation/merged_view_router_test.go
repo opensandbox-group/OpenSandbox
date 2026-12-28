@@ -562,3 +562,50 @@ func TestMultiMergedView_StaticFileViewOverridesOverlay(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, origPasswd, string(diskBytes))
 }
+
+func TestMultiMergedView_RelativeMountRootRemovalRejected(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	wsDir := filepath.Join(base, "ws")
+	wsUpper := filepath.Join(base, "upper-ws")
+	bindSrc := filepath.Join(base, "bind-src")
+	for _, d := range []string{wsDir, wsUpper, bindSrc} {
+		require.NoError(t, os.MkdirAll(d, 0o755))
+	}
+	keepFile := filepath.Join(bindSrc, "keep.txt")
+	require.NoError(t, os.WriteFile(keepFile, []byte("precious"), 0o644))
+
+	uid, gid := uint32(os.Getuid()), uint32(os.Getgid())
+	bindDest := filepath.Join(wsDir, "data")
+	router := NewMultiMergedView([]OverlayView{
+		{
+			Path: bindDest,
+			Root: bindSrc,
+			FS:   NewBindView(bindSrc, false, uid, gid),
+		},
+		{
+			Path:         wsDir,
+			FS:           NewMergedView(wsDir, wsUpper, WorkspaceOverlay, uid, gid),
+			RelativeBase: true,
+		},
+	})
+
+	for _, target := range []string{"data", bindDest} {
+		err := router.Remove(target)
+		require.Error(t, err, "Remove(%q) must reject mount root", target)
+		assert.Contains(t, err.Error(), "cannot remove mount root")
+
+		err = router.RemoveAll(target)
+		require.Error(t, err, "RemoveAll(%q) must reject mount root", target)
+		assert.Contains(t, err.Error(), "cannot remove mount root")
+	}
+
+	got, err := os.ReadFile(keepFile)
+	require.NoError(t, err)
+	assert.Equal(t, "precious", string(got))
+
+	// Removing a child inside the bind via relative path still works.
+	require.NoError(t, router.Remove("data/keep.txt"))
+	_, err = os.Stat(keepFile)
+	assert.True(t, os.IsNotExist(err))
+}

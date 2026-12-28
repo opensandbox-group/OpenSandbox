@@ -256,7 +256,7 @@ func (m *MultiMergedView) Remove(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectMountRootRemoval(rt, path); err != nil {
+	if err := m.rejectMountRootRemoval(rt, path); err != nil {
 		return err
 	}
 	if err := m.rejectAncestorOfStaticMount(path); err != nil {
@@ -270,7 +270,7 @@ func (m *MultiMergedView) RemoveAll(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectMountRootRemoval(rt, path); err != nil {
+	if err := m.rejectMountRootRemoval(rt, path); err != nil {
 		return err
 	}
 	if err := m.rejectAncestorOfStaticMount(path); err != nil {
@@ -280,10 +280,15 @@ func (m *MultiMergedView) RemoveAll(path string) error {
 }
 
 // rejectMountRootRemoval mirrors mountpoint semantics: a bind-style mount
-// root (caller bind, hosted /tmp) must not be unlinked under a live mount.
+// root (caller bind, hosted /tmp) must not be unlinked under a live mount,
+// whether addressed by an absolute path or a path relative to RelativeBase.
 // Overlay views keep their historical behavior.
-func rejectMountRootRemoval(rt *overlayRoute, path string) error {
-	if rt.root != "" && rt.root != rt.prefix && filepath.Clean(path) == rt.prefix {
+func (m *MultiMergedView) rejectMountRootRemoval(rt *overlayRoute, path string) error {
+	abs, ok := m.namespaceAbsPath(path)
+	if !ok {
+		abs = filepath.Clean(path)
+	}
+	if rt.root != "" && rt.root != rt.prefix && abs == rt.prefix {
 		return fmt.Errorf("cannot remove mount root %q", rt.prefix)
 	}
 	return nil
