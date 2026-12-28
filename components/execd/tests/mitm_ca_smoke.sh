@@ -481,4 +481,80 @@ for _ in $(seq 1 20); do
 done
 [ -n "$nss_retried" ] || fail "phase 4: watcher did not retry the NSS import that failed at bootstrap"
 
-echo "PASS: bootstrap trusted the fresh CA after purge detection (${ready_seconds}s), watcher healed the second rotation (${install_passes} trust installs), timeout path leaves an empty baseline, baked-CA fast path skips redundant reinstalls, and a failed NSS import is retried"
+# ---- Phase 5: terminal egress failure marker & safe CA bundle env fallback.
+# 5a) When egress publishes state/egress.failed, bootstrap aborts the 30s wait
+#     immediately, logs the egress error reason, and pre-seeds the merged CA
+#     path with system roots so REQUESTS_CA_BUNDLE and SSL_CERT_FILE point at an
+#     existing valid bundle.
+VOL5="$TESTDIR/volume5"
+MITM_CA5="$VOL5/mitmproxy-ca-cert.pem"
+MERGED5="$VOL5/merged-ca-certificates.pem"
+LOG5="$TESTDIR/bootstrap-egress-failed.log"
+ENV5="$TESTDIR/p5.env"
+mkdir -p "$VOL5/state"
+{ sleep 0.6; printf '%s\n' 'failed to load initial egress policy: invalid target "bad..domain"' > "$VOL5/state/egress.failed"; } &
+FAKE_FAIL_EGRESS_PID=$!
+
+p5_start="$(date +%s)"
+PATH="$SHIM:$PATH" \
+HOME="$HOME_DIR" \
+JAVA_HOME="$FAKE_JDK" \
+PYTHONPATH="$TESTDIR/pymod" \
+FAKE_CERTIFI_PEM="$FAKE_CERTIFI_PEM" \
+OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=1 \
+OPENSANDBOX_MITM_CA="$MITM_CA5" \
+OPENSANDBOX_MERGED_CA_PATH="$MERGED5" \
+OPENSANDBOX_MITM_CA_STATE_FILE="$TESTDIR/phase5a.fp" \
+MITM_CA_WAIT_TIMEOUT=30 \
+MITM_CA_STABILIZE_WINDOW=15 \
+MITM_CA_POLL_INTERVAL=0.2 \
+MITM_CA_WATCH_INTERVAL=0 \
+EXECD="$TESTDIR/stub-execd" \
+BOOTSTRAP_CMD="printf 'REQ=%s\nSSL=%s\n' \"\${REQUESTS_CA_BUNDLE:-}\" \"\${SSL_CERT_FILE:-}\" > \"$ENV5\"" \
+bash "$BOOTSTRAP" > "$LOG5" 2>&1 || fail "phase 5a: bootstrap failed"
+wait "$FAKE_FAIL_EGRESS_PID" 2>/dev/null || true
+p5_elapsed=$(( $(date +%s) - p5_start ))
+
+[ "$p5_elapsed" -lt 10 ] || fail "phase 5a: bootstrap blocked ${p5_elapsed}s despite egress.failed"
+grep -q "waiting for egress mitm CA at $MITM_CA5 (timeout=30s)..." "$LOG5" \
+  || fail "phase 5a: missing wait start log"
+grep -q 'failed to load initial egress policy: invalid target "bad..domain"' "$LOG5" \
+  || fail "phase 5a: egress failure reason not logged"
+[ -f "$MERGED5" ] && [ -s "$MERGED5" ] || fail "phase 5a: merged CA bundle was not pre-seeded"
+grep -q 'certifi-fake-root-bundle' "$MERGED5" || fail "phase 5a: pre-seeded bundle missing system roots"
+grep -q "^REQ=$MERGED5$" "$ENV5" || fail "phase 5a: REQUESTS_CA_BUNDLE should point at pre-seeded bundle"
+grep -q "^SSL=$MERGED5$" "$ENV5" || fail "phase 5a: SSL_CERT_FILE should point at pre-seeded bundle"
+
+# 5b) When CA wait times out (or egress fails) AND the merged CA target cannot
+#     be written, REQUESTS_CA_BUNDLE and SSL_CERT_FILE must never point to a
+#     non-existent file.
+VOL5B="$TESTDIR/volume5b"
+mkdir -p "$VOL5B"
+: > "$VOL5B/not-a-dir"
+UNWRITABLE_MERGED="$VOL5B/not-a-dir/merged-ca-certificates.pem"
+LOG5B="$TESTDIR/bootstrap-unwritable-merged.log"
+ENV5B="$TESTDIR/p5b.env"
+
+PATH="$SHIM:$PATH" \
+HOME="$HOME_DIR" \
+JAVA_HOME="$FAKE_JDK" \
+PYTHONPATH="$TESTDIR/pymod" \
+FAKE_CERTIFI_PEM="$FAKE_CERTIFI_PEM" \
+REQUESTS_CA_BUNDLE="$VOL5B/nonexistent-inherited.pem" \
+SSL_CERT_FILE="$VOL5B/nonexistent-inherited.pem" \
+OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT=1 \
+OPENSANDBOX_MITM_CA="$VOL5B/mitmproxy-ca-cert.pem" \
+OPENSANDBOX_MERGED_CA_PATH="$UNWRITABLE_MERGED" \
+OPENSANDBOX_MITM_CA_STATE_FILE="$TESTDIR/phase5b.fp" \
+MITM_CA_WAIT_TIMEOUT=1 \
+MITM_CA_STABILIZE_WINDOW=1 \
+MITM_CA_POLL_INTERVAL=0.2 \
+MITM_CA_WATCH_INTERVAL=0 \
+EXECD="$TESTDIR/stub-execd" \
+BOOTSTRAP_CMD="printf 'REQ=%s\nSSL=%s\n' \"\${REQUESTS_CA_BUNDLE-<unset>}\" \"\${SSL_CERT_FILE-<unset>}\" > \"$ENV5B\"" \
+bash "$BOOTSTRAP" > "$LOG5B" 2>&1 || fail "phase 5b: bootstrap failed"
+
+grep -q '^REQ=<unset>$' "$ENV5B" || fail "phase 5b: REQUESTS_CA_BUNDLE pointed to non-existent file: $(cat "$ENV5B")"
+grep -q '^SSL=<unset>$' "$ENV5B" || fail "phase 5b: SSL_CERT_FILE pointed to non-existent file: $(cat "$ENV5B")"
+
+echo "PASS: bootstrap trusted the fresh CA after purge detection (${ready_seconds}s), watcher healed the second rotation (${install_passes} trust installs), timeout path leaves an empty baseline, baked-CA fast path skips redundant reinstalls, failed NSS import is retried, and egress fail-fast + CA bundle fallback work"

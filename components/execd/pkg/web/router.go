@@ -32,18 +32,21 @@ import (
 )
 
 const internalInitPath = "/internal/init"
+const lifecycleStatusPath = "/v1/lifecycle/status"
 const admittedRevisionKey = "admittedBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
-// applied: liveness, readiness, and the internal runtime-init call.
+// applied: liveness, readiness, lifecycle startup progress, and the internal
+// runtime-init call.
 //
 // /internal/init is an internal control-plane protocol: it is not part of
 // the public execd API surface and carries no external compatibility
 // guarantee.
 var preInitPaths = map[string]struct{}{
-	"/ping":          {},
-	"/ready":         {},
-	internalInitPath: {},
+	"/ping":             {},
+	"/ready":            {},
+	lifecycleStatusPath: {},
+	internalInitPath:    {},
 }
 
 // unauthenticatedPaths are always reachable without an API access token.
@@ -80,6 +83,7 @@ func NewRouter(accessToken string) *gin.Engine {
 	r.GET("/ping", controller.PingHandler)
 	r.POST(internalInitPath, withInit(func(c *controller.InitController) { c.Init() }))
 	r.GET("/ready", withInit(func(c *controller.InitController) { c.Ready() }))
+	r.GET(lifecycleStatusPath, controller.LifecycleStatusHandler)
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))

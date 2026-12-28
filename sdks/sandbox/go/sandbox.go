@@ -275,6 +275,9 @@ type SandboxFromTemplateOptions struct {
 	// accepts it.
 	IdlePolicy *IdlePolicy
 
+	// SecureAccess enables secured access for sandbox endpoints.
+	SecureAccess bool
+
 	// SkipHealthCheck skips health probes but still waits for the execd endpoint.
 	SkipHealthCheck bool
 
@@ -314,6 +317,7 @@ func CreateSandboxFromTemplate(ctx context.Context, config ConnectionConfig, tem
 		TemplateID:    templateID,
 		Timeout:       &opts.TimeoutSeconds,
 		Env:           opts.Env,
+		SecureAccess:  opts.SecureAccess,
 		Metadata:      opts.Metadata,
 		NetworkPolicy: opts.NetworkPolicy,
 		Extensions:    opts.Extensions,
@@ -605,6 +609,14 @@ func validateReadyOptions(opts []ReadyOptions) error {
 			Message: "at most one ReadyOptions is supported",
 		}
 	}
+	if len(opts) == 1 && opts[0].Timeout < 0 {
+		// A negative budget expires at once. Callers check this before a resume
+		// request, which changes sandbox state, so it must be caught here too.
+		return &InvalidArgumentError{
+			Field:   "Timeout",
+			Message: fmt.Sprintf("must not be negative, got %s", opts[0].Timeout),
+		}
+	}
 	return nil
 }
 
@@ -624,6 +636,15 @@ func readinessDurations(opts ReadyOptions) (time.Duration, time.Duration) {
 		interval = DefaultHealthCheckPollingInterval
 	}
 	return timeout, interval
+}
+
+// isReadinessAuthError reports whether err is the built-in readiness probe's
+// 401/403 verdict. It does not unwrap: a custom HealthCheck that keeps failing
+// until the deadline surfaces a *SandboxReadyTimeoutError wrapping its last
+// error, and that must stay a retryable condition.
+func isReadinessAuthError(err error) bool {
+	apiErr, ok := err.(*APIError)
+	return ok && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403)
 }
 
 func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadline time.Time, timeout time.Duration) error {
@@ -647,6 +668,12 @@ func (s *Sandbox) waitUntilReady(ctx context.Context, opts ReadyOptions, deadlin
 			return ctx.Err()
 		}
 		if err != nil {
+			// Fast-fail on 401/403 applies only to the built-in /ping probe: a custom
+			// HealthCheck may poll an app whose authorization is still starting up, so
+			// it keeps the retry-until-deadline behavior.
+			if opts.HealthCheck == nil && isReadinessAuthError(err) {
+				return err
+			}
 			lastErr = err
 		}
 		if healthy && time.Now().Before(deadline) {

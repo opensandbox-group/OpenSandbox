@@ -326,6 +326,22 @@ class CommandsAdapterTest {
     }
 
     @Test
+    fun `run should join events whose data field spans several lines`() {
+        val stdout = "data: {\"type\":\"stdout\",\ndata: \"text\":\"你好\",\"timestamp\":2}"
+        val complete = "data: {\"type\":\"execution_complete\",\ndata: \"execution_time\":3,\"timestamp\":3}"
+        mockWebServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("$stdout\n\n$complete\n\n"),
+        )
+
+        val execution = commandsAdapter.run(RunCommandRequest.builder().command("echo 你好").build())
+
+        assertEquals("你好", execution.logs.stdout.single().text)
+        assertEquals(0, execution.exitCode)
+    }
+
+    @Test
     fun `endpoint headers should be sent to streaming and generated api requests`() {
         val host = mockWebServer.hostName
         val port = mockWebServer.port

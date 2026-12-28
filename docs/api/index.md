@@ -82,6 +82,7 @@ Served by [`execd`](/architecture/data-plane/execd) inside each sandbox. *(Note:
 | Category | Endpoints | Purpose |
 | --- | --- | --- |
 | **Health** | `GET /ping`, `GET /ready` | Unauthenticated liveness and allocation-binding readiness |
+| **Lifecycle Hooks** | `GET /v1/lifecycle/status` | Startup state and `preStart` / `periodic` hook results of the current `execd` process ([Lifecycle Hooks](/guides/lifecycle-hooks#check-hook-status)) |
 | **Commands** | `POST /command`, `DELETE /command`, `GET /command/status/{id}`, `GET /command/{id}/logs` | Foreground SSE command execution (shell or `argv`), interrupt, and background status/paged-cursor log polling |
 | **Bash Sessions** | `POST /session`, `POST /session/{sessionId}/run`, `DELETE /session/{sessionId}` | Stateful shell sessions preserving working directory and environment across calls |
 | **Code Execution** | `POST /code/context`, `GET / DELETE /code/contexts`, `DELETE /code/contexts/{id}`, `POST / DELETE /code` | Persistent Jupyter kernel management and SSE-streamed notebook code execution |

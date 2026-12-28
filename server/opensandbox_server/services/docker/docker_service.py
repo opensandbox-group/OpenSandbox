@@ -59,6 +59,10 @@ from opensandbox_server.services.docker.runtime import (
     DockerRuntimeMixin,
 )
 from opensandbox_server.services.docker.volumes import DockerVolumesMixin
+from opensandbox_server.services.lifecycle_history import (
+    load_sandbox_for_history_delete,
+    record_lifecycle_history_expired,
+)
 from opensandbox_server.services.docker.networking import (
     EGRESS_SIDECAR_LABEL,
     HOST_NETWORK_MODE,
@@ -481,6 +485,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             mount_keys = []
 
+        final_sandbox = load_sandbox_for_history_delete(
+            lambda: self._container_to_sandbox(container, sandbox_id)
+        )
         try:
             state = container.attrs.get("State", {})
             if state.get("Running", False):
@@ -514,6 +521,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         self._metadata_store.delete(sandbox_id)
+        record_lifecycle_history_expired(sandbox_id, final_sandbox)
 
     def _restore_existing_sandboxes(self) -> None:
         """Rebuild expiration timers and mount references from Docker list labels.
@@ -1215,39 +1223,38 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             if reserved_port_bindings:
                 release_port_bindings(reserved_port_bindings)
 
-        status_info = SandboxStatus(
-            state="Running",
-            reason="CONTAINER_RUNNING",
-            message="Sandbox container started successfully.",
-            last_transition_at=created_at,
-        )
+        try:
+            status_info = SandboxStatus(
+                state="Running",
+                reason="CONTAINER_RUNNING",
+                message="Sandbox container started successfully.",
+                last_transition_at=created_at,
+            )
 
-        if expires_at is not None:
-            # Caller (create_sandbox) already holds this sandbox's lifecycle lock.
-            try:
+            if expires_at is not None:
                 self._schedule_expiration(sandbox_id, expires_at)
-            except Exception:
-                # The container is running, but the caller has no sandbox ID yet.
-                try:
-                    self._delete_sandbox_locked(sandbox_id)
-                except Exception as cleanup_exc:  # noqa: BLE001
-                    logger.warning(
-                        f"sandbox={sandbox_id} | failed to roll back create "
-                        f"after expiration scheduling failed: {cleanup_exc}"
-                    )
-                raise
 
-        effective_platform = self._resolve_platform_for_container(created_container, labels)
-        return CreateSandboxResponse(
-            id=sandbox_id,
-            status=status_info,
-            metadata=request.metadata,
-            extensions=extract_extensions_from_mapping(labels),
-            platform=effective_platform or request.platform,
-            expires_at=expires_at,
-            created_at=created_at,
-            entrypoint=entrypoint,
-        )
+            effective_platform = self._resolve_platform_for_container(created_container, labels)
+            return CreateSandboxResponse(
+                id=sandbox_id,
+                status=status_info,
+                metadata=request.metadata,
+                extensions=extract_extensions_from_mapping(labels),
+                platform=effective_platform or request.platform,
+                expires_at=expires_at,
+                created_at=created_at,
+                entrypoint=entrypoint,
+            )
+        except Exception:
+            # The worker still holds the lifecycle lock. The client has no sandbox ID yet.
+            try:
+                self._delete_sandbox_locked(sandbox_id)
+            except Exception as cleanup_exc:  # noqa: BLE001
+                logger.warning(
+                    f"sandbox={sandbox_id} | failed to roll back create "
+                    f"after container startup: {cleanup_exc}"
+                )
+            raise
 
     def list_sandboxes(self, request: ListSandboxesRequest) -> ListSandboxesResponse:
         """List sandboxes with optional filtering and pagination.

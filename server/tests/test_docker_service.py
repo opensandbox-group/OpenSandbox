@@ -7924,6 +7924,46 @@ async def test_create_sandbox_rolls_back_when_expiration_timer_fails_to_start(
         client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
 
 
+@pytest.mark.parametrize("timeout", [None, 60])
+@pytest.mark.asyncio
+async def test_create_sandbox_rolls_back_when_response_construction_fails(
+    egress_port_retry_sandbox, egress_port_binding_sets, timeout
+):
+    service, request, client = egress_port_retry_sandbox
+    request = request.model_copy(update={"timeout": timeout})
+    sandbox_id = "response-failure"
+    main = _mock_container(sandbox_id)
+    sidecar = MagicMock(id="sidecar")
+    client.api.create_container.return_value = {"Id": "main"}
+    client.containers.get.return_value = main
+    client.containers.list.return_value = [sidecar]
+
+    response_error = RuntimeError("failed to build create response")
+    with (
+        patch.object(service, "generate_sandbox_id", return_value=sandbox_id),
+        patch.object(docker_service, "allocate_port_bindings", return_value=egress_port_binding_sets[0]),
+        patch.object(docker_service, "release_port_bindings"),
+        patch.object(service, "_start_egress_sidecar", return_value=sidecar),
+        patch.object(docker_service, "Timer") as timer,
+        patch.object(docker_service, "CreateSandboxResponse", side_effect=response_error),
+        pytest.raises(RuntimeError) as exc,
+    ):
+        await service.create_sandbox(request)
+
+    assert exc.value is response_error
+    main.start.assert_called_once_with()
+    main.remove.assert_called_once_with(force=True)
+    sidecar.remove.assert_called_once_with(force=True)
+    client.api.remove_volume.assert_called_once_with(f"opensandbox-runtime-{sandbox_id}")
+    if timeout is not None:
+        timer.return_value.start.assert_called_once_with()
+        timer.return_value.cancel.assert_called_once_with()
+    else:
+        timer.assert_not_called()
+    assert sandbox_id not in service._expiration_timers
+    assert sandbox_id not in service._sandbox_expirations
+
+
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])
 def test_delete_preserves_dependencies_until_application_removal(tmp_path, failed_operation):
     docker_client = MagicMock()
@@ -7956,3 +7996,69 @@ def test_delete_preserves_dependencies_until_application_removal(tmp_path, faile
         assert operations == ["kill app", "remove app", "stop sidecar", "remove sidecar"]
         sidecar.stop.assert_called_once_with(timeout=9)
         assert service._metadata_store.get_expiration(sandbox_id) is None
+
+
+def test_expire_records_lifecycle_history_end_with_observed_sandbox(monkeypatch):
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    service = DockerSandboxService(config=_app_config())
+    container = MagicMock()
+    container.attrs = {"State": {"Running": True}, "Config": {"Labels": {}}}
+    created = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
+    observed = MagicMock(
+        created_at=created,
+        expires_at=created + timedelta(hours=1),
+        metadata={"team": "a"},
+        image=MagicMock(uri="img:1"),
+        status=MagicMock(state="Running"),
+    )
+    ended: list[dict] = []
+
+    class Repo:
+        def mark_deleted(self, sandbox_id, **fields):
+            ended.append({"sandbox_id": sandbox_id, **fields})
+
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_container_to_sandbox", return_value=observed),
+        patch.object(service, "_cleanup_egress_sidecar"),
+        patch.object(service, "_cleanup_windows_oem_volume"),
+    ):
+        service._expire_sandbox("sbx-ttl")
+
+    container.remove.assert_called_once_with(force=True)
+    assert len(ended) == 1
+    assert ended[0]["sandbox_id"] == "sbx-ttl"
+    assert ended[0]["final_state"] == "Running"
+    assert ended[0]["lifecycle_created_at"] == created
+    assert ended[0]["expires_at"] == created + timedelta(hours=1)
+    assert ended[0]["image_uri"] == "img:1"
+
+
+def test_expire_records_no_lifecycle_history_end_when_removal_fails(monkeypatch):
+    from opensandbox_server.services import lifecycle_history as history_module
+
+    service = DockerSandboxService(config=_app_config())
+    container = MagicMock()
+    container.attrs = {"State": {"Running": False}, "Config": {"Labels": {}}}
+    container.remove.side_effect = DockerException("busy")
+    ended: list[str] = []
+
+    class Repo:
+        def mark_deleted(self, sandbox_id, **fields):
+            ended.append(sandbox_id)
+
+    monkeypatch.setattr(history_module, "lifecycle_history_enabled", lambda: True)
+    monkeypatch.setattr(history_module, "get_lifecycle_history_repository", lambda: Repo())
+
+    with (
+        patch.object(service, "_get_container_by_sandbox_id", return_value=container),
+        patch.object(service, "_container_to_sandbox", return_value=None),
+        patch.object(service, "_schedule_expiration"),
+    ):
+        service._expire_sandbox("sbx-busy")
+
+    assert ended == []

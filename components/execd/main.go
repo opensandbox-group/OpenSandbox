@@ -345,6 +345,7 @@ func runHTTPServer(
 			preStartCtx,
 			lifecycleConfig,
 			flag.LifecycleStartupStatusFile,
+			initManager.Startup(),
 		)
 		if startErr != nil {
 			return startErr
@@ -366,6 +367,7 @@ func startLifecycle(
 	ctx context.Context,
 	cfg *lifecycle.Config,
 	statusFile string,
+	startup *lifecycle.Startup,
 ) (*lifecycle.PeriodicManager, error) {
 	if cfg != nil && cfg.PreStart != nil {
 		if err := appendLifecycleStartupStatus(
@@ -374,19 +376,19 @@ func startLifecycle(
 		); err != nil {
 			return nil, err
 		}
-		if err := lifecycle.RunPreStart(ctx, cfg); err != nil {
-			reportErr := appendLifecycleStartupStatus(statusFile, "done 1")
-			if ctxErr := ctx.Err(); reportErr == nil && ctxErr != nil && errors.Is(err, ctxErr) {
-				return nil, errors.Join(
-					errStartupShutdown,
-					fmt.Errorf("lifecycle preStart: %w", err),
-				)
-			}
+	}
+	if err := startup.RunPreStart(ctx, cfg); err != nil {
+		reportErr := appendLifecycleStartupStatus(statusFile, "done 1")
+		if ctxErr := ctx.Err(); reportErr == nil && ctxErr != nil && errors.Is(err, ctxErr) {
 			return nil, errors.Join(
+				errStartupShutdown,
 				fmt.Errorf("lifecycle preStart: %w", err),
-				reportErr,
 			)
 		}
+		return nil, errors.Join(
+			fmt.Errorf("lifecycle preStart: %w", err),
+			reportErr,
+		)
 	}
 
 	periodicManager, err := lifecycle.StartPeriodic(cfg)

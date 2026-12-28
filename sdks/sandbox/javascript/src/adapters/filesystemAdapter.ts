@@ -36,6 +36,7 @@ import type {
   WriteEntry,
 } from "../models/filesystem.js";
 import { replaceItemsByPath } from "./replaceItems.js";
+import { encodeUtf8, toUploadBytes } from "./uploadChunk.js";
 import { throwOnUploadFailure } from "./uploadFailure.js";
 import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 import { readFilesystemEvents } from "./filesystemWatch.js";
@@ -85,7 +86,7 @@ async function collectBytes(
           break;
         }
         if (value) {
-          const buf = value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
+          const buf = toUploadBytes(value);
           chunks.push(buf);
           total += buf.length;
         }
@@ -98,7 +99,7 @@ async function collectBytes(
     }
   } else {
     for await (const chunk of source) {
-      const buf = chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
+      const buf = toUploadBytes(chunk);
       chunks.push(buf);
       total += buf.length;
     }
@@ -138,10 +139,6 @@ function toReadableStream(
 function basename(p: string): string {
   const parts = p.split("/").filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "file";
-}
-
-function encodeUtf8(s: string): Uint8Array {
-  return new TextEncoder().encode(s);
 }
 
 // `filename` is a quoted-string header parameter, so a backslash, a quote or a
@@ -199,7 +196,7 @@ async function* multipartUploadBody(opts: {
           completed = true;
           break;
         }
-        if (value) yield value instanceof Uint8Array ? new Uint8Array(value) : Uint8Array.from(value);
+        if (value) yield toUploadBytes(value);
       }
     } finally {
       opts.fileReader.current = undefined;
@@ -210,7 +207,7 @@ async function* multipartUploadBody(opts: {
     }
   } else {
     for await (const chunk of opts.file) {
-      yield chunk instanceof Uint8Array ? new Uint8Array(chunk) : Uint8Array.from(chunk);
+      yield toUploadBytes(chunk);
     }
   }
 
