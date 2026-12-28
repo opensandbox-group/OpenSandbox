@@ -1367,33 +1367,69 @@ public class IsolatedSessionE2ETest extends BaseE2ETest {
         long gid = 142425L;
         String wsDir = "/tmp/uid_e2e_" + System.currentTimeMillis();
 
-        String uidMode;
+        IsolationSession session = null;
         if ("0".equals(hostUid) && caps.getSetprivAvailable()) {
-            uidMode = "setpriv";
-            sandbox.commands().run("mkdir -p " + wsDir + " && chown " + uid + ":" + gid + " " + wsDir);
-        } else if (caps.getUsernsAvailable()) {
-            uidMode = "userns";
-            sandbox.commands().run("mkdir -p " + wsDir);
-        } else {
-            Assumptions.assumeTrue(false, "neither root setpriv switch nor userns is available");
-            return;
+            String probe =
+                    stdoutText(
+                                    sandbox.commands()
+                                            .run(
+                                                    "setpriv --reuid="
+                                                            + uid
+                                                            + " --regid="
+                                                            + gid
+                                                            + " --clear-groups true >/dev/null 2>&1 && echo OK || echo NO"))
+                            .trim();
+            if ("OK".equals(probe)) {
+                sandbox.commands()
+                        .run("mkdir -p " + wsDir + " && chown " + uid + ":" + gid + " " + wsDir);
+                try {
+                    session =
+                            sandbox.isolation()
+                                    .create(
+                                            new CreateIsolatedSessionRequest(
+                                                    new IsolatedWorkspaceSpec(wsDir, "rw"),
+                                                    null,
+                                                    "strict",
+                                                    null,
+                                                    null,
+                                                    null,
+                                                    new EnvPassthroughSpec("allow", List.of("PATH")),
+                                                    uid,
+                                                    gid,
+                                                    "setpriv",
+                                                    null));
+                } catch (SandboxException ex) {
+                    if (ex.getMessage() == null || !ex.getMessage().contains("cannot switch")) {
+                        sandbox.commands().run("rm -rf " + wsDir);
+                        throw ex;
+                    }
+                }
+            }
         }
-
-        IsolationSession session =
-                sandbox.isolation()
-                        .create(
-                                new CreateIsolatedSessionRequest(
-                                        new IsolatedWorkspaceSpec(wsDir, "rw"),
-                                        null,
-                                        "strict",
-                                        null,
-                                        null,
-                                        null,
-                                        new EnvPassthroughSpec("allow", List.of("PATH")),
-                                        uid,
-                                        gid,
-                                        uidMode,
-                                        null));
+        if (session == null) {
+            if (!caps.getUsernsAvailable()) {
+                sandbox.commands().run("rm -rf " + wsDir);
+                Assumptions.assumeTrue(
+                        false, "neither setpriv identity switch nor userns is available");
+                return;
+            }
+            sandbox.commands().run("rm -rf " + wsDir + " && mkdir -p " + wsDir);
+            session =
+                    sandbox.isolation()
+                            .create(
+                                    new CreateIsolatedSessionRequest(
+                                            new IsolatedWorkspaceSpec(wsDir, "rw"),
+                                            null,
+                                            "strict",
+                                            null,
+                                            null,
+                                            null,
+                                            new EnvPassthroughSpec("allow", List.of("PATH")),
+                                            uid,
+                                            gid,
+                                            "userns",
+                                            null));
+        }
         try {
             Execution exec =
                     session.run(

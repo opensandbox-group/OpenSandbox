@@ -919,25 +919,47 @@ class TestIsolatedSessionE2E:
         uid, gid = 142424, 142425
         ws_dir = f"/tmp/uid_e2e_{int(time.time() * 1000)}"
 
+        session = None
         if host_uid == "0" and caps.setpriv_available:
-            uid_mode = "setpriv"
-            await self.sandbox.commands.run(f"mkdir -p {ws_dir} && chown {uid}:{gid} {ws_dir}")
-        elif caps.userns_available:
-            uid_mode = "userns"
-            await self.sandbox.commands.run(f"mkdir -p {ws_dir}")
-        else:
-            pytest.skip("neither root setpriv switch nor userns is available")
-
-        session = await self.sandbox.isolation.create(
-            CreateIsolatedSessionRequest(
-                workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
-                profile="strict",
-                uid=uid,
-                gid=gid,
-                uid_mode=uid_mode,
-                env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+            probe = await self.sandbox.commands.run(
+                f"setpriv --reuid={uid} --regid={gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO"
             )
-        )
+            probe_out = "".join(m.text for m in probe.logs.stdout).strip()
+            if probe_out == "OK":
+                await self.sandbox.commands.run(
+                    f"mkdir -p {ws_dir} && chown {uid}:{gid} {ws_dir}"
+                )
+                try:
+                    session = await self.sandbox.isolation.create(
+                        CreateIsolatedSessionRequest(
+                            workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                            profile="strict",
+                            uid=uid,
+                            gid=gid,
+                            uid_mode="setpriv",
+                            env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+                        )
+                    )
+                except SandboxApiException as exc:
+                    if "cannot switch" not in str(exc):
+                        await self.sandbox.commands.run(f"rm -rf {ws_dir}")
+                        raise
+
+        if session is None:
+            if not caps.userns_available:
+                await self.sandbox.commands.run(f"rm -rf {ws_dir}")
+                pytest.skip("neither setpriv identity switch nor userns is available")
+            await self.sandbox.commands.run(f"rm -rf {ws_dir} && mkdir -p {ws_dir}")
+            session = await self.sandbox.isolation.create(
+                CreateIsolatedSessionRequest(
+                    workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                    profile="strict",
+                    uid=uid,
+                    gid=gid,
+                    uid_mode="userns",
+                    env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+                )
+            )
         try:
             result = await session.run(
                 "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && "

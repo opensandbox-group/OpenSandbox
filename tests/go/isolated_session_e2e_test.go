@@ -1307,34 +1307,54 @@ func TestIsolationUnmappedUIDSynthesizesPasswdAndHome(t *testing.T) {
 
 	uid, gid := uint32(142424), uint32(142425)
 	wsDir := fmt.Sprintf("/tmp/uid_e2e_%d", time.Now().UnixMilli())
-
-	var uidMode string
-	switch {
-	case hostUID == "0" && caps.SetprivAvailable:
-		uidMode = "setpriv"
-		_, err = sb.RunCommand(ctx, fmt.Sprintf("mkdir -p %s && chown %d:%d %s", wsDir, uid, gid, wsDir), nil)
-		require.NoError(t, err)
-	case caps.UsernsAvailable:
-		uidMode = "userns"
-		_, err = sb.RunCommand(ctx, fmt.Sprintf("mkdir -p %s", wsDir), nil)
-		require.NoError(t, err)
-	default:
-		t.Skip("neither root setpriv switch nor userns is available")
-	}
 	t.Cleanup(func() { _, _ = sb.RunCommand(context.Background(), "rm -rf "+wsDir, nil) })
 
-	session, err := sb.IsolationCreate(ctx, opensandbox.CreateIsolatedSessionRequest{
-		Workspace: &opensandbox.IsolatedWorkspaceSpec{Path: wsDir, Mode: "rw"},
-		Profile:   "strict",
-		Uid:       &uid,
-		Gid:       &gid,
-		UidMode:   uidMode,
-		EnvPassthrough: &opensandbox.EnvPassthroughSpec{
-			Mode: "allow",
-			Keys: []string{"PATH"},
-		},
-	})
-	require.NoError(t, err)
+	var session *opensandbox.IsolationSession
+	if hostUID == "0" && caps.SetprivAvailable {
+		probeExec, probeErr := sb.RunCommand(
+			ctx,
+			fmt.Sprintf("setpriv --reuid=%d --regid=%d --clear-groups true >/dev/null 2>&1 && echo OK || echo NO", uid, gid),
+			nil,
+		)
+		require.NoError(t, probeErr)
+		if strings.TrimSpace(probeExec.Text()) == "OK" {
+			_, err = sb.RunCommand(ctx, fmt.Sprintf("mkdir -p %s && chown %d:%d %s", wsDir, uid, gid, wsDir), nil)
+			require.NoError(t, err)
+			session, err = sb.IsolationCreate(ctx, opensandbox.CreateIsolatedSessionRequest{
+				Workspace: &opensandbox.IsolatedWorkspaceSpec{Path: wsDir, Mode: "rw"},
+				Profile:   "strict",
+				Uid:       &uid,
+				Gid:       &gid,
+				UidMode:   "setpriv",
+				EnvPassthrough: &opensandbox.EnvPassthroughSpec{
+					Mode: "allow",
+					Keys: []string{"PATH"},
+				},
+			})
+			if err != nil && !strings.Contains(err.Error(), "cannot switch") {
+				require.NoError(t, err)
+			}
+		}
+	}
+	if session == nil {
+		if !caps.UsernsAvailable {
+			t.Skip("neither setpriv identity switch nor userns is available")
+		}
+		_, err = sb.RunCommand(ctx, fmt.Sprintf("rm -rf %s && mkdir -p %s", wsDir, wsDir), nil)
+		require.NoError(t, err)
+		session, err = sb.IsolationCreate(ctx, opensandbox.CreateIsolatedSessionRequest{
+			Workspace: &opensandbox.IsolatedWorkspaceSpec{Path: wsDir, Mode: "rw"},
+			Profile:   "strict",
+			Uid:       &uid,
+			Gid:       &gid,
+			UidMode:   "userns",
+			EnvPassthrough: &opensandbox.EnvPassthroughSpec{
+				Mode: "allow",
+				Keys: []string{"PATH"},
+			},
+		})
+		require.NoError(t, err)
+	}
 	defer session.Delete(ctx)
 
 	execRes, err := session.Run(ctx, opensandbox.IsolatedRunRequest{

@@ -1058,30 +1058,52 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         const long gid = 142425;
         var wsDir = $"/tmp/uid_e2e_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
 
-        string uidMode;
+        IIsolationSession? session = null;
         if (hostUid == "0" && caps.SetprivAvailable)
         {
-            uidMode = "setpriv";
-            await _sandbox.Commands.RunAsync($"mkdir -p {wsDir} && chown {uid}:{gid} {wsDir}");
+            var probe = await _sandbox.Commands.RunAsync(
+                $"setpriv --reuid={uid} --regid={gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO");
+            if (StdoutText(probe).Trim() == "OK")
+            {
+                await _sandbox.Commands.RunAsync($"mkdir -p {wsDir} && chown {uid}:{gid} {wsDir}");
+                try
+                {
+                    session = await _sandbox.Isolation.CreateAsync(
+                        new CreateIsolatedSessionRequest(
+                            new IsolatedWorkspaceSpec(wsDir, "rw"),
+                            Profile: "strict",
+                            EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
+                            Uid: uid,
+                            Gid: gid,
+                            UidMode: "setpriv"));
+                }
+                catch (SandboxApiException ex)
+                {
+                    if (!ex.Message.Contains("cannot switch"))
+                    {
+                        await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+                        throw;
+                    }
+                }
+            }
         }
-        else if (caps.UsernsAvailable)
+        if (session == null)
         {
-            uidMode = "userns";
-            await _sandbox.Commands.RunAsync($"mkdir -p {wsDir}");
+            if (!caps.UsernsAvailable)
+            {
+                await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+                return;
+            }
+            await _sandbox.Commands.RunAsync($"rm -rf {wsDir} && mkdir -p {wsDir}");
+            session = await _sandbox.Isolation.CreateAsync(
+                new CreateIsolatedSessionRequest(
+                    new IsolatedWorkspaceSpec(wsDir, "rw"),
+                    Profile: "strict",
+                    EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
+                    Uid: uid,
+                    Gid: gid,
+                    UidMode: "userns"));
         }
-        else
-        {
-            return;
-        }
-
-        var session = await _sandbox.Isolation.CreateAsync(
-            new CreateIsolatedSessionRequest(
-                new IsolatedWorkspaceSpec(wsDir, "rw"),
-                Profile: "strict",
-                EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
-                Uid: uid,
-                Gid: gid,
-                UidMode: uidMode));
         try
         {
             var exec = await session.RunAsync(

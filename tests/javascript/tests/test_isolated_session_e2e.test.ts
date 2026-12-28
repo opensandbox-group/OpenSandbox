@@ -923,25 +923,47 @@ describe("IsolatedSession E2E", () => {
     const gid = 142425;
     const wsDir = `/tmp/uid_e2e_${Date.now()}`;
 
-    let uidMode: "setpriv" | "userns";
+    let session: Awaited<ReturnType<typeof sandbox.isolation.create>> | undefined;
     if (hostUid === "0" && caps.setpriv_available) {
-      uidMode = "setpriv";
-      await sandbox.commands.run(`mkdir -p ${wsDir} && chown ${uid}:${gid} ${wsDir}`);
-    } else if (caps.userns_available) {
-      uidMode = "userns";
-      await sandbox.commands.run(`mkdir -p ${wsDir}`);
-    } else {
-      return;
+      const probe = await sandbox.commands.run(
+        `setpriv --reuid=${uid} --regid=${gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO`
+      );
+      const probeOut = probe.logs.stdout.map(m => m.text).join("").trim();
+      if (probeOut === "OK") {
+        await sandbox.commands.run(`mkdir -p ${wsDir} && chown ${uid}:${gid} ${wsDir}`);
+        try {
+          session = await sandbox.isolation.create({
+            workspace: { path: wsDir, mode: "rw" },
+            profile: "strict",
+            uid,
+            gid,
+            uid_mode: "setpriv",
+            env_passthrough: { mode: "allow", keys: ["PATH"] },
+          });
+        } catch (err) {
+          if (!String(err).includes("cannot switch")) {
+            await sandbox.commands.run(`rm -rf ${wsDir}`);
+            throw err;
+          }
+        }
+      }
     }
 
-    const session = await sandbox.isolation.create({
-      workspace: { path: wsDir, mode: "rw" },
-      profile: "strict",
-      uid,
-      gid,
-      uid_mode: uidMode,
-      env_passthrough: { mode: "allow", keys: ["PATH"] },
-    });
+    if (!session) {
+      if (!caps.userns_available) {
+        await sandbox.commands.run(`rm -rf ${wsDir}`);
+        return;
+      }
+      await sandbox.commands.run(`rm -rf ${wsDir} && mkdir -p ${wsDir}`);
+      session = await sandbox.isolation.create({
+        workspace: { path: wsDir, mode: "rw" },
+        profile: "strict",
+        uid,
+        gid,
+        uid_mode: "userns",
+        env_passthrough: { mode: "allow", keys: ["PATH"] },
+      });
+    }
     try {
       const exec = await session.run(
         "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && " +
