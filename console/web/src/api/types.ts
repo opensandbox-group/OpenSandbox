@@ -451,3 +451,85 @@ export interface SandboxMonitorResponse {
   warnings?: string[];
 }
 
+export interface SandboxImageCatalogItem {
+  id: string;
+  displayName: string;
+  imageUri: string;
+  scenarios: string[];
+  systemPackages: string[];
+  runtimePackages: string[];
+  maintainer: string;
+  createdBy?: string;
+  updatedBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SandboxImageCatalogResponse {
+  items: SandboxImageCatalogItem[];
+  persisted?: boolean;
+  source?: string;
+}
+
+export interface SandboxImageCatalogInput {
+  displayName: string;
+  imageUri: string;
+  scenarios: string[];
+  systemPackages: string[];
+  runtimePackages: string[];
+  maintainer?: string;
+}
+
+export interface PreheatNodeStatus {
+  nodeName: string;
+  podName: string;
+  state: 'pulling' | 'succeeded' | 'failed';
+  message: string;
+}
+
+export interface PreheatNodeTaint {
+  key: string;
+  value?: string;
+  effect?: string;
+}
+
+export interface PreheatNode {
+  name: string;
+  taints?: PreheatNodeTaint[];
+}
+
+export interface PreheatNodesResponse {
+  tenant: string;
+  namespace: string;
+  nodes: PreheatNode[];
+}
+
+export interface PreheatHistoryItem {
+  id: string;
+  preheatId: string;
+  imageId: string;
+  imageUri: string;
+  tenant: string;
+  namespace: string;
+  nodeName: string;
+  podName: string;
+  state: 'pulling' | 'succeeded' | 'failed';
+  message: string;
+  createdBy?: string;
+  createdAt?: string;
+  finishedAt?: string;
+}
+
+export interface PreheatHistoryResponse {
+  persisted: boolean;
+  items: PreheatHistoryItem[];
+}
+
+export interface PreheatStatusResponse {
+  preheatId: string;
+  tenant: string;
+  namespace: string;
+  imageUri?: string;
+  nodes: PreheatNodeStatus[];
+}
+

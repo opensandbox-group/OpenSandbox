@@ -39,6 +39,7 @@ import './AppLayout.css';
 const { Header, Sider, Content } = Layout;
 
 const PLATFORM_SUBMENU_KEY = 'platform';
+const IMAGE_SUBMENU_KEY = 'image';
 const SANDBOX_SUBMENU_KEY = 'sandbox';
 
 function SiderLogo() {
@@ -90,10 +91,19 @@ export function AppLayout() {
           { key: '/history/label-stats', label: t('nav.labelStats') },
         ],
       },
-      ...(mirrorAccelEnabled()
-        ? [{ key: '/history/mirror-accel', icon: <PictureOutlined />, label: t('nav.mirrorAccel') }]
-        : []),
-      { key: '/snapshots', icon: <PictureOutlined />, label: t('nav.snapshots') },
+      {
+        key: IMAGE_SUBMENU_KEY,
+        icon: <PictureOutlined />,
+        label: t('nav.imageMenu'),
+        children: [
+          { key: '/images/list', label: t('nav.imageCatalog') },
+          { key: '/snapshots', label: t('nav.snapshotHistory') },
+          { key: '/history/images', label: t('nav.imageRunStats') },
+          ...(mirrorAccelEnabled()
+            ? [{ key: '/history/mirror-accel', label: t('nav.mirrorAccel') }]
+            : []),
+        ],
+      },
       {
         key: '/history/usage',
         icon: <PieChartOutlined />,
@@ -145,7 +155,11 @@ export function AppLayout() {
   }, [location.pathname, isAdmin, sandboxListKey]);
 
   /** 「平台」「沙箱镜像管理」分组默认展开 */
-  const [openKeys, setOpenKeys] = useState<string[]>([SANDBOX_SUBMENU_KEY, PLATFORM_SUBMENU_KEY]);
+  const [openKeys, setOpenKeys] = useState<string[]>([
+    SANDBOX_SUBMENU_KEY,
+    PLATFORM_SUBMENU_KEY,
+    IMAGE_SUBMENU_KEY,
+  ]);
 
   const brandSubtitle = isAdmin ? t('nav.admin') : user?.tenant ?? 'Tenant';
   const params = useParams();
@@ -175,7 +189,7 @@ export function AppLayout() {
           onOpenChange={setOpenKeys}
           items={items}
           onClick={({ key }) => {
-            if (key === PLATFORM_SUBMENU_KEY || key === SANDBOX_SUBMENU_KEY) {
+            if (key === PLATFORM_SUBMENU_KEY || key === IMAGE_SUBMENU_KEY || key === SANDBOX_SUBMENU_KEY) {
               return;
             }
             navigate(key);

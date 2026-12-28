@@ -28,6 +28,7 @@ from app.history import tasks as history_tasks
 from app.history.sanitize import sanitize_create_request_for_history
 from app.routes.proxy_utils import passthrough_json
 from app.routes.session_keys import tenant_api_key, tenant_namespace_for_session
+from app.snapshot_records import remember_created_snapshot, split_snapshot_create_body
 
 router = APIRouter(prefix="/sandboxes", tags=["sandboxes"])
 
@@ -175,14 +176,25 @@ async def create_snapshot(
     payload: dict = Depends(get_session_payload),
 ) -> Any:
     require_tenant_session(payload)
+    upstream_body, description = split_snapshot_create_body(body)
     client = LifecycleClient(get_settings())
     resp = await client.request(
         tenant_api_key(payload),
         "POST",
         f"/sandboxes/{sandbox_id}/snapshots",
-        json_body=body or {},
+        json_body=upstream_body,
     )
-    return await passthrough_json(resp)
+    data = await passthrough_json(resp)
+    if isinstance(data, dict):
+        ns = tenant_namespace_for_session(payload)
+        return remember_created_snapshot(
+            data,
+            tenant_name=str(payload.get("tenant") or ""),
+            namespace=ns,
+            sandbox_id=sandbox_id,
+            description=description,
+        )
+    return data
 
 
 @router.get("/{sandbox_id}/logs/archive")

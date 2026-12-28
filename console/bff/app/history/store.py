@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -247,9 +248,284 @@ def _ensure_schema(pool: ConnectionPool) -> None:
                 ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS console_sandbox_image_catalog (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                image_uri TEXT NOT NULL,
+                scenarios JSONB NOT NULL DEFAULT '[]'::jsonb,
+                system_packages JSONB NOT NULL DEFAULT '[]'::jsonb,
+                runtime_packages JSONB NOT NULL DEFAULT '[]'::jsonb,
+                maintainer TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_console_sandbox_image_catalog_uri
+                ON console_sandbox_image_catalog (image_uri)
+            """
+        )
+        conn.execute(
+            """
+            ALTER TABLE console_sandbox_image_catalog
+            ADD COLUMN IF NOT EXISTS listed BOOLEAN NOT NULL DEFAULT TRUE
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS console_image_preheat (
+                id TEXT PRIMARY KEY,
+                preheat_id TEXT NOT NULL,
+                image_id TEXT NOT NULL,
+                image_uri TEXT NOT NULL,
+                tenant_name TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                node_name TEXT NOT NULL,
+                pod_name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                message TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                finished_at TIMESTAMPTZ
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_console_image_preheat_image
+                ON console_image_preheat (image_id, created_at DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS console_sandbox_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                tenant_name TEXT NOT NULL,
+                namespace TEXT NOT NULL,
+                sandbox_id TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                image_uri TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_console_sandbox_snapshots_sandbox
+                ON console_sandbox_snapshots (tenant_name, sandbox_id, created_at DESC)
+            """
+        )
+
 
 def history_pool_available() -> bool:
     return _pool is not None
+
+
+@contextmanager
+def history_connection():
+    if _pool is None:
+        raise RuntimeError("sandbox history database is not initialized")
+    with _pool.connection() as conn:
+        yield conn
+
+
+def _image_catalog_api(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "displayName": row["display_name"],
+        "imageUri": row["image_uri"],
+        "scenarios": _json_list(row.get("scenarios")),
+        "systemPackages": _json_list(row.get("system_packages")),
+        "runtimePackages": _json_list(row.get("runtime_packages")),
+        "maintainer": row.get("maintainer") or "",
+        "createdBy": row.get("created_by") or "",
+        "updatedBy": row.get("updated_by") or "",
+        "createdAt": _iso_timestamp(row.get("created_at")),
+        "updatedAt": _iso_timestamp(row.get("updated_at")),
+        "listed": row.get("listed", True) is not False,
+    }
+
+
+def _preheat_api(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "preheatId": row["preheat_id"],
+        "imageId": row["image_id"],
+        "imageUri": row["image_uri"],
+        "tenant": row["tenant_name"],
+        "namespace": row["namespace"],
+        "nodeName": row["node_name"],
+        "podName": row["pod_name"],
+        "state": row["state"],
+        "message": row.get("message") or "",
+        "createdBy": row.get("created_by") or "",
+        "createdAt": _iso_timestamp(row.get("created_at")),
+        "finishedAt": _iso_timestamp(row.get("finished_at")),
+    }
+
+
+def insert_image_preheats(rows: list[dict[str, Any]]) -> None:
+    if _pool is None:
+        raise RuntimeError("History pool not initialized")
+    with _pool.connection() as conn:
+        for row in rows:
+            conn.execute(
+                """
+                INSERT INTO console_image_preheat (
+                    id, preheat_id, image_id, image_uri, tenant_name, namespace,
+                    node_name, pod_name, state, message, created_by
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    row["id"],
+                    row["preheatId"],
+                    row["imageId"],
+                    row["imageUri"],
+                    row["tenant"],
+                    row["namespace"],
+                    row["nodeName"],
+                    row["podName"],
+                    row["state"],
+                    row.get("message") or "",
+                    row.get("createdBy") or "",
+                ),
+            )
+
+
+def list_image_preheats(image_id: str, tenant: str | None) -> list[dict[str, Any]]:
+    if _pool is None:
+        return []
+    with _pool.connection() as conn:
+        if tenant:
+            rows = conn.execute(
+                """
+                SELECT * FROM console_image_preheat
+                WHERE image_id = %s AND tenant_name = %s
+                ORDER BY created_at DESC, node_name ASC
+                """,
+                (image_id, tenant),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM console_image_preheat
+                WHERE image_id = %s
+                ORDER BY created_at DESC, node_name ASC
+                """,
+                (image_id,),
+            ).fetchall()
+    return [_preheat_api(row) for row in rows]
+
+
+def mark_image_preheat(row_id: str, state: str, message: str) -> bool:
+    if _pool is None:
+        raise RuntimeError("History pool not initialized")
+    with _pool.connection() as conn:
+        updated = conn.execute(
+            """
+            UPDATE console_image_preheat
+            SET state = %s,
+                message = %s,
+                finished_at = CASE WHEN %s = 'pulling' THEN NULL ELSE NOW() END
+            WHERE id = %s AND state = 'pulling'
+            """,
+            (state, message, state, row_id),
+        )
+        return updated.rowcount == 1
+
+
+def list_sandbox_images() -> list[dict[str, Any]]:
+    if _pool is None:
+        return []
+    with _pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM console_sandbox_image_catalog
+            ORDER BY updated_at DESC, display_name ASC
+            """
+        ).fetchall()
+    return [_image_catalog_api(row) for row in rows]
+
+
+def insert_sandbox_image(row: dict[str, Any]) -> dict[str, Any]:
+    if _pool is None:
+        raise RuntimeError("History pool not initialized")
+    with _pool.connection() as conn:
+        saved = conn.execute(
+            """
+            INSERT INTO console_sandbox_image_catalog (
+                id, display_name, image_uri, scenarios, system_packages, runtime_packages,
+                maintainer, created_by, updated_by, listed
+            )
+            VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                row["id"],
+                row["displayName"],
+                row["imageUri"],
+                json.dumps(row["scenarios"]),
+                json.dumps(row["systemPackages"]),
+                json.dumps(row["runtimePackages"]),
+                row["maintainer"],
+                row["createdBy"],
+                row["updatedBy"],
+                row.get("listed", True) is not False,
+            ),
+        ).fetchone()
+    return _image_catalog_api(saved)
+
+
+def update_sandbox_image(image_id: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    if _pool is None:
+        raise RuntimeError("History pool not initialized")
+    with _pool.connection() as conn:
+        saved = conn.execute(
+            """
+            UPDATE console_sandbox_image_catalog
+            SET display_name = %s,
+                image_uri = %s,
+                scenarios = %s::jsonb,
+                system_packages = %s::jsonb,
+                runtime_packages = %s::jsonb,
+                maintainer = %s,
+                updated_by = %s,
+                updated_at = NOW()
+            WHERE id = %s
+            RETURNING *
+            """,
+            (
+                row["displayName"],
+                row["imageUri"],
+                json.dumps(row["scenarios"]),
+                json.dumps(row["systemPackages"]),
+                json.dumps(row["runtimePackages"]),
+                row["maintainer"],
+                row["updatedBy"],
+                image_id,
+            ),
+        ).fetchone()
+    if saved is None:
+        return None
+    return _image_catalog_api(saved)
+
+
+def delete_sandbox_image(image_id: str) -> bool:
+    if _pool is None:
+        raise RuntimeError("History pool not initialized")
+    with _pool.connection() as conn:
+        deleted = conn.execute(
+            "DELETE FROM console_sandbox_image_catalog WHERE id = %s RETURNING id",
+            (image_id,),
+        ).fetchone()
+    return deleted is not None
 
 
 def load_platform_settings_from_db() -> dict[str, Any]:

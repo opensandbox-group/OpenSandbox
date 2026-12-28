@@ -84,6 +84,12 @@ class Settings(BaseSettings):
     bff_grafana_auth_proxy_enabled: bool = False
     bff_grafana_auth_proxy_user_header: str = "X-WEBAUTH-USER"
     bff_grafana_embed_expand_rows: bool = True
+    # Optional JSON file for the sandbox image catalog when history DB is disabled
+    bff_image_catalog_path: str = ""
+    # Repository without a tag. Snapshot images are recorded as <registry>:<namespace>-<sandbox id>.
+    bff_snapshot_image_registry: str = ""
+    # Pause container image used by node image preheat pods (override in air-gapped clusters).
+    bff_preheat_pause_image: str = "registry.k8s.io/pause:3.9"
 
     @property
     def cors_origins_list(self) -> list[str]:
