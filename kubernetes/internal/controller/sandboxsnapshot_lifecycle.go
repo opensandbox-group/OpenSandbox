@@ -793,22 +793,9 @@ func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapsh
 			return nil, fmt.Errorf("resolve QEMU recovery contract: %w", err)
 		}
 	}
-	job, err := r.buildUnpauseJob(snapshot, workloadContract)
+	job, err := r.buildUnpauseJob(snapshot, sourcePodUID, workloadContract)
 	if err != nil {
 		return nil, err
-	}
-	// Propagate the source Pod UID from the commit job so image-committer can
-	// do secure container matching on unpause, consistent with the commit path.
-	if sourcePodUID != "" {
-		for i := range job.Spec.Template.Spec.Containers {
-			if job.Spec.Template.Spec.Containers[i].Name == commitJobContainerName {
-				job.Spec.Template.Spec.Containers[i].Env = append(
-					job.Spec.Template.Spec.Containers[i].Env,
-					corev1.EnvVar{Name: "SOURCE_POD_UID", Value: sourcePodUID},
-				)
-				break
-			}
-		}
 	}
 	if err := r.Create(ctx, job); err != nil {
 		if r.APIReader != nil && isRetryableUnpauseJobError(err) {
@@ -821,7 +808,7 @@ func (r *SandboxSnapshotReconciler) ensureUnpauseJob(ctx context.Context, snapsh
 	return job, nil
 }
 
-func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.SandboxSnapshot, contracts ...snapshotcontract.WorkloadContract) (*batchv1.Job, error) {
+func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.SandboxSnapshot, sourcePodUID string, contracts ...snapshotcontract.WorkloadContract) (*batchv1.Job, error) {
 	var containerNames []string
 	for _, cs := range snapshot.Status.Containers {
 		containerNames = append(containerNames, cs.ContainerName)
@@ -846,6 +833,14 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 			contract.QEMU.ContainerName,
 			contract.QEMU.QMPSocketPath,
 		}, containerNames...)
+	}
+
+	fifoDirType := corev1.HostPathDirectoryOrCreate
+	env := []corev1.EnvVar{
+		{Name: "CONTAINERD_SOCKET", Value: ContainerdSocketPath},
+	}
+	if sourcePodUID != "" {
+		env = append(env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: sourcePodUID})
 	}
 
 	job := &batchv1.Job{
@@ -874,10 +869,9 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 							Args:            args,
 							VolumeMounts: []corev1.VolumeMount{
 								{Name: "containerd-sock", MountPath: containerdMountPath},
+								{Name: "containerd-fifo", MountPath: containerdFIFODir},
 							},
-							Env: []corev1.EnvVar{
-								{Name: "CONTAINERD_SOCKET", Value: ContainerdSocketPath},
-							},
+							Env:             env,
 							SecurityContext: commitJobSecurityContext(requiresHostPID),
 						},
 					},
@@ -888,6 +882,12 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 								HostPath: &corev1.HostPathVolumeSource{Path: containerdHostPath},
 							},
 						},
+						{
+							Name: "containerd-fifo",
+							VolumeSource: corev1.VolumeSource{
+								HostPath: &corev1.HostPathVolumeSource{Path: containerdFIFODir, Type: &fifoDirType},
+							},
+						},
 					},
 					NodeName: snapshot.Status.SourceNodeName,
 				},
@@ -895,6 +895,9 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 		},
 	}
 
+	if err := r.applyImageCommitterPodTemplate(&job.Spec.Template); err != nil {
+		return nil, err
+	}
 	if err := ctrl.SetControllerReference(snapshot, job, r.Scheme); err != nil {
 		return nil, fmt.Errorf("failed to set controller reference: %w", err)
 	}

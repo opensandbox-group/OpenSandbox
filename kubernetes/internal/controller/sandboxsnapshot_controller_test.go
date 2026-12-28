@@ -1584,3 +1584,135 @@ func TestSandboxSnapshotHandlePending_RetriesFilterFailureStatusUpdateError(t *t
 	require.NoError(t, err)
 	requireSnapshotFilterFailure(t, r, snapshot, "primary workload")
 }
+
+func TestBuildUnpauseJob_AppliesImageCommitterPodTemplateAndFIFOMount(t *testing.T) {
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot",
+			Namespace: "default",
+		},
+		Spec: sandboxv1alpha1.SandboxSnapshotSpec{
+			SandboxName: "test-sandbox",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			SourcePodName:  "test-pod",
+			SourceNodeName: "node-1",
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "main", ImageURI: "registry.example.com/test:tag"},
+			},
+		},
+	}
+
+	r := newTestSnapshotReconciler(snapshot)
+	r.ImageCommitterPodTemplate = &corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels:      map[string]string{"identity.example/use": "true"},
+			Annotations: map[string]string{"example.com/template": "enabled"},
+		},
+		Spec: corev1.PodSpec{
+			ServiceAccountName: "snapshot-committer",
+			NodeName:           "must-be-overridden",
+			RestartPolicy:      corev1.RestartPolicyAlways,
+			HostPID:            true,
+			Tolerations:        []corev1.Toleration{{Key: "sandbox-node", Operator: corev1.TolerationOpExists}},
+			Containers: []corev1.Container{
+				{
+					Name:    commitJobContainerName,
+					Image:   "must-be-overridden",
+					Command: []string{"must-be-overridden"},
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("250m")},
+					},
+					Env: []corev1.EnvVar{
+						{Name: "CONTAINERD_NAMESPACE", Value: "custom-ns"},
+						{Name: "CONTAINERD_SOCKET", Value: "/wrong.sock"},
+						{Name: "SOURCE_POD_UID", Value: "must-be-overridden"},
+					},
+				},
+				{Name: "audit-sidecar", Image: "example.com/audit:latest"},
+			},
+		},
+	}
+
+	job, err := r.buildUnpauseJob(snapshot, "source-pod-uid")
+	require.NoError(t, err)
+	require.Len(t, job.Spec.Template.Spec.Containers, 2)
+
+	container := job.Spec.Template.Spec.Containers[0]
+	assert.Equal(t, []string{"/usr/local/bin/image-committer"}, container.Command)
+	assert.Equal(t, []string{"unpause", "test-pod", "default", "main"}, container.Args)
+	assert.Equal(t, r.imageCommitterImage(), container.Image)
+	assert.Contains(t, container.Env, corev1.EnvVar{Name: "CONTAINERD_NAMESPACE", Value: "custom-ns"})
+	assert.Contains(t, container.Env, corev1.EnvVar{Name: "CONTAINERD_SOCKET", Value: ContainerdSocketPath})
+	assert.Contains(t, container.Env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "source-pod-uid"})
+	assert.NotContains(t, container.Env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "must-be-overridden"})
+	assert.Equal(t, resource.MustParse("250m"), container.Resources.Requests[corev1.ResourceCPU])
+	assert.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "containerd-fifo", MountPath: containerdFIFODir})
+	assert.Equal(t, "snapshot-committer", job.Spec.Template.Spec.ServiceAccountName)
+	assert.Equal(t, "node-1", job.Spec.Template.Spec.NodeName)
+	assert.Equal(t, corev1.RestartPolicyNever, job.Spec.Template.Spec.RestartPolicy)
+	assert.False(t, job.Spec.Template.Spec.HostPID)
+	assert.Equal(t, map[string]string{"identity.example/use": "true"}, job.Spec.Template.Labels)
+	assert.Equal(t, map[string]string{"example.com/template": "enabled"}, job.Spec.Template.Annotations)
+	assert.Contains(t, job.Spec.Template.Spec.Tolerations, corev1.Toleration{Key: "sandbox-node", Operator: corev1.TolerationOpExists})
+	assert.Equal(t, "audit-sidecar", job.Spec.Template.Spec.Containers[1].Name)
+
+	var fifoVolume *corev1.Volume
+	for i := range job.Spec.Template.Spec.Volumes {
+		if job.Spec.Template.Spec.Volumes[i].Name == "containerd-fifo" {
+			fifoVolume = &job.Spec.Template.Spec.Volumes[i]
+			break
+		}
+	}
+	require.NotNil(t, fifoVolume)
+	require.NotNil(t, fifoVolume.HostPath)
+	assert.Equal(t, containerdFIFODir, fifoVolume.HostPath.Path)
+	require.NotNil(t, fifoVolume.HostPath.Type)
+	assert.Equal(t, corev1.HostPathDirectoryOrCreate, *fifoVolume.HostPath.Type)
+}
+
+func TestBuildUnpauseJob_QEMURecoveryAppliesTemplateAndPreservesHostPID(t *testing.T) {
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-qemu",
+			Namespace: "default",
+		},
+		Spec: sandboxv1alpha1.SandboxSnapshotSpec{
+			SandboxName: "test-sandbox",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			Format:         sandboxv1alpha1.SandboxSnapshotFormatQEMUV1,
+			SourcePodName:  "test-pod",
+			SourceNodeName: "node-qemu",
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "vm", ImageURI: "registry.example.com/test:tag"},
+			},
+		},
+	}
+
+	r := newTestSnapshotReconciler(snapshot)
+	r.ImageCommitterPodTemplate = &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			HostPID:     false,
+			Tolerations: []corev1.Toleration{{Key: "qemu-node", Operator: corev1.TolerationOpExists}},
+		},
+	}
+
+	contract := snapshotcontract.WorkloadContract{
+		Provider: snapshotcontract.ProviderQEMU,
+		QEMU: &snapshotcontract.QEMUContract{
+			ContainerName: "vm",
+			QMPSocketPath: "/run/qemu/qmp.sock",
+		},
+	}
+	job, err := r.buildUnpauseJob(snapshot, "qemu-pod-uid", contract)
+	require.NoError(t, err)
+
+	container := job.Spec.Template.Spec.Containers[0]
+	assert.True(t, job.Spec.Template.Spec.HostPID)
+	assert.Contains(t, job.Spec.Template.Spec.Tolerations, corev1.Toleration{Key: "qemu-node", Operator: corev1.TolerationOpExists})
+	assert.Equal(t, []string{"recover-qemu", "test-pod", "default", "vm", "/run/qemu/qmp.sock", "vm"}, container.Args)
+	assert.Contains(t, container.Env, corev1.EnvVar{Name: "SOURCE_POD_UID", Value: "qemu-pod-uid"})
+	assert.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "containerd-sock", MountPath: filepath.Dir(ContainerdSocketPath)})
+	assert.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "containerd-fifo", MountPath: containerdFIFODir})
+}

@@ -87,7 +87,7 @@ type SandboxSnapshotReconciler struct {
 	// Required when imageCommitterImage lives in a private registry.
 	ImageCommitterPullSecret string
 
-	// ImageCommitterPodTemplate overlays operator-controlled commit Job Pod settings.
+	// ImageCommitterPodTemplate overlays operator-controlled commit and recovery unpause Job Pod settings.
 	ImageCommitterPodTemplate *corev1.PodTemplateSpec
 
 	// SnapshotRegistryInsecure controls whether image-committer uses insecure registry mode.
