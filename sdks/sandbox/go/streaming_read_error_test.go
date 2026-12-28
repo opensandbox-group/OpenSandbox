@@ -150,6 +150,39 @@ func TestRunCommandForegroundExitBeforeEOF(t *testing.T) {
 	}
 }
 
+func TestRunCommandForegroundTrailingOutput(t *testing.T) {
+	const legacy = `{"type":"execution_complete"}`
+	const success = `{"type":"execution_complete","exit_code":0}`
+	const failure = `{"type":"error","error":{"exit_code":7}}`
+	const tail = `{"type":"stdout","text":"tail"}`
+
+	for _, tc := range []struct {
+		name     string
+		terminal string
+		want     []string
+	}{
+		{"legacy", legacy, []string{legacy, tail}},
+		{"success", success, []string{success}},
+		{"failure", failure, []string{failure}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Leave the last frame pending until clean EOF.
+			body := &sseLineEndingBody{Reader: strings.NewReader("data: " + tc.terminal + "\n\ndata: " + tail)}
+			client := NewExecdClient("http://unused.invalid", "", WithHTTPClient(&http.Client{
+				Transport: sseLineEndingTransport{body: body},
+			}))
+			var got []string
+			err := client.RunCommand(context.Background(), RunCommandRequest{Command: "test"}, func(event StreamEvent) error {
+				got = append(got, event.Data)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			require.True(t, body.closed, "response body was not closed")
+		})
+	}
+}
+
 func TestRunCommandTruncatedHTTPBodyPreservesReadError(t *testing.T) {
 	const rawStdout = `{"type":"stdout","text":"kept"}`
 	const rawComplete = `{"type":"execution_complete","exit_code":0}`

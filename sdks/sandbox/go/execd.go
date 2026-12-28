@@ -17,6 +17,7 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -143,22 +144,24 @@ func (e *ExecdClient) DeleteSession(ctx context.Context, sessionID string) error
 	return e.client.doRequest(ctx, http.MethodDelete, path, nil, nil)
 }
 
+var errCommandStreamComplete = errors.New("opensandbox: command stream complete")
+
 // RunCommand executes a shell command and streams output events via SSE.
-// Foreground commands return after delivering an explicit exit status.
+// For foreground commands, the handler receives the terminal event carrying
+// the exit status, but no subsequent frames. Without an explicit exit status,
+// RunCommand keeps reading through EOF to preserve output from older servers.
 // Background commands return on the startup acknowledgement.
 func (e *ExecdClient) RunCommand(ctx context.Context, req RunCommandRequest, handler EventHandler) error {
-	// Returning a private sentinel closes the response without masking callback errors.
-	complete := fmt.Errorf("command stream complete")
 	err := e.client.doStreamRequest(ctx, http.MethodPost, "/command", req, func(event StreamEvent) error {
 		if err := handler(event); err != nil {
 			return err
 		}
 		if commandStreamComplete(event, req.Background) {
-			return complete
+			return errCommandStreamComplete
 		}
 		return nil
 	})
-	if err == complete {
+	if errors.Is(err, errCommandStreamComplete) {
 		return nil
 	}
 	return err
@@ -173,7 +176,6 @@ func commandStreamComplete(event StreamEvent, background bool) bool {
 		return json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete"
 	}
 
-	// Older servers can send trailing output after a terminal event without an exit code.
 	if event.Event != "" && event.Event != "execution_complete" && event.Event != "error" {
 		return false
 	}
@@ -188,6 +190,8 @@ func commandStreamComplete(event StreamEvent, background bool) bool {
 	case "execution_complete":
 		return payload.ExitCode != nil
 	case "error":
+		// execd reports a nonzero exit as a terminal error event. No
+		// execution_complete follows when error.exit_code is present.
 		return payload.Error != nil && payload.Error.ExitCode != nil
 	default:
 		return false
