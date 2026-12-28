@@ -86,6 +86,27 @@ public class ModelsTests
         Assert.Contains("\"context\":", json);
         Assert.Contains("\"id\":\"ctx-789\"", json);
         Assert.Contains("\"language\":\"python\"", json);
+        Assert.DoesNotContain("cancel_on_disconnect", json);
+    }
+
+    [Fact]
+    public void RunCodeRequest_OmitsDefaultCancelOnDisconnectAndSerializesOptIn()
+    {
+        var omitted = JsonSerializer.Serialize(new RunCodeRequest
+        {
+            Code = "print(1)",
+            Context = new CodeContext { Language = SupportedLanguage.Python },
+            CancelOnDisconnect = false
+        });
+        Assert.DoesNotContain("cancel_on_disconnect", omitted);
+
+        var optedIn = JsonSerializer.Serialize(new RunCodeRequest
+        {
+            Code = "print(1)",
+            Context = new CodeContext { Language = SupportedLanguage.Python },
+            CancelOnDisconnect = true
+        });
+        Assert.Contains("\"cancel_on_disconnect\":true", optedIn);
     }
 
     [Fact]

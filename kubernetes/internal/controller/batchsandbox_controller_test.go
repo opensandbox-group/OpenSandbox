@@ -20,6 +20,7 @@ import (
 	gerrors "errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"testing"
@@ -46,12 +47,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
 	mock_scheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler/mock"
+	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
@@ -781,10 +784,17 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 	}
 	otherNamespace := allocated.DeepCopy()
 	otherNamespace.Namespace = "other-namespace"
+	longPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
+		Name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		UID:  "1f09e86e-a4f1-4575-a78b-5596226a1365",
+	}}
+	longAllocated := allocated.DeepCopy()
+	longAllocated.Name = "long-allocated"
+	longAllocated.Spec.PoolRef = longPool.Name
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(testscheme).
 		WithIndex(&sandboxv1alpha1.BatchSandbox{}, allocatedPoolPodIndex, allocatedPoolPodKeys).
-		WithObjects(allocated, released, other, otherNamespace).
+		WithObjects(allocated, released, other, otherNamespace, longAllocated).
 		Build()
 	reconciler := &BatchSandboxReconciler{Client: fakeClient}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -822,6 +832,14 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 	delete(allocated.Annotations, annoAllocReleaseKey)
 	require.NoError(t, fakeClient.Update(ctx, allocated))
 	checkRequests(allocated, other)
+
+	pod.Labels[labelPoolName] = "uid_" + string(longPool.UID)
+	checkRequests()
+	owner := metav1.NewControllerRef(longPool, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool"))
+	pod.OwnerReferences = []metav1.OwnerReference{*owner}
+	checkRequests(longAllocated)
+	pod.OwnerReferences[0].UID = "different-pool"
+	checkRequests()
 }
 
 func TestBatchSandboxPodName(t *testing.T) {
@@ -836,6 +854,85 @@ func TestBatchSandboxPodName(t *testing.T) {
 
 	bs.UID = "uid-2"
 	require.NotEqual(t, first, batchSandboxPodName(bs, 0))
+}
+
+// TestScaleBatchSandboxAppliesShardPatchAgainstAPIServer creates the patched
+// Pods on a real API server, which rejects a Pod that still carries what the
+// patch removed, such as a volume with two sources.
+func TestScaleBatchSandboxAppliesShardPatchAgainstAPIServer(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+
+	apiClient, err := client.New(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	ctx := context.Background()
+	r := &BatchSandboxReconciler{Client: apiClient, Scheme: testscheme, Recorder: record.NewFakeRecorder(10)}
+
+	scale := func(t *testing.T, name string, template corev1.PodTemplateSpec, patch string) *corev1.Pod {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: sandboxv1alpha1.BatchSandboxSpec{
+				Replicas:     ptr.To(int32(1)),
+				Template:     &template,
+				ShardPatches: []runtime.RawExtension{{Raw: []byte(patch)}},
+			},
+		}
+		require.NoError(t, apiClient.Create(ctx, bs))
+		t.Cleanup(func() {
+			batchSandboxScaleExpectations.DeleteExpectations(controllerutils.GetControllerKey(bs))
+		})
+		require.NoError(t, r.scaleBatchSandbox(ctx, bs, bs.Spec.Template, nil))
+
+		pod := &corev1.Pod{}
+		require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-0"}, pod))
+		return pod
+	}
+
+	t.Run("what the patch removes is gone from the Pod", func(t *testing.T) {
+		template := corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"tier": "gold", "app": "sandbox"}},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "sidecar", Image: "sidecar:1", Command: []string{"/sidecar"}, Env: []corev1.EnvVar{{Name: "TOKEN", Value: "sidecar-only"}}},
+					{Name: "main", Image: "main:1"},
+				},
+				Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+			},
+		}
+		pod := scale(t, "shard-patch-removal", template, `{
+			"metadata": {"labels": {"tier": null}},
+			"spec": {
+				"containers": [{"name": "sidecar", "$patch": "delete"}],
+				"volumes": [{"name": "data", "emptyDir": null, "hostPath": {"path": "/mnt/data"}}]
+			}
+		}`)
+
+		require.Len(t, pod.Spec.Containers, 1)
+		require.Equal(t, "main", pod.Spec.Containers[0].Name)
+		require.Empty(t, pod.Spec.Containers[0].Command)
+		require.Empty(t, pod.Spec.Containers[0].Env)
+		require.Nil(t, pod.Spec.Volumes[0].EmptyDir)
+		require.Equal(t, "/mnt/data", pod.Spec.Volumes[0].HostPath.Path)
+		require.NotContains(t, pod.Labels, "tier")
+		require.Equal(t, "sandbox", pod.Labels["app"])
+	})
+
+	t.Run("a template without labels still gets the controller labels", func(t *testing.T) {
+		template := corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "main:1"}}},
+		}
+		pod := scale(t, "shard-patch-unlabeled", template, `{"spec": {"containers": [{"name": "main", "command": ["/shard"]}]}}`)
+
+		require.Equal(t, []string{"/shard"}, pod.Spec.Containers[0].Command)
+		require.Equal(t, "0", pod.Labels[labelBatchSandboxPodIndexKey])
+		require.Equal(t, "shard-patch-unlabeled", pod.Labels[labelBatchSandboxNameKey])
+	})
 }
 
 func Test_parseIndex(t *testing.T) {

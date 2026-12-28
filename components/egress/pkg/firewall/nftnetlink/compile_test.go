@@ -17,9 +17,9 @@ package nftnetlink
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -310,6 +310,52 @@ func TestCompileFallsBackForUnsupportedStatements(t *testing.T) {
 	}
 }
 
+const classicDNSLeaseScript = `
+add element inet opensandbox dyn_allow_v4 { 192.0.2.1 }
+delete element inet opensandbox dyn_allow_v4 { 192.0.2.1 }
+add element inet opensandbox dyn_allow_v4 { 192.0.2.1 timeout 90s }
+add element inet opensandbox dyn_allow_v6 { 2001:db8::1 }
+delete element inet opensandbox dyn_allow_v6 { 2001:db8::1 }
+add element inet opensandbox dyn_allow_v6 { 2001:db8::1 timeout 120s }
+`
+
+func TestCompileClassicDNSLeases(t *testing.T) {
+	batch, ok, err := CompileScript(classicDNSLeaseScript)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, []string{"opensandbox"}, batch.Tables)
+	require.Len(t, batch.Messages, 6)
+
+	for i, want := range []struct {
+		set  string
+		addr string
+		ttl  uint64
+	}{
+		{"dyn_allow_v4", "192.0.2.1", 90_000},
+		{"dyn_allow_v6", "2001:db8::1", 120_000},
+	} {
+		ops := []int{nftMsgNewSetElem, nftMsgDelSetElem, nftMsgNewSetElem}
+		for j, msg := range batch.Messages[i*len(ops) : (i+1)*len(ops)] {
+			assert.Equal(t, netlink.HeaderType(nfnlSubsysNftables<<8|ops[j]), msg.Header.Type)
+			attrs := decodeAttrs(t, msg.Data[4:])
+			assert.Equal(t, "opensandbox\x00", string(attrs[nftaSetElemListTable]))
+			assert.Equal(t, want.set+"\x00", string(attrs[nftaSetElemListSet]))
+			assert.NotContains(t, attrs, uint16(nftaSetElemListSetID))
+			elems := decodeListElems(t, attrs[nftaSetElemListElements])
+			require.Len(t, elems, 1)
+			elem := decodeAttrs(t, elems[0])
+			assert.Equal(t, netip.MustParseAddr(want.addr).AsSlice(), decodeAttrs(t, elem[nftaSetElemKey])[nftaDataValue])
+			if j == len(ops)-1 {
+				timeout := elem[nftaSetElemTimeout]
+				require.Len(t, timeout, 8)
+				assert.Equal(t, want.ttl, binary.BigEndian.Uint64(timeout))
+			} else {
+				assert.NotContains(t, elem, uint16(nftaSetElemTimeout))
+			}
+		}
+	}
+}
+
 func TestExecuteBatchOnConnFramingAndErrors(t *testing.T) {
 	batch, ok, err := CompileScript(`
 flush set inet opensandbox_gateway_dns gateways_v4
@@ -509,22 +555,30 @@ func TestNewRunnerFallbackAndErrorPropagation(t *testing.T) {
 		assert.Equal(t, 1, cliCalls)
 	})
 
-	t.Run("kernel error propagates without CLI fallback", func(t *testing.T) {
-		cliCalls := 0
-		kernelErr := errors.Join(syscall.ENOENT, errors.New("missing table"))
-		r := newRunnerWithExec(
-			func(_ context.Context, _ string) ([]byte, error) {
-				cliCalls++
-				return nil, nil
-			},
-			func(_ context.Context, _ []netlink.Message, _ []string) error {
-				return kernelErr
-			},
-		)
-		_, err := r(context.Background(), validScript)
-		require.ErrorIs(t, err, syscall.ENOENT)
-		assert.Zero(t, cliCalls)
-	})
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"kernel rejection", syscall.ENOENT},
+		{"ACK timeout", os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name+" propagates without CLI fallback", func(t *testing.T) {
+			cliCalls := 0
+			r := newRunnerWithExec(
+				func(_ context.Context, _ string) ([]byte, error) {
+					cliCalls++
+					return nil, nil
+				},
+				func(_ context.Context, _ []netlink.Message, tables []string) error {
+					assert.Equal(t, []string{"opensandbox"}, tables)
+					return formatNetlinkErr("commit batch", tc.err, tables)
+				},
+			)
+			_, err := r(context.Background(), classicDNSLeaseScript)
+			require.ErrorIs(t, err, tc.err)
+			assert.Zero(t, cliCalls)
+		})
+	}
 
 	t.Run("NewRunner delegates unsupported script to CLI", func(t *testing.T) {
 		cliCalls := 0
@@ -632,4 +686,46 @@ add rule inet opensandbox-fast-sandbox subj_b drop
 	// Empty slice rejected.
 	_, ok = MergeBatches(nil)
 	assert.False(t, ok)
+}
+
+func TestCompileSidecarScopedEndpointTimedSetOps(t *testing.T) {
+	script := `
+add element inet opensandbox upstream_proxy_v4 { 10.9.8.7 }
+delete element inet opensandbox upstream_proxy_v4 { 10.9.8.7 }
+add element inet opensandbox upstream_proxy_v4 { 10.9.8.7 timeout 120s }
+add element inet opensandbox upstream_proxy_v6 { fd00::1 }
+delete element inet opensandbox upstream_proxy_v6 { fd00::1 }
+add element inet opensandbox upstream_proxy_v6 { fd00::1 timeout 120s }
+add element inet opensandbox telemetry_v4 { 10.8.7.6 timeout 90s }
+add element inet opensandbox telemetry_v6 { fd00::2 timeout 90s }
+add element inet opensandbox blocked_webhook_v4 { 10.7.6.5 timeout 60s }
+add element inet opensandbox blocked_webhook_v6 { fd00::3 timeout 60s }
+`
+	batch, ok, err := CompileScript(script)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, batch.Messages, 10)
+	assert.Equal(t, []string{"opensandbox"}, batch.Tables)
+
+	checkTimedElem := func(msg netlink.Message, wantSet string, wantIP []byte, wantTimeoutMs uint64) {
+		t.Helper()
+		assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgNewSetElem), msg.Header.Type)
+		attrs := decodeAttrs(t, msg.Data[4:])
+		assert.Equal(t, wantSet+"\x00", string(attrs[nftaSetElemListSet]))
+		elems := decodeListElems(t, attrs[nftaSetElemListElements])
+		require.Len(t, elems, 1)
+		elemAttrs := decodeAttrs(t, elems[0])
+		assert.Equal(t, wantIP, decodeAttrs(t, elemAttrs[nftaSetElemKey])[nftaDataValue])
+		assert.Equal(t, wantTimeoutMs, binary.BigEndian.Uint64(elemAttrs[nftaSetElemTimeout]))
+	}
+
+	checkTimedElem(batch.Messages[2], "upstream_proxy_v4", []byte{10, 9, 8, 7}, 120_000)
+	v6Proxy := netip.MustParseAddr("fd00::1").As16()
+	checkTimedElem(batch.Messages[5], "upstream_proxy_v6", v6Proxy[:], 120_000)
+	checkTimedElem(batch.Messages[6], "telemetry_v4", []byte{10, 8, 7, 6}, 90_000)
+	v6Tel := netip.MustParseAddr("fd00::2").As16()
+	checkTimedElem(batch.Messages[7], "telemetry_v6", v6Tel[:], 90_000)
+	checkTimedElem(batch.Messages[8], "blocked_webhook_v4", []byte{10, 7, 6, 5}, 60_000)
+	v6Hook := netip.MustParseAddr("fd00::3").As16()
+	checkTimedElem(batch.Messages[9], "blocked_webhook_v6", v6Hook[:], 60_000)
 }

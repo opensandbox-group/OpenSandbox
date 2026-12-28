@@ -223,6 +223,8 @@ var execution = await interpreter.Codes.RunAsync(
     });
 ```
 
+Set `CancelOnDisconnect = true` on `RunCodeOptions` to cancel a foreground execution when the HTTP/SSE client disconnects (default `false` keeps it running). Only foreground `/code` and `/command` executions honor the flag — `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
+
 ### Interrupt Execution
 
 Stop a running code execution:

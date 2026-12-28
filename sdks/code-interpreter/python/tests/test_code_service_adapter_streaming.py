@@ -183,6 +183,12 @@ def test_code_execution_converter_includes_context() -> None:
     assert d["code"] == "print(1)"
     assert d["context"]["id"] == "c1"
     assert d["context"]["language"] == "python"
+    assert "cancel_on_disconnect" not in d
+
+    opt_in = CodeExecutionConverter.to_api_run_code_request(
+        "print(1)", ctx, cancel_on_disconnect=True
+    )
+    assert opt_in["cancel_on_disconnect"] is True
 
 
 @pytest.mark.asyncio

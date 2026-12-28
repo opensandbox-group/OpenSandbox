@@ -386,7 +386,8 @@ func TestManagerQuiescence_AlreadyRunningWriter(t *testing.T) {
 		return r.run(ctx, script)
 	}
 	writeDone := make(chan error, 1)
-	go func() { writeDone <- m.AddResolvedDomain(context.Background(), "live.example.com", quiescenceIPs()) }()
+	freshIPs := []ResolvedIP{{Addr: netip.MustParseAddr("198.51.100.1"), TTL: time.Minute}}
+	go func() { writeDone <- m.AddResolvedDomain(context.Background(), "live.example.com", freshIPs) }()
 	<-entered
 	quiesceStarted, quiesceDone := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -412,13 +413,14 @@ func TestManagerQuiescence_AlreadyRunningWriter(t *testing.T) {
 
 func TestManagerQuiescence_FallbackAndLegacy(t *testing.T) {
 	missing := errors.New("delete table inet opensandbox: No such file or directory")
+	freshIPs := []ResolvedIP{{Addr: netip.MustParseAddr("198.51.100.2"), TTL: time.Minute}}
 	t.Run("fallback success", func(t *testing.T) {
 		m, r := seededQuiescenceManager(t, true)
 		r.failNext(missing, nil)
 		calls := r.calls()
 		require.NoError(t, m.ApplyStatic(context.Background(), quiescencePolicy(t)))
 		require.Equal(t, calls+2, r.calls())
-		require.NoError(t, m.AddResolvedDomain(context.Background(), "old.example.com", quiescenceIPs()))
+		require.NoError(t, m.AddResolvedDomain(context.Background(), "fresh.example.com", freshIPs))
 		require.Equal(t, calls+3, r.calls())
 	})
 	t.Run("fallback final failure", func(t *testing.T) {
@@ -441,7 +443,7 @@ func TestManagerQuiescence_FallbackAndLegacy(t *testing.T) {
 		require.ErrorIs(t, m.tracker.refreshActiveConnections(ctx, connections, m), errStaticStateUncertain)
 		require.Equal(t, calls, r.calls(), "no grant can reach nft with an unknown policy")
 		require.NoError(t, m.ApplyStatic(ctx, quiescencePolicy(t)))
-		require.NoError(t, m.AddResolvedDomain(ctx, "old.example.com", quiescenceIPs()))
+		require.NoError(t, m.AddResolvedDomain(ctx, "fresh.example.com", freshIPs))
 		require.NoError(t, m.AddUpstreamProxyIPs(ctx, quiescenceIPs()))
 		require.NoError(t, m.tracker.refreshActiveConnections(ctx, connections, m))
 		require.Equal(t, calls+4, r.calls())

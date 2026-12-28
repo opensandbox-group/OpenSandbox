@@ -36,8 +36,12 @@ function joinUrl(baseUrl: string, pathname: string): string {
 }
 
 /** Request body for POST /command (from generated spec; includes uid, gid, envs). */
-type ApiRunCommandRequest =
-  ExecdPaths["/command"]["post"]["requestBody"]["content"]["application/json"];
+type ApiRunCommandRequest = Omit<
+  ExecdPaths["/command"]["post"]["requestBody"]["content"]["application/json"],
+  "cancel_on_disconnect"
+> & {
+  cancel_on_disconnect?: boolean;
+};
 type ApiCommandStatusOk =
   ExecdPaths["/command/status/{id}"]["get"]["responses"][200]["content"]["application/json"];
 type ApiCreateSessionRequest =
@@ -71,6 +75,7 @@ function toRunCommandRequest(command: string | string[], opts?: RunCommandOpts):
     ...(typeof command === "string" ? { command } : { argv: command }),
     cwd: opts?.workingDirectory,
     background: !!opts?.background,
+    ...(opts?.cancelOnDisconnect ? { cancel_on_disconnect: true } : {}),
   };
   if (opts?.timeoutSeconds != null) {
     body.timeout = toTimeoutMilliseconds(opts.timeoutSeconds);
