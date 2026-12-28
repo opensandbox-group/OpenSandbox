@@ -163,17 +163,29 @@ func startBackgroundWithChild(t *testing.T, c *Controller, codeFmt string) (stri
 	return session, leaderPID, childPID
 }
 
-func runBlockedInErrorHook(t *testing.T, c *Controller, code string) (string, func(), <-chan error) {
+// Block init while the independent wait goroutine reaps the process. This
+// keeps the original PID visible until the test releases runCommand.
+func runBlockedInInitAfterReap(t *testing.T, c *Controller, code string) (string, func(), <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
-	sessionCh, inError, released := make(chan string, 1), make(chan struct{}), make(chan struct{})
-	req := &ExecuteCodeRequest{Code: code, Cwd: t.TempDir(), Timeout: 10 * time.Second, Hooks: testHooks(sessionCh, func(string) {}, func(*execute.ErrorOutput) { close(inError); <-released })}
+	sessionCh, released := make(chan string, 1), make(chan struct{})
+	release := sync.OnceFunc(func() { close(released) })
+	t.Cleanup(release)
+	req := &ExecuteCodeRequest{Code: code, Cwd: t.TempDir(), Timeout: 10 * time.Second}
+	req.SetDefaultHooks()
+	req.Hooks.OnExecuteInit = func(session string) {
+		sessionCh <- session
+		<-released
+	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.runCommand(ctx, req) }()
 	session := await(t, sessionCh)
-	await(t, inError)
-	return session, func() { close(released) }, runDone
+	snap := c.commandSnapshot(session)
+	require.NotNil(t, snap)
+	require.NotNil(t, snap.waitDone)
+	await(t, snap.waitDone)
+	return session, release, runDone
 }
 
 type stubManagedCommand struct {
@@ -197,9 +209,9 @@ func (s *stubManagedCommand) Cancel(fn func()) {
 
 func TestInterrupt_AfterReapBeforeMarkFinished_SkipsSignaling(t *testing.T) {
 	requireBash(t)
-	t.Run("blocked_in_OnExecuteError", func(t *testing.T) {
+	t.Run("blocked_in_OnExecuteInit", func(t *testing.T) {
 		c, rec := newHookedController(t, interruptGracePeriod)
-		session, release, runDone := runBlockedInErrorHook(t, c, "exit 7")
+		session, release, runDone := runBlockedInInitAfterReap(t, c, "exit 7")
 		snap := c.commandSnapshot(session)
 		require.NotNil(t, snap)
 		require.True(t, snap.running, "command should still appear running before markCommandFinished")
@@ -208,7 +220,7 @@ func TestInterrupt_AfterReapBeforeMarkFinished_SkipsSignaling(t *testing.T) {
 		select {
 		case <-snap.waitDone:
 		default:
-			t.Fatal("expected waitDone to be closed once OnExecuteError is entered")
+			t.Fatal("expected waitDone to be closed while OnExecuteInit is blocked")
 		}
 		require.NoError(t, c.Interrupt(session))
 		require.Empty(t, rec.snapshot(), "Interrupt must not signal an already-reaped PID/PGID")

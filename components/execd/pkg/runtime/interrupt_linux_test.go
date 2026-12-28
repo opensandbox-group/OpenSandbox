@@ -29,7 +29,7 @@ func TestInterrupt_InitMode(t *testing.T) {
 	startReaperForTest(t)
 	t.Run("after_reap_skips_signaling", func(t *testing.T) {
 		c, rec := newHookedController(t, interruptGracePeriod)
-		session, release, runDone := runBlockedInErrorHook(t, c, "exit 9")
+		session, release, runDone := runBlockedInInitAfterReap(t, c, "exit 9")
 		snap := c.commandSnapshot(session)
 		require.NotNil(t, snap)
 		require.True(t, snap.running)

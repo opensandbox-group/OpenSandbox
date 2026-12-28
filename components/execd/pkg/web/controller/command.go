@@ -128,8 +128,8 @@ func (c *CodeInterpretingController) RunCommand() {
 	waitForExecutionComplete(ctx, tracker.done)
 
 	if request.Background {
-		// Background completion acknowledges startup. Foreground completion
-		// already follows the last output write and flushes the terminal event.
+		// Background completion only acknowledges startup. Foreground output
+		// is already flushed, and egress updates are independent of stream lifetime.
 		time.Sleep(flag.ApiGracefulShutdownTimeout)
 	}
 }

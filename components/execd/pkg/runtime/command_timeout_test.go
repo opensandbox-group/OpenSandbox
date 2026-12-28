@@ -50,7 +50,14 @@ func TestCommandTimeoutClassification(t *testing.T) {
 			req.SetDefaultHooks()
 			req.Hooks.OnExecuteInit = func(id string) { session = id }
 			req.Hooks.OnExecuteStdout = func(s string) { output += s }
-			req.Hooks.OnExecuteError = func(e *execute.ErrorOutput) { got = e }
+			req.Hooks.OnExecuteError = func(e *execute.ErrorOutput) {
+				got = e
+				status, err := c.GetCommandStatus(session)
+				require.NoError(t, err)
+				require.False(t, status.Running, "status must be final when the error hook runs")
+				require.NotNil(t, status.FinishedAt)
+				require.Equal(t, e.ExitCode, status.ExitCode)
+			}
 			req.Hooks.OnExecuteComplete = func(time.Duration) { complete = true }
 			require.NoError(t, c.Execute(req))
 			require.NotNil(t, got)
