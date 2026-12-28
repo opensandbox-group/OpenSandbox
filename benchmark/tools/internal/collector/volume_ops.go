@@ -58,6 +58,15 @@ type VolumeStoreHealth struct {
 	Seeds            []string `json:"seeds,omitempty"`
 }
 
+// DeletedFastletInfo captures pre-delete identity and pool baseline for a force-deleted Fastlet Pod.
+type DeletedFastletInfo struct {
+	PodName         string
+	PoolName        string
+	NodeName        string
+	UID             string
+	ExistingPodUIDs map[string]struct{}
+}
+
 // VolumeOps provides driver-agnostic cluster and volume-store inspection/fault helpers
 // for the opt-in volume-benchmark and volume-fault suites. All store operations execute
 // inside an existing firecracker-runtime Pod (firecracker-agent container), which mounts
@@ -455,54 +464,100 @@ TZ=UTC touch -t %s %s`,
 	return nil
 }
 
-// ForceDeleteFastletPod immediately force-deletes (gracePeriodSeconds=0) the exact Fastlet Pod by name.
-func (v *VolumeOps) ForceDeleteFastletPod(ctx context.Context, podName string) error {
+// ForceDeleteFastletPod captures pool/UID baseline for podName and immediately force-deletes
+// (gracePeriodSeconds=0) that exact Fastlet Pod.
+func (v *VolumeOps) ForceDeleteFastletPod(ctx context.Context, podName string) (*DeletedFastletInfo, error) {
 	if v == nil || v.clients == nil || v.clients.Clientset == nil {
-		return fmt.Errorf("VolumeOps requires kubernetes clientset")
+		return nil, fmt.Errorf("VolumeOps requires kubernetes clientset")
 	}
 	podName = strings.TrimSpace(podName)
 	if podName == "" {
-		return fmt.Errorf("fastlet pod name must be non-empty")
+		return nil, fmt.Errorf("fastlet pod name must be non-empty")
+	}
+	pod, err := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).Get(ctx, podName, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get fastlet pod %s before force-delete: %w", podName, err)
+	}
+	info := &DeletedFastletInfo{
+		PodName:         pod.Name,
+		PoolName:        strings.TrimSpace(pod.Labels["fast-sandbox.io/pool"]),
+		NodeName:        pod.Spec.NodeName,
+		UID:             string(pod.UID),
+		ExistingPodUIDs: map[string]struct{}{string(pod.UID): {}},
+	}
+	selector := "fast-sandbox.io/pool"
+	if info.PoolName != "" {
+		selector = "fast-sandbox.io/pool=" + info.PoolName
+	}
+	if pods, lErr := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).List(ctx, metav1.ListOptions{
+		LabelSelector: selector,
+	}); lErr == nil {
+		for i := range pods.Items {
+			p := &pods.Items[i]
+			if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && isPodContainersReady(p) {
+				info.ExistingPodUIDs[string(p.UID)] = struct{}{}
+			}
+		}
 	}
 	zero := int64(0)
 	if err := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).Delete(ctx, podName, metav1.DeleteOptions{
 		GracePeriodSeconds: &zero,
 	}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("force-delete fastlet pod %s: %w", podName, err)
+		return nil, fmt.Errorf("force-delete fastlet pod %s: %w", podName, err)
 	}
-	return nil
+	return info, nil
 }
 
-// WaitPoolFastletsReady polls until at least minReady Fastlet Pods in ResourceNamespace are Ready.
-func (v *VolumeOps) WaitPoolFastletsReady(ctx context.Context, minReady int, timeout time.Duration) error {
+// WaitFastletReplacementReady polls the exact pool of the force-deleted Fastlet Pod until a brand-new
+// replacement Fastlet Pod (distinct UID and name from pre-delete pods) is Ready and the pool has
+// returned to at least its pre-delete Ready pod count.
+func (v *VolumeOps) WaitFastletReplacementReady(ctx context.Context, killed *DeletedFastletInfo, timeout time.Duration) error {
 	if v == nil || v.clients == nil || v.clients.Clientset == nil {
 		return fmt.Errorf("VolumeOps requires kubernetes clientset")
 	}
-	if timeout <= 0 {
-		timeout = 2 * time.Minute
+	if killed == nil || strings.TrimSpace(killed.PodName) == "" {
+		return fmt.Errorf("killed fastlet info is required")
 	}
+	if timeout <= 0 {
+		timeout = 3 * time.Minute
+	}
+	selector := "fast-sandbox.io/pool"
+	if killed.PoolName != "" {
+		selector = "fast-sandbox.io/pool=" + killed.PoolName
+	}
+	minReady := max(len(killed.ExistingPodUIDs), 2)
+
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	for {
 		pods, err := v.clients.Clientset.CoreV1().Pods(v.cfg.ResourceNamespace).List(waitCtx, metav1.ListOptions{
-			LabelSelector: "fast-sandbox.io/pool",
+			LabelSelector: selector,
 		})
 		if err == nil {
 			readyCount := 0
+			newReadyCount := 0
 			for i := range pods.Items {
 				p := &pods.Items[i]
-				if p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && isPodContainersReady(p) {
-					readyCount++
+				if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || !isPodContainersReady(p) {
+					continue
+				}
+				uid := string(p.UID)
+				if uid == killed.UID || p.Name == killed.PodName {
+					continue
+				}
+				readyCount++
+				if _, existed := killed.ExistingPodUIDs[uid]; !existed {
+					newReadyCount++
 				}
 			}
-			if readyCount >= minReady {
+			if newReadyCount >= 1 && readyCount >= minReady {
 				return nil
 			}
 		}
 		select {
 		case <-waitCtx.Done():
-			return fmt.Errorf("timed out waiting for %d ready fastlet pods: %w", minReady, waitCtx.Err())
+			return fmt.Errorf("timed out waiting for replacement fastlet pod in selector %q (need >=1 new ready and >=%d total ready): %w", selector, minReady, waitCtx.Err())
 		case <-time.After(2 * time.Second):
 		}
 	}

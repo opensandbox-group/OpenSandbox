@@ -631,7 +631,11 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 			r.client.BestEffortDelete(h.SandboxID)
 			return nil, fmt.Errorf("phase A rox %d resolve assigned fastlet pod: %w", i, pErr)
 		}
-		uid, _ := r.hooks.VolumeOps.SandboxUID(ctx, h.SandboxID)
+		uid, uErr := r.hooks.VolumeOps.SandboxUID(ctx, h.SandboxID)
+		if uErr != nil || uid == "" {
+			r.client.BestEffortDelete(h.SandboxID)
+			return nil, fmt.Errorf("phase A rox %d resolve sandbox uid: err=%v uid=%q", i, uErr, uid)
+		}
 		roxList = append(roxList, placed{claim: roxClaim, id: h.SandboxID, uid: uid, node: node, pod: pod, execd: h.Execd})
 		if pod != "" {
 			podsSeen[pod] = true
@@ -641,7 +645,8 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		}
 	}
 
-	if err := r.hooks.VolumeOps.ForceDeleteFastletPod(ctx, killPodA); err != nil {
+	killedInfoA, err := r.hooks.VolumeOps.ForceDeleteFastletPod(ctx, killPodA)
+	if err != nil {
 		return nil, fmt.Errorf("phase A force-delete fastlet pod %s: %w", killPodA, err)
 	}
 	killedPodA := killPodA
@@ -653,8 +658,8 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		if p.pod == killPodA {
 			killedRWOCount++
 			_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
-			leases, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, p.claim)
-			meta1, _ := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, p.claim)
+			leases, lErr := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, p.claim)
+			meta1, m1Err := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, p.claim)
 			roxDirtyOK, roxCode, roxMsg := r.tryProbeAttach(ctx, p.claim, true)
 
 			hHeal, hErr := r.createVol(ctx, []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, p.claim, "", "", false, false, false)})
@@ -665,18 +670,18 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 				}
 				_, _ = r.client.DeleteAndWaitGone(ctx, hHeal.SandboxID, 90*time.Second)
 			}
-			meta2, _ := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, p.claim)
-			ck, _ := r.hooks.VolumeOps.RunE2fsck(ctx, r.cfg.VolumeStoreRoot, p.claim)
+			meta2, m2Err := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, p.claim)
+			ck, ckErr := r.hooks.VolumeOps.RunE2fsck(ctx, r.cfg.VolumeStoreRoot, p.claim)
 			roxAfterOK, _, _ := r.tryProbeAttach(ctx, p.claim, true)
-			if len(leases) == 0 && meta1 != nil && meta1.NeedsRecovery && !roxDirtyOK && (roxCode == 409 || strings.Contains(roxMsg, "409")) && sentOK && meta2 != nil && !meta2.NeedsRecovery && ck != nil && ck.ExitCode == 0 && roxAfterOK {
+			if lErr == nil && len(leases) == 0 && m1Err == nil && meta1 != nil && meta1.NeedsRecovery && !roxDirtyOK && (roxCode == 409 || strings.Contains(roxMsg, "409")) && sentOK && m2Err == nil && meta2 != nil && !meta2.NeedsRecovery && ckErr == nil && ck != nil && ck.ExitCode == 0 && roxAfterOK {
 				killedRWOPass++
 			}
 		} else {
 			survivorRWOCount++
 			out, eErr := r.client.ExecCommandWithRetry(ctx, p.execd, fmt.Sprintf("cat %s/keep.txt", r.cfg.MountPath), 3, 150*time.Millisecond)
 			_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
-			leases, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, p.claim)
-			if eErr == nil && strings.Contains(out.Stdout, "fk-rwo-ok") && len(leases) == 0 {
+			leases, lErr := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, p.claim)
+			if eErr == nil && strings.Contains(out.Stdout, "fk-rwo-ok") && lErr == nil && len(leases) == 0 {
 				survivorRWOPass++
 			}
 		}
@@ -695,17 +700,17 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	for _, p := range deadROX {
 		_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 	}
-	leasesWhileLive, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, roxClaim)
-	deadRemoved := true
+	leasesWhileLive, lLiveErr := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, roxClaim)
+	deadRemoved := lLiveErr == nil
 	for _, p := range deadROX {
-		if p.uid != "" && slices.Contains(leasesWhileLive, fmt.Sprintf("ro-%s.json", p.uid)) {
+		if p.uid == "" || slices.Contains(leasesWhileLive, fmt.Sprintf("ro-%s.json", p.uid)) {
 			deadRemoved = false
 		}
 	}
-	livePreserved := true
+	livePreserved := lLiveErr == nil
 	liveReadOK := true
 	for _, p := range liveROX {
-		if p.uid != "" && !slices.Contains(leasesWhileLive, fmt.Sprintf("ro-%s.json", p.uid)) {
+		if p.uid == "" || !slices.Contains(leasesWhileLive, fmt.Sprintf("ro-%s.json", p.uid)) {
 			livePreserved = false
 		}
 		if out, err := r.client.ExecCommandWithRetry(ctx, p.execd, fmt.Sprintf("cat %s/sentinel.txt", r.cfg.MountPath), 3, 150*time.Millisecond); err != nil || !strings.Contains(out.Stdout, "fk-rox-ok") {
@@ -714,10 +719,10 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 	}
 	roxList = nil
-	leasesAfterROX, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, roxClaim)
+	leasesAfterROX, lAfterErr := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, roxClaim)
 	rwoAfterROXOK, _, _ := r.tryProbeAttach(ctx, roxClaim, false)
-	ckROX, _ := r.hooks.VolumeOps.RunE2fsck(ctx, r.cfg.VolumeStoreRoot, roxClaim)
-	roxSharedPass := len(deadROX) > 0 && len(liveROX) > 0 && deadRemoved && livePreserved && liveReadOK && len(leasesAfterROX) == 0 && rwoAfterROXOK && ckROX != nil && ckROX.ExitCode == 0
+	ckROX, ckROXErr := r.hooks.VolumeOps.RunE2fsck(ctx, r.cfg.VolumeStoreRoot, roxClaim)
+	roxSharedPass := len(deadROX) > 0 && len(liveROX) > 0 && deadRemoved && livePreserved && liveReadOK && lAfterErr == nil && len(leasesAfterROX) == 0 && rwoAfterROXOK && ckROXErr == nil && ckROX != nil && ckROX.ExitCode == 0
 
 	// autoDelete claims on killed Fastlet Pod
 	killedAutoCount, killedAutoPass := 0, 0
@@ -725,19 +730,19 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 		if p.pod == killPodA {
 			killedAutoCount++
-			exists, _ := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, p.claim)
-			if !exists {
+			exists, exErr := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, p.claim)
+			if exErr == nil && !exists {
 				killedAutoPass++
 			} else {
-				// Track leaked autoDelete claim so deferred cleanup removes it on regression.
+				// Track leaked or indeterminate autoDelete claim so deferred cleanup removes it.
 				r.trackClaim(p.claim)
 			}
 		}
 	}
 	autoList = nil
 
-	if err := r.hooks.VolumeOps.WaitPoolFastletsReady(ctx, 2, 2*time.Minute); err != nil {
-		return nil, fmt.Errorf("wait 2/2 fastlets ready before phase B: %w", err)
+	if err := r.hooks.VolumeOps.WaitFastletReplacementReady(ctx, killedInfoA, 3*time.Minute); err != nil {
+		return nil, fmt.Errorf("wait replacement fastlet ready before phase B: %w", err)
 	}
 
 	// ---- Phase B: Fastlet force-kill + controller rolling restart + Paused RWO 409 fencing ----
@@ -832,15 +837,16 @@ PY`, r.cfg.MountPath)
 	}
 	killNodeB := podNodeB[killPodB]
 
-	if err := r.hooks.VolumeOps.ForceDeleteFastletPod(ctx, killPodB); err != nil {
+	killedInfoB, err := r.hooks.VolumeOps.ForceDeleteFastletPod(ctx, killPodB)
+	if err != nil {
 		return nil, fmt.Errorf("phase B force-delete fastlet pod %s: %w", killPodB, err)
 	}
 	killedPodB := killPodB
 	if err := r.hooks.VolumeOps.RestartController(ctx, r.cfg.ControllerDeploymentName, 3*time.Minute); err != nil {
 		return nil, fmt.Errorf("phase B controller restart: %w", err)
 	}
-	if err := r.hooks.VolumeOps.WaitPoolFastletsReady(ctx, 2, 2*time.Minute); err != nil {
-		return nil, fmt.Errorf("phase B wait 2/2 fastlets ready: %w", err)
+	if err := r.hooks.VolumeOps.WaitFastletReplacementReady(ctx, killedInfoB, 3*time.Minute); err != nil {
+		return nil, fmt.Errorf("phase B wait replacement fastlet ready: %w", err)
 	}
 
 	pausedFenced, pausedResumed := 0, 0
@@ -965,15 +971,15 @@ func (r *volumeFaultRunner) runJanitorOrphanSweep(ctx context.Context) (map[stri
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if !leaseGone {
-			leases, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, staleClaim)
-			if !slices.Contains(leases, "rw.json") {
+			leases, lErr := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, staleClaim)
+			if lErr == nil && !slices.Contains(leases, "rw.json") {
 				leaseGone = true
 				staleLeaseReapedS = math.Round(time.Since(t0).Seconds()*10) / 10
 			}
 		}
 		if !dirGone {
-			exists, _ := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, staleDel)
-			if !exists {
+			exists, exErr := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, staleDel)
+			if exErr == nil && !exists {
 				dirGone = true
 				staleDirSweptS = math.Round(time.Since(t0).Seconds()*10) / 10
 			}
@@ -986,12 +992,13 @@ func (r *volumeFaultRunner) runJanitorOrphanSweep(ctx context.Context) (map[stri
 		}
 	}
 
-	freshLeases, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, freshClaim)
-	freshLeasePreserved := slices.Contains(freshLeases, "rw.json")
-	freshDirPreserved, _ := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, freshDel)
+	freshLeases, flErr := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, freshClaim)
+	freshLeasePreserved := flErr == nil && slices.Contains(freshLeases, "rw.json")
+	freshDirExists, fdErr := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, freshDel)
+	freshDirPreserved := fdErr == nil && freshDirExists
 
-	staleMeta, _ := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, staleClaim)
-	staleNeedsRec := staleMeta != nil && staleMeta.NeedsRecovery
+	staleMeta, smErr := r.hooks.VolumeOps.ReadClaimMeta(ctx, r.cfg.VolumeStoreRoot, staleClaim)
+	staleNeedsRec := smErr == nil && staleMeta != nil && staleMeta.NeedsRecovery
 	roxOK, roxCode, roxMsg := r.tryProbeAttach(ctx, staleClaim, true)
 	staleROXBlocked := !roxOK && (roxCode == 409 || strings.Contains(roxMsg, "409"))
 

@@ -472,6 +472,15 @@ type VolumeStoreHealth struct {
 	Seeds            []string `json:"seeds,omitempty"`
 }
 
+// DeletedFastletInfo holds pre-delete identity and pool baseline for a force-deleted Fastlet Pod.
+type DeletedFastletInfo struct {
+	PodName         string
+	PoolName        string
+	NodeName        string
+	UID             string
+	ExistingPodUIDs map[string]struct{}
+}
+
 // VolumeOps provides driver-agnostic cluster and volume-store inspection/fault primitives
 // for opt-in virtio-blk volume suites.
 type VolumeOps interface {
@@ -485,8 +494,8 @@ type VolumeOps interface {
 	RemoveClaimDir(ctx context.Context, storeRoot, name string) error
 	StoreHealth(ctx context.Context, storeRoot string) (*VolumeStoreHealth, error)
 	InjectOrphanArtifacts(ctx context.Context, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode string, staleAge, freshAge time.Duration) error
-	ForceDeleteFastletPod(ctx context.Context, podName string) error
-	WaitPoolFastletsReady(ctx context.Context, minReady int, timeout time.Duration) error
+	ForceDeleteFastletPod(ctx context.Context, podName string) (*DeletedFastletInfo, error)
+	WaitFastletReplacementReady(ctx context.Context, killed *DeletedFastletInfo, timeout time.Duration) error
 	RestartController(ctx context.Context, deploymentName string, timeout time.Duration) error
 	ScrapeNodeMetrics(ctx context.Context, port int) map[string]string
 }

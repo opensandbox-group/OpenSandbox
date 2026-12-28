@@ -853,6 +853,9 @@ func (r *volumeBenchRunner) runCrossNodeBatched(ctx context.Context, samples, pa
 		}
 		results[prDef.key] = entry
 	}
+	if err := restoreNodes(ctx, phase2Isolated); err != nil {
+		return results, fmt.Errorf("restore source nodes after cross-node checks: %w", err)
+	}
 	return results, nil
 }
 
@@ -1069,8 +1072,10 @@ func (r *volumeBenchRunner) runBurstRWOScenario(ctx context.Context, _ RunContex
 		waveWall := time.Since(tWave).Seconds()
 		r.notePeak(len(ids))
 
-		// Parallel teardown
+		// Parallel teardown using an independent bounded context so ctx cancellation mid-wave
+		// does not skip sandbox deletion and leak live sandboxes/claims.
 		tDel := time.Now()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		var dwg sync.WaitGroup
 		sem := make(chan struct{}, 32)
 		for _, id := range ids {
@@ -1079,10 +1084,11 @@ func (r *volumeBenchRunner) runBurstRWOScenario(ctx context.Context, _ RunContex
 				defer dwg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				_, _ = r.client.DeleteAndWaitGone(ctx, sbxID, 120*time.Second)
+				_, _ = r.client.DeleteAndWaitGone(cleanupCtx, sbxID, 120*time.Second)
 			}(id)
 		}
 		dwg.Wait()
+		cleanupCancel()
 		delWall := time.Since(tDel).Seconds()
 		r.notePeak(0)
 		mAfter := r.scrapeMetrics(ctx)
@@ -1227,6 +1233,7 @@ PY`, r.cfg.MountPath, readBlocks, r.cfg.MountPath)
 		r.notePeak(len(ids))
 
 		tDel := time.Now()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		var dwg sync.WaitGroup
 		sem := make(chan struct{}, 32)
 		for _, id := range ids {
@@ -1235,10 +1242,11 @@ PY`, r.cfg.MountPath, readBlocks, r.cfg.MountPath)
 				defer dwg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
-				_, _ = r.client.DeleteAndWaitGone(ctx, sbxID, 120*time.Second)
+				_, _ = r.client.DeleteAndWaitGone(cleanupCtx, sbxID, 120*time.Second)
 			}(id)
 		}
 		dwg.Wait()
+		cleanupCancel()
 		delWall := time.Since(tDel).Seconds()
 		r.notePeak(0)
 		mAfter := r.scrapeMetrics(ctx)

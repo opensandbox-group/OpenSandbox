@@ -1965,12 +1965,32 @@ func (v *collectorVolumeOps) InjectOrphanArtifacts(ctx context.Context, storeRoo
 	return v.ops.InjectOrphanArtifacts(ctx, storeRoot, staleClaim, freshClaim, staleDeleting, freshDeleting, fakeNode, staleAge, freshAge)
 }
 
-func (v *collectorVolumeOps) ForceDeleteFastletPod(ctx context.Context, podName string) error {
-	return v.ops.ForceDeleteFastletPod(ctx, podName)
+func (v *collectorVolumeOps) ForceDeleteFastletPod(ctx context.Context, podName string) (*suite.DeletedFastletInfo, error) {
+	info, err := v.ops.ForceDeleteFastletPod(ctx, podName)
+	if info == nil {
+		return nil, err
+	}
+	return &suite.DeletedFastletInfo{
+		PodName:         info.PodName,
+		PoolName:        info.PoolName,
+		NodeName:        info.NodeName,
+		UID:             info.UID,
+		ExistingPodUIDs: info.ExistingPodUIDs,
+	}, err
 }
 
-func (v *collectorVolumeOps) WaitPoolFastletsReady(ctx context.Context, minReady int, timeout time.Duration) error {
-	return v.ops.WaitPoolFastletsReady(ctx, minReady, timeout)
+func (v *collectorVolumeOps) WaitFastletReplacementReady(ctx context.Context, killed *suite.DeletedFastletInfo, timeout time.Duration) error {
+	var cKilled *collector.DeletedFastletInfo
+	if killed != nil {
+		cKilled = &collector.DeletedFastletInfo{
+			PodName:         killed.PodName,
+			PoolName:        killed.PoolName,
+			NodeName:        killed.NodeName,
+			UID:             killed.UID,
+			ExistingPodUIDs: killed.ExistingPodUIDs,
+		}
+	}
+	return v.ops.WaitFastletReplacementReady(ctx, cKilled, timeout)
 }
 
 func (v *collectorVolumeOps) RestartController(ctx context.Context, deploymentName string, timeout time.Duration) error {
