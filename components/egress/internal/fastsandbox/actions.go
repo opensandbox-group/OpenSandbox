@@ -369,11 +369,12 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		}
 	}
 	// A failed deny-first install can leave a registry entry whose fence was
-	// never published here. Its retry is still a new registration. Input for
-	// a published subject also waits for an unconfirmed Policy abort.
+	// never published here. Its retry is still a new registration. A
+	// published subject also waits while an abort is unconfirmed.
 	s.mu.RLock()
 	published := s.fenceMatchesLocked(subj, fence)
-	unconfirmed := s.checkpointFences[subj].policy != nil
+	guard := s.checkpointFences[subj]
+	unconfirmed := guard.policy != nil || guard.vault != nil
 	s.mu.RUnlock()
 	if !published || unconfirmed || env.Binding.IsRemoval() {
 		if err := s.checkBindingSeals(subj, fence, env.Binding.IsRemoval()); err != nil {

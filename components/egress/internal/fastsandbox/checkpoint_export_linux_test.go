@@ -250,6 +250,46 @@ func TestCheckpointExportAbortSurvivesFailedRegistration(t *testing.T) {
 	}
 }
 
+// Fastlet cancels both kinds even if one fails. The Policy confirmation must
+// not open a Vault whose own cancellation is still unconfirmed.
+func TestCheckpointExportUnconfirmedVaultAbortStaysSealed(t *testing.T) {
+	s, reg, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+	vault := doVault(t, s, "GET", testUID, "", "").Body.String()
+	require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, nil)).Code)
+	c := actionhandler.CheckpointExport{UID: "pause", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+	for _, kind := range []string{"VAULT", "POLICY"} {
+		checkpointAction(t, s, kind+"_EXPORT", filepath.Join(t.TempDir(), "bundle.json"), c, 200)
+	}
+
+	next, nextReg, _ := fastSandboxTestServer(t)
+	next.SetVaultFiles(s.vaultFiles)
+	next.SetPolicyFiles(s.policyFiles)
+	bind := bindBody(t, testUID, testIP, testFenceR, testFenceA, 3, vaultAllowPolicy())
+	require.Equal(t, 409, doAction(t, next, bind).Code)
+	open := next.vaultFiles.newFile
+	next.vaultFiles.newFile = func(path string) (vaultFileStore, error) {
+		f, err := open(path)
+		return unconfirmedSealRemoval{f}, err
+	}
+	checkpointAction(t, next, "VAULT_ABORT_EXPORT", "", c, 503)
+	next.vaultFiles.newFile = open
+	checkpointAction(t, next, "POLICY_ABORT_EXPORT", "", c, 200)
+	for range 2 {
+		require.Equal(t, 409, doVault(t, next, "GET", testUID, "", "").Code)
+		require.Equal(t, 409, doVault(t, next, "POST", testUID, vaultCredential(), "").Code)
+		require.Equal(t, 409, doVault(t, next, "DELETE", testUID, "", "").Code)
+		require.Equal(t, 503, doAction(t, next, bind).Code)
+	}
+	checkpointAction(t, next, "VAULT_ABORT_EXPORT", "", c, 200)
+	setBindingAndReady(t, next, nextReg, testUID, testIP, vaultAllowPolicy())
+	rec := doVault(t, next, "GET", testUID, "", "")
+	require.Equal(t, 200, rec.Code)
+	require.JSONEq(t, vault, rec.Body.String())
+}
+
 // A canceled pause must leave a policy-less subject exactly as it was, or a
 // later binding would count as superseded and never reach data-plane-ready.
 func TestCheckpointExportAbortFilelessPolicyAllowsRebind(t *testing.T) {

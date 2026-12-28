@@ -577,7 +577,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 		return vaultAccessResult{err: &vaultAccessError{http.StatusNotFound, "no subject for clientIp"}}
 	}
 	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown) {
-		if entry.sealed {
+		if s.vaultSealedLocked(subj) {
 			s.mu.RUnlock()
 			return vaultAccessResult{err: &vaultAccessError{http.StatusConflict, "subject vault is sealed"}}
 		}

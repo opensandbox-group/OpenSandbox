@@ -502,7 +502,7 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 		return credentialvault.FullRevision{}, http.StatusPreconditionFailed, "expectedIncarnation mismatch", nil
 	}
 	if entry, ok := s.vaults[subj]; ok && entry.fence == fence && !(entry.lazyVaultProbe && entry.vaultStateUnknown) {
-		if entry.sealed {
+		if s.vaultSealedLocked(subj) {
 			s.mu.RUnlock()
 			return credentialvault.FullRevision{}, http.StatusConflict, "subject vault is sealed (paused); the bundle copy is already taken", nil
 		}
@@ -555,11 +555,12 @@ func (s *fastSandboxPolicyServer) readRelayVault(r *http.Request, subj subject.S
 	return full, 0, "", err
 }
 
-// vaultSealedLocked reports whether the subject's vault is sealed (paused);
-// it never materializes an entry. Callers hold s.mu.
+// vaultSealedLocked reports whether the subject's vault is sealed (paused).
+// An unconfirmed abort still counts: its marker is already gone from disk, so
+// an entry loaded since then looks open. It never materializes an entry.
+// Callers hold s.mu.
 func (s *fastSandboxPolicyServer) vaultSealedLocked(subj subject.Subject) bool {
-	e, ok := s.vaults[subj]
-	return ok && e.sealed
+	return s.vaults[subj].sealed || s.checkpointFences[subj].vault != nil
 }
 
 // vaultValidationPolicy returns the policy a vault op validates against:
