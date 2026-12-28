@@ -298,216 +298,22 @@ def save_platform_settings_to_db(overrides: dict[str, Any]) -> None:
         )
 
 
-def _json_list(raw: Any) -> list[str]:
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except json.JSONDecodeError:
-            return []
-    if not isinstance(raw, list):
-        return []
-    return [str(item) for item in raw]
+def _usage_bucket_tenant(settings: Settings, row: dict[str, Any]) -> str:
+    tn = (str(row.get("tenant_name") or "")).strip()
+    if tn:
+        return tn
+    ns = (str(row.get("namespace") or "")).strip()
+    if not ns:
+        return ""
+    try:
+        from app.tenants import load_tenants
 
-
-def _iso_timestamp(value: Any) -> str | None:
-    if isinstance(value, datetime):
-        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-    if value is None:
-        return None
-    return str(value)
-
-
-def _image_catalog_api(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": row["id"],
-        "displayName": row["display_name"],
-        "imageUri": row["image_uri"],
-        "scenarios": _json_list(row.get("scenarios")),
-        "systemPackages": _json_list(row.get("system_packages")),
-        "runtimePackages": _json_list(row.get("runtime_packages")),
-        "maintainer": row.get("maintainer") or "",
-        "createdBy": row.get("created_by") or "",
-        "updatedBy": row.get("updated_by") or "",
-        "createdAt": _iso_timestamp(row.get("created_at")),
-        "updatedAt": _iso_timestamp(row.get("updated_at")),
-        "listed": row.get("listed", True) is not False,
-    }
-
-
-def _preheat_api(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": row["id"],
-        "preheatId": row["preheat_id"],
-        "imageId": row["image_id"],
-        "imageUri": row["image_uri"],
-        "tenant": row["tenant_name"],
-        "namespace": row["namespace"],
-        "nodeName": row["node_name"],
-        "podName": row["pod_name"],
-        "state": row["state"],
-        "message": row.get("message") or "",
-        "createdBy": row.get("created_by") or "",
-        "createdAt": _iso_timestamp(row.get("created_at")),
-        "finishedAt": _iso_timestamp(row.get("finished_at")),
-    }
-
-
-def insert_image_preheats(rows: list[dict[str, Any]]) -> None:
-    if _pool is None:
-        raise RuntimeError("History pool not initialized")
-    with _pool.connection() as conn:
-        for row in rows:
-            conn.execute(
-                """
-                INSERT INTO console_image_preheat (
-                    id, preheat_id, image_id, image_uri, tenant_name, namespace,
-                    node_name, pod_name, state, message, created_by
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (
-                    row["id"],
-                    row["preheatId"],
-                    row["imageId"],
-                    row["imageUri"],
-                    row["tenant"],
-                    row["namespace"],
-                    row["nodeName"],
-                    row["podName"],
-                    row["state"],
-                    row.get("message") or "",
-                    row.get("createdBy") or "",
-                ),
-            )
-
-
-def list_image_preheats(image_id: str, tenant: str | None) -> list[dict[str, Any]]:
-    if _pool is None:
-        return []
-    with _pool.connection() as conn:
-        if tenant:
-            rows = conn.execute(
-                """
-                SELECT * FROM console_image_preheat
-                WHERE image_id = %s AND tenant_name = %s
-                ORDER BY created_at DESC, node_name ASC
-                """,
-                (image_id, tenant),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM console_image_preheat
-                WHERE image_id = %s
-                ORDER BY created_at DESC, node_name ASC
-                """,
-                (image_id,),
-            ).fetchall()
-    return [_preheat_api(row) for row in rows]
-
-
-def mark_image_preheat(row_id: str, state: str, message: str) -> bool:
-    if _pool is None:
-        raise RuntimeError("History pool not initialized")
-    with _pool.connection() as conn:
-        updated = conn.execute(
-            """
-            UPDATE console_image_preheat
-            SET state = %s,
-                message = %s,
-                finished_at = CASE WHEN %s = 'pulling' THEN NULL ELSE NOW() END
-            WHERE id = %s AND state = 'pulling'
-            """,
-            (state, message, state, row_id),
-        )
-        return updated.rowcount == 1
-
-
-def list_sandbox_images() -> list[dict[str, Any]]:
-    if _pool is None:
-        return []
-    with _pool.connection() as conn:
-        rows = conn.execute(
-            """
-            SELECT * FROM console_sandbox_image_catalog
-            ORDER BY updated_at DESC, display_name ASC
-            """
-        ).fetchall()
-    return [_image_catalog_api(row) for row in rows]
-
-
-def insert_sandbox_image(row: dict[str, Any]) -> dict[str, Any]:
-    if _pool is None:
-        raise RuntimeError("History pool not initialized")
-    with _pool.connection() as conn:
-        saved = conn.execute(
-            """
-            INSERT INTO console_sandbox_image_catalog (
-                id, display_name, image_uri, scenarios, system_packages, runtime_packages,
-                maintainer, created_by, updated_by, listed
-            )
-            VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
-            RETURNING *
-            """,
-            (
-                row["id"],
-                row["displayName"],
-                row["imageUri"],
-                json.dumps(row["scenarios"]),
-                json.dumps(row["systemPackages"]),
-                json.dumps(row["runtimePackages"]),
-                row["maintainer"],
-                row["createdBy"],
-                row["updatedBy"],
-                row.get("listed", True) is not False,
-            ),
-        ).fetchone()
-    return _image_catalog_api(saved)
-
-
-def update_sandbox_image(image_id: str, row: dict[str, Any]) -> dict[str, Any] | None:
-    if _pool is None:
-        raise RuntimeError("History pool not initialized")
-    with _pool.connection() as conn:
-        saved = conn.execute(
-            """
-            UPDATE console_sandbox_image_catalog
-            SET display_name = %s,
-                image_uri = %s,
-                scenarios = %s::jsonb,
-                system_packages = %s::jsonb,
-                runtime_packages = %s::jsonb,
-                maintainer = %s,
-                updated_by = %s,
-                updated_at = NOW()
-            WHERE id = %s
-            RETURNING *
-            """,
-            (
-                row["displayName"],
-                row["imageUri"],
-                json.dumps(row["scenarios"]),
-                json.dumps(row["systemPackages"]),
-                json.dumps(row["runtimePackages"]),
-                row["maintainer"],
-                row["updatedBy"],
-                image_id,
-            ),
-        ).fetchone()
-    if saved is None:
-        return None
-    return _image_catalog_api(saved)
-
-
-def delete_sandbox_image(image_id: str) -> bool:
-    if _pool is None:
-        raise RuntimeError("History pool not initialized")
-    with _pool.connection() as conn:
-        deleted = conn.execute(
-            "DELETE FROM console_sandbox_image_catalog WHERE id = %s RETURNING id",
-            (image_id,),
-        ).fetchone()
-    return deleted is not None
+        for record in load_tenants(settings.tenants_toml_path):
+            if record.namespace.strip() == ns:
+                return record.name
+    except (OSError, ValueError):
+        pass
+    return ns
 
 
 def _coerce_metadata(raw: Any) -> dict[str, str]:
@@ -976,15 +782,13 @@ def mark_deleted(
     if not settings.bff_history_enabled or _pool is None:
         return
     now = datetime.now(timezone.utc)
-    if final_sandbox and tenant_name:
-        st = (final_sandbox.get("status") or {}).get("state")
-        if st in _TERMINAL:
-            upsert_from_sandbox(
-                settings,
-                tenant_name=tenant_name,
-                namespace=namespace,
-                sandbox=final_sandbox,
-            )
+    if final_sandbox:
+        upsert_from_sandbox(
+            settings,
+            tenant_name=tenant_name,
+            namespace=namespace,
+            sandbox=final_sandbox,
+        )
     with _pool.connection() as conn:
         conn.execute(
             """
@@ -1845,7 +1649,6 @@ def usage_allocation(
     period_to = period_to.astimezone(timezone.utc)
     now = datetime.now(timezone.utc)
 
-    scope_tenant = (viewer_tenant_only or display_tenant or "").strip() or None
     where = "COALESCE(lifecycle_created_at, first_recorded_at) < %s"
     params: list[Any] = [period_to]
 
@@ -1881,7 +1684,7 @@ def usage_allocation(
         if seconds <= 0:
             continue
         cpu, mem = _explicit_cpu_memory(row)
-        t = str(row["tenant_name"])
+        t = _usage_bucket_tenant(settings, row)
         b = bucket(t)
         b["sandboxCount"] = int(b["sandboxCount"]) + 1
         b["overlapSeconds"] = float(b["overlapSeconds"]) + seconds

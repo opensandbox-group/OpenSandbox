@@ -14,20 +14,8 @@
 
 import { Alert, Card, Space, Typography } from 'antd';
 
-const PIP_MIRROR =
-  'http://mirrorproxy-server.opensandbox-system.svc.cluster.local:3000/pypi/simple/';
-const NPM_REGISTRY =
-  'http://mirrorproxy-server.opensandbox-system.svc.cluster.local:3000/npm/';
-
-const PIP_HINTS = [
-  `pip install -i ${PIP_MIRROR} requests`,
-  `export PIP_INDEX_URL=${PIP_MIRROR}`,
-] as const;
-
-const NPM_HINTS = [
-  `npm install --registry=${NPM_REGISTRY} lodash`,
-  `npm config set registry ${NPM_REGISTRY}`,
-] as const;
+import { useI18n } from '../i18n';
+import { mirrorAccelUrls } from '../utils/mirrorAccelConfig';
 
 type MirrorRowProps = {
   title: string;
@@ -45,7 +33,7 @@ function MirrorRow({ title, url, hints }: MirrorRowProps) {
         </Typography.Text>
       </div>
       <Typography.Text type="secondary" style={{ display: 'block', marginTop: 12, fontSize: 13 }}>
-        示例命令（点击右侧复制）：
+        Example commands (copy on the right):
       </Typography.Text>
       <Space direction="vertical" size={4} style={{ width: '100%', marginTop: 6 }}>
         {hints.map((command) => (
@@ -64,28 +52,38 @@ function MirrorRow({ title, url, hints }: MirrorRowProps) {
 }
 
 export function MirrorAccelPage() {
-  return (
-    <div>
-      <Typography.Title level={4} style={{ marginTop: 0 }}>
-        依赖包加速器
-      </Typography.Title>
-      <Typography.Paragraph type="secondary">
-        集群内 mirrorproxy 提供的依赖包加速地址，供沙箱 Pod 内安装 Python / Node 依赖时使用（地址仅在集群 Service
-        网络内可达）。本页为环境说明，与「申请历史 / 镜像运行统计」等历史库无关；地址目前为前端静态配置，随集群部署约定。
-      </Typography.Paragraph>
+  const { t } = useI18n();
+  const urls = mirrorAccelUrls();
 
+  if (!urls) {
+    return (
       <Alert
         type="info"
         showIcon
-        style={{ marginBottom: 16 }}
-        message="集群内访问"
-        description="上述 host 为 Kubernetes 集群 DNS（*.svc.cluster.local），请在沙箱或同集群工作负载内配置 pip / npm；本地开发机通常无法直接解析该地址。"
+        message={t('nav.mirrorAccel')}
+        description={t('mirrorAccel.notConfigured')}
       />
+    );
+  }
 
-      <Card title="依赖包加速">
+  const pipHints = urls.pip
+    ? [`pip install -i ${urls.pip} requests`, `export PIP_INDEX_URL=${urls.pip}`]
+    : [];
+  const npmHints = urls.npm
+    ? [`npm install --registry=${urls.npm} lodash`, `npm config set registry ${urls.npm}`]
+    : [];
+
+  return (
+    <div>
+      <Typography.Title level={4} style={{ marginTop: 0 }}>
+        {t('nav.mirrorAccel')}
+      </Typography.Title>
+      <Typography.Paragraph type="secondary">{t('mirrorAccel.description')}</Typography.Paragraph>
+
+      <Card size="small">
         <Space direction="vertical" size={24} style={{ width: '100%' }}>
-          <MirrorRow title="pip（PyPI simple）" url={PIP_MIRROR} hints={PIP_HINTS} />
-          <MirrorRow title="npm（registry）" url={NPM_REGISTRY} hints={NPM_HINTS} />
+          {urls.pip ? <MirrorRow title="PyPI (pip)" url={urls.pip} hints={pipHints} /> : null}
+          {urls.npm ? <MirrorRow title="npm registry" url={urls.npm} hints={npmHints} /> : null}
         </Space>
       </Card>
     </div>

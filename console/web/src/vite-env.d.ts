@@ -15,7 +15,8 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  readonly VITE_IMAGE_BUILD_REGISTRY_PREFIX?: string;
+  readonly VITE_MIRROR_PIP_URL?: string;
+  readonly VITE_MIRROR_NPM_URL?: string;
 }
 
 interface ImportMeta {

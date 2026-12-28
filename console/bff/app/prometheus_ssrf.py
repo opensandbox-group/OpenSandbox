@@ -48,7 +48,7 @@ def _kubernetes_internal_hostname(host: str) -> bool:
     if lowered in _BLOCKED_HOSTNAMES:
         return False
     if "." not in lowered:
-        return True
+        return False
     return (
         lowered.endswith(".svc.cluster.local")
         or lowered.endswith(".cluster.local")

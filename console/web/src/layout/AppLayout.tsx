@@ -31,6 +31,7 @@ import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { LanguageSelect } from '../components/LanguageSelect';
 import { useI18n } from '../i18n';
+import { mirrorAccelEnabled } from '../utils/mirrorAccelConfig';
 import { buildRouteBreadcrumbs } from './routeBreadcrumbs';
 
 import './AppLayout.css';
@@ -89,7 +90,9 @@ export function AppLayout() {
           { key: '/history/label-stats', label: t('nav.labelStats') },
         ],
       },
-      { key: '/history/mirror-accel', icon: <PictureOutlined />, label: t('nav.mirrorAccel') },
+      ...(mirrorAccelEnabled()
+        ? [{ key: '/history/mirror-accel', icon: <PictureOutlined />, label: t('nav.mirrorAccel') }]
+        : []),
       { key: '/snapshots', icon: <PictureOutlined />, label: t('nav.snapshots') },
       {
         key: '/history/usage',

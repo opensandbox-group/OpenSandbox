@@ -25,10 +25,12 @@ export function ComponentHealthPage() {
   const [bffHealth, setBffHealth] = useState<{ status?: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [usedFallback, setUsedFallback] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
     void (async () => {
       setLoading(true);
+      setLoadError(null);
       try {
         if (user?.role === 'admin') {
           setSummary(await adminApi.platformSummary());
@@ -37,12 +39,17 @@ export function ComponentHealthPage() {
           setUsedFallback(true);
           setBffHealth(await platformApi.bffHealth());
         }
-      } catch {
+      } catch (err) {
         setUsedFallback(true);
+        const primary = err instanceof Error ? err.message : 'Failed to load platform summary';
         try {
           setBffHealth(await platformApi.bffHealth());
-        } catch {
+          setLoadError(primary);
+        } catch (fallbackErr) {
           setBffHealth(null);
+          const secondary =
+            fallbackErr instanceof Error ? fallbackErr.message : 'BFF /health is unavailable';
+          setLoadError(`${primary}；${secondary}`);
         }
       } finally {
         setLoading(false);
@@ -54,7 +61,10 @@ export function ComponentHealthPage() {
 
   return (
     <div>
-      <Typography.Title level={4}>组件健康</Typography.Title>
+      <Typography.Title level={4}>Component Health</Typography.Title>
+      {loadError && (
+        <Alert type="warning" showIcon message={loadError} style={{ marginBottom: 16 }} />
+      )}
       {usedFallback && (
         <Alert
           type="info"

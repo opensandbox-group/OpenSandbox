@@ -24,6 +24,13 @@ import { decodePtyOutput, encodeStdin } from '../utils/ptyFrames';
 
 type ShellStatus = 'connecting' | 'open' | 'closed' | 'error';
 
+const SHELL_STATUS_LABELS: Record<ShellStatus, string> = {
+  connecting: 'Connecting',
+  open: 'Connected',
+  error: 'Failed',
+  closed: 'Disconnected',
+};
+
 function shellWebSocketUrl(id: string, admin: boolean, tenant: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const path = admin
@@ -82,11 +89,7 @@ export function SandboxShellPage() {
 
     ws.onopen = () => {
       if (!alive) return;
-      setStatus('open');
-      setError(null);
       fit.fit();
-      sendResize();
-      term.focus();
     };
 
     ws.onmessage = (event) => {
@@ -109,7 +112,7 @@ export function SandboxShellPage() {
         }
         if (frame.type === 'error') {
           setStatus('error');
-          setError(frame.error ?? '打开 Shell 失败');
+          setError(frame.error ?? 'Failed to open shell');
           return;
         }
         if (frame.type === 'exit') {
@@ -125,7 +128,7 @@ export function SandboxShellPage() {
     ws.onerror = () => {
       if (!alive) return;
       setStatus('error');
-      setError('Shell 连接失败');
+      setError('Shell connection failed');
     };
 
     ws.onclose = () => {
@@ -149,14 +152,19 @@ export function SandboxShellPage() {
             Shell
           </Typography.Title>
           <Typography.Text type="secondary">{id}</Typography.Text>
-          <Typography.Text type="secondary">
-            {status === 'connecting' ? '连接中' : status === 'open' ? '已连接' : status === 'error' ? '失败' : '已断开'}
-          </Typography.Text>
+          <Typography.Text type="secondary">{SHELL_STATUS_LABELS[status]}</Typography.Text>
         </Space>
         <Space>
-          <Link to={backTo}>返回沙箱</Link>
-          <Button onClick={() => setAttempt((value) => value + 1)} disabled={missingTenant}>
-            重新连接
+          <Link to={backTo}>Back to Sandbox</Link>
+          <Button
+            disabled={missingTenant}
+            onClick={() => {
+              setError(null);
+              setStatus('connecting');
+              setAttempt((value) => value + 1);
+            }}
+          >
+            Reconnect
           </Button>
         </Space>
       </Space>
@@ -165,8 +173,8 @@ export function SandboxShellPage() {
           type="warning"
           showIcon
           style={{ marginBottom: 12 }}
-          message="Admin 打开 Shell 需要 tenant"
-          description="请从「全局沙箱」列表进入，或访问 /sandboxes/{id}/shell?tenant=租户名"
+          message="Admins must specify a tenant to open a shell"
+          description="Open this page from the All Tenants sandbox list, or visit /sandboxes/{id}/shell?tenant=tenant-name"
         />
       )}
       {error && <Alert type="error" showIcon style={{ marginBottom: 12 }} message={error} />}

@@ -240,6 +240,12 @@ export interface PoolItem {
   spec?: Record<string, unknown>;
 }
 
+/** Lifecycle pool create/update body. `name` is required; other fields follow the pool spec. */
+export interface PoolUpsertRequest {
+  name: string;
+  [key: string]: unknown;
+}
+
 export interface K8sWorkloadRow {
   tenant?: string;
   namespace?: string;
@@ -268,6 +274,7 @@ export interface K8sListResponse<T> {
   totalItems?: number;
   disabled?: boolean;
   message?: string;
+  errorCode?: string;
 }
 
 export interface PoolListResponse {
