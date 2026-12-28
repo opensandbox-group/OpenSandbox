@@ -1674,6 +1674,33 @@ class TestFileWrite:
         assert "--encoding does not convert piped input" in result.stderr
         mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="gbk")
 
+    @pytest.mark.parametrize("encoding", ["UTF-8", "utf8"])
+    def test_write_does_not_warn_for_utf8_aliases(self, encoding: str) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            CliRunner(),
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", encoding],
+            sandbox=mock_sb,
+            input=b"data",
+        )
+        assert result.exit_code == 0
+        assert "--encoding" not in result.stderr
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", b"data", encoding=encoding
+        )
+
+    def test_write_rejects_unknown_encoding_for_piped_input(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            runner,
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "nope"],
+            sandbox=mock_sb,
+            input=b"data",
+        )
+        assert result.exit_code == 1
+        assert "unknown encoding: nope" in result.output
+        mock_sb.files.write_file.assert_not_called()
+
 
 class TestFileTransfer:
     def test_upload_streams_file_object(self, runner: CliRunner, tmp_path: Path) -> None:

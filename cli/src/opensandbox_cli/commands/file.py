@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import stat
 import sys
@@ -118,7 +119,7 @@ def file_write(
     else:
         # Text mode would decode the pipe with the ANSI code page on Windows
         # and rewrite line endings, so keep the bytes.
-        if encoding != "utf-8":
+        if codecs.lookup(encoding).name != "utf-8":
             obj.output.warning("--encoding does not convert piped input")
         file_content = click.get_binary_stream("stdin").read()
 
