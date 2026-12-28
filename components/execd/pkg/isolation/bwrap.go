@@ -106,7 +106,7 @@ func buildArgvFull(
 	argv = append(argv, bwrapAccountHomeSegment(account, useUserns)...)
 
 	argv = append(argv, bwrapEnvSegment(opts.EnvPassthrough)...)
-	argv = append(argv, bwrapAccountEnvSegment(account)...)
+	argv = append(argv, bwrapAccountEnvSegment(account, opts.EnvPassthrough)...)
 
 	if seccompFd != "" {
 		argv = append(argv, "--seccomp", seccompFd)
@@ -260,21 +260,37 @@ func bwrapAccountHomeSegment(account *bwrapAccountArgv, useUserns bool) []string
 	return []string{"--perms", perms, "--dir", DefaultRuntimeHomeMount}
 }
 
-func bwrapAccountEnvSegment(account *bwrapAccountArgv) []string {
+func bwrapAccountEnvSegment(account *bwrapAccountArgv, envSpec EnvSpec) []string {
 	if account == nil || !account.spec.setIdentityEnv {
 		return nil
 	}
 	var argv []string
-	if account.spec.homeDir != "" {
+	if account.spec.homeDir != "" && !envKeyExplicitlyDenied(envSpec, "HOME") {
 		argv = append(argv, "--setenv", "HOME", account.spec.homeDir)
 	}
 	if account.spec.username != "" {
-		argv = append(argv,
-			"--setenv", "USER", account.spec.username,
-			"--setenv", "LOGNAME", account.spec.username,
-		)
+		if !envKeyExplicitlyDenied(envSpec, "USER") {
+			argv = append(argv, "--setenv", "USER", account.spec.username)
+		}
+		if !envKeyExplicitlyDenied(envSpec, "LOGNAME") {
+			argv = append(argv, "--setenv", "LOGNAME", account.spec.username)
+		}
+	} else if account.spec.unsetUserEnv {
+		argv = append(argv, "--unsetenv", "USER", "--unsetenv", "LOGNAME")
 	}
 	return argv
+}
+
+func envKeyExplicitlyDenied(spec EnvSpec, key string) bool {
+	if spec.Mode != EnvModeDeny {
+		return false
+	}
+	for _, k := range spec.Keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 func validateExtraWritableOpts(extraWritable []string, overlays []OverlaySpec, extraHideRoot string) error {

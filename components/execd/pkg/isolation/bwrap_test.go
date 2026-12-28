@@ -1108,6 +1108,36 @@ func TestBuildArgv_AccountSynthesisOrderAndEnv(t *testing.T) {
 	require.Greater(t, homeEnvIdx, clearEnvIdx)
 	require.Greater(t, userEnvIdx, homeEnvIdx)
 	require.Greater(t, lognameEnvIdx, userEnvIdx)
+
+	t.Run("explicit_deny_key_is_not_reinjected", func(t *testing.T) {
+		denyOpts := basicWrapOpts()
+		denyOpts.EnvPassthrough = EnvSpec{Mode: EnvModeDeny, Keys: []string{"HOME"}}
+		denyArgv, err := buildArgvFull(denyOpts, "", nil, &bwrapAccountArgv{
+			spec: accountSpec{
+				setIdentityEnv: true,
+				username:       "session_100000",
+				homeDir:        DefaultRuntimeHomeMount,
+			},
+		})
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, indexArgvSequence(denyArgv, "--unsetenv", "HOME"), 0)
+		assert.Equal(t, -1, indexArgvSequence(denyArgv, "--setenv", "HOME", DefaultRuntimeHomeMount))
+		assert.GreaterOrEqual(t, indexArgvSequence(denyArgv, "--setenv", "USER", "session_100000"), 0)
+	})
+
+	t.Run("unmapped_bound_passwd_unsets_inherited_user_env", func(t *testing.T) {
+		unsetOpts := basicWrapOpts()
+		unsetArgv, err := buildArgvFull(unsetOpts, "", nil, &bwrapAccountArgv{
+			spec: accountSpec{
+				setIdentityEnv: true,
+				unsetUserEnv:   true,
+				homeDir:        DefaultRuntimeHomeMount,
+			},
+		})
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, indexArgvSequence(unsetArgv, "--setenv", "HOME", DefaultRuntimeHomeMount), 0)
+		assert.GreaterOrEqual(t, indexArgvSequence(unsetArgv, "--unsetenv", "USER", "--unsetenv", "LOGNAME"), 0)
+	})
 }
 
 func TestAppendAccountFiles_MemfdPayloads(t *testing.T) {

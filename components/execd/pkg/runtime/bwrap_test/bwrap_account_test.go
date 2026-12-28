@@ -101,7 +101,7 @@ func TestUnmappedUID_SynthesizesPasswdGroupAndHome(t *testing.T) {
 		available bool
 		chownWS   bool
 	}{
-		{"setpriv", caps.SetprivAvailable && os.Geteuid() == 0, true},
+		{"setpriv", caps.SetprivSwitchAvailable && os.Geteuid() == 0, true},
 		{"userns", caps.UsernsAvailable, false},
 	} {
 		if !mode.available {
@@ -178,7 +178,7 @@ func TestUnmappedUID_ExplicitPasswdBindOverridesSynthesis(t *testing.T) {
 	uid, gid := pickUnmappedIDs(t)
 
 	uidMode := "setpriv"
-	if !caps.SetprivAvailable || os.Geteuid() != 0 {
+	if !caps.SetprivSwitchAvailable || os.Geteuid() != 0 {
 		require.True(t, caps.UsernsAvailable)
 		uidMode = "userns"
 	}
@@ -206,8 +206,46 @@ func TestUnmappedUID_ExplicitPasswdBindOverridesSynthesis(t *testing.T) {
 	defer cancel()
 
 	var lines []string
-	require.NoError(t, r.RunInIsolatedSession(ctx, id, "id -un", nil, func(line string) {
+	require.NoError(t, r.RunInIsolatedSession(ctx, id, "echo $(id -un):$USER:$LOGNAME:$HOME && grep '^session_' /etc/group", nil, func(line string) {
 		lines = append(lines, line)
 	}))
-	assert.Equal(t, []string{"custom_override_user"}, lines)
+	out := strings.Join(lines, "\n")
+	assert.Contains(t, out, "custom_override_user:custom_override_user:custom_override_user:/tmp")
+	assert.Contains(t, out, fmt.Sprintf("session_%d:x:%d:custom_override_user", gid, gid))
+}
+
+func TestUnmappedUID_StrictTmpBindFallsBackToRuntimeHome(t *testing.T) {
+	r, _ := newStrictRunner(t)
+	caps := r.Capabilities()
+	uid, gid := pickUnmappedIDs(t)
+
+	uidMode := "setpriv"
+	if !caps.SetprivSwitchAvailable || os.Geteuid() != 0 {
+		require.True(t, caps.UsernsAvailable)
+		uidMode = "userns"
+	}
+
+	wsDir := newTraversableWorkspace(t, uid, gid, uidMode == "setpriv")
+	boundTmp := newTraversableWorkspace(t, uid, gid, uidMode == "setpriv")
+
+	id, err := r.CreateIsolatedSession(&runtime.IsolatedSessionOptions{
+		Profile:       "strict",
+		WorkspacePath: wsDir,
+		WorkspaceMode: "rw",
+		Uid:           &uid,
+		Gid:           &gid,
+		UidMode:       uidMode,
+		Binds:         []isolation.BindMount{{Source: boundTmp, Dest: "/tmp"}},
+	})
+	require.NoError(t, err)
+	defer r.DeleteIsolatedSession(id)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var lines []string
+	require.NoError(t, r.RunInIsolatedSession(ctx, id, "echo HOME=$HOME && echo -n ok > \"$HOME/.rc\" && cat \"$HOME/.rc\"", nil, func(line string) {
+		lines = append(lines, line)
+	}))
+	assert.Equal(t, []string{"HOME=" + isolation.DefaultRuntimeHomeMount, "ok"}, lines)
 }

@@ -32,6 +32,10 @@ const (
 	DefaultGroupPath        = "/etc/group"
 	HostedTmpHomeSubdir     = "home"
 	DefaultRuntimeHomeMount = "/run/session-home"
+
+	// maxAccountFileBytes bounds host or caller-bound passwd/group reads so an
+	// oversized regular file bound onto /etc/passwd cannot exhaust daemon memory.
+	maxAccountFileBytes = 4 << 20
 )
 
 type accountSpec struct {
@@ -39,6 +43,7 @@ type accountSpec struct {
 	groupData      []byte
 	createRunHome  bool
 	setIdentityEnv bool
+	unsetUserEnv   bool
 	username       string
 	homeDir        string
 }
@@ -104,22 +109,26 @@ func resolveUserEntry(
 	uidSwitched, chownHome bool,
 	spec *accountSpec,
 ) (username string, userMapped, passwdOK bool, err error) {
-	rawPasswd, ok, reason := readRegularFile(passwdPath)
+	effectivePasswdPath, passwdBound := resolveAccountSourcePath(opts.Binds, passwdPath, DefaultPasswdPath)
+	rawPasswd, ok, reason := readRegularFile(effectivePasswdPath)
 	var byUID map[uint32]passwdEntry
 	var usedNames map[string]struct{}
 	if !ok {
-		if uidSwitched {
+		if uidSwitched && !passwdBound {
 			log.Warn("isolation: skip /etc/passwd synthesis for uid %d: %s", uid, reason)
 		}
 	} else {
 		passwdOK = true
 		byUID, usedNames = parsePasswd(rawPasswd)
 		if entry, exists := byUID[uid]; exists {
-			if uidSwitched && validUsername(entry.username) && filepath.IsAbs(entry.homeDir) &&
+			if (uidSwitched || passwdBound) && validUsername(entry.username) && filepath.IsAbs(entry.homeDir) &&
 				!strings.ContainsAny(entry.homeDir, ":\r\n\x00") {
 				spec.setIdentityEnv = true
 				spec.username = entry.username
 				spec.homeDir = entry.homeDir
+			} else if uidSwitched {
+				spec.setIdentityEnv = true
+				spec.unsetUserEnv = true
 			}
 			return entry.username, true, true, nil
 		}
@@ -129,18 +138,30 @@ func resolveUserEntry(
 		return "", false, false, nil
 	}
 
-	username = chooseSyntheticName("session", "execd_u", uid, usedNames)
+	hostedHome := "/tmp/" + HostedTmpHomeSubdir
 	homeDir := DefaultRuntimeHomeMount
-	if opts.TmpDir != "" && !OverlaysCoverPath(opts.Overlays, "/tmp") {
+	if opts.TmpDir != "" && !OverlaysCoverPath(opts.Overlays, "/tmp") &&
+		!pathsCoverPath(opts.ExtraWritable, hostedHome) && !bindsCoverPath(opts.Binds, hostedHome) {
 		if err := prepareHostedHomeDir(filepath.Join(opts.TmpDir, HostedTmpHomeSubdir), uid, gid, chownHome); err != nil {
 			return "", false, passwdOK, err
 		}
-		homeDir = "/tmp/" + HostedTmpHomeSubdir
+		homeDir = hostedHome
 	} else {
 		spec.createRunHome = true
 	}
 
-	if passwdOK && !bindsCoverDest(opts.Binds, DefaultPasswdPath) {
+	if passwdBound {
+		// Caller explicitly bound /etc/passwd (or /etc) without mapping this
+		// UID: still provide a writable HOME, and strip inherited daemon
+		// USER/LOGNAME on UID switch without claiming an unmapped username.
+		spec.setIdentityEnv = true
+		spec.unsetUserEnv = uidSwitched
+		spec.homeDir = homeDir
+		return "", false, passwdOK, nil
+	}
+
+	username = chooseSyntheticName("session", "execd_u", uid, usedNames)
+	if passwdOK {
 		line := fmt.Sprintf("%s:x:%d:%d:isolated session user:%s:%s", username, uid, gid, homeDir, shellPath)
 		spec.passwdData = appendAccountLine(rawPasswd, line)
 	}
@@ -158,7 +179,7 @@ func resolveGroupEntry(
 	username string,
 	spec *accountSpec,
 ) {
-	if bindsCoverDest(binds, DefaultGroupPath) {
+	if bindsCoverPath(binds, DefaultGroupPath) {
 		return
 	}
 	rawGroup, ok, reason := readRegularFile(groupPath)
@@ -179,17 +200,68 @@ func resolveGroupEntry(
 	spec.groupData = appendAccountLine(rawGroup, fmt.Sprintf("%s:x:%d:%s", groupName, gid, username))
 }
 
-func bindsCoverDest(binds []BindMount, target string) bool {
+// pathsCoverPath reports whether any path equals target or is an ancestor of
+// target.
+func pathsCoverPath(paths []string, target string) bool {
+	cleanedTarget := filepath.Clean(target)
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		cleaned := filepath.Clean(p)
+		if cleaned == cleanedTarget || cleaned == "/" ||
+			strings.HasPrefix(cleanedTarget, cleaned+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// bindsCoverPath reports whether any bind mounts at target or an ancestor of
+// target, shadowing earlier mounts in that subtree inside bwrap.
+func bindsCoverPath(binds []BindMount, target string) bool {
+	cleanedTarget := filepath.Clean(target)
 	for _, b := range binds {
 		dest := b.Dest
 		if dest == "" {
 			dest = b.Source
 		}
-		if filepath.Clean(dest) == target {
+		cleanedDest := filepath.Clean(dest)
+		if cleanedDest == cleanedTarget || cleanedDest == "/" ||
+			strings.HasPrefix(cleanedTarget, cleanedDest+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// resolveAccountSourcePath returns the host file that will back namespacePath
+// after caller binds are applied, and whether a caller bind covers it. When
+// multiple binds match, the last one wins to mirror bwrap's mount order.
+func resolveAccountSourcePath(binds []BindMount, defaultHostPath, namespacePath string) (string, bool) {
+	cleanedTarget := filepath.Clean(namespacePath)
+	resolved := defaultHostPath
+	bound := false
+	for _, b := range binds {
+		dest := b.Dest
+		if dest == "" {
+			dest = b.Source
+		}
+		cleanedDest := filepath.Clean(dest)
+		switch {
+		case cleanedDest == cleanedTarget:
+			resolved = b.Source
+			bound = true
+		case cleanedDest == "/":
+			resolved = filepath.Join(b.Source, strings.TrimPrefix(cleanedTarget, "/"))
+			bound = true
+		case strings.HasPrefix(cleanedTarget, cleanedDest+"/"):
+			rel := strings.TrimPrefix(cleanedTarget, cleanedDest+"/")
+			resolved = filepath.Join(b.Source, rel)
+			bound = true
+		}
+	}
+	return resolved, bound
 }
 
 func prepareHostedHomeDir(dir string, uid, gid uint32, chown bool) error {
@@ -230,7 +302,10 @@ func readRegularFile(path string) ([]byte, bool, string) {
 	if !info.Mode().IsRegular() {
 		return nil, false, cleaned + " is not a regular file"
 	}
-	// #nosec G304 -- reading trusted host /etc/passwd or /etc/group
+	if info.Size() > maxAccountFileBytes {
+		return nil, false, fmt.Sprintf("%s exceeds %d bytes", cleaned, maxAccountFileBytes)
+	}
+	// #nosec G304 -- reading trusted host or allowlist-validated bound account file
 	data, err := os.ReadFile(cleaned)
 	if err != nil {
 		return nil, false, err.Error()

@@ -120,15 +120,26 @@ func TestResolveAccount(t *testing.T) {
 		assert.Contains(t, string(spec.groupData), "execd_g_100000:x:100000:execd_u_100000\n")
 	})
 
-	t.Run("explicit_caller_bind_skips_ro_bind_data_synthesis", func(t *testing.T) {
+	t.Run("explicit_caller_bind_skips_synthesis_and_adopts_bound_entry", func(t *testing.T) {
 		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/sh\n", "root:x:0:\n")
-		uid, gid := uint32(100000), uint32(100000)
+		boundDir := t.TempDir()
+		boundPasswd := filepath.Join(boundDir, "passwd")
+		require.NoError(t, os.WriteFile(
+			boundPasswd,
+			[]byte("root:x:0:0:root:/root:/bin/sh\ncustom_u:x:100000:100001::/workspace/home:/bin/bash\n"),
+			0o644,
+		))
+		uid, gid := uint32(100000), uint32(100001)
+
+		// Direct file bind to /etc/passwd: no --ro-bind-data for passwd, and
+		// identity env + /etc/group member match the bound passwd entry.
 		spec, err := resolveAccount(accountResolveInput{
 			opts: WrapOptions{
+				TmpDir:  t.TempDir(),
 				Uid:     &uid,
 				Gid:     &gid,
 				UidMode: UidModeUserns,
-				Binds:   []BindMount{{Source: "/workspace/passwd", Dest: DefaultPasswdPath, ReadOnly: true}},
+				Binds:   []BindMount{{Source: boundPasswd, Dest: DefaultPasswdPath, ReadOnly: true}},
 			},
 			shellPath:  "/bin/sh",
 			passwdPath: p,
@@ -136,7 +147,91 @@ func TestResolveAccount(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Empty(t, spec.passwdData, "must not stack --ro-bind-data beneath a caller /etc/passwd bind")
-		assert.NotEmpty(t, spec.groupData)
+		assert.True(t, spec.setIdentityEnv)
+		assert.Equal(t, "custom_u", spec.username)
+		assert.Equal(t, "/workspace/home", spec.homeDir)
+		assert.Contains(t, string(spec.groupData), "session_100001:x:100001:custom_u\n")
+
+		// Ancestor bind to /etc: both passwd and group --ro-bind-data are
+		// skipped because /etc shadows them, and <source>/passwd is read.
+		specEtc, err := resolveAccount(accountResolveInput{
+			opts: WrapOptions{
+				Uid:     &uid,
+				Gid:     &gid,
+				UidMode: UidModeUserns,
+				Binds:   []BindMount{{Source: boundDir, Dest: "/etc", ReadOnly: true}},
+			},
+			shellPath:  "/bin/sh",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, specEtc.passwdData)
+		assert.Empty(t, specEtc.groupData)
+		assert.Equal(t, "custom_u", specEtc.username)
+		assert.Equal(t, "/workspace/home", specEtc.homeDir)
+
+		// Bound passwd lacking the target UID keeps HOME writable and strips
+		// inherited daemon USER/LOGNAME instead of inventing an unmapped name.
+		unmappedUID := uint32(199999)
+		specUnmapped, err := resolveAccount(accountResolveInput{
+			opts: WrapOptions{
+				Uid:     &unmappedUID,
+				Gid:     &gid,
+				UidMode: UidModeUserns,
+				Binds:   []BindMount{{Source: boundPasswd, Dest: DefaultPasswdPath, ReadOnly: true}},
+			},
+			shellPath:  "/bin/sh",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, specUnmapped.passwdData)
+		assert.Empty(t, specUnmapped.username)
+		assert.True(t, specUnmapped.unsetUserEnv)
+		assert.Equal(t, DefaultRuntimeHomeMount, specUnmapped.homeDir)
+	})
+
+	t.Run("caller_bind_covering_tmp_falls_back_to_runtime_home", func(t *testing.T) {
+		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/sh\n", "root:x:0:\n")
+		hostedTmp := t.TempDir()
+		uid, gid := uint32(100000), uint32(100000)
+
+		for _, dest := range []string{"/tmp", "/tmp/home"} {
+			spec, err := resolveAccount(accountResolveInput{
+				opts: WrapOptions{
+					TmpDir:  hostedTmp,
+					Uid:     &uid,
+					Gid:     &gid,
+					UidMode: UidModeUserns,
+					Binds:   []BindMount{{Source: "/workspace/tmp", Dest: dest}},
+				},
+				shellPath:  "/bin/sh",
+				passwdPath: p,
+				groupPath:  g,
+			})
+			require.NoError(t, err)
+			assert.True(t, spec.createRunHome, "bind on %s shadows hosted /tmp/home", dest)
+			assert.Equal(t, DefaultRuntimeHomeMount, spec.homeDir)
+			assert.Contains(t, string(spec.passwdData), ":"+DefaultRuntimeHomeMount+":/bin/sh\n")
+		}
+		specExtra, err := resolveAccount(accountResolveInput{
+			opts: WrapOptions{
+				TmpDir:        hostedTmp,
+				Uid:           &uid,
+				Gid:           &gid,
+				UidMode:       UidModeUserns,
+				ExtraWritable: []string{"/tmp"},
+			},
+			shellPath:  "/bin/sh",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.True(t, specExtra.createRunHome)
+		assert.Equal(t, DefaultRuntimeHomeMount, specExtra.homeDir)
+		_, statErr := os.Stat(filepath.Join(hostedTmp, HostedTmpHomeSubdir))
+		assert.True(t, os.IsNotExist(statErr), "must not create dead /tmp/home inside shadowed TmpDir")
 	})
 
 	t.Run("missing_or_symlink_passwd_degrades_gracefully", func(t *testing.T) {
