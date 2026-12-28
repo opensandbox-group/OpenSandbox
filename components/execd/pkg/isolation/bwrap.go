@@ -34,18 +34,20 @@ type bwrapLifecycleArgv struct {
 	statusFD   string
 }
 
-// buildArgv constructs the legacy bwrap command line from wrap options.
-func buildArgv(opts WrapOptions, seccompFd string) ([]string, error) {
-	return buildArgvWithLifecycle(opts, seccompFd, nil)
+type bwrapAccountArgv struct {
+	passwdFD string
+	groupFD  string
+	spec     accountSpec
 }
 
-// buildArgvWithLifecycle constructs the bwrap command line and, when lifecycle
-// is non-nil, executes the native fail-closed workload gate directly through
-// its inherited descriptor.
-func buildArgvWithLifecycle(
+// buildArgvFull constructs the bwrap command line and, when lifecycle is
+// non-nil, executes the native fail-closed workload gate directly through its
+// inherited descriptor.
+func buildArgvFull(
 	opts WrapOptions,
 	seccompFd string,
 	lifecycle *bwrapLifecycleArgv,
+	account *bwrapAccountArgv,
 ) ([]string, error) {
 	if err := validateWrapOptions(opts); err != nil {
 		return nil, err
@@ -84,6 +86,8 @@ func buildArgvWithLifecycle(
 		argv = append(argv, "--bind", p, p)
 	}
 
+	argv = append(argv, bwrapAccountFileSegment(account)...)
+
 	for _, b := range opts.Binds {
 		dest := b.Dest
 		if dest == "" {
@@ -99,8 +103,10 @@ func buildArgvWithLifecycle(
 	// Mount trusted /run, /dev and /proc last to hide host state and protect the gate's /proc/self/fd path.
 	// The parent mount namespace is trusted; concurrent procfs replacement requires an execveat-based launcher.
 	argv = append(argv, "--tmpfs", "/run", "--dev", "/dev", "--proc", "/proc")
+	argv = append(argv, bwrapAccountHomeSegment(account, useUserns)...)
 
 	argv = append(argv, bwrapEnvSegment(opts.EnvPassthrough)...)
+	argv = append(argv, bwrapAccountEnvSegment(account)...)
 
 	if seccompFd != "" {
 		argv = append(argv, "--seccomp", seccompFd)
@@ -226,6 +232,49 @@ func validateWrapOptions(opts WrapOptions) error {
 		return err
 	}
 	return validateBinds(opts.Binds)
+}
+
+func bwrapAccountFileSegment(account *bwrapAccountArgv) []string {
+	if account == nil {
+		return nil
+	}
+	var argv []string
+	// --perms 0444 must precede each --ro-bind-data (bwrap defaults to 0600).
+	if account.passwdFD != "" {
+		argv = append(argv, "--perms", "0444", "--ro-bind-data", account.passwdFD, DefaultPasswdPath)
+	}
+	if account.groupFD != "" {
+		argv = append(argv, "--perms", "0444", "--ro-bind-data", account.groupFD, DefaultGroupPath)
+	}
+	return argv
+}
+
+func bwrapAccountHomeSegment(account *bwrapAccountArgv, useUserns bool) []string {
+	if account == nil || !account.spec.createRunHome {
+		return nil
+	}
+	perms := "0777"
+	if useUserns {
+		perms = "0700"
+	}
+	return []string{"--perms", perms, "--dir", DefaultRuntimeHomeMount}
+}
+
+func bwrapAccountEnvSegment(account *bwrapAccountArgv) []string {
+	if account == nil || !account.spec.setIdentityEnv {
+		return nil
+	}
+	var argv []string
+	if account.spec.homeDir != "" {
+		argv = append(argv, "--setenv", "HOME", account.spec.homeDir)
+	}
+	if account.spec.username != "" {
+		argv = append(argv,
+			"--setenv", "USER", account.spec.username,
+			"--setenv", "LOGNAME", account.spec.username,
+		)
+	}
+	return argv
 }
 
 func validateExtraWritableOpts(extraWritable []string, overlays []OverlaySpec, extraHideRoot string) error {

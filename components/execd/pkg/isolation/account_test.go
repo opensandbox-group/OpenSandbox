@@ -1,0 +1,161 @@
+// Copyright 2026 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package isolation
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func writeAccountFixtures(t *testing.T, passwdContent, groupContent string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "passwd")
+	g := filepath.Join(dir, "group")
+	require.NoError(t, os.WriteFile(p, []byte(passwdContent), 0o644))
+	require.NoError(t, os.WriteFile(g, []byte(groupContent), 0o644))
+	return p, g
+}
+
+func TestResolveAccount(t *testing.T) {
+	t.Run("current_mapped_identity_is_noop", func(t *testing.T) {
+		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/bash\n", "root:x:0:\n")
+		tmpDir := t.TempDir()
+		spec, err := resolveAccount(accountResolveInput{
+			opts:       WrapOptions{TmpDir: tmpDir},
+			shellPath:  "/bin/bash",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, spec.passwdData)
+		assert.Empty(t, spec.groupData)
+		assert.False(t, spec.setIdentityEnv)
+		_, statErr := os.Stat(filepath.Join(tmpDir, HostedTmpHomeSubdir))
+		assert.True(t, os.IsNotExist(statErr))
+	})
+
+	t.Run("switched_mapped_uid_normalizes_env_without_duplicate_entry", func(t *testing.T) {
+		p, g := writeAccountFixtures(
+			t,
+			"root:x:0:0:root:/root:/bin/bash\nubuntu:x:1000:1000::/home/ubuntu:/bin/bash\n",
+			"root:x:0:\nubuntu:x:1000:\n",
+		)
+		uid, gid := uint32(1000), uint32(1000)
+		spec, err := resolveAccount(accountResolveInput{
+			opts:       WrapOptions{Uid: &uid, Gid: &gid},
+			shellPath:  "/bin/bash",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, spec.passwdData)
+		assert.Empty(t, spec.groupData)
+		assert.True(t, spec.setIdentityEnv)
+		assert.Equal(t, "ubuntu", spec.username)
+		assert.Equal(t, "/home/ubuntu", spec.homeDir)
+	})
+
+	t.Run("unmapped_uid_with_hosted_tmp_and_no_trailing_newline", func(t *testing.T) {
+		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/sh", "root:x:0:")
+		tmpDir := t.TempDir()
+		uid, gid := uint32(100000), uint32(100001)
+		spec, err := resolveAccount(accountResolveInput{
+			opts:       WrapOptions{TmpDir: tmpDir, Uid: &uid, Gid: &gid, UidMode: UidModeUserns},
+			shellPath:  "/bin/bash",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.False(t, spec.createRunHome)
+		assert.Equal(t, "/tmp/home", spec.homeDir)
+		assert.Equal(t, []string{
+			"root:x:0:0:root:/root:/bin/sh",
+			"session_100000:x:100000:100001:isolated session user:/tmp/home:/bin/bash",
+		}, strings.Split(strings.TrimSuffix(string(spec.passwdData), "\n"), "\n"))
+		assert.Equal(t, []string{
+			"root:x:0:",
+			"session_100001:x:100001:session_100000",
+		}, strings.Split(strings.TrimSuffix(string(spec.groupData), "\n"), "\n"))
+		info, err := os.Stat(filepath.Join(tmpDir, HostedTmpHomeSubdir))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+	})
+
+	t.Run("unmapped_uid_without_hosted_tmp_uses_run_home_and_handles_name_collision", func(t *testing.T) {
+		p, g := writeAccountFixtures(
+			t,
+			"root:x:0:0:root:/root:/bin/sh\nsession_100000:x:2000:2000::/home/x:/bin/sh\n",
+			"root:x:0:\nsession_100000:x:2000:\n",
+		)
+		uid, gid := uint32(100000), uint32(100000)
+		spec, err := resolveAccount(accountResolveInput{
+			opts:       WrapOptions{Uid: &uid, Gid: &gid, UidMode: UidModeUserns},
+			shellPath:  "/bin/sh",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.True(t, spec.createRunHome)
+		assert.Equal(t, DefaultRuntimeHomeMount, spec.homeDir)
+		assert.Equal(t, "execd_u_100000", spec.username)
+		assert.Contains(t, string(spec.passwdData), "execd_u_100000:x:100000:100000:isolated session user:/run/session-home:/bin/sh\n")
+		assert.Contains(t, string(spec.groupData), "execd_g_100000:x:100000:execd_u_100000\n")
+	})
+
+	t.Run("explicit_caller_bind_skips_ro_bind_data_synthesis", func(t *testing.T) {
+		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/sh\n", "root:x:0:\n")
+		uid, gid := uint32(100000), uint32(100000)
+		spec, err := resolveAccount(accountResolveInput{
+			opts: WrapOptions{
+				Uid:     &uid,
+				Gid:     &gid,
+				UidMode: UidModeUserns,
+				Binds:   []BindMount{{Source: "/workspace/passwd", Dest: DefaultPasswdPath, ReadOnly: true}},
+			},
+			shellPath:  "/bin/sh",
+			passwdPath: p,
+			groupPath:  g,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, spec.passwdData, "must not stack --ro-bind-data beneath a caller /etc/passwd bind")
+		assert.NotEmpty(t, spec.groupData)
+	})
+
+	t.Run("missing_or_symlink_passwd_degrades_gracefully", func(t *testing.T) {
+		dir := t.TempDir()
+		realFile := filepath.Join(dir, "real")
+		linkFile := filepath.Join(dir, "link")
+		require.NoError(t, os.WriteFile(realFile, []byte("root:x:0:0:root:/root:/bin/sh\n"), 0o644))
+		require.NoError(t, os.Symlink(realFile, linkFile))
+		uid := uint32(100000)
+
+		for _, pp := range []string{filepath.Join(dir, "missing"), linkFile} {
+			spec, err := resolveAccount(accountResolveInput{
+				opts:       WrapOptions{Uid: &uid, UidMode: UidModeUserns},
+				passwdPath: pp,
+				groupPath:  filepath.Join(dir, "missing-group"),
+			})
+			require.NoError(t, err)
+			assert.Empty(t, spec.passwdData)
+			assert.True(t, spec.setIdentityEnv)
+		}
+	})
+}

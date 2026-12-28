@@ -25,6 +25,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func buildArgv(opts WrapOptions, seccompFd string) ([]string, error) {
+	return buildArgvFull(opts, seccompFd, nil, nil)
+}
+
+func buildArgvWithLifecycle(
+	opts WrapOptions,
+	seccompFd string,
+	lifecycle *bwrapLifecycleArgv,
+) ([]string, error) {
+	return buildArgvFull(opts, seccompFd, lifecycle, nil)
+}
+
 func TestBuildArgv_NamespaceFlags(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1049,4 +1061,73 @@ func TestBuildArgv_ExtraWritableStackValidation(t *testing.T) {
 		_, err := buildArgv(opts, "")
 		require.NoError(t, err)
 	})
+}
+
+func TestBuildArgv_AccountSynthesisOrderAndEnv(t *testing.T) {
+	u, g := uint32(100000), uint32(100001)
+	opts := basicWrapOpts()
+	opts.Overlays = []OverlaySpec{{Path: "/etc", Mode: WorkspaceOverlay}}
+	opts.ExtraWritable = []string{"/data"}
+	opts.Binds = []BindMount{{Source: "/workspace/file", Dest: "/mnt/file", ReadOnly: true}}
+	opts.EnvPassthrough = EnvSpec{Mode: EnvModeAllow, Keys: []string{"PATH"}}
+	opts.Uid = &u
+	opts.Gid = &g
+
+	argv, err := buildArgvFull(opts, "3", nil, &bwrapAccountArgv{
+		passwdFD: "4",
+		groupFD:  "5",
+		spec: accountSpec{
+			createRunHome:  true,
+			setIdentityEnv: true,
+			username:       "session_100000",
+			homeDir:        DefaultRuntimeHomeMount,
+		},
+	})
+	require.NoError(t, err)
+
+	overlayIdx := indexArgvSequence(argv, "--overlay-src", "/etc", "--tmp-overlay", "/etc")
+	extraIdx := indexArgvSequence(argv, "--bind", "/data", "/data")
+	passwdIdx := indexArgvSequence(argv, "--perms", "0444", "--ro-bind-data", "4", "/etc/passwd")
+	groupIdx := indexArgvSequence(argv, "--perms", "0444", "--ro-bind-data", "5", "/etc/group")
+	callerBindIdx := indexArgvSequence(argv, "--ro-bind", "/workspace/file", "/mnt/file")
+	runTmpfsIdx := indexArgvSequence(argv, "--tmpfs", "/run")
+	homeDirIdx := indexArgvSequence(argv, "--perms", "0777", "--dir", DefaultRuntimeHomeMount)
+	clearEnvIdx := indexOf(argv, "--clearenv")
+	homeEnvIdx := indexArgvSequence(argv, "--setenv", "HOME", DefaultRuntimeHomeMount)
+	userEnvIdx := indexArgvSequence(argv, "--setenv", "USER", "session_100000")
+	lognameEnvIdx := indexArgvSequence(argv, "--setenv", "LOGNAME", "session_100000")
+
+	require.GreaterOrEqual(t, overlayIdx, 0)
+	require.Greater(t, extraIdx, overlayIdx)
+	require.Greater(t, passwdIdx, extraIdx)
+	require.Greater(t, groupIdx, passwdIdx)
+	require.Greater(t, callerBindIdx, groupIdx)
+	require.Greater(t, runTmpfsIdx, callerBindIdx)
+	require.Greater(t, homeDirIdx, runTmpfsIdx)
+	require.Greater(t, clearEnvIdx, homeDirIdx)
+	require.Greater(t, homeEnvIdx, clearEnvIdx)
+	require.Greater(t, userEnvIdx, homeEnvIdx)
+	require.Greater(t, lognameEnvIdx, userEnvIdx)
+}
+
+func TestAppendAccountFiles_MemfdPayloads(t *testing.T) {
+	cmd := exec.Command("true")
+	defer closeExtraFilesFrom(cmd, 0)
+
+	passwdPayload := []byte("session_100000:x:100000:100000::/tmp/home:/bin/sh\n")
+	groupPayload := []byte("session_100000:x:100000:session_100000\n")
+	accountArgv, err := appendAccountFiles(cmd, accountSpec{
+		passwdData: passwdPayload,
+		groupData:  groupPayload,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, accountArgv)
+	assert.Equal(t, "3", accountArgv.passwdFD)
+	assert.Equal(t, "4", accountArgv.groupFD)
+	require.Len(t, cmd.ExtraFiles, 2)
+
+	got := make([]byte, len(passwdPayload))
+	n, err := cmd.ExtraFiles[0].Read(got)
+	require.NoError(t, err)
+	assert.Equal(t, passwdPayload, got[:n])
 }
