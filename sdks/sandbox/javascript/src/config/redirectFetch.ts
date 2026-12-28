@@ -427,9 +427,9 @@ export function createRedirectSafeFetch(
 
         if (hop >= maxRedirects) {
           throw new SandboxApiException({
-            message:
-              `Too many redirects (>${maxRedirects}) while following a request with ` +
-              "protected OpenSandbox headers.",
+            message: write
+              ? `Too many redirects (>${maxRedirects}) while following a ${method} request.`
+              : `Too many redirects (>${maxRedirects}) while following a request with protected OpenSandbox headers.`,
           });
         }
 

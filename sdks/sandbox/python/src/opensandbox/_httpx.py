@@ -105,7 +105,8 @@ _WRITE_REDIRECT = "opensandbox.write_redirect"
 
 
 def _record_write_redirect(response: httpx.Response) -> None:
-    # httpx copies request extensions to the next hop. Check the actual method
+    # This relies on httpx running response hooks before _build_redirect_request
+    # and propagating request.extensions to the next hop. Check the actual method
     # there, after caller hooks and only if httpx really follows the redirect.
     if response.has_redirect_location and response.request.method not in ("GET", "HEAD"):
         response.request.extensions[_WRITE_REDIRECT] = (

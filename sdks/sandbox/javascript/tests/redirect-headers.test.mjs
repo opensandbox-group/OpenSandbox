@@ -368,10 +368,12 @@ test("write redirects never silently become GET", async () => {
   }
 });
 
-test("lifecycle and execd refuse a redirected delete before reaching the target", async () => {
+test("lifecycle and execd reject write downgrades before reaching the target", async () => {
   const methods = [];
-  const source = await startServer((req, res) => {
+  let body = "";
+  const source = await startServer(async (req, res) => {
     methods.push(req.method);
+    for await (const chunk of req) body += chunk;
     if (req.url !== "/final") res.writeHead(303, { location: "/final" });
     res.end();
   });
@@ -382,9 +384,12 @@ test("lifecycle and execd refuse a redirected delete before reaching the target"
     const factory = new DefaultAdapterFactory();
     const { sandboxes } = factory.createLifecycleStack({ connectionConfig, lifecycleBaseUrl: source.origin });
     const { commands } = factory.createExecdStack({ connectionConfig, execdBaseUrl: source.origin });
+    const payload = { image: { uri: "alpine:latest" }, entrypoint: ["sleep", "60"] };
+    await assert.rejects(sandboxes.createSandbox(payload), /303.*POST.*GET/);
+    assert.deepEqual(JSON.parse(body), payload);
     await assert.rejects(sandboxes.deleteSandbox("sandbox-id"), /303.*DELETE.*GET/);
     await assert.rejects(commands.interrupt("command-id"), /303.*DELETE.*GET/);
-    assert.deepEqual(methods, ["DELETE", "DELETE"]);
+    assert.deepEqual(methods, ["POST", "DELETE", "DELETE"]);
   } finally {
     await source.close();
   }
@@ -507,7 +512,7 @@ test("an explicit redirect mode is never overridden", async () => {
 
 test("too many redirects fail instead of looping forever", async () => {
   const server = await startServer((req, res) => {
-    res.writeHead(302, { location: "/loop" });
+    res.writeHead(307, { location: "/loop" });
     res.end();
   });
 
@@ -518,7 +523,11 @@ test("too many redirects fail instead of looping forever", async () => {
         safeFetch(`${server.origin}/loop`, {
           headers: { "OPEN-SANDBOX-API-KEY": "tenant-secret" },
         }),
-      /Too many redirects/,
+      /Too many redirects.*protected OpenSandbox headers/,
+    );
+    await assert.rejects(
+      safeFetch(`${server.origin}/loop`, { method: "POST", body: "payload" }),
+      /Too many redirects.*POST request\.$/,
     );
   } finally {
     await server.close();
