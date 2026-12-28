@@ -59,6 +59,10 @@ from opensandbox_server.services.docker.runtime import (
     DockerRuntimeMixin,
 )
 from opensandbox_server.services.docker.volumes import DockerVolumesMixin
+from opensandbox_server.services.lifecycle_history import (
+    load_sandbox_for_history_delete,
+    record_lifecycle_history_expired,
+)
 from opensandbox_server.services.docker.networking import (
     EGRESS_SIDECAR_LABEL,
     HOST_NETWORK_MODE,
@@ -481,6 +485,9 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         except (TypeError, json.JSONDecodeError):
             mount_keys = []
 
+        final_sandbox = load_sandbox_for_history_delete(
+            lambda: self._container_to_sandbox(container, sandbox_id)
+        )
         try:
             state = container.attrs.get("State", {})
             if state.get("Running", False):
@@ -514,6 +521,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         self._release_ossfs_mounts(mount_keys)
         self._cleanup_managed_volumes(sandbox_id, managed_volumes)
         self._metadata_store.delete(sandbox_id)
+        record_lifecycle_history_expired(sandbox_id, final_sandbox)
 
     def _restore_existing_sandboxes(self) -> None:
         """Rebuild expiration timers and mount references from Docker list labels.
