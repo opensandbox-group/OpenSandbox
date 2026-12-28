@@ -201,8 +201,7 @@ func resolveUserEntry(
 
 	hostedHome := "/tmp/" + HostedTmpHomeSubdir
 	homeDir := DefaultRuntimeHomeMount
-	if opts.TmpDir != "" && !OverlaysCoverPath(opts.Overlays, hostedHome) &&
-		!pathsCoverPath(opts.ExtraWritable, hostedHome) && !bindsCoverPath(opts.Binds, hostedHome) {
+	if canUseHostedTmpHome(opts, hostedHome) {
 		if !skipHomePrepare {
 			if err := prepareHostedHomeDir(filepath.Join(opts.TmpDir, HostedTmpHomeSubdir), uid, gid, chownHome); err != nil {
 				return "", false, passwdOK, err
@@ -261,6 +260,54 @@ func resolveGroupEntry(
 		username = ""
 	}
 	spec.groupData = appendAccountLine(rawGroup, fmt.Sprintf("%s:x:%d:%s", groupName, gid, username))
+}
+
+// canUseHostedTmpHome reports whether <opts.TmpDir>/home remains visible at
+// /tmp/home after overlays, upper-root hide tmpfs mounts, extra_writable, and
+// caller binds are applied in bwrap.
+func canUseHostedTmpHome(opts WrapOptions, hostedHome string) bool {
+	return opts.TmpDir != "" &&
+		!OverlaysCoverPath(opts.Overlays, hostedHome) &&
+		!pathsCoverPath(upperHideRoots(opts.Overlays, opts.TmpDir), hostedHome) &&
+		!pathsCoverPath(opts.ExtraWritable, hostedHome) &&
+		!bindsCoverPath(opts.Binds, hostedHome)
+}
+
+// upperHideRoots returns the roots to hide in-namespace: one per overlay
+// upper root plus the /tmp backing dir's derived root, deduped. Dir(Dir(
+// upper|tmpDir)) yields the operator-configured upper root for both.
+func upperHideRoots(overlays []OverlaySpec, tmpDir string) []string {
+	roots := distinctUpperRoots(overlays)
+	if tmpDir == "" {
+		return roots
+	}
+	root := filepath.Dir(filepath.Dir(tmpDir))
+	for _, r := range roots {
+		if r == root {
+			return roots
+		}
+	}
+	return append(roots, root)
+}
+
+// distinctUpperRoots returns one hidden root per distinct upper root
+// containing a persistent overlay upper: filepath.Dir(filepath.Dir(upper)),
+// i.e. the operator-configured upper_root itself.
+func distinctUpperRoots(overlays []OverlaySpec) []string {
+	seen := make(map[string]struct{})
+	var roots []string
+	for _, ov := range overlays {
+		if ov.Mode != WorkspaceOverlay || ov.UpperDir == "" {
+			continue
+		}
+		root := filepath.Dir(filepath.Dir(ov.UpperDir))
+		if _, ok := seen[root]; ok {
+			continue
+		}
+		seen[root] = struct{}{}
+		roots = append(roots, root)
+	}
+	return roots
 }
 
 // pathsCoverPath reports whether any path equals target or is an ancestor of

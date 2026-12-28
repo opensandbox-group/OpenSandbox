@@ -35,10 +35,17 @@ func writeAccountFixtures(t *testing.T, passwdContent, groupContent string) (str
 	return p, g
 }
 
+func newHostedTmpDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "isolation", "session-1", "tmp")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	return dir
+}
+
 func TestResolveAccount(t *testing.T) {
 	t.Run("current_mapped_identity_is_noop", func(t *testing.T) {
 		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/bash\n", "root:x:0:\n")
-		tmpDir := t.TempDir()
+		tmpDir := newHostedTmpDir(t)
 		spec, err := resolveAccount(accountResolveInput{
 			opts:       WrapOptions{TmpDir: tmpDir},
 			shellPath:  "/bin/bash",
@@ -76,7 +83,7 @@ func TestResolveAccount(t *testing.T) {
 
 	t.Run("unmapped_uid_with_hosted_tmp_and_no_trailing_newline", func(t *testing.T) {
 		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/sh", "root:x:0:")
-		tmpDir := t.TempDir()
+		tmpDir := newHostedTmpDir(t)
 		uid, gid := uint32(100000), uint32(100001)
 		spec, err := resolveAccount(accountResolveInput{
 			opts:       WrapOptions{TmpDir: tmpDir, Uid: &uid, Gid: &gid, UidMode: UidModeUserns},
@@ -136,7 +143,7 @@ func TestResolveAccount(t *testing.T) {
 		// identity env + /etc/group member match the bound passwd entry.
 		spec, err := resolveAccount(accountResolveInput{
 			opts: WrapOptions{
-				TmpDir:  t.TempDir(),
+				TmpDir:  newHostedTmpDir(t),
 				Uid:     &uid,
 				Gid:     &gid,
 				UidMode: UidModeUserns,
@@ -195,7 +202,7 @@ func TestResolveAccount(t *testing.T) {
 
 	t.Run("caller_bind_covering_tmp_falls_back_to_runtime_home", func(t *testing.T) {
 		p, g := writeAccountFixtures(t, "root:x:0:0:root:/root:/bin/sh\n", "root:x:0:\n")
-		hostedTmp := t.TempDir()
+		hostedTmp := newHostedTmpDir(t)
 		uid, gid := uint32(100000), uint32(100000)
 
 		for _, dest := range []string{"/tmp", "/tmp/home"} {
@@ -251,6 +258,36 @@ func TestResolveAccount(t *testing.T) {
 		assert.True(t, specOverlayHome.createRunHome, "overlay on /tmp/home shadows hosted /tmp/home")
 		assert.Equal(t, DefaultRuntimeHomeMount, specOverlayHome.homeDir)
 		assert.Contains(t, string(specOverlayHome.passwdData), ":"+DefaultRuntimeHomeMount+":/bin/sh\n")
+
+		// Operator upper_root = /tmp/home (derived from TmpDir or an overlay
+		// UpperDir) makes bwrap mount --tmpfs /tmp/home after --bind TmpDir /tmp.
+		for _, opts := range []WrapOptions{
+			{
+				TmpDir:  "/tmp/home/session-1/tmp",
+				Uid:     &uid,
+				Gid:     &gid,
+				UidMode: UidModeUserns,
+			},
+			{
+				TmpDir:  hostedTmp,
+				Uid:     &uid,
+				Gid:     &gid,
+				UidMode: UidModeUserns,
+				Overlays: []OverlaySpec{
+					{Path: "/workspace", Mode: WorkspaceOverlay, UpperDir: "/tmp/home/session-1/upper"},
+				},
+			},
+		} {
+			specHideRoot, err := resolveAccount(accountResolveInput{
+				opts:       opts,
+				shellPath:  "/bin/sh",
+				passwdPath: p,
+				groupPath:  g,
+			})
+			require.NoError(t, err)
+			assert.True(t, specHideRoot.createRunHome, "hidden upper root at /tmp/home shadows hosted /tmp/home")
+			assert.Equal(t, DefaultRuntimeHomeMount, specHideRoot.homeDir)
+		}
 
 		_, statErr := os.Stat(filepath.Join(hostedTmp, HostedTmpHomeSubdir))
 		assert.True(t, os.IsNotExist(statErr), "must not create dead /tmp/home inside shadowed TmpDir")
