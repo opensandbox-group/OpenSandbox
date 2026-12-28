@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -260,6 +261,19 @@ func Test_WebSocketProxy_ForwardedProto(t *testing.T) {
 			_, _, err := websocket.Dial(context.Background(), proxyURL+"/ws", &websocket.DialOptions{HTTPHeader: header})
 			require.Error(t, err)
 			require.Equal(t, []string{test.want}, <-got)
+		})
+	}
+}
+
+func Test_BuildBackendRequestHeader_ForwardedProtoOverTLS(t *testing.T) {
+	for _, incoming := range []string{"", "http"} {
+		t.Run("incoming "+strconv.Quote(incoming), func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+			r.TLS = &tls.ConnectionState{}
+			if incoming != "" {
+				r.Header.Set(xForwardedProto, incoming)
+			}
+			require.Equal(t, []string{"https"}, buildBackendRequestHeader(r).Values(xForwardedProto))
 		})
 	}
 }
