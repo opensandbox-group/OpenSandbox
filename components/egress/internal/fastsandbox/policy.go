@@ -59,6 +59,12 @@ type policyEntry struct {
 	degraded string
 }
 
+// sealsNothing reports an entry that only carries the seal of a subject
+// without a policy. Recorded policies start at revision 1.
+func (e *policyEntry) sealsNothing() bool {
+	return e.sealed && e.revision == 0 && e.degraded == ""
+}
+
 // policyRelayDocument is the GET response and PUT body of the relay
 // surface. Revision is echoed by GET and acts as the PUT precondition (the
 // GET body is re-pushable verbatim); ExpectedRevision is the explicit

@@ -167,6 +167,92 @@ func TestCheckpointExportAbortRetriesUnconfirmedRemoval(t *testing.T) {
 	require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
 }
 
+func TestCheckpointExportAbortBeforeRegistrationRetriesUnconfirmedRemoval(t *testing.T) {
+	for _, kind := range []string{"VAULT", "POLICY"} {
+		t.Run(kind, func(t *testing.T) {
+			s, reg, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+			require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+			path := filepath.Join(t.TempDir(), "bundle.json")
+			c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+			checkpointAction(t, s, kind+"_EXPORT", path, c, 200)
+
+			next, _, _ := fastSandboxTestServer(t)
+			next.SetVaultFiles(s.vaultFiles)
+			next.SetPolicyFiles(s.policyFiles)
+			dir := &next.vaultFiles.subjectStateDir
+			if kind == "POLICY" {
+				dir = &next.policyFiles.subjectStateDir
+			}
+			open := dir.newFile
+			dir.newFile = func(path string) (vaultFileStore, error) {
+				f, err := open(path)
+				return unconfirmedSealRemoval{f}, err
+			}
+			checkpointAction(t, next, kind+"_ABORT_EXPORT", "", c, 503)
+			dir.newFile = open
+			require.NoFileExists(t, filepath.Join(dir.dir, testUID+".json.sealed"))
+
+			// Only the same operation can confirm the removal.
+			other := c
+			other.UID = "b"
+			checkpointAction(t, next, kind+"_ABORT_EXPORT", "", other, 409)
+			bind := bindBody(t, testUID, testIP, testFenceR, testFenceA, 1, vaultAllowPolicy())
+			require.Equal(t, 503, doAction(t, next, bind).Code)
+			require.Equal(t, 503, doAction(t, next, snapshotBody(t, testUID, snapshotResumeR, snapshotResumeA, kind+"_IMPORT", path)).Code)
+			checkpointAction(t, next, kind+"_ABORT_EXPORT", "", c, 200)
+			require.Empty(t, next.checkpointFences)
+			checkpointAction(t, next, kind+"_ABORT_EXPORT", "", other, 200)
+			require.Equal(t, 200, doAction(t, next, bind).Code)
+			require.Equal(t, 200, doVault(t, next, "GET", testUID, "", "").Code)
+			require.Equal(t, 200, doPolicy(t, next, "GET", testUID, "", "").Code)
+		})
+	}
+}
+
+// A canceled pause must leave a policy-less subject exactly as it was, or a
+// later binding would count as superseded and never reach data-plane-ready.
+func TestCheckpointExportAbortFilelessPolicyAllowsRebind(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		early, restart bool
+	}{
+		{name: "after abort"},
+		{name: "while sealed", early: true},
+		{name: "while sealed after restart", early: true, restart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, reg, _ := fastSandboxTestServer(t)
+			mutationPersistence(t, s)
+			setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+			require.Equal(t, 200, doAction(t, s, bindBody(t, testUID, testIP, testFenceR, testFenceA, 2, nil)).Code)
+			require.Equal(t, 404, doPolicy(t, s, "GET", testUID, "", "").Code)
+			c := actionhandler.CheckpointExport{UID: "pause", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+			checkpointAction(t, s, "POLICY_EXPORT", filepath.Join(t.TempDir(), "policy.json"), c, 200)
+			if tc.restart {
+				next, nextReg, _ := fastSandboxTestServer(t)
+				next.SetPolicyFiles(s.policyFiles)
+				next.SetVaultFiles(s.vaultFiles)
+				s, reg = next, nextReg
+			}
+			bind := bindBody(t, testUID, testIP, testFenceR, testFenceA, 3, vaultAllowPolicy())
+			if tc.early {
+				require.Equal(t, 409, doAction(t, s, bind).Code)
+				require.Equal(t, subject.StateDenying, mustState(reg.Get(subject.FromSandboxUID(testUID))))
+			}
+			checkpointAction(t, s, "POLICY_ABORT_EXPORT", "", c, 200)
+			require.Equal(t, 404, doPolicy(t, s, "GET", testUID, "", "").Code)
+			require.Equal(t, 404, doPolicy(t, s, "DELETE", testUID, "", "").Code)
+			setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+			rec := doPolicy(t, s, "GET", testUID, "", "")
+			require.Equal(t, 200, rec.Code)
+			require.Contains(t, rec.Body.String(), `"revision":1`)
+			require.FileExists(t, filepath.Join(s.policyFiles.dir, testUID+".json"))
+		})
+	}
+}
+
 func TestCheckpointExportEpochIsSubjectLocal(t *testing.T) {
 	s, reg, _ := fastSandboxTestServer(t)
 	mutationPersistence(t, s)
@@ -309,11 +395,12 @@ func TestCheckpointExportFilelessRestart(t *testing.T) {
 		checkpointAction(t, s, kind+"_EXPORT", path, c, 200)
 		require.NoFileExists(t, path)
 	}
-	// Same-attachment replay still protects both kinds until the source retires.
+	// Same-attachment replay still protects both kinds until the source
+	// retires. Its input cannot take effect, so it is not acknowledged.
 	same, _, _ := fastSandboxTestServer(t)
 	same.SetPolicyFiles(s.policyFiles)
 	same.SetVaultFiles(s.vaultFiles)
-	require.Equal(t, 200, doAction(t, same, bindBody(t, testUID, testIP, testFenceR, testFenceA, 3, vaultAllowPolicy())).Code)
+	require.Equal(t, 409, doAction(t, same, bindBody(t, testUID, testIP, testFenceR, testFenceA, 3, vaultAllowPolicy())).Code)
 	require.Equal(t, 409, doPolicy(t, same, "GET", testUID, "", "").Code)
 	require.Equal(t, 409, doVault(t, same, "GET", testUID, "", "").Code)
 	// A lost terminal REMOVE and a restart leave no live registration. With

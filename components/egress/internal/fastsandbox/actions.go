@@ -460,6 +460,9 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	// supersedes it) through the policy commit protocol.
 	policyStarted := time.Now()
 	if err := s.applyBindingPolicyLocked(subj, fence, pol, state == subject.StateActive); err != nil {
+		if errors.Is(err, errSealConflict) {
+			return http.StatusConflict, err
+		}
 		log.Errorf("subject %s: binding policy commit failed: %v", subj, err)
 		return http.StatusInternalServerError, fmt.Errorf("binding policy commit: %w", err)
 	}

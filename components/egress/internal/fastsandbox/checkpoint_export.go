@@ -310,7 +310,9 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 	// Confirm absence even on retry after an uncertain unlink. No bundle
 	// path, revision change or new policy publication participates in abort.
 	if err := dir.persistCheckpointSeal(subj, nil); err != nil {
-		if registered && owner != nil {
+		// The marker proves that this subject had a seal, so an unknown UID
+		// cannot grow the map. A restarted Handler has no registration yet.
+		if owner != nil {
 			*pending = owner
 			s.mu.Lock()
 			s.checkpointFences[subj] = guard
@@ -321,13 +323,15 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if registered {
-		*pending = nil
-		if c.HandlerInstanceID == s.instanceID {
-			guard.minEpoch = max(guard.minEpoch, c.Epoch+1)
-			s.checkpointEpoch = max(s.checkpointEpoch, guard.minEpoch)
-		}
+	*pending = nil
+	if registered && c.HandlerInstanceID == s.instanceID {
+		guard.minEpoch = max(guard.minEpoch, c.Epoch+1)
+		s.checkpointEpoch = max(s.checkpointEpoch, guard.minEpoch)
+	}
+	if registered || guard != (checkpointFence{}) {
 		s.checkpointFences[subj] = guard
+	} else {
+		delete(s.checkpointFences, subj)
 	}
 	if vault {
 		if entry, ok := s.vaults[subj]; ok && entry.sealed {
@@ -335,6 +339,11 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 			s.setSubjectVaultEntryLocked(subj, entry)
 		}
 	} else if entry := s.policies[subj]; entry != nil {
+		if entry.sealsNothing() {
+			// Left behind, it would supersede the next binding input.
+			delete(s.policies, subj)
+			delete(s.pendingPolicies, subj)
+		}
 		entry.sealed = false
 	}
 	return http.StatusOK, nil
