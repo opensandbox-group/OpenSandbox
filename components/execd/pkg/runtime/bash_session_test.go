@@ -436,6 +436,59 @@ func TestBashSession_envLargeOutputChained(t *testing.T) {
 	require.Equal(t, 3, completeCalls, "OnExecuteComplete expected 3 calls")
 }
 
+func TestBashSession_OverlappingRunsMergeState(t *testing.T) {
+	dir := t.TempDir()
+	sub, other := filepath.Join(dir, "sub"), filepath.Join(dir, "other")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	require.NoError(t, os.Mkdir(other, 0o700))
+
+	for _, tc := range []struct {
+		name, code, override string
+		wantDir, wantCity    string
+	}{
+		{"unchanged", ":", "", sub, "Beijing"},
+		{"independent edits", "export FIRST=one; unset REMOVE_FIRST", "", sub, "Beijing"},
+		{"conflicting edits", "export CITY=Paris; cd other", "", other, "Paris"},
+		{"explicit cwd", ":", other, other, "Beijing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newBashSessionEnv()
+			env["CITY"], env["REMOVE_FIRST"], env["REMOVE_SECOND"] = "initial", "a", "b"
+			session := newBashSession(dir+"/", env)
+			require.NoError(t, session.start())
+			t.Cleanup(func() { _ = session.close() })
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			first := &ExecuteCodeRequest{Code: tc.code, Cwd: tc.override}
+			// Init runs after the snapshot. Finish the second run here so the
+			// first always writes back last, without relying on timing.
+			first.Hooks.OnExecuteInit = func(string) {
+				require.NoError(t, session.run(ctx, &ExecuteCodeRequest{
+					Code: "cd sub && export CITY=Beijing SECOND=two && unset REMOVE_SECOND",
+				}))
+			}
+			require.NoError(t, session.run(ctx, first))
+			require.Equal(t, tc.wantDir, session.cwd)
+			require.Equal(t, tc.wantCity, session.env["CITY"])
+			require.Equal(t, "two", session.env["SECOND"])
+			require.NotContains(t, session.env, "REMOVE_SECOND")
+			if tc.name == "independent edits" {
+				require.Equal(t, "one", session.env["FIRST"])
+				require.NotContains(t, session.env, "REMOVE_FIRST")
+			}
+
+			// Expand $PWD on the very next request, before another cd can repair it.
+			var output strings.Builder
+			require.NoError(t, session.run(ctx, &ExecuteCodeRequest{
+				Code: "pwd", Cwd: "$PWD",
+				Hooks: ExecuteResultHook{OnExecuteStdout: func(s string) { output.WriteString(s) }},
+			}))
+			require.Equal(t, tc.wantDir+"\n", output.String())
+		})
+	}
+}
+
 func TestBashSession_cwdPersistsWithoutOverride(t *testing.T) {
 	session := newBashSession("", nil)
 	t.Cleanup(func() { _ = session.close() })

@@ -364,7 +364,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	stopGroupKill := killProcessGroupOnDone(ctx, terminateRun)
 	defer stopGroupKill()
 
-	envLines, pwdLine, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
+	envLines, dirs, exitCode, scanErr := scanBashSessionOutput(stdoutR, request.Hooks.OnExecuteStdout)
 
 	waitErr := mp.Wait()
 	stopGroupKill()
@@ -391,11 +391,13 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		updatedEnv := parseExportDump(envLines)
 		s.mu.Lock()
 		if s.started {
+			// An explicit override moves the session even without a cd in the command.
+			updateDir := dirs.end != "" && (request.Cwd != "" || dirs.start != dirs.end || s.cwd == cwd)
 			if len(updatedEnv) > 0 {
-				s.env = updatedEnv
+				s.mergeRunEnv(envSnapshot, updatedEnv, updateDir)
 			}
-			if pwdLine != "" {
-				s.cwd = pwdLine
+			if updateDir {
+				s.cwd = dirs.end
 			}
 		}
 		s.mu.Unlock()
@@ -404,12 +406,46 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	return reportRunResult(request, waitErr, exitCode, startAt)
 }
 
+// mergeRunEnv applies only this run's changes under s.mu. A run that finishes
+// later wins conflicts but must not undo unrelated edits from overlapping runs.
+func (s *bashSession) mergeRunEnv(before, after map[string]string, updateDir bool) {
+	if s.env == nil {
+		s.env = after
+		return
+	}
+
+	changed := func(key string) bool {
+		// The wrapper's cd can change both variables before user code runs.
+		// Commit them with cwd so the next request can expand $PWD correctly.
+		if key == "PWD" || key == "OLDPWD" {
+			return updateDir
+		}
+		old, had := before[key]
+		value, has := after[key]
+		return had != has || old != value
+	}
+	for key := range before {
+		if _, ok := after[key]; !ok && changed(key) {
+			delete(s.env, key)
+		}
+	}
+	for key, value := range after {
+		if changed(key) {
+			s.env[key] = value
+		}
+	}
+}
+
+type bashRunDirs struct {
+	start, end string
+}
+
 // scanBashSessionOutput streams user stdout fragments to onStdout while
 // extracting the wrapper script's env dump, working directory, and exit code.
-func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string, *int, error) {
+func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, bashRunDirs, *int, error) {
 	var (
 		envLines []string
-		pwdLine  string
+		dirs     bashRunDirs
 		exitCode *int
 		inEnv    bool
 	)
@@ -457,7 +493,12 @@ func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string
 			}
 			return
 		case strings.HasPrefix(content, pwdMarkerPrefix):
-			pwdLine = strings.TrimPrefix(content, pwdMarkerPrefix)
+			pwd := strings.TrimPrefix(content, pwdMarkerPrefix)
+			if dirs.start == "" {
+				dirs.start = pwd
+			} else {
+				dirs.end = pwd
+			}
 			return
 		}
 		if inEnv {
@@ -489,7 +530,7 @@ func scanBashSessionOutput(r io.Reader, onStdout func(string)) ([]string, string
 		envLines = nil
 	}
 
-	return envLines, pwdLine, exitCode, scanErr
+	return envLines, dirs, exitCode, scanErr
 }
 
 // scanLineFragments reads r and calls onFragment for each fragment terminated
@@ -645,6 +686,9 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 		b.WriteString(" || exit\n")
 	}
 
+	// Capture the shell's actual starting directory before user code runs,
+	// without reserving a shell variable or assuming cwd was absolute.
+	b.WriteString("printf '" + pwdMarkerPrefix + "'; pwd\n")
 	b.WriteString(command)
 	if !strings.HasSuffix(command, "\n") {
 		b.WriteString("\n")
