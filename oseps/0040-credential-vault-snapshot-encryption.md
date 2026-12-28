@@ -4,8 +4,8 @@ authors:
   - "@Pangjiping"
   - "@fengcone"
 creation-date: 2026-12-15
-last-updated: 2026-12-26
-status: draft
+last-updated: 2026-12-28
+status: implemented
 ---
 
 # OSEP-0040: Credential Vault At-Rest Encryption for Snapshot and Egress Persistence
