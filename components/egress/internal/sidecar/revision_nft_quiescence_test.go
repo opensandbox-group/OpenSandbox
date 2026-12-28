@@ -286,7 +286,7 @@ func TestRevisionNftQuiescence_NonRecoveryControls(t *testing.T) {
 				fallthrough
 			case "successful-policy":
 				w := httptest.NewRecorder()
-				s.handlePost(w, httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(`{"defaultAction":"allow"}`)))
+				s.handlePost(w, httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(`{"defaultAction":"deny","egress":[{"action":"allow","target":"api.example.com"},{"action":"allow","target":"extra.example.com"}]}`)))
 				require.Equal(t, http.StatusOK, w.Code)
 				require.Equal(t, http.StatusOK, recoveryHealthzProbe(s).Code)
 			}
