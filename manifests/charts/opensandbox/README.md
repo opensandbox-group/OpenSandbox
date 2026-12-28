@@ -92,7 +92,7 @@ The following table lists the configurable parameters of the chart and their def
 | opensandbox-controller.controller.snapshot.commitJobTimeout | string | `"10m"` | Timeout duration for commit jobs. |
 | opensandbox-controller.controller.snapshot.excludeContainers | list | `[]` | Container names excluded from SandboxSnapshot commits (`--snapshot-exclude-containers`, e.g. `["egress"]`). An empty list excludes nothing. |
 | opensandbox-controller.controller.snapshot.imageCommitterImage | string | `"sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/image-committer:release-1.3.2-rc.3"` | Image used for commit operations. |
-| opensandbox-controller.controller.snapshot.imageCommitterPodTemplate | object | `{}` | PodTemplateSpec overlay for image-committer commit Job Pods. |
+| opensandbox-controller.controller.snapshot.imageCommitterPodTemplate | object | `{}` | PodTemplateSpec overlay for image-committer commit and recovery (unpause) Job Pods. |
 | opensandbox-controller.controller.snapshot.imageURITemplate | string | `""` | Go named-field template for snapshot image URIs. Empty preserves default naming. |
 | opensandbox-controller.controller.snapshot.registry | string | `""` | OCI registry prefix used for snapshot images. |
 | opensandbox-controller.controller.snapshot.registryInsecure | bool | `false` | Use insecure registry mode when pushing snapshot images. |

@@ -184,7 +184,7 @@ controller:
 | `commitJobTimeout` | `--commit-job-timeout` | `"10m"` | Active deadline for commit Jobs. |
 | `registryInsecure` | `--snapshot-registry-insecure` | `false` | Allow HTTP or self-signed TLS when pushing to the snapshot registry. |
 | `containerdSocketPath` | `--containerd-socket-path` | `""` (`/var/run/containerd/containerd.sock`) | Host containerd socket mounted into commit Jobs. |
-| `imageCommitterPodTemplate` | `--image-committer-pod-template-file` | `{}` / `""` | `PodTemplateSpec` overlay for commit Job Pods (for example, extra `env`, resources, or `serviceAccountName`). |
+| `imageCommitterPodTemplate` | `--image-committer-pod-template-file` | `{}` / `""` | `PodTemplateSpec` overlay for commit and recovery (unpause) Job Pods (for example, extra `env`, resources, or `serviceAccountName`). |
 | `imageURITemplate` | `--snapshot-image-uri-template` | `""` | Optional Go `text/template` overriding the default image naming rule. |
 | `excludeContainers` | `--snapshot-exclude-containers` | `[]` | Container names to skip during `SandboxSnapshot` commits, for example `["egress"]`. The flag takes a comma-separated list. An empty list excludes nothing. |
 
@@ -219,7 +219,7 @@ Available template fields: `.Registry`, `.Namespace`, `.SandboxName`, `.Snapshot
 
 ### Operational notes
 
-- **Privileged committer image**: Each pause spawns a node-pinned `<snapshotName>-commit` Job running as `UID 0` with host containerd socket access. Pin `imageCommitterImage` to a trusted image. If base images live in an HTTP or self-signed source registry, inject `SOURCE_IMAGE_REGISTRY_INSECURE=true` on the `commit` container via `imageCommitterPodTemplate`.
+- **Privileged committer image**: Each pause spawns a node-pinned `<snapshotName>-commit` Job running as `UID 0` with host containerd socket access. Pin `imageCommitterImage` to a trusted image. If base images live in an HTTP or self-signed source registry, inject `SOURCE_IMAGE_REGISTRY_INSECURE=true` on the `commit` container via `imageCommitterPodTemplate`. Because the same overlay (including sidecars, `env`, resources, and `serviceAccountName`) is also applied to short-lived recovery (`<snapshotName>-unpause`) Jobs, keep every entry safe for recovery—for example, a sidecar that only exits when the commit Job finishes will keep the unpause Pod from completing.
 - **Registry retention**: Deleting a sandbox or `SandboxSnapshot` cleans up Kubernetes Jobs (`TTLSecondsAfterFinished: 300s`) but does not delete pushed `snap-gen<N>` tags from your OCI registry. Configure registry lifecycle retention rules externally.
 
 ## Troubleshooting (Kubernetes)

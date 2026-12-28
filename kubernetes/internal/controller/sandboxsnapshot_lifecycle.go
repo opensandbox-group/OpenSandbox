@@ -432,6 +432,7 @@ func (r *SandboxSnapshotReconciler) buildCommitJob(snapshot *sandboxv1alpha1.San
 	jobName := r.getJobName(snapshot)
 	imageCommitterImage := r.imageCommitterImage()
 
+	// Keep containerd-fifo mount/volume wiring in sync with buildUnpauseJob.
 	fifoDirType := corev1.HostPathDirectoryOrCreate
 	volumeMounts := []corev1.VolumeMount{
 		{Name: "containerd-sock", MountPath: ContainerdSocketPath},
@@ -835,6 +836,7 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 		}, containerNames...)
 	}
 
+	// Keep containerd-fifo mount/volume and SOURCE_POD_UID env wiring in sync with buildCommitJob.
 	fifoDirType := corev1.HostPathDirectoryOrCreate
 	env := []corev1.EnvVar{
 		{Name: "CONTAINERD_SOCKET", Value: ContainerdSocketPath},

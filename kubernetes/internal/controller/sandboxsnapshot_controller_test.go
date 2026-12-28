@@ -1716,3 +1716,59 @@ func TestBuildUnpauseJob_QEMURecoveryAppliesTemplateAndPreservesHostPID(t *testi
 	assert.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "containerd-sock", MountPath: filepath.Dir(ContainerdSocketPath)})
 	assert.Contains(t, container.VolumeMounts, corev1.VolumeMount{Name: "containerd-fifo", MountPath: containerdFIFODir})
 }
+
+func TestBuildImageCommitterJobs_RejectsDuplicateCommitContainer(t *testing.T) {
+	snapshot := &sandboxv1alpha1.SandboxSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-snapshot-dup",
+			Namespace: "default",
+		},
+		Spec: sandboxv1alpha1.SandboxSnapshotSpec{
+			SandboxName: "test-sandbox",
+		},
+		Status: sandboxv1alpha1.SandboxSnapshotStatus{
+			SourcePodName:  "test-pod",
+			SourceNodeName: "node-1",
+			Containers: []sandboxv1alpha1.ContainerSnapshot{
+				{ContainerName: "main", ImageURI: "registry.example.com/test:tag"},
+			},
+		},
+	}
+
+	r := newTestSnapshotReconciler(snapshot)
+	r.ImageCommitterPodTemplate = &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{Name: commitJobContainerName, Image: "example.com/first:latest"},
+				{Name: commitJobContainerName, Image: "example.com/second:latest"},
+			},
+		},
+	}
+
+	cases := []struct {
+		name  string
+		build func() (*batchv1.Job, error)
+	}{
+		{
+			name: "buildCommitJob",
+			build: func() (*batchv1.Job, error) {
+				return r.buildCommitJob(snapshot, "source-pod-uid", "")
+			},
+		},
+		{
+			name: "buildUnpauseJob",
+			build: func() (*batchv1.Job, error) {
+				return r.buildUnpauseJob(snapshot, "source-pod-uid")
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			job, err := tc.build()
+			require.Nil(t, job)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("multiple %q containers", commitJobContainerName))
+		})
+	}
+}
