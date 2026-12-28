@@ -462,3 +462,44 @@ async def test_async_create_sibling_cancellation_preserves_original_error():
     # The sibling was genuinely mid-retry when the failure surfaced.
     assert endpoint_calls(calls, 18080)
     assert calls.count("/v1/sandboxes/sbx-created") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False], ids=["sdk-owned", "caller-owned"])
+async def test_cancelled_create_rollback_releases_only_owned_transport(monkeypatch, owned):
+    rollback_started = asyncio.Event()
+
+    class TrackingTransport(httpx.MockTransport):
+        close_calls = 0
+
+        async def aclose(self):
+            self.close_calls += 1
+            await super().aclose()
+
+    async def respond(request):
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(202, json=CREATE_RESPONSE)
+        if request.method == "GET" and "/endpoints/" in request.url.path:
+            return httpx.Response(400, json={"code": "TEST", "message": "endpoint unavailable"})
+        if request.method == "DELETE" and request.url.path == "/v1/sandboxes/sbx-created":
+            rollback_started.set()
+            await asyncio.Future()
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    transport = TrackingTransport(respond)
+    if owned:
+        monkeypatch.setattr(ConnectionConfig, "new_owned_transport", lambda _self, **_kwargs: transport)
+    config = ConnectionConfig(transport=None if owned else transport, disable_metrics=True)
+    task = asyncio.create_task(Sandbox.create("python:3.11", connection_config=config))
+    try:
+        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert transport.close_calls == int(owned)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not transport.close_calls:
+            await transport.aclose()

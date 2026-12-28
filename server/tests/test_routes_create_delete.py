@@ -884,7 +884,7 @@ def test_docker_create_sandbox_mid_flight_disconnect_rolls_back_without_loop_err
     now = datetime.now(timezone.utc)
     service = DockerSandboxService(config=AppConfig(runtime=RuntimeConfig(type="docker", execd_image="execd:test")))
     service._validate_network_exists = lambda: None  # type: ignore[method-assign]
-    service._validate_volumes = lambda req, sid: ({}, [])  # type: ignore[method-assign]
+    service._validate_volumes = lambda req, sid: []  # type: ignore[method-assign]
     release = threading.Event()
     deleted: list[str] = []
     entered_holder: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []

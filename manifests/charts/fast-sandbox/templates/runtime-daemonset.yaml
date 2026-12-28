@@ -13,6 +13,7 @@
 {{- $volumeStoreEnabled := eq (include "fast-sandbox.volumeStoreEnabled" .) "true" }}
 {{- $volumeStore := dict }}
 {{- $volumeStoreMountPath := "" }}
+{{- $volumeStoreHostMountPath := "" }}
 {{- $volumeStoreExistingClaim := "" }}
 {{- $volumeStoreDriver := "auto" }}
 {{- $volumeStoreDeliveryMode := "hostpath" }}
@@ -20,7 +21,8 @@
 {{- $nodeReadinessMinMemory := "2GiB" }}
 {{- if $volumeStoreEnabled }}
 {{-   $volumeStore = index (.Values.runtime | default dict) "volumeStore" }}
-{{-   $volumeStoreMountPath = trim (toString (default "" $volumeStore.mountPath)) }}
+{{-   $volumeStoreMountPath = include "fast-sandbox.volumeStoreMountPath" . }}
+{{-   $volumeStoreHostMountPath = include "fast-sandbox.volumeStoreHostMountPath" . }}
 {{-   if hasKey $volumeStore "existingClaim" }}
 {{-     $volumeStoreExistingClaim = trim (toString (default "" $volumeStore.existingClaim)) }}
 {{-   end }}
@@ -387,7 +389,7 @@ spec:
         {{- end }}
         {{- if $volumeStoreEnabled }}
         - name: volume-store
-          mountPath: {{ $volumeStoreMountPath }}
+          mountPath: {{ $volumeStoreHostMountPath }}
           {{- if eq $volumeStoreDeliveryMode "hostpath" }}
           mountPropagation: HostToContainer
           {{- end }}
@@ -551,7 +553,7 @@ spec:
         {{- end }}
         {{- if $volumeStoreEnabled }}
         - name: volume-store
-          mountPath: {{ $volumeStoreMountPath }}
+          mountPath: {{ $volumeStoreHostMountPath }}
           {{- if eq $volumeStoreDeliveryMode "hostpath" }}
           mountPropagation: HostToContainer
           {{- end }}
@@ -636,7 +638,7 @@ spec:
           claimName: {{ $volumeStoreExistingClaim | quote }}
         {{- else }}
         hostPath:
-          path: {{ $volumeStoreMountPath }}
+          path: {{ $volumeStoreHostMountPath }}
           type: DirectoryOrCreate
         {{- end }}
       {{- end }}

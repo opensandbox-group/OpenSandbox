@@ -34,8 +34,8 @@ const defaultStatusTimeout = 10 * time.Minute
 func (a *App) newPreflightCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "preflight",
-		Short: "Check cluster and node readiness (KVM, ublk_drv, XFS reflink, spill dir, CPU homogeneity)",
-		Long: `Check cluster and node readiness (KVM, ublk_drv, XFS reflink, spill dir, CPU homogeneity).
+		Short: "Check cluster and node readiness (KVM, ublk_drv, XFS reflink, spill dir, Pod pids.max, CPU homogeneity)",
+		Long: `Check cluster and node readiness (KVM, ublk_drv, XFS reflink, spill dir, Pod pids.max, CPU homogeneity).
 
 Launches a short-lived privileged probe Pod on every candidate node. Exits 2 when any
 node fails a required check; --json still prints the per-node fingerprint in that case.`,

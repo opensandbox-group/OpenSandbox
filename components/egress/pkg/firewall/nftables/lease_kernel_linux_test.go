@@ -11,12 +11,124 @@ import (
 	"errors"
 	"net/netip"
 	"os/exec"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNftDynamicNetlinkLeases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if !isolatedNftTest(t, ctx) {
+		return
+	}
+	nft, err := exec.LookPath("nft")
+	require.NoError(t, err)
+	m := NewManagerWithOptions(Options{})
+	m.run = func(ctx context.Context, script string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, nft, "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		return runNftCommand(ctx, cmd)
+	}
+	const domain = "www.example.com"
+	p := mustPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"*.example.com"}]}`)
+	require.NoError(t, m.ApplyStatic(ctx, p))
+	m.run = defaultRunner
+
+	nftCommand := func(args ...string) {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, nft, args...).CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	// Static rules reference the IPv6 set, so use a bare table to test a missing set.
+	nftCommand("delete", "table", "inet", tableName)
+	nftCommand("add", "table", "inet", tableName)
+	nftCommand("add", "set", "inet", tableName, dynAllowV4Set, "{ type ipv4_addr; timeout 360s; }")
+	t.Setenv("PATH", t.TempDir()) // Any CLI fallback for lease writes must fail.
+
+	ips := []ResolvedIP{
+		{Addr: netip.MustParseAddr("192.0.2.1"), TTL: 90 * time.Second},
+		{Addr: netip.MustParseAddr("2001:db8::1"), TTL: 120 * time.Second},
+	}
+	var script strings.Builder
+	for _, ip := range ips {
+		WriteTimedElement(&script, tableName, resolvedIPSet(ip.Addr), ip.Addr, ip.TTL)
+	}
+	// Force IPv4 operations to precede the failing IPv6 operation.
+	_, err = m.runDNSLease(ctx, script.String())
+	require.ErrorIs(t, err, syscall.ENOENT)
+	require.Empty(t, readKernelSetLeaseExpiry(t, ctx, nft, dynAllowV4Set), "an earlier IPv4 write must roll back")
+	require.ErrorIs(t, m.AddResolvedDomain(ctx, domain, ips), syscall.ENOENT)
+	require.Empty(t, readKernelSetLeaseExpiry(t, ctx, nft, dynAllowV4Set))
+	require.Empty(t, m.tracker.dynamicIPs)
+	require.Empty(t, m.domains)
+
+	nftCommand("add", "set", "inet", tableName, dynAllowV6Set, "{ type ipv6_addr; timeout 360s; }")
+	require.NoError(t, m.AddResolvedDomain(ctx, domain, ips))
+	require.Len(t, m.tracker.dynamicIPs, len(ips))
+	require.Len(t, m.domains[domain].addresses, len(ips))
+	checkExpiry := func() {
+		t.Helper()
+		for _, ip := range ips {
+			expires := readKernelSetLeaseExpiry(t, ctx, nft, resolvedIPSet(ip.Addr))[ip.Addr.String()]
+			want := int(ClampTTL(ip.TTL).Seconds())
+			require.Greater(t, expires, want-15, "%s expiry", ip.Addr)
+			require.LessOrEqual(t, expires, want, "%s expiry", ip.Addr)
+		}
+	}
+	checkExpiry()
+
+	ips[0].TTL, ips[1].TTL = 150*time.Second, 180*time.Second
+	require.NoError(t, m.AddResolvedDomain(ctx, domain, ips))
+	checkExpiry()
+
+	ips[0].TTL, ips[1].TTL = 210*time.Second, 240*time.Second
+	require.NoError(t, m.applyDomainRefresh(ctx, domain, m.domains[domain], ips))
+	checkExpiry()
+
+	// Verify connection refresh and scoped endpoint sets also run over direct
+	// netlink with no nft binary on PATH.
+	require.NoError(t, m.tracker.refreshActiveConnections(ctx, []tcpConnection{
+		{remote: ips[0].Addr, state: "ESTABLISHED"},
+		{remote: ips[1].Addr, state: "ESTABLISHED"},
+	}, m))
+	for _, ip := range ips {
+		expires := readKernelSetLeaseExpiry(t, ctx, nft, resolvedIPSet(ip.Addr))[ip.Addr.String()]
+		require.Greater(t, expires, dynSetTimeoutS-15, "%s connection refresh expiry", ip.Addr)
+		require.LessOrEqual(t, expires, dynSetTimeoutS, "%s connection refresh expiry", ip.Addr)
+	}
+
+	scoped := NewManagerWithOptions(Options{
+		UpstreamProxy:  &UpstreamProxyEndpoint{Port: 3128, UID: 10042},
+		Telemetry:      &UpstreamProxyEndpoint{Port: 4318, Mark: 0x8},
+		BlockedWebhook: &UpstreamProxyEndpoint{Port: 8443, Mark: 0x10},
+	})
+	scoped.run = func(ctx context.Context, script string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, nft, "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		return runNftCommand(ctx, cmd)
+	}
+	require.NoError(t, scoped.ApplyStatic(ctx, p))
+	scoped.run = defaultRunner
+
+	proxyIPs := []ResolvedIP{
+		{Addr: netip.MustParseAddr("10.9.8.7"), TTL: 90 * time.Second},
+		{Addr: netip.MustParseAddr("fd00::1"), TTL: 90 * time.Second},
+	}
+	telemetryIPs := []ResolvedIP{{Addr: netip.MustParseAddr("10.8.7.6"), TTL: 90 * time.Second}}
+	webhookIPs := []ResolvedIP{{Addr: netip.MustParseAddr("10.7.6.5"), TTL: 90 * time.Second}}
+	require.NoError(t, scoped.AddUpstreamProxyIPs(ctx, proxyIPs))
+	require.NoError(t, scoped.AddTelemetryIPs(ctx, telemetryIPs))
+	require.NoError(t, scoped.AddBlockedWebhookIPs(ctx, webhookIPs))
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, upstreamProxyV4Set), "10.9.8.7")
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, upstreamProxyV6Set), "fd00::1")
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, telemetryV4Set), "10.8.7.6")
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, blockedWebhookV4Set), "10.7.6.5")
+}
 
 func TestNftDomainAnswerDoesNotShortenSharedLease(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -67,6 +179,11 @@ func TestNftPolicyReplacementKeepsOnlySurvivingDomainLeases(t *testing.T) {
 	require.Contains(t, after, shared.String())
 	require.Greater(t, after[shared.String()], 90, "the still-permitted source keeps its remaining lease")
 	require.LessOrEqual(t, after[shared.String()], 110, "replacement cannot renew or inherit the revoked source's longer lease")
+
+	require.NoError(t, m.ApplyStatic(ctx, policy.DefaultDenyPolicy()))
+	require.Empty(t, readKernelLeaseExpiry(t, ctx), "revoking the last source must remove the shared lease")
+	require.Error(t, m.AddResolvedDomain(ctx, "keep.example.com", []ResolvedIP{{Addr: shared, TTL: time.Minute}}))
+	require.Empty(t, readKernelLeaseExpiry(t, ctx), "a delayed DNS answer must not restore the revoked lease")
 }
 
 func TestNftSharedIPTeardownCountsOnlyDroppedLeases(t *testing.T) {
@@ -200,8 +317,12 @@ func TestNftUnknownPolicyApplyFencesDNSUntilVerifiedReplacement(t *testing.T) {
 
 func readKernelLeaseExpiry(t *testing.T, ctx context.Context) map[string]int {
 	t.Helper()
+	return readKernelSetLeaseExpiry(t, ctx, "nft", dynAllowV4Set)
+}
 
-	data, err := exec.CommandContext(ctx, "nft", "-j", "list", "set", "inet", tableName, dynAllowV4Set).CombinedOutput()
+func readKernelSetLeaseExpiry(t *testing.T, ctx context.Context, nft, set string) map[string]int {
+	t.Helper()
+	data, err := exec.CommandContext(ctx, nft, "-j", "list", "set", "inet", tableName, set).CombinedOutput()
 	require.NoError(t, err, "%s", data)
 	var result struct {
 		Nftables []struct {

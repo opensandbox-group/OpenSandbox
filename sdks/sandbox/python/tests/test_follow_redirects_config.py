@@ -210,8 +210,11 @@ async def test_async_sse_client_strips_protected_headers_on_cross_origin_redirec
     None
 ):
     transport = _AsyncCrossOriginRedirectTransport()
+    # The tenant key is attached in server-proxy mode only, so that is where
+    # its redirect handling is exercised.
     cfg = ConnectionConfig(
-        headers={"OPEN-SANDBOX-API-KEY": "secret"},
+        api_key="secret",
+        use_server_proxy=True,
         protocol="http",
         transport=transport,
         follow_redirects=True,
@@ -250,7 +253,8 @@ async def test_async_sse_client_strips_protected_headers_on_cross_origin_redirec
 async def test_async_same_origin_redirect_preserves_protected_headers() -> None:
     transport = _AsyncRedirectTransport()
     cfg = ConnectionConfig(
-        headers={"OPEN-SANDBOX-API-KEY": "secret"},
+        api_key="secret",
+        use_server_proxy=True,
         protocol="http",
         transport=transport,
         follow_redirects=True,
@@ -399,7 +403,8 @@ def test_sync_adapter_strips_protected_headers_on_cross_origin_redirect() -> Non
 def test_sync_sse_client_strips_protected_headers_on_cross_origin_redirect() -> None:
     transport = _CrossOriginRedirectTransport()
     cfg = ConnectionConfigSync(
-        headers={"OPEN-SANDBOX-API-KEY": "secret"},
+        api_key="secret",
+        use_server_proxy=True,
         protocol="http",
         transport=transport,
         follow_redirects=True,
@@ -437,7 +442,8 @@ def test_sync_sse_client_strips_protected_headers_on_cross_origin_redirect() -> 
 def test_sync_same_origin_redirect_preserves_protected_headers() -> None:
     transport = _RedirectTransport()
     cfg = ConnectionConfigSync(
-        headers={"OPEN-SANDBOX-API-KEY": "secret"},
+        api_key="secret",
+        use_server_proxy=True,
         protocol="http",
         transport=transport,
         follow_redirects=True,
@@ -490,11 +496,12 @@ def test_sync_same_origin_redirect_preserves_protected_headers() -> None:
 def test_scheme_host_or_port_change_is_cross_origin(location: str) -> None:
     transport = _CrossOriginRedirectTransport(location)
     cfg = ConnectionConfigSync(
+        api_key="secret",
+        use_server_proxy=True,
         protocol="http",
         transport=transport,
         follow_redirects=True,
         headers={
-            "OPEN-SANDBOX-API-KEY": "secret",
             "OPENSANDBOX-EGRESS-AUTH": "egress-secret",
             "OpenSandbox-Secure-Access": "access-secret",
             "X-Custom-Header": "preserved",
@@ -877,3 +884,28 @@ def test_sync_same_origin_redirect_preserves_execd_access_token() -> None:
         ("sandbox.local", "endpoint-secret"),
         ("sandbox.local", "endpoint-secret"),
     ]
+
+
+def test_write_redirect_respects_caller_policy() -> None:
+    def redirect(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        return httpx.Response(303, headers={"Location": "/final"})
+
+    def reject(response: httpx.Response) -> None:
+        raise ValueError("caller policy")
+
+    for follow in (False, True):
+        config = ConnectionConfigSync(
+            transport=httpx.MockTransport(redirect),
+            follow_redirects=follow,
+            event_hooks={"response": [reject]} if follow else {},
+        )
+        adapter = SandboxesAdapterSync(config)
+        try:
+            if follow:
+                with pytest.raises(ValueError, match="caller policy"):
+                    adapter._httpx_client.post("/start")
+            else:
+                assert adapter._httpx_client.post("/start").status_code == 303
+        finally:
+            adapter.close()

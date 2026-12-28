@@ -7,7 +7,7 @@ last-updated: 2026-12-07
 status: draft
 ---
 
-# OSEP-0040: Operator-Owned TLS Inspection for Pod Sandboxes
+# OSEP-0043: Operator-Owned TLS Inspection for Pod Sandboxes
 
 ## Summary
 

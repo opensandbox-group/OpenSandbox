@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -63,10 +64,14 @@ func (p SandboxPhase) String() string {
 
 // SandboxProbe is the result of one GetSandbox lifecycle inspection.
 type SandboxProbe struct {
-	Phase          SandboxPhase
-	RuntimeState   fastpathv2.RuntimeState
-	DataPlaneState fastpathv2.DataPlaneState
-	CheckpointID   string
+	Phase                SandboxPhase
+	RuntimeState         fastpathv2.RuntimeState
+	DataPlaneState       fastpathv2.DataPlaneState
+	CheckpointID         string
+	SandboxUID           string
+	SecureAccessRequired bool
+	SecureAccessKeyID    string
+	SecureAccessErr      error
 }
 
 func (p SandboxProbe) NotReadyError() error {
@@ -196,15 +201,42 @@ func (p *FastSandboxProvider) ResumeSandbox(ctx context.Context, target Endpoint
 	return ResumeAccepted, nil
 }
 
+// ParseSecureAccessAnnotation parses the Fast Sandbox secure-access annotation
+// ("v1:<key_id>"). Any non-empty value sets required=true so malformed values
+// fail closed rather than silently disabling verification.
+func ParseSecureAccessAnnotation(annotations map[string]string) (required bool, keyID string, err error) {
+	if len(annotations) == 0 {
+		return false, "", nil
+	}
+	raw := strings.TrimSpace(annotations[AnnotationSecureAccess])
+	if raw == "" {
+		return false, "", nil
+	}
+	keyID, ok := strings.CutPrefix(raw, "v1:")
+	if !ok || len(keyID) != 1 || !((keyID[0] >= '0' && keyID[0] <= '9') || (keyID[0] >= 'a' && keyID[0] <= 'z')) {
+		return true, "", fmt.Errorf("invalid %s annotation value %q", AnnotationSecureAccess, raw)
+	}
+	return true, keyID, nil
+}
+
 // ClassifySandboxInfo maps a FastPath SandboxInfo onto the ingress-facing
 // lifecycle phases. Ready requires both runtime and data plane Ready; the
 // paused family (Pausing/Paused/Resuming) is uniformly wakeable; stopping,
 // stopped, and expired retained CRs are terminal.
 func ClassifySandboxInfo(info *fastpathv2.SandboxInfo) SandboxProbe {
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(info.GetAnnotations())
+	sandboxUID := strings.TrimSpace(info.GetIdentity().GetUid())
+	if parseErr == nil && secureRequired && sandboxUID == "" {
+		parseErr = fmt.Errorf("FastPath %s set with empty sandbox_uid", AnnotationSecureAccess)
+	}
 	probe := SandboxProbe{
-		RuntimeState:   info.GetRuntime().GetState(),
-		DataPlaneState: info.GetDataPlane().GetState(),
-		CheckpointID:   info.GetCheckpoint().GetCheckpointId(),
+		RuntimeState:         info.GetRuntime().GetState(),
+		DataPlaneState:       info.GetDataPlane().GetState(),
+		CheckpointID:         info.GetCheckpoint().GetCheckpointId(),
+		SandboxUID:           sandboxUID,
+		SecureAccessRequired: secureRequired,
+		SecureAccessKeyID:    secureKeyID,
+		SecureAccessErr:      parseErr,
 	}
 	switch probe.RuntimeState {
 	case fastpathv2.RuntimeState_RUNTIME_STATE_READY,

@@ -62,7 +62,9 @@ func ingressRouteErrHTTPStatus(err error) int {
 	if errors.Is(err, sandbox.ErrSandboxNotFound) {
 		return http.StatusNotFound
 	}
-	if errors.Is(err, routescope.ErrInvalidScope) || errors.Is(err, routescope.ErrUnauthorized) {
+	if errors.Is(err, routescope.ErrInvalidScope) ||
+		errors.Is(err, routescope.ErrUnauthorized) ||
+		errors.Is(err, routescope.ErrAccessExpired) {
 		return http.StatusUnauthorized
 	}
 	return signature.HTTPStatusForIngressErr(err)
