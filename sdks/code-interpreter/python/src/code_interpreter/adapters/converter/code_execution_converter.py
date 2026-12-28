@@ -33,13 +33,19 @@ class CodeExecutionConverter:
     """
 
     @staticmethod
-    def to_api_run_code_request(code: str, context: CodeContext | None) -> dict[str, Any]:
+    def to_api_run_code_request(
+        code: str,
+        context: CodeContext | None,
+        *,
+        cancel_on_disconnect: bool = False,
+    ) -> dict[str, Any]:
         """
         Converts domain code + context to API request dictionary.
 
         Args:
             code: Source code to execute
             context: Optional execution context (language + optional id)
+            cancel_on_disconnect: Cancel a foreground execution on client disconnect
 
         Returns:
             Dictionary representation for API call
@@ -48,6 +54,8 @@ class CodeExecutionConverter:
 
         if context is not None:
             result["context"] = CodeExecutionConverter.to_api_code_context(context)
+        if cancel_on_disconnect:
+            result["cancel_on_disconnect"] = True
 
         return result
 

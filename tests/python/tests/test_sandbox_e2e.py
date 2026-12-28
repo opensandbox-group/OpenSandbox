@@ -20,7 +20,6 @@ import time
 from datetime import timedelta
 from io import BytesIO
 
-import httpx
 import pytest
 from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
@@ -68,6 +67,7 @@ from tests.base_e2e_test import (
     is_kubernetes_runtime,
     is_secure_access_verifiable,
 )
+from tests.support.secure_access_assertions import assert_secure_access_async
 
 logger = logging.getLogger(__name__)
 
@@ -271,49 +271,16 @@ class TestSandboxE2E:
         assert sandbox.connection_config is not None
         logger.info("✓ All sandbox service components are accessible")
 
-        logger.info("Step 6b: Get signed sandbox endpoint and verify execd reachable via gateway")
+        logger.info("Step 6b: Verify secureAccess static token, execd token, and signed endpoint via gateway")
         if is_secure_access_verifiable():
-            unsigned_ep = await sandbox.get_endpoint(44772)
-            assert unsigned_ep is not None
-            assert unsigned_ep.endpoint is not None
-
-            future_ts = int(time.time()) + 3600
-            signed_ep = await sandbox.get_signed_endpoint(44772, future_ts)
-            assert signed_ep is not None
-            assert signed_ep.endpoint is not None
-            # Signed response carries proof of route token in headers (header mode) or URL (URI mode).
-            # At minimum, the signed response must differ from the unsigned baseline.
-            assert signed_ep.headers != unsigned_ep.headers or signed_ep.endpoint != unsigned_ep.endpoint, (
-                "Signed endpoint should differ from unsigned endpoint in headers or URL"
+            await assert_secure_access_async(
+                sandbox,
+                protocol=TEST_PROTOCOL,
+                expect_execd_token=True,
             )
-            logger.info(f"✓ Signed endpoint obtained: {signed_ep.endpoint}")
-            if signed_ep.headers:
-                for k, v in signed_ep.headers.items():
-                    logger.info(f"  Header: {k}: {v}")
-            else:
-                logger.info("  (no headers in signed response)")
-
-            # Use the signed endpoint to make an actual request to execd /ping
-            # through the ingress gateway, verifying the route token is accepted.
-            # The endpoint returned by the API has no scheme — prepend protocol.
-            ping_url = f"{TEST_PROTOCOL}://{signed_ep.endpoint.rstrip('/')}/ping"
-            ping_headers = {**signed_ep.headers} if signed_ep.headers else {}
-            logger.info(f"Signed /ping via gateway: {ping_url}")
-            async with httpx.AsyncClient() as client:
-                ping_resp = await client.get(ping_url, headers=ping_headers, timeout=30)
-                assert ping_resp.status_code == 200, (
-                    f"Signed endpoint /ping failed: HTTP {ping_resp.status_code} {ping_resp.text[:200]}"
-                )
-            logger.info("✓ Execd /ping succeeded through gateway with signed endpoint")
-
-            expired_ts = int(time.time()) - 3600
-            try:
-                await sandbox.get_signed_endpoint(44772, expired_ts)
-                logger.warning("Expired timestamp was accepted (server may not validate server-side)")
-            except SandboxApiException:
-                logger.info("✓ Expired timestamp correctly rejected")
+            logger.info("✓ Secure access and signed endpoint checks passed")
         else:
-            logger.info("Secure access not verifiable, skipping signed endpoint tests")
+            logger.info("Secure access not verifiable, skipping secure access checks")
 
         logger.info("Step 7: Connect to existing sandbox by ID")
         sandbox2 = await Sandbox.connect(

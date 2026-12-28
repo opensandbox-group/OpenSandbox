@@ -26,7 +26,11 @@ import pytest
 
 from opensandbox_server.config import KubernetesRuntimeConfig
 from opensandbox_server.services.constants import SandboxErrorCodes
-from opensandbox_server.services.fast_sandbox.cr_reader import PoolCRReader, PoolSnapshot
+from opensandbox_server.services.fast_sandbox.cr_reader import (
+    PoolCRReader,
+    PoolSnapshot,
+    SandboxCRReader,
+)
 from opensandbox_server.services.k8s.client import K8sClient
 from opensandbox_server.services.k8s.informer import WorkloadInformer
 
@@ -271,6 +275,36 @@ def test_reader_leaves_a_stale_cache_for_the_live_api(pool_api, monkeypatch):
 
     assert reader.get(NAMESPACE, "default-pool").is_resource_aware is True
     assert _reads(pool_api) == 2
+
+
+def test_sandbox_reader_get_cached_only_uses_a_synced_informer(pool_api, monkeypatch):
+    """The event loop calls it, so it must not create a client, an informer or a request."""
+    assert SandboxCRReader(KubernetesRuntimeConfig()).get_cached(NAMESPACE, "fsb-1") is None
+
+    cr = {"metadata": {"name": "fsb-1", "namespace": NAMESPACE, "resourceVersion": "1"}}
+    pool_api.pools[(NAMESPACE, "fsb-1")] = cr
+    reader = SandboxCRReader(KubernetesRuntimeConfig(), pool_api.client)
+    assert reader.get_cached(NAMESPACE, "fsb-1") is None
+    assert pool_api.client._informers == {}
+
+    # The first blocking read starts the informer. Its cache counts once it has synced.
+    assert reader.get(NAMESPACE, "fsb-1") == cr
+    assert reader.get_cached(NAMESPACE, "fsb-1") is None
+    informer = pool_api.client._lookup_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", NAMESPACE
+    )
+    assert informer._full_resync()
+    assert reader.get_cached(NAMESPACE, "fsb-1") == cr
+    assert reader.get_cached(NAMESPACE, "fsb-2") is None
+
+    # A watch that has been silent past the resync bound is not trusted.
+    monkeypatch.setattr(
+        informer,
+        "_last_contact_at",
+        time.monotonic() - informer._staleness_limit_seconds - 1,
+    )
+    assert reader.get_cached(NAMESPACE, "fsb-1") is None
+    assert _reads(pool_api) == 1
 
 
 def test_snapshot_projects_runtime_and_volumes_enabled():

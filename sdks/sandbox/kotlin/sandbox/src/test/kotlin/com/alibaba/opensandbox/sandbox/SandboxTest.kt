@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox
 
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
 import com.alibaba.opensandbox.sandbox.domain.models.diagnostics.DiagnosticContent
 import com.alibaba.opensandbox.sandbox.domain.models.diagnostics.DiagnosticContext
@@ -362,6 +363,57 @@ class SandboxTest {
         } finally {
             Thread.interrupted()
         }
+    }
+
+    @Test
+    fun `checkReady stops at once when the built-in ping is rejected`() {
+        val rejected = SandboxApiException("unauthorized", statusCode = 401)
+        every { healthService.ping(sandboxId) } throws rejected
+
+        val actual =
+            assertThrows(SandboxApiException::class.java) {
+                sandbox.checkReady(Duration.ofSeconds(5), Duration.ofMillis(10))
+            }
+
+        assertSame(rejected, actual)
+        verify(exactly = 1) { healthService.ping(sandboxId) }
+    }
+
+    @Test
+    fun `checkReady keeps polling a custom health check that is rejected`() {
+        var attempts = 0
+        val sandboxWithRejectedHealthCheck =
+            Sandbox(
+                id = sandboxId,
+                sandboxService = sandboxService,
+                fileSystemService = fileSystemService,
+                commandService = commandService,
+                healthService = healthService,
+                metricsService = metricsService,
+                egressService = egressService,
+                credentialVaultService = credentialVaultService,
+                isolatedService = mockk(),
+                customHealthCheck = {
+                    attempts++
+                    throw SandboxApiException("forbidden", statusCode = 403)
+                },
+                httpClientProvider = httpClientProvider,
+                diagnosticsService = diagnosticsService,
+            )
+
+        assertThrows(SandboxReadyTimeoutException::class.java) {
+            sandboxWithRejectedHealthCheck.checkReady(Duration.ofMillis(100), Duration.ofMillis(10))
+        }
+
+        assertTrue(attempts > 1)
+    }
+
+    @Test
+    fun `ping should return false when the built-in ping is rejected`() {
+        every { healthService.ping(sandboxId) } throws SandboxApiException("forbidden", statusCode = 403)
+
+        assertFalse(sandbox.ping())
+        assertFalse(sandbox.isHealthy())
     }
 
     @Test

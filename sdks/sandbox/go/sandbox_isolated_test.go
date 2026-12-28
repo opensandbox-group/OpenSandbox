@@ -166,6 +166,35 @@ func TestIsolationRunOnce_CreatesRunsDeletes(t *testing.T) {
 	}
 }
 
+func TestIsolationSessionRunRequiresTerminalEvent(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		events     string
+		wantStdout string
+		wantErr    error
+	}{
+		{"empty stream", "", "", ErrIncompleteCommand},
+		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
+		{"complete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n" + `data: {"type":"execution_complete"}` + "\n\n", "partial", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "/v1/isolated/session/sess-1/run", r.URL.Path)
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tt.events)
+			})
+			session := &IsolationSession{
+				info:    &IsolatedSessionInfo{SessionID: "sess-1"},
+				sandbox: &Sandbox{execd: client},
+			}
+			result, err := session.Run(context.Background(), IsolatedRunRequest{Code: "echo example"}, nil)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.NotNil(t, result)
+			require.Equal(t, tt.wantStdout, result.Text())
+		})
+	}
+}
+
 func TestIsolationListSessions(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {

@@ -44,6 +44,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -322,6 +323,8 @@ func NewStoreWithRegistry(mitmGate *mitmproxy.HealthGate, requireToken func() bo
 }
 
 func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.exists {
@@ -333,6 +336,7 @@ func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, err
 		return State{}, err
 	}
 	v.publishLocked(true, 1, credentials, bindings)
+	warnings.collect(req.Bindings)
 	return v.sanitizedLocked(), nil
 }
 
@@ -342,6 +346,8 @@ func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, err
 // create-or-replace precondition (ErrRevisionConflict on mismatch, including
 // a missing vault). Returns the sanitized state and whether it created.
 func (v *Store) Replace(req ReplaceRequest, pol *policy.NetworkPolicy) (State, bool, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	expected, err := req.precondition()
@@ -361,10 +367,13 @@ func (v *Store) Replace(req ReplaceRequest, pol *policy.NetworkPolicy) (State, b
 		return State{}, false, err
 	}
 	v.publishLocked(true, next, credentials, bindings)
+	warnings.collect(req.Bindings)
 	return v.sanitizedLocked(), created, nil
 }
 
 func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.exists {
@@ -380,6 +389,7 @@ func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, er
 		return State{}, err
 	}
 	v.publishLocked(true, nextRevision, credentials, bindings)
+	warnings.collectPatch(req.Bindings)
 	return v.sanitizedLocked(), nil
 }
 
@@ -661,6 +671,45 @@ func normalizeBinding(b Binding) (Binding, error) {
 		return Binding{}, fmt.Errorf("binding %q: typeless exchange auth only supports https scheme", b.Name)
 	}
 	return b, nil
+}
+
+// normalizeBinding works on a clone, so the submitted bindings still distinguish
+// omitted methods and paths from explicit values after validation.
+type scopeWarnings struct {
+	implicitMethods int
+	implicitPaths   int
+	hostWidePaths   int
+}
+
+func (w *scopeWarnings) collect(bindings []Binding) {
+	for _, binding := range bindings {
+		if len(binding.Match.Methods) == 0 {
+			w.implicitMethods++
+		}
+		if len(binding.Match.Paths) == 0 {
+			w.implicitPaths++
+		} else if slices.ContainsFunc(binding.Match.Paths, func(path string) bool {
+			// Strict mode compares paths after normalizeMatch trims them.
+			return strings.TrimSpace(path) == "/*"
+		}) {
+			w.hostWidePaths++
+		}
+	}
+}
+
+func (w *scopeWarnings) collectPatch(changes *BindingMutationSet) {
+	if changes != nil {
+		w.collect(changes.Add)
+		w.collect(changes.Replace)
+	}
+}
+
+// Deferred before locking so the log sink runs after the store is unlocked.
+func (w *scopeWarnings) log() {
+	if *w != (scopeWarnings{}) {
+		log.Warnf("credential vault: scoped-match enforcement would reject this write (implicit methods=%d, implicit paths=%d, explicit /*=%d). Set match.methods and narrow match.paths before enabling %s",
+			w.implicitMethods, w.implicitPaths, w.hostWidePaths, constants.EnvCredentialVaultRequireScopedMatch)
+	}
 }
 
 func (v *Store) normalizeBinding(b Binding) (Binding, error) {
@@ -1419,7 +1468,10 @@ func compiledIgnoreHosts(path string) []*regexp.Regexp {
 	if ignoreHostsCache.path == path && sameFileSnapshot(ignoreHostsCache.info, info) {
 		return ignoreHostsCache.compiled
 	}
-	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	patterns, err := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	if err != nil {
+		log.Warnf("credential vault: cannot decode mitmproxy config %s as YAML (%v); reading ignore_hosts line by line instead", path, err)
+	}
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, part := range patterns {
 		part = strings.TrimSpace(part)
@@ -1458,13 +1510,58 @@ func bindingHostMatchesIgnoreHosts(host string) bool {
 func readMitmproxyConfig(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("credential vault: cannot read mitmproxy config %s (%v); ignore_hosts check skipped", path, err)
+		}
 		return ""
 	}
 	return string(data)
 }
 
-func parseMitmproxyIgnoreHosts(config string) []string {
+// yamlVersionDirective matches a %YAML 1.x directive. yaml.v3 only accepts
+// "%YAML 1.1" and rejects others such as "%YAML 1.2", so it is rewritten.
+var yamlVersionDirective = regexp.MustCompile(`(?m)^%YAML[ \t]+1\.[0-9]+[ \t]*$`)
+
+// parseMitmproxyIgnoreHosts reads ignore_hosts with a YAML decoder, as
+// mitmproxy does, so quoting, escapes and trailing comments match what
+// mitmproxy itself sees. If the document cannot be decoded (for example a
+// duplicate key, which yaml.v3 rejects), it returns the decode error together
+// with the entries found by a line scan, so the ignore_hosts check does not
+// silently turn off.
+func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
+	var options struct {
+		IgnoreHosts any `yaml:"ignore_hosts"`
+	}
+	doc := yamlVersionDirective.ReplaceAllString(config, "%YAML 1.1")
+	if err := yaml.Unmarshal([]byte(doc), &options); err != nil {
+		return scanMitmproxyIgnoreHosts(config), err
+	}
+	switch hosts := options.IgnoreHosts.(type) {
+	case string:
+		return []string{hosts}, nil
+	case []any:
+		var out []string
+		for _, item := range hosts {
+			s, ok := item.(string)
+			if !ok {
+				log.Debugf("credential vault: skipping non-string mitmproxy ignore_hosts entry %v", item)
+				continue
+			}
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+// scanMitmproxyIgnoreHosts is the line-based fallback for configs the YAML
+// decoder rejects. It collects entries from every ignore_hosts key, so a
+// duplicated key errs towards rejecting more bindings, not fewer.
+func scanMitmproxyIgnoreHosts(config string) []string {
 	lines := strings.Split(config, "\n")
+	var out []string
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -1476,9 +1573,9 @@ func parseMitmproxyIgnoreHosts(config string) []string {
 		}
 		value = strings.TrimSpace(value)
 		if value != "" {
-			return parseMitmproxyInlineList(value)
+			out = append(out, scanMitmproxyInlineList(value)...)
+			continue
 		}
-		var out []string
 		for _, itemLine := range lines[i+1:] {
 			itemTrimmed := strings.TrimSpace(itemLine)
 			if itemTrimmed == "" || strings.HasPrefix(itemTrimmed, "#") {
@@ -1495,12 +1592,11 @@ func parseMitmproxyIgnoreHosts(config string) []string {
 				out = append(out, trimYAMLScalar(item))
 			}
 		}
-		return out
 	}
-	return nil
+	return out
 }
 
-func parseMitmproxyInlineList(value string) []string {
+func scanMitmproxyInlineList(value string) []string {
 	value = strings.TrimSpace(value)
 	if value == "" || value == "[]" {
 		return nil

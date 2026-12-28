@@ -126,7 +126,9 @@ class ExecutionResult(
      */
     var timestamp: Long,
     /**
-     * Other result content in UTF-8 encoded format
+     * Other representations of the result, keyed by MIME type; [text] is not repeated here.
+     * Strings are kept verbatim, including base64 image data, which stays in memory with this result.
+     * Structured values are encoded as compact JSON.
      */
     val extraProperties: Map<String, String> = emptyMap(),
 )

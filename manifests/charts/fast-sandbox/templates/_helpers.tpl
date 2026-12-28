@@ -109,19 +109,58 @@ otherwise "hostpath".
 {{- end -}}
 
 {{/*
+Normalized runtime.volumeStore.mountPath (trimmed and cleaned).
+*/}}
+{{- define "fast-sandbox.volumeStoreMountPath" -}}
+{{- $runtime := .Values.runtime | default dict -}}
+{{- $vs := index $runtime "volumeStore" -}}
+{{- $raw := "" -}}
+{{- if and (kindIs "map" $vs) (hasKey $vs "mountPath") -}}
+{{-   $raw = trim (toString (default "" $vs.mountPath)) -}}
+{{- end -}}
+{{- if eq $raw "" -}}
+{{-   "" -}}
+{{- else -}}
+{{-   clean $raw -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Directory mounted into firecracker-agent and janitor Pods for
+runtime.volumeStore. In hostpath mode we mount the dedicated parent directory
+(dir(mountPath)) with HostToContainer propagation rather than bind-mounting
+the leaf mountpoint directly, because Linux rslave propagation only delivers
+host remount events beneath a mounted parent — bind-mounting a FUSE mountpoint
+directly traps already-running Pods on a dead superblock (ENOTCONN) after a
+host FUSE restart or remount. In csi-pvc mode the RWX PVC is mounted directly
+at mountPath.
+*/}}
+{{- define "fast-sandbox.volumeStoreHostMountPath" -}}
+{{- $mountPath := include "fast-sandbox.volumeStoreMountPath" . -}}
+{{- if eq (include "fast-sandbox.volumeStoreDeliveryMode" .) "hostpath" -}}
+{{-   dir $mountPath -}}
+{{- else -}}
+{{-   $mountPath -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Validate runtime.volumeStore configuration when enabled. Fails template
-rendering cleanly on invalid mountPath, unknown driver, or FUSE driver paired
-with existingClaim.
+rendering cleanly on invalid mountPath, unknown driver, FUSE driver paired
+with existingClaim, or a hostPath parent directory that is "/" or overlaps
+runtime.stateRoot.
 */}}
 {{- define "fast-sandbox.validateVolumeStore" -}}
 {{- if eq (include "fast-sandbox.volumeStoreEnabled" .) "true" -}}
-{{-   $vs := index (.Values.runtime | default dict) "volumeStore" -}}
-{{-   $mountPath := "" -}}
+{{-   $runtime := .Values.runtime | default dict -}}
+{{-   $vs := index $runtime "volumeStore" -}}
+{{-   $rawMountPath := "" -}}
 {{-   if hasKey $vs "mountPath" -}}
-{{-     $mountPath = trim (toString (default "" $vs.mountPath)) -}}
+{{-     $rawMountPath = trim (toString (default "" $vs.mountPath)) -}}
 {{-   end -}}
-{{-   if or (eq $mountPath "") (not (hasPrefix "/" $mountPath)) (eq $mountPath "/") -}}
-{{-     fail (printf "runtime.volumeStore.mountPath must be a non-empty absolute path (got %q)" $mountPath) -}}
+{{-   $mountPath := include "fast-sandbox.volumeStoreMountPath" . -}}
+{{-   if or (eq $rawMountPath "") (not (hasPrefix "/" $rawMountPath)) (contains ".." $rawMountPath) (eq $mountPath "/") -}}
+{{-     fail (printf "runtime.volumeStore.mountPath must be a non-empty absolute path without '..' (got %q)" $rawMountPath) -}}
 {{-   end -}}
 {{-   $driver := "auto" -}}
 {{-   if hasKey $vs "driver" -}}
@@ -136,6 +175,16 @@ with existingClaim.
 {{-   end -}}
 {{-   if and (ne $existingClaim "") (eq $driver "juicefs") -}}
 {{-     fail "runtime.volumeStore.existingClaim cannot be used with runtime.volumeStore.driver=juicefs (FUSE backends require host systemd mount with hostPath)" -}}
+{{-   end -}}
+{{-   if eq $existingClaim "" -}}
+{{-     $hostParent := dir $mountPath -}}
+{{-     $stateRoot := clean (trim (toString (default "/var/lib/fast-sandbox/firecracker" $runtime.stateRoot))) -}}
+{{-     if or (eq $hostParent "/") (eq $hostParent ".") -}}
+{{-       fail (printf "runtime.volumeStore.mountPath %q cannot live directly under '/' in hostPath mode; use a dedicated parent directory (for example \"/var/lib/fast-sandbox-volumes/store\") so HostToContainer propagates host remounts" $mountPath) -}}
+{{-     end -}}
+{{-     if or (eq $hostParent $stateRoot) (hasPrefix (printf "%s/" $hostParent) $stateRoot) (hasPrefix (printf "%s/" $stateRoot) $hostParent) -}}
+{{-       fail (printf "runtime.volumeStore.mountPath %q parent directory %q overlaps runtime.stateRoot %q; use a dedicated parent directory (for example \"/var/lib/fast-sandbox-volumes/store\") so hostPath HostToContainer mounts propagate host remounts without overlapping stateRoot" $mountPath $hostParent $stateRoot) -}}
+{{-     end -}}
 {{-   end -}}
 {{- end -}}
 {{- end -}}
