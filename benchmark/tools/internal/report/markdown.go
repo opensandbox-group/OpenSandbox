@@ -1139,8 +1139,8 @@ func renderVolumeSuitesMarkdown(b *strings.Builder, suiteNames []string, suites 
 				if st == "" {
 					st = "unknown"
 				}
-				summary := formatVolumeScenarioSummary(k, scMap)
-				fmt.Fprintf(b, "| `%s` | %s | %s |\n", k, st, summary)
+				summary := sanitizeMarkdownCell(formatVolumeScenarioSummary(k, scMap), 200)
+				fmt.Fprintf(b, "| `%s` | %s | %s |\n", k, sanitizeMarkdownCell(st, 40), summary)
 			}
 			b.WriteString("\n")
 		case "volume-fault":
@@ -1163,8 +1163,10 @@ func renderVolumeSuitesMarkdown(b *strings.Builder, suiteNames []string, suites 
 				detail, _ := scMap["error"].(string)
 				if detail == "" {
 					detail = "all invariants verified"
+				} else {
+					detail = sanitizeMarkdownCell(detail, 200)
 				}
-				fmt.Fprintf(b, "| `%s` | %s | %.2f | %s |\n", k, st, dur, detail)
+				fmt.Fprintf(b, "| `%s` | %s | %.2f | %s |\n", k, sanitizeMarkdownCell(st, 40), dur, detail)
 			}
 			b.WriteString("\n")
 		}
@@ -1176,7 +1178,7 @@ func formatVolumeScenarioSummary(scenario string, sc map[string]any) string {
 		return "-"
 	}
 	if errMsg, _ := sc["error"].(string); errMsg != "" {
-		return errMsg
+		return sanitizeMarkdownCell(errMsg, 200)
 	}
 	switch scenario {
 	case "lifecycle":

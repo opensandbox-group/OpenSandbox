@@ -1241,6 +1241,7 @@ func (r *volumeBenchRunner) runDensityRampScenario(ctx context.Context, _ RunCon
 
 	plateaus := make(map[string]any, len(steps))
 	var failedTotal int
+	var probeErrsTotal int
 	batchConc := max(r.cfg.DensityBatchConcurrency, 1)
 
 	for _, target := range steps {
@@ -1299,12 +1300,16 @@ func (r *volumeBenchRunner) runDensityRampScenario(ctx context.Context, _ RunCon
 				tp := time.Now()
 				if err := vm.execd.Ping(ctx); err != nil {
 					probeErrs++
+					probeErrsTotal++
+					r.recordSimpleOp("density_probe_ping", msSince(tp), err)
 				} else {
 					pingMs = append(pingMs, msSince(tp))
 				}
 				ti := time.Now()
 				if _, err := r.client.ExecCommandWithRetry(ctx, vm.execd, fmt.Sprintf("echo tick > %s/probe.txt && cat %s/probe.txt", r.cfg.MountPath, r.cfg.MountPath), 2, 100*time.Millisecond); err != nil {
 					probeErrs++
+					probeErrsTotal++
+					r.recordSimpleOp("density_probe_io", msSince(ti), err)
 				} else {
 					ioMs = append(ioMs, msSince(ti))
 				}
@@ -1344,7 +1349,10 @@ func (r *volumeBenchRunner) runDensityRampScenario(ctx context.Context, _ RunCon
 
 	// Measure full teardown wall time
 	tDrain := time.Now()
-	var dwg sync.WaitGroup
+	var (
+		dwg       sync.WaitGroup
+		drainErrs atomic.Int64
+	)
 	sem := make(chan struct{}, 32)
 	for _, vm := range live {
 		dwg.Add(1)
@@ -1352,23 +1360,32 @@ func (r *volumeBenchRunner) runDensityRampScenario(ctx context.Context, _ RunCon
 			defer dwg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			_, _ = r.client.DeleteAndWaitGone(ctx, id, 180*time.Second)
+			td := time.Now()
+			if _, dErr := r.client.DeleteAndWaitGone(ctx, id, 180*time.Second); dErr != nil {
+				drainErrs.Add(1)
+				r.recordSimpleOp("density_drain", msSince(td), dErr)
+			}
 		}(vm.id)
 	}
 	dwg.Wait()
 	drainS := time.Since(tDrain).Seconds()
+	drainErrCount := drainErrs.Load()
 	live = nil
 	r.notePeak(0)
 
-	status := "passed"
-	if failedTotal > 0 {
-		status = "failed"
+	out := map[string]any{
+		"status":             "passed",
+		"create_errors":      failedTotal,
+		"probe_errors_total": probeErrsTotal,
+		"drain_errors":       drainErrCount,
+		"drain_wall_s":       math.Round(drainS*100) / 100,
+		"plateaus":           plateaus,
 	}
-	return map[string]any{
-		"status":       status,
-		"drain_wall_s": math.Round(drainS*100) / 100,
-		"plateaus":     plateaus,
-	}, nil
+	if failedTotal > 0 || probeErrsTotal > 0 || drainErrCount > 0 {
+		out["status"] = "failed"
+		return out, fmt.Errorf("density-ramp failed (create_errors=%d, probe_errors=%d, drain_errors=%d)", failedTotal, probeErrsTotal, drainErrCount)
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------

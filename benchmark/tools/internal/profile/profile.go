@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path"
 	"slices"
 	"strings"
 
@@ -1414,6 +1415,20 @@ func (p *BenchmarkProfile) Validate() error {
 		if vb.MetricsPort < 0 || vb.MetricsPort > 65535 {
 			errs = append(errs, fmt.Errorf("suites.volumeBenchmark.metricsPort must be in 0..65535, got %d", vb.MetricsPort))
 		}
+		if err := validateVolumeAbsPath("suites.volumeBenchmark.mountPath", vb.MountPath); err != nil {
+			errs = append(errs, err)
+		}
+		if err := validateVolumeAbsPath("suites.volumeBenchmark.volumeStoreRoot", vb.VolumeStoreRoot); err != nil {
+			errs = append(errs, err)
+		}
+		if strings.TrimSpace(vb.ROXVolumeSize) != "" {
+			q, err := resource.ParseQuantity(strings.TrimSpace(vb.ROXVolumeSize))
+			if err != nil {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxVolumeSize %q is invalid: %w", vb.ROXVolumeSize, err))
+			} else if q.Sign() <= 0 {
+				errs = append(errs, fmt.Errorf("suites.volumeBenchmark.roxVolumeSize must be > 0, got %q", vb.ROXVolumeSize))
+			}
+		}
 	}
 
 	if vf := p.Suites.VolumeFault; vf != nil {
@@ -1439,15 +1454,53 @@ func (p *BenchmarkProfile) Validate() error {
 		if vf.FreshAgeMinutes < 0 {
 			errs = append(errs, fmt.Errorf("suites.volumeFault.freshAgeMinutes must be >= 0, got %d", vf.FreshAgeMinutes))
 		}
+		if vf.StaleAgeMinutes >= 0 && vf.FreshAgeMinutes >= 0 {
+			effStale := vf.StaleAgeMinutes
+			if effStale == 0 {
+				effStale = 25
+			}
+			effFresh := vf.FreshAgeMinutes
+			if effFresh == 0 {
+				effFresh = 2
+			}
+			if effFresh >= effStale {
+				errs = append(errs, fmt.Errorf("suites.volumeFault.freshAgeMinutes (%d) must be < staleAgeMinutes (%d)", effFresh, effStale))
+			}
+		}
 		if vf.ReadinessPollMs < 0 {
 			errs = append(errs, fmt.Errorf("suites.volumeFault.readinessPollMs must be >= 0, got %d", vf.ReadinessPollMs))
 		}
 		if vf.SandboxTimeoutSeconds < 0 {
 			errs = append(errs, fmt.Errorf("suites.volumeFault.sandboxTimeoutSeconds must be >= 0, got %d", vf.SandboxTimeoutSeconds))
 		}
+		if err := validateVolumeAbsPath("suites.volumeFault.mountPath", vf.MountPath); err != nil {
+			errs = append(errs, err)
+		}
+		if err := validateVolumeAbsPath("suites.volumeFault.volumeStoreRoot", vf.VolumeStoreRoot); err != nil {
+			errs = append(errs, err)
+		}
 	}
 
 	return errors.Join(errs...)
+}
+
+func validateVolumeAbsPath(field, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("%s must be an absolute path starting with '/', got %q", field, raw)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s must not contain '..' path traversal, got %q", field, raw)
+		}
+	}
+	if path.Clean(trimmed) == "/" {
+		return fmt.Errorf("%s must not be root '/'", field)
+	}
+	return nil
 }
 
 // EffectiveSamplerArg returns the trace head-sampling ratio for a given suite.

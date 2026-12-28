@@ -86,15 +86,31 @@ func shellQuote(s string) string {
 }
 
 func (v *VolumeOps) storeRoot(override string) string {
-	if strings.TrimSpace(override) != "" {
-		return strings.TrimRight(strings.TrimSpace(override), "/")
+	trimmed := strings.TrimSpace(override)
+	if trimmed == "" {
+		return defaultVolumeStoreRoot
 	}
-	return defaultVolumeStoreRoot
+	cleaned := path.Clean(trimmed)
+	if cleaned == "/" || !strings.HasPrefix(cleaned, "/") {
+		return defaultVolumeStoreRoot
+	}
+	return cleaned
 }
 
 func (v *VolumeOps) pickRuntimePod(ctx context.Context) (*corev1.Pod, string, error) {
 	if v == nil || v.clients == nil || v.clients.Clientset == nil || v.clients.Execer == nil {
 		return nil, "", fmt.Errorf("VolumeOps requires kubernetes clientset and pod execer")
+	}
+	readyNodes, err := v.VolumeReadyNodes(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(readyNodes) == 0 {
+		return nil, "", fmt.Errorf("no ready node labeled %s=true found", VolumeStoreReadyLabelKey)
+	}
+	readyNodeSet := make(map[string]struct{}, len(readyNodes))
+	for _, n := range readyNodes {
+		readyNodeSet[n] = struct{}{}
 	}
 	pods, err := listFirecrackerRuntimePods(ctx, v.clients.Clientset, v.cfg.SystemNamespace, v.cfg.ResourceNamespace)
 	if err != nil {
@@ -103,12 +119,15 @@ func (v *VolumeOps) pickRuntimePod(ctx context.Context) (*corev1.Pod, string, er
 	sort.Slice(pods, func(i, j int) bool { return pods[i].Spec.NodeName < pods[j].Spec.NodeName })
 	for i := range pods {
 		p := &pods[i]
+		if _, ok := readyNodeSet[p.Spec.NodeName]; !ok {
+			continue
+		}
 		if p.DeletionTimestamp == nil && isPodContainersReady(p) {
 			ctr := pickRuntimeContainer(p, DefaultFirecrackerAgentContainer, DefaultUblkdContainer)
 			return p, ctr, nil
 		}
 	}
-	return nil, "", fmt.Errorf("no ready firecracker-runtime pod found")
+	return nil, "", fmt.Errorf("no ready firecracker-runtime pod found on a node labeled %s=true", VolumeStoreReadyLabelKey)
 }
 
 func (v *VolumeOps) execOnRuntimePod(ctx context.Context, script string, timeout time.Duration) (string, string, error) {

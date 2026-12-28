@@ -503,7 +503,6 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	if len(r.readyNodes) < 2 || r.hooks.NodeResolver == nil {
 		return nil, fmt.Errorf("fastlet-kill-recovery requires >=2 volume-ready nodes and NodeResolver (found %d nodes)", len(r.readyNodes))
 	}
-	killNode := r.readyNodes[len(r.readyNodes)-1]
 
 	type placed struct {
 		claim string
@@ -554,9 +553,44 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		_, _ = r.client.ExecCommandWithRetry(ctx, h.Execd, fmt.Sprintf("echo auto > %s/a.txt && sync", r.cfg.MountPath), 3, 150*time.Millisecond)
 		autoList = append(autoList, placed{claim: c, id: h.SandboxID, node: node, execd: h.Execd})
 	}
-	// Spawn ROX readers until we have >=1 on killNode and >=1 on peer
+	// Select killNodeA dynamically from volume-ready nodes based on actual placement so
+	// clusters with >=3 nodes do not flake when a static node receives zero sandboxes.
+	rwoByNode := make(map[string]int, len(r.readyNodes))
+	for _, p := range rwoList {
+		if p.node != "" {
+			rwoByNode[p.node]++
+		}
+	}
+	autoByNode := make(map[string]int, len(r.readyNodes))
+	for _, p := range autoList {
+		if p.node != "" {
+			autoByNode[p.node]++
+		}
+	}
+	var killNodeA string
+	for i := len(r.readyNodes) - 1; i >= 0; i-- {
+		n := r.readyNodes[i]
+		if rwoByNode[n] > 0 && autoByNode[n] > 0 && rwoByNode[n] < len(rwoList) {
+			killNodeA = n
+			break
+		}
+	}
+	if killNodeA == "" {
+		for i := len(r.readyNodes) - 1; i >= 0; i-- {
+			n := r.readyNodes[i]
+			if rwoByNode[n] > 0 && autoByNode[n] > 0 {
+				killNodeA = n
+				break
+			}
+		}
+	}
+	if killNodeA == "" {
+		return nil, fmt.Errorf("phase A placement: no volume-ready node received both RWO and autoDelete sandboxes (rwo=%v auto=%v)", rwoByNode, autoByNode)
+	}
+
+	// Spawn ROX readers until we have >=1 on killNodeA and >=1 on peer
 	nodesSeen := make(map[string]bool)
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 16; i++ {
 		h, err := r.createVol(ctx, []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, roxClaim, "", "", false, false, true)})
 		if err != nil {
 			return nil, fmt.Errorf("phase A rox %d: %w", i, err)
@@ -567,21 +601,21 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		if node != "" {
 			nodesSeen[node] = true
 		}
-		if nodesSeen[killNode] && len(nodesSeen) >= 2 {
+		if nodesSeen[killNodeA] && len(nodesSeen) >= 2 {
 			break
 		}
 	}
 
-	killedPodA, err := r.hooks.VolumeOps.ForceDeleteFastletOnNode(ctx, killNode)
+	killedPodA, err := r.hooks.VolumeOps.ForceDeleteFastletOnNode(ctx, killNodeA)
 	if err != nil {
-		return nil, fmt.Errorf("phase A force-delete fastlet on %s: %w", killNode, err)
+		return nil, fmt.Errorf("phase A force-delete fastlet on %s: %w", killNodeA, err)
 	}
 
 	// Verify 0s immediate reclamation on killed RWO, survivor RWO, shared ROX, and autoDelete
 	killedRWOCount, killedRWOPass := 0, 0
 	survivorRWOCount, survivorRWOPass := 0, 0
 	for _, p := range rwoList {
-		if p.node == killNode {
+		if p.node == killNodeA {
 			killedRWOCount++
 			_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 			leases, _ := r.hooks.VolumeOps.ListClaimLeases(ctx, r.cfg.VolumeStoreRoot, p.claim)
@@ -617,7 +651,7 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	// Shared ROX: delete dead readers while live survivor still holds LOCK_SH
 	var deadROX, liveROX []placed
 	for _, p := range roxList {
-		if p.node == killNode {
+		if p.node == killNodeA {
 			deadROX = append(deadROX, p)
 		} else {
 			liveROX = append(liveROX, p)
@@ -654,11 +688,14 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	killedAutoCount, killedAutoPass := 0, 0
 	for _, p := range autoList {
 		_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
-		if p.node == killNode {
+		if p.node == killNodeA {
 			killedAutoCount++
 			exists, _ := r.hooks.VolumeOps.ClaimExists(ctx, r.cfg.VolumeStoreRoot, p.claim)
 			if !exists {
 				killedAutoPass++
+			} else {
+				// Track leaked autoDelete claim so deferred cleanup removes it on regression.
+				r.trackClaim(p.claim)
 			}
 		}
 	}
@@ -705,9 +742,36 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		bPaused = append(bPaused, placed{claim: c, id: h.SandboxID, node: node})
 	}
 
-	killedPodB, err := r.hooks.VolumeOps.ForceDeleteFastletOnNode(ctx, killNode)
+	bRunByNode := make(map[string]int, len(r.readyNodes))
+	for _, p := range bRun {
+		if p.node != "" {
+			bRunByNode[p.node]++
+		}
+	}
+	var killNodeB string
+	for i := len(r.readyNodes) - 1; i >= 0; i-- {
+		n := r.readyNodes[i]
+		if bRunByNode[n] > 0 && bRunByNode[n] < len(bRun) {
+			killNodeB = n
+			break
+		}
+	}
+	if killNodeB == "" {
+		for i := len(r.readyNodes) - 1; i >= 0; i-- {
+			n := r.readyNodes[i]
+			if bRunByNode[n] > 0 {
+				killNodeB = n
+				break
+			}
+		}
+	}
+	if killNodeB == "" {
+		return nil, fmt.Errorf("phase B placement: no volume-ready node received any running RWO sandbox (placed=%v)", bRunByNode)
+	}
+
+	killedPodB, err := r.hooks.VolumeOps.ForceDeleteFastletOnNode(ctx, killNodeB)
 	if err != nil {
-		return nil, fmt.Errorf("phase B force-delete fastlet: %w", err)
+		return nil, fmt.Errorf("phase B force-delete fastlet on %s: %w", killNodeB, err)
 	}
 	if err := r.hooks.VolumeOps.RestartController(ctx, r.cfg.ControllerDeploymentName, 3*time.Minute); err != nil {
 		return nil, fmt.Errorf("phase B controller restart: %w", err)
@@ -741,7 +805,7 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	bKilledOK, bKilledTotal := 0, 0
 	bSurvOK, bSurvTotal := 0, 0
 	for _, p := range bRun {
-		if p.node == killNode {
+		if p.node == killNodeB {
 			bKilledTotal++
 			_, _ = r.client.DeleteAndWaitGone(ctx, p.id, 90*time.Second)
 			hHeal, hErr := r.createVol(ctx, []opensandbox.Volume{makePVCVolume("work", r.cfg.MountPath, p.claim, "", "", false, false, false)})
@@ -769,8 +833,10 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 	bRun = nil
 
 	out := map[string]any{
-		"kill_node": killNode,
+		"kill_node_a": killNodeA,
+		"kill_node_b": killNodeB,
 		"phase_a_immediate_reclaim": map[string]any{
+			"kill_node":             killNodeA,
 			"killed_pod":            killedPodA,
 			"killed_rwo_passed":     fmt.Sprintf("%d/%d", killedRWOPass, killedRWOCount),
 			"survivor_rwo_passed":   fmt.Sprintf("%d/%d", survivorRWOPass, survivorRWOCount),
@@ -780,11 +846,12 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 			"killed_autodel_passed": fmt.Sprintf("%d/%d", killedAutoPass, killedAutoCount),
 		},
 		"phase_b_controller_restart_paused": map[string]any{
-			"killed_pod":          killedPodB,
-			"paused_409_fenced":   fmt.Sprintf("%d/4", pausedFenced),
+			"kill_node":            killNodeB,
+			"killed_pod":           killedPodB,
+			"paused_409_fenced":    fmt.Sprintf("%d/4", pausedFenced),
 			"paused_resumed_clean": fmt.Sprintf("%d/4", pausedResumed),
-			"killed_rwo_healed":   fmt.Sprintf("%d/%d", bKilledOK, bKilledTotal),
-			"survivor_rwo_clean":  fmt.Sprintf("%d/%d", bSurvOK, bSurvTotal),
+			"killed_rwo_healed":    fmt.Sprintf("%d/%d", bKilledOK, bKilledTotal),
+			"survivor_rwo_clean":   fmt.Sprintf("%d/%d", bSurvOK, bSurvTotal),
 		},
 	}
 
@@ -792,7 +859,7 @@ func (r *volumeFaultRunner) runFastletKillRecovery(ctx context.Context) (map[str
 		survivorRWOPass == survivorRWOCount &&
 		roxSharedPass &&
 		killedAutoCount > 0 && killedAutoPass == killedAutoCount
-	phaseBOK := pausedFenced == 4 && pausedResumed == 4 && bKilledOK == bKilledTotal && bSurvOK == bSurvTotal
+	phaseBOK := pausedFenced == 4 && pausedResumed == 4 && bKilledTotal > 0 && bKilledOK == bKilledTotal && bSurvOK == bSurvTotal
 	if !(phaseAOK && phaseBOK) {
 		return out, fmt.Errorf("fastlet-kill-recovery failed (phaseA=%v phaseB=%v)", phaseAOK, phaseBOK)
 	}
