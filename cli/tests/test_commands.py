@@ -3360,6 +3360,8 @@ class TestTerminal:
             runner, ["terminal", "sbx-1"], incoming=[], stdin_chunks=chunks, websocket=ws
         )
         assert result.exit_code == 0
+        if chunks == [b"\r~."]:
+            assert not any(isinstance(frame, bytes) for frame in ws.sent)
         assert "Disconnected locally. PTY session kept: sess-1" in result.output
         assert all(b"~" not in data for data in ws.sent if isinstance(data, bytes))
         ws.transport.abort.assert_called_once()
@@ -3376,6 +3378,8 @@ class TestTerminal:
         )
         assert result.exit_code == 1
         assert "Terminal input buffer full." in result.output
+        assert "The PTY session was kept on the sandbox: sess-1" in result.output
+        assert "DELETE http://execd.example:44772/pty/sess-1" in result.output
         ws.transport.abort.assert_called_once()
         delete.assert_not_called()
 

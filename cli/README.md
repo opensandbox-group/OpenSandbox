@@ -327,6 +327,8 @@ To disconnect locally even if the sandbox freezes, press Enter then type `~.` (o
 
 If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
 
+The CLI queues up to 1,024 input chunks while writes are stalled. A chunk can be a single keystroke or part of a paste. If another chunk arrives while the queue is full, the CLI disconnects with `Terminal input buffer full.`, exits with status 1, and prints the retained session ID and cleanup instructions. Unsent input is lost.
+
 ```bash
 osb terminal <sandbox-id>
 osb terminal <sandbox-id> -w /workspace

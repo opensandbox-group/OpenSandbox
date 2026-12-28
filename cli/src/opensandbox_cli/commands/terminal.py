@@ -208,8 +208,7 @@ async def _read_stdin(stdin_read: ReadFn, pending: asyncio.Queue[bytes]) -> None
             if escaped:
                 escaped = False
                 if byte == ord("."):
-                    if output and not pending.full():
-                        pending.put_nowait(bytes(output))
+                    # Disconnect immediately without sending this partial chunk.
                     raise _LocalDisconnect
                 if byte != ord("~"):
                     output.append(ord("~"))
@@ -239,7 +238,7 @@ async def stream_pty(
     last_activity = loop.time()
     shared_send_lock = send_lock if send_lock is not None else asyncio.Lock()
 
-    # Bound queued input (~4 MiB at 4096 bytes/read). Never block the
+    # Bound queued chunks (often one keystroke each). Never block the
     # escape parser on a full queue or silently drop pasted input.
     pending: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1024)
 
@@ -328,6 +327,7 @@ async def stream_pty(
                 active, return_when=asyncio.FIRST_COMPLETED
             )
             if read_task in done:
+                # Remote completion takes precedence over simultaneous input errors.
                 read_task.result()
                 break
             for task in done:
@@ -356,7 +356,7 @@ async def _connect_and_stream(
         if on_connected is not None:
             on_connected()
         # websockets forbids concurrent sends: stdin and resize frames share
-        # one lock; fire-and-forget resize tasks never surface task warnings.
+        # one lock.
         send_lock = asyncio.Lock()
 
         async def send_frame(frame: str) -> None:
@@ -374,6 +374,8 @@ async def _connect_and_stream(
             await send_frame(json.dumps({"type": "resize", "cols": cols, "rows": rows}))
 
         # Even the initial resize can stall. Coalesce subsequent resizes.
+        # Resizing is best effort: a failed resize can leave the old PTY size,
+        # but should not interrupt the shell. The reader handles socket closure.
         resized = asyncio.Event()
 
         async def resize_loop() -> None:
