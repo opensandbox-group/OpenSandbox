@@ -44,6 +44,7 @@ _MEMORY_REQUEST_WITHIN_PERCENTILE = 95.0
 _CPU_COHORT_REQUEST_PERCENTILE = 75.0
 _HETEROGENEOUS_PEAK_RATIO = 3.0
 _PROM_STEP = "60s"
+_PROM_STEP_INTERVAL = timedelta(seconds=60)
 _PROM_CHUNK = timedelta(days=7)
 _PROM_QUERY_TIMEOUT = 60.0
 _COMPUTE_DEADLINE_SECONDS = 180.0
@@ -301,6 +302,20 @@ def iter_prom_range_chunks(
         nxt = min(cursor + chunk, end)
         yield cursor, nxt
         cursor = nxt
+
+
+def _align_step_grid_start(period_from: datetime, start: datetime) -> datetime:
+    """Floor a narrowed range start onto the original period's step grid.
+
+    Prometheus evaluates query_range at ``start + n*step``. Narrowing ``start``
+    to a timestamp off that grid shifts every sample timestamp and can change
+    which samples fall inside each sandbox's interval (even dropping a
+    sandbox below the minimum sample count). Rounding down to
+    ``period_from + k*step`` keeps the original evaluation timestamps.
+    """
+    if start <= period_from:
+        return period_from
+    return period_from + ((start - period_from) // _PROM_STEP_INTERVAL) * _PROM_STEP_INTERVAL
 
 
 def sandbox_usage_summary(
@@ -716,7 +731,12 @@ def compute_resource_recommendations(
             )
             # classify_sandbox_metrics clips samples to each sandbox's own
             # interval, so the batch only needs to query the union of them.
-            query_start = min(entry[2] for entry in batch_entries)
+            # The start stays on the original step grid so evaluation
+            # timestamps do not shift.
+            query_start = _align_step_grid_start(
+                period_from,
+                min(entry[2] for entry in batch_entries),
+            )
             query_end = max(entry[3] for entry in batch_entries)
             cpu_by_pod, peak_by_pod, mem_by_pod = _fetch_pods_batch_samples(
                 client,

@@ -566,10 +566,11 @@ def _stub_recommendation_store(monkeypatch, rows, interval):
         "list_recommendation_candidates",
         lambda _settings, **_kwargs: rows,
     )
+    interval_for = interval if callable(interval) else (lambda _row: interval)
     monkeypatch.setattr(
         rr.history_store,
         "effective_lifecycle_interval",
-        lambda row, **_kwargs: interval,
+        lambda row, **_kwargs: interval_for(row),
     )
     return SimpleNamespace(bff_prometheus_allow_internal=True)
 
@@ -641,8 +642,8 @@ def test_compute_rejects_period_outside_span_limit_before_touching_history():
 def test_compute_queries_prometheus_only_over_batch_effective_intervals(monkeypatch):
     period_from = datetime(2026, 1, 1, tzinfo=timezone.utc)
     period_to = datetime(2026, 1, 31, tzinfo=timezone.utc)
-    active_start = datetime(2026, 1, 10, tzinfo=timezone.utc)
-    active_end = datetime(2026, 1, 12, tzinfo=timezone.utc)
+    active_start = datetime(2026, 1, 10, 0, 0, 30, tzinfo=timezone.utc)
+    active_end = datetime(2026, 1, 12, 0, 0, 30, tzinfo=timezone.utc)
     settings = _stub_recommendation_store(
         monkeypatch,
         [{"sandbox_id": "sbx-1", "namespace": "default"}],
@@ -669,7 +670,59 @@ def test_compute_queries_prometheus_only_over_batch_effective_intervals(monkeypa
 
     assert result["sandboxCountWithMetrics"] == 1
     assert len(recorded) == 3  # memory, CPU, CPU peak for the single 2-day chunk
-    assert all(start == active_start and end == active_end for start, end in recorded)
+    aligned_start = datetime(2026, 1, 10, 0, 0, tzinfo=timezone.utc)
+    assert all(start == aligned_start and end == active_end for start, end in recorded)
+
+
+def test_compute_keeps_period_step_grid_for_unaligned_sandbox_starts(monkeypatch):
+    period_from = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    period_to = datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
+
+    def at(minute: int, second: int = 0) -> datetime:
+        return period_from + timedelta(minutes=minute, seconds=second)
+
+    intervals = {
+        "sbx-a": (at(0, 30), at(4, 10)),
+        "sbx-b": (at(2), at(4, 10)),
+        "sbx-c": (at(2), at(5, 10)),
+        "sbx-d": (at(2, 30), at(5, 10)),
+        "sbx-e": (at(2), at(4, 10)),
+    }
+    rows = [{"sandbox_id": sid, "namespace": "default"} for sid in intervals]
+    settings = _stub_recommendation_store(
+        monkeypatch,
+        rows,
+        lambda row, **_kwargs: intervals[row["sandbox_id"]],
+    )
+    pods = [name for sid in intervals for name in recommendation_pod_names(sid)]
+    recorded: list[tuple[datetime, datetime]] = []
+    lock = threading.Lock()
+
+    def gridded_query_range(_client, _base_url, _query, start, end, *, step=rr._PROM_STEP):
+        with lock:
+            recorded.append((start, end))
+        step_seconds = float(step.rstrip("s"))
+        points: list[tuple[float, float]] = []
+        timestamp = start.timestamp()
+        while timestamp <= end.timestamp():
+            points.append((timestamp, 1.0))
+            timestamp += step_seconds
+        return {pod: list(points) for pod in pods}
+
+    monkeypatch.setattr(rr, "_prometheus_query_range_by_pod", gridded_query_range)
+
+    result = compute_resource_recommendations(
+        settings,
+        tenant_name=None,
+        period_from=period_from,
+        period_to=period_to,
+    )
+
+    assert len(recorded) == 3
+    assert all(start == period_from and end == at(5, 10) for start, end in recorded)
+    assert result["sandboxCountWithMetrics"] == 5
+    counts = {row["sandboxId"]: row["cpuSampleCount"] for row in result["perSandbox"]}
+    assert counts == {"sbx-a": 4, "sbx-b": 3, "sbx-c": 4, "sbx-d": 3, "sbx-e": 3}
 
 
 def test_compute_timeout_stops_fetch_workers_without_waiting_for_all_chunks(monkeypatch):
