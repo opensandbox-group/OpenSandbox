@@ -364,6 +364,7 @@ func (c *Controller) runCommand(ctx context.Context, request *ExecuteCodeRequest
 	outputErrors := commandOutputErrors(session, stdoutErr, stderrErr)
 	if waitErr == nil {
 		message := strings.Join(outputErrors, "; ")
+		// Preserve the process exit code even if execd failed to collect its output.
 		c.markCommandFinished(session, 0, message)
 		if message != "" {
 			return errors.New(message)
