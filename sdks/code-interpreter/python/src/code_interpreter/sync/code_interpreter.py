@@ -29,7 +29,10 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
-from opensandbox.internal.readiness import validate_polling_interval
+from opensandbox.internal.readiness import (
+    is_readiness_auth_error,
+    validate_polling_interval,
+)
 from opensandbox.sync.sandbox import SandboxSync
 from opensandbox.sync.services import CommandsSync, FilesystemSync, MetricsSync
 
@@ -150,6 +153,9 @@ class CodeInterpreterSync:
         """
         return self._code_service.ping()
 
+    def _probe_health(self) -> bool:
+        return self.ping() and self._is_runtime_process_alive()
+
     def is_healthy(self) -> bool:
         """
         Check if the code interpreter is healthy (strict check).
@@ -167,7 +173,7 @@ class CodeInterpreterSync:
             True if healthy, False otherwise
         """
         try:
-            return self.ping() and self._is_runtime_process_alive()
+            return self._probe_health()
         except Exception:
             return False
 
@@ -179,7 +185,9 @@ class CodeInterpreterSync:
             execution = self._sandbox.commands.run(RUNTIME_PROCESS_CHECK_COMMAND)
             # Only a confirmed exit code 0 counts; a dropped stream is unknown.
             return execution.error is None and execution.exit_code == 0
-        except Exception:
+        except Exception as error:
+            if is_readiness_auth_error(error):
+                raise
             return False
 
     def check_ready(
@@ -203,7 +211,13 @@ class CodeInterpreterSync:
 
         while time.monotonic() < deadline:
             attempt += 1
-            if self.is_healthy():
+            try:
+                healthy = self._probe_health()
+            except Exception as error:
+                if is_readiness_auth_error(error):
+                    raise
+                healthy = False
+            if healthy:
                 logger.info(
                     f"Code interpreter {self.id} passed health check "
                     f"after {attempt} attempts"

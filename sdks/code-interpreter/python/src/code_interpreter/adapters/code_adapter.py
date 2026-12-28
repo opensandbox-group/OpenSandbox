@@ -44,6 +44,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import is_readiness_auth_error
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.transport import sse_timeout, streaming_transport
@@ -398,5 +399,7 @@ class CodesAdapter(Codes):
             return True
 
         except Exception as e:
+            if is_readiness_auth_error(e):
+                raise
             logger.debug(f"Code interpreter ping failed: {e}")
             return False

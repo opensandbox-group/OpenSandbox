@@ -17,9 +17,14 @@ import {
   DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
   DEFAULT_READY_TIMEOUT_SECONDS,
   InvalidArgumentException,
+  SandboxApiException,
   SandboxReadyTimeoutException,
 } from "@alibaba-group/opensandbox";
-import { createDataPlaneHeaders, createExecdClient } from "@alibaba-group/opensandbox/internal";
+import {
+  createDataPlaneHeaders,
+  createExecdClient,
+  throwOnOpenApiFetchError,
+} from "@alibaba-group/opensandbox/internal";
 import { createRedirectSafeExecdFetch } from "./transport.js";
 import type { Sandbox } from "@alibaba-group/opensandbox";
 
@@ -62,6 +67,10 @@ const RUNTIME_CHECK_COMMAND =
 
 function throwIfAborted(signal?: AbortSignal): void {
   signal?.throwIfAborted();
+}
+
+function isReadinessAuthError(error: unknown): boolean {
+  return error instanceof SandboxApiException && (error.statusCode === 401 || error.statusCode === 403);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -160,10 +169,13 @@ export class CodeInterpreter {
     if (typeof this.codes.ping === "function") {
       return await this.codes.ping(signal);
     }
-    const { response } = await this.execdPingClient().GET("/ping", {
+    const { error, response } = await this.execdPingClient().GET("/ping", {
       parseAs: "text",
       signal,
     });
+    if (response.status === 401 || response.status === 403) {
+      throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
+    }
     return response.ok;
   }
 
@@ -277,6 +289,7 @@ export class CodeInterpreter {
         errorDetail = "Health check returned false continuously.";
       } catch (err) {
         throwIfAborted(opts.signal);
+        if (isReadinessAuthError(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         errorDetail = `Last health check error: ${message}`;
       }

@@ -37,6 +37,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import is_readiness_auth_error
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
@@ -366,5 +367,7 @@ class CodesAdapterSync(CodesSync):
             handle_api_error(response_obj, "Ping code interpreter")
             return True
         except Exception as e:
+            if is_readiness_auth_error(e):
+                raise
             logger.debug(f"Code interpreter ping failed: {e}")
             return False

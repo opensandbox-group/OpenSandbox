@@ -16,7 +16,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { CodeInterpreter } from "../dist/index.js";
-import { SandboxReadyTimeoutException } from "../../../sandbox/javascript/dist/index.js";
+import {
+  SandboxApiException,
+  SandboxReadyTimeoutException,
+} from "../../../sandbox/javascript/dist/index.js";
 
 function fakeSandbox(commandResult) {
   const commands = {
@@ -335,6 +338,102 @@ test("CodeInterpreter.isHealthy is false when execd answers ping with an empty e
   const { sandbox } = fakeSandbox();
   sandbox.connectionConfig.fetch = async () =>
     new Response(null, { status: 503, headers: { "Content-Length": "0" } });
+
+  const interpreter = await CodeInterpreter.create(sandbox, {
+    adapterFactory,
+    skipHealthCheck: true,
+  });
+
+  assert.equal(await interpreter.isHealthy(), false);
+});
+
+for (const statusCode of [401, 403]) {
+  test(`CodeInterpreter.create rethrows a ${statusCode} from codes.ping without retrying`, async () => {
+    let pings = 0;
+    const authError = new SandboxApiException({
+      message: "execd rejected credentials",
+      statusCode,
+    });
+    const codes = {
+      async ping() {
+        pings += 1;
+        throw authError;
+      },
+    };
+    const adapterFactory = { createCodes: () => codes };
+    const { sandbox, commands } = fakeSandbox();
+
+    await assert.rejects(
+      CodeInterpreter.create(sandbox, {
+        adapterFactory,
+        readyTimeoutSeconds: 0.05,
+        healthCheckPollingInterval: 10,
+      }),
+      (err) => err === authError,
+    );
+    assert.equal(pings, 1);
+    assert.equal(commands.calls.length, 0);
+  });
+
+  test(`CodeInterpreter.create rethrows a ${statusCode} from the fallback execd ping`, async () => {
+    const adapterFactory = { createCodes: () => ({}) };
+    const { sandbox, commands } = fakeSandbox();
+    sandbox.connectionConfig.fetch = async () =>
+      new Response(
+        JSON.stringify({ code: "UNAUTHORIZED", message: "execd rejected credentials" }),
+        { status: statusCode, headers: { "Content-Type": "application/json" } },
+      );
+
+    await assert.rejects(
+      CodeInterpreter.create(sandbox, {
+        adapterFactory,
+        readyTimeoutSeconds: 0.05,
+        healthCheckPollingInterval: 10,
+      }),
+      (err) => err instanceof SandboxApiException && err.statusCode === statusCode,
+    );
+    assert.equal(commands.calls.length, 0);
+  });
+}
+
+for (const statusCode of [401, 403]) {
+  test(`CodeInterpreter.create rethrows a ${statusCode} from the runtime check without retrying`, async () => {
+    let pings = 0;
+    const authError = new SandboxApiException({
+      message: "execd rejected credentials",
+      statusCode,
+    });
+    const codes = {
+      async ping() {
+        pings += 1;
+        return true;
+      },
+    };
+    const adapterFactory = { createCodes: () => codes };
+    const { sandbox } = fakeSandbox(() => {
+      throw authError;
+    });
+
+    await assert.rejects(
+      CodeInterpreter.create(sandbox, {
+        adapterFactory,
+        readyTimeoutSeconds: 0.05,
+        healthCheckPollingInterval: 10,
+      }),
+      (err) => err === authError,
+    );
+    assert.equal(pings, 1);
+  });
+}
+
+test("CodeInterpreter.isHealthy remains false when execd rejects credentials", async () => {
+  const adapterFactory = { createCodes: () => ({}) };
+  const { sandbox } = fakeSandbox();
+  sandbox.connectionConfig.fetch = async () =>
+    new Response(
+      JSON.stringify({ code: "UNAUTHORIZED", message: "execd rejected credentials" }),
+      { status: 401, headers: { "Content-Type": "application/json" } },
+    );
 
   const interpreter = await CodeInterpreter.create(sandbox, {
     adapterFactory,

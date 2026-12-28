@@ -34,7 +34,10 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
-from opensandbox.internal.readiness import validate_polling_interval
+from opensandbox.internal.readiness import (
+    is_readiness_auth_error,
+    validate_polling_interval,
+)
 from opensandbox.sandbox import Sandbox
 from opensandbox.services import Commands, Filesystem, Metrics
 
@@ -164,6 +167,9 @@ class CodeInterpreter:
         """Probe execd, not the Jupyter runtime."""
         return await self._code_service.ping()
 
+    async def _probe_health(self) -> bool:
+        return await self.ping() and await self._is_runtime_process_alive()
+
     async def is_healthy(self) -> bool:
         """
         Check if the code interpreter is healthy (strict check).
@@ -181,7 +187,7 @@ class CodeInterpreter:
             True if healthy, False otherwise
         """
         try:
-            return await self.ping() and await self._is_runtime_process_alive()
+            return await self._probe_health()
         except Exception:
             return False
 
@@ -198,7 +204,9 @@ class CodeInterpreter:
                 RUNTIME_PROCESS_CHECK_COMMAND
             )
             return execution.error is None and execution.exit_code == 0
-        except Exception:
+        except Exception as error:
+            if is_readiness_auth_error(error):
+                raise
             return False
 
     async def check_ready(
@@ -228,7 +236,7 @@ class CodeInterpreter:
             # ReadinessBudget.run, cancel an unfinished probe (late, or the
             # caller was cancelled) without waiting for it, so one that
             # suppresses the cancellation cannot hold the caller.
-            probe = asyncio.ensure_future(self.is_healthy())
+            probe = asyncio.ensure_future(self._probe_health())
             try:
                 done, _ = await asyncio.wait(
                     {probe}, timeout=max(deadline - time.monotonic(), 0)
@@ -240,7 +248,13 @@ class CodeInterpreter:
                     probe.add_done_callback(_observe_cancelled_probe)
             if not done:
                 break
-            if probe.result():
+            try:
+                healthy = probe.result()
+            except Exception as error:
+                if is_readiness_auth_error(error):
+                    raise
+                healthy = False
+            if healthy:
                 logger.info(
                     f"Code interpreter {self.id} passed health check "
                     f"after {attempt} attempts"
