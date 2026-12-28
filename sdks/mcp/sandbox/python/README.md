@@ -121,6 +121,17 @@ Notes:
 - `sandbox_get_metrics`: get resource metrics
 - `sandbox_get_endpoint`: get network endpoint for a port
 
+### Snapshots and Templates
+
+- `snapshot_create`: start a snapshot of a sandbox (`full` or `rootfsOnly`); poll `snapshot_get` until it is `Ready`
+- `snapshot_get`: fetch snapshot info and status by ID
+- `snapshot_list`: list snapshots with optional `filter` object
+- `snapshot_delete`: delete a snapshot by ID
+- `template_get`: fetch a Fast Sandbox template and its build status by ID
+- `template_list`: list Fast Sandbox templates with optional `filter` object
+
+Pass a `Ready` snapshot ID or a `Succeeded` template ID to `sandbox_create`. On Fast Sandbox, `snapshot_create` can take longer than the default 30-second request timeout, so start the server with a higher `--request-timeout-seconds` (for example 120) if you use it. Building and deleting templates, and configuring Credential Vault and egress rules, are left to the SDKs and CLI.
+
 ### Command Execution
 
 - `command_run`: run a command inside a sandbox
