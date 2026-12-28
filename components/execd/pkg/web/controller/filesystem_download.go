@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -133,6 +134,16 @@ func (c *FilesystemController) DownloadFile() {
 		}
 	}
 
+	// procfs seq_file entries and sysfs/cgroupfs attributes are regular files
+	// that report a zero size, so ServeContent seeks to the end, sees 0 bytes
+	// and serves an empty body as a successful download. Their reads are
+	// legitimate, so stream them: a byte range that selected nothing was
+	// already dropped above, and an unsatisfiable one was answered with 416.
+	if fileInfo.Mode().IsRegular() && fileInfo.Size() == 0 && len(ranges) == 0 {
+		c.serveStreamedDownload(file, filepath.Base(resolvedFilePath))
+		return
+	}
+
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
 
@@ -217,6 +228,17 @@ func skipDownloadLines(reader *bufio.Reader, count int64) bool {
 		count--
 	}
 	return true
+}
+
+// serveStreamedDownload writes a zero-size regular file whose reads still
+// return data. Without a known size there is no Content-Length, no range to
+// honour and no way to fail after the 200 is sent.
+func (c *FilesystemController) serveStreamedDownload(file *os.File, name string) {
+	c.ctx.Header("Content-Type", "application/octet-stream")
+	c.ctx.Header("Content-Disposition", formatContentDisposition(name))
+	c.ctx.Header("Accept-Ranges", "none")
+	c.ctx.Status(http.StatusOK)
+	_, _ = io.Copy(c.ctx.Writer, file)
 }
 
 // formatContentDisposition formats the Content-Disposition header value with proper
