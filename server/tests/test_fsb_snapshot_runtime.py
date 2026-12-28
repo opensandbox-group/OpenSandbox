@@ -270,6 +270,7 @@ def _sandbox_cr(image: str, *, uid: str = SANDBOX_UID, **spec_fields: object) ->
 def _runtime(
     fastpath: FakeFastPathClient | None = None,
     k8s: WatchRecordingK8sClient | None = None,
+    repo: SQLiteSnapshotRepository | None = None,
 ) -> tuple[FastSandboxSnapshotRuntime, FakeFastPathClient, WatchRecordingK8sClient]:
     fastpath = fastpath or FakeFastPathClient()
     k8s = k8s or WatchRecordingK8sClient()
@@ -280,6 +281,7 @@ def _runtime(
         cast(FastPathClient, fastpath),
         cast(object, k8s),
         namespace="default",
+        lookup_snapshot=repo.get if repo is not None else None,
     )
     return runtime, fastpath, k8s
 
@@ -297,14 +299,10 @@ _SnapshotStack = tuple[
 
 @pytest.fixture
 def snapshot_stack(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_SnapshotStack]:
-    runtime, fastpath, k8s = _runtime()
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
+    runtime, fastpath, k8s = _runtime(repo=repo)
     monkeypatch.setattr(
         "opensandbox_server.services.snapshot_restore.get_snapshot_repository", lambda: repo
-    )
-    monkeypatch.setattr(
-        "opensandbox_server.services.fast_sandbox.snapshot_runtime.get_snapshot_repository",
-        lambda: repo,
     )
     service = PersistedSnapshotService(repo, _RunningSandboxService(), snapshot_runtime=runtime)
     try:
@@ -396,14 +394,41 @@ async def test_full_snapshot_chain_keeps_runtime_env(snapshot_stack: _SnapshotSt
             assert json.loads(bindings[0].input)["envs"] == env
 
 
-def test_missing_full_snapshot_source_fails_before_rpc(snapshot_stack: _SnapshotStack):
-    service, _, fastpath, k8s = snapshot_stack
-    cr = k8s.sandbox_crs[("default", SANDBOX_ID)]
-    cr["metadata"]["annotations"] = {SOURCE_SNAPSHOT_ANNOTATION: SNAPSHOT_ID}
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [{"MODE": "production"}, None], ids=["known", "legacy"])
+async def test_repeated_full_capture_uses_original_source(snapshot_stack: _SnapshotStack, env):
+    service, repo, fastpath, k8s = snapshot_stack
+    limits = {"cpu": "2", "memory": "1Gi"}
+    repo.create(SnapshotRecord(
+        id=SNAPSHOT_ID, source_sandbox_id="original",
+        status=SnapshotStatusRecord(state=SnapshotState.READY),
+        restore_config=SnapshotRestoreConfig(
+            backend="fsb", image="source-template", limits=limits, runtime_envs=env,
+        ),
+    ))
+    _publish_full_snapshot(fastpath, SNAPSHOT_ID)
+    restored = await _restore_snapshot(fastpath, SNAPSHOT_ID, limits)
+    cr = _sandbox_cr("source-template", resources={"limits": limits})
+    cr["metadata"]["annotations"] = dict(fastpath.restore_requests[-1].annotations)
+    k8s.sandbox_crs[("default", restored.id)] = cr
+    request = CreateSnapshotRequest.model_validate({"mode": "full"})
+    first = service.create_snapshot(restored.id, request)
+    _publish_full_snapshot(fastpath, first.id)
+    assert service.get_snapshot(first.id).status.state == SnapshotState.READY.value
+    record = repo.get(first.id)
+    assert record is not None and record.restore_config.runtime_envs == env
+    if env is None:
+        await _restore_snapshot(fastpath, first.id, limits)
+        with pytest.raises(HTTPException) as rejected:
+            await _restore_snapshot(fastpath, first.id, limits, init=True)
+        assert rejected.value.status_code == 400
+        assert "lacks captured runtime env" in str(rejected.value.detail)
+
+    repo.delete(SNAPSHOT_ID)
     with pytest.raises(HTTPException) as error:
-        service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest.model_validate({}))
+        service.create_snapshot(restored.id, request)
     assert "source snapshot" in str(error.value.detail)
-    assert not fastpath.create_requests
+    assert len(fastpath.create_requests) == 1
 
 
 def test_full_capture_inherits_auth_but_never_startup_envs(snapshot_stack: _SnapshotStack):
@@ -486,6 +511,7 @@ def test_create_snapshot_submits_intent_without_waiting() -> None:
         (None, {}, False),
         ({}, {}, False),
         ({"envs": {}}, {}, False),
+        ({"envs": {"EXECD_ENVS": "ignored", "MODE": "prod"}}, {"MODE": "prod"}, False),
         (
             {"envs": {"GREETING": "你好 café", "EMPTY": ""}},
             {"GREETING": "你好 café", "EMPTY": ""},
