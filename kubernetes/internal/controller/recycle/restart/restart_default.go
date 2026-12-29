@@ -197,9 +197,11 @@ func (h *defaultRestartHandler) TryRestart(ctx context.Context, pool *sandboxv1a
 	cfg := parseConfig(ctx, annotations)
 
 	// If no annotation exists yet, or the existing record belongs to a different sandbox,
-	// initialize a new restart record and issue the first restart attempt.
+	// initialize a new restart record and issue the first restart attempt. An empty
+	// opts.ID means the caller no longer knows the sandbox instance (the BatchSandbox
+	// object is already gone): keep driving any existing record as-is.
 	info, err := h.loadInfo(pod)
-	if err != nil || info.ID != opts.ID {
+	if err != nil || (opts.ID != "" && info.ID != opts.ID) {
 		info = h.initInfo(cfg, pod, opts)
 		if err := h.persistInfo(ctx, pod, info); err != nil {
 			return nil, fmt.Errorf("failed to initialize restart record: %w", err)

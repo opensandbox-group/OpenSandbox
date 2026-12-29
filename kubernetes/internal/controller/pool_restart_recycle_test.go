@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -287,4 +288,140 @@ func TestPoolRestartRecycleTerminalPhasePodFallsBackToDelete(t *testing.T) {
 			assert.Empty(t, allocation)
 		})
 	}
+}
+
+// A BatchSandbox recreated with the same name gets a new UID. When it reuses a Pod
+// whose restart record already completed for the previous instance, it must still
+// restart the containers instead of treating the Pod as already recycled.
+func TestPoolRestartRecycleRecreatedSandboxWithSameNameRestarts(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
+	pod := recycleGuardTestPod(t, pool, "worker")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:        "app",
+		ContainerID: "containerd://one",
+		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	var attempts atomic.Int32
+	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
+			attempts.Add(1)
+		}
+		http.Error(w, "stub", http.StatusNotImplemented)
+	}))
+	t.Cleanup(exec.Close)
+
+	// Each instance releases the same Pod and can finish only after its own restart.
+	for i, next := range []string{"containerd://two", "containerd://three"} {
+		now := metav1.Now()
+		sbx := terminatingPoolSandbox("work", pool.Name, &now)
+		sbx.UID = []types.UID{"first", "second"}[i]
+		setSandboxAllocation(sbx, sandboxAllocation{PoolRef: pool.Name, Pods: []string{pod.Name}})
+		r := newRecycleGuardTestReconciler(pool, sbx, pod)
+		r.RestConfig = &rest.Config{Host: exec.URL}
+
+		release := func() recycleOutcome {
+			t.Helper()
+			out, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{sbx.Name: {pod.Name}}, nil)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+			return out
+		}
+		result := release()
+		require.True(t, result.inProgress, "new BatchSandbox UID %q needs a restart", sbx.UID)
+		require.True(t, release().inProgress)
+		require.EqualValues(t, i+1, attempts.Load(), "a pending restart must not issue a duplicate exec")
+
+		pod.Status.ContainerStatuses[0].ContainerID = next
+		require.NoError(t, r.Status().Update(ctx, pod))
+		require.Equal(t, []string{pod.Name}, release().succeeded[sbx.Name])
+		require.EqualValues(t, i+1, attempts.Load())
+	}
+}
+
+// When the BatchSandbox object is already gone, the allocator can still report the
+// Pod as an orphan allocation. The restart record it left on the Pod must be
+// continued instead of being reset to a new identity, which would restart the Pod
+// again after its restart already completed.
+func TestPoolRestartRecycleOrphanCleanupContinuesExistingRecord(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
+	pod := recycleGuardTestPod(t, pool, "worker")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:        "app",
+		ContainerID: "containerd://two",
+		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	pod.Annotations = map[string]string{
+		"sandbox.opensandbox.io/restart-record": `{"id":"first-uid","startTime":"2026-01-01T00:00:00Z","containers":{"app":"containerd://one"},"lastRetryTime":"2026-01-01T00:00:01Z","retryCount":1}`,
+	}
+	var attempts atomic.Int32
+	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
+			attempts.Add(1)
+		}
+		http.Error(w, "stub", http.StatusNotImplemented)
+	}))
+	t.Cleanup(exec.Close)
+
+	// No BatchSandbox object in the API: the sandbox disappeared before this reconcile.
+	r := newRecycleGuardTestReconciler(pool, pod)
+	r.RestConfig = &rest.Config{Host: exec.URL}
+	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{"work": {pod.Name}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{pod.Name}, outcome.succeeded["work"])
+	require.Zero(t, attempts.Load(), "orphan cleanup must continue the stored restart record without another restart")
+
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	var record struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(pod.Annotations["sandbox.opensandbox.io/restart-record"]), &record))
+	require.Equal(t, "first-uid", record.ID, "the recorded sandbox identity must be preserved")
+}
+
+// A stale release entry for a deleted sandbox can be processed after a same-name
+// replacement exists. Its leftover Pod is an orphan: it must continue the identity
+// stored in its restart record instead of adopting the replacement's UID.
+func TestPoolRestartRecycleOrphanTaskKeepsStoredIdentityWithSameNameReplacement(t *testing.T) {
+	ctx := context.Background()
+	pool := recycleGuardTestPool(sandboxv1alpha1.RecycleTypeRestart)
+	pod := recycleGuardTestPod(t, pool, "worker")
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:        "app",
+		ContainerID: "containerd://two",
+		State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	pod.Annotations = map[string]string{
+		"sandbox.opensandbox.io/restart-record": `{"id":"first-uid","startTime":"2026-01-01T00:00:00Z","containers":{"app":"containerd://one"},"lastRetryTime":"2026-01-01T00:00:01Z","retryCount":1}`,
+	}
+	var attempts atomic.Int32
+	exec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/exec") {
+			attempts.Add(1)
+		}
+		http.Error(w, "stub", http.StatusNotImplemented)
+	}))
+	t.Cleanup(exec.Close)
+
+	// The live replacement owns a different pod; worker is an orphan left by the
+	// earlier sandbox that had already restarted it.
+	now := metav1.Now()
+	replacement := terminatingPoolSandbox("work", pool.Name, &now)
+	replacement.UID = "second-uid"
+	setSandboxAllocation(replacement, sandboxAllocation{PoolRef: pool.Name, Pods: []string{"other-pod"}})
+	r := newRecycleGuardTestReconciler(pool, replacement, pod)
+	r.RestConfig = &rest.Config{Host: exec.URL}
+
+	outcome, err := r.doRecycle(ctx, pool, []*corev1.Pod{pod}, map[string][]string{replacement.Name: {pod.Name}}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{pod.Name}, outcome.succeeded[replacement.Name])
+	require.Zero(t, attempts.Load(), "an orphan pod must continue its stored restart record instead of adopting the replacement UID")
+
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+	var record struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(pod.Annotations["sandbox.opensandbox.io/restart-record"]), &record))
+	require.Equal(t, "first-uid", record.ID, "the orphan's recorded identity must be preserved")
 }
