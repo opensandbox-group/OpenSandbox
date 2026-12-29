@@ -22,9 +22,14 @@ import sys
 from collections.abc import Callable
 from datetime import timedelta
 from time import monotonic, sleep
+from typing import NoReturn
 
 import click
-from opensandbox.exceptions import SandboxInternalException, SandboxTimeoutException
+from opensandbox.exceptions import (
+    SandboxError,
+    SandboxInternalException,
+    SandboxTimeoutException,
+)
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -114,7 +119,12 @@ def _run_command(
         )
 
         if background:
-            execution = sandbox.commands.run(payload, opts=opts)
+            try:
+                execution = sandbox.commands.run(payload, opts=opts)
+            except SandboxInternalException as exc:
+                if exc.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE:
+                    raise
+                _exit_incomplete(obj, background=True, execution_id=exc.execution_id)
             _handle_execution_error(obj, execution, background=True)
             obj.output.success_panel(
                 {
@@ -130,7 +140,7 @@ def _run_command(
         try:
             execution = sandbox.commands.run(payload, opts=opts, handlers=handlers)
         except SandboxInternalException as exc:
-            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+            if exc.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE:
                 raise
             execution = None
         flush_newline()
@@ -150,14 +160,18 @@ def _handle_execution_error(
         )
         sys.exit(1)
     if execution is None or execution.complete is None:
-        confirmation = (
-            "background command startup was confirmed" if background else "the command finished"
-        )
-        obj.output.error_panel(
-            f"The output stream ended before {confirmation}, so its result is unknown.",
-            title="Execution Incomplete",
-        )
-        sys.exit(1)
+        _exit_incomplete(obj, background, execution.id if execution else None)
+
+
+def _exit_incomplete(obj: ClientContext, background: bool, execution_id: str | None) -> NoReturn:
+    confirmation = (
+        "background command startup was confirmed" if background else "the command finished"
+    )
+    message = f"The output stream ended before {confirmation}, so its result is unknown."
+    if background and execution_id:
+        message += f" (execution_id={execution_id})"
+    obj.output.error_panel(message, title="Execution Incomplete")
+    sys.exit(1)
 
 
 @command_group.command(
@@ -546,7 +560,7 @@ def session_run(
                 handlers=handlers,
             )
         except SandboxInternalException as exc:
-            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+            if exc.error.code != SandboxError.COMMAND_STREAM_INCOMPLETE:
                 raise
             execution = None
         flush_newline()

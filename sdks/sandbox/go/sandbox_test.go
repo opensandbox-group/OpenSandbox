@@ -30,13 +30,35 @@ import (
 func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
+		background bool
 		events     string
+		wantID     string
 		wantStdout string
 		wantErr    error
 	}{
-		{"empty stream", "", "", ErrIncompleteCommand},
-		{"incomplete stream", `data: {"type":"stdout","text":"partial"}` + "\n\n", "partial", ErrIncompleteCommand},
-		{"execution error without exit code", `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n", "", nil},
+		{name: "empty stream", wantErr: ErrIncompleteCommand},
+		{
+			name:       "incomplete stream",
+			events:     `data: {"type":"stdout","text":"partial"}` + "\n\n",
+			wantStdout: "partial",
+			wantErr:    ErrIncompleteCommand,
+		},
+		{
+			name:   "execution error without exit code",
+			events: `data: {"type":"error","error":{"ename":"CommandExecError","evalue":"permission denied"}}` + "\n\n",
+		},
+		{
+			name:       "background EOF after init",
+			background: true,
+			events:     `data: {"type":"init","text":"exec-bg"}` + "\n\n",
+			wantID:     "exec-bg",
+			wantErr:    ErrIncompleteCommand,
+		},
+		{
+			name:       "background startup error",
+			background: true,
+			events:     `data: {"type":"error","error":{"ename":"RuntimeError","evalue":"failed to start"}}` + "\n\n",
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, client := newExecdServer(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -44,10 +66,15 @@ func TestSandboxRunCommandRequiresTerminalEvent(t *testing.T) {
 				fmt.Fprint(w, tt.events)
 			})
 			sandbox := &Sandbox{execd: client}
-			result, err := sandbox.RunCommandWithOpts(context.Background(), RunCommandRequest{Command: "echo example"}, nil)
+			req := RunCommandRequest{Command: "echo example", Background: tt.background}
+			result, err := sandbox.RunCommandWithOpts(context.Background(), req, nil)
 			require.ErrorIs(t, err, tt.wantErr)
 			require.NotNil(t, result)
+			require.Equal(t, tt.wantID, result.ID)
 			require.Equal(t, tt.wantStdout, result.Text())
+			if tt.wantErr == nil {
+				require.NotNil(t, result.Error)
+			}
 		})
 	}
 }

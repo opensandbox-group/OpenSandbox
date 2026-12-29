@@ -387,19 +387,28 @@ def test_run_rejects_unsupported_command_types(command) -> None:
         adapter.run(command)
 
 
-def test_foreground_rejects_eof_without_terminal_event() -> None:
+@pytest.mark.parametrize(
+    ("background", "event"),
+    [
+        (False, b'data: {"type":"stdout","text":"partial","timestamp":1}\n\n'),
+        (True, b'data: {"type":"init","text":"exec-bg","timestamp":1}\n\n'),
+    ],
+)
+def test_run_rejects_eof_without_terminal_event(background: bool, event: bytes) -> None:
     transport = httpx.MockTransport(
         lambda _: httpx.Response(
             200,
             headers={"Content-Type": "text/event-stream"},
-            content=b'data: {"type":"stdout","text":"partial","timestamp":1}\n\n',
+            content=event,
         )
     )
     cfg = ConnectionConfigSync(protocol="http", transport=transport)
     adapter = CommandsAdapterSync(cfg, SandboxEndpoint(endpoint="localhost:44772", port=44772))
 
-    with pytest.raises(SandboxInternalException, match="without a terminal event"):
-        adapter.run("echo test")
+    with pytest.raises(SandboxInternalException, match="without a terminal event") as exc:
+        adapter.run("echo test", opts=RunCommandOpts(background=background))
+    assert exc.value.error.code == SandboxError.COMMAND_STREAM_INCOMPLETE
+    assert exc.value.execution_id == ("exec-bg" if background else None)
 
 
 @pytest.mark.parametrize("failure", [False, True])
@@ -473,6 +482,19 @@ class _ErrorEventTransport(httpx.BaseTransport):
             content=sse,
             request=request,
         )
+
+
+def test_run_background_command_returns_startup_error() -> None:
+    transport = _ErrorEventTransport({"ename": "RuntimeError", "evalue": "failed to start"})
+    cfg = ConnectionConfigSync(protocol="http", transport=transport)
+    adapter = CommandsAdapterSync(cfg, SandboxEndpoint(endpoint="localhost:44772", port=44772))
+
+    execution = adapter.run("sleep 30", opts=RunCommandOpts(background=True))
+
+    assert execution.error is not None
+    assert execution.error.name == "RuntimeError"
+    assert execution.error.value == "failed to start"
+    assert execution.exit_code is None
 
 
 @pytest.mark.parametrize("in_session", [False, True])
@@ -625,6 +647,9 @@ def test_sync_run_in_session_sse_fault_matrix(
         with pytest.raises(SandboxInternalException) as exc_info:
             adapter.run_in_session("sess-matrix", "export X=1", handlers=handlers)
         assert exc_info.value.error.code == SandboxError.COMMAND_STREAM_INCOMPLETE
+        assert exc_info.value.execution_id is None
+        assert "session_id=sess-matrix" in str(exc_info.value)
+        assert "execution_id=" not in str(exc_info.value)
     elif expected_outcome == "transport_error":
         with pytest.raises(SandboxConnectionException) as conn_exc:
             adapter.run_in_session("sess-matrix", "export X=1", handlers=handlers)

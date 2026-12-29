@@ -197,10 +197,8 @@ class CommandsAdapterSync(CommandsSync):
         handlers: ExecutionHandlersSync | None = None,
     ) -> Execution:
         opts = opts or RunCommandOpts()
-        background = opts.background
         execution = self._run_command(command, opts, handlers)
-        if not background:
-            require_command_terminal(execution)
+        require_command_terminal(execution)
         return execution
 
     def _run_command(
@@ -364,7 +362,7 @@ class CommandsAdapterSync(CommandsSync):
             )
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
-        require_command_terminal(execution)
+        require_command_terminal(execution, session_id=session_id)
         return execution
 
     def delete_session(self, session_id: str) -> None:

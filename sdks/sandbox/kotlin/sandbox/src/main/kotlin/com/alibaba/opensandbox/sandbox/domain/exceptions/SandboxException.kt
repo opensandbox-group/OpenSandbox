@@ -36,6 +36,10 @@ open class SandboxException(
     val requestId: String? = null,
     open val isRetryable: Boolean = false,
 ) : RuntimeException(message, cause) {
+    /** Command ID received before an incomplete stream ended. Absent for bash sessions. */
+    var executionId: String? = null
+        internal set
+
     // Keep the old constructor signature for binary compatibility.
     constructor(
         message: String?,
