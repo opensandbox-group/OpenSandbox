@@ -61,6 +61,7 @@ class _PendingExternalWrite:
     # A live 404 can arrive while an older GET is still in flight. Keep the
     # absence's sequence separate from the original write order.
     absent_at: int = 0
+    preserves_immutable: bool = False
 
     def matches(self, obj: Dict[str, Any], *, live: bool = False) -> bool:
         if self.expected_uid:
@@ -137,6 +138,8 @@ class WorkloadInformer:
         self._invalidation_generation = 0
         # name -> {resourceVersion or _PendingExternalWrite: write sequence number}
         self._pending_writes: Dict[str, Dict[Any, int]] = {}
+        # name -> {resourceVersion: uid} for non-deleting writes that preserve immutable fields
+        self._pending_immutable_uids: Dict[str, Dict[str, str]] = {}
         self._observed_resource_versions: Dict[str, Deque[str]] = {}
         # A WATCH deletion can precede the RPC response, even across a same-name ADDED.
         self._last_deleted_uid: Dict[str, str] = {}
@@ -185,6 +188,43 @@ class WorkloadInformer:
             ):
                 return None
             return self._cache.get(name)
+
+    def get_immutable_if_synced(self, name: str) -> Optional[Dict[str, Any]]:
+        """Return a cached object when only non-deleting writes for its UID are pending.
+
+        Only safe for callers that read creation-time immutable fields (such as
+        ``metadata.uid``, creation-time annotations, or immutable ``spec`` bindings)
+        and do not depend on mutable status, labels, or lifecycle-state fields.
+        Any pending deletion, rollback, anonymous deletion, observed absence, or
+        UID mismatch returns None so 404 and same-name recreation stay linearizable.
+        """
+        with self._lock:
+            if not self._cache_is_available() or name in self._anonymous_deletions:
+                return None
+            cached = self._cache.get(name)
+            if cached is None:
+                return None
+            pending = self._pending_writes.get(name)
+            if not pending:
+                return cached
+            cached_uid = _object_uid(cached)
+            if not cached_uid:
+                return None
+            immutable_rvs = self._pending_immutable_uids.get(name, {})
+            for token in pending:
+                if isinstance(token, str):
+                    if immutable_rvs.get(token) != cached_uid:
+                        return None
+                    continue
+                if (
+                    not isinstance(token, _PendingExternalWrite)
+                    or not token.preserves_immutable
+                    or token.absent_at
+                    or not token.expected_uid
+                    or token.expected_uid != cached_uid
+                ):
+                    return None
+            return cached
 
     def list_if_synced(self) -> Optional[List[Dict[str, Any]]]:
         """Return a cache snapshot, or None when callers must use the live API."""
@@ -286,7 +326,17 @@ class WorkloadInformer:
         if not name or not resource_version:
             self.invalidate()
             return
-        self._add_pending_write(name, resource_version, start_sequence=start_sequence)
+        immutable_uid = (
+            _object_uid(response)
+            if isinstance(metadata, dict) and not metadata.get("deletionTimestamp")
+            else None
+        )
+        self._add_pending_write(
+            name,
+            resource_version,
+            start_sequence=start_sequence,
+            immutable_uid=immutable_uid,
+        )
 
     def track_delete(self, name: str, response: Any) -> None:
         """Bypass the cache for one object until WATCH or LIST reflects a delete.
@@ -314,6 +364,7 @@ class WorkloadInformer:
         expected_uid: Optional[str] = None,
         confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
         pre_delete_resource_version: Optional[str] = None,
+        preserves_immutable: bool = False,
     ) -> None:
         """Bypass the cache for one object after an external write lacking resourceVersion.
 
@@ -342,7 +393,11 @@ class WorkloadInformer:
                 and pre_delete_resource_version in self._observed_resource_versions.get(name, ())
             ):
                 return
-            token = _PendingExternalWrite(expected_uid, confirm)
+            token = _PendingExternalWrite(
+                expected_uid,
+                confirm,
+                preserves_immutable=bool(preserves_immutable and expected_uid),
+            )
             if _is_confirmed_external_write(
                 token, self._cache.get(name), self._last_deleted_uid.get(name)
             ):
@@ -440,23 +495,42 @@ class WorkloadInformer:
                 self._anonymous_deletions[name] = self._write_sequence
             if not tokens:
                 self._pending_writes.pop(name, None)
+                self._pending_immutable_uids.pop(name, None)
             return
         metadata = obj.get("metadata") if isinstance(obj, dict) else None
         replacement = metadata.get("resourceVersion") if isinstance(metadata, dict) else None
         if not replacement:
             return
         max_seq = self._anonymous_deletions.pop(name) if covers_absence else 0
+        all_preserve_immutable = not covers_absence
         for token, seq in eligible:
             if token.absent_at > read_write_sequence or not token.matches(obj, live=True):
                 continue
+            all_preserve_immutable = all_preserve_immutable and token.preserves_immutable
             del tokens[token]
             max_seq = max(max_seq, seq)
         if max_seq and replacement not in self._observed_resource_versions.get(name, ()):
+            already_tracked = replacement in tokens
             tokens[replacement] = max(tokens.get(replacement, 0), max_seq)
+            live_uid = (
+                _object_uid(obj)
+                if isinstance(metadata, dict) and not metadata.get("deletionTimestamp")
+                else None
+            )
+            existing_uid = self._pending_immutable_uids.get(name, {}).get(replacement)
+            if (
+                all_preserve_immutable
+                and live_uid
+                and (not already_tracked or existing_uid == live_uid)
+            ):
+                self._pending_immutable_uids.setdefault(name, {})[replacement] = live_uid
+            elif name in self._pending_immutable_uids:
+                self._pending_immutable_uids[name].pop(replacement, None)
         if tokens:
             self._pending_writes[name] = tokens
         else:
             self._pending_writes.pop(name, None)
+            self._pending_immutable_uids.pop(name, None)
 
     def _add_pending_write(
         self,
@@ -465,6 +539,7 @@ class WorkloadInformer:
         *,
         deleted_uid: Optional[str] = None,
         start_sequence: Optional[int] = None,
+        immutable_uid: Optional[str] = None,
     ) -> None:
         with self._lock:
             self._write_sequence += 1
@@ -490,6 +565,12 @@ class WorkloadInformer:
                 )
             else:
                 token = resource_version
+                already_tracked = resource_version in self._pending_writes.get(name, {})
+                existing_uid = self._pending_immutable_uids.get(name, {}).get(resource_version)
+                if immutable_uid and (not already_tracked or existing_uid == immutable_uid):
+                    self._pending_immutable_uids.setdefault(name, {})[resource_version] = immutable_uid
+                elif name in self._pending_immutable_uids:
+                    self._pending_immutable_uids[name].pop(resource_version, None)
             self._pending_writes.setdefault(name, {})[token] = self._write_sequence
 
     def _confirm_pending_write(
@@ -511,6 +592,8 @@ class WorkloadInformer:
             return
         if resource_version:
             tokens.pop(resource_version, None)
+            if name in self._pending_immutable_uids:
+                self._pending_immutable_uids[name].pop(resource_version, None)
         for token in list(tokens):
             if _is_confirmed_external_write(
                 token, None if deleted else obj, self._last_deleted_uid.get(name)
@@ -518,6 +601,7 @@ class WorkloadInformer:
                 del tokens[token]
         if not tokens:
             del self._pending_writes[name]
+            self._pending_immutable_uids.pop(name, None)
 
     def _run(self) -> None:
         backoff = 1.0
@@ -674,6 +758,18 @@ class WorkloadInformer:
                 if remaining:
                     pending_writes[name] = remaining
             self._pending_writes = pending_writes
+            self._pending_immutable_uids = {
+                name: {
+                    rv: uid
+                    for rv, uid in rvs.items()
+                    if rv in pending_writes.get(name, {})
+                }
+                for name, rvs in self._pending_immutable_uids.items()
+                if name in pending_writes
+            }
+            self._pending_immutable_uids = {
+                name: rvs for name, rvs in self._pending_immutable_uids.items() if rvs
+            }
 
         # React to the snapshot outside the lock: a LIST reconciles objects
         # that changed while no watch was connected (startup, reconnect).
