@@ -1214,6 +1214,46 @@ func TestWakeActivityWrittenWhenFlightObservesReady(t *testing.T) {
 	require.Equal(t, []string{"tenant-a/sb-1"}, recorded)
 }
 
+func TestWakeReprobeActivityAfterClientDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		checkpoint string
+		outcome    sandbox.ResumeOutcome
+		reprobe    probeCall
+		wantWrites int32
+	}{
+		{"checkpoint conflict", "ckpt-1", sandbox.ResumeConflict, readyProbe(), 1},
+		{"already running with empty checkpoint", "", sandbox.ResumeAlreadyRunning, readyProbe(), 1},
+		{"sandbox gone", "ckpt-1", sandbox.ResumeConflict, probeCall{err: sandbox.ErrSandboxNotFound}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			lifecycle := &scriptedLifecycle{
+				probes:     []probeCall{pausedProbe(tc.checkpoint), tc.reprobe},
+				resumeOut:  []sandbox.ResumeOutcome{tc.outcome},
+				resumeErrs: []error{nil},
+				resumeHook: func() {
+					cancel()
+					<-release
+				},
+			}
+			var writes atomic.Int32
+			recorder := recorderFunc(func(string, string) { writes.Add(1) })
+			waker, err := NewWaker(Config{}, lifecycle, recorder, AllowAll())
+			require.NoError(t, err)
+
+			// Let the flight re-probe only after the caller has left.
+			err = waker.Wake(ctx, wakeTarget)
+			close(release)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Eventually(t, func() bool { return len(waker.permits) == 0 }, time.Second, time.Millisecond)
+			require.Equal(t, tc.wantWrites, writes.Load())
+		})
+	}
+}
+
 func TestWakeConvergingRunningSandboxAndTimeout(t *testing.T) {
 	converging := func(dp fastpathv2.DataPlaneState) probeCall {
 		return probeCall{probe: sandbox.SandboxProbe{
