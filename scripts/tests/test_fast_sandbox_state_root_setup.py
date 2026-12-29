@@ -34,7 +34,10 @@ with open(os.environ['CALLS'], 'a') as log:
     log.write(json.dumps([name] + sys.argv[1:]) + '\\n')
 if name == os.environ.get('FAIL_COMMAND'):
     sys.exit(1)
-if name == 'df':
+if name == 'losetup':
+    if '--show' in sys.argv[1:]:
+        print('/dev/loop-test')
+elif name == 'df':
     print('Avail')
     print(os.environ.get('FREE_BYTES', str(200 * 1024**3)))
 elif name == 'mountpoint':
@@ -55,7 +58,7 @@ class StateRootSetupTest(unittest.TestCase):
         self.calls = self.root / "calls.jsonl"
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
-        for name in ("df", "mountpoint", "fallocate", "mkfs.xfs", "mount", "cp"):
+        for name in ("df", "mountpoint", "fallocate", "mkfs.xfs", "losetup", "mount", "cp"):
             stub = bin_dir / name
             stub.write_text(STUB)
             stub.chmod(0o755)
@@ -138,9 +141,12 @@ class StateRootSetupTest(unittest.TestCase):
         self.assertIn(f"{self.backing} {self.target} xfs loop,noatime 0 0", result.stdout)
         names = [op[0] for op in self.operations()]
         self.assertLess(names.index("fallocate"), names.index("mkfs.xfs"))
-        self.assertLess(names.index("mkfs.xfs"), names.index("mount"))
+        self.assertLess(names.index("mkfs.xfs"), names.index("losetup"))
+        self.assertLess(names.index("losetup"), names.index("mount"))
         self.assertLess(names.index("mount"), names.index("cp"))
         self.assertIn(["mkfs.xfs", "-m", "reflink=1", str(self.backing)], self.operations())
+        self.assertIn(["losetup", "--find", "--show", "--direct-io=on", "--", str(self.backing)], self.operations())
+        self.assertIn(["mount", "-o", "noatime", "--", "/dev/loop-test", str(self.target)], self.operations())
         self.assertEqual(list(self.target.iterdir()), [])
         result = self.run_setup(dry_run=False)
         self.assertNotEqual(result.returncode, 0)
@@ -171,6 +177,7 @@ class StateRootSetupTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(self.backing.exists())
         self.assertNotIn("cp", [op[0] for op in self.operations()])
+        self.assertIn(["losetup", "--detach", "--", "/dev/loop-test"], self.operations())
 
     @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "requires root; disk operations are stubbed")
     def test_locked_parent_is_not_formatted(self):

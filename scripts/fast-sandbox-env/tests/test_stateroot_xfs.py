@@ -116,6 +116,58 @@ class StateRootXFSTest(unittest.TestCase):
                 self.assertFalse((fc / sub).exists(), f"{node}/{sub} should be purged")
             self.assertTrue((fc / "keep-custom" / "marker").exists())
 
+    def test_stateroot_xfs_up_attaches_loop_device_with_direct_io(self):
+        self.loop_file.unlink()
+        stubs = r'''
+findmnt() { return 1; }
+mkfs.xfs() { printf 'mkfs.xfs %s\n' "$*" >> "$CALLS"; }
+truncate() { printf 'truncate %s\n' "$*" >> "$CALLS"; : > "$XFS_LOOP_FILE"; }
+losetup() {
+    printf 'losetup %s\n' "$*" >> "$CALLS"
+    case "$*" in
+        *"--show"*) printf '/dev/loop7\n' ;;
+    esac
+}
+mount() { printf 'mount %s\n' "$*" >> "$CALLS"; }
+tee() { cat; }
+cp() { printf 'cp %s\n' "$*" >> "$CALLS"; return 0; }
+rm() { printf 'rm %s\n' "$*" >> "$CALLS"; }
+'''
+        proc = self.run_shell(
+            ["ensure_xfsprogs", "stateroot_xfs_up"],
+            "stateroot_xfs_up",
+            definitions=stubs,
+            XFS_SIZE="48G",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self.calls.read_text()
+        self.assertIn(f"losetup --find --show --direct-io=on {self.loop_file}", calls)
+        self.assertIn(f"mount -o noatime /dev/loop7 {self.mount_point}", calls)
+        self.assertNotIn(f"mount -o noatime {self.loop_file}", calls)
+
+    def test_stateroot_xfs_up_detaches_loop_device_when_mount_fails(self):
+        self.loop_file.unlink()
+        stubs = r'''
+findmnt() { return 1; }
+mkfs.xfs() { printf 'mkfs.xfs %s\n' "$*" >> "$CALLS"; }
+truncate() { : > "$XFS_LOOP_FILE"; }
+losetup() {
+    printf 'losetup %s\n' "$*" >> "$CALLS"
+    case "$*" in
+        *"--show"*) printf '/dev/loop7\n' ;;
+    esac
+}
+mount() { return 1; }
+'''
+        proc = self.run_shell(
+            ["ensure_xfsprogs", "stateroot_xfs_up"],
+            "stateroot_xfs_up",
+            definitions=stubs,
+            XFS_SIZE="48G",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("losetup --detach /dev/loop7", self.calls.read_text())
+
     def test_stateroot_xfs_down_unmounts_loop_device_matched_by_losetup_j(self):
         stubs = r'''
 findmnt() {
@@ -135,12 +187,13 @@ umount() {
 }
 '''
         proc = self.run_shell(
-            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_down"],
+            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_detach_loop", "stateroot_xfs_down"],
             "stateroot_xfs_down",
             definitions=stubs,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"umount {self.mount_point}", self.calls.read_text())
+        self.assertIn("losetup --detach /dev/loop0", self.calls.read_text())
         self.assertFalse(self.loop_file.exists())
 
     def test_stateroot_xfs_down_unmounts_unlinked_deleted_loop_backing_file(self):
@@ -164,7 +217,7 @@ umount() {
 }
 '''
         proc = self.run_shell(
-            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_down"],
+            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_detach_loop", "stateroot_xfs_down"],
             "stateroot_xfs_down",
             definitions=stubs,
         )
@@ -188,7 +241,7 @@ umount() {
 }
 '''
         proc = self.run_shell(
-            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_down"],
+            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_detach_loop", "stateroot_xfs_down"],
             "stateroot_xfs_down",
             definitions=stubs,
         )
@@ -214,7 +267,7 @@ umount() {
 }
 '''
         proc = self.run_shell(
-            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_down"],
+            ["stateroot_xfs_is_loop_mount", "stateroot_xfs_detach_loop", "stateroot_xfs_down"],
             "stateroot_xfs_down",
             definitions=stubs,
         )
