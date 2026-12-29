@@ -26,8 +26,10 @@ from app.lifecycle import LifecycleClient
 from app.k8s_platform import probe_platform_deployment
 from app.k8s_probe import probe_node_agent
 from app.k8s_resources import list_events, list_workloads
+from app.monitor_context import sandbox_monitor_response
 from app.nodeagent_archive import fetch_archive_logs
 from app.query_params import forwarded_query_params, parse_archive_max_bytes, parse_query_int
+from app.history import tasks as history_tasks
 from app.routes.proxy_utils import passthrough_json
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
@@ -179,6 +181,16 @@ async def admin_list_sandboxes(
     capped = False
     for tenant_items, error, page_full in fetched:
         items.extend(tenant_items)
+        for row in tenant_items:
+            history_tasks.schedule_upsert(
+                {
+                    "role": "admin",
+                    "tenant": str(row.get("tenant") or ""),
+                    "namespace": str(row.get("namespace") or ""),
+                },
+                row,
+                source="console-admin",
+            )
         if error is not None:
             errors.append(error)
         capped = capped or page_full
@@ -216,7 +228,25 @@ async def admin_delete_sandbox(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "DELETE", f"/sandboxes/{sandbox_id}", request=request)
+    ns = tenant_namespace_for_name(tenant)
+    final_sandbox = await admin_get_sandbox(tenant, sandbox_id)
+    api_key = api_key_for_tenant_name(tenant)
+    params = forwarded_query_params(request, exclude={"tenant"})
+    client = LifecycleClient(get_settings())
+    resp = await client.request(
+        api_key,
+        "DELETE",
+        f"/sandboxes/{sandbox_id}",
+        params=params,
+    )
+    if resp.status_code < 400:
+        history_tasks.schedule_mark_deleted(
+            sandbox_id,
+            tenant=tenant,
+            namespace=ns,
+            final_sandbox=final_sandbox if isinstance(final_sandbox, dict) else None,
+        )
+    return await passthrough_json(resp)
 
 
 @router.post("/sandboxes/{sandbox_id}/renew-expiration")
@@ -276,6 +306,21 @@ async def admin_sandbox_endpoint(
     )
 
 
+@router.get("/sandboxes/{sandbox_id}/monitor")
+async def admin_sandbox_monitor(
+    sandbox_id: str,
+    request: Request,
+    payload: dict = Depends(get_session_payload),
+):
+    require_admin_session(payload)
+    tenant = _require_tenant_query(request)
+    return await sandbox_monitor_response(
+        get_settings(),
+        sandbox_id=sandbox_id,
+        tenant_name=tenant,
+    )
+
+
 @router.post("/sandboxes/{sandbox_id}/snapshots")
 async def admin_create_snapshot(
     sandbox_id: str,
@@ -293,15 +338,69 @@ async def admin_create_snapshot(
         json_body=body,
     )
 
-
 @router.get("/snapshots")
 async def admin_list_snapshots(
     request: Request,
     payload: dict = Depends(get_session_payload),
 ):
     require_admin_session(payload)
-    tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "GET", "/snapshots", request=request)
+    tenants = _selected_tenants(request)
+    query = request.query_params
+    page = _query_int(query.get("page"), 1, "page")
+    page_size = _query_int(
+        query.get("pageSize") or query.get("page_size"),
+        20,
+        "pageSize",
+        maximum=_UPSTREAM_PAGE_SIZE,
+    )
+    params = forwarded_query_params(request, exclude={"tenant", "page", "pageSize", "page_size"})
+    params += [("page", str(page)), ("pageSize", str(page_size))]
+
+    client = LifecycleClient(get_settings())
+
+    async def fetch_one(tenant: Any) -> tuple[list[dict[str, Any]], dict[str, str] | None, bool]:
+        try:
+            resp = await client.request(tenant.api_key, "GET", "/snapshots", params=params)
+        except HTTPException as exc:
+            return [], _upstream_failure(tenant.name, exc), False
+        if resp.status_code >= 400:
+            return [], _response_failure(tenant.name, resp), False
+        data = resp.json()
+        if not isinstance(data, dict):
+            return [], {"tenant": tenant.name, "code": "UPSTREAM_ERROR", "message": "Invalid response"}, False
+        batch = data.get("items") or []
+        if not isinstance(batch, list):
+            batch = []
+        rows: list[dict[str, Any]] = []
+        for item in batch or []:
+            if isinstance(item, dict):
+                row = dict(item)
+                row["tenant"] = tenant.name
+                rows.append(row)
+        return rows, None, _page_continues(data, len(batch), page_size)
+
+    fetched = await asyncio.gather(*[fetch_one(tenant) for tenant in tenants])
+    items: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    capped = False
+    for tenant_items, error, page_full in fetched:
+        items.extend(tenant_items)
+        if error is not None:
+            errors.append(error)
+        capped = capped or page_full
+
+    return {
+        "items": items,
+        "pagination": {
+            "page": page,
+            "pageSize": page_size,
+            "totalItems": len(items),
+            "totalPages": 1,
+            "hasNextPage": capped,
+            "capped": capped,
+            "tenantErrors": errors,
+        },
+    }
 
 
 @router.get("/snapshots/{snapshot_id}")

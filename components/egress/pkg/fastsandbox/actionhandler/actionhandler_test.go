@@ -144,17 +144,54 @@ func TestParseEnvelopeVaultSnapshotRejects(t *testing.T) {
 		return strings.Replace(raw, `"binding": {"input": "{\"defaultAction\":\"deny\"}"}`, snapshot, 1)
 	}
 	cases := map[string]string{
-		"missing snapshot":   replace(OperationVaultExport, ""),
-		"blank path":         replace(OperationVaultExport, `"snapshot": {"path": "  "}`),
-		"relative path":      replace(OperationVaultImport, `"snapshot": {"path": "bundle/u-1.json"}`),
-		"parent traversal":   replace(OperationVaultImport, `"snapshot": {"path": "/bundle/../secrets/u-1.json"}`),
-		"export needs fence": `{"apiVersion":"sandbox.fast.io/actions/v1","operation":"VAULT_EXPORT","sandbox":{"uid":"u"},"snapshot":{"path":"/b.json"},"revision":{"specGeneration":1,"runtimeInstanceId":"","attachmentId":"a"}}`,
+		"missing snapshot":                 replace(OperationVaultExport, ""),
+		"blank path":                       replace(OperationVaultExport, `"snapshot": {"path": "  "}`),
+		"relative path":                    replace(OperationVaultImport, `"snapshot": {"path": "bundle/u-1.json"}`),
+		"parent traversal":                 replace(OperationVaultImport, `"snapshot": {"path": "/bundle/../secrets/u-1.json"}`),
+		"export needs fence":               `{"apiVersion":"sandbox.fast.io/actions/v1","operation":"VAULT_EXPORT","sandbox":{"uid":"u"},"snapshot":{"path":"/b.json"},"revision":{"specGeneration":1,"runtimeInstanceId":"","attachmentId":"a"}}`,
+		"unknown scope on export":          replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "scope": "local"}`),
+		"unknown scope on import":          replace(OperationVaultImport, `"snapshot": {"path": "/b.json", "scope": "unknown"}`),
+		"template scope with seal=true":    replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "seal": true, "scope": "template"}`),
+		"template scope default sealed":    replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "scope": "template"}`),
+		"checkpoint scope with seal=false": replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "seal": false, "scope": "checkpoint"}`),
+		"policy template with seal=true":   replace(OperationPolicyExport, `"snapshot": {"path": "/b.json", "seal": true, "scope": "template"}`),
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParseEnvelope([]byte(raw))
 			require.Error(t, err)
 		})
+	}
+}
+
+func TestParseEnvelopeSnapshotScopes(t *testing.T) {
+	replace := func(op Operation, snapshot string) string {
+		raw := strings.Replace(validEnvelopeJSON(), `"operation": "SET_BINDING"`, fmt.Sprintf(`"operation": %q`, string(op)), 1)
+		return strings.Replace(raw, `"binding": {"input": "{\"defaultAction\":\"deny\"}"}`, snapshot, 1)
+	}
+
+	env, err := ParseEnvelope([]byte(replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "scope": "checkpoint"}`)))
+	require.NoError(t, err)
+	assert.Equal(t, SnapshotScopeCheckpoint, env.Snapshot.EffectiveExportScope())
+
+	env, err = ParseEnvelope([]byte(replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "seal": false, "scope": "template"}`)))
+	require.NoError(t, err)
+	assert.Equal(t, SnapshotScopeTemplate, env.Snapshot.EffectiveExportScope())
+
+	// Legacy Fastlet without explicit Scope infers from Sealed().
+	env, err = ParseEnvelope([]byte(replace(OperationVaultExport, `"snapshot": {"path": "/b.json"}`)))
+	require.NoError(t, err)
+	assert.Equal(t, SnapshotScopeCheckpoint, env.Snapshot.EffectiveExportScope())
+
+	env, err = ParseEnvelope([]byte(replace(OperationVaultExport, `"snapshot": {"path": "/b.json", "seal": false}`)))
+	require.NoError(t, err)
+	assert.Equal(t, SnapshotScopeTemplate, env.Snapshot.EffectiveExportScope())
+
+	for _, scope := range []string{"", SnapshotScopeCheckpoint, SnapshotScopeTemplate} {
+		snap := fmt.Sprintf(`"snapshot": {"path": "/b.json", "scope": %q}`, scope)
+		env, err = ParseEnvelope([]byte(replace(OperationVaultImport, snap)))
+		require.NoError(t, err, scope)
+		assert.Equal(t, scope, env.Snapshot.Scope)
 	}
 }
 
@@ -170,9 +207,16 @@ func TestStatusResponseJSON(t *testing.T) {
 	raw, err = json.Marshal(StatusResponse{
 		APIVersion: APIVersion, Ready: false, InstanceID: "egress-1-2a3b",
 		MitmCaFingerprint: "abc123", MitmCaDown: true, MitmCaError: "pinned CA unavailable",
+		ScopedStateTransfer: true, VaultSealed: true, VaultActiveKid: "kek-2026-12",
+		VaultKeyIDs: []string{"kek-2026-09", "kek-2026-12"}, VaultKeyringReloadError: "malformed json",
 	})
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"mitmCaFingerprint":"abc123"`)
 	assert.Contains(t, string(raw), `"mitmCaDown":true`)
 	assert.Contains(t, string(raw), `"mitmCaError":"pinned CA unavailable"`)
+	assert.Contains(t, string(raw), `"scopedStateTransfer":true`)
+	assert.Contains(t, string(raw), `"vaultSealed":true`)
+	assert.Contains(t, string(raw), `"vaultActiveKid":"kek-2026-12"`)
+	assert.Contains(t, string(raw), `"vaultKeyIds":["kek-2026-09","kek-2026-12"]`)
+	assert.Contains(t, string(raw), `"vaultKeyringReloadError":"malformed json"`)
 }

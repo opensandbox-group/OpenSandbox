@@ -98,6 +98,12 @@ private fun buildSetEnvCommand(
             "'EXECD_ENVS is not set; cannot persist environment variable $key' " +
             ">&2; exit 1; fi",
         "mkdir -p \"\$(dirname \"\$EXECD_ENVS\")\"",
+        // Command substitution strips LF. If tail fails, execd ignores extra blank lines.
+        "if [ -s \"\$EXECD_ENVS\" ]; then",
+        "  if ! last=\$(tail -c 1 2>/dev/null < \"\$EXECD_ENVS\") || [ -n \"\$last\" ]; then",
+        "    printf '\\n' >> \"\$EXECD_ENVS\" || exit 1",
+        "  fi",
+        "fi",
         "printf '%s\\n' ${shellQuote(entry)} >> \"\$EXECD_ENVS\"",
     ).joinToString("\n")
 }
