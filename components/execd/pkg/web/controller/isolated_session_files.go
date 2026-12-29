@@ -643,7 +643,8 @@ func (c *IsolatedSessionController) respondListError(path string, err error) {
 }
 
 // listIsolatedDir lists root and, to maxDepth levels, its subdirectories. Like
-// listDirectoryEntries it leaves out entries that vanish while they are listed.
+// listDirectoryEntries it leaves out an entry removed while it is listed and a
+// subdirectory replaced by a file before it is read.
 func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxDepth int) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {

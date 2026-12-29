@@ -202,4 +202,10 @@ func TestListIsolatedDirFailsOnOtherErrors(t *testing.T) {
 	// The directory asked for is not an entry of the listing: its removal still fails it.
 	_, err = ctrl.listIsolatedDir(readDirFS{readDir: os.ReadDir}, filepath.Join(root, "missing"), 1)
 	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	// Nor is its replacement by a file left out.
+	file := filepath.Join(root, "file.txt")
+	require.NoError(t, os.WriteFile(file, []byte("file"), 0o644))
+	_, err = ctrl.listIsolatedDir(readDirFS{readDir: os.ReadDir}, file, 1)
+	require.ErrorIs(t, err, syscall.ENOTDIR)
 }
