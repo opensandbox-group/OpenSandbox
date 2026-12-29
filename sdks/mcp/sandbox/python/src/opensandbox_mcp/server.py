@@ -1152,7 +1152,10 @@ def register_tools(
         Parameters:
             sandbox_id: Source sandbox identifier.
             name: Optional snapshot name.
-            mode: "full" (server default) also keeps memory and process state;
+            mode: "full" (server default) is the most complete capture the
+                runtime supports: on Fast Sandbox it also keeps memory and
+                process state, while Docker and Kubernetes snapshots keep the
+                filesystem only and do not restore running processes.
                 "rootfsOnly" keeps only the writable filesystem and requires
                 the Fast Sandbox backend.
 
