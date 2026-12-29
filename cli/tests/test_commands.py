@@ -66,6 +66,8 @@ from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import (
     _connect_and_stream,
     _delete_pty_session,
+    _LocalDisconnect,
+    _make_stdin_reader,
     _raw_mode,
     _TerminalHeartbeatTimeout,
     stream_pty,
@@ -3149,6 +3151,7 @@ class _FakePTYWebSocket:
     """Minimal stand-in for a websockets client connection."""
 
     def __init__(self, incoming: list[bytes | str]) -> None:
+        self.transport = MagicMock()
         self._incoming = list(incoming)
         self.sent: list[bytes | str] = []
 
@@ -3349,6 +3352,103 @@ class TestTerminal:
             ("ws://execd.example:44772/pty/sess-1/ws", {"User-Agent": "osb-test"})
         ]
         assert delete.call_args.args[2] == "sess-1"
+
+    @pytest.mark.parametrize("chunks", [[b"~."], [b"\r~."], [b"\n", b"~", b"."]])
+    def test_local_disconnect(self, runner: CliRunner, chunks: list[bytes]) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], stdin_chunks=chunks, websocket=ws
+        )
+        assert result.exit_code == 0
+        if chunks == [b"\r~."]:
+            assert not any(isinstance(frame, bytes) for frame in ws.sent)
+        assert "Disconnected locally. PTY session kept: sess-1" in result.output
+        assert all(b"~" not in data for data in ws.sent if isinstance(data, bytes))
+        ws.transport.abort.assert_called_once()
+        delete.assert_not_called()
+
+    def test_input_overflow_reports_disconnect(self, runner: CliRunner) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner,
+            ["terminal", "sbx-1"],
+            incoming=[],
+            stdin_chunks=[b"x"] * 1025,
+            websocket=ws,
+        )
+        assert result.exit_code == 1
+        assert "Terminal input buffer full." in result.output
+        assert "The PTY session was kept on the sandbox: sess-1" in result.output
+        assert "DELETE http://execd.example:44772/pty/sess-1" in result.output
+        ws.transport.abort.assert_called_once()
+        delete.assert_not_called()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_literal_input(self, runner: CliRunner, split: bool) -> None:
+        data = b"~~.\r~~\n~/\r~x\n\x00\xff~.\r~"
+        chunks = [bytes([b]) for b in data] if split else [data]
+        result, ws, _, _, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"],
+            incoming=['{"type":"exit","exit_code":7}'], stdin_chunks=chunks,
+        )
+        assert result.exit_code == 7
+        sent = b"".join(frame[1:] for frame in ws.sent if isinstance(frame, bytes))
+        assert sent == b"~.\r~\n~/\r~x\n\x00\xff~.\r~"
+
+    @pytest.mark.parametrize("block_resize", [False, True])
+    def test_escape_restores_tty_during_blocked_send(self, block_resize: bool) -> None:
+        pty = pytest.importorskip("pty")
+        termios = pytest.importorskip("termios")
+
+        async def scenario() -> None:
+            master, slave = pty.openpty()
+            cancelled = asyncio.Event()
+
+            async def handle(ws: websockets.ServerConnection) -> None:
+                await ws.wait_closed()
+
+            async def send(ws: websockets.ClientConnection, data: bytes | str) -> None:
+                if isinstance(data, str) and not block_resize:
+                    os.write(master, b"x")
+                    return
+                os.write(master, b"\r~.")
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            try:
+                async with websockets.serve(handle, "127.0.0.1", 0) as server:
+                    port = server.sockets[0].getsockname()[1]
+                    previous = termios.tcgetattr(slave)
+                    with (
+                        patch.object(websockets.ClientConnection, "send", send),
+                        pytest.raises(_LocalDisconnect),
+                        _raw_mode(slave),
+                    ):
+                        assert termios.tcgetattr(slave) != previous
+                        await asyncio.wait_for(
+                            _connect_and_stream(
+                                f"ws://127.0.0.1:{port}",
+                                {},
+                                stdin_read=_make_stdin_reader(slave),
+                                stdout_write=lambda _: None,
+                                get_size=lambda: (80, 24),
+                            ),
+                            timeout=1,
+                        )
+                    assert cancelled.is_set()
+                    restored = termios.tcgetattr(slave)
+                    if sys.platform == "darwin":
+                        restored[3] &= ~termios.PENDIN
+                        previous[3] &= ~termios.PENDIN
+                    assert restored == previous
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        asyncio.run(scenario())
 
     def test_unresponsive_sandbox_times_out_but_keeps_session(
         self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch

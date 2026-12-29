@@ -94,7 +94,7 @@ func Run(ctx context.Context, cfg config.Config, mode string, upstreamSpec *mitm
 	alwaysAllow = shared.WithTelemetryAllow(alwaysAllow)
 
 	resolvPath := shared.PreferSnapshotFile(constants.ForwardSnapshotResolvPath, "/etc/resolv.conf")
-	allowIPs := shared.AllowIPs()
+	resolvers := shared.AllowResolvers()
 	log.Infof("enforcement mode: %s", mode)
 
 	var dropRuntime *droptelemetry.Runtime
@@ -164,11 +164,11 @@ func Run(ctx context.Context, cfg config.Config, mode string, upstreamSpec *mitm
 	}
 	log.Infof("iptables redirect configured (OUTPUT 53 -> %d) with SO_MARK bypass for proxy upstream traffic", constants.DefaultDNSProxyPort)
 
-	setupNft(ctx, nftMgr, initialRules, proxy, allowIPs, alwaysDeny, alwaysAllow)
+	setupNft(ctx, nftMgr, initialRules, proxy, resolvers, alwaysDeny, alwaysAllow)
 
 	httpAddr := cfg.HTTPAddr
 	mitmGate := mitmproxy.NewHealthGate()
-	policySrv, policyHandler, err := startPolicyServerWithLoader(proxy, nftMgr, mode, httpAddr, cfg.Token, allowIPs, cfg.Policy.PolicyFile, alwaysDeny, alwaysAllow, alwaysLoader, mitmGate, quarantineOwner)
+	policySrv, policyHandler, err := startPolicyServerWithLoader(proxy, nftMgr, mode, httpAddr, cfg.Token, resolvers, cfg.Policy.PolicyFile, alwaysDeny, alwaysAllow, alwaysLoader, mitmGate, quarantineOwner)
 	if err != nil {
 		log.Fatalf("failed to start policy server: %v", err)
 	}

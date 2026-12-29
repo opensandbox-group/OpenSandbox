@@ -405,6 +405,51 @@ func TestTryRestart(t *testing.T) {
 			wantExecd: 1,
 		},
 		{
+			// A pod reused by a new sandbox keeps the previous attempt's timestamp, so
+			// the new sandbox cannot bypass retryInterval with an immediate `kill 1`.
+			name: "StaleRecord_DifferentID_HonorsRetryInterval",
+			pod: podWithRecord(
+				newRunningPod("pod1", "docker://old"),
+				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
+					Containers:    map[string]string{"c0": "docker://old"},
+					RetryCount:    1,
+					LastRetryTime: time.Now().Format(time.RFC3339)},
+			),
+			wantState: StateRestarting,
+			wantExecd: 0,
+		},
+		{
+			// A pod reused by a new sandbox inherits the retry budget: once it is
+			// exhausted the handler reports failure so the recycler deletes the pod
+			// instead of restarting the same containers forever.
+			name: "StaleRecord_DifferentID_PreservesRetryBudget",
+			pod: podWithRecord(
+				newRunningPod("pod1", "docker://old"),
+				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
+					Containers:    map[string]string{"c0": "docker://old"},
+					RetryCount:    int(DefaultMaxRetries),
+					LastRetryTime: time.Now().Add(-2 * DefaultRetryInterval).Format(time.RFC3339)},
+			),
+			wantState: StateFailed,
+			wantExecd: 0,
+		},
+		{
+			// A previous restart that already completed (container ID changed) must not
+			// charge its retry count or timestamp to the next sandbox: otherwise healthy
+			// pods would eventually fail once the accumulated count reaches maxRetries,
+			// and a release within the old interval would be delayed.
+			name: "StaleRecord_DifferentID_CompletedRestartStartsFresh",
+			pod: podWithRecord(
+				newRunningPod("pod1", "docker://new"),
+				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
+					Containers:    map[string]string{"c0": "docker://old"},
+					RetryCount:    int(DefaultMaxRetries),
+					LastRetryTime: time.Now().Format(time.RFC3339)},
+			),
+			wantState: StateRestarting,
+			wantExecd: 1,
+		},
+		{
 			// Retry interval has elapsed after a previous failed attempt: handler execs again.
 			name: "RetryIntervalElapsed_Retries",
 			pod: podWithRecord(
