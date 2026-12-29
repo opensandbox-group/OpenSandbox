@@ -371,6 +371,7 @@ public class FilesystemAdapterTests
     [InlineData("plain.txt", "plain.txt")]
     [InlineData("a\"b.txt", "a%22b.txt")]
     [InlineData("a\r\nb.txt", "a%0D%0Ab.txt")]
+    [InlineData("a\\b.txt", "b.txt")]
     public async Task WriteFilesAsync_ShouldEscapeTheFileNameInThePartHeader(string name, string expected)
     {
         var handler = new UploadCaptureHandler();
@@ -445,9 +446,11 @@ public class FilesystemAdapterTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var parts = ((MultipartFormDataContent)request.Content!).ToList();
-            using var metadata = JsonDocument.Parse(await parts[0].ReadAsStringAsync(cancellationToken));
+            var metadataPart = parts.Single(part => part.Headers.ContentDisposition!.Name!.Trim('"') == "metadata");
+            var filePart = parts.Single(part => part.Headers.ContentDisposition!.Name!.Trim('"') == "file");
+            using var metadata = JsonDocument.Parse(await metadataPart.ReadAsStringAsync(cancellationToken));
             MetadataPath = metadata.RootElement.GetProperty("path").GetString();
-            FileName = parts[1].Headers.ContentDisposition!.FileName!.Trim('"');
+            FileName = filePart.Headers.ContentDisposition!.FileName!.Trim('"');
             return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
