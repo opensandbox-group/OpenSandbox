@@ -780,12 +780,13 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         def _run() -> None:
             nonlocal provisioned
             auto_created_volumes: list[str] = []
+            rollback_volumes: list[str] = []
             should_rollback = False
             try:
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                auto_created_volumes = self._validate_volumes(request, sandbox_id)
+                auto_created_volumes = self._validate_volumes(request, sandbox_id, rollback_volumes)
                 # The sandbox is visible to GET and list as soon as its
                 # container exists. Hold its lifecycle lock until provisioning
                 # ends, so a delete, renew or pause sent meanwhile runs after
@@ -805,6 +806,14 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                             lambda: future.set_result(result) if not future.done() else None
                         )
             except BaseException as exc:
+                # Docker resolves subPath during runtime injection or container
+                # start, after the server has validated the volume definitions.
+                if (
+                    isinstance(exc, HTTPException)
+                    and isinstance(exc.detail, dict)
+                    and exc.detail.get("code") == SandboxErrorCodes.INVALID_SUB_PATH
+                ):
+                    auto_created_volumes = rollback_volumes
                 # _provision_sandbox only removes these when it fails inside its
                 # main try block. Earlier failures (the image pull, request
                 # checks) would leak them, and delete_sandbox never runs for a

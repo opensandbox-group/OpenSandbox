@@ -6317,7 +6317,9 @@ class TestDockerVolumeValidation:
         service = DockerSandboxService(config=_app_config())
         request = self._two_pvc_request(delete_on_termination=True)
 
-        assert service._validate_volumes(request, "sandbox-1") == ["my-vol"]
+        rollback_volumes: list[str] = []
+        assert service._validate_volumes(request, "sandbox-1", rollback_volumes) == ["my-vol"]
+        assert rollback_volumes == ["first", "my-vol"]
         assert set(volumes) == {"first", "my-vol"}
 
     @pytest.mark.asyncio
@@ -6444,18 +6446,18 @@ class TestDockerVolumeValidation:
             ),
         ],
     )
+    @pytest.mark.parametrize("preexisting", [False, True])
     async def test_pvc_subpath_rejected_by_docker_is_400(
-        self, mock_docker, daemon_message, failing_step
+        self, mock_docker, daemon_message, failing_step, preexisting
     ):
-        mock_client = MagicMock()
-        mock_client.containers.list.return_value = []
-        mock_client.api.api_version = "1.45"
-        mock_client.api.inspect_volume.return_value = {"Name": "my-vol", "Driver": "local"}
+        volumes = self._mock_pvc_volumes(mock_docker)
+        if preexisting:
+            volumes["my-vol"] = {"Name": "my-vol", "Driver": "local"}
+        mock_client = mock_docker.from_env.return_value
         mock_client.api.create_host_config.return_value = {}
         mock_client.api.create_container.return_value = {"Id": "cid"}
         container = MagicMock()
         mock_client.containers.get.return_value = container
-        mock_docker.from_env.return_value = mock_client
         rejected = APIError(daemon_message)
 
         service = DockerSandboxService(config=_app_config())
@@ -6478,12 +6480,13 @@ class TestDockerVolumeValidation:
             ),
             pytest.raises(HTTPException) as exc_info,
         ):
-            await service.create_sandbox(self._pvc_subpath_request())
+            await service.create_sandbox(self._two_pvc_request())
 
         assert exc_info.value.status_code == status.HTTP_400_BAD_REQUEST
         assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_SUB_PATH
         assert "/var/lib/docker" not in exc_info.value.detail["message"]
         container.remove.assert_called_once_with(force=True)
+        assert set(volumes) == ({"my-vol"} if preexisting else set())
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -6497,15 +6500,12 @@ class TestDockerVolumeValidation:
         self, mock_docker, failing_step, expected_code
     ):
         """Only the daemon's subpath resolution errors become INVALID_SUB_PATH."""
-        mock_client = MagicMock()
-        mock_client.containers.list.return_value = []
-        mock_client.api.api_version = "1.45"
-        mock_client.api.inspect_volume.return_value = {"Name": "my-vol", "Driver": "local"}
+        volumes = self._mock_pvc_volumes(mock_docker)
+        mock_client = mock_docker.from_env.return_value
         mock_client.api.create_host_config.return_value = {}
         mock_client.api.create_container.return_value = {"Id": "cid"}
         container = MagicMock()
         mock_client.containers.get.return_value = container
-        mock_docker.from_env.return_value = mock_client
         unrelated = APIError("failed to create task for container: /opt/x: not a directory")
 
         service = DockerSandboxService(config=_app_config())
@@ -6532,6 +6532,7 @@ class TestDockerVolumeValidation:
 
         assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
         assert exc_info.value.detail["code"] == expected_code
+        assert set(volumes) == {"my-vol"}
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("api_version", ["1.45", "1.46", "1.56", "2.0"])

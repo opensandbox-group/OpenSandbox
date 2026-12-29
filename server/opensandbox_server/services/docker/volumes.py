@@ -150,18 +150,22 @@ class DockerVolumesMixin:
             for volume in request.volumes or []
         )
 
-    def _validate_volumes(self, request, sandbox_id: str) -> list[str]:
+    def _validate_volumes(
+        self, request, sandbox_id: str, rollback_volumes: Optional[list[str]] = None
+    ) -> list[str]:
         """
         Validate volume backends for Docker runtime. Request definitions must
         already have passed ``_validate_volume_definitions``.
 
-        Returns the names of volumes to delete on sandbox termination.
+        Record all newly owned volumes for mount rollback. Return only the
+        names of volumes to delete on sandbox termination.
         """
         if not request.volumes:
             return []
 
         allowed_prefixes = self.app_config.storage.allowed_host_paths
-        rollback_volumes: list[str] = []
+        if rollback_volumes is None:
+            rollback_volumes = []
         delete_on_termination: list[str] = []
         try:
             for volume in request.volumes:
