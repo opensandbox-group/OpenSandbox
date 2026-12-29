@@ -54,7 +54,7 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
-	} else if errors.Is(err, errDestinationExists) {
+	} else if errors.Is(err, errDestinationExists) || errors.Is(err, errNotRegularFile) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
@@ -518,7 +518,7 @@ func (c *FilesystemController) ReplaceContent() {
 
 // writeReplacement follows the final symlink and checks write access to the
 // file itself. A rename alone would only require access to its directory.
-func writeReplacement(path, content string) error {
+func writeReplacement(path, content string) (err error) {
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return err
@@ -526,24 +526,36 @@ func writeReplacement(path, content string) error {
 	if err := rejectStagingPath(target); err != nil {
 		return err
 	}
-	source, err := os.OpenFile(target, os.O_WRONLY, 0)
+	// The target can change after the initial check. A FIFO with no reader
+	// would block the open before we could check the descriptor.
+	source, err := os.OpenFile(target, os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ENXIO) {
+		return errNotRegularFile
+	}
 	if err != nil {
 		return err
 	}
+	committed := false
 	defer func() {
-		// This descriptor only supplies metadata. The edit may already be committed.
-		if err := source.Close(); err != nil {
-			log.Warn("replace: close source file: %v", err)
+		if closeErr := source.Close(); closeErr != nil {
+			if committed {
+				log.Warn("replace: close source file: %v", closeErr)
+			} else {
+				err = errors.Join(err, closeErr)
+			}
 		}
 	}()
 	info, err := source.Stat()
 	if err != nil {
 		return err
 	}
+	if !info.Mode().IsRegular() {
+		return errNotRegularFile
+	}
 
 	// Replacing one name would leave the other links with stale content.
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
-		return replaceInPlace(target, content, nil)
+		return replaceInPlace(source, content, nil)
 	}
 	tmp, err := createUploadTemp(filepath.Dir(target), 0o600)
 	if err != nil {
@@ -551,14 +563,15 @@ func writeReplacement(path, content string) error {
 		// controls where creation fails with ENOENT.
 		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) ||
 			errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.ENOTSUP) {
-			return replaceInPlace(target, content, err)
+			return replaceInPlace(source, content, err)
 		}
 		return err
 	}
 	err = commitStagedFile(tmp, target, info, strings.NewReader(content), source)
 	if replacementNeedsInPlace(err) {
-		return replaceInPlace(target, content, err)
+		return replaceInPlace(source, content, err)
 	}
+	committed = err == nil
 	return err
 }
 
@@ -573,13 +586,12 @@ func replacementNeedsInPlace(err error) bool {
 	return errors.As(err, &pathErr) && pathErr.Op == "chown" && errors.Is(err, fs.ErrPermission)
 }
 
-func replaceInPlace(path, content string, stageErr error) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
+// Reuse the checked descriptor so the fallback cannot reopen a different file.
+func replaceInPlace(file *os.File, content string, stageErr error) error {
+	if err := file.Truncate(0); err != nil {
 		return errors.Join(stageErr, err)
 	}
-	_, err = file.WriteString(content)
-	if err = errors.Join(err, file.Close()); err != nil {
+	if _, err := file.WriteString(content); err != nil {
 		return errors.Join(stageErr, err)
 	}
 	return nil

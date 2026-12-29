@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -191,7 +192,7 @@ func TestWriteReplacementRespectsReadOnlyFile(t *testing.T) {
 func TestWriteReplacementWithoutDirectoryWrite(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file")
-	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte("longer old content"), 0o600))
 	require.NoError(t, os.Chmod(dir, 0o555))
 	t.Cleanup(func() { require.NoError(t, os.Chmod(dir, 0o755)) })
 
@@ -218,7 +219,7 @@ func TestWriteReplacementPreservesHardLinks(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
 	link := filepath.Join(dir, "other")
-	require.NoError(t, os.WriteFile(target, []byte("old"), 0o600))
+	require.NoError(t, os.WriteFile(target, []byte("longer old content"), 0o600))
 	if err := os.Link(target, link); err != nil {
 		t.Skipf("hard links unavailable: %v", err)
 	}
@@ -228,4 +229,50 @@ func TestWriteReplacementPreservesHardLinks(t *testing.T) {
 	got, err := os.ReadFile(link)
 	require.NoError(t, err)
 	require.Equal(t, "new", string(got))
+}
+
+func TestWriteReplacementRejectsSymlinkToFIFO(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		withReader bool
+	}{
+		{"no reader", false},
+		{"with reader", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			fifo := filepath.Join(dir, "pipe")
+			link := filepath.Join(dir, "current")
+			require.NoError(t, unix.Mkfifo(fifo, 0o600))
+			require.NoError(t, os.Symlink("pipe", link))
+			openReader := func() {
+				reader, err := os.OpenFile(fifo, os.O_RDONLY|unix.O_NONBLOCK, 0)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, reader.Close()) })
+			}
+			if tc.withReader {
+				openReader()
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- writeReplacement(link, "new") }()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, errNotRegularFile)
+			case <-time.After(2 * time.Second):
+				// Release a writer blocked in open before cleaning up the fixture.
+				openReader()
+				<-done
+				t.Fatal("replacement waited for a FIFO reader")
+			}
+
+			info, err := os.Lstat(fifo)
+			require.NoError(t, err)
+			require.Equal(t, os.ModeNamedPipe, info.Mode().Type())
+			dest, err := os.Readlink(link)
+			require.NoError(t, err)
+			require.Equal(t, "pipe", dest)
+			requireNoUploadStaging(t, dir)
+		})
+	}
 }
