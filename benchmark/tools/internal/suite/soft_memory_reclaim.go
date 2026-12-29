@@ -509,10 +509,10 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 	_ = sleepWithContext(ctx, time.Duration(quietHoldS)*time.Second)
 	postSettle := scrapeFull(ctx)
 	// When reclaim has lowered effective memory below the 80% low watermark (or is still settling),
-	// allow up to 20s for resourceadmission's 5x2s recovery hysteresis + one FastPath heartbeat
-	// to transition from BLOCKED back to OPEN before probing Phase 2 admission.
+	// allow up to 45s for active balloon ticks plus resourceadmission's 5x2s recovery hysteresis
+	// and one FastPath heartbeat to transition from BLOCKED back to OPEN before Phase 2 admission.
 	if enableReclaim && postSettle != nil && postSettle.AdmissionBlocked {
-		for dl := time.Now().Add(20 * time.Second); time.Now().Before(dl) && ctx.Err() == nil; {
+		for dl := time.Now().Add(45 * time.Second); time.Now().Before(dl) && ctx.Err() == nil; {
 			_ = sleepWithContext(ctx, 2*time.Second)
 			if snap := scrapeFull(ctx); snap != nil {
 				postSettle = snap
@@ -521,6 +521,18 @@ func (s *SoftMemoryReclaimSuite) runCohort(
 					break
 				}
 			}
+		}
+		if postSettle.AdmissionBlocked && rc.Logger != nil {
+			utilPct := 0.0
+			if postSettle.AggregateLimitMiB > 0 {
+				utilPct = (postSettle.AggregateMemoryMiB / postSettle.AggregateLimitMiB) * 100.0
+			}
+			rc.Logger.Warn("soft-memory-reclaim still BLOCKED after settle recovery wait",
+				"mode", mode,
+				"effectiveUtilPct", utilPct,
+				"effectiveMemMiB", postSettle.AggregateMemoryMiB,
+				"balloonInflatedMiB", postSettle.BalloonInflatedMiB,
+			)
 		}
 	}
 	if postSettle != nil {

@@ -143,9 +143,9 @@ func (p *BatchSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, err
 	if err != nil {
 		return nil, err
 	}
-	accessToken := ""
-	if batchSandbox.Annotations != nil {
-		accessToken = strings.TrimSpace(batchSandbox.Annotations[AnnotationAccessToken])
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(batchSandbox.Annotations)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %s/%s: %w", ErrResolutionUnavailable, batchSandbox.Namespace, sandboxId, parseErr)
 	}
 
 	if batchSandbox.Status.Ready < 1 {
@@ -156,6 +156,34 @@ func (p *BatchSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, err
 	endpoints, err := utils.GetEndpoints(batchSandbox)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s/%s: %w", ErrSandboxNotReady, batchSandbox.Namespace, sandboxId, err)
+	}
+
+	if secureRequired {
+		ns := strings.TrimSpace(batchSandbox.Namespace)
+		name := strings.TrimSpace(batchSandbox.Name)
+		uid := strings.TrimSpace(string(batchSandbox.UID))
+		if ns == "" || name == "" || uid == "" {
+			return nil, fmt.Errorf(
+				"%w: %s/%s: incomplete sandbox identity for %s",
+				ErrResolutionUnavailable,
+				batchSandbox.Namespace,
+				sandboxId,
+				AnnotationSecureAccess,
+			)
+		}
+		return &EndpointInfo{
+			Endpoint:             endpoints[0],
+			SecureAccessRequired: true,
+			SecureAccessKeyID:    secureKeyID,
+			SandboxNamespace:     ns,
+			SandboxName:          name,
+			SandboxUID:           uid,
+		}, nil
+	}
+
+	accessToken := ""
+	if batchSandbox.Annotations != nil {
+		accessToken = strings.TrimSpace(batchSandbox.Annotations[AnnotationAccessToken])
 	}
 
 	return &EndpointInfo{

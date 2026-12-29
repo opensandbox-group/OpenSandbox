@@ -432,6 +432,98 @@ func TestMaybeNotifyResolved_ReturnsInstallationError(t *testing.T) {
 	require.ErrorIs(t, proxy.maybeNotifyResolved("example.com.", msg), installErr)
 }
 
+func TestServeDNS_ClampsClientTTLInDefaultDenyNFTMode(t *testing.T) {
+	upstreamConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	upstreamSrv := &dns.Server{
+		PacketConn: upstreamConn,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			resp.Answer = []dns.RR{
+				&dns.CNAME{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 3600}, Target: "cdn.example.com."},
+				&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600}, A: net.ParseIP("192.0.2.1")},
+				&dns.AAAA{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 1800}, AAAA: net.ParseIP("2001:db8::1")},
+				&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.2")},
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	upStarted := make(chan struct{})
+	upstreamSrv.NotifyStartedFunc = func() { close(upStarted) }
+	go func() { _ = upstreamSrv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = upstreamSrv.Shutdown() })
+	<-upStarted
+
+	cases := []struct {
+		name     string
+		policy   string
+		withNFT  bool
+		wantTTLs []uint32
+	}{
+		{
+			name:     "default-deny dns+nft clamps TTLs",
+			policy:   `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`,
+			withNFT:  true,
+			wantTTLs: []uint32{nftables.MaxClientDNSTTLSec, nftables.MaxClientDNSTTLSec, nftables.MaxClientDNSTTLSec, 60},
+		},
+		{
+			name:     "default-allow dns+nft preserves TTLs",
+			policy:   `{"defaultAction":"allow"}`,
+			withNFT:  true,
+			wantTTLs: []uint32{3600, 3600, 1800, 60},
+		},
+		{
+			name:     "default-deny dns-only preserves TTLs",
+			policy:   `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`,
+			withNFT:  false,
+			wantTTLs: []uint32{3600, 3600, 1800, 60},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Proxy{
+				upstreams:               []string{upstreamConn.LocalAddr().String()},
+				upstreamExchangeTimeout: time.Second,
+			}
+			pol, err := policy.ParsePolicy(tc.policy)
+			require.NoError(t, err)
+			p.UpdatePolicy(pol)
+			var notified []nftables.ResolvedIP
+			if tc.withNFT {
+				p.SetOnResolved(func(_ string, ips []nftables.ResolvedIP) error {
+					notified = ips
+					return nil
+				})
+			}
+
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			srv := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(p.serveDNS)}
+			started := make(chan struct{})
+			srv.NotifyStartedFunc = func() { close(started) }
+			go func() { _ = srv.ActivateAndServe() }()
+			t.Cleanup(func() { _ = srv.Shutdown() })
+			<-started
+
+			q := new(dns.Msg)
+			q.SetQuestion("example.com.", dns.TypeA)
+			reply, err := dns.Exchange(q, conn.LocalAddr().String())
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+			require.Len(t, reply.Answer, len(tc.wantTTLs))
+			for i, want := range tc.wantTTLs {
+				require.Equal(t, want, reply.Answer[i].Header().Ttl)
+			}
+			if tc.withNFT {
+				require.Len(t, notified, 3)
+				require.Equal(t, 3600*time.Second, notified[0].TTL, "nft callback still sees original upstream TTL")
+			}
+		})
+	}
+}
+
 func TestServeDNSPolicyInstallationBeforeReply(t *testing.T) {
 	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		t.Run(dns.Type(qtype).String(), func(t *testing.T) {

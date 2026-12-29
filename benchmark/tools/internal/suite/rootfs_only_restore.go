@@ -217,6 +217,7 @@ func (s *RootfsOnlyRestoreSuite) Run(ctx context.Context, rc RunContext) (*repor
 		baseReq := scaleBuildBaseCreateRequest(rc.Profile, scaleDefaultTimeoutSec, nil)
 
 		// 1. Create base sandbox and wait for readiness.
+		applyDefaultCreateHooks(&baseReq, BenchHooksFromContext(ctx))
 		baseInfo, err := client.lifecycle.CreateSandbox(ctx, baseReq)
 		if err != nil {
 			rec.recordOp(OperationSample{
@@ -1029,6 +1030,7 @@ func (s *RootfsOnlyRestoreSuite) restoreFromSnapshot(
 	}
 
 	t0 := time.Now()
+	applyDefaultCreateHooks(&req, BenchHooksFromContext(ctx))
 	info, err := client.lifecycle.CreateSandbox(ctx, req)
 	out.ackMs = scaleElapsedMs(t0)
 	if err != nil {

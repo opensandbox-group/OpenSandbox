@@ -70,8 +70,9 @@ var ErrIsolatedRunnerClosed = errors.New("isolated session runner is closed")
 // Delete while the controller retains ownership of the session resources.
 var ErrSessionNotActive = errors.New("isolated session is not active")
 
-// ErrUnsupportedLanguage indicates that the language runtime is reachable but
-// offers no kernel for the requested language, so retrying cannot succeed.
+// ErrUnsupportedLanguage indicates that execd cannot run the requested
+// language: it is not one execd knows, or the language runtime is reachable
+// but offers no kernel for it. Retrying cannot succeed.
 var ErrUnsupportedLanguage = errors.New("unsupported language")
 
 // ErrInvalidContextCwd indicates that the working directory of a code context

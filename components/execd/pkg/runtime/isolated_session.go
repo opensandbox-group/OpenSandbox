@@ -17,6 +17,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -123,6 +124,7 @@ type isolatedSession struct {
 	cmd                  *exec.Cmd
 	stdin                io.WriteCloser
 	stdout               io.ReadCloser
+	startupOutput        []byte        // tail of what was printed before the shell was ready; explains a failed startup
 	processWaited        chan struct{} // closed immediately after cmd.Wait returns
 	processSignalMu      sync.Mutex    // serializes process-group signals with the pre-reap barrier
 	processExited        bool          // set before Linux can reap and reuse the numeric PID/PGID
@@ -136,6 +138,7 @@ type isolatedSession struct {
 	// Immutable after allocation.
 	tmpDir    string
 	overlays  []sessionOverlay
+	account   *isolation.PreparedAccount
 	createdAt time.Time
 	lastRunAt time.Time
 	isolator  isolation.Isolator
@@ -150,6 +153,14 @@ type isolatedSession struct {
 }
 
 const isolatedSessionStartupTimeout = 10 * time.Second
+
+// interruptTrapScript makes the session shell survive the SIGINT that cancels
+// a run, which then ends only the running command.
+const interruptTrapScript = "trap : INT\n"
+
+// shellReadyMarker is what a new session shell prints once its interrupt trap
+// is set.
+const shellReadyMarker = "__EXECD_ISOLATED_SHELL_READY__"
 
 const (
 	// Startup evidence bounds: bwrap's stderr is merged into the session
@@ -187,13 +198,8 @@ func newIsolatedSession(
 	}
 }
 
-// start launches bwrap and the preferred shell inside a namespace.
-func (s *isolatedSession) start() error {
-	shell, args := shellCommand()
-	cmd := exec.Command(shell, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	s.cmd = cmd
-
+// wrapOptions converts the session's resolved configuration into isolation.WrapOptions.
+func (s *isolatedSession) wrapOptions() (isolation.WrapOptions, error) {
 	wrapOpts := isolation.WrapOptions{
 		ExtraWritable: s.opts.ExtraWritable,
 		Binds:         s.opts.Binds,
@@ -209,7 +215,7 @@ func (s *isolatedSession) start() error {
 	case string(isolation.ProfileStrict), "":
 		wrapOpts.Profile = isolation.ProfileStrict
 	default:
-		return fmt.Errorf("unknown isolation profile %q", s.opts.Profile)
+		return isolation.WrapOptions{}, fmt.Errorf("unknown isolation profile %q", s.opts.Profile)
 	}
 
 	// One mount segment per resolved overlay.
@@ -237,6 +243,23 @@ func (s *isolatedSession) start() error {
 	if s.opts.UidMode != "" {
 		wrapOpts.UidMode = isolation.UidMode(s.opts.UidMode)
 	}
+	return wrapOpts, nil
+}
+
+// start launches bwrap and the preferred shell inside a namespace.
+func (s *isolatedSession) start() error {
+	shell, args := shellCommand()
+	cmd := exec.Command(shell, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	s.cmd = cmd
+
+	wrapOpts, err := s.wrapOptions()
+	if err != nil {
+		return err
+	}
+	account := &isolation.PreparedAccount{}
+	wrapOpts.Account = account
+	s.account = account
 
 	lifecycleIsolator, ok := s.isolator.(isolation.LifecycleIsolator)
 	if !ok {
@@ -350,30 +373,74 @@ func (s *isolatedSession) start() error {
 		return s.failStartup(err)
 	}
 
-	// Brief startup check — if bwrap fails immediately (bad capabilities,
-	// missing binary inside namespace, lifecycle trust loss, etc.) we detect it
-	// here instead of returning a terminal session to the caller.
-	startupTimer := time.NewTimer(100 * time.Millisecond)
-	select {
-	case <-s.processWaited:
-		if !startupTimer.Stop() {
-			<-startupTimer.C
+	if err := s.waitForShell(stdoutR, lifecycle); err != nil {
+		if terminalErr := s.startupTerminalError(lifecycle); terminalErr != nil {
+			err = terminalErr
 		}
-		return s.failStartup(fmt.Errorf("bwrap process exited immediately after start"))
-	case <-lifecycle.DrainDone():
-		if !startupTimer.Stop() {
-			<-startupTimer.C
-		}
-		return s.failStartup(lifecycleStartupErrorAfterDrain(lifecycle))
-	case <-startupTimer.C:
+		return s.failStartup(err)
 	}
-	// DrainDone can close concurrently with the timer. Recheck it before
-	// publishing the session so the random select winner cannot turn a
-	// lifecycle failure into a successful Create.
+	// The lifecycle can fail while the shell starts. Recheck it before
+	// publishing the session, so that failure cannot become a successful Create.
 	if err := s.startupTerminalError(lifecycle); err != nil {
 		return s.failStartup(err)
 	}
 
+	return nil
+}
+
+// waitForShell installs the interrupt trap in the new shell and waits until the
+// shell confirms it, so that cancelling the first run cannot kill the shell. It
+// fails as soon as the output, the process or the lifecycle ends.
+func (s *isolatedSession) waitForShell(stdout *os.File, lifecycle isolation.WorkloadLifecycle) error {
+	if _, err := io.WriteString(s.stdin, interruptTrapScript+"echo "+shellReadyMarker+"\n"); err != nil {
+		return fmt.Errorf("write to isolated session shell: %w", err)
+	}
+	if err := stdout.SetReadDeadline(time.Now().Add(isolatedSessionStartupTimeout)); err != nil {
+		return fmt.Errorf("set isolated session startup deadline: %w", err)
+	}
+	defer func() { _ = stdout.SetReadDeadline(time.Time{}) }()
+
+	// Another process may still hold stdout open after the session ends, so
+	// end the read then instead of waiting for EOF.
+	scanDone := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-s.processWaited:
+		case <-lifecycle.DrainDone():
+		case <-scanDone:
+			return
+		}
+		_ = stdout.SetReadDeadline(time.Now())
+	}()
+
+	ready := false
+	err := scanOutputLines(stdout, func(line string, complete bool) bool {
+		s.startupOutput = appendOutputTail(s.startupOutput, line)
+		if !complete {
+			return true
+		}
+		// Look in the collected output, since a long line can split the marker.
+		if bytes.HasSuffix(s.startupOutput, []byte(shellReadyMarker)) {
+			ready = true
+			return false
+		}
+		s.startupOutput = appendOutputTail(s.startupOutput, "\n")
+		return true
+	})
+	close(scanDone)
+	<-watchDone
+	if err != nil {
+		return fmt.Errorf("wait for isolated session shell: %w", err)
+	}
+	if !ready {
+		return errors.New("bwrap process exited immediately after start")
+	}
+	if output := bytes.TrimSuffix(s.startupOutput, []byte(shellReadyMarker)); len(output) > 0 {
+		log.Warn("isolated session %s: output during startup: %s", s.id, output)
+	}
+	s.startupOutput = nil
 	return nil
 }
 
@@ -778,25 +845,32 @@ func (s *isolatedSession) readStartupStderrTail() string {
 	if err := file.SetReadDeadline(time.Now().Add(startupStderrReadTimeout)); err != nil {
 		return ""
 	}
-	var collected []byte
+	collected := s.startupOutput
 	buf := make([]byte, 512)
 	for {
 		n, err := file.Read(buf)
-		collected = append(collected, buf[:n]...)
-		// Keep only the tail so early output cannot evict the root-cause
-		// lines at the end of the stream. Advance the head cut to a rune
-		// boundary so truncation cannot split a multi-byte character.
-		if excess := len(collected) - startupStderrTailBytes; excess > 0 {
-			for excess < len(collected) && !utf8.RuneStart(collected[excess]) {
-				excess++
-			}
-			collected = collected[excess:]
-		}
+		collected = appendOutputTail(collected, string(buf[:n]))
 		if err != nil {
 			break
 		}
 	}
 	return strings.TrimSpace(string(collected))
+}
+
+// appendOutputTail appends output to tail and keeps only the last
+// startupStderrTailBytes, so early output cannot evict the root-cause lines at
+// the end of the stream.
+func appendOutputTail(tail []byte, output string) []byte {
+	tail = append(tail, output...)
+	excess := len(tail) - startupStderrTailBytes
+	if excess <= 0 {
+		return tail
+	}
+	// Cut at a rune boundary so truncation cannot split a multi-byte character.
+	for excess < len(tail) && !utf8.RuneStart(tail[excess]) {
+		excess++
+	}
+	return tail[excess:]
 }
 
 func closeCommandExtraFiles(cmd *exec.Cmd) {

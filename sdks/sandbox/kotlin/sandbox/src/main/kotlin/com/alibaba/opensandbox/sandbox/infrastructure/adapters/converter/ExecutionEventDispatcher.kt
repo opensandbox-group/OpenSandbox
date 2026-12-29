@@ -97,9 +97,11 @@ class ExecutionEventDispatcher(
                 return
             }
         val result =
-            ExecutionResult(resultText, timestamp).apply {
-                this.timestamp = timestamp
-            }
+            ExecutionResult(
+                text = resultText,
+                timestamp = timestamp,
+                extraProperties = eventNode.results?.getMimeProperties().orEmpty(),
+            )
         execution.addResult(result)
         handlers?.onResult?.handle(result)
     }

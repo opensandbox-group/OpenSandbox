@@ -145,11 +145,11 @@ class CodesAdapter(
 
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, request.handlers)
-                    ExecdEventSupport.eventLines(reader)
-                        .forEach { line ->
+                    ExecdEventSupport.eventPayloads(reader)
+                        .forEach { payload ->
                             val eventNode =
-                                ExecdEventSupport.decodeEventLine(line) { failingLine, error ->
-                                    logger.error("Failed to parse SSE line: {}", failingLine, error)
+                                ExecdEventSupport.decodeEvent(payload) { failingPayload, error ->
+                                    logger.error("Failed to parse SSE event: {}", failingPayload, error)
                                 } ?: return@forEach
                             dispatcher.dispatch(eventNode)
                         }

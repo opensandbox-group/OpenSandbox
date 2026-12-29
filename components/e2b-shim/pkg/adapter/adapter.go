@@ -355,6 +355,7 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, start tim
 		SandboxID:           sandboxID,
 		AccessToken:         token,
 		ExpectedEnvdVersion: validated.Template.ExpectedEnvdVersion,
+		DefaultUser:         validated.Template.DefaultUser,
 		Endpoint:            &native.Endpoint{URL: ep.URL, Headers: maps.Clone(ep.Headers)},
 		EnvVars:             maps.Clone(validated.EnvVars),
 	})

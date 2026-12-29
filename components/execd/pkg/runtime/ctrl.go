@@ -17,6 +17,7 @@ package runtime
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -24,6 +25,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 )
 
@@ -40,6 +42,7 @@ var kernelWaitingBackoff = wait.Backoff{
 type Controller struct {
 	baseURL                 string
 	token                   string
+	outputDir               string
 	jupyterRuntimeRoot      string
 	jupyterRuntimeUID       *int
 	mu                      sync.RWMutex
@@ -96,23 +99,44 @@ type commandKernel struct {
 	// process is the started command. Only Windows sets it, so that killPid
 	// can use the original handle instead of looking up the PID again.
 	process *os.Process
+	// managed, waitDone, and groupTracker coordinate Unix process-group
+	// signaling with reap so Interrupt never targets a recycled PID/PGID while
+	// still escalating against surviving descendants. Nil on Windows.
+	managed      managedCommand
+	waitDone     <-chan struct{}
+	groupTracker *commandGroupTracker
 }
 
+// NewController captures the command output directory once, so execd must
+// parse its startup flags before constructing the controller.
 func NewController(baseURL, token string) *Controller {
 	return &Controller{
-		baseURL: baseURL,
-		token:   token,
+		baseURL:   baseURL,
+		token:     token,
+		outputDir: flag.CommandOutputDir,
 	}
+}
+
+// clientDisconnected reports whether an opt-in foreground execution is ending
+// because its request context was canceled, i.e. the HTTP/SSE client went away.
+func clientDisconnected(request *ExecuteCodeRequest) bool {
+	return request.CancelOnDisconnect && request.RequestContext != nil &&
+		errors.Is(request.RequestContext.Err(), context.Canceled)
 }
 
 // Execute dispatches a request to the correct backend.
 func (c *Controller) Execute(request *ExecuteCodeRequest) error {
+	parent := context.Background()
+	if request.CancelOnDisconnect && request.RequestContext != nil &&
+		request.Language != BackgroundCommand {
+		parent = request.RequestContext
+	}
 	var cancel context.CancelFunc
 	var ctx context.Context
 	if request.Timeout > 0 {
-		ctx, cancel = context.WithTimeout(context.Background(), request.Timeout)
+		ctx, cancel = context.WithTimeout(parent, request.Timeout)
 	} else {
-		ctx, cancel = context.WithCancel(context.Background())
+		ctx, cancel = context.WithCancel(parent)
 	}
 
 	switch request.Language {
@@ -129,6 +153,6 @@ func (c *Controller) Execute(request *ExecuteCodeRequest) error {
 		return c.runSQL(ctx, request)
 	default:
 		defer cancel()
-		return fmt.Errorf("unknown language: %s", request.Language)
+		return fmt.Errorf("%w: %s", ErrUnsupportedLanguage, request.Language)
 	}
 }

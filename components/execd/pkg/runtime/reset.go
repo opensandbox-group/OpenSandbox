@@ -51,11 +51,11 @@ func (c *Controller) resetSessionProcesses() {
 		if !ok {
 			return true
 		}
-		// Snapshot under c.mu so running/pid are observed consistently with
-		// markCommandFinished; killPid signals the whole process group.
+		// Snapshot under c.mu so running/pid/managed are observed consistently
+		// with markCommandFinished; signaling targets the whole process group.
 		snapshot := c.commandSnapshot(sessionID)
 		if snapshot != nil && snapshot.running && snapshot.pid > 0 {
-			if err := c.killPid(sessionID, snapshot.pid); err != nil {
+			if err := c.killCommandSnapshot(sessionID, snapshot); err != nil {
 				log.WarnWithCommandID(sessionID, "runtime init: kill command session %s (pid %d): %v", sessionID, snapshot.pid, err)
 			}
 		}

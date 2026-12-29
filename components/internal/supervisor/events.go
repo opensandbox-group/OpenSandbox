@@ -23,14 +23,15 @@ import (
 
 // Event kinds. Stable string values; downstream log pipelines may filter on them.
 const (
-	EventStart     = "start"
-	EventExit      = "exit"
-	EventPreStart  = "prestart"
-	EventPostExit  = "postexit"
-	EventBackoff   = "backoff"
-	EventStable    = "stable"
-	EventBurstExit = "burst_exit"
-	EventShutdown  = "shutdown"
+	EventStart       = "start"
+	EventExit        = "exit"
+	EventPreStart    = "prestart"
+	EventPostExit    = "postexit"
+	EventBackoff     = "backoff"
+	EventStable      = "stable"
+	EventBurstExit   = "burst_exit"
+	EventNoRetryExit = "no_retry_exit"
+	EventShutdown    = "shutdown"
 )
 
 // Event is one structured record in the supervisor's event log. Only set

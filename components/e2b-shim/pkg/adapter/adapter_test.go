@@ -211,10 +211,10 @@ func newHarnessWithKey(t *testing.T, ho harnessOpts, key string) (*harness, erro
 
 	readyFalse, compatFalse, cappedMax := false, false, int64(600)
 	templatesJSON, err := json.Marshal([]config.TemplateMapping{
-		{TemplateID: "tpl-base", Aliases: []string{"base"}, NativeTemplateID: "native-tpl-base", Revision: "tpl-base.rev-1", ExpectedEnvdVersion: "0.1.4"},
-		{TemplateID: "tpl-capped", NativeTemplateID: "native-tpl-capped", Revision: "tpl-capped.rev-1", ExpectedEnvdVersion: "0.1.4", TimeoutMaxSeconds: &cappedMax},
-		{TemplateID: "tpl-unready", NativeTemplateID: "native-tpl-base", Revision: "tpl-unready.rev-1", ExpectedEnvdVersion: "0.1.4", Ready: &readyFalse},
-		{TemplateID: "tpl-incompat", NativeTemplateID: "native-tpl-base", Revision: "tpl-incompat.rev-1", ExpectedEnvdVersion: "0.1.4", ProfileCompatible: &compatFalse},
+		{TemplateID: "tpl-base", Aliases: []string{"base"}, NativeTemplateID: "native-tpl-base", Revision: "tpl-base.rev-1", ExpectedEnvdVersion: "0.1.4", DefaultUser: "user"},
+		{TemplateID: "tpl-capped", NativeTemplateID: "native-tpl-capped", Revision: "tpl-capped.rev-1", ExpectedEnvdVersion: "0.1.4", DefaultUser: "user", TimeoutMaxSeconds: &cappedMax},
+		{TemplateID: "tpl-unready", NativeTemplateID: "native-tpl-base", Revision: "tpl-unready.rev-1", ExpectedEnvdVersion: "0.1.4", DefaultUser: "user", Ready: &readyFalse},
+		{TemplateID: "tpl-incompat", NativeTemplateID: "native-tpl-base", Revision: "tpl-incompat.rev-1", ExpectedEnvdVersion: "0.1.4", DefaultUser: "user", ProfileCompatible: &compatFalse},
 	})
 	if err != nil {
 		t.Fatalf("marshal templates: %v", err)

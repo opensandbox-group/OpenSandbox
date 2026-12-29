@@ -64,7 +64,13 @@ jobs:
           OPENSANDBOX_TEST_DEBIAN_CA_UPDATER: /usr/sbin/update-ca-certificates
         run: |
           test -x "$OPENSANDBOX_TEST_DEBIAN_CA_UPDATER"
-          go test ./...
+          go test -race ./...
+
+      - name: Run fuzz smoke tests
+        working-directory: components/egress
+        run: |
+          go test -fuzz='^FuzzParse$' -fuzztime=5s ./pkg/policy/hostselector
+          go test -fuzz='^FuzzParsePacket$' -fuzztime=5s ./pkg/observability/droptelemetry
 
       - name: Test privileged regression runners
         working-directory: components/egress
@@ -102,6 +108,7 @@ jobs:
           sudo apt-get install -y nftables iproute2 util-linux
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables \
             TestDynamicElementRenewal \
+            TestNftDynamicNetlinkLeases \
             TestNftDomainAnswerDoesNotShortenSharedLease \
             TestNftPolicyReplacementKeepsOnlySurvivingDomainLeases \
             TestNftSharedIPTeardownCountsOnlyDroppedLeases \
@@ -114,7 +121,8 @@ jobs:
             TestNftRealMissingTableFallback \
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
-            TestNftOrdinaryPortDenyPreservesLiveDNSStream
+            TestNftOrdinaryPortDenyPreservesLiveDNSStream \
+            TestNftPreInboundReplySurvivesColdStartDeny
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \
@@ -125,6 +133,7 @@ jobs:
             TestRevisionNftEffectsRealFileAndKernel
           bash scripts/ci-nft-go-test.sh ./internal/fastsandbox \
             TestTransitionRealNftChangedIPKernelRules
+          bash scripts/ci-nft-go-test.sh ./internal/forward TestForwardGatewayDialKernelPrivateNS
 
       - name: Run privileged drop telemetry regressions
         working-directory: components/egress
@@ -197,6 +206,24 @@ jobs:
           python -m venv "$RUNNER_TEMP/h2-runtime-venv"
           "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m pip install \
             -r components/egress/requirements-mitmproxy.txt
+
+      - name: Run full mitmscripts unit and runtime suite on Python 3.11
+        # Mirrors the Debian Bookworm egress image runtime (Python 3.11) rather
+        # than only running the H2 subset above 3.10.
+        run: |
+          "$RUNNER_TEMP/h2-runtime-venv/bin/python" -m unittest discover -v \
+            -s components/egress/tests -p "test_*.py"
+
+      - name: Run deterministic SSE truncation controls
+        # Verify mitmproxy does not truncate clean-FIN or plain-TCP SSE streams.
+        run: |
+          chmod +x components/egress/tests/mitm-sse-truncation/run.sh
+          MITMDUMP="$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump" \
+          PYTHON="$RUNNER_TEMP/h2-runtime-venv/bin/python" \
+            components/egress/tests/mitm-sse-truncation/run.sh --plain --iterations 2
+          MITMDUMP="$RUNNER_TEMP/h2-runtime-venv/bin/mitmdump" \
+          PYTHON="$RUNNER_TEMP/h2-runtime-venv/bin/python" \
+            components/egress/tests/mitm-sse-truncation/run.sh --read-request --iterations 2
 
       - name: Run pinned H2 lifecycle and watchdog regressions
         run: |
@@ -435,6 +462,12 @@ jobs:
         run: |
           chmod +x tests/smoke-dns-upstream-blackhole.sh
           ./tests/smoke-dns-upstream-blackhole.sh
+
+      - name: Run blocked webhook smoke test
+        working-directory: components/egress
+        run: |
+          chmod +x tests/smoke-webhook.sh
+          ./tests/smoke-webhook.sh
 
       - name: Upload blackhole smoke egress log
         if: failure()

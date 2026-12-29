@@ -77,6 +77,9 @@ func NewForwardHostResolver(
 				addrs = append(addrs, addr)
 			}
 			if len(filtered) > 0 {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				if onResolved != nil {
 					if err := onResolved(ctx, name, filtered); err != nil {
 						return nil, err

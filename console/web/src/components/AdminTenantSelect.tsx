@@ -28,12 +28,19 @@ export function tenantFilterToQuery(value: string): string | undefined {
 type Props = {
   value?: string;
   onChange: (value: string, tenant?: ConsoleTenant) => void;
-  includeAll?: boolean;
   width?: number;
   placeholder?: string;
+  /** When false, the list has no "All tenants" option and a tenant must be chosen. */
+  includeAll?: boolean;
 };
 
-export function AdminTenantSelect({ value, onChange, includeAll = true, width = 240, placeholder }: Props) {
+export function AdminTenantSelect({
+  value,
+  onChange,
+  width = 240,
+  placeholder,
+  includeAll = true,
+}: Props) {
   const [tenants, setTenants] = useState<ConsoleTenant[]>([]);
 
   useEffect(() => {

@@ -55,7 +55,7 @@ import type {
   Volume,
 } from "./models/sandboxes.js";
 import { SandboxOrigin } from "./models/sandboxes.js";
-import { ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
+import { isReadinessAuthError, ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
 import { validateIdlePolicy } from "./internal/idlePolicy.js";
 import { validateRenewalPolicy } from "./internal/renewalPolicy.js";
 
@@ -301,6 +301,8 @@ export interface SandboxCreateFromTemplateOptions {
    * Sandbox timeout in seconds (server semantics). Required in template mode.
    */
   timeoutSeconds: number;
+  /** Env applies only to new commands/sessions without restarting the entrypoint. */
+  env?: Record<string, string>;
   /**
    * Custom metadata tags (used for filtering/management).
    */
@@ -320,6 +322,10 @@ export interface SandboxCreateFromTemplateOptions {
    * state, not workload shape, so template mode accepts it.
    */
   idlePolicy?: IdlePolicy;
+  /**
+   * Whether to enable secured access for sandbox endpoints.
+   */
+  secureAccess?: boolean;
   /**
    * Optional signal used to cancel creation and readiness requests.
    */
@@ -773,11 +779,16 @@ export class Sandbox {
    * Create a new sandbox from a `Succeeded` fsb template.
    *
    * Template mode fixes the workload shape on the server: the entrypoint,
-   * env, resources, volumes, platform and lifecycle hooks of the sandbox
-   * come from the template's golden image and cannot be overridden here.
-   * Only metadata, network policy, extensions and the OSEP-0024 idle policy
-   * (control-plane state, not workload shape) may accompany the template id,
-   * and the timeout is required.
+   * resources, volumes, platform and lifecycle hooks of the sandbox come from
+   * the template's golden image and cannot be overridden here. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool. Env overrides apply only to new
+   * standard commands and bash/PTY sessions; they do not restart the restored
+   * entrypoint.
+   * Metadata, network policy, extensions and the OSEP-0024 idle policy
+   * (control-plane state, not workload shape) may also accompany the template
+   * id, and the timeout is required.
    *
    * The returned sandbox routes egress policy operations and the Credential
    * Vault through the lifecycle control plane: the server relays vault
@@ -828,6 +839,7 @@ export class Sandbox {
     const req: CreateSandboxFromTemplateRequest = {
       templateId: opts.templateId,
       timeout: Math.floor(opts.timeoutSeconds),
+      ...(opts.env === undefined ? {} : { env: opts.env }),
       metadata: opts.metadata ?? {},
       networkPolicy: opts.networkPolicy
         ? {
@@ -837,6 +849,7 @@ export class Sandbox {
         : undefined,
       extensions: opts.extensions ?? {},
       ...(opts.idlePolicy == null ? {} : { idlePolicy: opts.idlePolicy }),
+      ...(opts.secureAccess === undefined ? {} : { secureAccess: opts.secureAccess }),
     };
 
     let sandboxId: SandboxId | undefined;
@@ -1266,6 +1279,8 @@ export class Sandbox {
         if (healthy) return;
         budget.record("Health check returned false continuously.");
       } catch (error) {
+        // Custom checks retry until the deadline because application auth may still be starting up.
+        if (!healthCheck && isReadinessAuthError(error)) throw error;
         budget.remaining();
         budget.record(error);
       }

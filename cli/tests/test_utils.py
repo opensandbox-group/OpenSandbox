@@ -84,9 +84,10 @@ class TestKeyValueType:
 
 
 class TestLoadJsonObject:
-    def test_loads_object(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_loads_object(self, tmp_path: Path, encoding: str) -> None:
         path = tmp_path / "req.json"
-        path.write_text(json.dumps({"image": "python:3.12"}))
+        path.write_text(json.dumps({"image": "python:3.12"}), encoding=encoding)
         assert load_json_object(str(path)) == {"image": "python:3.12"}
 
 
