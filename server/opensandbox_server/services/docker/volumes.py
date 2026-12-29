@@ -155,31 +155,32 @@ class DockerVolumesMixin:
         Validate volume backends for Docker runtime. Request definitions must
         already have passed ``_validate_volume_definitions``.
 
-        Returns the names of volumes this sandbox should clean up.
+        Returns the names of volumes to delete on sandbox termination.
         """
         if not request.volumes:
             return []
 
         allowed_prefixes = self.app_config.storage.allowed_host_paths
-        auto_created_volumes: list[str] = []
+        rollback_volumes: list[str] = []
+        delete_on_termination: list[str] = []
         try:
             for volume in request.volumes:
                 if volume.host is not None:
                     self._validate_host_volume(volume, allowed_prefixes)
                 elif volume.pvc is not None:
-                    _, was_created = self._validate_pvc_volume(volume, sandbox_id)
+                    _, was_created = self._validate_pvc_volume(
+                        volume, sandbox_id, rollback_volumes=rollback_volumes
+                    )
                     if was_created and volume.pvc.delete_on_sandbox_termination:
-                        auto_created_volumes.append(volume.pvc.claim_name)
+                        delete_on_termination.append(volume.pvc.claim_name)
                 elif volume.ossfs is not None:
                     self._validate_ossfs_volume(volume)
         except Exception:
-            # If any subsequent volume validation fails, remove volumes we
-            # already auto-created so they don't leak — delete_sandbox will
-            # never run for a sandbox that was never provisioned.
-            self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
+            # No sandbox was provisioned, so the termination policy does not apply.
+            self._cleanup_managed_volumes(sandbox_id, rollback_volumes)
             raise
 
-        return auto_created_volumes
+        return delete_on_termination
 
     @staticmethod
     def _validate_host_volume(volume, allowed_prefixes: Optional[list[str]]) -> None:
@@ -237,7 +238,9 @@ class DockerVolumesMixin:
                 },
             )
 
-    def _validate_pvc_volume(self, volume, sandbox_id: str) -> tuple[dict, bool]:
+    def _validate_pvc_volume(
+        self, volume, sandbox_id: str, *, rollback_volumes: list[str]
+    ) -> tuple[dict, bool]:
         """
         Docker-specific validation for the PVC (named volume) backend.
 
@@ -276,6 +279,8 @@ class DockerVolumesMixin:
                     vol_labels = vol_info.get("Labels") or {}
                     auto_created = vol_labels.get(SANDBOX_ID_LABEL) == sandbox_id
                     if auto_created:
+                        # The subPath driver check can still reject this volume.
+                        rollback_volumes.append(volume_name)
                         logger.info(f"Auto-created Docker named volume '{volume_name}'")
                 except DockerException as create_exc:
                     raise HTTPException(
