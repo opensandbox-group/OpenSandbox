@@ -154,9 +154,29 @@ type isolatedSession struct {
 
 const isolatedSessionStartupTimeout = 10 * time.Second
 
-// interruptTrapScript makes the session shell survive the SIGINT that cancels
-// a run, which then ends only the running command.
-const interruptTrapScript = "trap : INT\n"
+// interruptTrapScript makes the SIGINT that cancels a run end the run's whole
+// script, not only the running command, without ending the session shell.
+//
+// break leaves the loop RunInIsolatedSession puts around the code, but it does
+// not reach past a function. There bash, the only shell with shopt, skips the
+// remaining commands instead: with extdebug set, a DEBUG trap that fails keeps
+// the next command from running. That trap breaks as well, to leave loops, and
+// removes itself at the end marker.
+//
+// A break that no loop takes up stops the shell from running anything else, so
+// loop heads are special. `for x in` takes it up only after its body, so the
+// trap lets the head pass. `for ((` may end without taking it up, so the trap
+// does not break there; bash shows its parts like any other (( )) command.
+//
+// The script is one line so that the line numbers in shell errors stay as they
+// are, and the outer redirection keeps it out of the output of set -x.
+const interruptTrapScript = `{ trap '[ "${FUNCNAME-}" ] && shopt -s extdebug 2>/dev/null && ` +
+	`trap "case \$BASH_COMMAND in ` +
+	`*` + isolatedRunEndMarkerPrefix + `*) trap - DEBUG; shopt -u extdebug ;; ` +
+	`for\ *) break 999 ;; ` +
+	`\(\(*) ! : ;; ` +
+	`*) ! break 999 2>/dev/null ;; ` +
+	`esac" DEBUG; break 999 2>/dev/null' INT; } 2>/dev/null` + "\n"
 
 // shellReadyMarker is what a new session shell prints once its interrupt trap
 // is set.

@@ -731,7 +731,8 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 	// The trap is set again for every run because an earlier run's code may
 	// have changed it. Envs runs are subshell-wrapped so an interrupt
 	// aborts the whole script; no-envs runs stay in the main shell to keep
-	// cross-run exports working. The code runs through eval, which parses
+	// cross-run exports working, and the trap ends them by leaving the
+	// single-pass loop. The code runs through eval, which parses
 	// and runs it one command at a time like top-level input, with stdin on
 	// /dev/null: the script arrives on the shell's stdin, so a command that
 	// reads stdin would otherwise consume the end marker below. `\command`
@@ -745,7 +746,7 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 			script.WriteString(fmt.Sprintf("export %s=%s\n", shellescape(k), shellescape(v)))
 		}
 	}
-	script.WriteString(fmt.Sprintf("\\command eval %s </dev/null\n", shellescape(code)))
+	script.WriteString(fmt.Sprintf("for _ in 1; do \\command eval %s </dev/null; done\n", shellescape(code)))
 	if len(envs) > 0 {
 		script.WriteString(")\n")
 	}
@@ -769,10 +770,11 @@ func (r *IsolatedRunner) RunInIsolatedSession(ctx context.Context, id string, co
 		select {
 		case <-runCtx.Done():
 			_ = s.interruptWorkloadIfRunning()
-			// No-envs scripts queue their remaining statements in the shell
-			// after the interrupt; repeated SIGINT kills each as it starts
-			// (the trap keeps the shell alive). A marker still missing after
-			// the deadline means SIGINT is being ignored: escalate.
+			// Code the trap cannot skip, such as the rest of a function in a
+			// shell other than bash, keeps running after the interrupt;
+			// repeated SIGINT kills each command as it starts. A marker still
+			// missing after the deadline means SIGINT is being ignored:
+			// escalate.
 			ticker := time.NewTicker(isolatedInterruptRepeatInterval)
 			defer ticker.Stop()
 			deadline := time.After(isolatedInterruptEscalationTimeout)
