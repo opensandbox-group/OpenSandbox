@@ -204,6 +204,10 @@ async def resolve_sandbox_image_from_request(
         )
     if snapshot.restore_config.limits:
         request._resolved_snapshot_limits = dict(snapshot.restore_config.limits)
+    if request._resolved_snapshot_backend == "fsb":
+        if snapshot.restore_config.runtime_envs is not None:
+            request._resolved_snapshot_runtime_envs = dict(snapshot.restore_config.runtime_envs)
+        request._resolved_snapshot_execd_auth_enabled = snapshot.restore_config.execd_auth_enabled
     request._resolved_snapshot_manifest_ref = (
         (snapshot.restore_config.manifest_ref or "").strip() or None
     )

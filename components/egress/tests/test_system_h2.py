@@ -61,7 +61,10 @@ def install(receiver, epoch=1, secret=SECRET, removed=False, exchange=False):
         ]
     )
     if exchange:
-        bindings[0].update(headers=[], substitutions=[], exchange={"credential": "spi-signer"})
+        exchange_spec = {"credential": "spi-signer"}
+        if isinstance(exchange, dict):
+            exchange_spec.update(exchange)
+        bindings[0].update(headers=[], substitutions=[], exchange=exchange_spec)
     payload = json.dumps(
         {
             "version": 1,
@@ -504,6 +507,40 @@ class SystemH2Hooks(unittest.TestCase):
         self.assertTrue(self.adapter.failed)
         self.assertEqual(self.runtime.acquisitions, 0)
         self.assertNotIn("authorization", flow.request.headers)
+
+    def test_body_digest_exchange_resolves_empty_body_on_end_stream_h2(self):
+        revision = install(self.receiver, epoch=2, exchange={"bodyDigest": "sha256"})
+        flow = self.flow()
+        flow.request.data.content = b""
+        if "content-length" in flow.request.headers:
+            del flow.request.headers["content-length"]
+
+        def resolve(socket, timeout, path, payload):
+            self.assertEqual(
+                payload["request"]["bodySha256"],
+                hashlib.sha256(b"").hexdigest(),
+            )
+            return dict(
+                revision=2,
+                binding="synthetic",
+                headers=[dict(name="Authorization", value="h2-digest-resolved")],
+                redactions=["h2-digest-resolved"],
+                suppressHeaders=["authorization"],
+            )
+
+        with patch.object(system, "_resolve_exchange_http", side_effect=resolve) as rpc:
+            system.requestheaders(flow)
+            self.assertFalse(self.adapter.failed)
+            self.assertIsNone(flow.error)
+            self.assertTrue(flow.metadata.get(system.FLOW_H2_END_STREAM_KEY))
+            rpc.assert_not_called()
+            asyncio.run(system.request(flow))
+
+        rpc.assert_called_once()
+        self.assertEqual(flow.request.headers["authorization"], "h2-digest-resolved")
+        self.assertEqual(flow.metadata[system.FLOW_REQUEST_HANDLE_KEY].revision, revision)
+        system.response(flow)
+        self.assertEqual(self.adapter.done, [flow])
 
 
 if __name__ == "__main__":

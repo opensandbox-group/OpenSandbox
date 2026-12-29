@@ -59,6 +59,15 @@ UPSTREAM_PROXY_AUTH_ENV = "OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH"
 _via: tuple[str, tuple[str, int]] | None = None
 _proxy_address: tuple[str, int] | None = None
 _proxy_auth: str | None = None
+_failed_closed: bool = False
+
+
+def _canonical_host(host: str) -> str:
+    candidate = host.strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return candidate.lower()
 
 
 def _parse_upstream(raw: str) -> tuple[str, str, int]:
@@ -101,7 +110,7 @@ def _parse_upstream(raw: str) -> tuple[str, str, int]:
     # expands it through the search list), so the containment sets could miss
     # the address actually dialed. Literal IPs are exempt.
     try:
-        ipaddress.ip_address(host)
+        host = str(ipaddress.ip_address(host))
     except ValueError:
         if "." not in host:
             raise ValueError(
@@ -109,20 +118,11 @@ def _parse_upstream(raw: str) -> tuple[str, str, int]:
                 " (dotless names resolve differently through the Pod"
                 " resolver's search list)"
             ) from None
-    return url.scheme, host.lower(), port
+        host = host.lower()
+    return url.scheme, host, port
 
 
-def load(loader) -> None:
-    global _via, _proxy_address, _proxy_auth
-    raw = os.environ.get(UPSTREAM_PROXY_ENV, "").strip()
-    auth = os.environ.get(UPSTREAM_PROXY_AUTH_ENV, "").strip()
-    if not raw:
-        if auth:
-            raise ValueError(
-                f"{UPSTREAM_PROXY_AUTH_ENV} is set but {UPSTREAM_PROXY_ENV} is empty"
-            )
-        return
-    scheme, host, port = _parse_upstream(raw)
+def _validate_chaining_options() -> None:
     if getattr(ctx.options, "connection_strategy", "lazy") != "lazy":
         raise ValueError(
             f"{UPSTREAM_PROXY_ENV} requires connection_strategy=lazy: eager "
@@ -138,10 +138,47 @@ def load(loader) -> None:
             f"{UPSTREAM_PROXY_ENV} is incompatible with {', '.join(passthrough)}: "
             "pass-through traffic cannot be chained and would bypass the proxy"
         )
+
+
+def load(loader) -> None:
+    global _via, _proxy_address, _proxy_auth, _failed_closed
+    _via = None
+    _proxy_address = None
+    _proxy_auth = None
+    _failed_closed = False
+    raw = os.environ.get(UPSTREAM_PROXY_ENV, "").strip()
+    auth = os.environ.get(UPSTREAM_PROXY_AUTH_ENV, "").strip()
+    if not raw and not auth:
+        return
+    try:
+        if not raw:
+            raise ValueError(
+                f"{UPSTREAM_PROXY_AUTH_ENV} is set but {UPSTREAM_PROXY_ENV} is empty"
+            )
+        scheme, host, port = _parse_upstream(raw)
+        _validate_chaining_options()
+    except Exception:
+        _failed_closed = True
+        raise
     _proxy_address = (host, port)
     _via = (scheme, _proxy_address)
     _proxy_auth = auth or None
     ctx.log.info("credential proxy: upstream proxy chaining enabled")
+
+
+def configure(updated: set) -> None:
+    global _via, _proxy_address, _failed_closed
+    if _via is None and not _failed_closed:
+        return
+    if not {"connection_strategy", "ignore_hosts", "tcp_hosts", "udp_hosts"}.intersection(updated):
+        return
+    try:
+        _validate_chaining_options()
+    except Exception:
+        _via = None
+        _proxy_address = None
+        _failed_closed = True
+        raise
 
 
 def _set_via_on_conn(conn) -> None:
@@ -190,6 +227,12 @@ def server_connect(data) -> None:
     connection here is that tunnel. Everything else — TLS pass-through, UDP —
     would silently bypass the proxy, so it is refused.
     """
+    if _failed_closed:
+        data.server.error = "upstream proxy configuration failed: direct egress dial refused"
+        ctx.log.warn(
+            "credential proxy: upstream proxy configuration invalid; direct egress dial refused"
+        )
+        return
     if _via is None:
         return
     server = data.server
@@ -202,7 +245,7 @@ def server_connect(data) -> None:
             getattr(server, "transport_protocol", "tcp") == "tcp"
             and address is not None
             and len(address) >= 2
-            and str(address[0]).lower() == _proxy_address[0]
+            and _canonical_host(str(address[0])) == _proxy_address[0]
             and int(address[1]) == _proxy_address[1]
         )
     except (TypeError, ValueError):

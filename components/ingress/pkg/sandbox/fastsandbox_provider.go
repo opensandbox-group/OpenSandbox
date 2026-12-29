@@ -277,6 +277,7 @@ func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target Endpoi
 		return nil, fmt.Errorf("%w: use the lifecycle networkpolicy API instead of port %d", ErrTargetUnsupported, EgressPort)
 	}
 	if cached, ok := p.cached(target); ok {
+		cached.FromCache = true
 		return &cached, nil
 	}
 	if err := ctx.Err(); err != nil {
@@ -288,6 +289,7 @@ func (p *FastSandboxProvider) ResolveEndpoint(ctx context.Context, target Endpoi
 	if info, ok := p.cache[target]; ok {
 		if p.fresh(info, now) {
 			p.mu.Unlock()
+			info.FromCache = true
 			return &info, nil
 		}
 		delete(p.cache, target)
@@ -475,10 +477,27 @@ func (p *FastSandboxProvider) endpointInfo(response *fastpathv2.ResolveEndpointR
 	if response.ExpiresAtUnixSeconds <= 0 || !p.fresh(EndpointInfo{ExpiresAt: expiresAt}, p.now()) {
 		return nil, errors.New("FastPath returned an expired or near-expiry route credential")
 	}
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(response.GetAnnotations())
+	if parseErr != nil {
+		return nil, &fastPathResolutionError{
+			public: fmt.Errorf("%w: FastPath returned invalid secure-access annotation", ErrResolutionUnavailable),
+			cause:  parseErr,
+		}
+	}
+	sandboxUID := strings.TrimSpace(response.GetSandboxUid())
+	if secureRequired && sandboxUID == "" {
+		return nil, &fastPathResolutionError{
+			public: fmt.Errorf("%w: FastPath returned incomplete secure-access metadata", ErrResolutionUnavailable),
+			cause:  fmt.Errorf("FastPath %s set with empty sandbox_uid", AnnotationSecureAccess),
+		}
+	}
 	return &EndpointInfo{
-		UpstreamURL:     parsed.String(),
-		UpstreamHeaders: upstreamHeaders,
-		ExpiresAt:       expiresAt,
+		UpstreamURL:          parsed.String(),
+		UpstreamHeaders:      upstreamHeaders,
+		ExpiresAt:            expiresAt,
+		SecureAccessRequired: secureRequired,
+		SecureAccessKeyID:    secureKeyID,
+		SandboxUID:           sandboxUID,
 	}, nil
 }
 

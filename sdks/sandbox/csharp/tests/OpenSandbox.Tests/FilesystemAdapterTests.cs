@@ -350,6 +350,22 @@ public class FilesystemAdapterTests
         errorContent.Disposed.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(301)]
+    [InlineData(302)]
+    [InlineData(303)]
+    public async Task WriteFilesAsync_ShouldFailOnRedirectThatDropsTheBody(int status)
+    {
+        var handler = new RedirectOnceHandler((HttpStatusCode)status);
+        using var client = new HttpClient(new ProtectedRedirectHandler(handler));
+        var files = CreateAdapter(client);
+
+        var act = () => files.WriteFilesAsync(new[] { new WriteEntry { Path = "/tmp/a.txt", Data = "hello" } });
+
+        (await act.Should().ThrowAsync<SandboxApiException>()).Which.StatusCode.Should().Be(status);
+        handler.Calls.Should().Be(1);
+    }
+
     private static ISandboxFiles CreateAdapter(HttpClient client)
     {
         var wrapper = new HttpClientWrapper(client, "http://localhost:8080");
@@ -387,6 +403,20 @@ public class FilesystemAdapterTests
             await stream.WriteAsync(chunk);
         }
         return stream.ToArray();
+    }
+
+    private sealed class RedirectOnceHandler(HttpStatusCode status) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            var response = Calls == 1
+                ? new HttpResponseMessage(status) { Headers = { Location = new Uri("/elsewhere", UriKind.Relative) } }
+                : new HttpResponseMessage(HttpStatusCode.OK);
+            return Task.FromResult(response);
+        }
     }
 
     private sealed class CaptureJsonHandler(string payload) : HttpMessageHandler

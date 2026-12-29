@@ -28,3 +28,79 @@ limitations under the License.
   vertical-align: middle;
   margin-inline-end: 0;
 }
+
+.console-label-tag {
+  border-radius: 999px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.console-label-tag-key {
+  font-weight: 600;
+}
+
+.console-label-tag-eq {
+  opacity: 0.55;
+  margin-inline: 1px;
+}
+
+.console-label-more {
+  cursor: pointer;
+  border-radius: 999px;
+  margin-inline-end: 0;
+  background: #f5f5f5;
+}
+
+.console-label-filter {
+  padding: 8px;
+  width: 280px;
+}
+
+.console-label-filter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 280px;
+  overflow: auto;
+  margin-bottom: 8px;
+}
+
+.console-label-filter-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+
+.console-label-filter-option:hover,
+.console-label-filter-option.is-selected {
+  background: #e6f4ff;
+}
+
+.console-label-filter-option .console-label-tag {
+  display: inline-block;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.console-label-filter-count {
+  flex: none;
+  color: rgba(0, 0, 0, 0.45);
+  font-variant-numeric: tabular-nums;
+}
+
+.console-label-filter-hint {
+  margin-bottom: 8px;
+  color: rgba(0, 0, 0, 0.45);
+  font-size: 12px;
+}

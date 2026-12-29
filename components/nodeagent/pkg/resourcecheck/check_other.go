@@ -22,6 +22,6 @@ import (
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
 )
 
-func validateHost(config.Config) error {
-	return errors.New("host resource validation is supported only on Linux")
+func validateHost(config.Config) (int64, error) {
+	return 0, errors.New("host resource validation is supported only on Linux")
 }

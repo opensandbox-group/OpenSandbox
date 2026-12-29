@@ -90,11 +90,30 @@ def test_iter_sse_events_does_not_decode_compressed_content_twice() -> None:
 
 
 @pytest.mark.asyncio
-async def test_aiter_sse_events_accepts_legacy_bare_json() -> None:
+async def test_aiter_sse_events_decodes_compressed_legacy_frames_once() -> None:
+    frames = ['{"type":"stdout","text":"hello"}', '{"type":"execution_complete"}']
+    compressed = gzip.compress(("\n\n".join(frames) + "\n\n").encode())
+    response = _response(_AsyncOneByteStream(compressed))
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = str(len(compressed))
+
+    assert [event.data async for event in aiter_sse_events(response)] == frames
+
+
+@pytest.mark.parametrize("separator", [b"\n\n", b"\r\n\r\n"])
+def test_iter_sse_events_keeps_legacy_frame_boundaries(separator: bytes) -> None:
+    frames = [b'{"type":"stdout","text":"hello"}', b'{"type":"execution_complete"}']
+    response = _response(_OneByteStream(separator.join(frames) + separator))
+    assert [event.data.encode() for event in iter_sse_events(response)] == frames
+
+
+@pytest.mark.parametrize("separator", ["\n\n", "\r\n\r\n"])
+@pytest.mark.asyncio
+async def test_aiter_sse_events_accepts_legacy_bare_json(separator: str) -> None:
     content = (
         f'{{"type":"stdout","text":"{_UNICODE_SEPARATORS}"}}\n\n'
         '{"type":"execution_complete"}\n\n'
-    ).encode()
+    ).replace("\n\n", separator).encode()
 
     events = [
         event

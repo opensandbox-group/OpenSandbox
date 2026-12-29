@@ -85,13 +85,16 @@ class SubjectRegistry(BoundConnectionRegistry):
         # an equal but distinct tuple must still take the validation path.
         return self._static_config.selectors
 
-    def publish_dispatch(self, snapshot):
+    def publish_dispatch(self, snapshot, view=None):
         revision = None if snapshot is None else snapshot.revision
         with self._lock:
             if self._closed or revision == self._dispatch_revision:
                 return
         # Compilation is on the install writer, before the short registry lock.
-        view = None if snapshot is None else compile_view(snapshot)
+        if view is None and snapshot is not None:
+            view = compile_view(snapshot)
+        elif view is not None and view.revision != revision:
+            raise ValueError("dispatch revision mismatch")
         with self._lock:
             # Compilation ran outside the lock; another writer or shutdown may
             # have published in the meantime. Keep the publication-time check.
@@ -129,19 +132,6 @@ class SubjectRegistry(BoundConnectionRegistry):
         # Both snapshot and selector revision are published under this lock.
         # Never consult receiver installation state or source-IP pull caches.
         return self._dispatch_snapshot
-
-    def draining_connections(self) -> int:
-        with self._lock:
-            if self._closed:
-                return len(self._entries)
-            draining = self._request_fenced.union(self._connection_deadlines)
-            draining.update(self._requests[serial].connection.serial for serial in self._request_deadlines)
-            return len(draining)
-
-    def budget_observations(self):
-        with self._lock, self._accounting._lock:
-            return (("process", self._accounting.occupied, self._accounting.capacity),
-                    ("subject", len(self._entries), self._capacity))
 
 
 def admit_source(owner, address, sni, *, ech_hidden=False, destination_port=None):

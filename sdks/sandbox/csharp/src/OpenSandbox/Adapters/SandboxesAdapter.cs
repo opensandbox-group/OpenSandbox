@@ -25,7 +25,7 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter for the sandbox lifecycle service.
 /// </summary>
-internal sealed class SandboxesAdapter : ISandboxes
+internal sealed class SandboxesAdapter : ISandboxes, IResumeSandboxWithTimeout
 {
     private readonly HttpClientWrapper _client;
     private readonly EndpointCache? _endpointCache;
@@ -179,6 +179,18 @@ internal sealed class SandboxesAdapter : ISandboxes
     {
         RequireNonBlank(sandboxId, nameof(sandboxId));
         await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/resume", cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task ResumeSandboxWithTimeoutAsync(
+        string sandboxId,
+        int timeoutSeconds,
+        CancellationToken cancellationToken = default)
+    {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
+        if (timeoutSeconds <= 0)
+            throw new InvalidArgumentException("Resume lifetime must be positive.");
+        await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/resume",
+            new { timeout = timeoutSeconds }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<RenewSandboxExpirationResponse> RenewSandboxExpirationAsync(

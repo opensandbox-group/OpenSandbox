@@ -17,7 +17,7 @@ package policy
 import (
 	"strings"
 
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 )
 
 // AllowsEntireHostSelector conservatively proves that every hostname in a
@@ -42,8 +42,7 @@ func (p *NetworkPolicy) AllowsEntireHostSelector(host string) bool {
 		if rule.targetKind != targetDomain {
 			continue
 		}
-		// Match compileDomainIndex exactly. In particular, Unicode is not
-		// converted to an ASCII A-label.
+		// Match compileDomainIndex exactly (including UTS #46 IDNA A-label normalization).
 		target := normalizeDomainPattern(rule.Target)
 		overlap, ok := selectorIntersection(host, target)
 		if !ok {

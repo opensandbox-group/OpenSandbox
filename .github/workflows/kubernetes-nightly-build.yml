@@ -368,6 +368,7 @@ jobs:
     uses: ./.github/workflows/fast-sandbox-e2e.yml
     with:
       pool_mode: legacy
+      verify_volumes: true
       artifact_prefix: fast-sandbox-full-stack-diagnostics
       timeout_minutes: 180
 

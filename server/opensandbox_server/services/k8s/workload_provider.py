@@ -128,6 +128,12 @@ class WorkloadProvider(ABC):
         """Return an unsubscribe callback, or None to use periodic checks only."""
         return None
 
+    def is_current_workload_event(self, namespace: str, obj: Dict[str, Any]) -> bool:
+        """Only reuse the exact object still readable from the shared informer."""
+        return self.k8s_client.get_cached_custom_object(
+            self.group, self.version, namespace, self.plural, obj["metadata"]["name"]
+        ) is obj
+
     @abstractmethod
     def get_workload(
         self,
@@ -140,8 +146,12 @@ class WorkloadProvider(ABC):
         pass
     
     @abstractmethod
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
-        """Delete a workload resource, raising ApiException on failure."""
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+        """Delete a workload resource, raising ApiException on failure.
+
+        Return the workload object read before deletion, or None if the
+        provider did not read it.
+        """
         pass
     
     @abstractmethod

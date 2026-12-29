@@ -212,9 +212,10 @@ func (r *wsSessionRegistry) shutdown(ctx context.Context) error {
 }
 
 type webSocketProxy struct {
-	responseObserver func(*http.Response)
-	errorObserver    func(error)
-	outcomeObserver  func(string)
+	responseObserver   func(*http.Response)
+	errorObserver      func(error)
+	outcomeObserver    func(string)
+	interceptDialRetry func(*http.Request, error) bool
 
 	director func(incoming *http.Request, out http.Header)
 
@@ -357,6 +358,9 @@ func (w *webSocketProxy) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 
 // Preserve backend handshake rejections; connection failures without a response are 503.
 func (w *webSocketProxy) handleBackendDialError(rw http.ResponseWriter, r *http.Request, backendResp *http.Response, dialErr error) {
+	if backendResp == nil && r.Context().Err() == nil && w.interceptDialRetry != nil && w.interceptDialRetry(r, dialErr) {
+		return
+	}
 	if backendResp != nil && w.responseObserver != nil {
 		w.responseObserver(backendResp)
 	}

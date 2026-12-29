@@ -91,6 +91,7 @@ opensandbox-controller:
     snapshot:
       registry: my-registry/snapshots
       imageURITemplate: "" # Optional Go template; see the pause/resume guide.
+      excludeContainers: [] # Optional container names to skip (e.g., ["egress"]).
       registryInsecure: false
       snapshotPushSecret: registry-snapshot-push-secret
       imageCommitterPodTemplate:

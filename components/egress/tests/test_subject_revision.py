@@ -21,6 +21,7 @@ import sys
 import threading
 import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -302,6 +303,57 @@ class SubjectOwnerTest(unittest.TestCase):
         new = subject.Target(A.subject_key, "replacement")
         self.register(4, new)
         self.install(new)
+
+    def test_slow_prepare_allows_independent_install(self):
+        self.assert_independent_install("prepare")
+
+    def test_slow_commit_allows_independent_install(self):
+        self.assert_independent_install("commit")
+
+    def assert_independent_install(self, operation):
+        self.register(1, A)
+        self.register(2, B)
+        item = snapshot(A)
+        if operation == "commit":
+            self.owner.prepare(A, item.revision, item.payload)
+        receiver = self.owner._entries[A.subject_key].receiver
+        original = getattr(receiver, operation)
+        started, release = threading.Event(), threading.Event()
+
+        def blocked(*args):
+            started.set()
+            if not release.wait(10):
+                raise AssertionError("release timeout")
+            return original(*args)
+
+        with mock.patch.object(receiver, operation, side_effect=blocked), ThreadPoolExecutor(2) as pool:
+            args = (item.payload,) if operation == "prepare" else ()
+            first = pool.submit(getattr(self.owner, operation), A, item.revision, *args)
+            try:
+                self.assertTrue(started.wait(3))
+                installed = pool.submit(self.install, B).result(timeout=3)
+                self.assertEqual(pool.submit(self.owner.readback, B).result(timeout=3), installed.revision)
+            finally:
+                release.set()
+            self.assertEqual(first.result(timeout=3), item.revision)
+
+    def test_waiting_prepare_cannot_follow_identical_reregistration(self):
+        self.register(1)
+        entry = self.owner._entries[A.subject_key]
+        item = snapshot()
+        original_lock = entry.operation_lock
+
+        def replace_before_lock():
+            # Run the lifecycle change after lookup, before the waiter acquires the lock.
+            entry.operation_lock = original_lock
+            self.owner.lifecycle("unload", command(2))
+            self.register(3)
+
+        with mock.patch.object(entry, "operation_lock") as waiting:
+            waiting.__enter__.side_effect = replace_before_lock
+            self.assert_error("subject_generation_mismatch", self.owner.prepare, A, item.revision, item.payload)
+        self.assertIsNone(self.owner.readback(A))
+        self.install(A)
 
     def test_operation_mutex_orders_revision_before_unload_and_unload_before_revision(self):
         for operation in ("prepare", "commit"):

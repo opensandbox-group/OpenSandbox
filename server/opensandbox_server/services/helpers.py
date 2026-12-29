@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 from contextvars import copy_context
 from datetime import datetime, timezone
-from decimal import ROUND_CEILING, Decimal, localcontext
+from decimal import ROUND_CEILING, Decimal, DecimalException, localcontext
 from functools import partial
 import inspect
 import logging
@@ -45,6 +45,7 @@ from opensandbox_server.api.schema import (
     PaginationRequest,
     Sandbox,
     SandboxFilter,
+    SandboxLifecycle,
 )
 from opensandbox_server.services.constants import (
     ALLOWED_EGRESS_ENV_VARS,
@@ -56,6 +57,7 @@ from opensandbox_server.services.constants import (
     OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY,
     OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH,
+    OPENSANDBOX_LIFECYCLE,
     OPEN_SANDBOX_INGRESS_HEADER,
 )
 from opensandbox_server.config import (
@@ -125,11 +127,13 @@ def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
     if not value:
         return None
     cpu_str = value.strip().lower()
+    is_millicpu = cpu_str.endswith("m")
+    amount = cpu_str[:-1] if is_millicpu else cpu_str
     try:
-        if cpu_str.endswith("m"):
-            cpus = float(cpu_str[:-1]) / 1000
-        else:
-            cpus = float(cpu_str)
+        # Retain the accepted input grammar and positivity checks of float.
+        cpus = float(amount)
+        if is_millicpu:
+            cpus /= 1000
     except ValueError:
         logger.warning(f"Invalid CPU limit format '{value}'; ignoring.")
         return None
@@ -139,15 +143,21 @@ def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
     if cpus <= 0:
         logger.warning(f"CPU limit must be positive. Got '{value}'. Ignoring.")
         return None
-    nano_cpus = cpus * 1_000_000_000
-    if not math.isfinite(nano_cpus):
-        logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
+    try:
+        quantity = Decimal(amount)
+        sign, digits, exponent = quantity.as_tuple()
+        if not isinstance(exponent, int):
+            return None
+        # Scaling the exponent directly is exact, even with a small Decimal
+        # context precision. Check the bound before converting to an int.
+        nano_cpus = Decimal((sign, digits, exponent + (6 if is_millicpu else 9)))
+        if nano_cpus >= (1 << 63):
+            logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
+            return None
+        return int(nano_cpus)
+    except (DecimalException, ValueError):
+        logger.warning(f"Invalid CPU limit format '{value}'; ignoring.")
         return None
-    nano_cpus = int(nano_cpus)
-    if nano_cpus > (1 << 63) - 1:
-        logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
-        return None
-    return nano_cpus
 
 
 def parse_gpu_request(value: Optional[str]) -> Optional[int]:
@@ -361,6 +371,17 @@ def apply_execd_isolation_config(
         if key.startswith(f"{EXECD_ISOLATION_CONFIG_ENV}="):
             del env[key]
     env[EXECD_ISOLATION_CONFIG_ENV] = config_path
+
+
+def apply_lifecycle_hooks(
+    env: dict[str, Optional[str]], lifecycle: Optional[SandboxLifecycle]
+) -> None:
+    # An empty payload would overwrite hooks persisted in the image or snapshot.
+    if lifecycle is None or not lifecycle.has_hooks:
+        return
+    env[OPENSANDBOX_LIFECYCLE] = lifecycle.model_dump_json(
+        include={"pre_start", "periodic"}, by_alias=True, exclude_none=True
+    )
 
 
 def _is_truthy(value: Optional[str]) -> bool:
@@ -612,6 +633,7 @@ async def run_create_with_disconnect_rollback(
 __all__ = [
     "EXECD_ISOLATION_CONFIG_ENV",
     "apply_execd_isolation_config",
+    "apply_lifecycle_hooks",
     "await_shielded",
     "build_list_sandboxes_response",
     "build_pagination_info",

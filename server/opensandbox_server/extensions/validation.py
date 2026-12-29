@@ -28,6 +28,7 @@ from opensandbox_server.extensions.codec import access_renew_extend_seconds_from
 from opensandbox_server.extensions.keys import (
     ACCESS_RENEW_EXTEND_SECONDS_KEY,
     ANNOTATION_METADATA_PREFIX,
+    BOOTSTRAP_EXECD_RUNTIME_INIT_KEY,
     EXTENSIONS_ANNOTATION_PREFIX,
 )
 from opensandbox_server.services.constants import SandboxErrorCodes
@@ -178,6 +179,41 @@ def validate_extensions(extensions: Optional[Dict[str, str]]) -> None:
 
     _validate_access_renew_extend_seconds(extensions)
     _validate_annotation_extension_keys(extensions)
+
+
+def validate_runtime_init_extension(
+    extensions: Optional[Dict[str, str]],
+    *,
+    template_id: Optional[str] = None,
+    snapshot_id: Optional[str] = None,
+) -> None:
+    """Validate ``extensions["bootstrap.execd.runtime-init"]`` value and target source."""
+    if not extensions or BOOTSTRAP_EXECD_RUNTIME_INIT_KEY not in extensions:
+        return
+    raw = extensions[BOOTSTRAP_EXECD_RUNTIME_INIT_KEY]
+    if raw != "enable":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f'Invalid extensions["{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY}"]: '
+                    "must be 'enable'."
+                ),
+            },
+        )
+    has_source = bool((template_id or "").strip()) or bool((snapshot_id or "").strip())
+    if not has_source:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    f'extensions["{BOOTSTRAP_EXECD_RUNTIME_INIT_KEY}"] '
+                    "is only supported for templateId and snapshotId creates."
+                ),
+            },
+        )
 
 
 def validate_renew_policy_conflict(

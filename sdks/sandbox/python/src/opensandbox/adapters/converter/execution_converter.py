@@ -48,6 +48,10 @@ class ExecutionConverter:
         if opts.background:
             background = opts.background
 
+        cancel_on_disconnect = UNSET
+        if opts.cancel_on_disconnect:
+            cancel_on_disconnect = True
+
         timeout_milliseconds = UNSET
         if opts.timeout is not None:
             if opts.timeout < timedelta(0):
@@ -81,6 +85,7 @@ class ExecutionConverter:
             command=command if isinstance(command, str) else UNSET,
             argv=command if isinstance(command, list) else UNSET,
             background=background,
+            cancel_on_disconnect=cancel_on_disconnect,
             cwd=cwd,
             timeout=timeout_milliseconds,
             uid=uid,

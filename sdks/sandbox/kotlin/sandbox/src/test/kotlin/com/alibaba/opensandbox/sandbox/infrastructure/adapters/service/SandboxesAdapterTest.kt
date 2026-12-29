@@ -85,6 +85,18 @@ class SandboxesAdapterTest {
     }
 
     @Test
+    fun `resume keeps the default body empty and maps an explicit lifetime to seconds`() {
+        repeat(2) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        sandboxesAdapter.resumeSandbox("sandbox-1")
+        sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofHours(1))
+        assertEquals("", mockWebServer.takeRequest().body.readUtf8())
+        assertEquals("""{"timeout":3600}""", mockWebServer.takeRequest().body.readUtf8())
+        assertThrows(InvalidArgumentException::class.java) {
+            sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofMillis(1500))
+        }
+    }
+
+    @Test
     fun `generated resume client sends an optional timeout body`() {
         repeat(3) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
         val api = SandboxesApi(mockWebServer.url("/v1").toString())
@@ -831,6 +843,29 @@ class SandboxesAdapterTest {
         val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals(JsonNull, payload["team"])
         assertEquals("production", payload["env"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `listSandboxes sends and reads the Resuming state`() {
+        val responseBody =
+            """
+            {
+                "items": [{
+                    "id": "restoring",
+                    "status": { "state": "Resuming" },
+                    "entrypoint": ["/bin/bash"],
+                    "createdAt": "2023-01-01T10:00:00Z"
+                }],
+                "pagination": { "page": 1, "pageSize": 10, "totalItems": 1, "totalPages": 1, "hasNextPage": false }
+            }
+            """.trimIndent()
+        mockWebServer.enqueue(MockResponse().setBody(responseBody))
+        val filter = SandboxFilter.builder().states(SandboxState.PAUSED, SandboxState.RESUMING).build()
+
+        val result = sandboxesAdapter.listSandboxes(filter)
+
+        assertEquals(listOf("Paused", "Resuming"), mockWebServer.takeRequest().requestUrl!!.queryParameterValues("state"))
+        assertEquals(SandboxState.RESUMING, result.sandboxInfos.single().status.state)
     }
 
     @Test

@@ -24,7 +24,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
@@ -63,11 +63,11 @@ func TestServeDNSSandboxHostLocalIPv4(t *testing.T) {
 		upstreamExchangeTimeout: time.Second,
 		effectivePolicy:         allow,
 		userPolicy:              allow,
-		onResolved: func(_ string, ips []nftables.ResolvedIP) error {
-			resolved = append(resolved, ips...)
-			return nil
-		},
 	}
+	proxy.SetOnResolved(func(_ string, ips []nftables.ResolvedIP) error {
+		resolved = append(resolved, ips...)
+		return nil
+	})
 
 	// Case-insensitive A query resolves locally to HOST_IP.
 	wA := &fakeRespWriter{remote: addrFromIP("127.0.0.1")}
@@ -162,11 +162,11 @@ func TestServeDNSSandboxHostLocalWithoutHostIPReturnsNXDOMAIN(t *testing.T) {
 				upstreamExchangeTimeout: time.Second,
 				effectivePolicy:         allow,
 				userPolicy:              allow,
-				onResolved: func(string, []nftables.ResolvedIP) error {
-					resolvedCalled = true
-					return nil
-				},
 			}
+			proxy.SetOnResolved(func(string, []nftables.ResolvedIP) error {
+				resolvedCalled = true
+				return nil
+			})
 
 			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				w := &fakeRespWriter{remote: addrFromIP("127.0.0.1")}
@@ -196,11 +196,11 @@ func TestServeDNSSandboxHostLocalRespectsDenyPolicy(t *testing.T) {
 		upstreamExchangeTimeout: time.Second,
 		effectivePolicy:         policy.DefaultDenyPolicy(),
 		userPolicy:              policy.DefaultDenyPolicy(),
-		onResolved: func(string, []nftables.ResolvedIP) error {
-			resolvedCalled = true
-			return nil
-		},
 	}
+	proxy.SetOnResolved(func(string, []nftables.ResolvedIP) error {
+		resolvedCalled = true
+		return nil
+	})
 
 	w := &fakeRespWriter{remote: addrFromIP("127.0.0.1")}
 	q := new(dns.Msg)
@@ -255,11 +255,11 @@ func TestServeDNSSandboxHostLocalInfraDomain(t *testing.T) {
 		upstreamExchangeTimeout: time.Second,
 		effectivePolicy:         policy.DefaultDenyPolicy(),
 		userPolicy:              policy.DefaultDenyPolicy(),
-		onResolved: func(string, []nftables.ResolvedIP) error {
-			sandboxResolved = true
-			return nil
-		},
 	}
+	proxy.SetOnResolved(func(string, []nftables.ResolvedIP) error {
+		sandboxResolved = true
+		return nil
+	})
 
 	var infraIPs []nftables.ResolvedIP
 	proxy.SetInfraDomain("sandbox.host.local", func(_ string, ips []nftables.ResolvedIP) {

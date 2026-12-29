@@ -37,6 +37,7 @@ from opensandbox_server.api.schema import (
 from opensandbox_server.services.constants import (
     EXECD_INIT_AUTH_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_LIFECYCLE,
     RESERVED_LABEL_PREFIX,
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
@@ -49,6 +50,7 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.helpers import (
     apply_execd_isolation_config,
+    apply_lifecycle_hooks,
     parse_gpu_request,
     parse_memory_limit,
     parse_nano_cpus,
@@ -72,6 +74,18 @@ from opensandbox_server.services.docker.windows_profile import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Errors the daemon raises only while resolving a volume subpath.
+_SUBPATH_REJECTED_MARKERS = (
+    "escapes the base directory",
+    "cannot access path",
+    "error while resolving symlinks in combined path",
+)
+
+
+def _is_lifecycle_env(key: str) -> bool:
+    # Docker treats the first '=' as the separator even when it is part of a key.
+    return key.partition("=")[0].upper() == OPENSANDBOX_LIFECYCLE
 
 
 class DockerContainerOpsMixin:
@@ -325,9 +339,26 @@ class DockerContainerOpsMixin:
                     ),
                 },
             )
+        if request.env and any(_is_lifecycle_env(key) for key in request.env):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Environment variable '{OPENSANDBOX_LIFECYCLE}' is reserved. "
+                        "Use the lifecycle request field instead."
+                    ),
+                },
+            )
         config = self.app_config
-        env_dict = {**(config.docker.sandbox_env or {}), **(request.env or {})}
+        env_dict: dict[str, Optional[str]] = {
+            key: value
+            for key, value in (config.docker.sandbox_env or {}).items()
+            if not _is_lifecycle_env(key)
+        }
+        env_dict.update(request.env or {})
         apply_execd_isolation_config(env_dict, config.runtime.execd_isolation_config)
+        apply_lifecycle_hooks(env_dict, request.lifecycle)
         env_dict.pop("OPENSANDBOX_ID", None)
         if config.runtime.execd_run_as_init:
             env_dict.pop("EXECD_INIT", None)
@@ -654,6 +685,24 @@ class DockerContainerOpsMixin:
                     logger.warning(
                         f"Failed to cleanup container for sandbox {sandbox_id}: {cleanup_exc}"
                     )
+
+            # _prepare_sandbox_runtime wraps the Docker error in an HTTPException.
+            mount_exc = exc.__cause__ if isinstance(exc, HTTPException) else exc
+            if (
+                host_config_kwargs.get("mounts")
+                and isinstance(mount_exc, APIError)
+                and any(marker in str(mount_exc) for marker in _SUBPATH_REJECTED_MARKERS)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_SUB_PATH,
+                        "message": (
+                            "Docker could not mount a volume subPath: it does not "
+                            "exist in the volume or resolves outside it."
+                        ),
+                    },
+                ) from exc
 
             if isinstance(exc, HTTPException):
                 raise exc
