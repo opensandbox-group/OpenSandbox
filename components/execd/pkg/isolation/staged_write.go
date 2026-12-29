@@ -212,22 +212,8 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 	if err != nil {
 		return n, writeError(target, err)
 	}
-	if owner.set {
-		// Ownership goes on before the mode: chown clears setuid/setgid.
-		if err := staging.file.Chown(owner.uid, owner.gid); err != nil {
-			return n, writeError(target, err)
-		}
-	}
-	if owner.mode != nil || statErr == nil {
-		var mode os.FileMode
-		if owner.mode != nil {
-			mode = *owner.mode
-		} else {
-			mode = existing.Mode()
-		}
-		if err := staging.file.Chmod(mode & destinationModeMask); err != nil {
-			return n, writeError(target, err)
-		}
+	if err := applyStagedOwnerAndMode(staging.file, existing, statErr, owner); err != nil {
+		return n, writeError(target, err)
 	}
 	if err := verifyStagingEntry(fsys, staging, target); err != nil {
 		return n, err
@@ -265,6 +251,28 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 	// return ENOTSUP.
 	syncDir(fsys, filepath.Dir(target))
 	return n, nil
+}
+
+// applyStagedOwnerAndMode applies ownership and the final mode to the staging
+// inode before the rename. Ownership goes on before the mode because chown
+// clears setuid/setgid. A caller-supplied upload mode wins over the existing
+// destination mode; without either, the creation mode is left untouched.
+func applyStagedOwnerAndMode(file *os.File, existing os.FileInfo, statErr error, owner fileOwner) error {
+	if owner.set {
+		if err := file.Chown(owner.uid, owner.gid); err != nil {
+			return err
+		}
+	}
+	var mode os.FileMode
+	switch {
+	case owner.mode != nil:
+		mode = *owner.mode
+	case statErr == nil:
+		mode = existing.Mode()
+	default:
+		return nil
+	}
+	return file.Chmod(mode & destinationModeMask)
 }
 
 // openWritableRegularFile opens an existing destination for writing without
