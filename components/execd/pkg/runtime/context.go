@@ -155,12 +155,17 @@ func (c *Controller) createDefaultLanguageJupyterContext(ctx context.Context, la
 		return err
 	}
 
-	c.setDefaultLanguageSession(language, session.ID)
-	c.jupyterClientMap.Store(session.ID, &jupyterKernel{
+	c.storeJupyterKernel(session.ID, &jupyterKernel{
 		kernelID: session.Kernel.ID,
 		client:   client,
 		language: language,
 	})
+	if _, exists := c.defaultLanguageSessions.LoadOrStore(language, session.ID); exists {
+		// A concurrent request set the default first; drop this extra session.
+		if err := c.deleteSessionAndCleanup(session.ID); err != nil {
+			log.Warn("jupyter: delete extra default session %s: %v", session.ID, err)
+		}
+	}
 	return nil
 }
 
@@ -291,10 +296,6 @@ func (c *Controller) getDefaultLanguageSession(language Language) string {
 		}
 	}
 	return ""
-}
-
-func (c *Controller) setDefaultLanguageSession(language Language, sessionID string) {
-	c.defaultLanguageSessions.Store(language, sessionID)
 }
 
 func (c *Controller) deleteDefaultSessionByID(sessionID string) {
