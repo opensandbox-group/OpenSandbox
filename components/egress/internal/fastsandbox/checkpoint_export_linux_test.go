@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
@@ -500,4 +501,30 @@ func TestCheckpointExportFilelessRestart(t *testing.T) {
 	for _, dir := range []string{next.policyFiles.dir, next.vaultFiles.dir} {
 		require.NoFileExists(t, filepath.Join(dir, testUID+".json.sealed"))
 	}
+}
+
+// Key rotation skips sealed Vaults, so a canceled pause has to migrate the
+// file itself. Otherwise it stays on a key that operators are about to retire.
+func TestCheckpointExportAbortReencryptsAfterKeyRotation(t *testing.T) {
+	s, reg, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	k1, k2 := testSealKey(1), testSealKey(2)
+	kw, _, rewrite := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+	s.SetVaultKeyring(kw)
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+	c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+	checkpointAction(t, s, "VAULT_EXPORT", filepath.Join(t.TempDir(), "vault.json"), c, 200)
+
+	rewrite("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+	kw.RefreshIfChanged()
+	s.resealLiveVaults()
+	require.Equal(t, []string{"k1"}, s.actionStatusResponse().VaultLocalKeyIds)
+
+	checkpointAction(t, s, "VAULT_ABORT_EXPORT", "", c, 200)
+	require.Eventually(t, func() bool {
+		ids := s.actionStatusResponse().VaultLocalKeyIds
+		return len(ids) == 1 && ids[0] == "k2"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, 200, doVault(t, s, "GET", testUID, "", "").Code)
 }

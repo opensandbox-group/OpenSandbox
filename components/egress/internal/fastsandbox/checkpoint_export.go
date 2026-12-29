@@ -343,8 +343,8 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 		return http.StatusServiceUnavailable, err
 	}
 
+	var keyID string
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	*pending = nil
 	if registered && c.HandlerInstanceID == s.instanceID {
 		guard.minEpoch = max(guard.minEpoch, c.Epoch+1)
@@ -359,6 +359,7 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 		if entry, ok := s.vaults[subj]; ok && entry.sealed {
 			entry.sealed = false
 			s.setSubjectVaultEntryLocked(subj, entry)
+			keyID = entry.localKeyID
 		}
 	} else if entry := s.policies[subj]; entry != nil {
 		if entry.sealsNothing() {
@@ -367,6 +368,12 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 			delete(s.pendingPolicies, subj)
 		}
 		entry.sealed = false
+	}
+	s.mu.Unlock()
+	// Key rotation skips sealed Vaults, so catch up once the seal is gone. The
+	// keyring may notify on reload and must be read outside s.mu.
+	if kr := s.currentVaultKeyring(); keyID != "" && kr != nil && keyID != kr.ActiveKid() {
+		s.scheduleSubjectVaultReseal(subj)
 	}
 	return http.StatusOK, nil
 }
