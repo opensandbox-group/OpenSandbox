@@ -625,17 +625,3 @@ func TestConcurrentStatelessRequestsShareOneDefaultContext(t *testing.T) {
 	require.Equal(t, []CodeContext{{ID: defaultSession, Language: Python}}, contexts)
 	require.Equal(t, map[string]struct{}{defaultSession: {}}, sessions)
 }
-
-func TestDeletedSessionDoesNotBecomeTheDefault(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-
-	c := NewController(server.URL, "token")
-	c.storeJupyterKernel("session-1", &jupyterKernel{language: Python})
-	require.NoError(t, c.DeleteLanguageContext(Python))
-
-	c.claimDefaultLanguageSession(Python, "session-1")
-	require.Empty(t, c.getDefaultLanguageSession(Python))
-}

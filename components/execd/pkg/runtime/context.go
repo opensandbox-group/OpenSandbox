@@ -116,8 +116,10 @@ func (c *Controller) deleteSessionAndCleanup(session string) error {
 	if err := client.DeleteSession(session); err != nil && !errors.Is(err, jupytersession.ErrSessionNotFound) {
 		return err
 	}
+	c.defaultSessionMu.Lock()
 	c.jupyterClientMap.Delete(session)
 	c.deleteDefaultSessionByID(session)
+	c.defaultSessionMu.Unlock()
 	kernel.markDeletedAndDisconnect()
 	return nil
 }
@@ -155,14 +157,14 @@ func (c *Controller) createDefaultLanguageJupyterContext(ctx context.Context, la
 		return err
 	}
 
-	c.storeJupyterKernel(session.ID, &jupyterKernel{
+	kernel := &jupyterKernel{
 		kernelID: session.Kernel.ID,
 		client:   client,
 		language: language,
-	})
-	if !c.claimDefaultLanguageSession(language, session.ID) {
+	}
+	if !c.storeDefaultJupyterKernel(session.ID, kernel) {
 		// A concurrent request set the default first; drop this extra session.
-		if err := c.deleteSessionAndCleanup(session.ID); err != nil {
+		if err := client.DeleteSession(session.ID); err != nil {
 			log.Warn("jupyter: delete extra default session %s: %v", session.ID, err)
 		}
 	}
@@ -265,6 +267,20 @@ func (c *Controller) storeJupyterKernel(sessionID string, kernel *jupyterKernel)
 	c.jupyterClientMap.Store(sessionID, kernel)
 }
 
+// storeDefaultJupyterKernel stores kernel as the default for its language. It
+// stores nothing and reports false when the language already has a default.
+func (c *Controller) storeDefaultJupyterKernel(sessionID string, kernel *jupyterKernel) bool {
+	c.defaultSessionMu.Lock()
+	defer c.defaultSessionMu.Unlock()
+
+	if c.getDefaultLanguageSession(kernel.language) != "" {
+		return false
+	}
+	c.storeJupyterKernel(sessionID, kernel)
+	c.defaultLanguageSessions.Store(kernel.language, sessionID)
+	return true
+}
+
 func (c *Controller) jupyterClient() *jupyter.Client {
 	return c.jupyterClientWithToken(c.jupyterToken())
 }
@@ -296,19 +312,6 @@ func (c *Controller) getDefaultLanguageSession(language Language) string {
 		}
 	}
 	return ""
-}
-
-// claimDefaultLanguageSession makes sessionID the default for language and
-// reports false when language already has one.
-func (c *Controller) claimDefaultLanguageSession(language Language, sessionID string) bool {
-	if _, exists := c.defaultLanguageSessions.LoadOrStore(language, sessionID); exists {
-		return false
-	}
-	// A delete that ran before the store found no default to clear.
-	if c.getJupyterKernel(sessionID) == nil {
-		c.defaultLanguageSessions.CompareAndDelete(language, sessionID)
-	}
-	return true
 }
 
 func (c *Controller) deleteDefaultSessionByID(sessionID string) {

@@ -54,6 +54,9 @@ type Controller struct {
 	isolatedSessionMap      sync.Map // map[sessionID]*isolatedSession
 	db                      *sql.DB
 	dbMu                    sync.Mutex
+
+	// defaultSessionMu keeps defaultLanguageSessions in step with jupyterClientMap.
+	defaultSessionMu sync.Mutex
 }
 
 type jupyterKernelClient interface {
