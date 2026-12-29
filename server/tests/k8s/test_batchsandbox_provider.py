@@ -1905,6 +1905,185 @@ spec:
             assert result["state"] == expected_state
             assert result["reason"] == "POD_PLATFORM_UNSCHEDULABLE"
 
+    @pytest.mark.parametrize(
+        "message, has_non_platform_constraints, expected_state",
+        [
+            (
+                # Platform-keyed taint on a matching arm64 node (K8s 1.25-1.30).
+                "0/1 nodes are available: 1 node(s) had untolerated taint "
+                "{kubernetes.io/arch: arm64}. "
+                "preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.",
+                False,
+                None,
+            ),
+            (
+                # Mixed cluster: arm64 node has platform-keyed taint, amd64 node mismatches selector.
+                "0/2 nodes are available: 1 node(s) had untolerated taint "
+                "{kubernetes.io/arch: arm64}, "
+                "1 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.",
+                False,
+                None,
+            ),
+            (
+                # K8s 1.31+ plural multi-taint with a comma inside braces.
+                "0/1 nodes are available: 1 node(s) had untolerated taint(s) "
+                "{kubernetes.io/os: linux, kubernetes.io/arch: arm64}. "
+                "preemption: 0/1 nodes are available: 1 Preemption is not helpful for scheduling.",
+                False,
+                None,
+            ),
+            (
+                # K8s <=1.24 legacy taint message with summary prefix.
+                "0/1 nodes are available: 1 node(s) had taint "
+                "{kubernetes.io/arch: arm64}, that the pod didn't tolerate.",
+                False,
+                None,
+            ),
+            (
+                # No-summary taint message mentioning a platform key.
+                "pod had untolerated taint {kubernetes.io/arch: arm64}",
+                False,
+                None,
+            ),
+            (
+                # No-summary legacy taint message mentioning a platform key.
+                "1 node(s) had taint {kubernetes.io/arch: arm64}, that the pod didn't tolerate.",
+                False,
+                None,
+            ),
+            (
+                # No-summary extended resource shortage mentioning a platform key.
+                "Insufficient nvidia.com/gpu on kubernetes.io/arch=arm64",
+                False,
+                None,
+            ),
+            (
+                # No-summary too many pods mentioning a platform key.
+                "too many pods on kubernetes.io/arch=arm64",
+                False,
+                None,
+            ),
+            (
+                # No-summary cordoned node mentioning a platform key.
+                "1 node(s) were unschedulable for kubernetes.io/arch=arm64",
+                False,
+                None,
+            ),
+            (
+                # Topology spread failure mentioning a platform key.
+                "0/1 nodes are available: 1 node(s) didn't match pod topology spread constraints "
+                "(kubernetes.io/arch).",
+                False,
+                None,
+            ),
+            (
+                # Empty filter summary must not evaluate all([]) as True.
+                "0/0 nodes are available: .",
+                False,
+                None,
+            ),
+            (
+                # Non-platform constraints present: explicit platform key on one node must not
+                # mask a generic selector/affinity mismatch on another node.
+                "0/2 nodes are available: 1 node(s) didn't match kubernetes.io/arch, "
+                "1 node(s) didn't match Pod's node affinity/selector.",
+                True,
+                None,
+            ),
+            (
+                # Non-platform constraints present: every clause explicitly names a platform key.
+                "0/2 nodes are available: 1 node(s) didn't match kubernetes.io/os, "
+                "1 node(s) didn't match kubernetes.io/arch.",
+                True,
+                "Failed",
+            ),
+            (
+                # No-summary explicit platform key mismatch with non-platform constraints.
+                "node selector kubernetes.io/arch=arm64 cannot be satisfied",
+                True,
+                "Failed",
+            ),
+            (
+                # Genuine platform mismatch with a multi-clause preemption suffix containing
+                # a comma; only the filter summary before "preemption:" should be evaluated.
+                "0/2 nodes are available: 2 node(s) didn't match Pod's node affinity/selector. "
+                "preemption: 0/2 nodes are available: 1 No preemption victims found for incoming pod, "
+                "1 Preemption is not helpful for scheduling.",
+                False,
+                "Failed",
+            ),
+        ],
+        ids=[
+            "single-arm64-platform-taint",
+            "mixed-cluster-platform-taint-and-selector",
+            "k8s-1.31-multi-taint-comma-in-braces",
+            "k8s-legacy-taint-with-summary",
+            "no-summary-platform-taint",
+            "no-summary-legacy-platform-taint",
+            "no-summary-insufficient-gpu-platform-key",
+            "no-summary-too-many-pods-platform-key",
+            "no-summary-cordoned-platform-key",
+            "topology-spread-platform-key",
+            "empty-node-summary",
+            "non-platform-mixed-explicit-and-generic",
+            "non-platform-all-explicit-platform-keys",
+            "non-platform-no-summary-explicit-platform-key",
+            "platform-mismatch-with-multi-clause-preemption",
+        ],
+    )
+    def test_get_unschedulable_status_excludes_platform_taints_and_non_selector_reasons(
+        self, message, has_non_platform_constraints, expected_state
+    ):
+        mock_k8s_client = MagicMock()
+        provider = BatchSandboxProvider(mock_k8s_client)
+        mock_k8s_client.list_pods.return_value = [
+            SimpleNamespace(
+                status=SimpleNamespace(
+                    phase="Pending",
+                    pod_ip=None,
+                    conditions=[
+                        SimpleNamespace(
+                            type="PodScheduled",
+                            status="False",
+                            reason="Unschedulable",
+                            message=message,
+                        )
+                    ],
+                )
+            )
+        ]
+        node_selector = {
+            "kubernetes.io/os": "linux",
+            "kubernetes.io/arch": "arm64",
+        }
+        if has_non_platform_constraints:
+            node_selector["zone"] = "cn-hz-a"
+        workload = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "nodeSelector": node_selector,
+                    }
+                }
+            },
+            "status": {"phase": "Pending", "replicas": 1, "ready": 0, "allocated": 0},
+            "metadata": {
+                "name": "sandbox-1",
+                "namespace": "test-ns",
+                "creationTimestamp": "2025-12-24T10:00:00Z",
+            },
+        }
+
+        result = provider.get_unschedulable_status(workload)
+
+        if expected_state is None:
+            assert result is None
+        else:
+            assert result is not None
+            assert result["state"] == expected_state
+            assert result["reason"] == "POD_PLATFORM_UNSCHEDULABLE"
+
     def test_get_unschedulable_status_is_none_for_generic_failed_scheduling(self):
         mock_k8s_client = MagicMock()
         provider = BatchSandboxProvider(mock_k8s_client)
