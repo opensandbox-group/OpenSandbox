@@ -134,6 +134,17 @@ class TestExecdSetEnvE2E:
         sandbox.commands.set_env("E2E_SETENV_TOKEN", "bar-1")
         assert _read_env_var(sandbox, "E2E_SETENV_TOKEN") == "bar-1"
 
+    @pytest.mark.timeout(120)
+    def test_set_env_preserves_unterminated_last_line(self) -> None:
+        sandbox = self.sandbox
+        result = sandbox.commands.run(
+            "printf '\\nE2E_SETENV_BASE=left' >> \"$EXECD_ENVS\""
+        )
+        assert result.exit_code == 0, result.error
+        sandbox.commands.set_env("E2E_SETENV_MODE", "build")
+        assert _read_env_var(sandbox, "E2E_SETENV_BASE") == "left"
+        assert _read_env_var(sandbox, "E2E_SETENV_MODE") == "build"
+
     @pytest.mark.timeout(240)
     @pytest.mark.parametrize("key,value", ROUND_TRIP_CASES)
     def test_set_env_values_round_trip_verbatim(self, key: str, value: str) -> None:

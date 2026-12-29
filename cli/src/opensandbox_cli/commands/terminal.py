@@ -194,25 +194,33 @@ def _posix_tty_io() -> tuple[ReadFn, WriteFn, SizeFn, int]:
     return stdin_read, stdout_write, get_size, stdin_fd
 
 
-def _consume_task_result(task: asyncio.Future) -> None:
-    """Retrieve a fire-and-forget task's outcome to suppress task warnings."""
-    if not task.cancelled():
-        task.exception()
+class _LocalDisconnect(Exception):
+    """The user requested an immediate disconnect at the start of a line."""
 
 
-async def _pump_stdin(
-    ws: WSDuplex, send_lock: asyncio.Lock, stdin_read: ReadFn
-) -> None:
-    """Forward local stdin to the PTY as binary frames until EOF or close."""
-    while True:
-        data = await stdin_read()
-        if not data:
-            return
-        try:
-            async with send_lock:
-                await ws.send(bytes([BIN_STDIN]) + data)
-        except websockets.ConnectionClosed:
-            return
+async def _read_stdin(stdin_read: ReadFn, pending: asyncio.Queue[bytes]) -> None:
+    """Parse escapes independently of WebSocket backpressure, even across reads."""
+    line_start = True
+    escaped = False
+    while data := await stdin_read():
+        output = bytearray()
+        for byte in data:
+            if escaped:
+                escaped = False
+                if byte == ord("."):
+                    # Disconnect immediately without sending this partial chunk.
+                    raise _LocalDisconnect
+                if byte != ord("~"):
+                    output.append(ord("~"))
+            elif line_start and byte == ord("~"):
+                escaped = True
+                continue
+            output.append(byte)
+            line_start = byte in b"\r\n"
+        if output:
+            pending.put_nowait(bytes(output))
+    if escaped:
+        pending.put_nowait(b"~")
 
 
 async def stream_pty(
@@ -229,6 +237,19 @@ async def stream_pty(
     loop = asyncio.get_running_loop()
     last_activity = loop.time()
     shared_send_lock = send_lock if send_lock is not None else asyncio.Lock()
+
+    # Bound queued chunks (often one keystroke each). Never block the
+    # escape parser on a full queue or silently drop pasted input.
+    pending: asyncio.Queue[bytes] = asyncio.Queue(maxsize=1024)
+
+    async def send_stdin() -> None:
+        try:
+            while True:
+                data = await pending.get()
+                async with shared_send_lock:
+                    await ws.send(bytes([BIN_STDIN]) + data)
+        except websockets.ConnectionClosed:
+            return
 
     async def send_heartbeats() -> None:
         # Transport pongs may come from a proxy rather than from execd.
@@ -292,23 +313,25 @@ async def stream_pty(
             # Abnormal close (e.g. execd START_FAILED): keep collected state.
             pass
 
-    stdin_task = asyncio.create_task(_pump_stdin(ws, shared_send_lock, stdin_read))
+    stdin_task = asyncio.create_task(_read_stdin(stdin_read, pending))
+    sender_task = asyncio.create_task(send_stdin())
     read_task = asyncio.create_task(read_ws())
     heartbeat_task = asyncio.create_task(send_heartbeats())
     watchdog_task = asyncio.create_task(check_liveness())
-    tasks = (stdin_task, read_task, heartbeat_task, watchdog_task)
+    tasks = (stdin_task, sender_task, read_task, heartbeat_task, watchdog_task)
     try:
-        # Local stdin EOF does not cut output or stop checking the connection.
-        await asyncio.wait(
-            (read_task, heartbeat_task, watchdog_task),
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not read_task.done():
-            if watchdog_task.done():
-                await watchdog_task
-            if heartbeat_task.done():
-                await heartbeat_task
-        await read_task
+        # EOF only ends input. Keep draining remote output until exit or timeout.
+        active = set(tasks)
+        while True:
+            done, active = await asyncio.wait(
+                active, return_when=asyncio.FIRST_COMPLETED
+            )
+            if read_task in done:
+                # Remote completion takes precedence over simultaneous input errors.
+                read_task.result()
+                break
+            for task in done:
+                task.result()
     finally:
         for task in tasks:
             task.cancel()
@@ -333,7 +356,7 @@ async def _connect_and_stream(
         if on_connected is not None:
             on_connected()
         # websockets forbids concurrent sends: stdin and resize frames share
-        # one lock; fire-and-forget resize tasks never surface task warnings.
+        # one lock.
         send_lock = asyncio.Lock()
 
         async def send_frame(frame: str) -> None:
@@ -350,17 +373,23 @@ async def _connect_and_stream(
                 return
             await send_frame(json.dumps({"type": "resize", "cols": cols, "rows": rows}))
 
-        await send_resize()
+        # Even the initial resize can stall. Coalesce subsequent resizes.
+        # Resizing is best effort: a failed resize can leave the old PTY size,
+        # but should not interrupt the shell. The reader handles socket closure.
+        resized = asyncio.Event()
+
+        async def resize_loop() -> None:
+            while True:
+                resized.clear()
+                await send_resize()
+                await resized.wait()
+
+        resize_task = asyncio.create_task(resize_loop())
         loop = asyncio.get_running_loop()
         has_winch = hasattr(signal, "SIGWINCH")
         if has_winch:
             try:
-                loop.add_signal_handler(
-                    signal.SIGWINCH,
-                    lambda: asyncio.ensure_future(send_resize()).add_done_callback(
-                        _consume_task_result
-                    ),
-                )
+                loop.add_signal_handler(signal.SIGWINCH, resized.set)
             except NotImplementedError:  # pragma: no cover - platform guard
                 has_winch = False
         try:
@@ -371,7 +400,13 @@ async def _connect_and_stream(
                 error_write=error_write,
                 send_lock=send_lock,
             )
+        except (_LocalDisconnect, asyncio.QueueFull):
+            # Do not wait for a close handshake on an unresponsive peer.
+            ws.transport.abort()
+            raise
         finally:
+            resize_task.cancel()
+            await asyncio.gather(resize_task, return_exceptions=True)
             if has_winch:
                 loop.remove_signal_handler(signal.SIGWINCH)
 
@@ -390,7 +425,8 @@ def _require_posix_tty() -> None:
     help="Open an interactive terminal into a sandbox via the execd PTY.",
     epilog=(
         "The shell runs inside the sandbox; exit it (or press Ctrl-D) to leave. "
-        "The remote exit code becomes this command's exit code."
+        "The remote exit code becomes this command's exit code. "
+        "At the start of a line, type ~. to disconnect locally or ~~ to send a literal ~."
     ),
 )
 @click.argument("sandbox_id")
@@ -452,6 +488,11 @@ def terminal(
                 )
             )
         teardown = exit_code is not None or bool(errors)
+    except _LocalDisconnect:
+        click.echo(f"Disconnected locally. PTY session kept: {session_id}", err=True)
+        return
+    except asyncio.QueueFull:
+        connection_error = "Terminal input buffer full."
     except _TerminalHeartbeatTimeout:
         connection_error = "Terminal connection timed out waiting for the sandbox."
     except websockets.InvalidStatus as exc:

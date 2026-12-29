@@ -315,6 +315,18 @@ func protectedHeaderRedirectPolicy(policy func(*http.Request, []*http.Request) e
 			// Match net/http's default policy when no custom policy was supplied.
 			return errors.New("stopped after 10 redirects")
 		}
+		if len(via) > 0 {
+			previous := via[len(via)-1]
+			// net/http changes every non-GET/HEAD method to GET on 301/302/303.
+			// Reject that downgrade: callers must not see a failed write as a
+			// successful redirected read. 307/308 preserve method and body.
+			if previous.Method != http.MethodGet && previous.Method != http.MethodHead && req.Method == http.MethodGet {
+				if req.Response != nil {
+					return fmt.Errorf("opensandbox: refusing %d redirect that would change %s to GET", req.Response.StatusCode, previous.Method)
+				}
+				return fmt.Errorf("opensandbox: refusing redirect that would change %s to GET", previous.Method)
+			}
+		}
 		if redirectOrigin(req.URL) != origin {
 			// net/http copies the initial request's headers on every hop. Check
 			// each destination, including later hops on the foreign origin.

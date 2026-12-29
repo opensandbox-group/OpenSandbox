@@ -180,4 +180,9 @@ export const zhCN: Messages = {
   'logViewer.filterLinesTitle': '仅显示匹配行',
   'logViewer.previousMatch': '上一个匹配项',
   'logViewer.nextMatch': '下一个匹配项',
+
+  'mirrorAccel.notConfigured':
+    '在 Web 构建时设置 VITE_MIRROR_PIP_URL 和/或 VITE_MIRROR_NPM_URL 后，侧边栏才会显示依赖包加速器入口。',
+  'mirrorAccel.description':
+    '可选的集群内依赖镜像地址，供沙箱内安装依赖使用；默认上游构建不启用，请按部署环境配置。',
 };
