@@ -185,6 +185,10 @@ func (r redirectRunner) setupTransparentHTTP(ctx context.Context, localPort int,
 	return nil
 }
 
+// RemoveTransparentHTTP removes transparent HTTP redirect rules. Production shutdown
+// intentionally retains rules (see internal/sidecar/shutdown.go) and crash recovery
+// uses scripts/cleanup.sh, so this function and removeTransparentHTTP currently have
+// only test/explicit callers.
 func RemoveTransparentHTTP(localPort int, mitmUID uint32, dports string) {
 	if runtime.GOOS != "linux" {
 		return
