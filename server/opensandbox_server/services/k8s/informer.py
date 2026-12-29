@@ -428,33 +428,37 @@ class WorkloadInformer:
         *,
         complete: bool = False,
     ) -> None:
-        """Refine pending external writes using a live API LIST result.
+        """Refine pending writes using a live API LIST result.
 
-        When ``complete`` is True (no label selector), pending external writes
-        for names absent from ``items`` are marked absent.
+        When ``complete`` is True (no label selector), pending writes for names
+        absent from ``items`` are marked absent.
         """
         with self._lock:
-            external_names = {
+            tracked_names = {
                 name
                 for name, tokens in self._pending_writes.items()
                 if any(
-                    isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence
+                    (
+                        isinstance(token, _PendingExternalWrite)
+                        or token in self._pending_immutable_uids.get(name, {})
+                    )
+                    and seq <= read_write_sequence
                     for token, seq in tokens.items()
                 )
             }
-            external_names.update(
+            tracked_names.update(
                 name for name, seq in self._anonymous_deletions.items() if seq <= read_write_sequence
             )
-            if not external_names:
+            if not tracked_names:
                 return
             items_by_name: Dict[str, Dict[str, Any]] = {}
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 item_name = (item.get("metadata") or {}).get("name")
-                if item_name in external_names:
+                if item_name in tracked_names:
                     items_by_name[item_name] = item
-            for name in external_names:
+            for name in tracked_names:
                 if name in items_by_name:
                     self._promote_external_writes_locked(
                         name, items_by_name[name], read_write_sequence
@@ -468,32 +472,61 @@ class WorkloadInformer:
         obj: Optional[Dict[str, Any]],
         read_write_sequence: int,
     ) -> None:
-        """Promote satisfied external writes to a concrete token. Caller must hold ``_lock``."""
+        """Promote satisfied external writes and record live absences. Caller must hold ``_lock``."""
         # An in-flight LIST can skip this version and start WATCH past it.
         # Keep the predicate so the newer snapshot can confirm the write.
         if obj is not None and not self._has_synced:
             return
         tokens = self._pending_writes.get(name, {})
+        immutable_rvs = self._pending_immutable_uids.get(name, {})
         eligible = [
             (token, seq) for token, seq in tokens.items()
             if isinstance(token, _PendingExternalWrite) and seq <= read_write_sequence
         ]
+        eligible_immutable_rvs = [
+            (token, seq) for token, seq in tokens.items()
+            if isinstance(token, str) and token in immutable_rvs and seq <= read_write_sequence
+        ]
         absence = self._anonymous_deletions.get(name, 0)
         covers_absence = 0 < absence <= read_write_sequence
-        if not eligible and not covers_absence:
+        if not eligible and not eligible_immutable_rvs and not covers_absence:
             return
         if obj is None:
             # An older in-flight read cannot undo this observation.
             self._write_sequence += 1
+            covered_uids: set[str] = set()
             for token, _ in eligible:
                 if token.expected_uid:
                     token.absent_at = self._write_sequence
+                    token.preserves_immutable = False
+                    covered_uids.add(token.expected_uid)
                 else:
                     del tokens[token]
                     covers_absence = True
+            last_deleted_uid = self._last_deleted_uid.get(name)
+            is_cached = name in self._cache
+            absent_uids: set[str] = set()
+            for rv, _ in eligible_immutable_rvs:
+                immutable_uid = immutable_rvs.pop(rv, None)
+                if (
+                    immutable_uid
+                    and immutable_uid not in covered_uids
+                    and (not self._has_synced or is_cached or immutable_uid != last_deleted_uid)
+                ):
+                    absent_uids.add(immutable_uid)
+            for immutable_uid in absent_uids:
+                tokens[
+                    _PendingExternalWrite(
+                        immutable_uid, None, absent_at=self._write_sequence
+                    )
+                ] = self._write_sequence
+            if not immutable_rvs:
+                self._pending_immutable_uids.pop(name, None)
             if covers_absence:
                 self._anonymous_deletions[name] = self._write_sequence
-            if not tokens:
+            if tokens:
+                self._pending_writes[name] = tokens
+            else:
                 self._pending_writes.pop(name, None)
                 self._pending_immutable_uids.pop(name, None)
             return
@@ -501,22 +534,35 @@ class WorkloadInformer:
         replacement = metadata.get("resourceVersion") if isinstance(metadata, dict) else None
         if not replacement:
             return
+        live_uid = (
+            _object_uid(obj)
+            if isinstance(metadata, dict) and not metadata.get("deletionTimestamp")
+            else None
+        )
         max_seq = self._anonymous_deletions.pop(name) if covers_absence else 0
         all_preserve_immutable = not covers_absence
         for token, seq in eligible:
             if token.absent_at > read_write_sequence or not token.matches(obj, live=True):
                 continue
-            all_preserve_immutable = all_preserve_immutable and token.preserves_immutable
+            all_preserve_immutable = (
+                all_preserve_immutable
+                and token.preserves_immutable
+                and bool(live_uid)
+                and token.expected_uid == live_uid
+            )
             del tokens[token]
             max_seq = max(max_seq, seq)
+        for rv, seq in eligible_immutable_rvs:
+            if immutable_rvs.get(rv) == live_uid:
+                continue
+            immutable_rvs.pop(rv, None)
+            all_preserve_immutable = False
+            max_seq = max(max_seq, seq)
+        if not immutable_rvs:
+            self._pending_immutable_uids.pop(name, None)
         if max_seq and replacement not in self._observed_resource_versions.get(name, ()):
             already_tracked = replacement in tokens
             tokens[replacement] = max(tokens.get(replacement, 0), max_seq)
-            live_uid = (
-                _object_uid(obj)
-                if isinstance(metadata, dict) and not metadata.get("deletionTimestamp")
-                else None
-            )
             existing_uid = self._pending_immutable_uids.get(name, {}).get(replacement)
             if (
                 all_preserve_immutable

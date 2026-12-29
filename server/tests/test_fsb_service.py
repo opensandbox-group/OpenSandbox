@@ -4331,12 +4331,17 @@ async def test_fsb_post_create_and_lifecycle_endpoint_resolves_on_event_loop_bef
     assert informer._full_resync()
     api = _annotation_api(fsb)
 
+    patch_seq = 0
+
     def patch_cr(**kw):
+        nonlocal patch_seq
+        patch_seq += 1
         patched = deepcopy(fake.crs[(kw["namespace"], kw["name"])])
         patched["metadata"].setdefault("annotations", {}).update(
             kw["body"]["metadata"]["annotations"]
         )
-        patched["metadata"]["resourceVersion"] = "2-idle"
+        patched["metadata"]["resourceVersion"] = f"2-idle-{patch_seq}"
+        fake.crs[(kw["namespace"], kw["name"])] = deepcopy(patched)
         return patched
 
     api.patch_namespaced_custom_object.side_effect = patch_cr
@@ -4400,6 +4405,40 @@ async def test_fsb_post_create_and_lifecycle_endpoint_resolves_on_event_loop_bef
         deleted = await session.delete(f"/v1/sandboxes/{sandbox_id}")
         assert deleted.status_code == 204
         assert fsb.get_cached_endpoint(sandbox_id, 44772) is None
+
+        # Verify linearizable 404 when only a concrete resourceVersion token is pending
+        # (e.g., after an idle-activity annotation patch) and the sandbox expires externally.
+        created2 = await session.post(
+            "/v1/sandboxes",
+            json={
+                **template_artifact,
+                "secureAccess": True,
+                "lifecycle": {"idlePolicy": {"idleTimeoutSeconds": 300, "onIdle": "pause"}},
+            },
+        )
+        assert created2.status_code == 202, created2.text
+        sandbox_id2 = created2.json()["id"]
+        ready_cr2 = deepcopy(fake.crs[("ns-1", sandbox_id2)])
+        informer._handle_event({"type": "ADDED", "object": ready_cr2})
+        assert informer.get_if_synced(sandbox_id2) is not None
+
+        patched_resp = await session.patch(
+            f"/v1/sandboxes/{sandbox_id2}/metadata", json={"env": "prod"}
+        )
+        assert patched_resp.status_code == 200, patched_resp.text
+        patched_cr2 = deepcopy(fake.crs[("ns-1", sandbox_id2)])
+        assert list(informer._pending_writes[sandbox_id2]) == [
+            patched_cr2["metadata"]["resourceVersion"]
+        ]
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}/endpoints/44772")).status_code == 200
+
+        # Sandbox expires externally while WATCH lags; live GET /v1/sandboxes/{id} sees 404,
+        # and subsequent endpoint lookup must also return 404 (even if delayed MODIFIED arrives).
+        fake.crs.pop(("ns-1", sandbox_id2))
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}")).status_code == 404
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}/endpoints/44772")).status_code == 404
+        informer._handle_event({"type": "MODIFIED", "object": patched_cr2})
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}/endpoints/44772")).status_code == 404
 
 
 def test_fsb_standalone_service_shares_k8s_client_and_warms_sandbox_informer(
