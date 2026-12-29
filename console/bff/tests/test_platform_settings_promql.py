@@ -67,3 +67,55 @@ def test_validate_promql_rejects_missing_pod_placeholder():
     bad = MEMORY.replace('pod=~"{{pod_regex}}"', 'pod="sandbox-0"')
     with pytest.raises(ValueError, match="pod_regex"):
         _validate_resource_recommendation_patch({"memoryPromql": bad}, MagicMock())
+
+
+def test_validate_grafana_patch_allows_empty_fields_when_disabled():
+    from app.config import Settings
+    from app.platform_settings import _validate_grafana_patch
+
+    settings = Settings(
+        tenants_toml_path="/tmp/tenants.toml",
+        bff_session_secret="x" * 32,
+        bff_admin_token="admin-token",
+        bff_grafana_enabled=False,
+        bff_grafana_url="",
+        bff_grafana_dashboard_uid="",
+    )
+    patch = _validate_grafana_patch(
+        {
+            "enabled": False,
+            "baseUrl": "",
+            "dashboardSlug": "",
+            "dashboardUid": "",
+            "datasourceUid": "",
+        },
+        settings,
+    )
+    assert patch["enabled"] is False
+    assert patch["baseUrl"] == ""
+    assert patch["dashboardUid"] == ""
+
+
+def test_validate_grafana_patch_requires_fields_when_enabled():
+    from app.config import Settings
+    from app.platform_settings import _validate_grafana_patch
+
+    settings = Settings(
+        tenants_toml_path="/tmp/tenants.toml",
+        bff_session_secret="x" * 32,
+        bff_admin_token="admin-token",
+        bff_grafana_enabled=False,
+        bff_grafana_url="",
+        bff_grafana_dashboard_uid="",
+        bff_prometheus_allow_internal=True,
+    )
+    with pytest.raises(ValueError, match="dashboardUid"):
+        _validate_grafana_patch(
+            {
+                "enabled": True,
+                "baseUrl": "http://10.0.0.10:3000",
+                "dashboardSlug": "opensandbox-pod-node",
+                "dashboardUid": "",
+            },
+            settings,
+        )
