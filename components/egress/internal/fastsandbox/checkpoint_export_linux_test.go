@@ -603,6 +603,17 @@ func TestCheckpointExportAbortReencryptsAfterFailedSeal(t *testing.T) {
 	kw.RefreshIfChanged()
 	s.resealLiveVaults()
 	require.Equal(t, []string{"k1"}, s.actionStatusResponse().VaultLocalKeyIds)
+
+	// Once the marker is gone, only the retained owner holds rotation back.
+	s.vaultFiles.newFile = func(path string) (vaultFileStore, error) {
+		f, err := open(path)
+		return unconfirmedSealRemoval{f}, err
+	}
+	checkpointAction(t, s, "VAULT_ABORT_EXPORT", "", c, 503)
+	require.NoFileExists(t, marker)
+	s.vaultFiles.newFile = open
+	s.resealLiveVaults()
+	require.Equal(t, []string{"k1"}, s.actionStatusResponse().VaultLocalKeyIds)
 	checkpointAction(t, s, "VAULT_ABORT_EXPORT", "", c, 200)
 	require.Eventually(t, func() bool {
 		ids := s.actionStatusResponse().VaultLocalKeyIds
