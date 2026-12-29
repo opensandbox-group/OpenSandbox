@@ -408,6 +408,8 @@ await sandbox.files.delete_files(["/tmp/hello.txt"])
 
 ### 5. Snapshots
 
+For parallel agent runs, use `forks = await sandbox.fork(count=3)` to restore three branches from one snapshot. Iterate over `forks` for each sandbox or its creation error, then call `await forks.destroy()` in a `finally` block to remove the branches and the snapshot. Manage the source sandbox separately. See [Fork a Workspace for Parallel Agents](../../../docs/sdks/python.md#fork-a-workspace-for-parallel-agents).
+
 Capture a sandbox's state and restore new sandboxes from it. Snapshots are administered through `SandboxManager`:
 
 ```python
@@ -437,19 +439,22 @@ restored = await Sandbox.create(
     connection_config=config,
 )
 
-# Only delete the snapshot after the restore has succeeded
+try:
+    print(restored.id)
+finally:
+    await restored.destroy()
+
+# Docker may keep the snapshot image in use until restored sandboxes exit.
 async with await SandboxManager.create(connection_config=config) as manager:
     await manager.delete_snapshot(snapshot.id)
 ```
 
 A `Sandbox` can also snapshot itself directly: `await sandbox.create_snapshot(name="checkpoint-1")`.
 
-Both forms take an optional `mode`: `"full"` (the default) also captures memory and process state, while `"rootfsOnly"` persists only the writable filesystem — restoring boots a fresh sandbox and re-runs the entrypoint, and requires the fast-sandbox backend (a deployment that cannot produce one fails the request instead of silently saving a full snapshot):
+The default `mode="full"` captures the filesystem on Docker and Kubernetes and also captures memory and processes on Fast Sandbox. Fast Sandbox additionally supports `mode="rootfsOnly"` to boot a fresh sandbox from the writable filesystem and re-run the entrypoint.
 
 ```python
-snapshot = await manager.create_snapshot(
-    sandbox_id, name="clean-baseline", mode="rootfsOnly"
-)
+snapshot = await sandbox.create_snapshot(name="clean-baseline", mode="rootfsOnly")
 ```
 
 ### 6. Isolated Sessions

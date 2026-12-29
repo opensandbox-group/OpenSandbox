@@ -118,8 +118,13 @@ from opensandbox.pool import (
     SandboxPoolManagerAsync,
     SandboxPoolManagerSync,
 )
-from opensandbox.sandbox import Sandbox
-from opensandbox.sync import SandboxManagerSync, SandboxPoolSync, SandboxSync
+from opensandbox.sandbox import Sandbox, SandboxFork
+from opensandbox.sync import (
+    SandboxForkSync,
+    SandboxManagerSync,
+    SandboxPoolSync,
+    SandboxSync,
+)
 
 try:
     __version__ = _pkg_version("opensandbox")
@@ -129,8 +134,10 @@ except PackageNotFoundError:  # pragma: no cover
 
 __all__ = [
     "Sandbox",
+    "SandboxFork",
     "SandboxManager",
     "SandboxSync",
+    "SandboxForkSync",
     "SandboxManagerSync",
     "SandboxPoolSync",
     "SandboxPoolAsync",

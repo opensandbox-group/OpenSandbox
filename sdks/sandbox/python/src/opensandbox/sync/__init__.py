@@ -19,10 +19,11 @@ Synchronous OpenSandbox SDK entrypoints.
 
 from opensandbox.sync.manager import SandboxManagerSync
 from opensandbox.sync.pool import SandboxPoolSync
-from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.sync.sandbox import SandboxForkSync, SandboxSync
 
 __all__ = [
     "SandboxSync",
+    "SandboxForkSync",
     "SandboxManagerSync",
     "SandboxPoolSync",
 ]

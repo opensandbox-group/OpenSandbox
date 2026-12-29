@@ -19,7 +19,10 @@ Synchronous Sandbox client implementation.
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
@@ -30,6 +33,12 @@ from opensandbox.exceptions import (
     InvalidArgumentException,
     SandboxException,
     SandboxInternalException,
+)
+from opensandbox.internal.fork import (
+    ignore_not_found,
+    snapshot_budget,
+    snapshot_ready,
+    validate_fork,
 )
 from opensandbox.internal.lifecycle_metrics import report_sandbox_create_metric
 from opensandbox.internal.readiness import (
@@ -56,6 +65,7 @@ from opensandbox.models.sandboxes import (
     Volume,
 )
 from opensandbox.sync.adapters.factory import AdapterFactorySync
+from opensandbox.sync.manager import SandboxManagerSync
 from opensandbox.sync.services import (
     CommandsSync,
     CredentialVaultSync,
@@ -75,8 +85,8 @@ class SandboxSync:
     """
     Main synchronous entrypoint for the Open Sandbox SDK.
 
-    This class mirrors the async :class:`opensandbox.sandbox.Sandbox` API, but all
-    operations are **blocking** and executed in the current thread.
+    This class mirrors the async :class:`opensandbox.sandbox.Sandbox` API.
+    All operations are **blocking**. Fork restores run in worker threads.
 
     Key Features:
 
@@ -362,6 +372,71 @@ class SandboxSync:
         return self._sandbox_service.create_snapshot(
             self.id, CreateSnapshotRequest(name=name, mode=mode)
         )
+
+    def fork(
+        self,
+        count: int = 1,
+        *,
+        max_concurrency: int = 4,
+        timeout: timedelta | None = timedelta(minutes=10),
+        ready_timeout: timedelta = timedelta(minutes=2),
+        resource: dict[str, str] | None = None,
+        mode: Literal["full", "rootfsOnly"] | None = None,
+        network_policy: NetworkPolicy | None = None,
+        secure_access: bool = False,
+        extensions: dict[str, str] | None = None,
+    ) -> "SandboxForkSync":
+        """Fork a sandbox into independently managed branches (blocking).
+
+        See :meth:`Sandbox.fork` for snapshot semantics and per-branch errors.
+        Call ``destroy()`` on the returned batch when finished.
+        """
+        validate_fork(count, max_concurrency, ready_timeout, extensions)
+        config = self.connection_config
+        if config.owns_transport:
+            # Each branch must outlive the parent and its siblings' HTTP pools.
+            config = config.model_copy(update={"transport": None})
+        snapshot = self.create_snapshot(mode=mode)
+        snapshot_id = snapshot.id
+        created: list[SandboxSync] = []
+
+        def restore(_: int) -> SandboxSync | SandboxException:
+            try:
+                branch = SandboxSync.create(
+                    snapshot_id=snapshot_id,
+                    timeout=timeout,
+                    ready_timeout=ready_timeout,
+                    resource=resource,
+                    inherit_snapshot_resources=mode == "rootfsOnly",
+                    network_policy=network_policy,
+                    secure_access=secure_access,
+                    extensions=extensions,
+                    connection_config=config,
+                )
+            except SandboxException as error:
+                return error
+            created.append(branch)
+            return branch
+
+        try:
+            with snapshot_budget(snapshot_id, ready_timeout) as budget:
+                while not snapshot_ready(snapshot):
+                    time.sleep(min(budget.interval, budget.remaining()))
+                    snapshot = budget.run_sync(
+                        lambda: self._sandbox_service.get_snapshot(snapshot_id)
+                    )
+
+            with ThreadPoolExecutor(max_workers=min(count, max_concurrency)) as pool:
+                results = tuple(pool.map(restore, range(count)))
+            return SandboxForkSync(snapshot_id, results, config)
+        except BaseException:
+            try:
+                SandboxForkSync(snapshot_id, tuple(created), config).destroy()
+            except Exception:
+                logger.warning(
+                    "Failed to clean up fork of snapshot %s", snapshot_id, exc_info=True
+                )
+            raise
 
     def get_egress_policy(self) -> NetworkPolicy:
         """
@@ -1101,3 +1176,35 @@ class SandboxSync:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Sync context manager exit."""
         self.close()
+
+
+@dataclass(frozen=True)
+class SandboxForkSync:
+    """Ordered outcomes of one fork and the snapshot shared by its branches."""
+
+    snapshot_id: str
+    results: tuple[SandboxSync | SandboxException, ...]
+    _config: ConnectionConfigSync = field(repr=False)
+
+    def __iter__(self) -> Iterator[SandboxSync | SandboxException]:
+        return iter(self.results)
+
+    def destroy(self) -> None:
+        """Terminate all successful branches before deleting their shared snapshot."""
+        with SandboxManagerSync.create(connection_config=self._config) as manager:
+
+            def remove(branch: SandboxSync) -> None:
+                try:
+                    with ignore_not_found():
+                        manager.kill_sandbox(branch.id)
+                finally:
+                    branch.close()
+
+            # Attempt every branch even if one fails. A failed kill can be retried
+            # with this manager API after the branch's own clients are closed.
+            with ExitStack() as cleanup:
+                for branch in self.results:
+                    if isinstance(branch, SandboxSync):
+                        cleanup.callback(remove, branch)
+            with ignore_not_found():
+                manager.delete_snapshot(self.snapshot_id)
