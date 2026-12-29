@@ -173,7 +173,10 @@ func (s *Sandbox) templateBacked() bool {
 // through the lifecycle control plane (/sandboxes/{id}/networkpolicy) rather
 // than a sandbox-side egress sidecar on port 18080.
 func (s *Sandbox) usesControlPlaneEgress() bool {
-	return s.templateBacked() || strings.EqualFold(string(s.egressRouting), string(EgressRoutingControlPlane))
+	s.mu.Lock()
+	origin, egressRouting := s.origin, s.egressRouting
+	s.mu.Unlock()
+	return origin == SandboxOriginTemplate || strings.EqualFold(string(egressRouting), string(EgressRoutingControlPlane))
 }
 
 // CreateSandbox creates a new sandbox and waits for it to be ready.
