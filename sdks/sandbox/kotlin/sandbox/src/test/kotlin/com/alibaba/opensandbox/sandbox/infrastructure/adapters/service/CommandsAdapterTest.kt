@@ -815,6 +815,11 @@ data: {"type":"execution_complete","execution_time":100,"timestamp":167253120100
             "if [ -z \"\${EXECD_ENVS:-}\" ]; then printf '%s\\n' " +
                 "'EXECD_ENVS is not set; cannot persist environment variable MY_TOKEN' >&2; exit 1; fi\n" +
                 "mkdir -p \"\$(dirname \"\$EXECD_ENVS\")\"\n" +
+                "if [ -s \"\$EXECD_ENVS\" ]; then\n" +
+                "  if ! last=\$(tail -c 1 2>/dev/null < \"\$EXECD_ENVS\") || [ -n \"\$last\" ]; then\n" +
+                "    printf '\\n' >> \"\$EXECD_ENVS\" || exit 1\n" +
+                "  fi\n" +
+                "fi\n" +
                 "printf '%s\\n' 'MY_TOKEN='\\''value'\\''' >> \"\$EXECD_ENVS\""
         assertEquals(expected, body["command"]?.jsonPrimitive?.content)
     }
