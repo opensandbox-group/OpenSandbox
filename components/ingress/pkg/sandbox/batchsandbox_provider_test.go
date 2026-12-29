@@ -506,3 +506,71 @@ func TestProviderFactory(t *testing.T) {
 func ptr(i int32) *int32 {
 	return &i
 }
+
+func TestBatchSandboxProvider_StatelessSecureAccess(t *testing.T) {
+	stateless := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "stateless-sb",
+			Namespace: "tenant-a",
+			UID:       "550e8400-e29b-41d4-a716-446655440000",
+			Annotations: map[string]string{
+				utils.AnnotationEndpoints: `["10.0.0.10"]`,
+				AnnotationSecureAccess:    "v1:a",
+				AnnotationAccessToken:     "legacy-ignored",
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{Replicas: 1, Ready: 1},
+	}
+	malformed := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "malformed-sb",
+			Namespace: "tenant-a",
+			UID:       "uid-malformed",
+			Annotations: map[string]string{
+				utils.AnnotationEndpoints: `["10.0.0.11"]`,
+				AnnotationSecureAccess:    "bad-value",
+				AnnotationAccessToken:     "legacy-should-not-bypass",
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{Replicas: 1, Ready: 1},
+	}
+	missingUID := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "no-uid-sb",
+			Namespace: "tenant-a",
+			Annotations: map[string]string{
+				utils.AnnotationEndpoints: `["10.0.0.12"]`,
+				AnnotationSecureAccess:    "v1:a",
+			},
+		},
+		Status: sandboxv1alpha1.BatchSandboxStatus{Replicas: 1, Ready: 1},
+	}
+
+	fakeClient := fakeclientset.NewSimpleClientset()
+	provider, err := newBatchSandboxProviderWithClient(fakeClient, 30*time.Second)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, provider.Start(ctx))
+	for _, item := range []*sandboxv1alpha1.BatchSandbox{stateless, malformed, missingUID} {
+		require.NoError(t, provider.informer.GetStore().Add(item))
+	}
+
+	info, err := provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "stateless-sb", Port: 8080})
+	require.NoError(t, err)
+	require.Equal(t, "10.0.0.10", info.Endpoint)
+	require.True(t, info.SecureAccessRequired)
+	require.True(t, info.AccessVerificationRequired())
+	require.Equal(t, "a", info.SecureAccessKeyID)
+	require.Equal(t, "", info.SecureAccessToken, "stateless annotation must take precedence over legacy token")
+	require.Equal(t, "tenant-a", info.SandboxNamespace)
+	require.Equal(t, "stateless-sb", info.SandboxName)
+	require.Equal(t, "550e8400-e29b-41d4-a716-446655440000", info.SandboxUID)
+
+	_, err = provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "malformed-sb", Port: 8080})
+	require.ErrorIs(t, err, ErrResolutionUnavailable)
+
+	_, err = provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "no-uid-sb", Port: 8080})
+	require.ErrorIs(t, err, ErrResolutionUnavailable)
+}

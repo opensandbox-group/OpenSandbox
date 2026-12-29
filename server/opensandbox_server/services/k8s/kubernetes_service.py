@@ -21,7 +21,7 @@ import time
 from contextvars import copy_context
 from datetime import datetime, timezone
 from functools import partial
-from typing import Optional, Dict, Any, Callable, ParamSpec, TypeVar
+from typing import Any, Callable, Dict, Literal, Optional, ParamSpec, TypeVar, overload
 
 import anyio
 from fastapi import HTTPException, status
@@ -58,7 +58,10 @@ from opensandbox_server.services.constants import (
 )
 from opensandbox_server.services.egress_signing import parse_recorded_jwk
 from opensandbox_server.services.jwks import JWKSBackendError
-from opensandbox_server.services.endpoint_auth import generate_egress_token, generate_secure_access_token
+from opensandbox_server.services.endpoint_auth import (
+    generate_egress_token,
+    generate_execd_access_token,
+)
 from opensandbox_server.services.execd_auth import ExecdTokenManager
 from opensandbox_server.services.extension_service import ExtensionService
 from opensandbox_server.services.helpers import (
@@ -508,14 +511,40 @@ class KubernetesSandboxService(
             return found
         return self.namespace
 
+    @overload
     async def _wait_for_sandbox_ready(
         self,
         sandbox_id: str,
-        timeout_seconds: int = 60,
+        timeout_seconds: float = 60,
         poll_interval_seconds: float = 1.0,
         pool_acquisition_timeout_seconds: float | None = None,
         workload_created: bool = False,
-    ) -> Dict[str, Any]:
+        *,
+        include_status: Literal[False] = False,
+    ) -> Dict[str, Any]: ...
+
+    @overload
+    async def _wait_for_sandbox_ready(
+        self,
+        sandbox_id: str,
+        timeout_seconds: float = 60,
+        poll_interval_seconds: float = 1.0,
+        pool_acquisition_timeout_seconds: float | None = None,
+        workload_created: bool = False,
+        *,
+        include_status: Literal[True],
+    ) -> tuple[Dict[str, Any], Dict[str, Any]]: ...
+
+    async def _wait_for_sandbox_ready(
+        self,
+        sandbox_id: str,
+        timeout_seconds: float = 60,
+        poll_interval_seconds: float = 1.0,
+        pool_acquisition_timeout_seconds: float | None = None,
+        workload_created: bool = False,
+        *,
+        include_status: bool = False,
+    ) -> Dict[str, Any] | tuple[Dict[str, Any], Dict[str, Any]]:
         """
         Wait until the workload reports Running (or pool-Allocated), raising
         early on terminal failure states.
@@ -621,7 +650,11 @@ class KubernetesSandboxService(
                 try:
                     workload = pending_workload
                     pending_workload = None
-                    if workload is None:
+                    # A delete can complete before the ready event arrives or
+                    # while it is queued. Check cache visibility at consumption.
+                    if workload is None or not self.workload_provider.is_current_workload_event(
+                        self._resolve_namespace(), workload
+                    ):
                         reading_workload = True
                         try:
                             workload = await asyncio.to_thread(
@@ -694,6 +727,8 @@ class KubernetesSandboxService(
                         last_message = current_message
 
                     if current_state in ("Running", "Allocated"):
+                        if include_status:
+                            return workload, status_info
                         return workload
                     if _is_unschedulable_status(status_info):
                         raise HTTPException(
@@ -897,25 +932,28 @@ class KubernetesSandboxService(
             },
         )
 
-    def _ensure_secure_access_support(self, request: CreateSandboxRequest) -> None:
-        """Validate that secure access can be enforced for the configured exposure mode."""
+    def _ensure_secure_access_support(self, request: CreateSandboxRequest) -> Optional[str]:
+        """Validate that secure access can be enforced and return the active signing key ID."""
         if not request.secure_access:
-            return
+            return None
         if (
             self.ingress_config
             and self.ingress_config.mode == INGRESS_MODE_GATEWAY
             and getattr(self.workload_provider, "ingress_enabled", True)
+            and self.ingress_config.secure_access is not None
         ):
-            return
+            return self.ingress_config.secure_access.active_key
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail={
                 "code": SandboxErrorCodes.INVALID_PARAMETER,
                 "message": (
                     "secureAccess is currently supported only for Kubernetes sandboxes exposed "
-                    "through ingress.mode='gateway' with workload ingress routing enabled. "
-                    "Configure ingress gateway mode (and agent_sandbox.ingress_enabled=true when using "
-                    "agent-sandbox) or disable secureAccess."
+                    "through ingress.mode='gateway' with workload ingress routing enabled and "
+                    "[ingress.secure_access] signing keys configured. "
+                    "Configure ingress gateway mode with [ingress.secure_access] keys "
+                    "(and agent_sandbox.ingress_enabled=true when using agent-sandbox) "
+                    "or disable secureAccess."
                 ),
             },
         )
@@ -1299,7 +1337,7 @@ class KubernetesSandboxService(
             request.timeout,
             self.app_config.server.max_sandbox_timeout_seconds,
         )
-        self._ensure_secure_access_support(request)
+        secure_access_key_id = self._ensure_secure_access_support(request)
         self._ensure_image_auth_support(request)
         self._ensure_idle_policy_support(request)
         self._ensure_execd_auth_env_allowed(request)
@@ -1361,7 +1399,8 @@ class KubernetesSandboxService(
                 sandbox_id=sandbox_id,
                 created_at=created_at,
                 egress_token_factory=generate_egress_token,
-                secure_access_token_factory=generate_secure_access_token,
+                secure_access_key_id=secure_access_key_id,
+                execd_token_factory=generate_execd_access_token,
                 sandbox_namespace=resolved_ns,
                 tenant_name=tenant.name if tenant is not None else None,
             )
@@ -1433,18 +1472,25 @@ class KubernetesSandboxService(
 
                 kubernetes_config = self.app_config.kubernetes
                 assert kubernetes_config is not None
-                workload = await self._wait_for_sandbox_ready(
+                ready_result = await self._wait_for_sandbox_ready(
                     sandbox_id=sandbox_id,
                     timeout_seconds=kubernetes_config.sandbox_create_timeout_seconds,
                     poll_interval_seconds=kubernetes_config.sandbox_create_poll_interval_seconds,
                     pool_acquisition_timeout_seconds=kubernetes_config.pool_acquisition_timeout_seconds,
                     workload_created=True,
+                    include_status=True,
                 )
 
-                raw_status = await asyncio.to_thread(
-                    self.workload_provider.get_status, workload
-                )
-                status_info = _normalize_create_status(raw_status)
+                if isinstance(ready_result, tuple):
+                    # The final poll only returns Running/Allocated, so skip a duplicate lookup.
+                    workload, status_info = ready_result
+                else:
+                    # Overrides and mocks may still return just the workload.
+                    workload = ready_result
+                    raw_status = await asyncio.to_thread(
+                        self.workload_provider.get_status, workload
+                    )
+                    status_info = _normalize_create_status(raw_status)
                 effective_platform = _extract_platform_from_workload(workload)
                 if isinstance(workload, dict):
                     annotations = workload.get("metadata", {}).get("annotations") or {}
@@ -2151,7 +2197,8 @@ class KubernetesSandboxService(
                     },
                 )
             if expires is None:
-                _attach_secure_access_headers(endpoint, workload)
+                secure_cfg = self.ingress_config.secure_access if self.ingress_config else None
+                _attach_secure_access_headers(endpoint, workload, secure_cfg)
             _attach_egress_auth_headers(endpoint, workload, port)
             _attach_execd_auth_headers(endpoint, workload, port, self._execd_token_manager)
             return endpoint

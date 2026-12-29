@@ -187,6 +187,11 @@ func (c *IsolatedSessionController) DownloadFile() {
 			fmt.Sprintf("path is a directory: %s", filePath))
 		return
 	}
+	if !fileInfo.Mode().IsRegular() {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a regular file: %s", filePath))
+		return
+	}
 
 	if hasLineParams {
 		c.serveIsolatedLineRange(f, rawOffset, rawLimit)

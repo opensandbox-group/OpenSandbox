@@ -70,8 +70,8 @@ BUILTIN_SKILLS: dict[str, SkillSpec] = {
         package_file="opensandbox-command-execution.md",
         title="OpenSandbox Command Execution",
         summary=(
-            "Run foreground and background commands, inspect status/logs, and "
-            "use persistent sessions inside a sandbox."
+            "Run commands, wait for background jobs, inspect status and logs, "
+            "and use persistent sessions inside a sandbox."
         ),
         trigger_hint=(
             "Use when the user wants to execute commands in a sandbox, collect "

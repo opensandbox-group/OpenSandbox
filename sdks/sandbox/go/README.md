@@ -560,6 +560,7 @@ Created with `NewExecdClient(baseURL, accessToken string, opts ...Option)`.
 | Method | Description |
 |--------|-------------|
 | `Ping(ctx)` | Check server health |
+| `GetLifecycleStatus(ctx)` | Read the current execd startup state and lifecycle hook results |
 
 **Code Execution:**
 | Method | Description |
@@ -645,6 +646,7 @@ Convenience methods on `*Sandbox` (the object `CreateSandbox` returns) — they 
 | `WaitUntilReady(ctx, opts)` | Poll until ready (execd `/ping` by default; custom `ReadyOptions.HealthCheck` replaces it) |
 | `IsHealthy(ctx)` | One-shot health check |
 | `Ping(ctx)` | Ping execd |
+| `GetLifecycleStatus(ctx)` | Check startup progress and the latest preStart and periodic hook results |
 | `GetEndpoint(ctx, port)` | Get a public endpoint for a sandbox port |
 | `GetSignedEndpoint(ctx, port, expires)` | Get a signed endpoint URL with OSEP-0011 route token |
 | `Pause(ctx)` | Pause this sandbox |
@@ -685,7 +687,7 @@ Return a non-nil error from the handler to stop processing the stream early.
 
 ## Client Options
 
-Cross-origin redirects strip protected OpenSandbox headers, including for file transfers and SSE. See [redirect behavior](../../../docs/sdks/go.md#redirects-and-tls-hardening) for details and custom HTTP client behavior.
+Cross-origin redirects strip protected OpenSandbox headers, including for file transfers and SSE. Redirects that would downgrade a write to GET are rejected. See [redirect behavior](../../../docs/sdks/go.md#redirects-and-tls-hardening) for details and custom HTTP client behavior.
 
 All client constructors accept optional `Option` functions:
 

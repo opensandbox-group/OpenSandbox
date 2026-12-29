@@ -55,6 +55,16 @@ func (e *ExecdClient) Ping(ctx context.Context) error {
 	return e.client.withTimeoutCap(healthPingTimeout).doRequest(ctx, http.MethodGet, "/ping", nil, nil)
 }
 
+// GetLifecycleStatus returns the current execd startup state and hook results.
+// Older execd versions return an [APIError] with status 404.
+func (e *ExecdClient) GetLifecycleStatus(ctx context.Context) (*LifecycleStatus, error) {
+	var result LifecycleStatus
+	if err := e.client.doRequest(ctx, http.MethodGet, "/v1/lifecycle/status", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // ListContexts returns all active code execution contexts for the given language.
 func (e *ExecdClient) ListContexts(ctx context.Context, language string) ([]CodeContext, error) {
 	var result []CodeContext

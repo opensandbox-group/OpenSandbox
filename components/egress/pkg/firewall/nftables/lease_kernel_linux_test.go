@@ -89,6 +89,45 @@ func TestNftDynamicNetlinkLeases(t *testing.T) {
 	ips[0].TTL, ips[1].TTL = 210*time.Second, 240*time.Second
 	require.NoError(t, m.applyDomainRefresh(ctx, domain, m.domains[domain], ips))
 	checkExpiry()
+
+	// Verify connection refresh and scoped endpoint sets also run over direct
+	// netlink with no nft binary on PATH.
+	require.NoError(t, m.tracker.refreshActiveConnections(ctx, []tcpConnection{
+		{remote: ips[0].Addr, state: "ESTABLISHED"},
+		{remote: ips[1].Addr, state: "ESTABLISHED"},
+	}, m))
+	for _, ip := range ips {
+		expires := readKernelSetLeaseExpiry(t, ctx, nft, resolvedIPSet(ip.Addr))[ip.Addr.String()]
+		require.Greater(t, expires, dynSetTimeoutS-15, "%s connection refresh expiry", ip.Addr)
+		require.LessOrEqual(t, expires, dynSetTimeoutS, "%s connection refresh expiry", ip.Addr)
+	}
+
+	scoped := NewManagerWithOptions(Options{
+		UpstreamProxy:  &UpstreamProxyEndpoint{Port: 3128, UID: 10042},
+		Telemetry:      &UpstreamProxyEndpoint{Port: 4318, Mark: 0x8},
+		BlockedWebhook: &UpstreamProxyEndpoint{Port: 8443, Mark: 0x10},
+	})
+	scoped.run = func(ctx context.Context, script string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, nft, "-f", "-")
+		cmd.Stdin = strings.NewReader(script)
+		return runNftCommand(ctx, cmd)
+	}
+	require.NoError(t, scoped.ApplyStatic(ctx, p))
+	scoped.run = defaultRunner
+
+	proxyIPs := []ResolvedIP{
+		{Addr: netip.MustParseAddr("10.9.8.7"), TTL: 90 * time.Second},
+		{Addr: netip.MustParseAddr("fd00::1"), TTL: 90 * time.Second},
+	}
+	telemetryIPs := []ResolvedIP{{Addr: netip.MustParseAddr("10.8.7.6"), TTL: 90 * time.Second}}
+	webhookIPs := []ResolvedIP{{Addr: netip.MustParseAddr("10.7.6.5"), TTL: 90 * time.Second}}
+	require.NoError(t, scoped.AddUpstreamProxyIPs(ctx, proxyIPs))
+	require.NoError(t, scoped.AddTelemetryIPs(ctx, telemetryIPs))
+	require.NoError(t, scoped.AddBlockedWebhookIPs(ctx, webhookIPs))
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, upstreamProxyV4Set), "10.9.8.7")
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, upstreamProxyV6Set), "fd00::1")
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, telemetryV4Set), "10.8.7.6")
+	require.Contains(t, readKernelSetLeaseExpiry(t, ctx, nft, blockedWebhookV4Set), "10.7.6.5")
 }
 
 func TestNftDomainAnswerDoesNotShortenSharedLease(t *testing.T) {
