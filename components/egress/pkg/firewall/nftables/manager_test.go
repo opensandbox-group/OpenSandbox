@@ -110,9 +110,8 @@ func TestApplyStatic_AllowsRedirectedDNSBeforeAlwaysDeny(t *testing.T) {
 	denyLoopback, err := policy.ParseValidatedEgressRule(policy.ActionDeny, "127.0.0.0/8")
 	require.NoError(t, err)
 	merged := policy.MergeAlwaysOverlay(p, []policy.EgressRule{denyLoopback}, nil)
-	policyWithDNS := merged.WithExtraAllowIPs([]netip.Addr{netip.MustParseAddr("127.0.0.1")})
 
-	require.NoError(t, m.ApplyStatic(context.Background(), policyWithDNS))
+	require.NoError(t, m.ApplyStatic(context.Background(), merged))
 
 	denyRule := "add rule inet opensandbox egress ip daddr @deny_v4 drop"
 	denyRuleIndex := strings.Index(rendered, denyRule)
@@ -125,6 +124,58 @@ func TestApplyStatic_AllowsRedirectedDNSBeforeAlwaysDeny(t *testing.T) {
 		dnsRuleIndex := strings.Index(rendered, dnsRule)
 		require.NotEqual(t, -1, dnsRuleIndex, "expected rendered ruleset to contain %q", dnsRule)
 		require.Less(t, dnsRuleIndex, denyRuleIndex, "expected %q before %q", dnsRule, denyRule)
+	}
+}
+
+func TestApplyStatic_ResolverAllowedOnDNSPortOnly(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	})
+	resolvers := []netip.AddrPort{
+		netip.MustParseAddrPort("192.0.2.53:53"),
+		netip.MustParseAddrPort("[2001:db8::1]:5353"),
+	}
+	p, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[]}`)
+	require.NoError(t, err)
+	require.NoError(t, m.ApplyStatic(context.Background(), p.WithResolverAllow(resolvers)))
+
+	require.NotContains(t, rendered, "add element inet opensandbox allow_v4", "a resolver must not be allowed on every port")
+	require.NotContains(t, rendered, "add element inet opensandbox allow_v6", "a resolver must not be allowed on every port")
+	deny := strings.Index(rendered, "add rule inet opensandbox egress ip daddr @deny_v4 drop")
+	require.NotEqual(t, -1, deny)
+	for _, rule := range []string{
+		"add rule inet opensandbox egress ip daddr 192.0.2.53 tcp dport { 53 } accept\n",
+		"add rule inet opensandbox egress ip daddr 192.0.2.53 udp dport { 53 } accept\n",
+		"add rule inet opensandbox egress ip6 daddr 2001:db8::1 tcp dport { 5353 } accept\n",
+		"add rule inet opensandbox egress ip6 daddr 2001:db8::1 udp dport { 5353 } accept\n",
+	} {
+		require.Greater(t, strings.Index(rendered, rule), deny, "expected %q after the denies", rule)
+	}
+	require.Equal(t, 2, strings.Count(rendered, "192.0.2.53"), "no other rule may name the resolver")
+}
+
+func TestApplyStatic_KeepsResolverFlowsAcrossTeardown(t *testing.T) {
+	var rendered string
+	m := NewManagerWithRunner(func(_ context.Context, script string) ([]byte, error) {
+		rendered = script
+		return nil, nil
+	})
+	resolvers := []netip.AddrPort{netip.MustParseAddrPort("10.0.0.2:53")}
+	open, err := policy.ParsePolicy(`{"defaultAction":"allow","egress":[]}`)
+	require.NoError(t, err)
+	closed, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[]}`)
+	require.NoError(t, err)
+	_, err = m.ApplyStaticComputingEstablishedDrops(context.Background(), open.WithResolverAllow(resolvers), closed.WithResolverAllow(resolvers))
+	require.NoError(t, err)
+
+	teardown := strings.Index(rendered, "add rule inet opensandbox egress ct direction original ct state established,related drop")
+	require.NotEqual(t, -1, teardown, "expected the default-allow to deny change to tear down flows")
+	for _, proto := range []string{"tcp", "udp"} {
+		keep := strings.Index(rendered, "add rule inet opensandbox egress ip daddr 10.0.0.2 "+proto+" dport { 53 } ct state established,related accept\n")
+		require.NotEqual(t, -1, keep, "expected DNS over %s to survive", proto)
+		require.Less(t, keep, teardown)
 	}
 }
 

@@ -16,37 +16,29 @@ package shared
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/dnsproxy"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
-// AllowIPsForNft builds the extra allow-IP list for dns+nft: 127.0.0.1 (local DNS listen after REDIRECT),
-// then up to ResolvNameserverCap non-loopback / non-0.0.0.0 nameservers from resolvPath.
-func AllowIPsForNft(resolvPath string) []netip.Addr {
-	raw, _ := dnsproxy.ResolvNameserverIPs(resolvPath)
-	maxNsCount := constants.ResolvNameserverCap
+const dnsPort = 53
 
-	var validated []netip.Addr
+// nameserverResolvers lists up to ResolvNameserverCap non-loopback / non-0.0.0.0 nameservers from resolvPath.
+// Loopback needs no entry: the ruleset always accepts it, which covers the local DNS listen after REDIRECT.
+func nameserverResolvers(resolvPath string) []netip.AddrPort {
+	raw, _ := dnsproxy.ResolvNameserverIPs(resolvPath)
+
+	var out []netip.AddrPort
 	for _, ip := range raw {
-		if len(validated) >= maxNsCount {
+		if len(out) >= constants.ResolvNameserverCap {
 			break
 		}
 		if !isValidNameserverIP(ip) {
 			continue
 		}
-		validated = append(validated, ip)
-	}
-
-	out := make([]netip.Addr, 0, 1+len(validated)) // 127.0.0.1 first: redirect target must be allowed
-	out = append(out, netip.MustParseAddr("127.0.0.1"))
-	out = append(out, validated...)
-
-	if len(out) > 1 {
-		log.Infof("[dns] whitelisting proxy listen + %d nameserver(s) for nft: %v", len(validated), formatIPs(out))
-	} else {
-		log.Infof("[dns] whitelisting proxy listen (127.0.0.1); no valid nameserver IPs from %s", resolvPath)
+		out = append(out, netip.AddrPortFrom(ip, dnsPort))
 	}
 	return out
 }
@@ -61,41 +53,27 @@ func isValidNameserverIP(ip netip.Addr) bool {
 	return true
 }
 
-func formatIPs(ips []netip.Addr) []string {
-	out := make([]string, len(ips))
-	for i, ip := range ips {
-		out[i] = ip.String()
-	}
-	return out
-}
-
-func ContainsAddr(addrs []netip.Addr, a netip.Addr) bool {
-	for _, x := range addrs {
-		if x == a {
-			return true
-		}
-	}
-	return false
-}
-
-func AllowIPs() []netip.Addr {
+// AllowResolvers builds the DNS resolver endpoints that dns+nft keeps reachable under a default-deny policy.
+// Only the DNS port of each address is included.
+func AllowResolvers() []netip.AddrPort {
 	resolvPath := PreferSnapshotFile(constants.ForwardSnapshotResolvPath, "/etc/resolv.conf")
 	upstreams, err := dnsproxy.DiscoverUpstreamsFrom(resolvPath)
 	if err != nil {
 		log.Fatalf("failed to resolve DNS upstreams: %v", err)
 	}
-	allowIPs := AllowIPsForNft(resolvPath)
-	for _, addr := range dnsproxy.AllowIPsFromUpstreamAddrs(upstreams) {
-		if !ContainsAddr(allowIPs, addr) {
-			allowIPs = append(allowIPs, addr)
+	resolvers := nameserverResolvers(resolvPath)
+	for _, resolver := range dnsproxy.ResolversFromUpstreamAddrs(upstreams) {
+		if !slices.Contains(resolvers, resolver) {
+			resolvers = append(resolvers, resolver)
 		}
 	}
 
 	// Exempt destinations: proxy dials them without SO_MARK; they must still be allowed by nft.
 	for _, addr := range dnsproxy.ParseNameserverExemptList() {
-		if !ContainsAddr(allowIPs, addr) {
-			allowIPs = append(allowIPs, addr)
+		if resolver := netip.AddrPortFrom(addr, dnsPort); !slices.Contains(resolvers, resolver) {
+			resolvers = append(resolvers, resolver)
 		}
 	}
-	return allowIPs
+	log.Infof("[dns] allowing %d resolver endpoint(s) in nft: %v", len(resolvers), resolvers)
+	return resolvers
 }

@@ -70,7 +70,7 @@ type nftApplier interface {
 	RemoveEnforcement(context.Context) error
 }
 
-// startPolicyServer: runtime POST/GET /policy, GET /healthz. nameserverIPs are merged into every nft
+// startPolicyServer: runtime POST/GET /policy, GET /healthz. resolvers are merged into every nft
 // static apply so the pod’s resolv / private DNS still works alongside user egress rules.
 func startPolicyServer(
 	proxy policyUpdater,
@@ -78,14 +78,14 @@ func startPolicyServer(
 	enforcementMode string,
 	addr string,
 	token string,
-	nameserverIPs []netip.Addr,
+	resolvers []netip.AddrPort,
 	policyFile string,
 	alwaysDeny, alwaysAllow []policy.EgressRule,
 	mitmGate *mitmproxy.HealthGate,
 	quarantineOwners ...*revisionQuarantine,
 ) (*http.Server, *policyServer, error) {
 	return startPolicyServerWithLoader(
-		proxy, nft, enforcementMode, addr, token, nameserverIPs, policyFile,
+		proxy, nft, enforcementMode, addr, token, resolvers, policyFile,
 		alwaysDeny, alwaysAllow, policy.NewAlwaysRuleLoader(time.Minute), mitmGate, quarantineOwners...,
 	)
 }
@@ -96,7 +96,7 @@ func startPolicyServerWithLoader(
 	enforcementMode string,
 	addr string,
 	token string,
-	nameserverIPs []netip.Addr,
+	resolvers []netip.AddrPort,
 	policyFile string,
 	alwaysDeny, alwaysAllow []policy.EgressRule,
 	alwaysLoader alwaysRulesLoader,
@@ -131,7 +131,7 @@ func startPolicyServerWithLoader(
 		nft:               nft,
 		token:             token,
 		enforcementMode:   enforcementMode,
-		nameserverIPs:     nameserverIPs,
+		resolvers:         resolvers,
 		policyFile:        strings.TrimSpace(policyFile),
 		maxEgressRules:    maxEgressRules,
 		alwaysLoader:      alwaysLoader,
@@ -244,7 +244,7 @@ type policyServer struct {
 	server            *http.Server
 	token             string
 	enforcementMode   string
-	nameserverIPs     []netip.Addr
+	resolvers         []netip.AddrPort
 	policyFile        string     // optional persistence; experimental owner uses atomicPolicyFile
 	maxEgressRules    int        // 0 = unlimited; cap len(Egress) for POST/PATCH
 	mu                sync.Mutex // serializes /policy updates with effective-policy reads and Vault writes
@@ -1088,11 +1088,11 @@ func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, 
 	if s.nft != nil {
 		nftCtx, nftCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer nftCancel()
-		effective := merged.WithExtraAllowIPs(s.nameserverIPs)
+		effective := merged.WithResolverAllow(s.resolvers)
 		var err error
 		if dropEstablished {
 			oldUser := s.proxy.CurrentPolicy()
-			oldEffective := policy.MergeAlwaysOverlay(oldUser, alwaysDeny, alwaysAllow).WithExtraAllowIPs(s.nameserverIPs)
+			oldEffective := policy.MergeAlwaysOverlay(oldUser, alwaysDeny, alwaysAllow).WithResolverAllow(s.resolvers)
 			var matched int
 			matched, err = s.nft.ApplyStaticComputingEstablishedDrops(nftCtx, oldEffective, effective)
 			dropped = &matched
@@ -1212,7 +1212,7 @@ func (s *policyServer) reloadAlwaysRules() (bool, error) {
 		merged := policy.MergeAlwaysOverlay(current, deny, stagedAllow)
 		nftCtx, nftCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer nftCancel()
-		if err := s.nft.ApplyStatic(nftCtx, merged.WithExtraAllowIPs(s.nameserverIPs)); err != nil {
+		if err := s.nft.ApplyStatic(nftCtx, merged.WithResolverAllow(s.resolvers)); err != nil {
 			log.Warnf("policy API: apply reloaded always rules to nftables failed: %v", err)
 			return err
 		}
