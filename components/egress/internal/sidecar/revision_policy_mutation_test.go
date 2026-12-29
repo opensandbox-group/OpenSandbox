@@ -147,7 +147,7 @@ func TestRevisionPolicyRejectsBoundDenyBeforeEffects(t *testing.T) {
 			file := &faultPolicyStore{state: policy.FileCommitted}
 			s.policyFile, s.atomicPolicyFile = "injected-policy.json", file
 			old := s.revisionRecovery.current
-			s.nameserverIPs = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+			s.resolvers = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}
 			method, body := http.MethodPost, `{"defaultAction":"deny"}`
 			switch kind {
 			case "patch":
