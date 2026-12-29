@@ -37,13 +37,28 @@ def stub_workload_informer(monkeypatch):
         def list_if_synced(self):
             return None
 
+        @property
+        def write_sequence(self):
+            return 0
+
         def invalidate(self):
             return None
 
-        def track_write(self, response):
+        def track_write(self, response, *, start_sequence=None):
             return None
 
         def track_delete(self, name, response):
+            return None
+
+        def track_external_write(
+            self, name, *, expected_uid=None, confirm=None, pre_delete_resource_version=None
+        ):
+            return None
+
+        def observe_live_get(self, name, obj, read_write_sequence):
+            return None
+
+        def observe_live_list(self, items, read_write_sequence, *, complete=False):
             return None
 
     monkeypatch.setattr(

@@ -129,6 +129,7 @@ func (s *policyServer) requireRevisionRecoveryLocked(reason revisionRecoveryReas
 	s.invalidateRevisionBootstrapLocked()
 	// Publish the sticky health restriction independently of optional MITM readiness.
 	s.revisionRecoveryRequired.Store(true)
+	s.clearResolveAdmission()
 	s.mitmGate.SetReady(false)
 	// Health and ticket restrictions precede waiting for an admitted nft writer.
 	// Keep the one-way lock order s.mu -> Manager.mu; Quiesce never calls back.
@@ -233,5 +234,6 @@ func publishRevisionReady(ctx context.Context, m *mitmTransparent, result *revis
 	m.pending, m.launchGen = nil, 0
 	result.running, result.session = nil, nil
 	s.mitmGate.SetReady(true)
+	s.publishResolveAdmissionLocked(m)
 	return nil
 }
