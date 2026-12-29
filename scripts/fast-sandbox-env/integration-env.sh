@@ -4182,6 +4182,12 @@ vault_template_snapshot_bundle() { # <snapshot-id> -> vault.json bytes from S3 t
 	rc cat "chain/$RUSTFS_BUCKET/$key" 2>/dev/null
 }
 
+vault_bundle_uploaded() { # <reader> <id> -> true once vault.json bytes are readable
+	local bundle
+	bundle="$("$1" "$2")" || return 1
+	[[ -n "$bundle" ]]
+}
+
 vault_egress_restart_total() {
 	local pods pod count total=0
 	pods="$(pool_pods)" || return 1
@@ -4307,6 +4313,10 @@ vault_lifecycle_verify() {
 		vault_log_contains "subject s-$sandbox_uid: vault exported to snapshot bundle"
 	checkpoint_ref="$(kubectl -n "$RESOURCE_NS" get sandbox "$VERIFY_ID" -o jsonpath='{.status.runtime.checkpoint.manifestRef}' 2>/dev/null || true)"
 	if [[ "$checkpoint_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Paused means the checkpoint is resumable, not that its upload has
+		# finished; wait for vault.json with a bound before reading it (#4351).
+		wait_for "checkpoint vault.json uploaded to $checkpoint_ref" 120 \
+			vault_bundle_uploaded vault_checkpoint_bundle "$VERIFY_ID"
 		checkpoint_bundle="$(vault_checkpoint_bundle "$VERIFY_ID")" \
 			|| fail "vault verify: failed to read checkpoint vault.json from $checkpoint_ref"
 		vault_assert_sealed_envelope "$checkpoint_bundle" "checkpoint" "$initial_kid" "$vault_secret" \
@@ -4397,6 +4407,10 @@ vault_lifecycle_verify() {
 	snap_cr="osb-snap-$(printf '%s' "$vault_snap_id" | tr -d '-')"
 	snap_ref="$(kubectl -n "$RESOURCE_NS" get sandboxsnapshot "$snap_cr" -o jsonpath='{.status.manifestRef}' 2>/dev/null || true)"
 	if [[ "$snap_ref" == "s3://$RUSTFS_BUCKET/"* ]]; then
+		# Snapshot publication can be reported before every object has landed;
+		# wait for vault.json with a bound before reading it (#4351).
+		wait_for "template snapshot vault.json uploaded to $snap_ref" 120 \
+			vault_bundle_uploaded vault_template_snapshot_bundle "$vault_snap_id"
 		snap_bundle="$(vault_template_snapshot_bundle "$vault_snap_id")" \
 			|| fail "vault verify: failed to read template snapshot vault.json from $snap_ref"
 		vault_assert_sealed_envelope "$snap_bundle" "template" "$next_kid" "$vault_secret" \
