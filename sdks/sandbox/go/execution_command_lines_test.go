@@ -67,11 +67,25 @@ func TestExecution_Text_OverlongCommandLineFragments(t *testing.T) {
 			want:      `{"id":"ab"}` + "\n",
 		},
 		{
-			name:      "command empty event does not split the line",
-			limit:     8,
+			name:      "blank line between session lines is preserved",
+			limit:     64,
+			mode:      commandOutputSession,
+			fragments: []string{"a", "", "b"},
+			want:      "a\n\nb",
+		},
+		{
+			name:      "legacy blank-line events stay in session streams",
+			limit:     64,
+			mode:      commandOutputSession,
+			fragments: []string{"", "a", "", "b", ""},
+			want:      "\na\n\nb\n",
+		},
+		{
+			name:      "legacy blank-line events stay in command streams",
+			limit:     64,
 			mode:      commandOutputCommand,
-			fragments: []string{"12345678", "", "éééé", "end"},
-			want:      "12345678ééééend",
+			fragments: []string{"a", "", "b"},
+			want:      "a\n\nb",
 		},
 		{
 			name:      "command line ending at the cut keeps its separators",
@@ -179,4 +193,14 @@ func TestExecution_Text_OverlongCommandLineFromExecd(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fragments, outputTexts(exec.Stdout))
 	require.Equal(t, long+"end\n", exec.Text())
+}
+
+func TestExecution_Text_SessionBlankLinesFromExecd(t *testing.T) {
+	fragments := []string{"a", "", "b"}
+	srv := newFragmentServer(t, "/session/sess-1/run", "stdout", fragments)
+	sb := &Sandbox{id: "command-test-sandbox", execd: NewExecdClient(srv.URL, "tok")}
+	exec, err := sb.RunInSession(context.Background(), "sess-1", RunInSessionRequest{Command: "echo"}, nil)
+	require.NoError(t, err)
+	require.Equal(t, fragments, outputTexts(exec.Stdout))
+	require.Equal(t, "a\n\nb", exec.Text())
 }

@@ -167,12 +167,19 @@ func commandLineCarry(previous, following string, mode commandOutputKind, carry 
 		return 0, false
 	}
 	// Back over UTF-8 continuation bytes to recover Bash's first cut. A
-	// shorter last piece is followed by the stripped ASCII marker.
-	runes := []rune(following)
-	if len(runes) > remaining+1 {
-		runes = runes[:remaining+1]
+	// shorter last piece is followed by the stripped ASCII marker. Only the
+	// first remaining+1 runes matter (at most 96 bytes), so bounded lookahead
+	// avoids converting a whole 16 MiB event.
+	prefix := following
+	if maxPrefixBytes := 4 * (remaining + 1); len(prefix) > maxPrefixBytes {
+		prefix = prefix[:maxPrefixBytes]
 	}
-	prefix := string(runes)
+	runeEnd := 0
+	for runes := 0; runeEnd < len(prefix) && runes <= remaining; runes++ {
+		_, size := utf8.DecodeRuneInString(prefix[runeEnd:])
+		runeEnd += size
+	}
+	prefix = prefix[:runeEnd]
 	for remaining >= 0 && remaining < len(prefix) && prefix[remaining] >= 0x80 && prefix[remaining] < 0xC0 {
 		remaining--
 	}
@@ -208,10 +215,23 @@ func (e *Execution) Text() string {
 	carry := 0
 	for _, m := range e.Stdout {
 		text := m.Text
+		// Legacy execd streams strip line terminators and send an empty event
+		// for a blank line. Keep that event as a line boundary instead of
+		// dropping the blank line.
 		if text == "" {
+			if hasPrevious && !e.codeExecution && !strings.HasSuffix(previous, "\n") && !strings.HasSuffix(previous, "\r") {
+				b.WriteByte('\n')
+			}
+			carry = 0
+			previous = ""
+			hasPrevious = true
 			continue
 		}
-		if hasPrevious && !e.codeExecution &&
+		if hasPrevious && !e.codeExecution && previous == "" {
+			// The previous event was a blank line; the next line starts after it.
+			b.WriteByte('\n')
+			carry = 0
+		} else if hasPrevious && !e.codeExecution &&
 			previous[len(previous)-1] != '\n' && previous[len(previous)-1] != '\r' &&
 			text[0] != '\n' && text[0] != '\r' {
 			if next, split := commandLineCarry(previous, text, e.commandOutput, carry); split {
