@@ -359,7 +359,9 @@ func (c *FilesystemController) SearchFiles() {
 	if pattern == "" {
 		pattern = "**"
 	}
-	if !glob.ValidPattern(pattern) {
+	// The matcher uses the native separator, and callers write "**/*.py".
+	nativePattern := filepath.FromSlash(pattern)
+	if !glob.ValidPattern(nativePattern) {
 		c.RespondError(
 			http.StatusBadRequest,
 			model.ErrorCodeInvalidRequest,
@@ -383,7 +385,7 @@ func (c *FilesystemController) SearchFiles() {
 			return nil
 		}
 
-		match, err := glob.PathMatch(pattern, entry.Name())
+		match, err := glob.PathMatch(nativePattern, entry.Name())
 		if err != nil {
 			return fmt.Errorf("invalid pattern %s: %w", pattern, err)
 		}

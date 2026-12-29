@@ -335,6 +335,30 @@ func TestFilesystemControllerSearchFiles(t *testing.T) {
 	require.Equal(t, "file", files[0].Type)
 }
 
+func TestFilesystemControllerSearchFilesSlashPattern(t *testing.T) {
+	tmpDir := t.TempDir()
+	top := filepath.Join(tmpDir, "top.py")
+	deep := filepath.Join(tmpDir, "src", "deep.py")
+	require.NoError(t, os.Mkdir(filepath.Dir(deep), 0o755))
+	for _, file := range []string{top, deep, filepath.Join(tmpDir, "note.txt")} {
+		require.NoError(t, os.WriteFile(file, nil, 0o644))
+	}
+
+	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("**/*.py"))
+	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+
+	ctrl.SearchFiles()
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var files []model.FileInfo
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	paths := make([]string, 0, len(files))
+	for _, file := range files {
+		paths = append(paths, file.Path)
+	}
+	require.ElementsMatch(t, []string{top, deep}, paths)
+}
+
 func TestFilesystemControllerSearchFilesRejectsInvalidPattern(t *testing.T) {
 	populated := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(populated, "alpha.txt"), []byte("alpha"), 0o644))
