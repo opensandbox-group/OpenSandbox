@@ -130,11 +130,11 @@ class FileReadResponse(BaseModel):
 
 
 def _validate_text_encoding(encoding: str) -> None:
-    # lookup() also accepts binary codecs that str.encode and bytes.decode reject.
     try:
         codec = codecs.lookup(encoding)
     except LookupError as exc:
         raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+    # CPython checks this flag in str.encode and bytes.decode to reject binary codecs.
     if not getattr(codec, "_is_text_encoding", True):
         raise ToolError(f"Unsupported text encoding: {encoding!r}")
 

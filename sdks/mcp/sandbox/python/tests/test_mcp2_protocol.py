@@ -481,9 +481,8 @@ async def test_mcp2_command_status_errors_keep_actionable_message(
     assert "command not found: cmd-missing" in _text_content(result)
 
 
-@pytest.mark.parametrize("encoding", ["not-a-codec", "hex", "base64", "rot13", "bz2"])
 async def test_file_write_rejects_unsupported_encoding_before_connecting(
-    monkeypatch: pytest.MonkeyPatch, encoding: str
+    monkeypatch: pytest.MonkeyPatch, invalid_encoding: str
 ) -> None:
     connect = AsyncMock(side_effect=AssertionError("unexpected connection"))
     monkeypatch.setattr(Sandbox, "connect", connect)
@@ -495,13 +494,13 @@ async def test_file_write_rejects_unsupported_encoding_before_connecting(
                 "sandbox_id": "sbx-1",
                 "path": "/tmp/example.txt",
                 "content": "hello",
-                "encoding": encoding,
+                "encoding": invalid_encoding,
                 "connect_if_missing": True,
             },
         )
 
     assert result.is_error is True
-    assert f"Unsupported text encoding: {encoding!r}" in _text_content(result)
+    assert f"Unsupported text encoding: {invalid_encoding!r}" in _text_content(result)
     connect.assert_not_awaited()
 
 

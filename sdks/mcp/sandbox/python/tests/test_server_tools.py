@@ -456,11 +456,8 @@ class _ReadSandbox(_FakeSandbox):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "encoding", ["not-a-codec", "hex", "base64", "rot13", "bz2"]
-)
 async def test_file_read_unsupported_encoding_is_actionable_tool_error(
-    server, monkeypatch, encoding
+    server, monkeypatch, invalid_encoding: str
 ) -> None:
     from mcp.server.mcpserver.exceptions import ToolError
 
@@ -481,11 +478,11 @@ async def test_file_read_unsupported_encoding_is_actionable_tool_error(
         await fake.tools["file_read"](
             "sbx-unregistered",
             "/tmp/a.txt",
-            encoding=encoding,
+            encoding=invalid_encoding,
             connect_if_missing=True,
         )
 
-    assert str(excinfo.value) == f"Unsupported text encoding: {encoding!r}"
+    assert str(excinfo.value) == f"Unsupported text encoding: {invalid_encoding!r}"
     assert connects == []
     assert "sbx-unregistered" not in state.sandboxes
 
