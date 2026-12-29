@@ -59,16 +59,16 @@ func createNftManager(mode string, upstream *mitmproxy.UpstreamProxySpec, drop *
 }
 
 // setupNft: apply static policy to nft, then wire allowed DNS answers to AddResolvedDomain (dynamic allow sets).
-// nameserverIPs and always-deny/allow follow the same merge rules as the policy API (MergeAlwaysOverlay + WithExtraAllowIPs).
-func setupNft(ctx context.Context, nftMgr nftApplier, initialPolicy *policy.NetworkPolicy, proxy *dnsproxy.Proxy, nameserverIPs []netip.Addr, alwaysDeny, alwaysAllow []policy.EgressRule) {
+// resolvers and always-deny/allow follow the same merge rules as the policy API (MergeAlwaysOverlay + WithResolverAllow).
+func setupNft(ctx context.Context, nftMgr nftApplier, initialPolicy *policy.NetworkPolicy, proxy *dnsproxy.Proxy, resolvers []netip.AddrPort, alwaysDeny, alwaysAllow []policy.EgressRule) {
 	if nftMgr == nil {
 		log.Warnf("nftables disabled (dns-only mode)")
 		return
 	}
 
-	log.Infof("applying nftables static policy (dns+nft mode) with %d nameserver IP(s) merged into allow set", len(nameserverIPs))
+	log.Infof("applying nftables static policy (dns+nft mode) with %d DNS resolver endpoint(s) allowed", len(resolvers))
 	merged := policy.MergeAlwaysOverlay(initialPolicy, alwaysDeny, alwaysAllow)
-	policyWithNS := merged.WithExtraAllowIPs(nameserverIPs)
+	policyWithNS := merged.WithResolverAllow(resolvers)
 	if err := nftMgr.ApplyStatic(ctx, policyWithNS); err != nil {
 		// ApplyStatic recorded the failure, but Fatalf calls os.Exit and the periodic
 		// reader would never export it, nor would main's deferred shutdown run. Flush

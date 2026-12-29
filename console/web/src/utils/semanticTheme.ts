@@ -40,6 +40,27 @@ const TENANT_TAG_COLORS = [
 
 export type TenantTagColor = (typeof TENANT_TAG_COLORS)[number];
 
+const LABEL_TAG_COLORS = [
+  'magenta',
+  'red',
+  'volcano',
+  'orange',
+  'gold',
+  'lime',
+  'green',
+  'cyan',
+  'blue',
+  'geekblue',
+  'purple',
+] as const;
+
+/** Map each label key to a stable tag color. */
+export function labelTagColor(key: string): (typeof LABEL_TAG_COLORS)[number] {
+  let h = 0;
+  for (let i = 0; i < key.length; i++) h = (h * 33 + key.charCodeAt(i)) >>> 0;
+  return LABEL_TAG_COLORS[h % LABEL_TAG_COLORS.length];
+}
+
 /** Map tenant names to stable tag colors across all tables. */
 export function tenantTagColor(tenant: string): TenantTagColor {
   let h = 0;
@@ -59,6 +80,8 @@ export function sandboxStateTagColor(state?: string | null): string | undefined 
   if (!state?.trim()) return undefined;
   switch (normalizeSandboxState(state)) {
     case 'Running':
+    case 'Ready':
+    case 'Success':
       return 'success';
     case 'Failed':
       return 'error';

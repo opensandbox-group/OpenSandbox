@@ -49,6 +49,11 @@ func TestBuildSetEnvCommandGolden(t *testing.T) {
 		"if [ -z \"${EXECD_ENVS:-}\" ]; then printf '%s\\n' " +
 			"'EXECD_ENVS is not set; cannot persist environment variable MY_TOKEN' >&2; exit 1; fi",
 		`mkdir -p "$(dirname "$EXECD_ENVS")"`,
+		`if [ -s "$EXECD_ENVS" ]; then`,
+		`  if ! last=$(tail -c 1 2>/dev/null < "$EXECD_ENVS") || [ -n "$last" ]; then`,
+		`    printf '\n' >> "$EXECD_ENVS" || exit 1`,
+		`  fi`,
+		`fi`,
 		`printf '%s\n' 'MY_TOKEN='\''value'\''' >> "$EXECD_ENVS"`,
 	}, "\n")
 
@@ -110,11 +115,14 @@ func TestSandboxSetEnvAppendsEntryViaEnvFile(t *testing.T) {
 
 	sb := &Sandbox{id: "sbx-setenv", execd: NewExecdClient(srv.URL, "tok")}
 	require.NoError(t, sb.SetEnv(context.Background(), "MY_TOKEN", "value"))
-	require.Equal(
-		t,
-		`printf '%s\n' 'MY_TOKEN='\''value'\''' >> "$EXECD_ENVS"`,
-		strings.Split(gotCommand, "\n")[2],
-	)
+	assert.Contains(t, gotCommand, `printf '%s\n' 'MY_TOKEN='\''value'\''' >> "$EXECD_ENVS"`)
+}
+
+func TestSandboxSetEnvPreservesUnterminatedLastLine(t *testing.T) {
+	command, err := buildSetEnvCommand("MY_TOKEN", "value")
+	require.NoError(t, err)
+	seed := `printf 'BASE=left' > "$EXECD_ENVS"`
+	require.Equal(t, "BASE=left\nMY_TOKEN='value'\n", runSetEnvSnippet(t, seed+"\n"+command))
 }
 
 func TestSandboxSetEnvSnippetRoundTripsWellFormedLines(t *testing.T) {

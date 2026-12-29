@@ -268,7 +268,7 @@ func (c *ConfinedView) Open(path string) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return root.OpenFile(name, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
+	return root.OpenFile(name, os.O_RDONLY|nonBlockingOpenFlag, 0)
 }
 
 // Search walks the confined tree (escaping symlinks surface as walk errors

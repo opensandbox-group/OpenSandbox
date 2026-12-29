@@ -17,11 +17,13 @@ package opensandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -158,7 +160,7 @@ func TestRedirectCustomPolicyStopsRequests(t *testing.T) {
 }
 
 func TestRedirectRequestPaths(t *testing.T) {
-	for _, path := range []string{"lifecycle", "execd", "proxy-execd", "egress", "download", "upload", "SSE"} {
+	for _, path := range []string{"lifecycle", "execd", "proxy-execd", "egress", "download", "SSE"} {
 		for _, sameOrigin := range []bool{true, false} {
 			name := path + "/cross-origin"
 			if sameOrigin {
@@ -191,7 +193,7 @@ func TestRedirectRequestPaths(t *testing.T) {
 						targetHandler.ServeHTTP(w, r)
 						return
 					}
-					// Drain streaming multipart bodies before redirecting.
+					// Drain the request body before redirecting.
 					_, _ = io.Copy(io.Discard, r.Body)
 					http.Redirect(w, r, destination, http.StatusFound)
 				}))
@@ -239,10 +241,6 @@ func TestRedirectRequestPaths(t *testing.T) {
 					require.NoError(t, err)
 					require.NoError(t, reader.Close())
 					require.Equal(t, "file content", string(content))
-				case "upload":
-					err := NewExecdClient(source.URL, "execd-token", opts...).UploadFile(ctx, strings.NewReader("upload"),
-						UploadFileOptions{FileName: "file", Metadata: FileMetadata{Path: "/file"}})
-					require.NoError(t, err)
 				case "SSE":
 					events := 0
 					err := NewExecdClient(source.URL, "execd-token", opts...).WatchMetrics(ctx, func(event StreamEvent) error {
@@ -274,4 +272,128 @@ func TestRedirectRequestPaths(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRedirectWriteMethodDowngradeRejected(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+			for _, sameOrigin := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%d/same-origin=%t", method, status, sameOrigin), func(t *testing.T) {
+					var targetCalls atomic.Int32
+					finalHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						targetCalls.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						_, _ = w.Write([]byte("{}"))
+					})
+					target := httptest.NewServer(finalHandler)
+					defer target.Close()
+
+					var destination string
+					source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if sameOrigin && r.URL.Path == "/final" {
+							finalHandler.ServeHTTP(w, r)
+							return
+						}
+						_, _ = io.Copy(io.Discard, r.Body)
+						http.Redirect(w, r, destination, status)
+					}))
+					defer source.Close()
+					destination = target.URL + "/final"
+					if sameOrigin {
+						destination = source.URL + "/final"
+					}
+
+					client := NewClient(source.URL, "key", "OPEN-SANDBOX-API-KEY")
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+
+					err := client.doRequest(ctx, method, "/write", map[string]string{"k": "v"}, nil)
+					require.Error(t, err)
+					want := fmt.Sprintf("refusing %d redirect that would change %s to GET", status, method)
+					require.True(t, strings.Contains(err.Error(), want), err.Error())
+					require.Equal(t, int32(0), targetCalls.Load())
+				})
+			}
+		}
+	}
+}
+
+func TestRedirectWritePreservesMethodOn307And308(t *testing.T) {
+	type observedRequest struct {
+		method, body, auth string
+	}
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, sameOrigin := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%d/same-origin=%t", status, sameOrigin), func(t *testing.T) {
+				observed := make(chan observedRequest, 1)
+				finalHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					body, err := io.ReadAll(r.Body)
+					require.NoError(t, err)
+					observed <- observedRequest{
+						method: r.Method,
+						body:   string(body),
+						auth:   r.Header.Get("OPEN-SANDBOX-API-KEY"),
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte("{}"))
+				})
+				target := httptest.NewServer(finalHandler)
+				defer target.Close()
+
+				var destination string
+				source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if sameOrigin && r.URL.Path == "/final" {
+						finalHandler.ServeHTTP(w, r)
+						return
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+					http.Redirect(w, r, destination, status)
+				}))
+				defer source.Close()
+				destination = target.URL + "/final"
+				if sameOrigin {
+					destination = source.URL + "/final"
+				}
+
+				client := NewClient(source.URL, "secret", "OPEN-SANDBOX-API-KEY")
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				require.NoError(t, client.doRequest(ctx, http.MethodPost, "/write", map[string]string{"k": "v"}, nil))
+
+				got := <-observed
+				require.Equal(t, http.MethodPost, got.method)
+				require.Equal(t, `{"k":"v"}`, got.body)
+				if sameOrigin {
+					require.Equal(t, "secret", got.auth)
+				} else {
+					require.Equal(t, "", got.auth)
+				}
+			})
+		}
+	}
+}
+
+func TestUploadFileRejectsRedirectThatDowngradesMethod(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer target.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		http.Redirect(w, r, target.URL+"/final", http.StatusFound)
+	}))
+	defer source.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := NewExecdClient(source.URL, "token").UploadFile(ctx, strings.NewReader("upload"), UploadFileOptions{
+		FileName: "file",
+		Metadata: FileMetadata{Path: "/file"},
+	})
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "refusing 302 redirect that would change POST to GET"), err.Error())
+	require.Equal(t, int32(0), targetCalls.Load())
 }

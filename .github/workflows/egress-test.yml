@@ -122,7 +122,8 @@ jobs:
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
             TestNftOrdinaryPortDenyPreservesLiveDNSStream \
-            TestNftPreInboundReplySurvivesColdStartDeny
+            TestNftPreInboundReplySurvivesColdStartDeny \
+            TestNftResolverAllowedOnDNSPortOnly
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \

@@ -36,6 +36,8 @@ const (
 	RuntimeState_RUNTIME_STATE_PAUSING     RuntimeState = 9
 	RuntimeState_RUNTIME_STATE_PAUSED      RuntimeState = 10
 	RuntimeState_RUNTIME_STATE_RESUMING    RuntimeState = 11
+	// The runtime is released and the checkpoint upload is still running.
+	RuntimeState_RUNTIME_STATE_PUBLISHING RuntimeState = 12
 )
 
 // Enum value maps for RuntimeState.
@@ -53,6 +55,7 @@ var (
 		9:  "RUNTIME_STATE_PAUSING",
 		10: "RUNTIME_STATE_PAUSED",
 		11: "RUNTIME_STATE_RESUMING",
+		12: "RUNTIME_STATE_PUBLISHING",
 	}
 	RuntimeState_value = map[string]int32{
 		"RUNTIME_STATE_UNSPECIFIED": 0,
@@ -67,6 +70,7 @@ var (
 		"RUNTIME_STATE_PAUSING":     9,
 		"RUNTIME_STATE_PAUSED":      10,
 		"RUNTIME_STATE_RESUMING":    11,
+		"RUNTIME_STATE_PUBLISHING":  12,
 	}
 )
 
@@ -1308,7 +1312,7 @@ const file_pkg_fastpath_v2_fastpath_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a>\n" +
 	"\x10AnnotationsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xd9\x02\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01*\xf7\x02\n" +
 	"\fRuntimeState\x12\x1d\n" +
 	"\x19RUNTIME_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15RUNTIME_STATE_UNKNOWN\x10\x01\x12\x19\n" +
@@ -1322,7 +1326,8 @@ const file_pkg_fastpath_v2_fastpath_proto_rawDesc = "" +
 	"\x15RUNTIME_STATE_PAUSING\x10\t\x12\x18\n" +
 	"\x14RUNTIME_STATE_PAUSED\x10\n" +
 	"\x12\x1a\n" +
-	"\x16RUNTIME_STATE_RESUMING\x10\v*b\n" +
+	"\x16RUNTIME_STATE_RESUMING\x10\v\x12\x1c\n" +
+	"\x18RUNTIME_STATE_PUBLISHING\x10\f*b\n" +
 	"\fSandboxState\x12\x1d\n" +
 	"\x19SANDBOX_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15SANDBOX_STATE_RUNNING\x10\x01\x12\x18\n" +
