@@ -29,11 +29,12 @@ const (
 	EnvHostIP           = "HOST_IP"
 
 	// Policy source, limits, and fast-sandbox persistence directories.
-	EnvEgressRules      = "OPENSANDBOX_EGRESS_RULES"
-	EnvEgressPolicyFile = "OPENSANDBOX_EGRESS_POLICY_FILE"
-	EnvMaxEgressRules   = "OPENSANDBOX_EGRESS_MAX_RULES"
-	EnvEgressPolicyDir  = "OPENSANDBOX_EGRESS_POLICY_DIR"
-	EnvEgressVaultDir   = "OPENSANDBOX_EGRESS_VAULT_DIR"
+	EnvEgressRules            = "OPENSANDBOX_EGRESS_RULES"
+	EnvEgressPolicyFile       = "OPENSANDBOX_EGRESS_POLICY_FILE"
+	EnvMaxEgressRules         = "OPENSANDBOX_EGRESS_MAX_RULES"
+	EnvEgressPolicyDir        = "OPENSANDBOX_EGRESS_POLICY_DIR"
+	EnvEgressVaultDir         = "OPENSANDBOX_EGRESS_VAULT_DIR"
+	EnvEgressVaultKeyringFile = "OPENSANDBOX_EGRESS_VAULT_KEYRING_FILE"
 
 	// DNS upstreams, probing, DoH blocking, and packet redirection backend.
 	EnvDNSUpstream                 = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
