@@ -944,6 +944,95 @@ spec:
         # The public endpoint lookup is unchanged.
         assert k8s_service.get_endpoint("sbx-123", 44772).endpoint == "10.0.0.1:44772"
 
+    @pytest.mark.parametrize(
+        "metadata, status_obj, expect_conflict",
+        [
+            pytest.param(
+                {"annotations": {}, "generation": 2},
+                {"pauseObservedGeneration": 1},
+                True,
+                id="pending-pause-unacknowledged-generation",
+            ),
+            pytest.param(
+                {"annotations": {}, "generation": 2},
+                {},
+                True,
+                id="pending-pause-missing-observed-generation",
+            ),
+            pytest.param(
+                {"annotations": {}, "generation": 2},
+                {
+                    "pauseObservedGeneration": 2,
+                    "conditions": [
+                        {"type": "PauseFailed", "status": "True", "reason": "SnapshotFailed"}
+                    ],
+                },
+                False,
+                id="failed-pause-acknowledged-live-pod-accessible",
+            ),
+            pytest.param(
+                {"annotations": {}, "generation": 4},
+                {
+                    "pauseObservedGeneration": 2,
+                    "conditions": [
+                        {"type": "PauseFailed", "status": "True", "reason": "SnapshotFailed"}
+                    ],
+                },
+                True,
+                id="retried-pause-after-failure-generation-advanced",
+            ),
+            pytest.param(
+                {"annotations": {}},
+                {
+                    "conditions": [
+                        {"type": "PauseFailed", "status": "True", "reason": "SnapshotFailed"}
+                    ],
+                },
+                False,
+                id="fallback-no-generation-pause-failed-accessible",
+            ),
+            pytest.param(
+                {"annotations": {}},
+                {
+                    "conditions": [
+                        {"type": "PauseFailed", "status": "False"}
+                    ],
+                },
+                True,
+                id="fallback-no-generation-pause-not-failed-rejected",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("lookup", [{"resolve_internal": True}, {"use_proxy_host": True}])
+    def test_get_endpoint_for_server_proxy_distinguishes_pending_and_failed_pause(
+        self, k8s_service, metadata, status_obj, expect_conflict, lookup
+    ):
+        workload = {
+            "metadata": metadata,
+            "spec": {"pause": True},
+            "status": status_obj,
+        }
+        k8s_service.workload_provider.get_workload.return_value = workload
+        k8s_service.workload_provider.get_status.return_value = {"state": "Running"}
+        k8s_service.workload_provider.get_internal_endpoint.return_value = Endpoint(
+            endpoint="10.0.0.1:44772"
+        )
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="10.0.0.1:44772"
+        )
+
+        if expect_conflict:
+            with pytest.raises(HTTPException) as exc_info:
+                k8s_service.get_endpoint("sbx-123", 44772, **lookup)
+            assert exc_info.value.status_code == 409
+            assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
+            assert "is Pausing" in exc_info.value.detail["message"]
+        else:
+            assert k8s_service.get_endpoint("sbx-123", 44772, **lookup).endpoint == "10.0.0.1:44772"
+
+        # The public endpoint lookup is unchanged.
+        assert k8s_service.get_endpoint("sbx-123", 44772).endpoint == "10.0.0.1:44772"
+
     def test_get_endpoint_keeps_instance_egress_auth_header_private_for_workload_ports(
         self, k8s_service
     ):
