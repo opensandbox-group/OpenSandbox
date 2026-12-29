@@ -1428,6 +1428,7 @@ class TestSandboxPatchMetadata:
         ("args", "expected_patch", "fmt"),
         [
             (["--set", "team=demo", "--remove", "old"], {"team": "demo", "old": None}, "json"),
+            (["--set", "note=", "--remove", "old"], {"note": "", "old": None}, "json"),
             (["--set", "team=demo", "--set", "note=null"], {"team": "demo", "note": "null"}, "yaml"),
             (["--remove", "old", "--remove", "other"], {"old": None, "other": None}, "table"),
         ],
@@ -1457,7 +1458,9 @@ class TestSandboxPatchMetadata:
             [],
             ["--set", "team"],
             ["--set", " =demo"],
+            ["--set", " team=demo"],
             ["--remove", " "],
+            ["--remove", "team "],
             ["--remove", "team=demo"],
             ["--set", "team=a", "--set", "team=b"],
             ["--remove", "team", "--remove", "team"],
@@ -1470,16 +1473,26 @@ class TestSandboxPatchMetadata:
         assert result.exit_code == 2
         manager.patch_sandbox_metadata.assert_not_called()
 
-    def test_reports_server_rejection(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("assignment", "expected_patch", "message"),
+        [
+            ("opensandbox.io/key=x", {"opensandbox.io/key": "x"}, "Reserved metadata key"),
+            ("url=a=b", {"url": "a=b"}, "Invalid metadata value"),
+        ],
+    )
+    def test_reports_server_rejection(
+        self, runner: CliRunner, assignment: str, expected_patch: dict[str, str], message: str
+    ) -> None:
         manager = MagicMock()
-        manager.patch_sandbox_metadata.side_effect = SandboxApiException("Reserved metadata key", status_code=400)
+        manager.patch_sandbox_metadata.side_effect = SandboxApiException(message, status_code=400)
         result = _invoke(
             runner,
-            ["sandbox", "patch-metadata", "sb-1", "--set", "opensandbox.io/key=x", "-o", "json"],
+            ["sandbox", "patch-metadata", "sb-1", "--set", assignment, "-o", "json"],
             manager=manager,
         )
+        manager.patch_sandbox_metadata.assert_called_once_with("sb-1", expected_patch)
         assert result.exit_code == 1
-        assert "Reserved metadata key" in result.output
+        assert message in result.output
         assert not result.stdout
 
 

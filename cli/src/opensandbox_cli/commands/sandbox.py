@@ -924,8 +924,8 @@ def sandbox_patch_metadata(
     output = prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
     patch: dict[str, str | None] = {}
     for key, value in chain(updates, ((name, None) for name in removals)):
-        if not key.strip() or "=" in key:
-            raise click.UsageError("Expected a non-empty metadata key without '='.")
+        if not key or key != key.strip() or "=" in key:
+            raise click.UsageError("Expected a non-empty metadata key without '=' or surrounding whitespace.")
         if key in patch:
             raise click.UsageError(f"Specify metadata key {key!r} only once.")
         patch[key] = value
