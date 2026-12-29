@@ -16,14 +16,21 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"sync"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
+
+// AdmittedRevisionKey is where the access token middleware records what a
+// request was admitted under.
+const AdmittedRevisionKey = "admittedBindingRevision"
 
 type basicController struct {
 	ctx          *gin.Context
@@ -31,6 +38,9 @@ type basicController struct {
 	chunkWriter  sync.Mutex
 	// Assigned once before all command callbacks/goroutines; immutable thereafter.
 	commandID string
+	// Set once the request was refused because the access it was admitted
+	// under is no longer in charge: the 401 is already sent.
+	refused bool
 }
 
 func newBasicController(ctx *gin.Context) *basicController {
@@ -38,6 +48,9 @@ func newBasicController(ctx *gin.Context) *basicController {
 }
 
 func (c *basicController) RespondError(status int, code model.ErrorCode, message ...string) {
+	if c.refused {
+		return
+	}
 	resp := model.ErrorResponse{
 		Code:    code,
 		Message: "",
@@ -64,7 +77,48 @@ func (c *basicController) QueryInt64(query string, defaultValue int64) int64 {
 	return val
 }
 
+// AdmittedRevision returns the access a request was admitted under, and
+// whether that was recorded. The revision is nil for a request that arrived
+// before the first /internal/init.
+func AdmittedRevision(ctx *gin.Context) (*binding.Snapshot, bool) {
+	value, recorded := ctx.Get(AdmittedRevisionKey)
+	revision, _ := value.(*binding.Snapshot)
+	return revision, recorded
+}
+
+// accessInCharge reports whether a request may still act on the sandbox: the
+// access it was admitted with must still be in charge, so a request whose body
+// arrived after /internal/init installed another allocation does not run under
+// it. A request that did not go through the access token check, such as
+// /internal/init without --init-auth, has none to answer for.
+func accessInCharge(ctx *gin.Context) bool {
+	admitted, recorded := AdmittedRevision(ctx)
+	return !recorded || admitted.SameAccess(binding.CurrentSnapshot())
+}
+
+// admittedAccessInCharge is accessInCharge for this request. It answers the
+// request with 401 when the access is no longer in charge.
+func (c *basicController) admittedAccessInCharge() bool {
+	if accessInCharge(c.ctx) {
+		return true
+	}
+	c.RespondError(http.StatusUnauthorized, model.ErrorCodeRuntimeError, "Unauthorized: "+errAccessChanged.Error())
+	c.refused = true
+	return false
+}
+
+// bindJSON decodes the request body. A request acts on the sandbox once its
+// body is read, so it is refused when another allocation was installed while
+// the body arrived: the token was verified before that, under the access in
+// charge at the time.
 func (c *basicController) bindJSON(target any) error {
 	decoder := json.NewDecoder(c.ctx.Request.Body)
-	return decoder.Decode(target)
+	err := decoder.Decode(target)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if !c.admittedAccessInCharge() {
+		return errAccessChanged
+	}
+	return err
 }

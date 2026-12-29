@@ -33,7 +33,7 @@ import (
 
 const internalInitPath = "/internal/init"
 const lifecycleStatusPath = "/v1/lifecycle/status"
-const admittedRevisionKey = "admittedBindingRevision"
+const admittedRevisionKey = controller.AdmittedRevisionKey
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
 // applied: liveness, readiness, lifecycle startup progress, and the internal
@@ -293,11 +293,12 @@ func accessTokenMiddleware(legacyToken string) gin.HandlerFunc {
 			abortUnauthorized(ctx)
 			return
 		}
-		switch fullPath {
-		case internalInitPath:
+		// A request goes on only under the access it was admitted with: a
+		// handler checks it once it has read the body, a watch stream while it
+		// runs. Both see another allocation installed by /internal/init.
+		ctx.Set(admittedRevisionKey, revision)
+		if fullPath == internalInitPath {
 			ctx.Set(controller.InitAuthBindingContextKey, currentBinding)
-		case "/metrics", "/metrics/watch", "/files/watch", identityWatchPath:
-			ctx.Set(admittedRevisionKey, revision)
 		}
 		ctx.Next()
 	}
