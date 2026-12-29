@@ -94,21 +94,23 @@ func (s *fastSandboxPolicyServer) applyVaultExport(env *actionhandler.Envelope) 
 	s.vaultExportsInFlight[subj]++
 	s.mu.Unlock()
 	defer func() {
-		needsReseal := false
+		checkLocalKeyID := ""
 		s.mu.Lock()
 		if n := s.vaultExportsInFlight[subj]; n <= 1 {
 			delete(s.vaultExportsInFlight, subj)
 			if entry, ok := s.vaults[subj]; ok && entry.store != nil && entry.degraded == "" && !entry.vaultStateUnknown && !entry.sealed {
-				if kr := s.currentVaultKeyring(); kr != nil && entry.localKeyID != "" && entry.localKeyID != kr.ActiveKid() {
-					needsReseal = true
-				}
+				checkLocalKeyID = entry.localKeyID
 			}
 		} else {
 			s.vaultExportsInFlight[subj] = n - 1
 		}
 		s.mu.Unlock()
-		if needsReseal {
-			s.scheduleSubjectVaultReseal(subj)
+		// Refresh keyring outside s.mu so reload notifications never run while
+		// the global server mutex is held.
+		if checkLocalKeyID != "" {
+			if kr := s.currentVaultKeyring(); kr != nil && checkLocalKeyID != kr.ActiveKid() {
+				s.scheduleSubjectVaultReseal(subj)
+			}
 		}
 	}()
 

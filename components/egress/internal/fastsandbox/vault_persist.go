@@ -262,12 +262,12 @@ func (s *fastSandboxPolicyServer) onVaultKeyringChanged(kr *credentialvault.Keyr
 	if kr == nil {
 		return
 	}
+	// Dispatch work asynchronously without acquiring s.mu or re-entering
+	// KeyringWatcher.RefreshIfChanged on the caller's stack.
 	if activeKeyChanged {
 		s.scheduleLiveVaultReseal(kr)
 	}
-	if s.hasHealableDegradedVaults() {
-		s.scheduleHealDegradedVaults()
-	}
+	s.scheduleHealDegradedVaults()
 }
 
 func (s *fastSandboxPolicyServer) hasHealableDegradedVaults() bool {
@@ -282,11 +282,13 @@ func (s *fastSandboxPolicyServer) hasHealableDegradedVaults() bool {
 }
 
 func (s *fastSandboxPolicyServer) scheduleHealDegradedVaults() {
-	if s.currentVaultKeyring() == nil {
+	if s.vaultKeyringWatcher() == nil {
 		return
 	}
 	safego.Go(func() {
-		s.healDegradedVaults()
+		if s.hasHealableDegradedVaults() {
+			s.healDegradedVaults()
+		}
 	})
 }
 
@@ -381,7 +383,7 @@ func (s *fastSandboxPolicyServer) vaultKeyringCachedReloadError() string {
 }
 
 func (s *fastSandboxPolicyServer) scheduleLiveVaultReseal(_ *credentialvault.Keyring) {
-	if s.currentVaultKeyring() == nil {
+	if s.vaultKeyringWatcher() == nil {
 		return
 	}
 	safego.Go(func() {
@@ -390,7 +392,7 @@ func (s *fastSandboxPolicyServer) scheduleLiveVaultReseal(_ *credentialvault.Key
 }
 
 func (s *fastSandboxPolicyServer) scheduleSubjectVaultReseal(subj subject.Subject) {
-	if s.currentVaultKeyring() == nil {
+	if s.vaultKeyringWatcher() == nil {
 		return
 	}
 	safego.Go(func() {

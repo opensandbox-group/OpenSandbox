@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/credentialvault"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/actionhandler"
 	"github.com/alibaba/opensandbox/egress/pkg/fastsandbox/subject"
+	"github.com/alibaba/opensandbox/egress/pkg/policy"
 )
 
 func testSealKey(seed byte) []byte {
@@ -771,6 +773,66 @@ func TestVaultSealedResealConcurrencySafety(t *testing.T) {
 			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal) &&
 				assert.ObjectsAreEqual([]string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
 		}, 2*time.Second, 10*time.Millisecond, "skipped reseal during seal-free template export must converge to activeKid=k2 once export exits")
+	})
+
+	t.Run("keyring update first observed by export defer does not deadlock and converges", func(t *testing.T) {
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+		h.snapshotSubject(t)
+
+		// Case 1: Adding a decrypt key (activeKid unchanged) is first observed
+		// by applyVaultExport's defer after a Phase 2 failure (no Phase 3 refresh).
+		tplPath1 := filepath.Join(t.TempDir(), "defer-obs-1", "vault.json")
+		bundle1 := h.fakeForPath(tplPath1)
+		bundle1.saveErr = errors.New("simulated phase 2 write error")
+		bundle1.saveState = policy.FileUnchanged
+		bundle1.onSave = func() {
+			swap("..v2-add-k2", "k1", map[string][]byte{"k1": k1, "k2": k2}, "")
+		}
+
+		sealFalse := false
+		done := make(chan int, 1)
+		go func() {
+			rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", tplPath1, actionhandler.SnapshotScopeTemplate, &sealFalse))
+			done <- rec.Code
+		}()
+		select {
+		case code := <-done:
+			assert.Equal(t, http.StatusInternalServerError, code)
+		case <-time.After(3 * time.Second):
+			t.Fatal("applyVaultExport defer deadlocked when observing keyring Secret update")
+		}
+		st := mustStatus(t, h.srv)
+		assert.Equal(t, []string{"k1", "k2"}, st.VaultKeyIDs)
+
+		// Case 2: activeKid rotation first observed by applyVaultExport's defer
+		// does not deadlock and schedules catch-up reseal to k2.
+		tplPath2 := filepath.Join(t.TempDir(), "defer-obs-2", "vault.json")
+		bundle2 := h.fakeForPath(tplPath2)
+		bundle2.saveErr = errors.New("simulated phase 2 write error")
+		bundle2.saveState = policy.FileUnchanged
+		bundle2.onSave = func() {
+			swap("..v3-activate-k2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+		}
+
+		done2 := make(chan int, 1)
+		go func() {
+			rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, testFenceR, testFenceA, "VAULT_EXPORT", tplPath2, actionhandler.SnapshotScopeTemplate, &sealFalse))
+			done2 <- rec.Code
+		}()
+		select {
+		case code := <-done2:
+			assert.Equal(t, http.StatusInternalServerError, code)
+		case <-time.After(3 * time.Second):
+			t.Fatal("applyVaultExport defer deadlocked when observing activeKid rotation")
+		}
+		require.Eventually(t, func() bool {
+			unlock := h.srv.rlockSubjectCommit(subject.FromSandboxUID(snapshotTestUID))
+			defer unlock()
+			return credentialvault.IsSealedWith(h.fileFor(snapshotTestUID).data, "k2", credentialvault.VaultScopeLocal) &&
+				assert.ObjectsAreEqual([]string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+		}, 2*time.Second, 10*time.Millisecond, "export defer observing activeKid=k2 must converge local file to k2")
 	})
 
 	t.Run("registered VAULT_IMPORT selects activeKid inside lockSubjectCommit after rotation", func(t *testing.T) {
