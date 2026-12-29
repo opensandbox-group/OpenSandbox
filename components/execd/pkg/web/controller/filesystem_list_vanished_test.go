@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -127,4 +128,78 @@ func TestListDirectoryEntriesFailsOnOtherErrors(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, []byte("file"), 0o644))
 	_, err = listDirectoryEntries(file, 1, os.ReadDir)
 	require.ErrorIs(t, err, syscall.ENOTDIR)
+}
+
+// readDirFS serves ReadDir from a function and nothing else.
+type readDirFS struct {
+	vfs.FS
+	readDir func(string) ([]os.DirEntry, error)
+}
+
+func (f readDirFS) ReadDir(path string) ([]os.DirEntry, error) {
+	return f.readDir(path)
+}
+
+func TestListIsolatedDirLeavesOutVanishedEntries(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, sub string)
+	}{
+		{"subdirectory removed", func(t *testing.T, sub string) {
+			require.NoError(t, os.RemoveAll(sub))
+		}},
+		{"subdirectory replaced by a file", func(t *testing.T, sub string) {
+			require.NoError(t, os.RemoveAll(sub))
+			require.NoError(t, os.WriteFile(sub, []byte("now a file"), 0o644))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			sub := filepath.Join(root, "sub")
+			vanished := filepath.Join(root, "vanished.txt")
+			require.NoError(t, os.Mkdir(sub, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(sub, "inner.txt"), []byte("inner"), 0o644))
+			require.NoError(t, os.WriteFile(vanished, []byte("vanished"), 0o644))
+
+			view := readDirFS{readDir: func(dir string) ([]os.DirEntry, error) {
+				if dir == sub {
+					tc.change(t, sub)
+				}
+				read, err := os.ReadDir(dir)
+				if dir == root {
+					require.NoError(t, os.Remove(vanished))
+				}
+				return read, err
+			}}
+			entries, err := (&IsolatedSessionController{}).listIsolatedDir(view, root, 2)
+
+			require.NoError(t, err)
+			paths := listedPaths(entries)
+			if runtime.GOOS == "windows" {
+				// Windows reads an entry's metadata with its directory.
+				require.Equal(t, []string{sub, vanished}, paths)
+				return
+			}
+			require.Equal(t, []string{sub}, paths)
+		})
+	}
+}
+
+func TestListIsolatedDirFailsOnOtherErrors(t *testing.T) {
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o755))
+	ctrl := &IsolatedSessionController{}
+
+	_, err := ctrl.listIsolatedDir(readDirFS{readDir: func(dir string) ([]os.DirEntry, error) {
+		if dir == sub {
+			return nil, &fs.PathError{Op: "open", Path: dir, Err: fs.ErrPermission}
+		}
+		return os.ReadDir(dir)
+	}}, root, 2)
+	require.ErrorIs(t, err, fs.ErrPermission)
+
+	// The directory asked for is not an entry of the listing: its removal still fails it.
+	_, err = ctrl.listIsolatedDir(readDirFS{readDir: os.ReadDir}, filepath.Join(root, "missing"), 1)
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
