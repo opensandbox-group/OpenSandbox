@@ -24,7 +24,7 @@ uv pip install agent-framework-core agent-framework-openai opensandbox "python-d
 cp examples/microsoft-agent-framework/.env.example .env
 ```
 
-Configure either **OpenAI** (`OPENAI_API_KEY` + `OPENAI_MODEL=gpt-4o-mini`) or **Azure OpenAI** (`AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, and `AZURE_OPENAI_MODEL`) in `.env` (`OPENAI_API_KEY` takes precedence when both are set).
+Configure either **OpenAI** (`OPENAI_API_KEY` + `OPENAI_MODEL=gpt-6-luna`) or **Azure OpenAI** (`AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, and `AZURE_OPENAI_MODEL`) in `.env` (`OPENAI_API_KEY` takes precedence when both are set).
 
 ## 3. Run the Example
 
@@ -41,7 +41,7 @@ AGENT_QUESTION="Explain what OpenSandbox does." \
 | `SANDBOX_API_KEY` | *(optional)* | Server API key when authentication is enabled |
 | `SANDBOX_IMAGE` | `opensandbox/code-interpreter:v1.1.0` | Sandbox container image |
 | `AGENT_QUESTION` | `What model are you using?` | Prompt sent to the Agent Framework agent |
-| `OPENAI_API_KEY` / `OPENAI_MODEL` | — / `gpt-4o-mini` | OpenAI credentials |
+| `OPENAI_API_KEY` / `OPENAI_MODEL` | — | OpenAI credentials and model, for example `gpt-6-luna` |
 | `AZURE_OPENAI_API_KEY` / `AZURE_OPENAI_ENDPOINT` / `AZURE_OPENAI_MODEL` | — | Azure OpenAI credentials |
 
 ## References
