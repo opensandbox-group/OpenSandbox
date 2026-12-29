@@ -241,6 +241,18 @@ vault_egress_restart_total() {
 	printf '%s' "$total"
 }
 
+vault_keyring_prepare_rotation_step1() { # <keyring-json> <active-kid> <next-kid> <next-key>
+	# Prune inactive verifier-generated rotation keys (pool-kek-rot-*) from
+	# earlier runs against the same $WORK so repeated runs stay well below
+	# credentialvault.MaxVaultKeyringKeys while preserving the active key and
+	# all non-verifier keys.
+	printf '%s' "$1" | jq -c \
+		--arg active "$2" \
+		--arg kid "$3" \
+		--arg key "$4" \
+		'.keys = ((.keys | with_entries(select(.key == $active or (.key | startswith("pool-kek-rot-") | not)))) + {($kid): $key})'
+}
+
 vault_keyring_apply_secret() { # <keyring-json>
 	local json="$1" tmp
 	mkdir -p "$GEN_DIR"
@@ -375,8 +387,7 @@ vault_lifecycle_verify() {
 	[[ -n "$next_key" ]] || fail "vault verify: failed to generate rotation key"
 	restarts_before="$(vault_egress_restart_total)" \
 		|| fail "vault verify: failed to read egress restart counts before rotation"
-	step1_json="$(printf '%s' "$keyring_json" | jq -c --arg kid "$next_kid" --arg key "$next_key" \
-		'.keys[$kid] = $key')"
+	step1_json="$(vault_keyring_prepare_rotation_step1 "$keyring_json" "$initial_kid" "$next_kid" "$next_key")"
 	vault_keyring_apply_secret "$step1_json" \
 		|| fail "vault verify: failed to apply keyring Step 1 pre-distribution Secret"
 	wait_for "vault keyring Step 1 pre-distributed ($next_kid loaded, activeKid=$initial_kid)" 90 \

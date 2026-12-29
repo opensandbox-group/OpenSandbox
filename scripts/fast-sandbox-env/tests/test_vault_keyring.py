@@ -82,6 +82,7 @@ class VaultKeyringManifestAndSyncTest(unittest.TestCase):
         "vault_checkpoint_bundle",
         "vault_template_snapshot_bundle",
         "vault_egress_restart_total",
+        "vault_keyring_prepare_rotation_step1",
         "vault_keyring_apply_secret",
         "vault_snapshot_ready",
         "vault_snapshot_published",
@@ -314,6 +315,41 @@ printf 'HASH_MATCH=%s\n' "$([[ "$first_hash" == "$second_hash" ]] && echo yes ||
             self.assertEqual(len(base64.b64decode(raw_b64)), 32)
             # Never leak raw key material into stdout/stderr.
             self.assertNotIn(raw_b64, proc.stdout + proc.stderr)
+
+    def test_vault_keyring_prepare_rotation_step1_bounds_retained_keys(self):
+        # Simulate 40 consecutive verifier runs against the same $WORK (well past
+        # credentialvault.MaxVaultKeyringKeys == 32) and verify inactive
+        # pool-kek-rot-* entries are pruned while active and non-verifier keys stay.
+        base_key = base64.b64encode(b"\x11" * 32).decode("ascii")
+        extra_key = base64.b64encode(b"\x22" * 32).decode("ascii")
+        doc = {
+            "activeKid": "pool-kek-v1",
+            "keys": {
+                "pool-kek-v1": base_key,
+                "operator-extra": extra_key,
+            },
+        }
+        for i in range(40):
+            next_kid = f"pool-kek-rot-{i:08x}"
+            next_key = base64.b64encode(bytes([i + 1]) * 32).decode("ascii")
+            prev_active = doc["activeKid"]
+            proc = self._run_extracted(
+                ("vault_keyring_prepare_rotation_step1",),
+                'vault_keyring_prepare_rotation_step1 "$CUR" "$ACTIVE" "$NEXT_KID" "$NEXT_KEY"',
+                CUR=json.dumps(doc),
+                ACTIVE=prev_active,
+                NEXT_KID=next_kid,
+                NEXT_KEY=next_key,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            step1 = json.loads(proc.stdout)
+            self.assertLessEqual(len(step1["keys"]), 4)
+            self.assertIn("pool-kek-v1", step1["keys"])
+            self.assertIn("operator-extra", step1["keys"])
+            self.assertIn(prev_active, step1["keys"])
+            self.assertEqual(step1["keys"][next_kid], next_key)
+            # Advance to Step 2 cutover for the next simulated rerun.
+            doc = dict(step1, activeKid=next_kid)
 
 
 @unittest.skipUnless(BASH, "bash >= 4 is required to source integration-env.sh")

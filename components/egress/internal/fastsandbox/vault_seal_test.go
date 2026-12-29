@@ -880,6 +880,70 @@ func TestVaultSealedResealConcurrencySafety(t *testing.T) {
 		assert.Equal(t, []string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
 		h.srv.vaultResealMu.Unlock()
 	})
+
+	t.Run("pre-registration VAULT_IMPORT synchronously reseals if activeKid rotates during SaveRaw", func(t *testing.T) {
+		k1Ring, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1})
+		require.NoError(t, err)
+		bundleBytes, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 2, bundleVaultBody(t), k1Ring, credentialvault.VaultScopeCheckpoint, snapshotTestUID)
+		require.NoError(t, err)
+
+		bundleDir := filepath.Join(t.TempDir(), "pre-reg-save-rot")
+		require.NoError(t, os.MkdirAll(bundleDir, 0o700))
+		bundlePath := filepath.Join(bundleDir, "vault.json")
+		require.NoError(t, os.WriteFile(bundlePath, bundleBytes, 0o600))
+
+		kw, _, swap := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1, "k2": k2})
+		h := newVaultPersistHarness(t)
+		h.srv.SetVaultKeyring(kw)
+
+		// During the first SaveRaw of the unregistered import, rotate activeKid
+		// from k1 to k2 AND immediately retire k1. The import must catch up
+		// synchronously from its already-decoded body before returning 200 OK.
+		saveCalls := 0
+		f := h.fileFor(snapshotTestUID)
+		f.onSave = func() {
+			saveCalls++
+			if saveCalls == 1 {
+				swap("..v2-retire-k1", "k2", map[string][]byte{"k2": k2}, "")
+			}
+		}
+
+		rec := doAction(t, h.srv, scopedSnapshotBody(t, snapshotTestUID, snapshotResumeR, snapshotResumeA, "VAULT_IMPORT", bundlePath, actionhandler.SnapshotScopeCheckpoint, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Equal(t, 2, saveCalls, "unregistered import must perform a synchronous catch-up SaveRaw under k2")
+		assert.True(t, credentialvault.IsSealedWith(f.data, "k2", credentialvault.VaultScopeLocal))
+		assert.Equal(t, []string{"k2"}, mustStatus(t, h.srv).VaultLocalKeyIds)
+
+		// Subsequent SET_BINDING under k2-only keyring reloads cleanly with zero degradation.
+		require.Equal(t, http.StatusOK, doAction(t, h.srv, bindBody(t, snapshotTestUID, snapshotTestIP, snapshotResumeR, snapshotResumeA, 1, vaultAllowPolicy())).Code)
+		assert.Empty(t, mustStatus(t, h.srv).DegradedVaults)
+	})
+
+	t.Run("ErrVaultDecryptFailed retries with ReloadNow after in-place keyring correction", func(t *testing.T) {
+		k1Good := testSealKey(0xc1)
+		k1Wrong := testSealKey(0xc2)
+		goodRing, err := credentialvault.NewKeyring("k1", map[string][]byte{"k1": k1Good})
+		require.NoError(t, err)
+		sealedLocal, err := credentialvault.SealVaultFile(testFenceR, testFenceA, 4, bundleVaultBody(t), goodRing, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, err)
+
+		// Start watcher with wrong key material for k1, then overwrite the same
+		// backing target preserving its mtime and size so Current()'s signature
+		// check misses the update until ReloadNow() runs on ErrVaultDecryptFailed.
+		kw, keyringPath, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1Wrong})
+		resolvedPath, err := filepath.EvalSymlinks(keyringPath)
+		require.NoError(t, err)
+		infoBefore, err := os.Stat(resolvedPath)
+		require.NoError(t, err)
+		writeTestKeyringFile(t, resolvedPath, "k1", map[string][]byte{"k1": k1Good})
+		require.NoError(t, os.Chtimes(resolvedPath, infoBefore.ModTime(), infoBefore.ModTime()))
+
+		vf, _, meta, openErr := openVaultDataWithWatcher(sealedLocal, kw, credentialvault.VaultScopeLocal, snapshotTestUID)
+		require.NoError(t, openErr, "openVaultDataWithWatcher must retry via ReloadNow on ErrVaultDecryptFailed")
+		assert.Equal(t, int64(4), vf.Revision)
+		assert.True(t, meta.Sealed)
+		assert.Equal(t, "k1", meta.Kid)
+	})
 }
 
 func TestVaultSealedPreRegistrationImportAndRestartResealUnderActiveKid(t *testing.T) {

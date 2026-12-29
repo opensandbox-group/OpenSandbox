@@ -590,23 +590,31 @@ func (s *fastSandboxPolicyServer) vaultLocalKeyIDs() []string {
 }
 
 func (s *fastSandboxPolicyServer) openVaultData(data []byte, expectedScope, sandboxUID string) (credentialvault.VaultFile, credentialvault.VaultFileBody, credentialvault.OpenVaultMeta, error) {
-	return openVaultDataWithWatcher(data, s.vaultKeyringWatcher(), expectedScope, sandboxUID)
+	vf, body, meta, _, err := openVaultDataWithWatcherTracked(data, s.vaultKeyringWatcher(), expectedScope, sandboxUID)
+	return vf, body, meta, err
 }
 
 func openVaultDataWithWatcher(data []byte, kw *credentialvault.KeyringWatcher, expectedScope, sandboxUID string) (credentialvault.VaultFile, credentialvault.VaultFileBody, credentialvault.OpenVaultMeta, error) {
+	vf, body, meta, _, err := openVaultDataWithWatcherTracked(data, kw, expectedScope, sandboxUID)
+	return vf, body, meta, err
+}
+
+func openVaultDataWithWatcherTracked(data []byte, kw *credentialvault.KeyringWatcher, expectedScope, sandboxUID string) (credentialvault.VaultFile, credentialvault.VaultFileBody, credentialvault.OpenVaultMeta, *credentialvault.Keyring, error) {
 	var kr *credentialvault.Keyring
 	if kw != nil {
 		kr = kw.Current()
 	}
 	vf, body, meta, err := credentialvault.OpenVaultFile(data, kr, expectedScope, sandboxUID)
-	if err != nil && kw != nil && errors.Is(err, credentialvault.ErrUnknownVaultKeyID) {
+	if err != nil && kw != nil && (errors.Is(err, credentialvault.ErrUnknownVaultKeyID) || errors.Is(err, credentialvault.ErrVaultDecryptFailed)) {
 		// Force an immediate re-read in case kubelet just swapped the Secret
-		// volume symlink before the background ticker ran.
+		// volume symlink (adding a key or correcting key material) before the
+		// background ticker ran.
 		if refreshed, reloadErr := kw.ReloadNow(); reloadErr == nil && refreshed != nil && refreshed != kr {
-			return credentialvault.OpenVaultFile(data, refreshed, expectedScope, sandboxUID)
+			vf, body, meta, err = credentialvault.OpenVaultFile(data, refreshed, expectedScope, sandboxUID)
+			return vf, body, meta, refreshed, err
 		}
 	}
-	return vf, body, meta, err
+	return vf, body, meta, kr, err
 }
 
 // isSealedVaultDecodeError reports errors opening a recognized sealed vault
@@ -918,6 +926,7 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 	}
 	reloadedOK := false
 	var reloadedMeta credentialvault.OpenVaultMeta
+	var openKeyring *credentialvault.Keyring
 	snap, err := fs.Snapshot()
 	switch {
 	case err != nil:
@@ -928,7 +937,11 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 		// Fresh subject has nothing persisted to recover.
 		vp.clearDiskKeyID(subj)
 	default:
-		vf, body, openMeta, decErr := s.openVaultData(snap.Data(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
+		var vf credentialvault.VaultFile
+		var body credentialvault.VaultFileBody
+		var openMeta credentialvault.OpenVaultMeta
+		var decErr error
+		vf, body, openMeta, openKeyring, decErr = openVaultDataWithWatcherTracked(snap.Data(), s.vaultKeyringWatcher(), credentialvault.VaultScopeLocal, vaultFileUID(subj))
 		switch {
 		case decErr != nil && isPreservedVaultFileError(decErr):
 			// A newer/unsupported schema (including reserved version 2) or a
@@ -1013,6 +1026,14 @@ func (s *fastSandboxPolicyServer) rehydrateVaultReload(subj subject.Subject, fen
 	if installed && reloadedOK && !entry.sealed {
 		if kr := s.currentVaultKeyring(); kr != nil && (!reloadedMeta.Sealed || reloadedMeta.Kid != kr.ActiveKid()) {
 			s.scheduleSubjectVaultReseal(subj)
+		}
+	}
+	// If a concurrent keyring update landed after openVaultData failed against
+	// openKeyring and before the degraded entry was published into s.vaults,
+	// schedule a catch-up heal so the subject does not stay stuck at 503.
+	if installed && entry.vaultStateUnknown && entry.allowLifecyclePurge {
+		if kr := s.currentVaultKeyring(); kr != nil && kr != openKeyring {
+			s.scheduleHealDegradedVaults()
 		}
 	}
 }

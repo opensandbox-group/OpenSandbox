@@ -409,35 +409,53 @@ func (s *fastSandboxPolicyServer) applyVaultImport(env *actionhandler.Envelope) 
 	// Select the local sealing key inside lockSubjectCommit so a concurrent
 	// activeKid rotation + resealLiveVaults pass cannot be overwritten by an
 	// import that cached an older key before acquiring the commit lock.
-	payload, localKeyID, err := s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
-	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("vault bundle re-stamp failed: %w", err)
-	}
-	err = s.persistVaultCandidate(
-		vp,
-		subj,
-		func(fs vaultFileStore) (policy.FileMutationState, error) {
-			return fs.SaveRaw(payload)
-		},
-		func() error {
-			if !registered {
-				// Before SET_BINDING: registration reloads and validates.
-				return vp.unseal(subj)
-			}
-			return s.installImportedVault(subj, fence, vf, body, localKeyID, validation, vp)
-		},
+	const maxUnregisteredResealAttempts = 3
+	var (
+		payload    []byte
+		localKeyID string
 	)
-	if err != nil {
-		log.Errorf("subject %s: vault import failed: %v", subj, err)
-		status := http.StatusInternalServerError
-		if recovery := s.vaultRecovery.Load(); recovery != nil {
-			status = http.StatusServiceUnavailable
+	for attempt := 0; ; attempt++ {
+		payload, localKeyID, err = s.encodeLocalVaultPayload(subj, fence, vf.Revision, body)
+		if err != nil {
+			return http.StatusInternalServerError, fmt.Errorf("vault bundle re-stamp failed: %w", err)
 		}
-		return status, errors.New("vault import persistence failure")
-	}
-	if registered {
-		if kr := s.currentVaultKeyring(); kr != nil && localKeyID != kr.ActiveKid() {
+		err = s.persistVaultCandidate(
+			vp,
+			subj,
+			func(fs vaultFileStore) (policy.FileMutationState, error) {
+				return fs.SaveRaw(payload)
+			},
+			func() error {
+				if !registered {
+					// Before SET_BINDING: registration reloads and validates.
+					return vp.unseal(subj)
+				}
+				return s.installImportedVault(subj, fence, vf, body, localKeyID, validation, vp)
+			},
+		)
+		if err != nil {
+			log.Errorf("subject %s: vault import failed: %v", subj, err)
+			status := http.StatusInternalServerError
+			if recovery := s.vaultRecovery.Load(); recovery != nil {
+				status = http.StatusServiceUnavailable
+			}
+			return status, errors.New("vault import persistence failure")
+		}
+		kr := s.currentVaultKeyring()
+		if kr == nil || localKeyID == kr.ActiveKid() {
+			break
+		}
+		if registered {
 			s.scheduleSubjectVaultReseal(subj)
+			break
+		}
+		// Unregistered (!registered) pre-registration import: activeKid rotated
+		// while SaveRaw was in flight and no live s.vaults entry exists yet for
+		// resealLiveVaults. Synchronously re-seal from the already-decoded body
+		// under the new activeKid before acknowledging 200 OK.
+		if attempt+1 >= maxUnregisteredResealAttempts {
+			log.Warnf("subject %s: pre-registration vault import stayed on kid=%s after %d rotation catch-up attempts (activeKid=%s)", subj, localKeyID, maxUnregisteredResealAttempts, kr.ActiveKid())
+			break
 		}
 	}
 	if registered {
