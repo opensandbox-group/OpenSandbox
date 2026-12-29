@@ -268,8 +268,6 @@ def _validate_grafana_patch(body: dict[str, Any], settings: Settings) -> dict[st
         else:
             patch["baseUrl"] = ""
     for key in (
-        "dashboardSlug",
-        "dashboardUid",
         "refresh",
         "varNamespace",
         "varPod",
@@ -284,6 +282,9 @@ def _validate_grafana_patch(body: dict[str, Any], settings: Settings) -> dict[st
             if not val:
                 raise ValueError(f"{key} must be non-empty when set")
             patch[key] = val
+    for key in ("dashboardSlug", "dashboardUid"):
+        if key in body:
+            patch[key] = str(body[key]).strip()
     if "datasourceUid" in body:
         patch["datasourceUid"] = str(body["datasourceUid"]).strip()
     if "embedMode" in body:
@@ -300,6 +301,14 @@ def _validate_grafana_patch(body: dict[str, Any], settings: Settings) -> dict[st
         patch["authProxyUserHeader"] = header
     if "embedExpandRows" in body:
         patch["embedExpandRows"] = bool(body["embedExpandRows"])
+
+    effective = _grafana_defaults(settings)
+    effective.update({k: v for k, v in _OVERRIDES.items() if k in GRAFANA_SETTING_KEYS})
+    effective.update(patch)
+    if effective.get("enabled"):
+        for req_key in ("baseUrl", "dashboardSlug", "dashboardUid"):
+            if not str(effective.get(req_key) or "").strip():
+                raise ValueError(f"{req_key} must be non-empty when Grafana monitoring is enabled")
     return patch
 
 

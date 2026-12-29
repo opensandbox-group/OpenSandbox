@@ -142,7 +142,13 @@ async def _proxy_grafana(
     if query:
         target = f"{target}?{query}"
 
-    dropped_request_headers = {"host", "cookie", "content-length", "authorization"}
+    dropped_request_headers = {
+        "host",
+        "cookie",
+        "content-length",
+        "authorization",
+        "accept-encoding",
+    }
     headers = {k: v for k, v in request.headers.items() if k.lower() not in dropped_request_headers}
     proxy_header = str(cfg.get("authProxyUserHeader") or "X-WEBAUTH-USER")
     headers = strip_incoming_auth_proxy_headers(headers, proxy_header)

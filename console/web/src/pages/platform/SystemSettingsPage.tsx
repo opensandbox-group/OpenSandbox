@@ -36,6 +36,8 @@ import { platformSettingsSavePayload } from '../../utils/platformSettingsSave';
 export function SystemSettingsPage() {
   const { user } = useAuth();
   const [form] = Form.useForm<PlatformGrafanaSettings>();
+  const grafanaEnabled = Form.useWatch('enabled', form) ?? false;
+  const [activeTab, setActiveTab] = useState<'grafana' | 'recommendation'>('grafana');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [meta, setMeta] = useState<{ persisted?: boolean; source?: string }>({});
@@ -65,6 +67,20 @@ export function SystemSettingsPage() {
       setMeta({ persisted: data.persisted, source: data.source });
       message.success('已保存');
     } catch (e) {
+      if (e && typeof e === 'object' && 'errorFields' in e) {
+        const errObj = e as {
+          errorFields?: Array<{ name?: Array<string | number>; errors?: string[] }>;
+        };
+        const first = errObj.errorFields?.[0];
+        const firstRoot = first?.name?.[0];
+        if (firstRoot === 'resourceRecommendation') {
+          setActiveTab('recommendation');
+        } else if (firstRoot !== undefined) {
+          setActiveTab('grafana');
+        }
+        message.error(first?.errors?.[0] || '请检查表单输入项');
+        return;
+      }
       if (e instanceof Error && e.message) {
         message.error(e.message);
       }
@@ -88,24 +104,38 @@ export function SystemSettingsPage() {
             登录密码。
           </Typography.Paragraph>
           <Form.Item name="enabled" label="启用沙箱监控" valuePropName="checked">
-            <Switch />
+            <Switch
+              onChange={(checked) => {
+                if (!checked) {
+                  form.setFields([
+                    { name: 'baseUrl', errors: [] },
+                    { name: 'dashboardSlug', errors: [] },
+                    { name: 'dashboardUid', errors: [] },
+                  ]);
+                }
+              }}
+            />
           </Form.Item>
           <Form.Item
             name="baseUrl"
             label="Grafana 根地址"
-            rules={[{ required: true, message: '请输入 Grafana 地址' }]}
+            rules={[{ required: Boolean(grafanaEnabled), message: '请输入 Grafana 地址' }]}
           >
             <Input placeholder="https://grafana-uop.example.com" />
           </Form.Item>
           <Form.Item
             name="dashboardSlug"
             label="Dashboard slug"
-            rules={[{ required: true }]}
+            rules={[{ required: Boolean(grafanaEnabled), message: '请输入 Dashboard slug' }]}
             extra="例如 opensandbox-pod-node"
           >
             <Input />
           </Form.Item>
-          <Form.Item name="dashboardUid" label="Dashboard UID" rules={[{ required: true }]}>
+          <Form.Item
+            name="dashboardUid"
+            label="Dashboard UID"
+            rules={[{ required: Boolean(grafanaEnabled), message: '请输入 Dashboard UID' }]}
+          >
             <Input placeholder="711161a" />
           </Form.Item>
           <Form.Item name="refresh" label="刷新间隔">
@@ -257,7 +287,11 @@ export function SystemSettingsPage() {
 
       <Card loading={loading}>
         <Form form={form} layout="vertical" style={{ maxWidth: 720 }}>
-          <Tabs defaultActiveKey="grafana" items={tabItems} />
+          <Tabs
+            activeKey={activeTab}
+            onChange={(key) => setActiveTab(key as 'grafana' | 'recommendation')}
+            items={tabItems}
+          />
           <Space style={{ marginTop: 8 }}>
             <Button type="primary" loading={saving} onClick={() => void onSave()}>
               保存全部设置

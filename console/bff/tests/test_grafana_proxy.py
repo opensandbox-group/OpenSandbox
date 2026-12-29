@@ -181,6 +181,14 @@ def test_strip_incoming_auth_proxy_headers_is_case_insensitive():
     headers = {
         "x-webauth-user": "attacker",
         "X-WEBAUTH-USER": "attacker",
+        "X-WEBAUTH-ROLE": "Admin",
+        "X-WEBAUTH-GROUPS": "admins",
+        "X-WEBAUTH-NAME": "Admin",
+        "X-WEBAUTH-EMAIL": "admin@example.com",
+        "X-JWT-Assertion": "eyJhbGciOiJIUzI1NiJ9.e30.sig",
+        "X-Grafana-User": "admin",
+        "X-Forwarded-Groups": "admins",
+        "Remote-Groups": "admins",
         "accept": "application/json",
     }
     stripped = strip_incoming_auth_proxy_headers(headers, "X-WEBAUTH-USER")
@@ -192,3 +200,41 @@ def test_tenant_grafana_ds_query_requires_namespace():
     denied = b'{"queries":[{"expr":"up{namespace=\\"other\\"}"}]}'
     assert tenant_grafana_ds_query_allowed(allowed, "ns-acme")
     assert not tenant_grafana_ds_query_allowed(denied, "ns-acme")
+
+
+def test_tenant_ds_query_blocks_bare_selectors_and_string_literal_spoofing():
+    # Bare vector selector combined with a dummy scoped selector
+    assert not tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"container_cpu_usage_seconds_total or up{namespace=\\"ns-a\\"}"}]}',
+        "ns-a",
+    )
+    assert not tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"sum(rate(container_cpu_usage_seconds_total[5m])) by (namespace, pod) or up{namespace=\\"ns-a\\"}"}]}',
+        "ns-a",
+    )
+    # Single-quoted and backtick string literal spoofing
+    assert not tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"kube_pod_info{pod!=\'namespace=\\"ns-a\\"\'}"}]}',
+        "ns-a",
+    )
+    assert not tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"label_replace(kube_pod_info, \\"x\\", `{namespace=\\"ns-a\\"}`, \\"pod\\", \\".*\\")"}]}',
+        "ns-a",
+    )
+    # Valid complex PromQL queries with aggregation modifiers and quotes
+    assert tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\\"ns-a\\", pod=~\\"sbx-.*\\"}[5m]))"}]}',
+        "ns-a",
+    )
+    assert tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"histogram_quantile(0.95, sum(rate(http_duration_bucket{namespace=\\"ns-a\\"}[5m])) by (le))"}]}',
+        "ns-a",
+    )
+    assert tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"up{namespace=\'ns-a\'}"}]}',
+        "ns-a",
+    )
+    assert tenant_grafana_ds_query_allowed(
+        b'{"queries":[{"expr":"up{namespace=`ns-a`}"}]}',
+        "ns-a",
+    )

@@ -105,8 +105,6 @@ def grafana_proxy_allowed(path: str, method: str) -> bool:
 
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
-_SELECTOR_RE = re.compile(r"\{([^{}]*)\}")
-_NAMESPACE_MATCHER_RE = re.compile(r'\bnamespace\s*(=~|!=|!~|=)\s*"([^"]*)"')
 _ALWAYS_STRIPPED_AUTH_HEADERS = frozenset(
     {
         "x-webauth-user",
@@ -115,6 +113,55 @@ _ALWAYS_STRIPPED_AUTH_HEADERS = frozenset(
         "remote-user",
     }
 )
+_STRIPPED_AUTH_HEADER_PREFIXES = (
+    "x-webauth-",
+    "x-grafana-",
+    "x-forwarded-",
+    "x-jwt-",
+    "remote-",
+)
+_PROMQL_AGGREGATORS = frozenset(
+    {
+        "sum",
+        "min",
+        "max",
+        "avg",
+        "group",
+        "stddev",
+        "stdvar",
+        "count",
+        "count_values",
+        "bottomk",
+        "topk",
+        "quantile",
+        "limitk",
+        "limit_ratio",
+    }
+)
+_PROMQL_LABEL_CLAUSE_KEYWORDS = frozenset(
+    {
+        "by",
+        "without",
+        "on",
+        "ignoring",
+        "group_left",
+        "group_right",
+    }
+)
+_PROMQL_KEYWORDS = frozenset(
+    {
+        "and",
+        "or",
+        "unless",
+        "bool",
+        "offset",
+        "atan2",
+        "inf",
+        "nan",
+    }
+    | _PROMQL_LABEL_CLAUSE_KEYWORDS
+)
+_PROMQL_MATCHER_OPS = frozenset({"=", "!=", "=~", "!~"})
 
 
 def grafana_proxy_allowed_for_role(path: str, method: str, role: str) -> bool:
@@ -142,33 +189,178 @@ def grafana_proxy_allowed_for_role(path: str, method: str, role: str) -> bool:
 
 
 def strip_incoming_auth_proxy_headers(headers: dict[str, str], settings_header: str) -> dict[str, str]:
-    """Drop spoofed Grafana auth-proxy values regardless of header name casing."""
+    """Drop spoofed Grafana auth-proxy and JWT headers regardless of casing."""
     blocked = set(_ALWAYS_STRIPPED_AUTH_HEADERS)
     if settings_header.strip():
         blocked.add(settings_header.strip().lower())
-    return {key: value for key, value in headers.items() if key.lower() not in blocked}
+    return {
+        key: value
+        for key, value in headers.items()
+        if (lower := key.lower()) not in blocked
+        and not lower.startswith(_STRIPPED_AUTH_HEADER_PREFIXES)
+    }
+
+
+def _tokenize_promql(expr: str) -> list[tuple[str, str]] | None:
+    """Tokenize PromQL into (kind, value) pairs, rejecting comments and invalid literals."""
+    tokens: list[tuple[str, str]] = []
+    n = len(expr)
+    i = 0
+    while i < n:
+        ch = expr[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "#":
+            return None
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            chars: list[str] = []
+            closed = False
+            while i < n:
+                cur = expr[i]
+                if cur == "\\":
+                    i += 1
+                    if i >= n:
+                        return None
+                    esc = expr[i]
+                    chars.append({"n": "\n", "t": "\t", "r": "\r"}.get(esc, esc))
+                    i += 1
+                    continue
+                if cur == quote:
+                    closed = True
+                    i += 1
+                    break
+                chars.append(cur)
+                i += 1
+            if not closed:
+                return None
+            tokens.append(("STRING", "".join(chars)))
+            continue
+        if ch == "`":
+            end = expr.find("`", i + 1)
+            if end == -1:
+                return None
+            tokens.append(("STRING", expr[i + 1 : end]))
+            i = end + 1
+            continue
+        if ch in "{}()[],":
+            tokens.append((ch, ch))
+            i += 1
+            continue
+        if expr[i : i + 2] in ("=~", "!~", "!=", "==", "<=", ">="):
+            tokens.append(("OP", expr[i : i + 2]))
+            i += 2
+            continue
+        if ch in "=<>+-*/%^@":
+            tokens.append(("OP", ch))
+            i += 1
+            continue
+        if ch.isdigit() or (ch == "." and i + 1 < n and expr[i + 1].isdigit()):
+            j = i + 1
+            while j < n and (expr[j].isalnum() or expr[j] in "._+-"):
+                # Stop +/- unless immediately after scientific exponent e/E.
+                if expr[j] in "+-" and expr[j - 1] not in "eE":
+                    break
+                j += 1
+            tokens.append(("NUMBER", expr[i:j]))
+            i = j
+            continue
+        if ch.isalpha() or ch in "_:":
+            j = i + 1
+            while j < n and (expr[j].isalnum() or expr[j] in "_:"):
+                j += 1
+            tokens.append(("IDENT", expr[i:j]))
+            i = j
+            continue
+        return None
+    return tokens
+
+
+def _validate_selector_tokens(tokens: list[tuple[str, str]], start: int, ns: str) -> int | None:
+    """Validate a ``{...}`` matcher block starting at ``start``; return next index or None."""
+    n = len(tokens)
+    i = start + 1
+    has_exact_ns = False
+    while i < n and tokens[i][0] != "}":
+        if i + 2 >= n:
+            return None
+        lbl_kind, lbl_val = tokens[i]
+        op_kind, op_val = tokens[i + 1]
+        val_kind, val_str = tokens[i + 2]
+        if lbl_kind != "IDENT" or op_kind != "OP" or op_val not in _PROMQL_MATCHER_OPS or val_kind != "STRING":
+            return None
+        if lbl_val == "namespace":
+            if op_val != "=" or val_str != ns:
+                return None
+            has_exact_ns = True
+        i += 3
+        if i < n and tokens[i][0] == ",":
+            i += 1
+        elif i < n and tokens[i][0] != "}":
+            return None
+    if i >= n or tokens[i][0] != "}" or not has_exact_ns:
+        return None
+    return i + 1
 
 
 def _promql_scoped_to_namespace(expr: str, ns: str) -> bool:
-    """Ensure a PromQL expression cannot read metrics outside ``ns``.
+    """Ensure every vector selector in a PromQL expression is scoped to ``namespace="<ns>"``."""
+    tokens = _tokenize_promql(expr)
+    if not tokens:
+        return False
 
-    Rejects comments (which could hide a fake ``namespace="..."``), rejects any
-    namespace matcher that is not an exact ``namespace="<ns>"``, and requires
-    every metric selector block ``{...}`` to include ``namespace="<ns>"``.
-    """
-    if "#" in expr:
-        return False
-    selectors = _SELECTOR_RE.findall(expr)
-    if not selectors:
-        return False
-    for block in selectors:
-        matches = _NAMESPACE_MATCHER_RE.findall(block)
-        if not matches:
-            return False
-        for op, val in matches:
-            if op != "=" or val != ns:
+    selector_count = 0
+    n = len(tokens)
+    i = 0
+    while i < n:
+        kind, val = tokens[i]
+        if kind == "{":
+            next_i = _validate_selector_tokens(tokens, i, ns)
+            if next_i is None:
                 return False
-    return True
+            selector_count += 1
+            i = next_i
+            continue
+        if kind == "IDENT":
+            lower = val.lower()
+            next_tok = tokens[i + 1] if i + 1 < n else None
+            if lower in _PROMQL_LABEL_CLAUSE_KEYWORDS:
+                i += 1
+                if i < n and tokens[i][0] == "(":
+                    i += 1
+                    while i < n and tokens[i][0] != ")":
+                        if tokens[i][0] not in ("IDENT", ","):
+                            return False
+                        i += 1
+                    if i >= n:
+                        return False
+                    i += 1
+                continue
+            if lower in _PROMQL_KEYWORDS:
+                i += 1
+                continue
+            if lower in _PROMQL_AGGREGATORS and next_tok is not None and (
+                next_tok[0] == "(" or (next_tok[0] == "IDENT" and next_tok[1].lower() in ("by", "without"))
+            ):
+                i += 1
+                continue
+            if next_tok is not None and next_tok[0] == "(":
+                i += 1
+                continue
+            if next_tok is not None and next_tok[0] == "{":
+                next_i = _validate_selector_tokens(tokens, i + 1, ns)
+                if next_i is None:
+                    return False
+                selector_count += 1
+                i = next_i
+                continue
+            # Bare metric selector without {namespace="<ns>"}.
+            return False
+        i += 1
+
+    return selector_count > 0
 
 
 def tenant_grafana_ds_query_allowed(body: bytes, namespace: str) -> bool:
