@@ -12,6 +12,11 @@ namespaceOverride: ""
 # -- Image pull secrets for the server deployment. Each entry: {name: <secret-name>}.
 imagePullSecrets: []
 
+# -- Optional namespaced SnapshotRecord permissions. Install the CRD separately.
+snapshotMetadata:
+  enabled: false
+  namespace: ""
+
 # RBAC configuration for the server ServiceAccount
 rbac:
   # -- Specifies whether RBAC resources should be created for the server ServiceAccount.

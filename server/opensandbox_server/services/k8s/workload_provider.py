@@ -109,7 +109,8 @@ class WorkloadProvider(ABC):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
-        egress_signing_private_pem: Optional[str] = None,
+        egress_env: Optional[Dict[str, Optional[str]]] = None,
+        restore_from_snapshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Create a new workload resource, raising ApiException on failure.

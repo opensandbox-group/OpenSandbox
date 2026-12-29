@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Callable
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -155,6 +155,7 @@ from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa:
     close_lifecycle_history_repository,
 )
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
+from opensandbox_server.repositories.snapshots.factory import close_snapshot_repositories  # noqa: E402
 from opensandbox_server.services.lifecycle_history import (  # noqa: E402
     drain_lifecycle_history_renewals,
 )
@@ -205,6 +206,7 @@ async def _shutdown_lifespan_resources(app: FastAPI) -> None:
         await _run_step("sandbox_service.close", sandbox_service.close)
     await _run_step("snapshot_service.close", snapshot_service.close)
     await _run_step("close_snapshot_repository", close_snapshot_repository)
+    await _run_step("close_snapshot_repositories", close_snapshot_repositories)
     await _run_step("drain_lifecycle_history_renewals", drain_lifecycle_history_renewals)
     await _run_step("close_lifecycle_history_repository", close_lifecycle_history_repository)
     await _run_step("close_template_service", close_template_service)
@@ -318,6 +320,8 @@ async def lifespan(app: FastAPI):
         else:
             app.state.idle_pause_sweeper = None
 
+        if app_config.runtime.type == "kubernetes":
+            snapshot_service.start_reconcile()
         yield
     finally:
         await _shutdown_lifespan_resources(app)
@@ -527,6 +531,41 @@ def _openapi_without_validation_422() -> dict[str, Any]:
 
 
 app.openapi = _openapi_without_validation_422  # type: ignore[method-assign]
+
+
+@app.exception_handler(RuntimeError)
+async def runtime_error_exception_handler(request: Request, exc: RuntimeError) -> JSONResponse:
+    """
+    Convert unhandled provider RuntimeErrors into the standard error schema.
+    """
+    logger.error(
+        "Unhandled RuntimeError on %s %s: %s",
+        request.method,
+        request.url.path,
+        exc,
+        exc_info=True,
+    )
+    content = _normalize_error_detail(str(exc))
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=content,
+    )
+
+
+@app.exception_handler(Exception)
+async def sandbox_unhandled_exception_handler(request: Request, exc: Exception):
+    """
+    Catch-all for unhandled exceptions: the API contract declares JSON
+    ErrorResponse bodies on 500, and SDK clients parse every non-2xx body as
+    JSON.
+    """
+    logger.exception(
+        "Unhandled exception serving %s %s", request.method, request.url.path
+    )
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content=_normalize_error_detail(DEFAULT_ERROR_MESSAGE),
+    )
 
 
 @app.get("/health")

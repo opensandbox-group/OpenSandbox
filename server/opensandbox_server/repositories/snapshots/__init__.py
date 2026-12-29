@@ -12,29 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Snapshot persistence backends.
-
-Resolve backend exports lazily. The backends import service models, and
-service initialization loads the snapshot factory through snapshot_restore.
-Keep importing the package itself independent of service initialization.
-"""
+"""Snapshot persistence backends with lazy exports to avoid service import cycles."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
-    from opensandbox_server.repositories.snapshots.postgresql import (
-        PostgreSQLSnapshotRepository,
+    from opensandbox_server.repositories.snapshots.factory import (
+        close_snapshot_repository,
+        create_snapshot_repository,
+        get_snapshot_repository,
     )
+    from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
     from opensandbox_server.repositories.snapshots.sqlite import SQLiteSnapshotRepository
 
 __all__ = [
-    "SQLiteSnapshotRepository",
     "PostgreSQLSnapshotRepository",
+    "SQLiteSnapshotRepository",
+    "close_snapshot_repository",
     "create_snapshot_repository",
+    "get_snapshot_repository",
 ]
 
 
@@ -44,13 +42,15 @@ def __getattr__(name: str) -> Any:
 
         return SQLiteSnapshotRepository
     if name == "PostgreSQLSnapshotRepository":
-        from opensandbox_server.repositories.snapshots.postgresql import (
-            PostgreSQLSnapshotRepository,
-        )
+        from opensandbox_server.repositories.snapshots.postgresql import PostgreSQLSnapshotRepository
 
         return PostgreSQLSnapshotRepository
-    if name == "create_snapshot_repository":
-        from opensandbox_server.repositories.snapshots.factory import create_snapshot_repository
+    if name in {
+        "close_snapshot_repository",
+        "create_snapshot_repository",
+        "get_snapshot_repository",
+    }:
+        from opensandbox_server.repositories.snapshots import factory
 
-        return create_snapshot_repository
+        return getattr(factory, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

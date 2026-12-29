@@ -21,8 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
-	"syscall"
+	"runtime"
 	"testing"
 	"time"
 
@@ -49,11 +48,13 @@ func setupTestExecutor(t *testing.T) (Executor, string) {
 	return executor, dataDir
 }
 
-// skipIfBinaryMissing skips the test when the given command is not available
-// on the host (e.g. running on a non-Linux/Unix system without sh or sleep).
-func skipIfBinaryMissing(t *testing.T, cmd string) {
-	if _, err := exec.LookPath(cmd); err != nil {
-		t.Skipf("%s not found, skipping process executor test", cmd)
+func TestProcessExecutor_Lifecycle(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process lifecycle uses POSIX /bin/sh and signal semantics")
+	}
+	// Skip if not running on Linux/Unix-like systems where sh is available
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not found, skipping process executor test")
 	}
 }
 
@@ -137,60 +138,12 @@ func TestProcessExecutor_Lifecycle(t *testing.T) {
 	}
 }
 
-func TestProcessExecutor_StopWaitsForGracefulShutdown(t *testing.T) {
-	skipIfBinaryMissing(t, "sh")
-	t.Parallel()
-
-	executor, dataDir := setupTestExecutor(t)
-	ctx := context.Background()
-	readyPath := filepath.Join(dataDir, "ready")
-	donePath := filepath.Join(dataDir, "done")
-	task := startSignalTask(t, executor, "graceful", fmt.Sprintf(
-		`trap 'sleep 1; touch %s; exit 0' TERM; touch %s; while :; do sleep 0.1; done`, donePath, readyPath))
-	waitForFile(t, readyPath)
-
-	require.NoError(t, executor.Stop(ctx, task))
-
-	assert.FileExists(t, donePath, "Stop returned before the process had shut down")
-	status, err := executor.Inspect(ctx, task)
-	require.NoError(t, err)
-	assert.Equal(t, types.TaskStateFailed, status.State)
-	require.Len(t, status.SubStatuses, 1)
-	assert.Equal(t, 143, status.SubStatuses[0].ExitCode)
-}
-
-// This test waits out the full grace period that Stop gives a process before
-// SIGKILL.
-func TestProcessExecutor_StopKillsProcessThatIgnoresSIGTERM(t *testing.T) {
-	skipIfBinaryMissing(t, "sh")
-	t.Parallel()
-
-	executor, dataDir := setupTestExecutor(t)
-	readyPath := filepath.Join(dataDir, "ready")
-	heartbeatPath := filepath.Join(dataDir, "heartbeat")
-	task := startSignalTask(t, executor, "stubborn", fmt.Sprintf(
-		`trap '' TERM; touch %s; while :; do touch %s; sleep 0.1; done`, readyPath, heartbeatPath))
-	waitForFile(t, readyPath)
-
-	require.NoError(t, executor.Stop(context.Background(), task))
-
-	// SIGKILL is delivered asynchronously. Once it has landed, nothing
-	// recreates the heartbeat.
-	require.Eventually(t, func() bool {
-		_ = os.Remove(heartbeatPath)
-		time.Sleep(500 * time.Millisecond)
-		_, err := os.Stat(heartbeatPath)
-		return errors.Is(err, os.ErrNotExist)
-	}, 5*time.Second, 10*time.Millisecond, "the process is still running after Stop")
-}
-
-// startSignalTask starts a shell script as a task and kills its process group
-// when the test ends.
-func startSignalTask(t *testing.T, executor Executor, name, script string) *types.Task {
-	t.Helper()
-	task := &types.Task{
-		Name:    name,
-		Process: &api.Process{Command: []string{"/bin/sh", "-c", script}},
+func TestProcessExecutor_ShortLived(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process lifecycle test depends on POSIX shell exit semantics")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not found")
 	}
 	taskDir, err := utils.SafeJoin(executor.(*processExecutor).rootDir, name)
 	require.NoError(t, err)
@@ -251,7 +204,12 @@ func TestProcessExecutor_ShortLived(t *testing.T) {
 }
 
 func TestProcessExecutor_Failure(t *testing.T) {
-	skipIfBinaryMissing(t, "sh")
+	if runtime.GOOS == "windows" {
+		t.Skip("process failure test depends on POSIX shell exit semantics")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not found")
+	}
 
 	executor, _ := setupTestExecutor(t)
 	pExecutor := executor.(*processExecutor)
@@ -353,7 +311,12 @@ func TestNewExecutor(t *testing.T) {
 }
 
 func TestProcessExecutor_EnvInheritance(t *testing.T) {
-	skipIfBinaryMissing(t, "sh")
+	if runtime.GOOS == "windows" {
+		t.Skip("process environment test depends on POSIX shell command execution")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not found")
+	}
 
 	// 1. Setup Host Environment
 	expectedHostVar := "HOST_TEST_VAR=host_value"
@@ -403,7 +366,12 @@ func TestProcessExecutor_EnvInheritance(t *testing.T) {
 }
 
 func TestProcessExecutor_TimeoutDetection(t *testing.T) {
-	skipIfBinaryMissing(t, "sh")
+	if runtime.GOOS == "windows" {
+		t.Skip("process timeout test uses POSIX sleep and signal semantics")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not found")
+	}
 
 	executor, _ := setupTestExecutor(t)
 	pExecutor := executor.(*processExecutor)

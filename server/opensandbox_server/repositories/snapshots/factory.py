@@ -19,14 +19,10 @@ Factory for selecting the configured snapshot repository backend.
 from __future__ import annotations
 
 from functools import cache
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 from opensandbox_server.config import AppConfig, get_config
-
-# Backends import service models. Importing services also loads this factory
-# through snapshot_restore, so resolve the backend only when constructing it.
-if TYPE_CHECKING:
-    from opensandbox_server.services.snapshot_repository import SnapshotRepository
+from opensandbox_server.services.snapshot_repository import SnapshotRepository
 
 
 def create_snapshot_repository(
@@ -56,6 +52,7 @@ def create_snapshot_repository(
             max_pool_size=postgresql_config.max_pool_size,
             connect_timeout_seconds=postgresql_config.connect_timeout_seconds,
             pool_timeout_seconds=postgresql_config.pool_timeout_seconds,
+            auto_migrate=postgresql_config.auto_migrate,
         )
 
     raise ValueError(
@@ -83,3 +80,13 @@ __all__ = [
     "create_snapshot_repository",
     "get_snapshot_repository",
 ]
+
+
+def close_snapshot_repositories() -> None:
+    with _kubernetes_repositories_lock:
+        repositories = list(_kubernetes_repositories.values())
+        _kubernetes_repositories.clear()
+    for repository in repositories:
+        close = getattr(repository, "close", None)
+        if callable(close):
+            close()

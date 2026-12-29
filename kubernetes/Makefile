@@ -37,6 +37,24 @@ help: ## Display this help.
 
 ##@ Development
 
+.PHONY: test-vm-capability
+test-vm-capability: ## Validate the local VM evidence gate; does not run a live runtime canary.
+	go test ./test/vm_snapshot/... -count=1
+
+.PHONY: test-vm-acceptance
+test-vm-acceptance: ## Validate the full OSEP evidence gate; missing live stories remain blocked.
+	go test ./test/vm_snapshot/... -count=1
+
+VM_ACCEPTANCE_EVIDENCE ?=
+.PHONY: test-vm-acceptance-report
+test-vm-acceptance-report: ## Report actual acceptance from VM_ACCEPTANCE_EVIDENCE; incomplete evidence fails closed.
+	go run ./test/vm_snapshot/cmd/acceptance-report --evidence "$(VM_ACCEPTANCE_EVIDENCE)"
+
+.PHONY: test-vm-protocol-preflight
+VM_PREFLIGHT_PYTHON ?= python3
+test-vm-protocol-preflight: ## Run offline checkpoint binding validator unit tests (Python with protobuf required).
+	cd test/vm_snapshot && $(VM_PREFLIGHT_PYTHON) -m unittest test_protocol_preflight -v
+
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
 	$(CONTROLLER_GEN) rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
@@ -48,6 +66,10 @@ manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and Cust
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
 	$(CONTROLLER_GEN) object:headerFile="hack/boilerplate.go.txt" paths="./..."
+
+.PHONY: sync-snapshotrecord-crd
+sync-snapshotrecord-crd: manifests ## Sync the generated SnapshotRecord schema into the Helm wrapper.
+	python3 hack/sync-snapshotrecord-crd.py
 
 .PHONY: fmt
 fmt: ## Run go fmt against code.
@@ -377,3 +399,163 @@ mv $(1) $(1)-$(3) ;\
 } ;\
 ln -sf $(1)-$(3) $(1)
 endef
+
+.PHONY: operator-sdk
+OPERATOR_SDK ?= $(LOCALBIN)/operator-sdk
+operator-sdk: ## Download operator-sdk locally if necessary.
+ifeq (,$(wildcard $(OPERATOR_SDK)))
+ifeq (, $(shell which operator-sdk 2>/dev/null))
+	@{ \
+	set -e ;\
+	mkdir -p $(dir $(OPERATOR_SDK)) ;\
+	OS=$(shell go env GOOS) && ARCH=$(shell go env GOARCH) && \
+	curl -sSLo $(OPERATOR_SDK) https://github.com/operator-framework/operator-sdk/releases/download/$(OPERATOR_SDK_VERSION)/operator-sdk_$${OS}_$${ARCH} ;\
+	chmod +x $(OPERATOR_SDK) ;\
+	}
+else
+OPERATOR_SDK = $(shell which operator-sdk)
+endif
+endif
+
+.PHONY: bundle
+bundle: manifests kustomize operator-sdk ## Generate bundle manifests and metadata, then validate generated files.
+	$(OPERATOR_SDK) generate kustomize manifests -q
+	cd config/manager && $(KUSTOMIZE) edit set image controller=$(CONTROLLER_IMG)
+	$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
+	$(OPERATOR_SDK) bundle validate ./bundle
+
+.PHONY: bundle-build
+bundle-build: ## Build the bundle image.
+	$(CONTAINER_TOOL) build $(DOCKER_BUILD_ARGS) -f bundle.Dockerfile -t $(BUNDLE_IMG) .
+
+.PHONY: bundle-push
+bundle-push: ## Push the bundle image.
+	$(MAKE) docker-push CONTROLLER_IMG=$(BUNDLE_IMG)
+
+.PHONY: opm
+OPM = $(LOCALBIN)/opm
+opm: ## Download opm locally if necessary.
+ifeq (,$(wildcard $(OPM)))
+ifeq (,$(shell which opm 2>/dev/null))
+	@{ \
+	set -e ;\
+	mkdir -p $(dir $(OPM)) ;\
+	OS=$(shell go env GOOS) && ARCH=$(shell go env GOARCH) && \
+	curl -sSLo $(OPM) https://github.com/operator-framework/operator-registry/releases/download/v1.55.0/$${OS}-$${ARCH}-opm ;\
+	chmod +x $(OPM) ;\
+	}
+else
+OPM = $(shell which opm)
+endif
+endif
+
+# A comma-separated list of bundle images (e.g. make catalog-build BUNDLE_IMGS=example.com/operator-bundle:v0.1.0,example.com/operator-bundle:v0.2.0).
+# These images MUST exist in a registry and be pull-able.
+BUNDLE_IMGS ?= $(BUNDLE_IMG)
+
+# The image tag given to the resulting catalog image (e.g. make catalog-build CATALOG_IMG=example.com/operator-catalog:v0.2.0).
+CATALOG_IMG ?= $(IMAGE_TAG_BASE)-catalog:v$(VERSION)
+
+# Set CATALOG_BASE_IMG to an existing catalog image tag to add $BUNDLE_IMGS to that image.
+ifneq ($(origin CATALOG_BASE_IMG), undefined)
+FROM_INDEX_OPT := --from-index $(CATALOG_BASE_IMG)
+endif
+
+# Build a catalog image by adding bundle images to an empty catalog using the operator package manager tool, 'opm'.
+# This recipe invokes 'opm' in 'semver' bundle add mode. For more information on add modes, see:
+# https://github.com/operator-framework/community-operators/blob/7f1438c/docs/packaging-operator.md#updating-your-existing-operator
+.PHONY: catalog-build
+catalog-build: opm ## Build a catalog image.
+	$(OPM) index add --container-tool $(CONTAINER_TOOL) --mode semver --tag $(CATALOG_IMG) --bundles $(BUNDLE_IMGS) $(FROM_INDEX_OPT)
+
+# Push the catalog image.
+.PHONY: catalog-push
+catalog-push: ## Push a catalog image.
+	$(MAKE) docker-push CONTROLLER_IMG=$(CATALOG_IMG)
+
+##@ Helm
+
+# Helm chart configuration
+HELM_CHART_PATH ?= charts/opensandbox-controller
+HELM_CHART_VERSION ?= $(VERSION)
+
+CHART_TEST_PYTHON ?= python3
+.PHONY: test-server-chart
+test-server-chart: ## Render server chart regressions; requires Helm and Python with PyYAML.
+	$(CHART_TEST_PYTHON) -m unittest discover -s test/helm -p 'test_*.py' -v
+
+.PHONY: helm-lint
+helm-lint: ## Lint the Helm chart
+	@echo "Linting Helm chart..."
+	helm lint $(HELM_CHART_PATH)
+
+.PHONY: helm-template
+helm-template: ## Generate Kubernetes manifests from Helm chart
+	@echo "Generating manifests from Helm chart..."
+	helm template opensandbox-controller $(HELM_CHART_PATH) \
+		--set controller.image.repository=$(IMAGE_TAG_BASE) \
+		--set controller.image.tag=v$(VERSION)
+
+.PHONY: helm-template-debug
+helm-template-debug: ## Generate Kubernetes manifests with debug output
+	@echo "Generating manifests from Helm chart with debug..."
+	helm template opensandbox-controller $(HELM_CHART_PATH) \
+		--set controller.image.repository=$(IMAGE_TAG_BASE) \
+		--set controller.image.tag=v$(VERSION) \
+		--debug
+
+.PHONY: helm-package
+helm-package: ## Package the Helm chart
+	@echo "Packaging Helm chart..."
+	@mkdir -p dist
+	helm package $(HELM_CHART_PATH) -d dist/ --version $(HELM_CHART_VERSION) --app-version $(VERSION)
+
+.PHONY: helm-install
+helm-install: ## Install the Helm chart
+	@echo "Installing Helm chart..."
+	helm install opensandbox-controller $(HELM_CHART_PATH) \
+		--set controller.image.repository=$(IMAGE_TAG_BASE) \
+		--set controller.image.tag=v$(VERSION) \
+		--namespace opensandbox-system \
+		--create-namespace
+
+.PHONY: helm-upgrade
+helm-upgrade: ## Upgrade the Helm chart
+	@echo "Upgrading Helm chart..."
+	helm upgrade opensandbox-controller $(HELM_CHART_PATH) \
+		--set controller.image.repository=$(IMAGE_TAG_BASE) \
+		--set controller.image.tag=v$(VERSION) \
+		--namespace opensandbox-system
+
+.PHONY: helm-uninstall
+helm-uninstall: ## Uninstall the Helm chart
+	@echo "Uninstalling Helm chart..."
+	helm uninstall opensandbox-controller --namespace opensandbox-system
+
+.PHONY: helm-test
+helm-test: ## Run Helm chart tests
+	@echo "Running Helm chart tests..."
+	helm test opensandbox-controller --namespace opensandbox-system
+
+.PHONY: helm-docs
+helm-docs: ## Generate Helm chart documentation (requires helm-docs)
+	@if command -v helm-docs >/dev/null 2>&1; then \
+		echo "Generating Helm chart documentation..."; \
+		helm-docs $(HELM_CHART_PATH); \
+	else \
+		echo "helm-docs is not installed. Install it with: go install github.com/norwoodj/helm-docs/cmd/helm-docs@latest"; \
+		exit 1; \
+	fi
+
+.PHONY: helm-dry-run
+helm-dry-run: ## Perform a dry-run install of the Helm chart
+	@echo "Performing dry-run installation..."
+	helm install opensandbox-controller $(HELM_CHART_PATH) \
+		--set controller.image.repository=$(IMAGE_TAG_BASE) \
+		--set controller.image.tag=v$(VERSION) \
+		--namespace opensandbox-system \
+		--create-namespace \
+		--dry-run --debug
+
+.PHONY: helm-all
+helm-all: helm-lint helm-package ## Run all Helm-related tasks (lint and package)

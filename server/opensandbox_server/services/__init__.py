@@ -21,6 +21,7 @@ from opensandbox_server.services.factory import create_sandbox_service
 from opensandbox_server.services.sandbox_service import SandboxService
 from opensandbox_server.services.snapshot_models import (
     SnapshotRecord,
+    SnapshotRestoreReference,
     SnapshotRestoreConfig,
     SnapshotState,
     SnapshotStatusRecord,
@@ -47,6 +48,7 @@ __all__ = [
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",
     "SnapshotRecord",
+    "SnapshotRestoreReference",
     "SnapshotRepository",
     "SnapshotRuntime",
     "SnapshotRuntimeStatus",

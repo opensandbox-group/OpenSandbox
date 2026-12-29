@@ -74,6 +74,8 @@ EXAMPLE_FILE_MAP = {
     "docker-zh": "example.config.zh.toml",
     "k8s": "example.config.k8s.toml",
     "k8s-zh": "example.config.k8s.zh.toml",
+    "flux": "example.config.flux.toml",
+    "flux-ha": "example.config.flux.ha.toml",
 }
 
 
@@ -140,14 +142,27 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Report what would be migrated without writing to PostgreSQL.",
     )
 
+    subparsers.add_parser(
+        "migrate-db",
+        help="Apply the PostgreSQL snapshot schema migration and exit.",
+    )
+    subparsers.add_parser(
+        "verify-db",
+        help="Verify the PostgreSQL snapshot schema without performing DDL.",
+    )
+
     parser.epilog = (
         "Subcommands:\n"
-        "  init-config [path] [--example {docker,docker-zh,k8s,k8s-zh}] [--force]\n"
+        "  init-config [path] [--example {docker,docker-zh,k8s,k8s-zh,flux,flux-ha}] [--force]\n"
         "    Generate a config file. Without --example it renders the full skeleton (placeholders only).\n"
         "    --example    Copy a packaged example config.\n"
         "    --force      Overwrite destination if it exists.\n"
         "  migrate-snapshots --from <sqlite-path> --to <postgresql-dsn> [--dry-run]\n"
         "    Copy snapshot records from SQLite to PostgreSQL before switching store.type.\n"
+        "  --config <path> migrate-db\n"
+        "    Apply the configured PostgreSQL snapshot schema migration and exit.\n"
+        "  --config <path> verify-db\n"
+        "    Verify the configured PostgreSQL snapshot schema without DDL.\n"
     )
     return parser
 
@@ -316,8 +331,6 @@ def render_full_config(destination: str | Path | None = None, *, force: bool = F
         _render_section("ingress", IngressConfig),
         _render_section("storage", StorageConfig),
         _render_section("store", StoreConfig),
-        _render_section("execd", ExecdConfig),
-        _render_section("secure_runtime", SecureRuntimeConfig),
     ]
 
     content = "\n\n".join(sections) + "\n"
@@ -363,6 +376,37 @@ def main() -> None:
         )
         return
 
+    if args.command in {"migrate-db", "verify-db"}:
+        if args.config:
+            os.environ[CONFIG_ENV_VAR] = args.config
+        config = load_config()
+        if config.store.type != "postgresql":
+            print(
+                f"{args.command} requires [store] type = \"postgresql\" "
+                f"(current: {config.store.type})\n"
+            )
+            raise SystemExit(1)
+        dsn = config.store.postgresql.dsn
+        if dsn is None:
+            print(f"{args.command} requires a PostgreSQL DSN\n")
+            raise SystemExit(1)
+        from opensandbox_server.repositories.snapshots.postgresql import (
+            migrate_database,
+            verify_database,
+        )
+
+        try:
+            if args.command == "migrate-db":
+                migrate_database(dsn.get_secret_value())
+            else:
+                verify_database(dsn.get_secret_value())
+        except Exception as exc:  # noqa: BLE001
+            print(f"Failed to {args.command}: {exc}\n")
+            raise SystemExit(1)
+        action = "applied" if args.command == "migrate-db" else "verified"
+        print(f"OpenSandbox snapshot schema {action}\n")
+        return
+
     if args.config:
         os.environ[CONFIG_ENV_VAR] = args.config
 
@@ -382,6 +426,7 @@ def main() -> None:
         host=server_cfg.host,
         port=server_cfg.port,
         reload=args.reload,
+        workers=1 if args.reload else server_cfg.workers,
         log_config=log_config,
         timeout_keep_alive=server_cfg.timeout_keep_alive,
         backlog=server_cfg.backlog,

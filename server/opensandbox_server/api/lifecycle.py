@@ -25,6 +25,8 @@ from opensandbox_server.extensions import (
 )
 from opensandbox_server.config import get_config
 from opensandbox_server.api.schema import (
+    WarmSnapshotRequest,
+    SnapshotWarmResponse,
     CreateSnapshotRequest,
     CreateSandboxRequest,
     CreateSandboxResponse,
@@ -61,10 +63,7 @@ from opensandbox_server.services.lifecycle_history import (
     schedule_lifecycle_history_delete,
     schedule_lifecycle_history_metadata,
 )
-from opensandbox_server.services.snapshot_restore import (
-    resolve_sandbox_image_from_request,
-    snapshot_restore_inflight,
-)
+from opensandbox_server.services.snapshot_restore import snapshot_restore_inflight
 from opensandbox_server.services.snapshot_service import create_snapshot_service
 from opensandbox_server.services.validators import (
     normalize_network_policy_actions,
@@ -141,8 +140,6 @@ async def create_sandbox(
     async def _create() -> CreateSandboxResponse:
         nonlocal request
         with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
-            if not (request.template_id or "").strip():
-                request = await resolve_sandbox_image_from_request(request)
             return await sandbox_service.create_sandbox(request)
 
     result = await run_create_with_disconnect_rollback(http_request, sandbox_service, _create)
@@ -165,7 +162,7 @@ async def create_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def list_sandboxes(
+async def list_sandboxes(
     state: Optional[List[str]] = Query(None, description="Filter by lifecycle state. Pass multiple times for OR logic."),
     metadata: Optional[str] = Query(None, description="Arbitrary metadata key-value pairs for filtering (URL encoded)."),
     page: int = Query(1, ge=1, description="Page number for pagination"),
@@ -187,7 +184,8 @@ def list_sandboxes(
 
     logger.debug(f"ListSandboxes: {request.filter}")
 
-    return sandbox_service.list_sandboxes(request)
+    # Delegate to the service layer for filtering and pagination
+    return await sandbox_service.list_sandboxes(request)
 
 
 @router.get(
@@ -202,7 +200,7 @@ def list_sandboxes(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def get_sandbox(
+async def get_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Sandbox:
@@ -212,7 +210,8 @@ def get_sandbox(
     Returns the complete sandbox information including image specification,
     status, metadata, and timestamps.
     """
-    return sandbox_service.get_sandbox(sandbox_id)
+    # Delegate to the service layer for sandbox lookup
+    return await sandbox_service.get_sandbox(sandbox_id)
 
 
 @router.patch(
@@ -229,7 +228,7 @@ def get_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def patch_sandbox_metadata(
+async def patch_sandbox_metadata(
     sandbox_id: str,
     background_tasks: BackgroundTasks,
     patch: PatchSandboxMetadataRequest = Body(...),
@@ -243,9 +242,7 @@ def patch_sandbox_metadata(
     so a concurrent PATCH may revert a value another PATCH changed or resurrect a key it deleted;
     a PATCH on an fsb sandbox sends only its own keys, fenced by the sandbox UID and generation.
     """
-    sandbox = sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
-    schedule_lifecycle_history_metadata(background_tasks, sandbox)
-    return sandbox
+    return await sandbox_service.patch_sandbox_metadata(sandbox_id, patch)
 
 
 @router.delete(
@@ -260,7 +257,7 @@ def patch_sandbox_metadata(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def delete_sandbox(
+async def delete_sandbox(
     sandbox_id: str,
     background_tasks: BackgroundTasks,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -279,11 +276,8 @@ def delete_sandbox(
     currently no API operation that confirms execution termination; see
     issue #2396.
     """
-    final_sandbox = load_sandbox_for_history_delete(
-        lambda: sandbox_service.get_sandbox(sandbox_id)
-    )
-    sandbox_service.delete_sandbox(sandbox_id)
-    schedule_lifecycle_history_delete(background_tasks, sandbox_id, final_sandbox)
+    # Delegate to the service layer for deletion
+    await sandbox_service.delete_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -301,7 +295,7 @@ def delete_sandbox(
         503: {"model": ErrorResponse, "description": "Runtime backend is temporarily unavailable"},
     },
 )
-def pause_sandbox(
+async def pause_sandbox(
     sandbox_id: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
 ) -> Response:
@@ -311,7 +305,8 @@ def pause_sandbox(
     Pauses a running sandbox while preserving its state.
     Poll GET /sandboxes/{sandboxId} to track state transition through Pausing and eventually Paused.
     """
-    sandbox_service.pause_sandbox(sandbox_id)
+    # Delegate to the service layer for pause orchestration
+    await sandbox_service.pause_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -339,7 +334,7 @@ def pause_sandbox(
         503: {"model": ErrorResponse, "description": "Runtime backend or required affinity host is temporarily unavailable"},
     },
 )
-def resume_sandbox(
+async def resume_sandbox(
     sandbox_id: str,
     request: ResumeSandboxRequest | None = Body(None),
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -352,10 +347,8 @@ def resume_sandbox(
     Other Failed sandboxes return 409 Conflict.
     Poll GET /sandboxes/{sandboxId} to track progress through Resuming.
     """
-    if request is not None and request.timeout is not None:
-        sandbox_service.resume_sandbox_with_timeout(sandbox_id, request.timeout)
-    else:
-        sandbox_service.resume_sandbox(sandbox_id)
+    # Delegate to the service layer for resume orchestration
+    await sandbox_service.resume_sandbox(sandbox_id)
     return Response(status_code=status.HTTP_202_ACCEPTED)
 
 
@@ -373,7 +366,7 @@ def resume_sandbox(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-def renew_sandbox_expiration(
+async def renew_sandbox_expiration(
     sandbox_id: str,
     request: RenewSandboxExpirationRequest,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID", description="Unique request identifier for tracing"),
@@ -385,9 +378,8 @@ def renew_sandbox_expiration(
     This may shorten, preserve, or extend the current expiration.
     The creation-time limit server.max_sandbox_timeout_seconds does not apply.
     """
-    return renew_with_lifecycle_history(
-        sandbox_id, lambda: sandbox_service.renew_expiration(sandbox_id, request)
-    )
+    # Delegate to the service layer for expiration updates
+    return await sandbox_service.renew_expiration(sandbox_id, request)
 
 
 
@@ -396,9 +388,10 @@ def renew_sandbox_expiration(
     tags=["Snapshots"],
     response_model=Snapshot,
     response_model_exclude_none=True,
-    status_code=status.HTTP_202_ACCEPTED,
+    status_code=status.HTTP_201_CREATED,
     responses={
-        202: {"description": "Snapshot creation accepted"},
+        201: {"description": "Snapshot created synchronously with a terminal state"},
+        202: {"description": "VMSnapshot creation accepted; poll GET /snapshots/{snapshotId} for the terminal state"},
         400: {"model": ErrorResponse, "description": "The request was invalid or malformed"},
         401: {"model": ErrorResponse, "description": "Authentication credentials are missing or invalid"},
         403: {"model": ErrorResponse, "description": "The authenticated user lacks permission for this operation"},
@@ -416,10 +409,16 @@ def create_snapshot(
 ) -> Snapshot:
     """
     Create a persistent point-in-time snapshot from a sandbox.
+
+    Rootfs snapshots complete synchronously and return 201 with the final
+    state. VMSnapshot requests (OSEP-0015) are accepted asynchronously and
+    return 202 with state=Creating; poll GET /snapshots/{snapshotId}.
     """
     create_request = request or CreateSnapshotRequest()
     snapshot = snapshot_service.create_snapshot(sandbox_id, create_request)
     response.headers["Location"] = f"/v1/snapshots/{snapshot.id}"
+    if snapshot.snapshot_type == "VMSnapshot" and snapshot.status.state == "Creating":
+        response.status_code = status.HTTP_202_ACCEPTED
     return snapshot
 
 
@@ -477,6 +476,21 @@ def get_snapshot(
     return snapshot_service.get_snapshot(snapshot_id)
 
 
+
+
+@router.post('/snapshots/{snapshot_id}/warm', tags=['Snapshots'],
+             status_code=status.HTTP_202_ACCEPTED, response_model=SnapshotWarmResponse,
+             response_model_exclude_none=True)
+def warm_snapshot(snapshot_id: str, request: Optional[WarmSnapshotRequest] = None) -> SnapshotWarmResponse:
+    """Accept node-local artifact preparation without starting a sandbox."""
+    return snapshot_service.warm_snapshot(snapshot_id, request or WarmSnapshotRequest.model_validate({}))
+
+
+@router.get('/snapshots/{snapshot_id}/warm', tags=['Snapshots'],
+            response_model=SnapshotWarmResponse, response_model_exclude_none=True)
+def get_snapshot_warm(snapshot_id: str) -> SnapshotWarmResponse:
+    """Return the last agent-observed distribution for this snapshot."""
+    return snapshot_service.get_snapshot_warm(snapshot_id)
 @router.delete(
     "/snapshots/{snapshot_id}",
     tags=["Snapshots"],
@@ -556,22 +570,8 @@ async def get_sandbox_endpoint(
             },
         )
 
-    if use_server_proxy and port == DEFAULT_EXECD_PORT:
-        cfg = get_config()
-        execd_cfg = getattr(cfg, "execd", None)
-        if execd_cfg and getattr(execd_cfg, "auth_signing_key_file", None):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={
-                    "code": SandboxErrorCodes.INVALID_PARAMETER,
-                    "message": (
-                        "use_server_proxy is not supported for execd endpoints when "
-                        "execd.auth_signing_key_file is enabled."
-                    ),
-                },
-            )
-
-    endpoint = await resolve_public_endpoint(sandbox_service, sandbox_id, port, expires)
+    # Delegate to the service layer for endpoint resolution
+    endpoint = await sandbox_service.get_endpoint(sandbox_id, port, expires=expires)
 
     if use_server_proxy:
         # Prefer configured external address when available (it is the full

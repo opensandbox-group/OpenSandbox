@@ -1207,8 +1207,13 @@ class CreateSandboxRequest(BaseModel):
         ),
     )
     resource_limits: Optional[ResourceLimits] = Field(
-        default=None,
-        description="Runtime resource constraints (hard caps) for the sandbox instance. Optional when poolRef is provided.",
+        None,
+        alias="resourceLimits",
+        description=(
+            "Runtime resource constraints (hard caps) for the sandbox instance. "
+            "Optional in pool mode or when restoring a VM snapshot; omitted CPU and memory "
+            "are inherited from the VM snapshot."
+        ),
     )
     resource_requests: Optional[ResourceRequests] = Field(
         default=None,
@@ -1374,7 +1379,8 @@ class CreateSandboxRequest(BaseModel):
         if self.snapshot_id is not None and not has_snapshot:
             self.snapshot_id = None
 
-        if self.resource_limits is None and not has_snapshot:
+        # Snapshot restore checks required limits after resolving the actual snapshot type.
+        if has_image and self.resource_limits is None:
             raise ValueError("resourceLimits is required when poolRef is not provided.")
 
         return self
@@ -1518,6 +1524,14 @@ class SnapshotStatus(BaseModel):
         default=None,
         description="Human-readable message describing the current state or failure reason",
     )
+    error_code: Optional[str] = Field(
+        None,
+        alias="errorCode",
+        description=(
+            "Stable error classification (OSEP-0015 §13) for Failed snapshots, "
+            "e.g. CHECKPOINT_TIMEOUT or CAPABILITY_NOT_SUPPORTED"
+        ),
+    )
     last_transition_at: Optional[datetime] = Field(
         default=None,
         description="Timestamp of the last state transition",
@@ -1538,29 +1552,41 @@ class CreateSnapshotRequest(BaseModel):
         min_length=1,
         description="Optional human-readable snapshot name",
     )
-    mode: Optional[Literal["full", "rootfsOnly"]] = Field(
-        default=None,
+    snapshot_type: Optional[Literal["Rootfs", "VMSnapshot"]] = Field(
+        None,
+        alias="snapshotType",
         description=(
-            "What the snapshot persists. 'full' (default) is the most "
-            "complete capture the runtime supports: on the fast-sandbox "
-            "backend that includes memory and process state (restoring "
-            "resumes in place; rejected with 409 when the sandbox has "
-            "attached volumes); Docker and Kubernetes snapshots capture the "
-            "filesystem only and do not restore running processes. "
-            "'rootfsOnly' captures only the writable filesystem (external "
-            "mounted volumes are excluded and follow their own lifecycle); "
-            "restoring boots a fresh sandbox from the disk, so the entrypoint "
-            "re-runs and resume takes seconds instead of milliseconds. 'rootfsOnly' "
-            "requires the fast-sandbox backend; other backends reject it "
-            "before any capture starts, and an unqualified fast-sandbox "
-            "node fails the snapshot instead of silently producing a "
-            "full artifact."
+            "Persisted snapshot representation. Rootfs keeps the synchronous "
+            "image-based path; VMSnapshot captures full VM state asynchronously "
+            "(OSEP-0015). Omitted defaults to the runtime's Rootfs behavior."
         ),
     )
 
-    model_config = ConfigDict(
-        extra="forbid",
+    class Config:
+        populate_by_name = True
+
+
+class SnapshotArtifactInfo(BaseModel):
+    """
+    Content-addressed VM checkpoint artifact produced by a VMSnapshot.
+    """
+    uri: str = Field(..., description="Object storage URI of the checkpoint artifact")
+    digest: Optional[str] = Field(
+        None,
+        description="SHA-256 digest of the checkpoint archive",
     )
+    size_bytes: Optional[int] = Field(
+        None,
+        alias="sizeBytes",
+        description="Size of the checkpoint artifact in bytes",
+    )
+
+    class Config:
+        populate_by_name = True
+
+
+# Backwards-compatible alias: the API model for artifact metadata.
+SnapshotArtifact = SnapshotArtifactInfo
 
 
 class Snapshot(BaseModel):
@@ -1576,15 +1602,33 @@ class Snapshot(BaseModel):
         default=None,
         description="Optional human-readable snapshot name",
     )
-    mode: Literal["full", "rootfsOnly"] = Field(
-        default="full",
-        description=(
-            "Artifact class of the snapshot: 'full' is the runtime's most "
-            "complete capture (memory and process state on fast-sandbox; "
-            "filesystem-only on Docker and Kubernetes), 'rootfsOnly' is the "
-            "writable filesystem only. Snapshots created before this field "
-            "existed report 'full'."
-        ),
+    snapshot_type: Optional[str] = Field(
+        None,
+        alias="snapshotType",
+        description="Snapshot representation (Rootfs or VMSnapshot); omitted for legacy records",
+    )
+    image: Optional[str] = Field(
+        None,
+        description="Snapshot image reference for restoring a sandbox from this snapshot",
+    )
+    artifact: Optional[SnapshotArtifactInfo] = Field(
+        None,
+        description="VM checkpoint artifact metadata; present only for VMSnapshot records",
+    )
+    runtime_fingerprint: Optional[Dict[str, str]] = Field(
+        None,
+        alias="runtimeFingerprint",
+        description="Runtime fingerprint captured with a VM snapshot, used for restore compatibility",
+    )
+    runtime_class_name: Optional[str] = Field(
+        None,
+        alias="runtimeClassName",
+        description="Runtime class used by the VM snapshot source sandbox",
+    )
+    team_id: Optional[str] = Field(
+        None,
+        alias="teamId",
+        description="E2B team ID associated with this snapshot",
     )
     status: SnapshotStatus = Field(
         ...,
@@ -1957,198 +2001,52 @@ class ListPoolsResponse(BaseModel):
     items: List[PoolResponse] = Field(..., description="List of pools.")
 
 
+class WarmSnapshotRequest(BaseModel):
+    """Explicit nodes or equality labels; runtime admission requires one selection."""
 
-class FsbTemplateReadiness(BaseModel):
-    """
-    Build-side readiness gate for a fsb template.
-    """
-    probe: Optional[str] = Field(
-        default=None,
-        description=(
-            "Readiness probe checked first during the golden-image build; "
-            "e.g. 'tcp://127.0.0.1:44772' or 'cmd://<command>'."
-        ),
-    )
-    warmup_seconds: Optional[int] = Field(
-        default=None,
-        ge=0,
-        description="Fallback warmup window in seconds (default 60).",
-    )
+    target_nodes: Optional[List[str]] = Field(None, alias='targetNodes', min_length=1, max_length=100)
+    node_selector: Optional[Dict[str, str]] = Field(None, alias='nodeSelector')
+    model_config = {'extra': 'forbid', 'populate_by_name': True}
 
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        populate_by_name=True,
-        extra="forbid",
-    )
+    @model_validator(mode='after')
+    def validate_selection(self):
+        import re
 
-
-class CreateFsbTemplateRequest(BaseModel):
-    """
-    Request to create a fsb template: a fast-sandbox golden-image build.
-
-    The server persists the build intent, resolves it to a SandboxTemplate
-    CRD, and reports the asynchronous build through the template status.
-    Kernel, execd and guest init are server-side build inputs supplied from
-    the [kubernetes] configuration, not client fields.
-    """
-    image: str = Field(
-        ...,
-        min_length=1,
-        description="Source OCI image reference the golden image is built from",
-    )
-    resource_limits: Optional[FsbTemplateResourceLimits] = Field(
-        default=None,
-        description=(
-            "Guest machine sizing: cpu -> guest vCPUs, memory -> guest memory, "
-            "disk -> logical size of the guest rootfs. The artifact set is "
-            "stored and P2P-pulled at the disk size, so keep it just above "
-            "the expanded source image. Defaults: cpu 1, memory 512Mi, "
-            "disk 2Gi. Only cpu/memory/disk are accepted; the sandbox "
-            "writable-layer quota aliases storage/ephemeral-storage are "
-            "rejected with HTTP 400."
-        ),
-    )
-    entrypoint: Optional[List[str]] = Field(
-        default=None,
-        min_length=1,
-        description="Guest business command (argv); empty defaults to ['tail', '-f', '/dev/null'].",
-    )
-    env: Optional[Dict[str, str]] = Field(
-        default=None,
-        description=(
-            "Environment variables baked into the golden image (injected as "
-            "/etc/sandbox-init.env in the guest; literal values only). The "
-            "source image's own OCI Config.Env is inherited like a container "
-            "runtime would; an env with the same name here overrides the "
-            "inherited value. Names must be valid shell variable names "
-            "([A-Za-z_][A-Za-z0-9_]*)."
-        ),
-    )
-    metadata: Optional[Dict[str, str]] = Field(
-        default=None,
-        description="Custom key-value metadata for management, filtering, and tagging",
-    )
-    readiness: Optional[FsbTemplateReadiness] = Field(
-        default=None,
-        description="Optional build-side readiness gate",
-    )
-    publish: str = Field(
-        ...,
-        min_length=1,
-        description=(
-            "Publish destination for the built snapshot set: "
-            "'oci://registry/repository' for format=overlaybd (default), "
-            "'s3://bucket/prefix' for format=native."
-        ),
-    )
-    format: Literal["native", "overlaybd"] = Field(
-        default="overlaybd",
-        description="Storage encoding of the produced snapshot set",
-    )
-
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        populate_by_name=True,
-        extra="forbid",
-    )
+        if self.target_nodes is not None and self.node_selector is not None:
+            raise ValueError('Provide targetNodes or nodeSelector, not both.')
+        if self.target_nodes is not None:
+            if len(set(self.target_nodes)) != len(self.target_nodes) or any(
+                len(name) > 253 or not re.fullmatch(r'[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?', name)
+                for name in self.target_nodes
+            ):
+                raise ValueError('targetNodes must contain unique Kubernetes node names.')
+        if self.node_selector is not None:
+            if not self.node_selector or len(self.node_selector) > 64:
+                raise ValueError('nodeSelector must contain 1 to 64 equality labels.')
+            name_pattern = r'[A-Za-z0-9](?:[-A-Za-z0-9_.]*[A-Za-z0-9])?'
+            for key, value in self.node_selector.items():
+                parts = key.split('/')
+                if len(parts) > 2 or len(parts[-1]) > 63 or not re.fullmatch(name_pattern, parts[-1]):
+                    raise ValueError('Invalid nodeSelector label key.')
+                if len(parts) == 2 and (len(parts[0]) > 253 or any(
+                    len(label) > 63 or not re.fullmatch(r'[a-z0-9](?:[-a-z0-9]*[a-z0-9])?', label)
+                    for label in parts[0].split('.')
+                )):
+                    raise ValueError('Invalid nodeSelector label prefix.')
+                if len(value) > 63 or value and not re.fullmatch(name_pattern, value):
+                    raise ValueError('Invalid nodeSelector label value.')
+        return self
 
 
-class FsbTemplateStatus(BaseModel):
-    """
-    Status of a fsb template build.
-    """
-    phase: Literal["Pending", "Building", "Succeeded", "Failed"] = Field(
-        ...,
-        description="Build lifecycle phase",
-    )
-    manifest_ref: Optional[str] = Field(
-        default=None,
-        description=(
-            "Published artifact reference — oci://...@sha256 for "
-            "format=overlaybd, s3://.../manifest.json for native; present "
-            "when Succeeded"
-        ),
-    )
-    message: Optional[str] = Field(
-        default=None,
-        description="Failure reason when phase is Failed",
-    )
-
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        populate_by_name=True,
-    )
+class SnapshotWarmMapping(BaseModel):
+    node_name: str = Field(..., alias='nodeName')
+    state: Literal['Pending', 'Ready', 'Failed']
+    size_bytes: int = Field(0, alias='sizeBytes', ge=0)
+    cleanup_pending: bool = Field(False, alias='cleanupPending')
+    error_code: Optional[str] = Field(None, alias='errorCode')
+    error_message: Optional[str] = Field(None, alias='errorMessage')
+    model_config = {'populate_by_name': True}
 
 
-class FsbTemplate(BaseModel):
-    """
-    A fsb template: a golden image whose build is declared and executed
-    by fast-sandbox.
-    """
-    template_id: str = Field(...,  description="Server-generated template ID (tpl-<uuid>)")
-    image: str = Field(..., description="Source OCI image reference")
-    resource_limits: Optional[FsbTemplateResourceLimits] = Field(default=None)
-    entrypoint: Optional[List[str]] = Field(default=None, description="Guest business command (argv)")
-    env: Optional[Dict[str, str]] = Field(
-        default=None, description="Environment variables baked into the golden image"
-    )
-    metadata: Optional[Dict[str, str]] = Field(default=None, description="Custom metadata from the creation request")
-    readiness: Optional[FsbTemplateReadiness] = Field(default=None, description="Build-side readiness gate")
-    publish: str = Field(
-        ...,
-        description=(
-            "Artifact publish destination — oci://registry/repository for "
-            "format=overlaybd (default), s3://bucket/prefix for format=native"
-        ),
-    )
-    format: Literal["native", "overlaybd"] = Field(..., description="Snapshot storage encoding")
-    status: FsbTemplateStatus = Field(..., description="Build status")
-    created_at: datetime = Field(...,  description="Creation timestamp")
-    updated_at: datetime = Field(...,  description="Last update timestamp")
-
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        populate_by_name=True,
-    )
-
-
-class ListFsbTemplatesResponse(BaseModel):
-    """
-    Paginated collection of fsb templates.
-    """
-    items: List[FsbTemplate] = Field(..., description="List of templates")
-    pagination: PaginationInfo = Field(..., description="Pagination metadata")
-
-
-
-class MetricsEvent(BaseModel):
-    """
-    SDK-reported metrics event (Phase 1: sandbox creation latency).
-    """
-
-    event_type: Literal["sandbox.create"] = Field(
-        ...,
-        description="Metric event type",
-    )
-    sandbox_id: Optional[str] = Field(
-        default=None,
-        description="Sandbox identifier when available",
-    )
-    image: Optional[str] = Field(
-        default=None,
-        description="Container image URI or snapshot startup source label",
-    )
-    create_duration_ms: int = Field(
-        ...,
-        ge=0,
-        description="Wall-clock duration in milliseconds from create start to ready or failure",
-    )
-    success: bool = Field(
-        ...,
-        description="Whether create + readiness completed successfully",
-    )
-
-    model_config = ConfigDict(
-        alias_generator=to_camel,
-        populate_by_name=True,
-    )
+class SnapshotWarmResponse(BaseModel):
+    mappings: List[SnapshotWarmMapping]

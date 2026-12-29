@@ -27,10 +27,36 @@ import inspect
 from typing import Optional, Protocol
 
 from opensandbox_server.services.snapshot_models import (
+    SnapshotArtifact,
     SnapshotCreateSource,
     SnapshotRestoreConfig,
     SnapshotState,
+    SnapshotType,
 )
+
+
+class SnapshotRuntimeUnavailable(RuntimeError):
+    """The runtime backend could not complete an operation reliably."""
+
+
+class SnapshotRuntimeIdentityConflict(RuntimeError):
+    """The runtime object no longer matches the persisted snapshot identity."""
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotSubmissionIdentity:
+    metadata_uid: str
+    token: str
+    runtime_name: str
+
+
+@dataclass(frozen=True)
+class SnapshotCreateSpec:
+    """Type-aware creation parameters for a snapshot."""
+
+    snapshot_type: SnapshotType | None = None
+    runtime_class_name: Optional[str] = None
+    submission_identity: SnapshotSubmissionIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +81,19 @@ class SnapshotRuntimeStatus:
     artifact_digest: Optional[str] = None
     fsb_snapshot_id: Optional[str] = None
     pool_ref: Optional[str] = None
+    # OSEP-0015 VM snapshot metadata.
+    snapshot_type: SnapshotType | None = None
+    team_id: Optional[str] = None
+    error_code: Optional[str] = None
+    artifact: Optional[SnapshotArtifact] = None
+    runtime_fingerprint: Optional[dict[str, str]] = None
+    resources: Optional[dict[str, int]] = None
+    runtime_class_name: Optional[str] = None
+    source_sandbox_id: Optional[str] = None
+    runtime_uid: Optional[str] = None
+    runtime_generation: Optional[int] = None
+    submission_metadata_uid: str | None = None
+    submission_token: str | None = None
 
 
 # Public snapshot mode values (wire names; see CreateSnapshotRequest).
@@ -307,6 +346,10 @@ __all__ = [
     "SnapshotRuntimeStatus",
     "SnapshotRuntimeUnsupportedError",
     "NoopSnapshotRuntime",
+    "SnapshotCreateSpec",
+    "SnapshotSubmissionIdentity",
+    "SnapshotRuntimeIdentityConflict",
+    "SnapshotRuntimeUnavailable",
     "invoke_snapshot_runtime_delete",
     "is_snapshot_source_state_supported",
 ]

@@ -244,24 +244,17 @@ class K8sClient:
         plural: str,
         name: str,
         *,
-        use_cache: bool = True,
-        allow_informer_start: bool = True,
+        fresh: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
-        Tries the informer cache first when available and synced, unless
-        ``use_cache`` is False. When ``allow_informer_start`` is False, only an
-        already-running informer is consulted so unauthenticated paths (such as
-        JWKS lookups) never lazily spawn background informer threads/watches.
+        Tries the informer cache first when available and synced, unless fresh
+        is requested for an admission or deletion-completion check.
         Returns None on 404.
         """
-        informer = (
-            self._get_informer(group, version, plural, namespace)
-            if use_cache and allow_informer_start
-            else self._lookup_informer(group, version, plural, namespace)
-        )
-        if use_cache and informer:
-            cached = informer.get_if_synced(name)
+        informer = None if fresh else self._get_informer(group, version, plural, namespace)
+        if informer and informer.has_synced:
+            cached = informer.get(name)
             if cached is not None:
                 return cached
 
@@ -275,6 +268,7 @@ class K8sClient:
                 namespace=namespace,
                 plural=plural,
                 name=name,
+                **({"_request_timeout": (5, 30)} if fresh else {}),
             )
             if not isinstance(obj, dict):
                 raise TypeError("Custom object GET returned a non-dict response")
@@ -433,19 +427,22 @@ class K8sClient:
         plural: str,
         name: str,
         grace_period_seconds: int = 0,
-        propagation_policy: Optional[str] = None,
+        *,
+        preconditions: Optional[Dict[str, str]] = None,
     ) -> None:
         """Delete a namespaced custom resource."""
         if self._write_limiter:
             self._write_limiter.acquire()
-        response = self.get_custom_objects_api().delete_namespaced_custom_object(
+        delete_kwargs = {"body": {"preconditions": preconditions}} if preconditions else {}
+        self.get_custom_objects_api().delete_namespaced_custom_object(
             group=group,
             version=version,
             namespace=namespace,
             plural=plural,
             name=name,
             grace_period_seconds=grace_period_seconds,
-            propagation_policy=propagation_policy,
+            _request_timeout=(5, 30),
+            **delete_kwargs,
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:

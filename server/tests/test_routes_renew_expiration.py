@@ -20,6 +20,7 @@ from fastapi.exceptions import HTTPException
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
 from opensandbox_server.api.schema import RenewSandboxExpirationResponse
 
 
@@ -37,7 +38,7 @@ def test_renew_expiration_returns_updated_timestamp(
             calls.append((sandbox_id, request.expires_at))
             return RenewSandboxExpirationResponse(expiresAt=target)
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes/sbx-001/renew-expiration",
@@ -140,7 +141,7 @@ def test_renew_expiration_propagates_service_http_error(
                 },
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes/sbx-001/renew-expiration",
@@ -171,7 +172,7 @@ def test_renew_expiration_returns_409_for_manual_cleanup_sandbox(
                 },
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes/sbx-manual/renew-expiration",

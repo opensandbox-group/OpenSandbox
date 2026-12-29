@@ -1,0 +1,212 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.18.0
+  name: snapshotrecords.sandbox.opensandbox.io
+spec:
+  group: sandbox.opensandbox.io
+  names:
+    kind: SnapshotRecord
+    listKind: SnapshotRecordList
+    plural: snapshotrecords
+    shortNames:
+    - snaprecord
+    singular: snapshotrecord
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.status.state
+      name: STATE
+      type: string
+    - jsonPath: .spec.snapshotType
+      name: TYPE
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: SnapshotRecord is Server metadata; the runtime controller does
+          not reconcile it.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: SnapshotRecordSpec is a complete Server snapshot record,
+              without archive bytes.
+            properties:
+              activeRestoreReferences:
+                items:
+                  description: |-
+                    SnapshotRecordRestoreReference prevents artifact deletion while a restored
+                    sandbox still depends on the snapshot.
+                  properties:
+                    acquiredAt:
+                      format: date-time
+                      type: string
+                    sandboxId:
+                      minLength: 1
+                      type: string
+                  required:
+                  - acquiredAt
+                  - sandboxId
+                  type: object
+                type: array
+              createdAt:
+                format: date-time
+                type: string
+              description:
+                type: string
+              id:
+                minLength: 1
+                type: string
+              name:
+                type: string
+              restoreConfig:
+                description: SnapshotRecordRestore retains runtime identity separately
+                  from metadata identity.
+                properties:
+                  artifact:
+                    description: SnapshotRecordArtifact contains references only,
+                      never archive bytes or credentials.
+                    properties:
+                      digest:
+                        type: string
+                      sizeBytes:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      uri:
+                        type: string
+                    required:
+                    - uri
+                    type: object
+                  image:
+                    type: string
+                  resources:
+                    description: SnapshotRecordResources freezes CPU millicores and
+                      memory MiB for restore checks.
+                    properties:
+                      cpu:
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      memory:
+                        format: int64
+                        minimum: 1
+                        type: integer
+                    required:
+                    - cpu
+                    - memory
+                    type: object
+                  runtimeClassName:
+                    type: string
+                  runtimeFingerprint:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  runtimeGeneration:
+                    format: int64
+                    minimum: 1
+                    type: integer
+                  runtimeUid:
+                    type: string
+                  teamId:
+                    type: string
+                type: object
+              snapshotType:
+                description: SnapshotPolicyType selects the snapshot representation.
+                enum:
+                - Rootfs
+                - VMSnapshot
+                type: string
+              sourceSandboxId:
+                minLength: 1
+                type: string
+              status:
+                description: SnapshotRecordStatus is part of spec and is written only
+                  by the Server.
+                properties:
+                  errorCode:
+                    type: string
+                  lastTransitionAt:
+                    format: date-time
+                    type: string
+                  message:
+                    type: string
+                  reason:
+                    type: string
+                  state:
+                    description: SnapshotRecordState is owned by the Server metadata
+                      repository.
+                    enum:
+                    - Creating
+                    - Ready
+                    - Failed
+                    - Deleting
+                    type: string
+                required:
+                - state
+                type: object
+              submission:
+                description: SnapshotRecordSubmission persists intent before any runtime
+                  CR is created.
+                properties:
+                  deadline:
+                    format: date-time
+                    type: string
+                  phase:
+                    description: SnapshotSubmissionPhase coordinates submission across
+                      Server replicas.
+                    enum:
+                    - Submitting
+                    - Bound
+                    type: string
+                  runtimeName:
+                    minLength: 1
+                    type: string
+                  token:
+                    minLength: 1
+                    type: string
+                required:
+                - deadline
+                - phase
+                - runtimeName
+                - token
+                type: object
+              updatedAt:
+                format: date-time
+                type: string
+            required:
+            - createdAt
+            - id
+            - restoreConfig
+            - snapshotType
+            - sourceSandboxId
+            - status
+            - updatedAt
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources: {}

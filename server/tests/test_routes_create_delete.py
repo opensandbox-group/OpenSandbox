@@ -22,10 +22,8 @@ from docker.errors import NotFound as DockerNotFound
 from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
-from opensandbox_server.api.schema import CreateSandboxRequest, CreateSandboxResponse, SandboxStatus
-from opensandbox_server.config import AppConfig, DockerConfig, EgressConfig, RuntimeConfig
-from opensandbox_server.services.constants import EGRESS_RULES_ENV
-from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.async_adapter import AsyncSandboxServiceAdapter
+from opensandbox_server.api.schema import CreateSandboxResponse, SandboxStatus
 
 
 def test_create_sandbox_openapi_describes_synchronous_provisioning(
@@ -89,7 +87,7 @@ def test_create_sandbox_returns_202_and_service_payload(
                 entrypoint=["python", "-c", "print('Hello from sandbox')"],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes",
@@ -136,7 +134,7 @@ def test_create_sandbox_manual_cleanup_omits_none_fields(
                 entrypoint=["python", "-c", "print('Hello from sandbox')"],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
     sample_sandbox_request.pop("timeout", None)
 
     response = client.post(
@@ -613,7 +611,7 @@ def test_create_sandbox_accepts_snapshot_id_without_entrypoint(
                 entrypoint=[],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes",
@@ -655,7 +653,7 @@ def test_create_sandbox_accepts_snapshot_id_with_entrypoint(
                 entrypoint=["python", "app.py"],
             )
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.post(
         "/v1/sandboxes",
@@ -672,6 +670,36 @@ def test_create_sandbox_accepts_snapshot_id_with_entrypoint(
     assert calls[0].entrypoint == ["python", "app.py"]
 
 
+def test_create_sandbox_provider_runtime_error_returns_structured_500(
+    client: TestClient,
+    auth_headers: dict,
+    sample_sandbox_request: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        async def create_sandbox(request) -> CreateSandboxResponse:
+            raise RuntimeError(
+                "template resource drift: template ram-mb 2048 (huge-pages=true) "
+                "does not match SubSandboxGroup hugepages total"
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
+
+    response = client.post(
+        "/v1/sandboxes",
+        headers=auth_headers,
+        json=sample_sandbox_request,
+    )
+
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("application/json")
+    payload = response.json()
+    assert payload["code"] == "GENERAL::UNKNOWN_ERROR"
+    assert "template resource drift" in payload["message"]
+    assert "ram-mb 2048" in payload["message"]
+
+
 def test_delete_sandbox_returns_204_and_calls_service(
     client: TestClient,
     auth_headers: dict,
@@ -684,7 +712,7 @@ def test_delete_sandbox_returns_204_and_calls_service(
         def delete_sandbox(sandbox_id: str) -> None:
             calls.append(sandbox_id)
 
-    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+    monkeypatch.setattr(lifecycle, "sandbox_service", AsyncSandboxServiceAdapter(StubService()))
 
     response = client.delete("/v1/sandboxes/sbx-001", headers=auth_headers)
 

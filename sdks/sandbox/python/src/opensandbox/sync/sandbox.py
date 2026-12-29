@@ -53,6 +53,7 @@ from opensandbox.models.sandboxes import (
     SandboxOrigin,
     SandboxRenewResponse,
     SnapshotInfo,
+    SnapshotType,
     Volume,
 )
 from opensandbox.sync.adapters.factory import AdapterFactorySync
@@ -350,17 +351,11 @@ class SandboxSync:
         return self._sandbox_service.patch_sandbox_metadata(self.id, patch)
 
     def create_snapshot(
-        self,
-        name: str | None = None,
-        mode: Literal["full", "rootfsOnly"] | None = None,
+        self, name: str | None = None, *, snapshot_type: SnapshotType | None = None
     ) -> SnapshotInfo:
-        """Create a persistent snapshot from this sandbox (blocking).
-
-        ``mode`` selects what the snapshot persists; see the async
-        :meth:`Sandbox.create_snapshot` for details.
-        """
+        """Create a persistent snapshot from this sandbox (blocking)."""
         return self._sandbox_service.create_snapshot(
-            self.id, CreateSnapshotRequest(name=name, mode=mode)
+            self.id, CreateSnapshotRequest(name=name, snapshot_type=snapshot_type)
         )
 
     def get_egress_policy(self) -> NetworkPolicy:

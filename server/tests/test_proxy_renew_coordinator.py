@@ -70,8 +70,13 @@ async def test_proxy_schedule_noop_when_consumer_none():
 async def test_proxy_min_interval_skips_second_attempt(monkeypatch):
     cfg = _app_config(renew_enabled=True, min_interval=60)
     consumer = _consumer(cfg)
-    renew = AsyncMock(return_value=True)
-    consumer._controller.renew_after_gates = renew  # type: ignore[method-assign]
+    attempts = {"n": 0}
+
+    async def attempt(_sid: str, *, source: str) -> bool:
+        attempts["n"] += 1
+        return True
+
+    consumer._controller.attempt_renew = attempt  # type: ignore[method-assign]
 
     seq = iter([100.0, 100.0, 100.5])
 
@@ -97,8 +102,13 @@ async def test_proxy_min_interval_skips_second_attempt(monkeypatch):
 async def test_proxy_second_attempt_after_cooldown_window(monkeypatch):
     cfg = _app_config(renew_enabled=True, min_interval=60)
     consumer = _consumer(cfg)
-    renew = AsyncMock(return_value=True)
-    consumer._controller.renew_after_gates = renew  # type: ignore[method-assign]
+    attempts = {"n": 0}
+
+    async def attempt(_sid: str, *, source: str) -> bool:
+        attempts["n"] += 1
+        return True
+
+    consumer._controller.attempt_renew = attempt  # type: ignore[method-assign]
 
     seq = iter([100.0, 100.0, 200.0, 200.0])
 

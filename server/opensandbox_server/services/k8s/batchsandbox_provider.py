@@ -34,66 +34,23 @@ from opensandbox_server.config import (
     INGRESS_MODE_GATEWAY,
 )
 from opensandbox_server.extensions.keys import BOOTSTRAP_EXECD_ISOLATION_KEY
+from opensandbox_server.extensions.validation import get_execd_bootstrap_mode
 from opensandbox_server.services.constants import (
-    BATCHSANDBOX_NAME_LABEL,
-    EXECD_ACCESS_TOKEN_ENV,
     OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
-    SANDBOX_MANAGED_PVCS_ANNOTATION,
-    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
-    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
-    SandboxErrorCodes,
+    SANDBOX_SNAPSHOT_ID_LABEL,
 )
-from opensandbox_server.services.helpers import (
-    format_ingress_endpoint,
-    is_egress_forward_mode,
-)
-from opensandbox_server.api.schema import (
-    AllocationSummary,
-    CreateSandboxRequest,
-    Endpoint,
-    ImageSpec,
-    PlatformSpec,
-    Volume,
-)
+from opensandbox_server.services.helpers import format_ingress_endpoint
+from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
 from opensandbox_server.services.k8s.image_pull_secret_helper import (
     build_image_pull_secret,
     build_image_pull_secret_name,
     merge_image_pull_secrets,
 )
 from opensandbox_server.services.k8s.batchsandbox_template import BatchSandboxTemplateManager
-from opensandbox_server.services.k8s.client import (
-    K8sClient,
-    OPENSANDBOX_API_GROUP,
-    OPENSANDBOX_API_VERSION,
-    POOL_AUTO_ASSIGN_REF,
-    POOL_PLURAL,
-)
-from opensandbox_server.services.egress_signing import (
-    build_egress_signing_secret,
-    build_egress_signing_secret_name,
-    generate_sidecar_signing_material,
-)
-from opensandbox_server.services.k8s.egress_helper import (
-    apply_egress_to_spec,
-    build_egress_signing_rotation_patch,
-    current_egress_signing_secret_name,
-    reject_quarantine_pause_resume,
-    validate_egress_signing_pod_spec,
-    validate_forward_mode_pod_spec,
-    validate_scan_quarantine_pod_spec,
-    validate_scan_sidecar_spec,
-    workload_has_egress_signing,
-)
-from opensandbox_server.services.k8s.workload_mapper import (
-    allocated_pod_names,
-    extract_confirmed_pool_allocation_from_workload,
-)
-from opensandbox_server.services.validators import DNS_SUBDOMAIN_RE, ensure_egress_runtime_compatible
-from opensandbox_server.services.k8s.runtime_class import (
-    RuntimeClassLookupError,
-    is_gvisor_handler,
-    source_pod_runtime,
-)
+from opensandbox_server.services.k8s.client import K8sClient
+from opensandbox_server.services.k8s.egress_helper import apply_egress_to_spec
+from opensandbox_server.services.k8s.snapshot_runtime import build_public_snapshot_name
+from opensandbox_server.services.validators import ensure_egress_runtime_compatible
 from opensandbox_server.services.k8s.provider_common import (
     DEFAULT_ENTRYPOINT,
     _build_execd_init_container,
@@ -125,80 +82,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-POD_NAME_PREFIX_KEY = "kubernetes.podNamePrefix"
-
-# The controller overlays these labels when recreating a dedicated Pod. Keeping
-# the overrides in object metadata avoids incrementing spec.generation, which
-# is also used to acknowledge pause/resume requests.
-POD_LABEL_OVERRIDES_ANNOTATION = "sandbox.opensandbox.io/pod-label-overrides"
-# The overrides annotation is rewritten whole, so each write is fenced by the
-# resourceVersion it was merged from and retried on a conflict.
-POD_LABEL_OVERRIDES_WRITE_ATTEMPTS = 5
-
-
-_PUBLIC_STATE_BY_PHASE = {
-    "Pending": "Pending",
-    "Succeed": "Running",
-    "Running": "Running",
-    "Pausing": "Pausing",
-    "Paused": "Paused",
-    "Resuming": "Resuming",
-    "Failed": "Failed",
-    # A workload whose main container exited 0 is terminal; report it with the
-    # existing terminal vocabulary instead of a running state.
-    "Completed": "Terminated",
-}
-
-# The condition the controller turns on when a sandbox enters each phase. False
-# conditions are dropped, so its lastTransitionTime marks the phase change.
-_TRANSITION_CONDITIONS_BY_PHASE = {
-    "Succeed": ["Ready"],
-    "Running": ["Ready"],
-    "Pausing": ["Progressing"],
-    "Paused": ["Paused"],
-    "Resuming": ["Progressing"],
-    "Failed": ["PodFailed", "ResumeFailed", "PauseFailed"],
-}
-
-
-def _template_readiness_probe(container: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """Resolve named probe ports before the runtime replaces the template container."""
-    probe = deepcopy(container.get("readinessProbe"))
-    if not isinstance(probe, dict):
-        return None
-
-    for handler in ("httpGet", "tcpSocket"):
-        action = probe.get(handler)
-        if not isinstance(action, dict) or not isinstance(action.get("port"), str):
-            continue
-        for port in container.get("ports") or []:
-            if not isinstance(port, dict) or port.get("name") != action["port"]:
-                continue
-            number = port.get("containerPort")
-            if isinstance(number, int):
-                action["port"] = number
-                return probe
-    return probe
-
-
-def _merge_security_context(
-    template_sc: Dict[str, Any], runtime_sc: Dict[str, Any]
-) -> Dict[str, Any]:
-    """Merge the template's container securityContext into the runtime one.
-
-    Nested dicts (capabilities, seccompProfile, ...) merge recursively so a
-    template member on one key (e.g. capabilities.add) survives even when the
-    runtime populates another key of the same field (e.g. capabilities.drop from
-    network-policy wiring). On actual conflicting leaves, the runtime value wins.
-    """
-    merged = dict(template_sc)
-    for key, runtime_value in runtime_sc.items():
-        template_value = merged.get(key)
-        if isinstance(runtime_value, dict) and isinstance(template_value, dict):
-            merged[key] = _merge_security_context(template_value, runtime_value)
-        else:
-            merged[key] = runtime_value
-    return merged
+# OSEP-0015 §5: the restore pod's CRI image reference is the checkpoint-import
+# reference `osb-vm-snap/<snapshotName>`; the checkpoint agent registers it
+# into the node image store during warm/restore before the pod is admitted.
+VM_SNAPSHOT_IMAGE_PREFIX = "osb-vm-snap/"
 
 
 class BatchSandboxProvider(WorkloadProvider):
@@ -455,8 +342,8 @@ class BatchSandboxProvider(WorkloadProvider):
         sandbox_id: str,
         namespace: str,
         image_spec: Optional[ImageSpec],
-        entrypoint: Optional[List[str]],
-        env: Mapping[str, Optional[str]],
+        entrypoint: List[str],
+        env: Dict[str, str],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],
@@ -467,11 +354,42 @@ class BatchSandboxProvider(WorkloadProvider):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
-        egress_signing_private_pem: Optional[str] = None,
+        egress_env: Optional[Dict[str, Optional[str]]] = None,
+        restore_from_snapshot: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
+        restore_from_snapshot = (restore_from_snapshot or "").strip() or None
         windows_profile = is_windows_profile(platform)
+        preinstalled_execd = get_execd_bootstrap_mode(extensions) == "preinstalled"
+        if preinstalled_execd and (
+            not self.resolver or not self.resolver.secure_runtime
+            or self.resolver.secure_runtime.type != "firecracker" or not self.runtime_class
+            or image_spec is None or restore_from_snapshot or extensions.get("poolRef")
+            or volumes or network_policy is not None or credential_proxy_enabled or windows_profile
+            or extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
+            or any(name not in ("cpu", "memory", "ephemeral-storage") for name in resource_limits)
+        ):
+            raise ValueError("preinstalled execd requires a standalone Linux Firecracker image source without pool, restore, volumes, sidecars, isolation or devices.")
+
+        if restore_from_snapshot and extensions.get("poolRef"):
+            raise ValueError(
+                "restoreFromSnapshot is not supported together with extensions.poolRef."
+            )
+        if restore_from_snapshot and volumes:
+            raise ValueError("restoreFromSnapshot is not supported with volumes.")
+        if restore_from_snapshot and network_policy is not None:
+            raise ValueError("restoreFromSnapshot is not supported with sidecar network policy.")
+        if restore_from_snapshot and extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
+            raise ValueError("restoreFromSnapshot is not supported with bootstrap execd isolation.")
+
+        if restore_from_snapshot and image_spec is None:
+            # VM restore carries no OCI image from the caller; the pod template
+            # still needs a CRI reference and OSEP-0015 §5 pins it to the
+            # checkpoint-import reference `osb-vm-snap/<snapshotName>`, which
+            # the checkpoint agent registers into the node image store before
+            # the pod is admitted.
+            image_spec = ImageSpec(uri=f"{VM_SNAPSHOT_IMAGE_PREFIX}{build_public_snapshot_name(restore_from_snapshot)}", auth=None)
 
         if self.runtime_class:
             logger.info(f"Using Kubernetes RuntimeClass '{self.runtime_class}' for sandbox {sandbox_id}")
@@ -508,15 +426,9 @@ class BatchSandboxProvider(WorkloadProvider):
             )
 
         if image_spec is None:
-            raise ValueError("image is required when extensions.poolRef is not set.")
-        entrypoint = entrypoint or []
+            raise ValueError("An image is required for template mode without restoreFromSnapshot.")
 
-        extra_volumes, extra_mounts, extra_security_context, readiness_probe = (
-            self._extract_template_pod_extras()
-        )
-        isolation_enabled = extensions.get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable"
-        if isolation_enabled:
-            self._validate_execd_isolation_template(extra_security_context)
+        extra_volumes, extra_mounts = self._extract_template_pod_extras()
 
         if windows_profile:
             if self._execd_token_manager is not None:
@@ -562,10 +474,36 @@ class BatchSandboxProvider(WorkloadProvider):
             image_pull_policy=self.image_pull_policy,
             resource_requests=resource_requests or None,
         )
+        if restore_from_snapshot:
+            # The checkpoint already carries execd and the running workload.
+            # Do not recreate their bootstrap or shadow captured paths/env.
+            main_container.command = None
+            main_container.env = None
+            main_container.volume_mounts = None
+            main_container.image_pull_policy = "Never"
+        elif preinstalled_execd:
+            main_container.volume_mounts = None
         
         containers = [_container_to_dict(main_container)]
-        if readiness_probe is not None:
-            containers[0].setdefault("readinessProbe", readiness_probe)
+        if restore_from_snapshot:
+            # A restored VM is only usable once execd answers. Making that the
+            # Pod readiness probe means "Pod Ready" already proves the execd
+            # gate, so the controller does not wait for execd after readiness.
+            containers[0]["readinessProbe"] = {
+                "httpGet": {"path": "/ping", "port": 44772},
+                "periodSeconds": 1,
+                "timeoutSeconds": 1,
+                "failureThreshold": 30,
+            }
+        if preinstalled_execd:
+            ping_probe: Dict[str, Any] = {"path": "/ping", "port": 44772}
+            if main_env.get("EXECD_ACCESS_TOKEN"):
+                ping_probe["httpHeaders"] = [{
+                    "name": "X-EXECD-ACCESS-TOKEN", "value": main_env["EXECD_ACCESS_TOKEN"],
+                }]
+            containers[0]["readinessProbe"] = {
+                "httpGet": ping_probe, "periodSeconds": 2, "timeoutSeconds": 1, "failureThreshold": 30,
+            }
         pod_volumes = [
             {
                 "name": "opensandbox-bin",
@@ -577,8 +515,7 @@ class BatchSandboxProvider(WorkloadProvider):
                 "name": "isolation-upper",
                 "emptyDir": {}
             })
-        pod_spec = {
-            "automountServiceAccountToken": False,
+        pod_spec: Dict[str, Any] = {
             "initContainers": [_container_to_dict(init_container)],
             "containers": containers,
             "volumes": pod_volumes,
@@ -589,6 +526,10 @@ class BatchSandboxProvider(WorkloadProvider):
             # template explicitly opts into a restartable policy.
             "restartPolicy": self._template_restart_policy() or "Never",
         }
+        if restore_from_snapshot:
+            pod_spec = {"containers": containers}
+        elif preinstalled_execd:
+            pod_spec = {"containers": containers, "automountServiceAccountToken": False}
         if windows_profile:
             apply_windows_profile_overrides(
                 pod_spec=pod_spec,
@@ -615,6 +556,8 @@ class BatchSandboxProvider(WorkloadProvider):
         containers = pod_spec.get("containers", [])
         if self.runtime_class:
             pod_spec["runtimeClassName"] = self.runtime_class
+        if restore_from_snapshot and extensions.get("runtimeClassName"):
+            pod_spec["runtimeClassName"] = extensions["runtimeClassName"]
 
         apply_egress_to_spec(
             containers=containers,
@@ -646,6 +589,13 @@ class BatchSandboxProvider(WorkloadProvider):
                 "spec": pod_spec,
             },
         }
+        if restore_from_snapshot:
+            # The marker carries the public SandboxSnapshot CR name because
+            # the controller resolves spec.restoreFromSnapshot directly as the
+            # SandboxSnapshot CR name; the label keeps the raw server snapshot
+            # id so the BatchSandbox can be joined back to the server record.
+            spec["restoreFromSnapshot"] = build_public_snapshot_name(restore_from_snapshot)
+            labels[SANDBOX_SNAPSHOT_ID_LABEL] = restore_from_snapshot
 
         if POD_NAME_PREFIX_KEY in extensions:
             spec["podNamePrefix"] = extensions[POD_NAME_PREFIX_KEY]
@@ -669,8 +619,22 @@ class BatchSandboxProvider(WorkloadProvider):
             batchsandbox["spec"].pop("expireTime", None)
         else:
             batchsandbox["spec"]["expireTime"] = expires_at.isoformat()
-        self._merge_pod_spec_extras(
-            batchsandbox, extra_volumes, extra_mounts, extra_security_context
+        self._merge_pod_spec_extras(batchsandbox, extra_volumes, extra_mounts)
+        merged_pod_spec = batchsandbox.get("spec", {}).get("template", {}).get("spec", {})
+        if restore_from_snapshot:
+            self._validate_vm_restore_template(batchsandbox, merged_pod_spec)
+            frozen_class = extensions.get("runtimeClassName")
+            if frozen_class and merged_pod_spec.get("runtimeClassName") != frozen_class:
+                raise ValueError("restoreFromSnapshot runtime class differs from the frozen template.")
+        elif preinstalled_execd:
+            self._validate_vm_restore_template(batchsandbox, merged_pod_spec, context="preinstalled VM source")
+            if merged_pod_spec.get("runtimeClassName") != self.runtime_class:
+                raise ValueError("preinstalled VM source runtime class differs from server configuration.")
+            if batchsandbox["spec"].get("restoreFromSnapshot"):
+                raise ValueError("preinstalled VM source cannot contain restoreFromSnapshot.")
+        ensure_egress_runtime_compatible(
+            network_policy,
+            effective_runtime_class=merged_pod_spec.get("runtimeClassName"),
         )
         merged_spec = batchsandbox.get("spec") or {}
         merged_pod_spec = merged_spec.get("template", {}).get("spec", {})
@@ -865,44 +829,38 @@ class BatchSandboxProvider(WorkloadProvider):
             "kind": "BatchSandbox",
         }
 
-    def _template_restart_policy(self) -> Optional[str]:
-        """Explicit restartPolicy from the user's BatchSandbox template, if any.
-
-        Returned as the runtime value so it survives the runtime-wins deep
-        merge; None means the template is silent and the Never default applies.
-        """
-        template = self.template_manager.peek_base_template()
-        template_spec = template.get("spec", {}).get("template", {}).get("spec", {})
-        if not isinstance(template_spec, dict):
-            return None
-        policy = template_spec.get("restartPolicy")
-        if isinstance(policy, str) and policy:
-            return policy
-        return None
-
-    def _warn_on_restartable_template_policy(self) -> None:
-        """Surface the in-place-restart footgun once at startup, at template load.
-
-        A restartable policy is honored as an explicit opt-out of the Never
-        default, but a kubelet container restart recreates the container from
-        its image: the writable layer and in-memory state are wiped while the
-        sandbox keeps reporting healthy.
-        """
-        policy = self._template_restart_policy()
-        if policy and policy != "Never":
-            logger.warning(
-                f"BatchSandbox template sets restartPolicy={policy}: in-place container "
-                "restarts will silently reset sandbox state (writable layer, "
-                "in-memory data) while the sandbox keeps reporting healthy."
+    @staticmethod
+    def _validate_vm_restore_template(
+        batchsandbox: Dict[str, Any], pod_spec: Dict[str, Any], *, context: str = "restoreFromSnapshot",
+    ) -> None:
+        """Check the final template, including extras supplied by config."""
+        containers = pod_spec.get("containers") or []
+        if (
+            batchsandbox["spec"].get("poolRef")
+            or batchsandbox["spec"].get("replicas") != 1
+            or len(containers) != 1
+            or containers[0].get("name") != "sandbox"
+            or any(pod_spec.get(key) for key in (
+                "initContainers", "ephemeralContainers", "volumes", "hostNetwork", "hostPID", "hostIPC",
+                "shareProcessNamespace",
+            ))
+            or containers[0].get("volumeMounts")
+            or containers[0].get("volumeDevices")
+            or (containers[0].get("securityContext") or {}).get("privileged")
+            or any(
+                resource not in ("cpu", "memory", "ephemeral-storage")
+                for quantities in (containers[0].get("resources") or {}).values()
+                for resource in quantities
+            )
+        ):
+            raise ValueError(
+                f"{context} requires one standalone workload container without "
+                "init/ephemeral containers, volumes, mounts or shared host namespaces."
             )
 
-    def _extract_template_pod_extras(
-        self,
-    ) -> tuple[
-        list[Dict[str, Any]], list[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]
-    ]:
-        """Extract template fields that would otherwise be lost when runtime lists replace them."""
-        template = self.template_manager.peek_base_template()
+    def _extract_template_pod_extras(self) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+        """Extract extra template volumes and mounts for runtime merge."""
+        template = self.template_manager.get_base_template()
         spec = template.get("spec", {}) if isinstance(template, dict) else {}
         template_spec = spec.get("template", {}).get("spec", {})
         extra_volumes = deepcopy(template_spec.get("volumes", []) or [])
@@ -1121,16 +1079,7 @@ class BatchSandboxProvider(WorkloadProvider):
             label_selector=label_selector,
         )
 
-    def list_workloads_all_namespaces(self, label_selector: str) -> List[Dict[str, Any]]:
-        """List BatchSandboxes across all namespaces matching the label selector."""
-        return self.k8s_client.list_custom_objects_all_namespaces(
-            group=self.group,
-            version=self.version,
-            plural=self.plural,
-            label_selector=label_selector,
-        )
-
-    def patch_workload(self, sandbox_id: str, namespace: str, spec_patch: Dict[str, Any]) -> Dict[str, Any]:
+    def patch_workload(self, sandbox_id: str, namespace: str, spec_patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Patch BatchSandbox spec (e.g., spec.pause for pause/resume)."""
         batchsandbox = self.get_workload(sandbox_id, namespace)
         if not batchsandbox:

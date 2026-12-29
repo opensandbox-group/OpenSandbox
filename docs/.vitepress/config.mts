@@ -398,9 +398,8 @@ export default withMermaid(defineConfig({
             { text: "Agent Sandbox", link: "/examples/agent-sandbox" },
             { text: "Agentgateway Egress", link: "/examples/agentgateway-egress" },
             { text: "Windows", link: "/examples/windows" },
-            { text: "AKS Kata", link: "/examples/aks-kata" },
-            { text: "ACK PeerPods", link: "/examples/ack-peerpods" },
-            { text: "Harbor Evaluation", link: "/examples/harbor-evaluation" },
+            { text: "RL Training", link: "/examples/rl-training" },
+            { text: "Flux-sandbox E2B", link: "/examples/flux-sandbox-e2b" },
           ],
         },
         {

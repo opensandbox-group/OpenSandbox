@@ -38,21 +38,50 @@ class SnapshotState(str, Enum):
     FAILED = "Failed"
 
 
+class SnapshotType(str, Enum):
+    """The persisted snapshot representation and restore contract."""
+
+    ROOTFS = "Rootfs"
+    VM_SNAPSHOT = "VMSnapshot"
+
+
+class SnapshotSubmissionPhase(str, Enum):
+    SUBMITTING = "Submitting"
+    BOUND = "Bound"
+
+
 @dataclass(frozen=True, slots=True)
 class SnapshotCreateSource:
     """Source identity and image captured for replaying a snapshot submission."""
-
     uid: str
     image: str
 
 
-_OPTIONAL_RESTORE_CONFIG_FIELDS = (
-    "create_source",
-    "manifest_ref",
-    "artifact_digest",
-    "fsb_snapshot_id",
-    "pool_ref",
-)
+@dataclass(frozen=True, slots=True)
+class SnapshotRestoreReference:
+    """A live sandbox restore holding the snapshot artifact in use."""
+
+    sandbox_id: str
+    acquired_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotSubmission:
+    """Durable intent saved before any runtime operation is submitted."""
+
+    token: str
+    runtime_name: str
+    deadline: datetime
+    phase: SnapshotSubmissionPhase = SnapshotSubmissionPhase.SUBMITTING
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotArtifact:
+    """A content-addressed artifact produced by a VM snapshot runtime."""
+
+    uri: str
+    digest: str | None = None
+    size_bytes: int | None = None
 
 
 @dataclass(slots=True)
@@ -67,36 +96,22 @@ class SnapshotRestoreConfig:
     """
 
     image: str | None = None
+    team_id: str | None = None
+    artifact: SnapshotArtifact | None = None
+    runtime_fingerprint: dict[str, str] | None = None
+    resources: dict[str, int] | None = None
+    runtime_class_name: str | None = None
+    runtime_uid: str | None = None
+    runtime_generation: int | None = None
     backend: str | None = None
-    # Source sandbox's per-sandbox limits, replayed on restore.
     limits: dict[str, str] | None = None
-    # None denotes legacy/unknown configuration; {} is a captured empty env.
     runtime_envs: dict[str, str] | None = None
     execd_auth_enabled: bool = False
-    # Persisted alongside captured source metadata while a submission can replay.
     create_source: SnapshotCreateSource | None = None
-    # Published runtime manifest URI (immutable oci://...@sha256:... or native s3://...).
     manifest_ref: str | None = None
-    # Hex-encoded sha256 digest of the published snapshot manifest document.
     artifact_digest: str | None = None
-    # Fastlet-assigned snapshot pair ID (prefix of <id>_rootfs / <id>_snapfiles).
     fsb_snapshot_id: str | None = None
-    # Source SandboxPool name owning the snapshot's registry credential scope.
     pool_ref: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        values = asdict(self)
-        for key in _OPTIONAL_RESTORE_CONFIG_FIELDS:
-            if values.get(key) is None:
-                del values[key]
-        return values
-
-    @classmethod
-    def from_dict(cls, values: Mapping[str, Any]) -> "SnapshotRestoreConfig":
-        config = {item.name: values[item.name] for item in fields(cls) if item.name in values}
-        if (source := config.get("create_source")) is not None:
-            config["create_source"] = SnapshotCreateSource(uid=source["uid"], image=source["image"])
-        return cls(**config)
 
 
 @dataclass(slots=True)
@@ -108,7 +123,16 @@ class SnapshotStatusRecord:
     state: SnapshotState
     reason: str | None = None
     message: str | None = None
+    error_code: str | None = None
     last_transition_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotVersion:
+    """Observed metadata identity, separate from runtime CR identity."""
+
+    uid: str
+    revision: str
 
 
 @dataclass(slots=True)
@@ -122,22 +146,29 @@ class SnapshotRecord:
     namespace: str | None = None
     name: str | None = None
     description: str | None = None
-    # Artifact class: None means the default "full" (legacy rows and
-    # explicit full requests persist identically); "rootfsOnly" is the only
-    # persisted non-default value.
+    snapshot_type: SnapshotType = SnapshotType.ROOTFS
     mode: str | None = None
     restore_config: SnapshotRestoreConfig = field(default_factory=SnapshotRestoreConfig)
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)
     )
-    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = field(default_factory=datetime.utcnow)
+    updated_at: datetime = field(default_factory=datetime.utcnow)
+    metadata_version: SnapshotVersion | None = None
+    submission: SnapshotSubmission | None = None
+    active_restore_references: tuple[SnapshotRestoreReference, ...] = ()
 
 
 __all__ = [
     "SnapshotCreateSource",
     "SnapshotState",
+    "SnapshotType",
+    "SnapshotArtifact",
     "SnapshotRestoreConfig",
     "SnapshotStatusRecord",
     "SnapshotRecord",
+    "SnapshotVersion",
+    "SnapshotSubmission",
+    "SnapshotSubmissionPhase",
+    "SnapshotRestoreReference",
 ]

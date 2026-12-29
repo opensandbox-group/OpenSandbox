@@ -22,7 +22,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 from redis.exceptions import RedisError
 
@@ -312,8 +312,9 @@ class RenewIntentConsumer:
                 and (now - st.last_success_monotonic) < self._min_interval
             ):
                 return
-            ok = await self._controller.renew_after_gates(
-                work.sandbox_id, source=work.source, namespace=work.namespace
+            ok = await self._controller.attempt_renew(
+                work.sandbox_id,
+                source=work.source,
             )
             if ok:
                 st.last_success_monotonic = time.monotonic()

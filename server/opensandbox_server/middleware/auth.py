@@ -15,37 +15,30 @@
 """
 Authentication middleware for OpenSandbox Lifecycle API.
 
-Supports two modes:
-- Single-tenant: validates against server.api_key (legacy)
-- Multi-tenant: delegates to a TenantProvider for key→tenant resolution
+This module implements API Key authentication as specified in the OpenAPI spec.
+API keys are configured via config.toml and validated against the OPEN-SANDBOX-API-KEY header.
+
+Implemented as a pure ASGI middleware (not BaseHTTPMiddleware) to avoid the
+per-request stream/task_group/coroutine overhead that BaseHTTPMiddleware
+imposes under high concurrency.
 """
 
-import asyncio
-import hmac
-import logging
+import json
 import re
-from typing import Callable, Optional
-
-from fastapi import Request, Response, status
-from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from typing import Optional
 
 from opensandbox_server.config import AppConfig, get_config
-from opensandbox_server.services.egress_signing import is_valid_kid
-from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
-from opensandbox_server.tenants.context import set_current_tenant
-from opensandbox_server.tenants.file_provider import FileTenantProvider
-from opensandbox_server.tenants.http_provider import HTTPTenantProvider
-from opensandbox_server.tenants.provider import TenantProvider, TenantProviderUnavailable
-
-logger = logging.getLogger(__name__)
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 SANDBOX_API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
 
+# Lowercase bytes for ASGI header comparison.
+_API_KEY_HEADER_LB = SANDBOX_API_KEY_HEADER.lower().encode()
 
-class AuthMiddleware(BaseHTTPMiddleware):
+
+class AuthMiddleware:
     """
-    Middleware for API Key authentication.
+    Pure ASGI middleware for API Key authentication.
 
     Validates the OPEN-SANDBOX-API-KEY header for all requests except health check.
     Returns 401 Unauthorized if authentication fails.
@@ -70,26 +63,15 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return False
         return bool(AuthMiddleware._PROXY_PATH_RE.match(path))
 
-    @staticmethod
-    def _is_jwks_request(request: Request) -> bool:
-        """True only for GET (/v1)?/credential-vault/jwks/<valid-kid> with no traversal or encoded slashes."""
-        if request.method != "GET":
-            return False
-        raw_path = request.scope.get("raw_path")
-        if isinstance(raw_path, (bytes, bytearray)):
-            raw_text = raw_path.decode("latin-1")
-            if ".." in raw_text or "%2f" in raw_text.lower() or "%5c" in raw_text.lower() or "%2e" in raw_text.lower():
-                return False
-        path = request.url.path
-        if ".." in path:
-            return False
-        match = AuthMiddleware._JWKS_PATH_RE.fullmatch(path)
-        if match is None:
-            return False
-        return is_valid_kid(match.group(1))
+    def __init__(self, app: ASGIApp, config: Optional[AppConfig] = None) -> None:
+        """
+        Initialize authentication middleware.
 
-    def __init__(self, app, config: Optional[AppConfig] = None, tenant_provider: Optional[TenantProvider] = None):
-        super().__init__(app)
+        Args:
+            app: ASGI application instance
+            config: Optional application configuration (for dependency injection)
+        """
+        self.app = app
         self.config = config or get_config()
         self.tenant_provider = tenant_provider
         self.valid_api_keys = self._load_api_keys()
@@ -100,98 +82,85 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return {api_key}
         return set()
 
-    @property
-    def _is_multi_tenant(self) -> bool:
-        return self.tenant_provider is not None
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path in self.EXEMPT_PATHS:
-            return await call_next(request)
+        path = scope["path"]
 
-        if self._is_jwks_request(request):
-            return await call_next(request)
+        # Skip authentication for exempt paths
+        if any(path.startswith(exempt) for exempt in self.EXEMPT_PATHS):
+            await self.app(scope, receive, send)
+            return
 
-        if self._is_proxy_path(request.url.path) and not self._is_multi_tenant:
-            return await call_next(request)
+        # Skip authentication only for the exact proxy-to-sandbox route shape
+        # (no path traversal, no loose substring match)
+        if self._is_proxy_path(path):
+            await self.app(scope, receive, send)
+            return
 
-        # If no API keys configured AND no tenant provider → skip auth
-        if not self._is_multi_tenant and not self.valid_api_keys:
-            return await call_next(request)
+        # If no API keys are configured, skip authentication
+        if not self.valid_api_keys:
+            await self.app(scope, receive, send)
+            return
 
-        api_key = request.headers.get(SANDBOX_API_KEY_HEADER)
+        # Extract API key from header
+        api_key = _get_header(scope, _API_KEY_HEADER_LB)
 
         if not api_key:
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={
+            await _send_json_response(
+                send,
+                status_code=401,
+                body={
                     "code": "MISSING_API_KEY",
                     "message": "Authentication credentials are missing. "
-                              f"Provide API key via {SANDBOX_API_KEY_HEADER} header.",
+                    f"Provide API key via {SANDBOX_API_KEY_HEADER} header.",
                 },
             )
+            return
 
-        if self._is_multi_tenant:
-            return await self._authenticate_multi_tenant(api_key, request, call_next)
-        else:
-            return await self._authenticate_single_tenant(api_key, request, call_next)
-
-    async def _authenticate_multi_tenant(
-        self, api_key: str, request: Request, call_next: Callable
-    ) -> Response:
-        assert self.tenant_provider is not None
-        try:
-            if isinstance(self.tenant_provider, (FileTenantProvider, ConfigMapTenantProvider)):
-                tenant = self.tenant_provider.lookup(api_key)
-            elif isinstance(self.tenant_provider, HTTPTenantProvider):
-                hit, cached_tenant = self.tenant_provider.lookup_cached(api_key)
-                tenant = (
-                    cached_tenant
-                    if hit
-                    else await asyncio.to_thread(self.tenant_provider.lookup, api_key)
-                )
-            else:
-                tenant = await asyncio.to_thread(self.tenant_provider.lookup, api_key)
-        except TenantProviderUnavailable as e:
-            logger.error(f"Tenant provider unavailable: {e}")
-            return JSONResponse(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                content={
-                    "code": "TENANT_PROVIDER_UNAVAILABLE",
-                    "message": "Tenant authentication service is temporarily unavailable.",
-                },
-            )
-
-        if tenant is None:
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={
+        # Enforce strict comparison whenever API keys are configured
+        if api_key not in self.valid_api_keys:
+            await _send_json_response(
+                send,
+                status_code=401,
+                body={
                     "code": "INVALID_API_KEY",
                     "message": "Authentication credentials are invalid. "
-                              "Check your API key and try again.",
+                    "Check your API key and try again.",
                 },
             )
+            return
 
-        set_current_tenant(tenant)
-        request.state.tenant = tenant
-        response = await call_next(request)
-        return response
+        # Authentication successful, proceed to next middleware/handler
+        await self.app(scope, receive, send)
 
-    async def _authenticate_single_tenant(
-        self, api_key: str, request: Request, call_next: Callable
-    ) -> Response:
-        if self.valid_api_keys and not any(
-            hmac.compare_digest(api_key.encode("utf-8"), valid.encode("utf-8"))
-            for valid in self.valid_api_keys
-        ):
-            return JSONResponse(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                content={
-                    "code": "INVALID_API_KEY",
-                    "message": "Authentication credentials are invalid. "
-                              "Check your API key and try again.",
-                },
-            )
 
-        set_current_tenant(None)
-        response = await call_next(request)
-        return response
+def _get_header(scope: Scope, name_lower_bytes: bytes) -> str | None:
+    """Read a header from the ASGI scope by its lowercase bytes name."""
+    for key, value in scope.get("headers", []):
+        if key == name_lower_bytes:
+            return value.decode()
+    return None
+
+
+async def _send_json_response(send: Send, status_code: int, body: dict) -> None:
+    """Send a JSON response directly via the ASGI send callable."""
+    payload = json.dumps(body).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode()),
+            ],
+        }
+    )
+    await send(
+        {
+            "type": "http.response.body",
+            "body": payload,
+        }
+    )

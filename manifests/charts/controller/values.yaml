@@ -249,3 +249,45 @@ extraContainers: []
 # - values-dev.yaml
 # - values-staging.yaml
 # - values-prod.yaml
+
+# Node-local VM checkpoint worker. Disabled by default because it requires
+# access to the host containerd runtime socket and scratch directory.
+checkpointAgent:
+  enabled: false
+  image:
+    repository: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/controller
+    pullPolicy: IfNotPresent
+    tag: ""
+  nodeSelector: {}
+  tolerations: []
+  runtimeClassAllowList: []
+  watchNamespace: ""
+  scratchDir: /var/lib/opensandbox/checkpoint-agent
+  ociLayoutRoot: ""
+  restoreArtifactRoot: ""
+  containerdSocketPath: /run/containerd/containerd.sock
+  containerdStatePath: /run/containerd
+  kataRootPath: ""
+  kataRootHostPathType: Directory
+  kataRuntimeConfigPath: ""
+  kataRuntimeBin: ""
+  jailerBin: ""
+  kataStatePath: "/run/vc/sbs"
+  firecrackerBin: ""
+  runtimeHandler: ""
+  runtimeType: "io.containerd.kata.v2"
+  kataShimPath: ""
+  runtimeSnapshotter: ""
+  runtimeSandboxer: ""
+  containerdNamespace: "k8s.io"
+  guestKernelPath: ""
+  guestRootfsPath: ""
+  kataAgentPath: ""
+  restoreLogicalTemplate: ""
+  restoreProfileID: ""
+  restoreCPUProfile: ""
+  restoreArchitecture: ""
+  dmLeaseRoot: ""
+  restoreManifestInputMode: node
+  fingerprintEnv: {}
+  resources: {}

@@ -21,177 +21,7 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
-from opensandbox_server.services.snapshot_models import (
-    SnapshotCreateSource,
-    SnapshotRestoreConfig,
-)
-from opensandbox_server.services.snapshot_runtime import (
-    SnapshotRuntime,
-    SnapshotRuntimeStatus,
-    invoke_snapshot_runtime_delete,
-    is_snapshot_source_state_supported,
-)
-
-_FSB_SOURCE_PREFIX = "fsb-"
-
-
-class CompositeSnapshotRuntime:
-    """Dispatch snapshot operations between coexisting backends.
-
-    Sandbox creation (and therefore snapshot preflight/create) is selected by
-    the source sandbox id prefix: ``fsb-`` sandboxes snapshot through the
-    fast-sandbox runtime, everything else through the default runtime. Status
-    and delete operations carry ``source_sandbox_id`` for the same dispatch.
-    Watch and close fan out to every backend.
-    """
-
-    def __init__(self, default: SnapshotRuntime, fsb: Optional[SnapshotRuntime] = None) -> None:
-        self._default = default
-        self._fsb = fsb
-
-    @property
-    def default(self) -> SnapshotRuntime:
-        return self._default
-
-    @property
-    def fsb(self) -> Optional[SnapshotRuntime]:
-        return self._fsb
-
-    def _for_source(self, source_sandbox_id: Optional[str]) -> SnapshotRuntime:
-        if (
-            self._fsb is not None
-            and source_sandbox_id
-            and source_sandbox_id.startswith(_FSB_SOURCE_PREFIX)
-        ):
-            return self._fsb
-        return self._default
-
-    def supports_create_snapshot(self) -> bool:
-        return self._default.supports_create_snapshot() or (
-            self._fsb is not None and self._fsb.supports_create_snapshot()
-        )
-
-    def supports_synchronous_create(self) -> bool:
-        if not self._default.supports_synchronous_create():
-            return False
-        return self._fsb is None or self._fsb.supports_synchronous_create()
-
-    def create_snapshot_unsupported_message(self) -> str:
-        return self._default.create_snapshot_unsupported_message()
-
-    def supports_snapshot_source_state(
-        self,
-        sandbox_id: str,
-        state: str,
-        *,
-        namespace: str | None = None,
-    ) -> bool:
-        return is_snapshot_source_state_supported(
-            self._for_source(sandbox_id),
-            sandbox_id,
-            state,
-            namespace=namespace,
-        )
-
-    def preflight_create_snapshot(
-        self,
-        sandbox_id: str,
-        *,
-        namespace: str | None = None,
-        mode: str | None = None,
-    ) -> None:
-        self._for_source(sandbox_id).preflight_create_snapshot(
-            sandbox_id, namespace=namespace, mode=mode
-        )
-
-    def create_snapshot(
-        self,
-        snapshot_id: str,
-        sandbox_id: str,
-        *,
-        namespace: str | None = None,
-        mode: str | None = None,
-        create_source: SnapshotCreateSource | None = None,
-    ) -> Optional[SnapshotRuntimeStatus]:
-        return self._for_source(sandbox_id).create_snapshot(
-            snapshot_id,
-            sandbox_id,
-            namespace=namespace,
-            mode=mode,
-            create_source=create_source,
-        )
-
-    def get_snapshot_status(self, snapshot_id: str) -> Optional[SnapshotRuntimeStatus]:
-        return self._default.get_snapshot_status(snapshot_id)
-
-    def delete_snapshot(
-        self,
-        snapshot_id: str,
-        image: Optional[str] = None,
-        *,
-        namespace: str | None = None,
-        source_sandbox_id: str | None = None,
-        restore_config: Optional[SnapshotRestoreConfig] = None,
-    ) -> None:
-        invoke_snapshot_runtime_delete(
-            self._for_source(source_sandbox_id),
-            snapshot_id,
-            image=image,
-            namespace=namespace,
-            source_sandbox_id=source_sandbox_id,
-            restore_config=restore_config,
-        )
-
-    def retire_snapshot_cr(
-        self,
-        snapshot_id: str,
-        *,
-        namespace: str | None = None,
-        source_sandbox_id: str | None = None,
-        restore_config: Optional[SnapshotRestoreConfig] = None,
-        mode: str | None = None,
-    ) -> None:
-        target = self._for_source(source_sandbox_id)
-        retire = getattr(target, "retire_snapshot_cr", None)
-        if retire is not None:
-            retire(
-                snapshot_id,
-                namespace=namespace,
-                source_sandbox_id=source_sandbox_id,
-                restore_config=restore_config,
-                mode=mode,
-            )
-
-    def inspect_snapshot(
-        self,
-        snapshot_id: str,
-        image: Optional[str] = None,
-        *,
-        namespace: str | None = None,
-        source_sandbox_id: str | None = None,
-    ) -> SnapshotRuntimeStatus:
-        return self._for_source(source_sandbox_id).inspect_snapshot(
-            snapshot_id,
-            image,
-            namespace=namespace,
-            source_sandbox_id=source_sandbox_id,
-        )
-
-    def start_status_watch(
-        self,
-        on_change: Callable[[str, str], None],
-        namespaces: Iterable[str] = (),
-    ) -> None:
-        for runtime in (self._default, self._fsb):
-            start = getattr(runtime, "start_status_watch", None)
-            if start is not None:
-                start(on_change, namespaces)
-
-    def close(self) -> None:
-        for runtime in (self._default, self._fsb):
-            close = getattr(runtime, "close", None)
-            if close is not None:
-                close()
+from opensandbox_server.services.snapshot_runtime import SnapshotRuntime
 
 
 def create_snapshot_runtime(
@@ -224,11 +54,18 @@ def create_snapshot_runtime(
             k8s_client = K8sClient(kubernetes_config)
 
         namespace = kubernetes_config.namespace or "default"
-        kubernetes_runtime: SnapshotRuntime = KubernetesSnapshotRuntime(
+        from opensandbox_server.services.runtime_resolver import SecureRuntimeResolver
+
+        resolver = SecureRuntimeResolver(active_config)
+        runtime_class_name = resolver.get_k8s_runtime_class()
+        secure_type = active_config.secure_runtime.type if active_config.secure_runtime else ""
+        return KubernetesSnapshotRuntime(
             k8s_client,
             namespace=namespace,
-            postgresql_ha_enabled=active_config.store.type == "postgresql",
-            workload_provider_type=kubernetes_config.workload_provider,
+            wait_timeout_seconds=kubernetes_config.snapshot_create_timeout_seconds,
+            enable_vm_snapshot=kubernetes_config.enable_vm_snapshot,
+            vm_runtime_class_name=runtime_class_name if secure_type in ("kata", "firecracker") else None,
+            rootfs_runtime_class_name=runtime_class_name if secure_type == "gvisor" else None,
         )
         # fsb sandboxes (fsb-*) coexist with pod sandboxes under the same
         # Kubernetes-mode server; their snapshots go through FastPath. Both
@@ -259,6 +96,19 @@ def create_snapshot_runtime(
             namespace=namespace,
         )
         return CompositeSnapshotRuntime(kubernetes_runtime, fsb_runtime)
+
+    if runtime_type == "flux":
+        from opensandbox_server.services.flux.snapshot_runtime import FluxSnapshotRuntime
+
+        flux_config = getattr(active_config, "flux_sandbox", None)
+        if flux_config is None:
+            raise ValueError("flux_sandbox configuration is required for snapshot support.")
+        return FluxSnapshotRuntime(
+            endpoint=flux_config.endpoint,
+            auth_token=flux_config.auth_token,
+            timeout_seconds=flux_config.timeout_seconds,
+            use_tls=flux_config.use_tls,
+        )
 
     raise ValueError(f"Unsupported snapshot runtime type: {runtime_type}")
 

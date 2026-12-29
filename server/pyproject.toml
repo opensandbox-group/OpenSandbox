@@ -59,8 +59,8 @@ dependencies = [
     "tomli; python_version < \"3.11\"",
     "uvicorn[standard]",
     "websockets>=14.0",
-    "grpcio>=1.83.0",
-    "protobuf>=7.35.1",
+    "grpcio>=1.60.0",
+    "protobuf>=4.25.0",
 ]
 
 [project.urls]
@@ -130,6 +130,11 @@ select = [
 # Generated protobuf stubs are machine-written; exclude them from the coverage
 # gate so the 80% threshold measures handwritten code only.
 omit = ["opensandbox_server/services/fast_sandbox/generated/*"]
+
+[tool.ruff.lint.per-file-ignores]
+# Protobuf generated files: imports after the header comment (E402) and
+# re-exported descriptors (F401) are artifacts of protoc codegen.
+"**/fluxsandbox_pb2*.py" = ["E402", "F401"]
 
 [tool.pyright]
 typeCheckingMode = "standard"

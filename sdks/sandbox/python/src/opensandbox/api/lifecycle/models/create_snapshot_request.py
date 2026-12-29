@@ -21,7 +21,7 @@ from typing import Any, TypeVar
 
 from attrs import define as _attrs_define
 
-from ..models.create_snapshot_request_mode import CreateSnapshotRequestMode
+from ..models.create_snapshot_request_snapshot_type import CreateSnapshotRequestSnapshotType
 from ..types import UNSET, Unset
 
 T = TypeVar("T", bound="CreateSnapshotRequest")
@@ -31,47 +31,39 @@ T = TypeVar("T", bound="CreateSnapshotRequest")
 class CreateSnapshotRequest:
     """Optional settings for creating a sandbox snapshot.
 
-    Attributes:
-        name (str | Unset): Optional human-readable snapshot name.
-        mode (CreateSnapshotRequestMode | Unset): What the snapshot persists.
+    When `snapshotType` is omitted, the server selects the runtime's
+    default representation: the Rootfs image-based path for standard
+    runtimes, and an explicit request is required to opt into VM snapshots
+    on runtimes that support them (OSEP-0015).
 
-            - `full` (default): the most complete capture the runtime
-              supports. On the fast-sandbox backend that includes memory and
-              process state, and restoring resumes the sandbox in place
-              (rejected with 409 when the sandbox has attached `volumes`);
-              Docker and Kubernetes snapshots capture the filesystem only and
-              do not restore running processes.
-            - `rootfsOnly`: only the writable filesystem; restoring boots a
-              fresh sandbox from the disk. Running processes and in-memory
-              state are discarded, and the entrypoint re-runs on restore
-              (external mounted `volumes` are excluded from the rootfs capture
-              and follow their own lifecycle).
-              Supported only on the fast-sandbox backend, for sandboxes on
-              either artifact path (native S3 templates and OCI/OverlayBD
-              templates); Docker and Kubernetes reject the mode before any
-              capture starts. Capture additionally requires a node qualified
-              for rootfs-only snapshots — an unqualified node fails the
-              snapshot instead of silently producing a `full` artifact.
-             Default: CreateSnapshotRequestMode.FULL.
+        Attributes:
+            name (str | Unset): Optional human-readable snapshot name.
+            snapshot_type (CreateSnapshotRequestSnapshotType | Unset): Persisted snapshot representation.
+
+                - `Rootfs`: commit the sandbox filesystem into an OCI image
+                  (synchronous; returns 201 with a terminal state).
+                - `VMSnapshot`: capture full VM state including memory and devices
+                  as a checkpoint artifact (asynchronous; returns 202 with
+                  `status.state: "Creating"`, OSEP-0015).
     """
 
     name: str | Unset = UNSET
-    mode: CreateSnapshotRequestMode | Unset = CreateSnapshotRequestMode.FULL
+    snapshot_type: CreateSnapshotRequestSnapshotType | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         name = self.name
 
-        mode: str | Unset = UNSET
-        if not isinstance(self.mode, Unset):
-            mode = self.mode.value
+        snapshot_type: str | Unset = UNSET
+        if not isinstance(self.snapshot_type, Unset):
+            snapshot_type = self.snapshot_type.value
 
         field_dict: dict[str, Any] = {}
 
         field_dict.update({})
         if name is not UNSET:
             field_dict["name"] = name
-        if mode is not UNSET:
-            field_dict["mode"] = mode
+        if snapshot_type is not UNSET:
+            field_dict["snapshotType"] = snapshot_type
 
         return field_dict
 
@@ -80,16 +72,16 @@ class CreateSnapshotRequest:
         d = dict(src_dict)
         name = d.pop("name", UNSET)
 
-        _mode = d.pop("mode", UNSET)
-        mode: CreateSnapshotRequestMode | Unset
-        if isinstance(_mode, Unset):
-            mode = UNSET
+        _snapshot_type = d.pop("snapshotType", UNSET)
+        snapshot_type: CreateSnapshotRequestSnapshotType | Unset
+        if isinstance(_snapshot_type, Unset):
+            snapshot_type = UNSET
         else:
-            mode = CreateSnapshotRequestMode(_mode)
+            snapshot_type = CreateSnapshotRequestSnapshotType(_snapshot_type)
 
         create_snapshot_request = cls(
             name=name,
-            mode=mode,
+            snapshot_type=snapshot_type,
         )
 
         return create_snapshot_request

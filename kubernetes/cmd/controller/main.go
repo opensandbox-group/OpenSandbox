@@ -161,6 +161,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var allowWeakTLSKeyLengths bool
+	var enableRestoreContinuationTest bool
 	var tlsOpts []func(*tls.Config)
 
 	// Log file options
@@ -211,6 +212,8 @@ func main() {
 		false,
 		"If set, allows TLS certificates below NIST 2030 minimum key/hash lengths (not recommended).",
 	)
+	flag.BoolVar(&enableRestoreContinuationTest, "enable-restore-continuation-test", false,
+		"Enable the explicitly annotated restore continuation test path; production restore remains fail-closed by default.")
 
 	// Log file flags
 	flag.BoolVar(&enableFileLog, "enable-file-log", false, "Enable log output to file")
@@ -269,7 +272,16 @@ func main() {
 	opts := zap.Options{}
 	opts.BindFlags(flag.CommandLine)
 
+	var restorePollInterval time.Duration
+	flag.DurationVar(&restorePollInterval, "restore-poll-interval", controller.DefaultRestorePollInterval,
+		"Fallback poll interval for active Pending VM restores (200ms to 1s).")
+
 	flag.Parse()
+	if restorePollInterval < controller.MinRestorePollInterval || restorePollInterval > controller.MaxRestorePollInterval {
+		fmt.Fprintf(os.Stderr, "--restore-poll-interval must be between %s and %s (got %s)\n",
+			controller.MinRestorePollInterval, controller.MaxRestorePollInterval, restorePollInterval)
+		os.Exit(2)
+	}
 
 	// Setup logger with file rotation support
 	logOpts := logging.Options{
@@ -539,9 +551,12 @@ func main() {
 
 	if err := (&controller.BatchSandboxReconciler{
 		Client:              mgr.GetClient(),
+		APIReader:           mgr.GetAPIReader(),
 		Scheme:              mgr.GetScheme(),
 		Recorder:            mgr.GetEventRecorderFor("batchsandbox-controller"),
 		ResumePullSecret:    resumePullSecret,
+		RestorePollInterval: restorePollInterval,
+		RestoreExecutor:     &controller.KubernetesRestoreExecutor{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), ContinuationTestEnabled: enableRestoreContinuationTest, RuntimeInfoNamespace: os.Getenv("POD_NAMESPACE")},
 		ProfileStore:        profileStore,
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
 		FeatureConfig:       featureConfig,
@@ -560,7 +575,7 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Pool")
 		os.Exit(1)
 	}
-	snapshotReconciler := &controller.SandboxSnapshotReconciler{
+	if err := (&controller.SandboxSnapshotReconciler{
 		Client:                    mgr.GetClient(),
 		APIReader:                 mgr.GetAPIReader(),
 		Scheme:                    mgr.GetScheme(),
@@ -575,9 +590,12 @@ func main() {
 		ImageCommitterPullSecret:  imageCommitterPullSecret,
 		ImageCommitterPodTemplate: imageCommitterPodTemplate,
 		SnapshotExcludeContainers: snapshotExcludeContainers,
-	}
-	if err := snapshotReconciler.SetupWithManager(mgr); err != nil {
+	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SandboxSnapshot")
+		os.Exit(1)
+	}
+	if err := (&controller.WarmMappingReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "WarmMapping")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

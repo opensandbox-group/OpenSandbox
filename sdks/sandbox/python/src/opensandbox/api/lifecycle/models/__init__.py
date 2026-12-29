@@ -32,22 +32,7 @@ from .create_sandbox_response import CreateSandboxResponse
 from .create_sandbox_response_extensions import CreateSandboxResponseExtensions
 from .create_sandbox_response_metadata import CreateSandboxResponseMetadata
 from .create_snapshot_request import CreateSnapshotRequest
-from .create_snapshot_request_mode import CreateSnapshotRequestMode
-from .credential import Credential
-from .credential_auth import CredentialAuth
-from .credential_auth_body_digest import CredentialAuthBodyDigest
-from .credential_auth_metadata import CredentialAuthMetadata
-from .credential_auth_metadata_body_digest import CredentialAuthMetadataBodyDigest
-from .credential_auth_type import CredentialAuthType
-from .credential_binding import CredentialBinding
-from .credential_binding_list_response import CredentialBindingListResponse
-from .credential_binding_metadata import CredentialBindingMetadata
-from .credential_binding_mutation_set import CredentialBindingMutationSet
-from .credential_list_response import CredentialListResponse
-from .credential_match import CredentialMatch
-from .credential_match_schemes_item import CredentialMatchSchemesItem
-from .credential_metadata import CredentialMetadata
-from .credential_mutation_set import CredentialMutationSet
+from .create_snapshot_request_snapshot_type import CreateSnapshotRequestSnapshotType
 from .credential_proxy_config import CredentialProxyConfig
 from .credential_source import CredentialSource
 from .credential_source_type import CredentialSourceType
@@ -97,7 +82,7 @@ from .periodic_lifecycle_hook import PeriodicLifecycleHook
 from .platform_spec import PlatformSpec
 from .platform_spec_arch import PlatformSpecArch
 from .platform_spec_os import PlatformSpecOs
-from .policy_status_response import PolicyStatusResponse
+from .post_snapshots_snapshot_id_warm_response_422 import PostSnapshotsSnapshotIdWarmResponse422
 from .pvc import PVC
 from .renew_sandbox_expiration_request import RenewSandboxExpirationRequest
 from .renew_sandbox_expiration_response import RenewSandboxExpirationResponse
@@ -111,9 +96,16 @@ from .sandbox_lifecycle import SandboxLifecycle
 from .sandbox_metadata import SandboxMetadata
 from .sandbox_status import SandboxStatus
 from .snapshot import Snapshot
-from .snapshot_mode import SnapshotMode
+from .snapshot_artifact import SnapshotArtifact
+from .snapshot_runtime_fingerprint import SnapshotRuntimeFingerprint
+from .snapshot_snapshot_type import SnapshotSnapshotType
 from .snapshot_status import SnapshotStatus
+from .snapshot_warm_mapping import SnapshotWarmMapping
+from .snapshot_warm_mapping_state import SnapshotWarmMappingState
+from .snapshot_warm_response import SnapshotWarmResponse
 from .volume import Volume
+from .warm_snapshot_request import WarmSnapshotRequest
+from .warm_snapshot_request_node_selector import WarmSnapshotRequestNodeSelector
 
 __all__ = (
     "ActivityProbe",
@@ -132,22 +124,7 @@ __all__ = (
     "CreateSandboxResponseExtensions",
     "CreateSandboxResponseMetadata",
     "CreateSnapshotRequest",
-    "CreateSnapshotRequestMode",
-    "Credential",
-    "CredentialAuth",
-    "CredentialAuthBodyDigest",
-    "CredentialAuthMetadata",
-    "CredentialAuthMetadataBodyDigest",
-    "CredentialAuthType",
-    "CredentialBinding",
-    "CredentialBindingListResponse",
-    "CredentialBindingMetadata",
-    "CredentialBindingMutationSet",
-    "CredentialListResponse",
-    "CredentialMatch",
-    "CredentialMatchSchemesItem",
-    "CredentialMetadata",
-    "CredentialMutationSet",
+    "CreateSnapshotRequestSnapshotType",
     "CredentialProxyConfig",
     "CredentialSource",
     "CredentialSourceType",
@@ -197,7 +174,7 @@ __all__ = (
     "PlatformSpec",
     "PlatformSpecArch",
     "PlatformSpecOs",
-    "PolicyStatusResponse",
+    "PostSnapshotsSnapshotIdWarmResponse422",
     "PVC",
     "RenewalPolicy",
     "RenewSandboxExpirationRequest",
@@ -211,7 +188,14 @@ __all__ = (
     "SandboxMetadata",
     "SandboxStatus",
     "Snapshot",
-    "SnapshotMode",
+    "SnapshotArtifact",
+    "SnapshotRuntimeFingerprint",
+    "SnapshotSnapshotType",
     "SnapshotStatus",
+    "SnapshotWarmMapping",
+    "SnapshotWarmMappingState",
+    "SnapshotWarmResponse",
     "Volume",
+    "WarmSnapshotRequest",
+    "WarmSnapshotRequestNodeSelector",
 )
