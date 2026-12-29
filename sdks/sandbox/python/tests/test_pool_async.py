@@ -1475,6 +1475,56 @@ async def test_async_warmup_times_out_stalled_health_probe(
         await pool.shutdown(False)
 
 
+@pytest.mark.parametrize("post_prepare", [False, True], ids=["initial", "post-prepare"])
+async def test_async_warmup_cancellation_wins_over_completed_probe(
+    post_prepare: bool,
+) -> None:
+    checking = asyncio.Event()
+    probe: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    prepared = False
+
+    def check(sandbox: Any) -> asyncio.Future[bool]:
+        checking.set()
+        return probe
+
+    async def prepare(sandbox: Any) -> None:
+        nonlocal prepared
+        prepared = True
+
+    pool = SandboxPoolAsync(
+        pool_name="cancel-probe",
+        max_idle=1,
+        state_store=InMemoryAsyncPoolStateStore(),
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        warmup_skip_health_check=post_prepare,
+        warmup_health_check=None if post_prepare else check,
+        warmup_sandbox_preparer=prepare,
+        warmup_post_prepare_health_check=check if post_prepare else None,
+        sandbox_manager_factory=lambda config: _manager_factory(FakeAsyncManager()),
+        sandbox_factory=FakeAsyncSandbox,  # type: ignore[arg-type]
+    )
+    await pool.start()
+    try:
+        await asyncio.wait_for(checking.wait(), timeout=2)
+        (warmup,) = pool._warmup_tasks
+        # Complete the probe and cancel its caller in the same event loop turn.
+        probe.set_result(True)
+        pool._mark_primary_lost()
+        with pytest.raises(asyncio.CancelledError):
+            await warmup
+
+        assert prepared == post_prepare
+        candidate = FakeAsyncSandbox.last_created
+        assert candidate is not None and candidate.killed and candidate.closed
+        assert not candidate.renewed
+        snapshot = await pool.snapshot()
+        assert snapshot.idle_count == snapshot.in_flight_operations == 0
+        assert snapshot.failure_count == 0
+    finally:
+        await pool.shutdown(False)
+
+
 @pytest.mark.parametrize("initial_delay", [True, False], ids=["initial-delay", "polling"])
 async def test_async_warmup_keeps_final_health_probe(initial_delay: bool) -> None:
     checks = 0

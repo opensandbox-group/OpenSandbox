@@ -80,6 +80,22 @@ _RECONCILE_INTERVAL_SECONDS = 1.0
 _CREATE_EXECUTOR_HEADROOM = 1.5
 
 
+async def _wait_for_health_probe(probe: Awaitable[bool], timeout: float) -> bool:
+    # On Python 3.10/3.11, wait_for can swallow caller cancellation if the
+    # probe finishes in the same loop turn. Keep the two outcomes separate.
+    task = asyncio.ensure_future(probe)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
+            raise asyncio.TimeoutError("Warmup health probe timed out")
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        # Finish probe cleanup before releasing the slot or closing the sandbox.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
+
+
 class SandboxPoolAsync:
     """Client-side asyncio sandbox pool aligned with Kotlin SandboxPool."""
 
@@ -794,8 +810,8 @@ class SandboxPoolAsync:
                         if health_check is not None
                         else sandbox.is_healthy()
                     )
-                    healthy = await asyncio.wait_for(probe, timeout=timeout)
-                    # A callback can catch cancellation and return a late success.
+                    healthy = await _wait_for_health_probe(probe, timeout)
+                    # The event loop itself may have been delayed past the deadline.
                     if healthy and loop.time() >= probe_deadline:
                         raise asyncio.TimeoutError("Warmup health probe timed out")
                 if healthy:
