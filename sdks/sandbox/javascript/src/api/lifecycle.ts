@@ -2824,7 +2824,7 @@ export interface components {
         SandboxOrigin: string;
         /**
          * @description Egress network policy routing mode for the sandbox: `control-plane`
-         *     when runtime egress policy operations (`GET`/`PUT`/`PATCH`/`DELETE
+         *     when runtime egress policy operations (`GET`/`PATCH`/`DELETE
          *     /sandboxes/{sandboxId}/networkpolicy`) are handled by the lifecycle
          *     control plane with no sandbox-side egress sidecar on port `18080`.
          *     Clients must treat a missing, `sidecar`, or unknown value as

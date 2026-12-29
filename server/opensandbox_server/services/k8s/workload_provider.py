@@ -394,12 +394,6 @@ class WorkloadProvider(ABC):
         """Return the active network policy when ``manages_network_policy()`` is True."""
         raise NotImplementedError("Network policy management is not supported by this provider")
 
-    def replace_network_policy(
-        self, sandbox_id: str, namespace: str, policy: NetworkPolicy
-    ) -> Dict[str, Any]:
-        """Replace the network policy when ``manages_network_policy()`` is True."""
-        raise NotImplementedError("Network policy management is not supported by this provider")
-
     def patch_network_policy(
         self, sandbox_id: str, namespace: str, rules: List[NetworkRule]
     ) -> Dict[str, Any]:

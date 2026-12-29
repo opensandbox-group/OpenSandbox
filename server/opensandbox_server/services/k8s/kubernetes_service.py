@@ -39,7 +39,6 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
-    NetworkPolicy,
     NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
@@ -2346,14 +2345,6 @@ class KubernetesSandboxService(
             "get network policy",
             sandbox_id,
             self.workload_provider.get_network_policy,
-        )
-
-    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        return self._run_provider_network_policy_op(
-            "replace network policy",
-            sandbox_id,
-            self.workload_provider.replace_network_policy,
-            policy,
         )
 
     def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:

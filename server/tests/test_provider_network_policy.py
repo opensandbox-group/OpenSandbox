@@ -157,16 +157,6 @@ class _ProviderManagedEgressStub(WorkloadProvider):
         self.calls.append(("get", sandbox_id, namespace, None))
         return self.policy
 
-    def replace_network_policy(
-        self, sandbox_id: str, namespace: str, policy: NetworkPolicy
-    ) -> Dict[str, Any]:
-        self.calls.append(("replace", sandbox_id, namespace, policy))
-        self.policy = {
-            "status": "ok",
-            "policy": policy.model_dump(by_alias=True, exclude_none=True),
-        }
-        return self.policy
-
     def patch_network_policy(
         self, sandbox_id: str, namespace: str, rules: List[NetworkRule]
     ) -> Dict[str, Any]:
@@ -285,13 +275,6 @@ def test_networkpolicy_routes_delegate_to_provider_and_enforce_tenant_ownership(
     assert get_resp.status_code == 200
     assert get_resp.json()["mode"] == "deny"
 
-    put_resp = client.put(
-        "/v1/sandboxes/sbx-1/networkpolicy",
-        headers=auth_headers,
-        json={"defaultAction": "deny", "egress": [{"action": "allow", "target": "pypi.org"}]},
-    )
-    assert put_resp.status_code == 200
-
     patch_resp = client.patch(
         "/v1/sandboxes/sbx-1/networkpolicy",
         headers=auth_headers,
@@ -307,7 +290,15 @@ def test_networkpolicy_routes_delegate_to_provider_and_enforce_tenant_ownership(
     )
     assert del_resp.status_code == 200
 
-    assert [c[0] for c in provider.calls] == ["get", "replace", "patch", "delete"]
+    # Full-policy replace stays unavailable on the control-plane route as well.
+    put_resp = client.put(
+        "/v1/sandboxes/sbx-1/networkpolicy",
+        headers=auth_headers,
+        json={"defaultAction": "allow", "egress": []},
+    )
+    assert put_resp.status_code == 405
+
+    assert [c[0] for c in provider.calls] == ["get", "patch", "delete"]
 
     with _tenant_scope("tenant-a", "ns-default"):
         assert service.get_network_policy("sbx-1")["policy"]["defaultAction"] == "deny"

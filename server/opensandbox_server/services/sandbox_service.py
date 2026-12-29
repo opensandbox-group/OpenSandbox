@@ -25,7 +25,6 @@ from opensandbox_server.api.schema import (
     Endpoint,
     ListSandboxesRequest,
     ListSandboxesResponse,
-    NetworkPolicy,
     NetworkRule,
     PatchSandboxMetadataRequest,
     RenewSandboxExpirationRequest,
@@ -274,10 +273,6 @@ class SandboxService(ABC):
 
     def get_network_policy(self, sandbox_id: str) -> dict:
         """Return the current network policy when control-plane egress routing is enabled."""
-        raise NotImplementedError("Control-plane network policy is not supported by this backend")
-
-    def replace_network_policy(self, sandbox_id: str, policy: NetworkPolicy) -> dict:
-        """Replace the network policy when control-plane egress routing is enabled."""
         raise NotImplementedError("Control-plane network policy is not supported by this backend")
 
     def patch_network_policy(self, sandbox_id: str, rules: list[NetworkRule]) -> dict:
