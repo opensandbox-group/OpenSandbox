@@ -27,6 +27,9 @@ func TestSanitizeCommandMasksEnvAssignments(t *testing.T) {
 		want string
 	}{
 		{"bare name", `API_KEY=sk-live python app.py`, `API_KEY=**** python app.py`},
+		{"postgres password", `PGPASSWORD=pw psql -U app`, `PGPASSWORD=**** psql -U app`},
+		{"mysql password", `docker run -e MYSQL_PWD=pw mysql`, `docker run -e MYSQL_PWD=**** mysql`},
+		{"lowercase database passwords", `pgpassword = "p g" mysql_pwd = 'm y'`, `pgpassword=**** mysql_pwd=****`},
 		{"listed cloud name", `AWS_SECRET_ACCESS_KEY=abc aws s3 ls`, `AWS_SECRET_ACCESS_KEY=**** aws s3 ls`},
 		{"prefixed api key", `OPENAI_API_KEY=sk-live python app.py`, `OPENAI_API_KEY=**** python app.py`},
 		{"prefixed token", `GITHUB_TOKEN=ghp_live gh pr list`, `GITHUB_TOKEN=**** gh pr list`},
@@ -55,6 +58,8 @@ func TestSanitizeCommandKeepsOtherAssignments(t *testing.T) {
 		`MAX_TOKENS=512 python app.py`,
 		`TOKENIZERS_PARALLELISM=false python app.py`,
 		`GITHUB_TOKEN_FILE=/run/secrets/gh run`,
+		`MY_PGPASSWORD_PATH=/tmp/pgpass MYSQL_PWD_FILE=/tmp/mysql run`,
+		`APP_PGPASSWORD=abc APP_MYSQL_PWD=def run`,
 		`MYTOKEN=abc run`,
 		`echo "$OPENAI_API_KEY"`,
 	} {
