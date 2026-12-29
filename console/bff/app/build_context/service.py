@@ -560,13 +560,15 @@ async def iter_build_log(
                 continue
             try:
                 if terminal["status"] == "success":
-                    register_built_image(
+                    await asyncio.to_thread(
+                        register_built_image,
                         tenant_id,
                         context_id,
                         task_id,
                         terminal["imageName"],
                     )
-                build_store.finish_job_if_building(
+                await asyncio.to_thread(
+                    build_store.finish_job_if_building,
                     tenant_id=tenant_id,
                     context_id=context_id,
                     task_id=task_id,

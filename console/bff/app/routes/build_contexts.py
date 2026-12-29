@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -28,6 +29,7 @@ from app.deps import get_session_payload
 from app.image_catalog import actor_label
 
 router = APIRouter(prefix="/images/build-contexts", tags=["images"])
+_SAFE_TENANT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def _error(exc: BuildContextError) -> HTTPException:
@@ -47,6 +49,11 @@ def _tenant_scope(payload: dict[str, Any], tenant: str | None) -> str:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": "TENANT_REQUIRED", "message": "Admin requests require tenant query param"},
+            )
+        if ".." in cleaned or not _SAFE_TENANT_NAME.fullmatch(cleaned):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={"code": "INVALID_TENANT", "message": "Invalid tenant name"},
             )
         return cleaned
     raise HTTPException(

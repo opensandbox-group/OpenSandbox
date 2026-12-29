@@ -531,5 +531,16 @@ def test_tar_over_limit_is_rejected(monkeypatch: pytest.MonkeyPatch):
     assert builder.submitted is None
 
 
+def test_admin_tenant_scope_rejects_path_traversal():
+    from fastapi import HTTPException
+    from app.routes.build_contexts import _tenant_scope
+
+    assert _tenant_scope({"role": "admin"}, "acme-prod_1") == "acme-prod_1"
+    for bad in ("../other", "a/b", "a\\b", "..", ".hidden"):
+        with pytest.raises(HTTPException) as exc:
+            _tenant_scope({"role": "admin"}, bad)
+        assert exc.value.status_code == 400
+
+
 async def _collect(agen) -> list[bytes]:
     return [chunk async for chunk in agen]
