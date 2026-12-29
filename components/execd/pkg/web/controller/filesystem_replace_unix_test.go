@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -134,6 +135,17 @@ func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, work
 		WorkspaceMode: workspaceMode,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runner.DeleteIsolatedSession(sessionID)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("DeleteIsolatedSession(%s) blocked during cleanup", sessionID)
+		}
+	})
 	return sessionID, workspace
 }

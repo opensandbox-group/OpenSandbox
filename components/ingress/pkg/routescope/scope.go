@@ -25,33 +25,41 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	prefix       = "f1"
-	canonicalTag = "opensandbox-fsb-route-v1"
-	macBytes     = 16
+	prefixV1       = "f1"
+	prefixV2       = "f2"
+	canonicalTagV1 = "opensandbox-fsb-route-v1"
+	canonicalTagV2 = "opensandbox-fsb-route-v2"
+	macBytes       = 16
+	maxExpiresLen  = 13
 )
 
 var (
-	ErrInvalidScope = errors.New("route scope: invalid")
-	ErrUnauthorized = errors.New("route scope: unauthorized")
+	ErrInvalidScope  = errors.New("route scope: invalid")
+	ErrUnauthorized  = errors.New("route scope: unauthorized")
+	ErrAccessExpired = errors.New("route scope: access expired")
 )
 
 type Scope struct {
-	Namespace string
-	SandboxID string
-	Port      int
+	Namespace    string
+	SandboxID    string
+	Port         int
+	ExpiresB36   string
+	SignedAccess bool
 }
 
 type Verifier struct {
 	Keys map[string][]byte
+	Now  func() time.Time
 }
 
 func IsToken(value string) bool {
-	return strings.HasPrefix(value, prefix+".")
+	return strings.HasPrefix(value, prefixV1+".") || strings.HasPrefix(value, prefixV2+".")
 }
 
 func (v *Verifier) Verify(token string) (Scope, error) {
@@ -59,10 +67,17 @@ func (v *Verifier) Verify(token string) (Scope, error) {
 		return Scope{}, fmt.Errorf("%w: verifier is not configured", ErrUnauthorized)
 	}
 	parts := strings.Split(token, ".")
-	if len(parts) != 6 || parts[0] != prefix {
+	switch {
+	case len(parts) == 6 && parts[0] == prefixV1:
+		return v.verifyV1(parts)
+	case len(parts) == 7 && parts[0] == prefixV2:
+		return v.verifyV2(parts)
+	default:
 		return Scope{}, fmt.Errorf("%w: malformed token", ErrInvalidScope)
 	}
+}
 
+func (v *Verifier) verifyV1(parts []string) (Scope, error) {
 	namespace, err := decodeIdentity("namespace", parts[1])
 	if err != nil {
 		return Scope{}, err
@@ -75,29 +90,96 @@ func (v *Verifier) Verify(token string) (Scope, error) {
 	if err != nil {
 		return Scope{}, err
 	}
-	keyID := parts[4]
-	if !validKeyID(keyID) {
-		return Scope{}, fmt.Errorf("%w: invalid key_id", ErrInvalidScope)
-	}
-	wantMAC, err := base64.RawURLEncoding.DecodeString(parts[5])
-	if err != nil || len(wantMAC) != macBytes || base64.RawURLEncoding.EncodeToString(wantMAC) != parts[5] {
-		return Scope{}, fmt.Errorf("%w: invalid mac", ErrInvalidScope)
-	}
-	key, ok := v.Keys[keyID]
-	if !ok || len(key) == 0 {
-		return Scope{}, fmt.Errorf("%w: unknown key_id", ErrUnauthorized)
-	}
-	h := hmac.New(sha256.New, key)
-	_, _ = h.Write(canonicalBytes(namespace, sandboxID, port))
-	gotMAC := h.Sum(nil)[:macBytes]
-	if subtle.ConstantTimeCompare(gotMAC, wantMAC) != 1 {
-		return Scope{}, fmt.Errorf("%w: mac mismatch", ErrUnauthorized)
+	if err := v.verifyMAC(parts[4], parts[5], canonicalBytesV1(namespace, sandboxID, port)); err != nil {
+		return Scope{}, err
 	}
 	return Scope{Namespace: namespace, SandboxID: sandboxID, Port: port}, nil
 }
 
-func canonicalBytes(namespace, sandboxID string, port int) []byte {
-	return []byte(fmt.Sprintf("%s\n%s\n%s\n%d\n", canonicalTag, namespace, sandboxID, port))
+func (v *Verifier) verifyV2(parts []string) (Scope, error) {
+	namespace, err := decodeIdentity("namespace", parts[1])
+	if err != nil {
+		return Scope{}, err
+	}
+	sandboxID, err := decodeIdentity("sandbox_id", parts[2])
+	if err != nil {
+		return Scope{}, err
+	}
+	port, err := parsePort(parts[3])
+	if err != nil {
+		return Scope{}, err
+	}
+	expiresB36 := parts[4]
+	expiresSec, err := parseExpiresB36(expiresB36)
+	if err != nil {
+		return Scope{}, err
+	}
+	if err := v.verifyMAC(parts[5], parts[6], canonicalBytesV2(namespace, sandboxID, port, expiresB36)); err != nil {
+		return Scope{}, err
+	}
+	nowFn := v.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	nowSec := nowFn().Unix()
+	if nowSec < 0 || uint64(nowSec) > expiresSec {
+		return Scope{}, ErrAccessExpired
+	}
+	return Scope{
+		Namespace:    namespace,
+		SandboxID:    sandboxID,
+		Port:         port,
+		ExpiresB36:   expiresB36,
+		SignedAccess: true,
+	}, nil
+}
+
+func (v *Verifier) verifyMAC(keyID, encodedMAC string, canonical []byte) error {
+	if !validKeyID(keyID) {
+		return fmt.Errorf("%w: invalid key_id", ErrInvalidScope)
+	}
+	wantMAC, err := base64.RawURLEncoding.DecodeString(encodedMAC)
+	if err != nil || len(wantMAC) != macBytes || base64.RawURLEncoding.EncodeToString(wantMAC) != encodedMAC {
+		return fmt.Errorf("%w: invalid mac", ErrInvalidScope)
+	}
+	key, ok := v.Keys[keyID]
+	if !ok || len(key) == 0 {
+		return fmt.Errorf("%w: unknown key_id", ErrUnauthorized)
+	}
+	h := hmac.New(sha256.New, key)
+	_, _ = h.Write(canonical)
+	gotMAC := h.Sum(nil)[:macBytes]
+	if subtle.ConstantTimeCompare(gotMAC, wantMAC) != 1 {
+		return fmt.Errorf("%w: mac mismatch", ErrUnauthorized)
+	}
+	return nil
+}
+
+func canonicalBytesV1(namespace, sandboxID string, port int) []byte {
+	return []byte(fmt.Sprintf("%s\n%s\n%s\n%d\n", canonicalTagV1, namespace, sandboxID, port))
+}
+
+func canonicalBytesV2(namespace, sandboxID string, port int, expiresB36 string) []byte {
+	return []byte(fmt.Sprintf("%s\n%s\n%s\n%d\n%s\n", canonicalTagV2, namespace, sandboxID, port, expiresB36))
+}
+
+func parseExpiresB36(value string) (uint64, error) {
+	if value == "" || len(value) > maxExpiresLen {
+		return 0, fmt.Errorf("%w: invalid expires", ErrInvalidScope)
+	}
+	for _, c := range value {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z')) {
+			return 0, fmt.Errorf("%w: invalid expires", ErrInvalidScope)
+		}
+	}
+	if len(value) > 1 && value[0] == '0' {
+		return 0, fmt.Errorf("%w: invalid expires", ErrInvalidScope)
+	}
+	sec, err := strconv.ParseUint(value, 36, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid expires", ErrInvalidScope)
+	}
+	return sec, nil
 }
 
 func decodeIdentity(name, encoded string) (string, error) {

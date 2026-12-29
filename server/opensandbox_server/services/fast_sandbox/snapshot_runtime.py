@@ -35,6 +35,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 
+from opensandbox_server.services.constants import EXECD_ACCESS_TOKEN_ENV
 from opensandbox_server.services.fast_sandbox.fastpath_client import (
     FastPathClient,
     FastPathError,
@@ -424,12 +425,33 @@ class FastSandboxSnapshotRuntime:
 
     @staticmethod
     def _parse_source_runtime_init(spec: dict) -> tuple[dict[str, str], bool] | None:
-        """Capture immutable runtime-init configuration from a source Sandbox CR spec."""
-        bindings = spec.get("actionBindings", [])
-        if not isinstance(bindings, list):
+        """Capture immutable runtime-init and execd-auth state from a source Sandbox CR spec."""
+        raw_spec_envs = spec.get("envs", [])
+        if not isinstance(raw_spec_envs, list):
             return None
         runtime_envs: dict[str, str] = {}
         execd_auth_enabled = False
+        # Only inspect spec.envs for EXECD_ACCESS_TOKEN auth state; startup-only
+        # envs (e.g. EXECD_ENVS) must not be replayed into runtime-init inputs.
+        for item in raw_spec_envs:
+            if not isinstance(item, dict):
+                return None
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                return None
+            if name.strip().upper() != EXECD_ACCESS_TOKEN_ENV:
+                continue
+            if item.get("valueFrom") is not None:
+                return None
+            value = item.get("value", "")
+            if not isinstance(value, str):
+                return None
+            if value:
+                execd_auth_enabled = True
+
+        bindings = spec.get("actionBindings", [])
+        if not isinstance(bindings, list):
+            return None
         found_runtime_init = False
         for binding in bindings:
             if not isinstance(binding, dict) or not isinstance(binding.get("handler"), str):
@@ -454,9 +476,15 @@ class FastSandboxSnapshotRuntime:
                 for key, value in envs.items()
             ):
                 return None
-            runtime_envs = dict(envs)
+            for key, value in envs.items():
+                if key.strip().upper() == EXECD_ACCESS_TOKEN_ENV:
+                    if value:
+                        execd_auth_enabled = True
+                    continue
+                runtime_envs[key] = value
             # Presence is authoritative even without local signing-key configuration.
-            execd_auth_enabled = "accessTokenHash" in payload or "accessTokenVerifier" in payload
+            if "accessTokenHash" in payload or "accessTokenVerifier" in payload:
+                execd_auth_enabled = True
         return runtime_envs, execd_auth_enabled
 
     def get_snapshot_status(self, snapshot_id: str) -> SnapshotRuntimeStatus:

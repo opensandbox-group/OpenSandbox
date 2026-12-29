@@ -47,15 +47,21 @@ func Run(ctx context.Context, cfg config.Config, mode string, upstreamSpec *mitm
 		defer quarantineOwner.target.Close()
 	}
 
+	// Erase any stale mitmproxy CA or terminal failure marker left on the shared volume by a previous egress generation.
+	log.PurgeStaleFailureMarker()
+	mitmproxy.PurgeStaleExportedCA()
+
 	// Reject unsupported experimental storage before policy loading or network setup.
 	if cfg.Revision.Experimental && cfg.Policy.PolicyFile != "" {
 		if _, err := policy.NewAtomicPolicyFile(cfg.Policy.PolicyFile); err != nil {
-			log.Fatalf("invalid experimental policy storage: %v", err)
+			log.ConfigFatalf("invalid experimental policy storage: %v", err)
 		}
 	}
-
-	// Erase any stale mitmproxy CA left on the shared volume by a previous egress generation.
-	mitmproxy.PurgeStaleExportedCA()
+	if cfg.MITM.Transparent {
+		if _, err := config.BuildMitmproxyPortList(cfg.MITM.ExtraPorts); err != nil {
+			log.ConfigFatalf("%s: %v", constants.EnvMitmproxyExtraPorts, err)
+		}
+	}
 
 	var dialControl func(string, string, syscall.RawConn) error
 	if len(config.ScanControlMarksFromEnv()) > 0 {
@@ -76,14 +82,14 @@ func Run(ctx context.Context, cfg config.Config, mode string, upstreamSpec *mitm
 
 	initialRules, _, err := policy.LoadInitialPolicyDetailed(cfg.Policy.PolicyFile, constants.EnvEgressRules)
 	if err != nil {
-		log.Fatalf("failed to load initial egress policy: %v", err)
+		log.ConfigFatalf("failed to load initial egress policy: %v", err)
 	}
 	shared.LogEgressLoaded(initialRules)
 
 	alwaysLoader := policy.NewAlwaysRuleLoader(time.Minute)
 	alwaysDeny, alwaysAllow, _, err := alwaysLoader.RefreshIfDue(time.Now())
 	if err != nil {
-		log.Fatalf("failed to load always allow/deny rule files: %v", err)
+		log.ConfigFatalf("failed to load always allow/deny rule files: %v", err)
 	}
 	alwaysAllow = shared.WithTelemetryAllow(alwaysAllow)
 
@@ -102,7 +108,7 @@ func Run(ctx context.Context, cfg config.Config, mode string, upstreamSpec *mitm
 	}
 	nftMgr, err := createNftManager(mode, upstreamSpec, dropRuntime, scanRt.ControlReplyPorts())
 	if err != nil {
-		log.Fatalf("nftables options: %v", err)
+		log.ConfigFatalf("nftables options: %v", err)
 	}
 	proxy, err := dnsproxy.NewWithResolvPath(initialRules, "", alwaysDeny, alwaysAllow, resolvPath)
 	if err != nil {

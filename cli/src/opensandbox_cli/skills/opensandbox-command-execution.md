@@ -1,6 +1,6 @@
 ---
 name: command-execution
-description: Use OpenSandbox command execution commands to run foreground or background processes, inspect tracked execution status and logs, interrupt work, and manage persistent shell sessions inside a sandbox. Trigger when users want to execute commands in a sandbox and need exact OpenSandbox CLI flows.
+description: Use OpenSandbox command execution commands to run foreground or background processes, wait for existing jobs, inspect status and logs, interrupt work, and manage persistent shell sessions inside a sandbox. Trigger when users want to execute commands in a sandbox and need exact OpenSandbox CLI flows.
 ---
 
 # OpenSandbox Command Execution
@@ -112,6 +112,14 @@ osb command logs <sandbox-id> <execution-id> --cursor 0 -o json
 
 Use `status` for lifecycle state and exit information. Use `logs` for tracked background output. Do not suggest `command logs` for foreground commands that already streamed to the terminal.
 
+To follow an existing background command after reconnecting, pass the byte cursor from the last saved log page. Omit `--cursor` to start at byte zero.
+
+```bash
+osb command wait <sandbox-id> <execution-id> --cursor <byte-offset> --timeout 5m -o json
+```
+
+Read one JSON object per line. Save each `content` page with its `cursor`. The final record includes `exit_code`, `error`, `cursor` and `timed_out`. On a local timeout, wait again with the saved cursor and the same execution ID. Only use `command interrupt` to cancel remote work.
+
 ## Persistent Sessions
 
 Use sessions when commands must share shell state:
@@ -149,7 +157,7 @@ Only suggest interruption when the user explicitly wants to stop work or the pro
 - background `osb command run --background` returns tracked execution metadata and supports structured output
 - foreground `command run` and `session run` exit non-zero on an execution error, or when the output stream ends before the command finishes
 - background `command run` exits non-zero without success metadata on an execution error or when the output stream ends before startup confirmation
-- tracked background commands should be checked with `status` and `logs`
+- `command wait` returns the remote exit code on completion. A local timeout (124) or Ctrl+C (130) only stops the wait.
 - if the command failure is caused by an unhealthy sandbox rather than the command itself, switch to `sandbox-troubleshooting`
 
 ## Response Pattern

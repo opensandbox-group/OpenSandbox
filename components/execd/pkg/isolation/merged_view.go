@@ -331,35 +331,23 @@ func (m *MergedView) Open(path string) (*os.File, error) {
 			return nil, err
 		}
 		if inUpper(upperPath) {
-			return os.Open(upperPath)
+			return openReadOnlyFile(upperPath)
 		}
 		if m.lowerHidden(rel) {
 			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrNotExist}
 		}
 	}
-	return os.Open(m.resolveLower(rel))
+	return openReadOnlyFile(m.resolveLower(rel))
 }
 
 // ReadFile reads file content. Checks upper first, then lower.
 func (m *MergedView) ReadFile(path string) ([]byte, error) {
-	rel, err := m.safePath(path)
+	file, err := m.Open(path)
 	if err != nil {
 		return nil, err
 	}
-
-	if m.UpperDir != "" {
-		upperPath := m.resolveUpper(rel)
-		if err := m.rejectSymlink(rel); err != nil {
-			return nil, err
-		}
-		if inUpper(upperPath) {
-			return os.ReadFile(upperPath)
-		}
-		if m.lowerHidden(rel) {
-			return nil, &os.PathError{Op: "read", Path: path, Err: os.ErrNotExist}
-		}
-	}
-	return os.ReadFile(m.resolveLower(rel))
+	defer file.Close()
+	return io.ReadAll(file)
 }
 
 // WriteFile writes data to upper directory.
@@ -651,7 +639,7 @@ func (m *MergedView) copyUp(rel string, info os.FileInfo) error {
 
 	switch {
 	case info.Mode().IsRegular():
-		in, err := os.Open(lowerPath)
+		in, err := openReadOnlyFile(lowerPath)
 		if err != nil {
 			return err
 		}

@@ -372,11 +372,24 @@ Reuse a single `ConnectionConfig` across sandboxes to share TLS certificate load
 | `protocol` | `"http"` | — | `"http"` or `"https"` |
 | `request_timeout` | `30s` | — | Per-request timeout (SSE streams allow `max(request_timeout, 30s)` between chunks) |
 | `headers` | `{}` | — | Extra HTTP headers (OpenSandbox auth tokens are automatically stripped on cross-origin redirects) |
-| `follow_redirects` | `False` | — | Follow HTTP redirects (file uploads never follow redirects) |
+| `follow_redirects` | `False` | — | Follow redirects unless they turn a write into GET (see below). File uploads never follow redirects. |
 | `transport` | Per-instance | — | Custom `httpx` transport (bypasses built-in `retry_policy` wrapper) |
 | `retry_policy` | `RetryPolicy()` | — | Automatic transient-error retry policy |
 | `enable_tracing` | `False` | — | Emit OpenTelemetry spans during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disable_metrics` | `False` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
+
+With `follow_redirects=True`, the Python SDK raises `SandboxApiException` before following a redirect that would turn a write into a GET. An apparent success from the redirect target could otherwise hide a lost write. Use the final URL directly or configure the proxy to return 307 or 308.
+
+The SDKs reject only the method changes their HTTP clients would make. For example, a 302 after PUT raises in Python but preserves PUT in JavaScript.
+
+| Redirect | Writes rejected by Python (httpx) | Writes rejected by JavaScript (Fetch) |
+| --- | --- | --- |
+| 301 | POST | POST |
+| 302 | All methods except GET and HEAD | POST |
+| 303 | All methods except GET and HEAD | All methods except GET and HEAD |
+| 307, 308 | None | None |
+
+GET and HEAD keep their usual redirect behavior. The table assumes the redirect status is visible and the body can be replayed. Browsers hide manual redirect details, so the JavaScript SDK rejects opaque redirects for writes even on 307 or 308.
 
 The tenant API key is never sent to a sandbox that the client connects to directly: requests to a sandbox's own services (commands, files, metrics, network policy) drop `OPEN-SANDBOX-API-KEY`, including a key supplied through `headers`. Only the deprecated server-proxy mode attaches the key to those requests, and there a key supplied through `headers` or by the endpoint still wins over `api_key`, whatever its casing.
 

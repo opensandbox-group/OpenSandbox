@@ -310,6 +310,7 @@ public sealed class Sandbox : IAsyncDisposable
             TemplateId = options.TemplateId,
             Timeout = options.TimeoutSeconds,
             Env = options.Env,
+            SecureAccess = options.SecureAccess,
             Metadata = options.Metadata,
             NetworkPolicy = options.NetworkPolicy != null
                 ? new NetworkPolicy
