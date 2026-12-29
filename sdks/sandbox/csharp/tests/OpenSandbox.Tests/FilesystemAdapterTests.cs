@@ -14,6 +14,7 @@
 
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using FluentAssertions;
 using OpenSandbox.Adapters;
 using OpenSandbox.Core;
@@ -366,6 +367,22 @@ public class FilesystemAdapterTests
         handler.Calls.Should().Be(1);
     }
 
+    [Theory]
+    [InlineData("plain.txt", "plain.txt")]
+    [InlineData("a\"b.txt", "a%22b.txt")]
+    [InlineData("a\r\nb.txt", "a%0D%0Ab.txt")]
+    public async Task WriteFilesAsync_ShouldEscapeTheFileNameInThePartHeader(string name, string expected)
+    {
+        var handler = new UploadCaptureHandler();
+        using var client = new HttpClient(handler);
+        var path = $"/tmp/{name}";
+
+        await CreateAdapter(client).WriteFilesAsync(new[] { new WriteEntry { Path = path, Data = "hello" } });
+
+        handler.FileName.Should().Be(expected);
+        handler.MetadataPath.Should().Be(path);
+    }
+
     private static ISandboxFiles CreateAdapter(HttpClient client)
     {
         var wrapper = new HttpClientWrapper(client, "http://localhost:8080");
@@ -416,6 +433,22 @@ public class FilesystemAdapterTests
                 ? new HttpResponseMessage(status) { Headers = { Location = new Uri("/elsewhere", UriKind.Relative) } }
                 : new HttpResponseMessage(HttpStatusCode.OK);
             return Task.FromResult(response);
+        }
+    }
+
+    private sealed class UploadCaptureHandler : HttpMessageHandler
+    {
+        public string? FileName { get; private set; }
+
+        public string? MetadataPath { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var parts = ((MultipartFormDataContent)request.Content!).ToList();
+            using var metadata = JsonDocument.Parse(await parts[0].ReadAsStringAsync(cancellationToken));
+            MetadataPath = metadata.RootElement.GetProperty("path").GetString();
+            FileName = parts[1].Headers.ContentDisposition!.FileName!.Trim('"');
+            return new HttpResponseMessage(HttpStatusCode.OK);
         }
     }
 
