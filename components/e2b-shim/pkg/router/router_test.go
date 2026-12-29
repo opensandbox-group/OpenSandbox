@@ -46,6 +46,7 @@ type fakeBackend struct {
 	reads         int
 	endpointReads int
 	hook          func(ctx context.Context, id string)
+	lateSuccess   bool // GetEndpoint succeeds even after ctx is done.
 }
 
 func (b *fakeBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
@@ -69,13 +70,13 @@ func (b *fakeBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbo
 func (b *fakeBackend) GetEndpoint(ctx context.Context, id string, _ int) (*native.Endpoint, error) {
 	b.mu.Lock()
 	ep, ok := b.endpoints[id]
-	epErr, hook := b.endpointErr, b.hook
+	epErr, hook, lateSuccess := b.endpointErr, b.hook, b.lateSuccess
 	b.endpointReads++
 	b.mu.Unlock()
 	if hook != nil {
 		hook(ctx, id)
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && !lateSuccess {
 		return nil, ctx.Err()
 	}
 	if epErr != nil {

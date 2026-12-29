@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -796,7 +797,7 @@ func TestEarlierExpirationCapsLookupAdmissionAndRetries(t *testing.T) {
 		})
 	})
 
-	t.Run("new requests rejected while uncooperative endpoint lookup lingers", func(t *testing.T) {
+	t.Run("uncooperative endpoint lookup delays neither denial nor revocation", func(t *testing.T) {
 		bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
 			started := time.Now()
 			stream := startStream(t, h, sandboxID)
@@ -804,16 +805,130 @@ func TestEarlierExpirationCapsLookupAdmissionAndRetries(t *testing.T) {
 				sbx := b.sandboxes[sandboxID]
 				sbx.ExpiresAt = new(started.Add(5 * staleness / 8)) // 1.25 s.
 				b.sandboxes[sandboxID] = sbx
-				// Simulate a backend transport that takes until 1.8 s to unwind.
+				// Simulate a backend transport that takes until 2.6 s to unwind.
 				b.hook = func(context.Context, string) { time.Sleep(4 * staleness / 5) }
 			})
 			time.Sleep(3*staleness/4 + 50*time.Millisecond) // 1.55 s: lookup still in flight.
 			if got := status(t, h, sandboxID); got != 502 {
 				t.Fatalf("GET at 1.55s while lookup in flight = %d, want 502", got)
 			}
-			time.Sleep(staleness)
-			<-stream
+			if got := <-stream; got != 5*staleness/8 {
+				t.Fatalf("stream ended after %v, want %v", got, 5*staleness/8)
+			}
+			time.Sleep(staleness) // Let the lookup return.
 		})
+	})
+
+	t.Run("late successful lookup cannot extend an expired observation", func(t *testing.T) {
+		// The reread starts at staleness/2. A lookup that takes as long again
+		// returns exactly at expiry, in either order with the timer, so repeat it.
+		for i := range 40 {
+			lookup := staleness / 2
+			if i == 0 {
+				lookup = 2 * staleness
+			}
+			bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+				b.set(func(b *fakeBackend) { b.lateSuccess = true })
+				stream := startStream(t, h, sandboxID)
+				b.set(func(b *fakeBackend) {
+					b.hook = func(context.Context, string) { time.Sleep(lookup) }
+				})
+				time.Sleep(staleness)
+				synctest.Wait()
+				select {
+				case got := <-stream:
+					if got != staleness {
+						t.Errorf("stream ended after %v, want %v", got, staleness)
+					}
+				default:
+					t.Error("stream outlived the expired observation")
+					_ = h.Close(t.Context(), sandboxID)
+					<-stream
+				}
+				time.Sleep(2 * staleness) // Let the lookup return.
+			})
+		}
+	})
+}
+
+// confirmBackend delays reads of every sandbox except sandboxID and records how
+// many reads run at once.
+type confirmBackend struct {
+	*fakeBackend
+	delay time.Duration
+
+	mu                   sync.Mutex
+	calls, running, peak int
+}
+
+func (b *confirmBackend) GetSandbox(ctx context.Context, id string) (*native.Sandbox, error) {
+	b.mu.Lock()
+	b.calls++
+	b.running++
+	b.peak = max(b.peak, b.running)
+	b.mu.Unlock()
+	if id != sandboxID {
+		select {
+		case <-ctx.Done():
+		case <-time.After(b.delay):
+		}
+	}
+	b.mu.Lock()
+	b.running--
+	b.mu.Unlock()
+	return b.fakeBackend.GetSandbox(ctx, id)
+}
+
+func (b *confirmBackend) stats() (calls, peak int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.calls, b.peak
+}
+
+func TestCloseConfirmationsAreBounded(t *testing.T) {
+	bubble(t, func(t *testing.T, h *Handler, b *fakeBackend) {
+		const closed = 10 * maxCloseConfirms
+		slow := &confirmBackend{fakeBackend: b, delay: time.Second}
+		h.native, h.retention = slow, 30*staleness
+		// The last sandbox is still live and is reopened while its confirmation is queued.
+		for i := range closed {
+			if err := h.Close(t.Context(), fmt.Sprintf("gone-%d", i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Millisecond)
+		if err := h.Close(t.Context(), sandboxID); err != nil {
+			t.Fatal(err)
+		}
+
+		time.Sleep(h.retention + 500*time.Millisecond) // The first batch is in flight.
+		if calls, peak := slow.stats(); calls != maxCloseConfirms || peak != maxCloseConfirms {
+			t.Fatalf("calls = %d, peak = %d, want %d for both", calls, peak, maxCloseConfirms)
+		}
+		// Queued records keep denying access without a native read.
+		if got := status(t, h, fmt.Sprintf("gone-%d", closed-1)); got != 502 {
+			t.Fatalf("status while queued = %d, want 502", got)
+		}
+		if err := h.Open(t.Context(), record(sandboxID)); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(t, h, sandboxID); got != 204 {
+			t.Fatalf("status after reopening = %d, want 204", got)
+		}
+
+		time.Sleep(closed / maxCloseConfirms * time.Second)
+		for i := range closed {
+			if hasAdmission(h, fmt.Sprintf("gone-%d", i)) {
+				t.Fatalf("confirmed deleted admission %d was kept", i)
+			}
+		}
+		// The reopened sandbox was read only by Open, not by its queued confirmation.
+		if calls, peak := slow.stats(); calls != closed+1 || peak > maxCloseConfirms+1 {
+			t.Fatalf("calls = %d, peak = %d, want %d and at most %d", calls, peak, closed+1, maxCloseConfirms+1)
+		}
+		if len(h.confirms) != 0 {
+			t.Fatalf("confirmation slots in use = %d, want 0", len(h.confirms))
+		}
 	})
 }
 

@@ -35,6 +35,9 @@ const (
 	closeTimeout = 5 * time.Second
 	// closeConfirmTimeout bounds the native read before dropping a closed entry.
 	closeConfirmTimeout = 5 * time.Second
+	// maxCloseConfirms limits concurrent confirmation reads. Later ones wait, so
+	// closing many sandboxes at once cannot flood the native API.
+	maxCloseConfirms = 8
 )
 
 // admission is one period of access to one sandbox. Each request and native read
@@ -120,7 +123,10 @@ func (h *Handler) armForgetLocked(id string, a *admission) {
 // that the sandbox is absent (404) or Terminated. Any live, transitional, or
 // ambiguous observation keeps the denial and rechecks later.
 func (h *Handler) confirmClosed(id string, a *admission, forgetGen uint64) {
-	h.mu.Lock()
+	h.confirms <- struct{}{}
+	defer func() { <-h.confirms }()
+
+	h.mu.Lock() // Check for an Open or Close only once the read can start.
 	if h.admissions[id] != a || a.forgetGen != forgetGen {
 		h.mu.Unlock()
 		return
@@ -226,11 +232,11 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 		}
 		next, err := h.observe(a.ctx, id, a, limit)
 
-		var logReason string
-		var logActive int
+		var ended error
+		var active int
 		revoke := func(reason error) {
 			if a.ctx.Err() == nil {
-				logReason, logActive = reason.Error(), a.active
+				ended, active = reason, a.active
 				h.endLocked(id, a, reason)
 			}
 		}
@@ -241,13 +247,17 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 		}
 		switch now := time.Now(); {
 		case a.ctx.Err() != nil:
+		case err == nil && current != nil && !now.Before(current.expires):
+			// The read finished too late. It must not outrun the expiry timer.
+			revoke(current.expiryReason())
 		case err == nil && current != nil && !next.same(current):
 			revoke(errRouteChanged)
 		case err == nil:
 			if current == nil {
 				close(a.ready)
 			}
-			current, a.route = next, next
+			current = next
+			h.publishLocked(id, a, next)
 			wait, limit = next.reread.Sub(now), next.expires
 		case current != nil && !now.Before(current.deadline):
 			revoke(errNotFound)
@@ -256,16 +266,40 @@ func (h *Handler) watch(id string, a *admission, current *route) {
 		default:
 			revoke(err)
 		}
-		ended := a.ctx.Err() != nil
+		stop := a.ctx.Err() != nil
 		h.mu.Unlock()
-		if logReason != "" {
-			h.logger.Info("sandbox admission ended", slog.String("sandbox_id", id),
-				slog.String("reason", logReason), slog.Int("active_requests", logActive))
+		if ended != nil {
+			h.logEnded(id, ended, active)
 		}
-		if ended {
+		if stop {
 			return
 		}
 	}
+}
+
+// publishLocked makes next the current observation of a and ends a when next
+// expires, unless a newer observation has replaced it by then. This does not
+// depend on a native read in progress, which can ignore its context.
+func (h *Handler) publishLocked(id string, a *admission, next *route) {
+	a.route = next
+	time.AfterFunc(time.Until(next.expires), func() { h.expire(id, a, next) })
+}
+
+func (h *Handler) expire(id string, a *admission, observed *route) {
+	h.mu.Lock()
+	if a.ctx.Err() != nil || a.route != observed {
+		h.mu.Unlock()
+		return
+	}
+	reason, active := observed.expiryReason(), a.active
+	h.endLocked(id, a, reason)
+	h.mu.Unlock()
+	h.logEnded(id, reason, active)
+}
+
+func (h *Handler) logEnded(id string, reason error, active int) {
+	h.logger.Info("sandbox admission ended", slog.String("sandbox_id", id),
+		slog.String("reason", reason.Error()), slog.Int("active_requests", active))
 }
 
 // nextRead returns when to read native state again after a read at from: halfway
@@ -287,7 +321,7 @@ func (h *Handler) endIdle(id string, a *admission) bool {
 	return a.ctx.Err() != nil
 }
 
-func (h *Handler) capExpiration(a *admission, expiresAt time.Time) {
+func (h *Handler) capExpiration(id string, a *admission, expiresAt time.Time) {
 	if a == nil {
 		return
 	}
@@ -301,7 +335,7 @@ func (h *Handler) capExpiration(a *admission, expiresAt time.Time) {
 	if expiresAt.Before(capped.expires) {
 		capped.expires = expiresAt
 	}
-	a.route = &capped
+	h.publishLocked(id, a, &capped)
 }
 
 // Open confirms with a new native read that an initialized sandbox is routable
@@ -343,7 +377,8 @@ func (h *Handler) Open(ctx context.Context, rec adapter.AdmissionRecord) error {
 		h.closeLocked(id, a)
 		return fmt.Errorf("router: open: %w", err)
 	}
-	a.denied, a.route = nil, next
+	a.denied = nil
+	h.publishLocked(id, a, next)
 	close(a.ready)
 	go h.watch(id, a, next)
 	return nil

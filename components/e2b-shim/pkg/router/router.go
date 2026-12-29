@@ -69,7 +69,9 @@ var (
 	errEnvdConnection = &denial{http.StatusBadGateway, "The connection to the sandbox failed"}
 )
 
-// Backend is the part of native.Lifecycle that the router reads.
+// Backend is the part of native.Lifecycle that the router reads. Calls must
+// return soon after ctx is done. Access still ends on time if they do not, but
+// stuck calls can keep closed admissions in memory.
 type Backend interface {
 	GetSandbox(ctx context.Context, sandboxID string) (*native.Sandbox, error)
 	GetEndpoint(ctx context.Context, sandboxID string, port int) (*native.Endpoint, error)
@@ -93,6 +95,7 @@ type Handler struct {
 	logger                        *slog.Logger
 	transport                     http.RoundTripper
 	retention                     time.Duration
+	confirms                      chan struct{} // Holds one slot per confirmation read.
 
 	mu         sync.Mutex
 	admissions map[string]*admission
@@ -137,6 +140,7 @@ func New(opts Options) (*Handler, error) {
 			DisableCompression:  true,
 		},
 		retention:  time.Duration(cfg.TimeoutMaxSeconds) * time.Second,
+		confirms:   make(chan struct{}, maxCloseConfirms),
 		admissions: make(map[string]*admission),
 	}, nil
 }
@@ -303,6 +307,15 @@ func (r *route) same(other *route) bool {
 		r.revision == other.revision && r.createdAt.Equal(other.createdAt)
 }
 
+// expiryReason returns why access ends when r expires: the sandbox expired, or
+// its state was not confirmed again in time.
+func (r *route) expiryReason() error {
+	if r.expires.Before(r.deadline) {
+		return errUnavailable
+	}
+	return errNotFound
+}
+
 // observe reads the state, expiration and route of a sandbox. It returns
 // errUnavailable when the result is unknown and another denial when native state
 // rules the sandbox out. When a is non-nil, an earlier native expiration caps a
@@ -328,7 +341,7 @@ func (h *Handler) observe(ctx context.Context, id string, a *admission, limit ti
 	if sbx.Status.State != native.StateRunning || sbx.ExpiresAt == nil {
 		return nil, errNotReady
 	}
-	h.capExpiration(a, *sbx.ExpiresAt)
+	h.capExpiration(id, a, *sbx.ExpiresAt)
 	if sbx.ExpiresAt.Before(limit) {
 		var cancelEndpoint context.CancelFunc
 		ctx, cancelEndpoint = context.WithDeadline(ctx, *sbx.ExpiresAt)
