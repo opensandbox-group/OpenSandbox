@@ -23,4 +23,4 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Lint Mermaid diagrams
-        uses: jasonworden/mermaid-lint-action@b211fd780d35f652d4f36e9667fbe835b11ca3a3 # v1.6.1
+        uses: jasonworden/mermaid-lint-action@0b6789f8538285cad949c039ae06e4656a2dbc5e # v1.7.0
