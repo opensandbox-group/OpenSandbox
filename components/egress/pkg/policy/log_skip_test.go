@@ -27,7 +27,7 @@ func TestLoadLogSkipFile_ParsesDomainsAndComments(t *testing.T) {
 	body := []byte("# comment line\n" +
 		"metadata.internal\n" +
 		"\n" +
-		"*.cluster.local\n" +
+		"*.cluster.local # Kubernetes\n" +
 		"   # indented comment is also ignored\n" +
 		"  Foo.Example.Com  \n")
 	require.NoError(t, os.WriteFile(path, body, 0o644))

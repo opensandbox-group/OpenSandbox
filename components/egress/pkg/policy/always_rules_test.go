@@ -59,6 +59,22 @@ func TestParseAlwaysRuleLines(t *testing.T) {
 	require.Len(t, got, 3)
 }
 
+func TestParseAlwaysRuleLines_TrailingComments(t *testing.T) {
+	raw := "10.244.0.0/16        # Kubernetes Pod CIDR\n" +
+		"169.254.169.254/32\t# metadata\n" +
+		"*.foo.test # list # twice\n" +
+		"   # indented comment\n"
+	got, err := parseAlwaysRuleLines([]byte(raw), ActionDeny, "test")
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.Equal(t, "10.244.0.0/16", got[0].Target)
+	require.Equal(t, "169.254.169.254/32", got[1].Target)
+	require.Equal(t, "*.foo.test", got[2].Target)
+
+	_, err = parseAlwaysRuleLines([]byte("10.0.0.0/8#no space\n"), ActionDeny, "test")
+	require.ErrorContains(t, err, "test line 1")
+}
+
 func TestLoadAlwaysRuleFile_Missing(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nope")
@@ -223,6 +239,7 @@ func TestParseAllowedPortRanges(t *testing.T) {
 			content: "8443\n443\n1-79\n80\n8000-9000\n# comment\n\n",
 			want:    []PortRange{{Lo: 1, Hi: 80}, {Lo: 443, Hi: 443}, {Lo: 8000, Hi: 9000}},
 		},
+		{name: "trailing comments", content: "443 # https\n8000 - 9000\t# apps\n", want: []PortRange{{Lo: 443, Hi: 443}, {Lo: 8000, Hi: 9000}}},
 		{name: "adjacent ranges coalesce", content: "1-10\n11-20\n", want: []PortRange{{Lo: 1, Hi: 20}}},
 		{name: "blank file", content: "# nothing\n", want: nil},
 		{name: "zero port rejected", content: "0\n", wantErr: true},

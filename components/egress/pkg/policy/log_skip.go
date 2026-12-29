@@ -59,8 +59,8 @@ func parseLogSkipLines(data []byte, pathForErr string) ([]string, error) {
 	lineNum := 0
 	for sc.Scan() {
 		lineNum++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
+		line := stripRuleComment(sc.Text())
+		if line == "" {
 			continue
 		}
 		rule, err := ParseValidatedEgressRule(ActionAllow, line)
