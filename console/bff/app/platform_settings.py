@@ -390,22 +390,23 @@ def save_platform_settings(settings: Settings, body: dict[str, Any]) -> dict[str
             "Platform settings are read-only: enable BFF history DB or set BFF_PLATFORM_SETTINGS_PATH",
         )
     grafana_patch = _validate_grafana_patch(body, settings)
-    _OVERRIDES = {**_OVERRIDES, **grafana_patch}
+    next_overrides = {**_OVERRIDES, **grafana_patch}
 
     if "resourceRecommendation" in body:
         rec_patch = _validate_resource_recommendation_patch(body["resourceRecommendation"], settings)
-        current = _OVERRIDES.get("resourceRecommendation")
+        current = next_overrides.get("resourceRecommendation")
         if not isinstance(current, dict):
             current = {}
-        _OVERRIDES["resourceRecommendation"] = apply_recommendation_save(current, rec_patch)
+        next_overrides["resourceRecommendation"] = apply_recommendation_save(current, rec_patch)
 
     if _PERSIST_MODE == "db":
         from app.history.store import save_platform_settings_to_db
 
-        save_platform_settings_to_db(_OVERRIDES)
+        save_platform_settings_to_db(next_overrides)
     elif _PERSIST_MODE == "file":
         path = Path(settings.bff_platform_settings_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_OVERRIDES, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(next_overrides, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    _OVERRIDES = next_overrides
     return get_platform_settings(settings)
