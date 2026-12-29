@@ -102,6 +102,23 @@ requests = { cpu = "25m", memory = "64Mi" }
 limits = { cpu = "250m", memory = "256Mi" }
 ```
 
+## Read-Only Admin API Keys
+
+Platform administrators who need cross-tenant visibility across all namespaces can configure `admin_api_keys` under `[tenants]` in `config.toml`:
+
+```toml
+[tenants]
+provider = "file"
+admin_api_keys = ["sk-admin-key-1", "sk-admin-key-2"]
+```
+
+When a request arrives in multi-tenant mode, the auth middleware checks tenant keys first (least privilege). If no tenant matches, it compares the header value against `admin_api_keys` using constant-time comparison (`hmac.compare_digest`). Keep admin keys distinct from tenant keys.
+
+- **Read-only cross-tenant access**: `GET`, `HEAD`, and `OPTIONS` lifecycle and diagnostic reads (such as `GET /v1/sandboxes`, `GET /v1/sandboxes/{id}`, and sandbox diagnostics) aggregate or resolve sandboxes across the configured default namespace and all tenant namespaces. With the HTTP provider (`supports_enumeration = false`), `GET /v1/sandboxes` uses cluster-wide workload listing and falls back to cached tenant namespaces if cluster-wide list RBAC is unavailable.
+- **Write, proxy, and endpoint-credential routes blocked**: Any mutating HTTP method (`POST`, `PUT`, `PATCH`, `DELETE`), sandbox proxy route (`/sandboxes/{id}/proxy/{port}/...`), or sandbox endpoint resolution route (`/sandboxes/{id}/endpoints/{port}`, which returns data-plane access tokens or signed route URLs) using an admin API key is rejected with `403 Forbidden` and error code `ADMIN_READ_ONLY`. WebSocket proxy connections also require a tenant API key.
+- **Audit logging**: Authenticated admin requests and denied write/proxy/endpoint attempts are logged with the request method, path, and a truncated SHA-256 key fingerprint (`sha256:...`); plaintext keys are never logged.
+- **Backward compatible**: `admin_api_keys` defaults to `[]` (disabled), leaving existing single-tenant and multi-tenant behavior unchanged. Blank or whitespace-only entries are rejected during config validation.
+
 ## Zero-Downtime Key Rotation and Single-Tenant Migration
 
 - **Rotate a tenant API key**: Add the new key (or SHA-256 digest) alongside the old one, wait for reload (~2s for `file`, watch delivery for `configmap`, or `ttl` for `http`), roll clients over to the new key, then remove the old key.
