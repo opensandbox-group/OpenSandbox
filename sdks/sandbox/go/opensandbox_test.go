@@ -2618,6 +2618,50 @@ func TestGetCommandLogs_WithCursor(t *testing.T) {
 	}
 }
 
+func TestGetCommandLogs_RejectsUnexpectedStatus(t *testing.T) {
+	for _, status := range []int{
+		http.StatusAccepted, http.StatusNoContent, http.StatusFound,
+		http.StatusNotFound, http.StatusInternalServerError,
+	} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "req-logs")
+				switch status {
+				case http.StatusFound:
+					http.Redirect(w, r, "/elsewhere", status)
+				case http.StatusAccepted, http.StatusNoContent:
+					w.Header().Set("EXECD-COMMANDS-TAIL-CURSOR", "99")
+					w.WriteHeader(status)
+					if status == http.StatusAccepted {
+						_, _ = io.WriteString(w, "pending")
+					}
+				default:
+					jsonResponse(w, status, ErrorResponse{Code: "LOG_ERROR", Message: "log read failed"})
+				}
+			}))
+			defer srv.Close()
+
+			tt := &traceTransport{base: DefaultTransport(), t: t}
+			client := NewExecdClient(srv.URL, "token", WithHTTPClient(&http.Client{
+				Transport:     tt,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+			for i := 0; i < 2; i++ {
+				got, err := client.GetCommandLogs(context.Background(), "cmd-logs", nil)
+				var apiErr *APIError
+				require.ErrorAs(t, err, &apiErr, "got logs %+v", got)
+				require.True(t, got == nil, "got logs %+v on error", got)
+				require.Equal(t, status, apiErr.StatusCode)
+				require.Equal(t, "req-logs", apiErr.RequestID)
+				if status >= 400 {
+					require.Equal(t, "LOG_ERROR", apiErr.Response.Code)
+				}
+			}
+			require.True(t, tt.lastReused, "second log poll should reuse the connection")
+		})
+	}
+}
+
 func TestGetCommandLogs_RejectsNegativeCursorWithoutRequest(t *testing.T) {
 	client := NewExecdClient("http://unused.invalid", "token")
 	cursor := int64(-1)
