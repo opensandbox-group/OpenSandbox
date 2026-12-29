@@ -63,7 +63,9 @@ func TestParseAlwaysRuleLines_TrailingComments(t *testing.T) {
 	raw := "10.244.0.0/16        # Kubernetes Pod CIDR\n" +
 		"169.254.169.254/32\t# metadata\n" +
 		"*.foo.test # list # twice\n" +
-		"   # indented comment\n"
+		"   # indented comment\n" +
+		"\u3000# comment after a full-width space\n" +
+		"\u00a0# comment after a no-break space\n"
 	got, err := parseAlwaysRuleLines([]byte(raw), ActionDeny, "test")
 	require.NoError(t, err)
 	require.Len(t, got, 3)
@@ -240,6 +242,7 @@ func TestParseAllowedPortRanges(t *testing.T) {
 			want:    []PortRange{{Lo: 1, Hi: 80}, {Lo: 443, Hi: 443}, {Lo: 8000, Hi: 9000}},
 		},
 		{name: "trailing comments", content: "443 # https\n8000 - 9000\t# apps\n", want: []PortRange{{Lo: 443, Hi: 443}, {Lo: 8000, Hi: 9000}}},
+		{name: "comment after a full-width space", content: "443\n\u3000# apps\n", want: []PortRange{{Lo: 443, Hi: 443}}},
 		{name: "adjacent ranges coalesce", content: "1-10\n11-20\n", want: []PortRange{{Lo: 1, Hi: 20}}},
 		{name: "blank file", content: "# nothing\n", want: nil},
 		{name: "zero port rejected", content: "0\n", wantErr: true},

@@ -132,7 +132,9 @@ var ruleComment = regexp.MustCompile(`(^|\s)#.*`)
 // stripRuleComment drops a '#' comment that fills the line or follows an entry
 // after whitespace, and trims what is left.
 func stripRuleComment(line string) string {
-	return strings.TrimSpace(ruleComment.ReplaceAllString(line, ""))
+	// Trim first: \s matches ASCII whitespace only, and a comment line may be
+	// indented with other spaces.
+	return strings.TrimSpace(ruleComment.ReplaceAllString(strings.TrimSpace(line), ""))
 }
 
 // parseAllowedPortRanges parses whitelist lines into merged, sorted,
