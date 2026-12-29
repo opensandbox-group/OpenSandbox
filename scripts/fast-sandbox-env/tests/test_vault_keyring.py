@@ -81,6 +81,7 @@ class VaultKeyringManifestAndSyncTest(unittest.TestCase):
         "vault_local_file_is_sealed",
         "vault_checkpoint_bundle",
         "vault_template_snapshot_bundle",
+        "vault_bundle_uploaded",
         "vault_egress_restart_total",
         "vault_keyring_prepare_rotation_step1",
         "vault_keyring_apply_secret",
@@ -130,6 +131,22 @@ class VaultKeyringManifestAndSyncTest(unittest.TestCase):
         env_defs = _extract_functions(ENV_SH, self.SYNC_HELPERS)
         vault_defs = _extract_functions(VAULT_SH, self.SYNC_HELPERS)
         self.assertEqual(env_defs, vault_defs)
+
+    def test_vault_verify_waits_for_s3_vault_bundles_before_reading(self):
+        for path in (ENV_SH, VAULT_SH):
+            with self.subTest(path=os.path.basename(path)):
+                with open(path, encoding="utf-8") as handle:
+                    text = handle.read()
+                self.assertIn(
+                    'wait_for "checkpoint vault.json uploaded to $checkpoint_ref" 120 \\\n'
+                    '\t\t\tvault_bundle_uploaded vault_checkpoint_bundle "$VERIFY_ID"',
+                    text,
+                )
+                self.assertIn(
+                    'wait_for "template snapshot vault.json uploaded to $snap_ref" 120 \\\n'
+                    '\t\t\tvault_bundle_uploaded vault_template_snapshot_bundle "$vault_snap_id"',
+                    text,
+                )
 
     def test_integration_env_wires_vault_keyring_up_and_cleanup(self):
         with open(ENV_SH, encoding="utf-8") as handle:
@@ -199,6 +216,22 @@ class VaultEnvelopeAndStatusHelperTest(unittest.TestCase):
                     RAW=payload,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"case {label} unexpectedly passed")
+
+    def test_vault_bundle_uploaded_requires_non_empty_bundle(self):
+        body = r'''
+reader() {
+	case "$MODE" in
+		fail) return 1 ;;
+		empty) return 0 ;;
+		ready) printf '{"v":2}'; return 0 ;;
+	esac
+}
+vault_bundle_uploaded reader sandbox-1
+'''
+        for mode, expected in (("fail", 1), ("empty", 1), ("ready", 0)):
+            with self.subTest(mode=mode):
+                proc = self._run_extracted(("vault_bundle_uploaded",), body, MODE=mode)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
 
     def test_egress_vault_keyring_matches_checks_every_pod_and_fails_closed(self):
         good_status = {
