@@ -125,7 +125,7 @@ func TestRestoreRuntimeHeartbeatValidRecordPermitsGatedLifecycle(t *testing.T) {
 	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, phase)
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(bs), current))
-	require.Equal(t, "[\"10.250.0.42\"]", current.Annotations[AnnotationSandboxEndpoints])
+	require.Equal(t, "[\"10.250.0.42\"]", current.Annotations[annotationSandboxEndpoints])
 }
 func TestRestoreRuntimeHeartbeatLossDuringActivationKeepsGate(t *testing.T) {
 	e, bs, c, _ := heartbeatRestoreFixture(t)
@@ -161,5 +161,5 @@ func TestRestoreRuntimeHeartbeatLossDuringHealthCannotPublish(t *testing.T) {
 	require.Equal(t, ReasonRuntimeIncompatible, reason)
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(bs), current))
-	require.Empty(t, current.Annotations[AnnotationSandboxEndpoints])
+	require.Empty(t, current.Annotations[annotationSandboxEndpoints])
 }

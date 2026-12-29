@@ -176,7 +176,7 @@ func TestWarmMappingControllerFinalizerReleaseConflictsWithConcurrentClaim(t *te
 
 func TestSnapshotWarmCascadePersistsConsumerAndUsesDeletePreconditions(t *testing.T) {
 	r, mapping, snapshot := warmControllerFixture(t, false)
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	require.NoError(t, r.Client.Update(context.Background(), snapshot))
 	require.NoError(t, r.Client.Delete(context.Background(), snapshot))
 	current := &sandboxv1alpha1.SandboxSnapshot{}
@@ -211,7 +211,7 @@ func TestSnapshotWarmCascadePersistsConsumerAndUsesDeletePreconditions(t *testin
 	require.NoError(t, err)
 	retained := &sandboxv1alpha1.SandboxSnapshot{}
 	require.NoError(t, r.Client.Get(context.Background(), client.ObjectKeyFromObject(snapshot), retained))
-	require.Contains(t, retained.Finalizers, SandboxSnapshotFinalizer, "removing a warm consumer cannot acknowledge source-publication cleanup")
+	require.Contains(t, retained.Finalizers, sandboxSnapshotFinalizer, "removing a warm consumer cannot acknowledge source-publication cleanup")
 }
 
 func TestWarmMappingControllerReadyDoesNotExpireOrRewriteNodeReceipt(t *testing.T) {

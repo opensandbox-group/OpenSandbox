@@ -30,7 +30,7 @@ func (r *SandboxSnapshotReconciler) requestWarmDeletion(ctx context.Context, rea
 		if err := reader.Get(ctx, client.ObjectKeyFromObject(snapshot), current); err != nil {
 			return err
 		}
-		if current.UID != snapshot.UID || current.Generation != snapshot.Generation || current.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(current, SandboxSnapshotFinalizer) {
+		if current.UID != snapshot.UID || current.Generation != snapshot.Generation || current.DeletionTimestamp.IsZero() || !controllerutil.ContainsFinalizer(current, sandboxSnapshotFinalizer) {
 			return errors.New("snapshot deletion identity changed before warm cascade")
 		}
 		if controllerutil.AddFinalizer(m, snapshotuse.WarmConsumerFinalizer) {

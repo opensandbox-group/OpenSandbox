@@ -98,6 +98,14 @@ type BatchSandboxReconciler struct {
 	DefaultRestoreExecutor RestoreExecutor
 	// RestorePollInterval shortens the fallback poll for active restores only.
 	RestorePollInterval time.Duration
+	// FeatureConfig provides feature configuration loaded from the controller
+	// ConfigMap. Nil uses built-in defaults.
+	FeatureConfig *FeatureConfig
+	// podRecoveryNow overrides the clock used by pod recovery; tests only.
+	podRecoveryNow func() time.Time
+	// stateOwners maps namespace/name to the UID whose name-keyed in-memory
+	// state (scale expectations, pod recovery budget, task scheduler) is held.
+	stateOwners sync.Map
 }
 
 // +kubebuilder:rbac:groups=node.k8s.io,resources=runtimeclasses,verbs=get
@@ -144,7 +152,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			if ttl <= 0 {
 				return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
 			}
-			DurationStore.Push(req.String(), ttl)
+			durationStore.Push(req.String(), ttl)
 		}
 	} else if expireAt := batchSbx.Spec.ExpireTime; expireAt != nil {
 		now := time.Now()
@@ -161,7 +169,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{}, client.IgnoreNotFound(err)
 		} else {
-			DurationStore.Push(req.String(), expireAt.Time.Sub(now))
+			durationStore.Push(req.String(), expireAt.Time.Sub(now))
 		}
 	}
 
@@ -203,12 +211,12 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// handle finalizers
 	if batchSbx.DeletionTimestamp == nil {
 		if taskStrategy.NeedTaskScheduling() {
-			if !controllerutil.ContainsFinalizer(batchSbx, FinalizerTaskCleanup) {
-				err := utils.UpdateFinalizer(r.Client, batchSbx, utils.AddFinalizerOpType, FinalizerTaskCleanup)
+			if !controllerutil.ContainsFinalizer(batchSbx, finalizerTaskCleanup) {
+				err := utils.UpdateFinalizer(r.Client, batchSbx, utils.AddFinalizerOpType, finalizerTaskCleanup)
 				if err != nil {
-					log.Error(err, "failed to add finalizer", "finalizer", FinalizerTaskCleanup)
+					log.Error(err, "failed to add finalizer", "finalizer", finalizerTaskCleanup)
 				} else {
-					log.Info("added finalizer", "finalizer", FinalizerTaskCleanup)
+					log.Info("added finalizer", "finalizer", finalizerTaskCleanup)
 				}
 				return ctrl.Result{}, err
 			}
@@ -229,7 +237,7 @@ func (r *BatchSandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// pod scaling must not race the restore (OSEP-0015 §11).
 	if result, handled, err := r.dispatchRestore(ctx, batchSbx); handled {
 		if err == nil {
-			ttl := DurationStore.Pop(req.String())
+			ttl := durationStore.Pop(req.String())
 			if ttl > 0 && (result.RequeueAfter == 0 || ttl < result.RequeueAfter) {
 				result.RequeueAfter = ttl
 			}

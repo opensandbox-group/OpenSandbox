@@ -54,7 +54,7 @@ func TestSnapshotStatusWritersRejectChangedIdentity(t *testing.T) {
 		"deleting": func(current *sandboxv1alpha1.SandboxSnapshot) {
 			now := metav1.Now()
 			current.DeletionTimestamp = &now
-			current.Finalizers = []string{SandboxSnapshotFinalizer}
+			current.Finalizers = []string{sandboxSnapshotFinalizer}
 		},
 	}
 	for writerName, write := range writers {

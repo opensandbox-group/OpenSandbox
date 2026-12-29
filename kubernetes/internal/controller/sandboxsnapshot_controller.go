@@ -34,6 +34,12 @@ import (
 )
 
 const (
+	labelSandboxSnapshotName = "sandbox.opensandbox.io/sandbox-snapshot-name"
+
+	// containerdFIFODir is available to image-committer implementations that
+	// need the containerd FIFO host path.
+	containerdFIFODir = "/run/containerd/fifo"
+
 	sandboxSnapshotFinalizer = "sandboxsnapshot.sandbox.opensandbox.io/cleanup"
 
 	defaultCommitJobTimeout = 10 * time.Minute
@@ -78,11 +84,6 @@ type SandboxSnapshotReconciler struct {
 	APIReader client.Reader
 	Scheme    *runtime.Scheme
 	Recorder  record.EventRecorder
-
-	// APIReader reads straight from the API server, bypassing the informer
-	// cache. It is required when a cached read can be stale (for example the
-	// commit Pod status that lags behind the commit Job status).
-	APIReader client.Reader
 
 	// ImageCommitterImage is the image used for commit and unpause Jobs.
 	ImageCommitterImage string

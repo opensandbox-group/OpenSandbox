@@ -17,7 +17,7 @@ func TestWarmConsumerRetainsSnapshotControllerFinalizer(t *testing.T) {
 	for _, mode := range []string{"unbound", "ready", "failed", "deleting", "spec-changed"} {
 		t.Run(mode, func(t *testing.T) {
 			_, snapshot, _ := restoreExecutorObjects(t, nil)
-			snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+			snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 			snapshot.DeletionTimestamp = ptr.To(metav1.Now())
 			mapping := &sandboxv1alpha1.WarmMapping{ObjectMeta: metav1.ObjectMeta{Name: "warm", Namespace: snapshot.Namespace, UID: "warm-uid", Generation: 1}, Spec: sandboxv1alpha1.WarmMappingSpec{SnapshotName: snapshot.Name, NodeName: "node-221"}}
 			if mode != "unbound" {
@@ -41,7 +41,7 @@ func TestWarmConsumerRetainsSnapshotControllerFinalizer(t *testing.T) {
 			require.Positive(t, result.RequeueAfter)
 			current := &sandboxv1alpha1.SandboxSnapshot{}
 			require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snapshot), current))
-			require.Contains(t, current.Finalizers, SandboxSnapshotFinalizer)
+			require.Contains(t, current.Finalizers, sandboxSnapshotFinalizer)
 		})
 	}
 }

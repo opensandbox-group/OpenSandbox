@@ -165,8 +165,8 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 					Name:      podName,
 					Namespace: bs.Namespace,
 					Labels: map[string]string{
-						LabelBatchSandboxNameKey:     bs.Name,
-						LabelBatchSandboxPodIndexKey: "0",
+						labelBatchSandboxNameKey:     bs.Name,
+						labelBatchSandboxPodIndexKey: "0",
 					},
 					Annotations: map[string]string{
 						AnnotationRestoreSnapshotUID:        string(snapshot.UID),
@@ -187,8 +187,8 @@ func (e *KubernetesRestoreExecutor) Execute(ctx context.Context, bs *sandboxv1al
 			}
 			// Template metadata is caller-controlled. Stamp identity last so it
 			// cannot redirect the controller's ownership or snapshot binding.
-			pod.Labels[LabelBatchSandboxNameKey] = bs.Name
-			pod.Labels[LabelBatchSandboxPodIndexKey] = "0"
+			pod.Labels[labelBatchSandboxNameKey] = bs.Name
+			pod.Labels[labelBatchSandboxPodIndexKey] = "0"
 			pod.Annotations[AnnotationRestoreSnapshotUID] = string(snapshot.UID)
 			pod.Annotations[AnnotationRestoreSnapshotGeneration] = strconv.FormatInt(snapshot.Generation, 10)
 			pod.Annotations[AnnotationRestoreAttempt] = strconv.Itoa(restoreAttempt(bs))
@@ -348,7 +348,7 @@ func runningRestoreContainerID(pod *corev1.Pod) string {
 
 func restoreReadyLogFields(pod *corev1.Pod, observedAt time.Time) []any {
 	fields := []any{"readyObservedAtUTC", observedAt.UTC().Format(time.RFC3339Nano)}
-	if ready := utils.GetPodReadyCondition(pod.Status); ready != nil && !ready.LastTransitionTime.IsZero() {
+	if ready := restorePodReadyCondition(pod.Status); ready != nil && !ready.LastTransitionTime.IsZero() {
 		fields = append(fields, "podReadyTransitionUTC", ready.LastTransitionTime.UTC().Format(time.RFC3339Nano))
 	}
 	return fields
@@ -485,9 +485,9 @@ func (e *KubernetesRestoreExecutor) cleanupTimedOutRestore(ctx context.Context, 
 	bs.Status = *current.Status.DeepCopy()
 	// An executor may have published an address just before the timeout won
 	// the terminal status CAS. Remove it before stopping the failed instance.
-	if _, exists := current.Annotations[AnnotationSandboxEndpoints]; exists {
+	if _, exists := current.Annotations[annotationSandboxEndpoints]; exists {
 		patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
-		delete(current.Annotations, AnnotationSandboxEndpoints)
+		delete(current.Annotations, annotationSandboxEndpoints)
 		if err := e.Client.Patch(ctx, current, patch); err != nil {
 			return err
 		}
@@ -545,14 +545,14 @@ func (e *KubernetesRestoreExecutor) publishRestoreEndpoint(ctx context.Context, 
 	if err != nil {
 		return false, err
 	}
-	if current.Annotations[AnnotationSandboxEndpoints] == string(raw) {
+	if current.Annotations[annotationSandboxEndpoints] == string(raw) {
 		return false, nil
 	}
 	patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	if current.Annotations == nil {
 		current.Annotations = map[string]string{}
 	}
-	current.Annotations[AnnotationSandboxEndpoints] = string(raw)
+	current.Annotations[annotationSandboxEndpoints] = string(raw)
 	if err := e.Client.Patch(ctx, current, patch); err != nil {
 		return false, err
 	}
@@ -686,7 +686,7 @@ func restorePodMatchesRequest(pod *corev1.Pod, bs *sandboxv1alpha1.BatchSandbox,
 // the BatchSandbox before the Pod is ungated.
 func (e *KubernetesRestoreExecutor) findOrAdoptRestorePod(ctx context.Context, bs *sandboxv1alpha1.BatchSandbox, snapshot *sandboxv1alpha1.SandboxSnapshot, template *corev1.PodTemplateSpec, continuation bool) (*corev1.Pod, error) {
 	pods := &corev1.PodList{}
-	if err := e.readClient().List(ctx, pods, client.InNamespace(bs.Namespace), client.MatchingLabels{LabelBatchSandboxNameKey: bs.Name}); err != nil {
+	if err := e.readClient().List(ctx, pods, client.InNamespace(bs.Namespace), client.MatchingLabels{labelBatchSandboxNameKey: bs.Name}); err != nil {
 		return nil, err
 	}
 	for i := range pods.Items {
@@ -740,8 +740,8 @@ func (e *KubernetesRestoreExecutor) adoptPrebuiltRestorePod(ctx context.Context,
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
 	}
-	pod.Labels[LabelBatchSandboxNameKey] = bs.Name
-	pod.Labels[LabelBatchSandboxPodIndexKey] = "0"
+	pod.Labels[labelBatchSandboxNameKey] = bs.Name
+	pod.Labels[labelBatchSandboxPodIndexKey] = "0"
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
@@ -895,4 +895,13 @@ func (e *KubernetesRestoreExecutor) verifyNodeRuntime(ctx context.Context, snaps
 		verify = (noderuntime.Reader{APIReader: e.readClient(), Namespace: namespace}).Verify
 	}
 	return verify(ctx, snapshot.Status.SourceNodeName, snapshot.Status.RuntimeFingerprint, now)
+}
+
+func restorePodReadyCondition(status corev1.PodStatus) *corev1.PodCondition {
+	for i := range status.Conditions {
+		if status.Conditions[i].Type == corev1.PodReady {
+			return &status.Conditions[i]
+		}
+	}
+	return nil
 }

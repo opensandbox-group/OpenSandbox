@@ -104,8 +104,8 @@ func TestRestoreAdoptsPrebuiltPod(t *testing.T) {
 	require.NotNil(t, owner)
 	require.Equal(t, bs.UID, owner.UID)
 	require.Empty(t, adopted.Spec.SchedulingGates)
-	require.Equal(t, bs.Name, adopted.Labels[LabelBatchSandboxNameKey])
-	require.Equal(t, "0", adopted.Labels[LabelBatchSandboxPodIndexKey])
+	require.Equal(t, bs.Name, adopted.Labels[labelBatchSandboxNameKey])
+	require.Equal(t, "0", adopted.Labels[labelBatchSandboxPodIndexKey])
 
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(bs), current))

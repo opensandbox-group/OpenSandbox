@@ -444,8 +444,8 @@ def resolve_sandbox_image_from_request(
 
     snapshot_id = (request.snapshot_id or "").strip()
 
-    snapshot_repository = get_snapshot_repository()
-    snapshot = await run_in_threadpool(snapshot_repository.get, snapshot_id)
+    snapshot_repository = create_snapshot_repository()
+    snapshot = snapshot_repository.get(snapshot_id)
     if snapshot is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

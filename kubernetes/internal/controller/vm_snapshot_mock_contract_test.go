@@ -107,7 +107,7 @@ func TestVMSnapshotCR_ReconcileClaimsIntoCommittingWithoutCommitJob(t *testing.T
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "source-sbx-pod",
 			Namespace: "default",
-			Labels:    map[string]string{LabelBatchSandboxNameKey: bs.Name},
+			Labels:    map[string]string{labelBatchSandboxNameKey: bs.Name},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
@@ -134,7 +134,7 @@ func TestVMSnapshotCR_CommittingTimeoutBackstop(t *testing.T) {
 	snapshot := vmSnapshotCR("osb-snap-vm-timeout")
 	snapshot.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseCommitting
 	snapshot.Status.ObservedGeneration = 1
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	// CreationTimestamp older than the committing timeout window.
 	snapshot.CreationTimestamp = metav1.NewTime(time.Now().Add(-2 * DefaultVMCommittingTimeout))
 
@@ -155,7 +155,7 @@ func TestVMSnapshotCR_CommittingWithinTimeoutStaysCreating(t *testing.T) {
 	snapshot := vmSnapshotCR("osb-snap-vm-fresh")
 	snapshot.Status.Phase = sandboxv1alpha1.SandboxSnapshotPhaseCommitting
 	snapshot.Status.ObservedGeneration = 1
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 
 	r := newTestSnapshotReconciler(snapshot)
 
@@ -185,7 +185,7 @@ func TestVMSnapshotCR_AgentWrittenSucceedFieldsSurviveStatusWrites(t *testing.T)
 		},
 		Resources: &sandboxv1alpha1.ResourceSpec{CPU: 2000, Memory: 4096},
 	}
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	r := newTestSnapshotReconciler(snapshot)
 
 	// A Succeed CR is terminal: the reconciler must be a no-op that neither

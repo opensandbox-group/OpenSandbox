@@ -198,13 +198,21 @@ func (r *SandboxSnapshotReconciler) handlePending(ctx context.Context, snapshot 
 		}
 	}
 
-	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, string(pod.UID), containers, bs.Spec.Template); err != nil {
+	resolvedContainers, vmStateImageURI, err := r.resolveSnapshotImages(snapshot, bs, sourceContainers, workloadContract.Provider == snapshotcontract.ProviderQEMU)
+	if err != nil {
+		if statusErr := r.updateSnapshotStatus(ctx, snapshot, sandboxv1alpha1.SandboxSnapshotPhaseFailed, "InvalidSnapshotImage", err.Error()); statusErr != nil {
+			return ctrl.Result{}, fmt.Errorf("persist snapshot image validation failure: %w", statusErr)
+		}
+		return ctrl.Result{}, nil
+	}
+	if err := r.persistResolvedData(ctx, snapshot, sourcePodName, sourceNodeName, string(pod.UID), snapshotFormat, resolvedContainers, bs.Spec.Template); err != nil {
 		return ctrl.Result{}, err
 	}
 	snapshot.Status.SourcePodName = sourcePodName
 	snapshot.Status.SourceNodeName = sourceNodeName
 	snapshot.Status.SourcePodUID = string(pod.UID)
-	snapshot.Status.Containers = containers
+	snapshot.Status.Format = snapshotFormat
+	snapshot.Status.Containers = resolvedContainers
 
 	job, err := r.buildCommitJob(snapshot, string(pod.UID), vmStateImageURI, workloadContract)
 	if err != nil {

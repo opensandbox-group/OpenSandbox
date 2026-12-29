@@ -93,7 +93,7 @@ func TestRestoreExecdProbeBeforePodReady(t *testing.T) {
 			require.Equal(t, tc.wantProbe, probed)
 			current := &sandboxv1alpha1.BatchSandbox{}
 			require.NoError(t, store.Get(ctx, client.ObjectKeyFromObject(bs), current))
-			require.Equal(t, tc.wantEndpoint, current.Annotations[AnnotationSandboxEndpoints])
+			require.Equal(t, tc.wantEndpoint, current.Annotations[annotationSandboxEndpoints])
 		})
 	}
 }

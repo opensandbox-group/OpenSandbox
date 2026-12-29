@@ -51,6 +51,13 @@ class SnapshotSubmissionPhase(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class SnapshotCreateSource:
+    """Source identity and image captured for replaying a snapshot submission."""
+    uid: str
+    image: str
+
+
+@dataclass(frozen=True, slots=True)
 class SnapshotRestoreReference:
     """A live sandbox restore holding the snapshot artifact in use."""
 
@@ -96,6 +103,15 @@ class SnapshotRestoreConfig:
     runtime_class_name: str | None = None
     runtime_uid: str | None = None
     runtime_generation: int | None = None
+    backend: str | None = None
+    limits: dict[str, str] | None = None
+    runtime_envs: dict[str, str] | None = None
+    execd_auth_enabled: bool = False
+    create_source: SnapshotCreateSource | None = None
+    manifest_ref: str | None = None
+    artifact_digest: str | None = None
+    fsb_snapshot_id: str | None = None
+    pool_ref: str | None = None
 
 
 @dataclass(slots=True)
@@ -131,6 +147,7 @@ class SnapshotRecord:
     name: str | None = None
     description: str | None = None
     snapshot_type: SnapshotType = SnapshotType.ROOTFS
+    mode: str | None = None
     restore_config: SnapshotRestoreConfig = field(default_factory=SnapshotRestoreConfig)
     status: SnapshotStatusRecord = field(
         default_factory=lambda: SnapshotStatusRecord(state=SnapshotState.CREATING)

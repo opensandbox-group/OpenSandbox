@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -460,6 +461,97 @@ func getChildrenPIDs(pid int) ([]int, error) {
 		}
 	}
 	return pids, nil
+}
+
+// execLifecycleHook executes a lifecycle hook (preStart or postStop).
+// It returns a descriptive error that includes the stderr output on failure.
+func (e *processExecutor) execLifecycleHook(ctx context.Context, task *types.Task, hook *api.LifecycleHandler) error {
+	if hook == nil || hook.Exec == nil {
+		return nil
+	}
+
+	cmdList := hook.Exec.Command
+	if len(cmdList) == 0 {
+		return fmt.Errorf("empty command in lifecycle hook")
+	}
+
+	safeCmdStr := shellEscape(cmdList)
+
+	// Apply per-hook timeout when specified.
+	hookCtx := ctx
+	if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 {
+		var cancel context.CancelFunc
+		hookCtx, cancel = context.WithTimeout(ctx, time.Duration(*hook.TimeoutSeconds)*time.Second)
+		defer cancel()
+	}
+
+	// Lifecycle hooks default to Local so executor-only mounts remain usable
+	// even when the main process runs in sidecar mode.
+	useNsenter := false
+	if hook.ExecMode == api.ExecModeRemote {
+		useNsenter = true
+	}
+
+	var cmd *exec.Cmd
+	if useNsenter {
+		targetPID, err := e.findPidByEnvVar("SANDBOX_MAIN_CONTAINER", e.config.MainContainerName)
+		if err != nil {
+			return fmt.Errorf("failed to resolve target PID for lifecycle hook: %w", err)
+		}
+
+		targetEnv, err := getProcEnviron(targetPID)
+		if err != nil {
+			return fmt.Errorf("failed to read target process environment: %w", err)
+		}
+
+		nsenterArgs := []string{
+			"-t", strconv.Itoa(targetPID),
+			"--mount", "--uts", "--ipc", "--net", "--pid",
+			"--",
+			"/bin/sh", "-c", safeCmdStr,
+		}
+		cmd = exec.CommandContext(hookCtx, "nsenter", nsenterArgs...)
+		cmd.Env = targetEnv
+		klog.InfoS("Executing lifecycle hook via nsenter", "task", task.Name, "targetPID", targetPID, "cmd", safeCmdStr)
+	} else {
+		cmd = exec.CommandContext(hookCtx, "/bin/sh", "-c", safeCmdStr)
+		cmd.Env = os.Environ()
+		klog.InfoS("Executing lifecycle hook locally", "task", task.Name, "cmd", safeCmdStr)
+	}
+
+	// Create a new process group so that on timeout cancellation we can kill
+	// the entire tree (shell + children like sleep). Without this,
+	// Run blocks waiting for orphaned child I/O pipes to close.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 3 * time.Second
+
+	output := utils.NewHeadTailBuffer(
+		lifecycleHookOutputHeadBytes,
+		lifecycleHookOutputTailBytes,
+		lifecycleHookOutputMarker,
+	)
+	cmd.Stdout = output
+	cmd.Stderr = output
+	err := cmd.Run()
+	capturedOutput := strings.TrimSpace(output.String())
+	if err != nil {
+		// When a per-hook timeout is configured and the hook context has been
+		// canceled (either DeadlineExceeded or Canceled propagated from the
+		// timeout), treat it as a timeout error.  We avoid comparing with
+		// context.DeadlineExceeded directly because the Go exec package may
+		// wrap or race with the context error after cmd.Cancel fires.
+		if hook.TimeoutSeconds != nil && *hook.TimeoutSeconds > 0 && hookCtx.Err() != nil {
+			return fmt.Errorf("lifecycle hook timed out after %ds: %w; output: %s",
+				*hook.TimeoutSeconds, context.DeadlineExceeded, capturedOutput)
+		}
+		return fmt.Errorf("lifecycle hook failed: %w; output: %s", err, capturedOutput)
+	}
+
+	klog.InfoS("Lifecycle hook executed successfully", "task", task.Name, "output", capturedOutput)
+	return nil
 }
 
 // shellEscape quotes arguments for safe shell execution

@@ -24,7 +24,7 @@ func (r *SandboxSnapshotReconciler) handleVMSnapshotDeletion(ctx context.Context
 	if current.UID != observed.UID || current.Generation != observed.Generation || current.DeletionTimestamp.IsZero() || !isVMSnapshotPolicy(current) {
 		return ctrl.Result{}, nil
 	}
-	if !controllerutil.ContainsFinalizer(current, SandboxSnapshotFinalizer) {
+	if !controllerutil.ContainsFinalizer(current, sandboxSnapshotFinalizer) {
 		return ctrl.Result{}, nil
 	}
 	if err := r.requestWarmDeletion(ctx, reader, current); err != nil {
@@ -38,7 +38,7 @@ func (r *SandboxSnapshotReconciler) handleVMSnapshotDeletion(ctx context.Context
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
 	base := current.DeepCopy()
-	controllerutil.RemoveFinalizer(current, SandboxSnapshotFinalizer)
+	controllerutil.RemoveFinalizer(current, sandboxSnapshotFinalizer)
 	if err := r.Client.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, err
 	}

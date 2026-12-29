@@ -313,7 +313,7 @@ func TestOSEP0015MockFullChainCheckpointToRestore(t *testing.T) {
 	finalRestore := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(ctx, client.ObjectKey{Namespace: namespace, Name: restore.Name}, finalRestore))
 	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, finalRestore.Status.Phase)
-	require.Equal(t, "[\"10.250.0.42\"]", finalRestore.Annotations[AnnotationSandboxEndpoints])
+	require.Equal(t, "[\"10.250.0.42\"]", finalRestore.Annotations[annotationSandboxEndpoints])
 	require.Equal(t, 1, healthCalls)
 	t.Logf("timing total_ms=%d source_uid=%s artifact_digest=%s", time.Since(start).Milliseconds(), sourceUID, readySnapshot.Status.ArchiveSha256)
 }

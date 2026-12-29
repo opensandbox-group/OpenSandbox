@@ -147,6 +147,7 @@ func (r *SandboxSnapshotReconciler) persistResolvedData(
 	snapshot *sandboxv1alpha1.SandboxSnapshot,
 	sourcePodName, sourceNodeName string,
 	sourcePodUID string,
+	format sandboxv1alpha1.SandboxSnapshotFormat,
 	containers []sandboxv1alpha1.ContainerSnapshot,
 	workloadTemplate *corev1.PodTemplateSpec,
 ) error {
@@ -161,6 +162,7 @@ func (r *SandboxSnapshotReconciler) persistResolvedData(
 		latest.Status.SourcePodName = sourcePodName
 		latest.Status.SourceNodeName = sourceNodeName
 		latest.Status.SourcePodUID = sourcePodUID
+		latest.Status.Format = format
 		latest.Status.Containers = containers
 		if workloadTemplate != nil {
 			latest.Status.RestoreWorkloadTemplate = workloadTemplate.DeepCopy()

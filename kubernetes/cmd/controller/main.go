@@ -576,16 +576,20 @@ func main() {
 		os.Exit(1)
 	}
 	if err := (&controller.SandboxSnapshotReconciler{
-		Client:                   mgr.GetClient(),
-		APIReader:                mgr.GetAPIReader(),
-		Scheme:                   mgr.GetScheme(),
-		Recorder:                 mgr.GetEventRecorderFor("sandboxsnapshot-controller"),
-		ImageCommitterImage:      imageCommitterImage,
-		ContainerdSocketPath:     containerdSocketPath,
-		CommitJobTimeout:         commitJobTimeout,
-		SnapshotRegistry:         snapshotRegistry,
-		SnapshotRegistryInsecure: snapshotRegistryInsecure,
-		SnapshotPushSecret:       snapshotPushSecret,
+		Client:                    mgr.GetClient(),
+		APIReader:                 mgr.GetAPIReader(),
+		Scheme:                    mgr.GetScheme(),
+		Recorder:                  mgr.GetEventRecorderFor("sandboxsnapshot-controller"),
+		ImageCommitterImage:       imageCommitterImage,
+		ContainerdSocketPath:      containerdSocketPath,
+		CommitJobTimeout:          commitJobTimeout,
+		SnapshotRegistry:          snapshotRegistry,
+		SnapshotImageURITemplate:  snapshotImageURITemplate,
+		SnapshotRegistryInsecure:  snapshotRegistryInsecure,
+		SnapshotPushSecret:        snapshotPushSecret,
+		ImageCommitterPullSecret:  imageCommitterPullSecret,
+		ImageCommitterPodTemplate: imageCommitterPodTemplate,
+		SnapshotExcludeContainers: snapshotExcludeContainers,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SandboxSnapshot")
 		os.Exit(1)

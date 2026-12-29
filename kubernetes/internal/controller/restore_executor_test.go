@@ -70,8 +70,8 @@ func TestKubernetesRestoreExecutorCreatesDeterministicPod(t *testing.T) {
 	require.Equal(t, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", pod.Annotations[AnnotationKataRestoreManifest])
 	require.Equal(t, snapshot.Status.RestoreImageRef, pod.Spec.Containers[0].Image)
 	require.Equal(t, corev1.PullNever, pod.Spec.Containers[0].ImagePullPolicy)
-	require.Equal(t, "0", pod.Labels[LabelBatchSandboxPodIndexKey])
-	require.Equal(t, bs.Name, pod.Labels[LabelBatchSandboxNameKey])
+	require.Equal(t, "0", pod.Labels[labelBatchSandboxPodIndexKey])
+	require.Equal(t, bs.Name, pod.Labels[labelBatchSandboxNameKey])
 	require.Equal(t, "node-221", pod.Spec.NodeSelector["kubernetes.io/hostname"])
 	require.Len(t, pod.OwnerReferences, 1)
 }
@@ -112,7 +112,7 @@ func TestDispatchRestore_LogsProgressWithoutRepeatedPendingEvents(t *testing.T) 
 	var endpointWriteErr error
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && obj.GetAnnotations()[AnnotationSandboxEndpoints] != "" && endpointWriteErr != nil {
+			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && obj.GetAnnotations()[annotationSandboxEndpoints] != "" && endpointWriteErr != nil {
 				return endpointWriteErr
 			}
 			return c.Patch(ctx, obj, patch, opts...)
@@ -158,7 +158,7 @@ func TestDispatchRestore_LogsProgressWithoutRepeatedPendingEvents(t *testing.T) 
 	require.Empty(t, result)
 	withoutEndpoint := getBatchSandboxForRestore(t, r, bs.Name)
 	require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, withoutEndpoint.Status.Phase)
-	require.Empty(t, withoutEndpoint.Annotations[AnnotationSandboxEndpoints])
+	require.Empty(t, withoutEndpoint.Annotations[annotationSandboxEndpoints])
 	require.Equal(t, []string{"pod_created", "pod_activated"}, stages)
 	require.Equal(t, 1, healthyChecks, "debug must retain successful probes even when endpoint publication fails")
 	endpointWriteErr = nil
@@ -254,7 +254,7 @@ func TestKubernetesRestoreExecutorContinuationPublishesEndpoint(t *testing.T) {
 	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, phase)
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(context.Background(), types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, current))
-	require.Equal(t, `["10.250.0.44"]`, current.Annotations[AnnotationSandboxEndpoints])
+	require.Equal(t, `["10.250.0.44"]`, current.Annotations[annotationSandboxEndpoints])
 }
 
 func TestKubernetesRestoreExecutorRequiresExecdHealth(t *testing.T) {
@@ -274,7 +274,7 @@ func TestKubernetesRestoreExecutorRequiresExecdHealth(t *testing.T) {
 	require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePending, phase)
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, client.Get(context.Background(), types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, current))
-	require.Empty(t, current.Annotations[AnnotationSandboxEndpoints])
+	require.Empty(t, current.Annotations[annotationSandboxEndpoints])
 
 	executor.HealthProbe = func(context.Context, *corev1.Pod) error { return nil }
 	phase, reason, err = executor.Execute(context.Background(), bs)
@@ -282,7 +282,7 @@ func TestKubernetesRestoreExecutorRequiresExecdHealth(t *testing.T) {
 	require.Empty(t, reason)
 	require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, phase)
 	require.NoError(t, client.Get(context.Background(), types.NamespacedName{Namespace: bs.Namespace, Name: bs.Name}, current))
-	require.Equal(t, `["10.250.0.42"]`, current.Annotations[AnnotationSandboxEndpoints])
+	require.Equal(t, `["10.250.0.42"]`, current.Annotations[annotationSandboxEndpoints])
 }
 
 func TestKubernetesRestoreExecutorRejectsConflictingPod(t *testing.T) {
@@ -337,7 +337,7 @@ func TestKubernetesRestoreExecutorRejectsConflictingPod(t *testing.T) {
 func TestKubernetesRestoreExecutorProtectsIdentityMarkers(t *testing.T) {
 	bs, snapshot, scheme := restoreExecutorObjects(t, nil)
 	bs.Spec.Template.Annotations = map[string]string{AnnotationRestoreSnapshotUID: "spoofed", AnnotationRestoreSnapshotGeneration: "99", annotationRestorePod: "false"}
-	bs.Spec.Template.Labels = map[string]string{LabelBatchSandboxNameKey: "other", LabelBatchSandboxPodIndexKey: "9"}
+	bs.Spec.Template.Labels = map[string]string{labelBatchSandboxNameKey: "other", labelBatchSandboxPodIndexKey: "9"}
 	store := fake.NewClientBuilder().WithScheme(scheme).WithObjects(bs, snapshot).Build()
 	_, _, err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: store}).Execute(context.Background(), bs)
 	require.NoError(t, err)
@@ -346,8 +346,8 @@ func TestKubernetesRestoreExecutorProtectsIdentityMarkers(t *testing.T) {
 	require.Equal(t, "snapshot-test-uid", pod.Annotations[AnnotationRestoreSnapshotUID])
 	require.Equal(t, "1", pod.Annotations[AnnotationRestoreSnapshotGeneration])
 	require.Equal(t, "true", pod.Annotations[annotationRestorePod])
-	require.Equal(t, "restore", pod.Labels[LabelBatchSandboxNameKey])
-	require.Equal(t, "0", pod.Labels[LabelBatchSandboxPodIndexKey])
+	require.Equal(t, "restore", pod.Labels[labelBatchSandboxNameKey])
+	require.Equal(t, "0", pod.Labels[labelBatchSandboxPodIndexKey])
 }
 
 func TestKubernetesRestoreExecutorRevalidatesSnapshot(t *testing.T) {
@@ -511,7 +511,7 @@ func TestKubernetesRestoreExecutorUsesAuthoritativeReader(t *testing.T) {
 			for _, store := range []client.Client{stale, authority} {
 				current := &sandboxv1alpha1.BatchSandbox{}
 				require.NoError(t, store.Get(ctx, client.ObjectKeyFromObject(bs), current))
-				require.Empty(t, current.Annotations[AnnotationSandboxEndpoints])
+				require.Empty(t, current.Annotations[annotationSandboxEndpoints])
 				if !afterProbe {
 					require.True(t, apierrors.IsNotFound(store.Get(ctx, client.ObjectKey{Namespace: bs.Namespace, Name: "restore-0"}, &corev1.Pod{})), "incompatible authority must prevent Pod creation")
 				}
@@ -570,7 +570,7 @@ func TestRestoreEndpointPublicationRejectsChangedRequest(t *testing.T) {
 			require.Error(t, err)
 			after := &sandboxv1alpha1.BatchSandbox{}
 			require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(current), after))
-			require.Empty(t, after.Annotations[AnnotationSandboxEndpoints])
+			require.Empty(t, after.Annotations[annotationSandboxEndpoints])
 		})
 	}
 }
@@ -586,7 +586,7 @@ func TestRestoreEndpointPublicationRejectsConcurrentTerminalResult(t *testing.T)
 			require.Error(t, err, "a late executor must not publish endpoints after a terminal result")
 			after := &sandboxv1alpha1.BatchSandbox{}
 			require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(current), after))
-			require.Empty(t, after.Annotations[AnnotationSandboxEndpoints])
+			require.Empty(t, after.Annotations[annotationSandboxEndpoints])
 		})
 	}
 }
@@ -606,7 +606,7 @@ func TestRestoreEndpointPublicationUsesOptimisticLock(t *testing.T) {
 	require.True(t, apierrors.IsConflict(err), "stale metadata patch must fail with conflict: %v", err)
 	current := &sandboxv1alpha1.BatchSandbox{}
 	require.NoError(t, store.Get(context.Background(), client.ObjectKeyFromObject(bs), current))
-	require.Empty(t, current.Annotations[AnnotationSandboxEndpoints])
+	require.Empty(t, current.Annotations[annotationSandboxEndpoints])
 }
 
 func TestKubernetesRestoreExecutorTimesOutFailedPod(t *testing.T) {

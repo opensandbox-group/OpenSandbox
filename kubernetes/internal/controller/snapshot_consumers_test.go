@@ -28,7 +28,7 @@ func TestVMSnapshotDeletionWaitsForPersistedRestoreConsumers(t *testing.T) {
 	for _, mode := range []string{"pending-before-pod", "failed", "deleting", "missing-pinned-uid", "old-generation", "orphan-pod"} {
 		t.Run(mode, func(t *testing.T) {
 			bs, snapshot, _ := restoreExecutorObjects(t, nil)
-			snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+			snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 			snapshot.DeletionTimestamp = ptr.To(metav1.Now())
 			objects := []client.Object{snapshot}
 			switch mode {
@@ -53,14 +53,14 @@ func TestVMSnapshotDeletionWaitsForPersistedRestoreConsumers(t *testing.T) {
 			require.Positive(t, result.RequeueAfter)
 			current := &sandboxv1alpha1.SandboxSnapshot{}
 			require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snapshot), current))
-			require.Contains(t, current.Finalizers, SandboxSnapshotFinalizer)
+			require.Contains(t, current.Finalizers, sandboxSnapshotFinalizer)
 		})
 	}
 }
 
 func TestVMSnapshotDeletionReadFailureRetainsFinalizer(t *testing.T) {
 	_, snapshot, _ := restoreExecutorObjects(t, nil)
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	snapshot.DeletionTimestamp = ptr.To(metav1.Now())
 	r := newTestSnapshotReconciler(snapshot)
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
@@ -70,7 +70,7 @@ func TestVMSnapshotDeletionReadFailureRetainsFinalizer(t *testing.T) {
 	require.ErrorContains(t, err, "consumer list unavailable")
 	current := &sandboxv1alpha1.SandboxSnapshot{}
 	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snapshot), current))
-	require.Contains(t, current.Finalizers, SandboxSnapshotFinalizer)
+	require.Contains(t, current.Finalizers, sandboxSnapshotFinalizer)
 }
 
 func TestKubernetesRestoreExecutorPersistsConsumerBeforeSnapshotRead(t *testing.T) {
@@ -102,7 +102,7 @@ func TestKubernetesRestoreExecutorPersistsConsumerBeforeSnapshotRead(t *testing.
 
 func TestSnapshotDeletionCannotPassRestoreThatAlreadyReadSnapshot(t *testing.T) {
 	bs, snapshot, _ := restoreExecutorObjects(t, nil)
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	r := newTestSnapshotReconciler(bs, snapshot)
 	readSnapshot := make(chan struct{})
 	resume := make(chan struct{})
@@ -226,7 +226,7 @@ func TestVMSnapshotDeletionDoesNotFinalizeChangedRequest(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			_, observed, _ := restoreExecutorObjects(t, nil)
 			observed.Status = sandboxv1alpha1.SandboxSnapshotStatus{}
-			observed.Finalizers = []string{SandboxSnapshotFinalizer}
+			observed.Finalizers = []string{sandboxSnapshotFinalizer}
 			observed.DeletionTimestamp = ptr.To(metav1.Now())
 			current := observed.DeepCopy()
 			switch mode {
@@ -242,7 +242,7 @@ func TestVMSnapshotDeletionDoesNotFinalizeChangedRequest(t *testing.T) {
 			require.NoError(t, err)
 			got := &sandboxv1alpha1.SandboxSnapshot{}
 			require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(current), got))
-			require.Contains(t, got.Finalizers, SandboxSnapshotFinalizer)
+			require.Contains(t, got.Finalizers, sandboxSnapshotFinalizer)
 		})
 	}
 }
@@ -251,7 +251,7 @@ func TestVMSnapshotDeletionRequiresMatchingNodeCleanupAcknowledgment(t *testing.
 	for _, mode := range []string{"missing", "uid", "generation", "node", "operation", "active-checkpoint", "valid"} {
 		t.Run(mode, func(t *testing.T) {
 			_, snapshot, _ := restoreExecutorObjects(t, nil)
-			snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+			snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 			snapshot.DeletionTimestamp = ptr.To(metav1.Now())
 			snapshot.Annotations = map[string]string{"sandbox.opensandbox.io/checkpoint-node": "node-221", "sandbox.opensandbox.io/checkpoint-operation": "snapshot-op", "sandbox.opensandbox.io/checkpoint-deadline": time.Now().Add(-time.Minute).Format(time.RFC3339Nano)}
 			ack := map[string]interface{}{"snapshotUID": string(snapshot.UID), "generation": snapshot.Generation, "nodeName": "node-221", "operationID": "snapshot-op"}
@@ -281,7 +281,7 @@ func TestVMSnapshotDeletionRequiresMatchingNodeCleanupAcknowledgment(t *testing.
 				require.True(t, apierrors.IsNotFound(getErr))
 			} else {
 				require.NoError(t, getErr)
-				require.Contains(t, got.Finalizers, SandboxSnapshotFinalizer)
+				require.Contains(t, got.Finalizers, sandboxSnapshotFinalizer)
 				require.Positive(t, result.RequeueAfter)
 			}
 		})
@@ -356,7 +356,7 @@ func TestRestoreCancellationBeforeCreateDoesNotCreatePod(t *testing.T) {
 
 func TestSnapshotDeletionBeforeRestorePreventsPodCreation(t *testing.T) {
 	bs, snapshot, scheme := restoreExecutorObjects(t, nil)
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	snapshot.DeletionTimestamp = ptr.To(metav1.Now())
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(bs, snapshot).Build()
 	phase, reason, err := (&KubernetesRestoreExecutor{RuntimeInfoVerifier: restoreFixtureRuntimeInfo, Client: c}).Execute(context.Background(), bs)
@@ -370,7 +370,7 @@ func TestSnapshotDeletionBeforeRestorePreventsPodCreation(t *testing.T) {
 
 func TestVMSnapshotDeletionUsesUncachedConsumers(t *testing.T) {
 	bs, snapshot, _ := restoreExecutorObjects(t, nil)
-	snapshot.Finalizers = []string{SandboxSnapshotFinalizer}
+	snapshot.Finalizers = []string{sandboxSnapshotFinalizer}
 	snapshot.DeletionTimestamp = ptr.To(metav1.Now())
 	snapshot.Status = sandboxv1alpha1.SandboxSnapshotStatus{}
 	r := newTestSnapshotReconciler(snapshot)
@@ -381,7 +381,7 @@ func TestVMSnapshotDeletionUsesUncachedConsumers(t *testing.T) {
 	require.Positive(t, result.RequeueAfter)
 	got := &sandboxv1alpha1.SandboxSnapshot{}
 	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snapshot), got))
-	require.Contains(t, got.Finalizers, SandboxSnapshotFinalizer)
+	require.Contains(t, got.Finalizers, sandboxSnapshotFinalizer)
 }
 
 func TestRestoreExecutorWaitsForRetryRearmBeforeSideEffects(t *testing.T) {

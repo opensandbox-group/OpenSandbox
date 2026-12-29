@@ -63,10 +63,7 @@ from opensandbox_server.services.lifecycle_history import (
     schedule_lifecycle_history_delete,
     schedule_lifecycle_history_metadata,
 )
-from opensandbox_server.services.snapshot_restore import (
-    resolve_sandbox_image_from_request,
-    snapshot_restore_inflight,
-)
+from opensandbox_server.services.snapshot_restore import snapshot_restore_inflight
 from opensandbox_server.services.snapshot_service import create_snapshot_service
 from opensandbox_server.services.validators import (
     normalize_network_policy_actions,
@@ -143,8 +140,6 @@ async def create_sandbox(
     async def _create() -> CreateSandboxResponse:
         nonlocal request
         with snapshot_restore_inflight(request.snapshot_id, template_id=request.template_id):
-            if not (request.template_id or "").strip():
-                request = await resolve_sandbox_image_from_request(request)
             return await sandbox_service.create_sandbox(request)
 
     result = await run_create_with_disconnect_rollback(http_request, sandbox_service, _create)
