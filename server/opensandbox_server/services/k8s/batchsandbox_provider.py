@@ -52,6 +52,7 @@ from opensandbox_server.api.schema import (
     CreateSandboxRequest,
     Endpoint,
     ImageSpec,
+    NetworkPolicy,
     PlatformSpec,
     Volume,
 )
@@ -468,6 +469,7 @@ class BatchSandboxProvider(WorkloadProvider):
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
         egress_signing_private_pem: Optional[str] = None,
+        network_policy: Optional[NetworkPolicy] = None,
     ) -> Dict[str, Any]:
         """Create a BatchSandbox in template mode or pool mode."""
         extensions = extensions or {}
