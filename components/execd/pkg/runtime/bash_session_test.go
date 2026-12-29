@@ -97,7 +97,7 @@ func TestBashSession_NonZeroExitEmitsError(t *testing.T) {
 	}
 }
 
-func TestBashSession_RemovesScriptFile(t *testing.T) {
+func TestBashSession_RemovesRunDirectory(t *testing.T) {
 	requireBash(t)
 	tmpDir := t.TempDir()
 	t.Setenv("TMPDIR", tmpDir)
@@ -106,10 +106,10 @@ func TestBashSession_RemovesScriptFile(t *testing.T) {
 	t.Cleanup(func() { _ = session.close() })
 	require.NoError(t, session.start())
 
-	for _, code := range []string{"exit 0", "exit 3"} {
+	for _, code := range []string{"true", "exit 0", "exit 3"} {
 		var stdoutLines []string
 		require.NoError(t, session.run(context.Background(), &ExecuteCodeRequest{
-			// List the script first to prove it was created under tmpDir.
+			// List the run directory first to prove it was created under tmpDir.
 			Code:    `ls "` + tmpDir + `"; ` + code,
 			Timeout: 3 * time.Second,
 			Hooks: ExecuteResultHook{
@@ -118,12 +118,26 @@ func TestBashSession_RemovesScriptFile(t *testing.T) {
 		}))
 		require.True(t, slices.ContainsFunc(stdoutLines, func(line string) bool {
 			return strings.HasPrefix(line, "execd_bash_")
-		}), "script file was not created under TMPDIR: %v", stdoutLines)
+		}), "run directory was not created under TMPDIR: %v", stdoutLines)
 
-		leftover, err := filepath.Glob(filepath.Join(tmpDir, "execd_bash_*.sh"))
+		leftover, err := filepath.Glob(filepath.Join(tmpDir, "execd_bash_*"))
 		require.NoError(t, err)
-		require.Empty(t, leftover, "script file left behind after %q", code)
+		require.Empty(t, leftover, "run directory left behind after %q", code)
 	}
+}
+
+func TestBashSession_RemovesRunDirectoryAfterTimeout(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	s := newBashSession("", nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+
+	err := s.run(t.Context(), &ExecuteCodeRequest{Code: "sleep 30", Timeout: 300 * time.Millisecond})
+	require.ErrorContains(t, err, "timeout")
+	entries, err := os.ReadDir(tmpDir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
 }
 
 func TestBashSession_FallsBackToSh(t *testing.T) {
@@ -633,12 +647,66 @@ func TestBashSession_ParsesUserCommandsIncrementally(t *testing.T) {
 	require.Equal(t, "hello\n", out.String())
 }
 
+func TestBashSession_DebugTrapOutputStaysOutOfState(t *testing.T) {
+	requireBash(t)
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	s := newBashSession(root, nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+
+	var out strings.Builder
+	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+		Code: `trap 'echo trace' DEBUG
+export SESSION_COLOR=blue
+cd sub`,
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(text string) { out.WriteString(text) }},
+	}))
+	require.Contains(t, out.String(), "trace")
+	require.Equal(t, sub, s.cwd)
+	require.Equal(t, "blue", s.env["SESSION_COLOR"])
+}
+
+func TestBashSession_ExitTrapKeepsUserFD(t *testing.T) {
+	for _, shell := range []string{"bash", "sh"} {
+		t.Run(shell, func(t *testing.T) {
+			if shell == "sh" {
+				useShOnlyPath(t)
+			} else {
+				requireBash(t)
+			}
+			root := t.TempDir()
+			s := newBashSession(root, nil)
+			require.NoError(t, s.start())
+			t.Cleanup(func() { _ = s.close() })
+
+			var code *int
+			require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+				Code: `exec 3>result
+trap 'printf bye >&3' EXIT
+export TRAP_TEST=done
+(exit 7)`,
+				Timeout: 5 * time.Second,
+				Hooks:   ExecuteResultHook{OnExecuteError: func(e *execute.ErrorOutput) { code = e.ExitCode }},
+			}))
+			data, err := os.ReadFile(filepath.Join(root, "result"))
+			require.NoError(t, err)
+			require.Equal(t, "bye", string(data))
+			require.Equal(t, "done", s.env["TRAP_TEST"])
+			require.NotNil(t, code)
+			require.Equal(t, 7, *code)
+		})
+	}
+}
+
 func TestBashSession_LargeStateWithUserFD(t *testing.T) {
 	s := newBashSession(t.TempDir(), nil)
 	require.NoError(t, s.start())
 	t.Cleanup(func() { _ = s.close() })
 
-	// The user may reuse FD 3. A dump larger than the pipe capacity must
+	// FD 3 belongs to the user. A dump larger than the pipe capacity must
 	// drain even while the shell still has stdout open.
 	var script strings.Builder
 	script.WriteString("exec 3>&1\nprintf hello >&3\n")
@@ -663,8 +731,8 @@ func TestBashSession_EarlyExitWithBackgroundSubshell(t *testing.T) {
 	require.NoError(t, s.start())
 	t.Cleanup(func() { _ = s.close() })
 
-	// The subshell can retain Bash's saved copy of the state descriptor
-	// until the test releases it, even though it redirected stdout.
+	// A background subshell with redirected output must not keep the
+	// session waiting for a state dump after the parent exits.
 	defer func() { _ = os.WriteFile(filepath.Join(root, "release"), nil, 0o600) }()
 	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
 		Code:    "(for i in {1..100}; do test -e release && break; sleep 0.05; done) >/dev/null 2>&1 &\nexit 0",
@@ -672,14 +740,46 @@ func TestBashSession_EarlyExitWithBackgroundSubshell(t *testing.T) {
 	}))
 }
 
+func TestBashSession_EmptyExportsPreserveWorkingDirectory(t *testing.T) {
+	requireBash(t)
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	s := newBashSession(root, nil)
+	require.NoError(t, s.start())
+	t.Cleanup(func() { _ = s.close() })
+
+	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+		Code:    "export -n $(compgen -e); cd sub",
+		Timeout: 5 * time.Second,
+	}))
+	var out strings.Builder
+	require.NoError(t, s.run(t.Context(), &ExecuteCodeRequest{
+		Code:    "pwd",
+		Timeout: 5 * time.Second,
+		Hooks:   ExecuteResultHook{OnExecuteStdout: func(text string) { out.WriteString(text) }},
+	}))
+	require.Equal(t, sub+"\n", out.String())
+}
+
+func TestReadBashSessionState_EmptyExports(t *testing.T) {
+	state, err := readBashSessionState(strings.NewReader("\x00/tmp\n\x007\n\x00"))
+	require.NoError(t, err)
+	require.Equal(t, "/tmp", state.cwd)
+	require.NotNil(t, state.exitCode)
+	require.Equal(t, 7, *state.exitCode)
+}
+
 func TestReadBashSessionState_PartialDump(t *testing.T) {
 	for _, partial := range []string{
+		"\x00",
+		"\x00/tmp\n\x00",
 		"export ONLY=partial\n",
 		"export ONLY=partial\n\x00/tmp\n",
 		"export ONLY=partial\n\x00/tmp\n\x00",
 		"export ONLY=partial\n\x00/tmp\n\x001",
 	} {
-		state, err := readBashSessionState(strings.NewReader(partial + "\x00\x00"))
+		state, err := readBashSessionState(strings.NewReader(partial))
 		require.NoError(t, err)
 		require.Empty(t, state)
 	}

@@ -25,6 +25,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/alibaba/opensandbox/internal/safego"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
@@ -276,20 +278,41 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 
-	script := buildWrappedScript(request.Code, envSnapshot, cwd)
-	scriptFile, err := os.CreateTemp("", "execd_bash_*.sh")
+	tmp, err := filepath.Abs(os.TempDir())
 	if err != nil {
-		return fmt.Errorf("create script file: %w", err)
+		return fmt.Errorf("resolve session temp directory: %w", err)
 	}
-	scriptPath := scriptFile.Name()
-	// The script embeds the session environment; do not leave it behind.
+	dir, err := os.MkdirTemp(tmp, "execd_bash_*")
+	if err != nil {
+		return fmt.Errorf("create session directory: %w", err)
+	}
+	defer os.Remove(dir)
+
+	// Open the FIFO by absolute path only for the state dump. Reserving a
+	// descriptor across eval can overwrite a user's FD before an EXIT trap.
+	statePath := filepath.Join(dir, "state")
+	if err := unix.Mkfifo(statePath, 0o600); err != nil {
+		return fmt.Errorf("create session state FIFO: %w", err)
+	}
+	defer os.Remove(statePath)
+	// Opening both ends keeps the reader from seeing EOF before the
+	// shell opens the FIFO, without blocking startup on a writer.
+	stateHold, err := os.OpenFile(statePath, os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open session state FIFO: %w", err)
+	}
+	defer stateHold.Close()
+	stateR, err := os.Open(statePath)
+	if err != nil {
+		return fmt.Errorf("open session state reader: %w", err)
+	}
+	defer stateR.Close()
+
+	script := buildWrappedScript(request.Code, envSnapshot, cwd, statePath)
+	scriptPath := filepath.Join(dir, "run.sh")
 	defer os.Remove(scriptPath)
-	if _, err := scriptFile.WriteString(script); err != nil {
-		_ = scriptFile.Close()
+	if err := os.WriteFile(scriptPath, []byte(script), 0o600); err != nil {
 		return fmt.Errorf("write script file: %w", err)
-	}
-	if err := scriptFile.Close(); err != nil {
-		return fmt.Errorf("close script file: %w", err)
 	}
 
 	shell, args := shellCommand(scriptPath)
@@ -307,14 +330,6 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		return fmt.Errorf("stdout pipe: %w", err)
 	}
 	defer stdoutR.Close()
-	stateR, stateW, err := os.Pipe()
-	if err != nil {
-		_ = stdoutW.Close()
-		return fmt.Errorf("session state pipe: %w", err)
-	}
-	defer stateR.Close()
-	defer stateW.Close()
-	cmd.ExtraFiles = []*os.File{stateW} // FD 3 in the wrapper
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stdoutW
 
@@ -353,7 +368,6 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 		// reaped; expire the read deadline so scanLineFragments cannot block.
 		_ = stdoutR.SetReadDeadline(time.Now())
 		_ = stateR.SetReadDeadline(time.Now())
-		_ = stateW.SetWriteDeadline(time.Now())
 	}
 	runID, tracked := s.trackRun(terminateRun, interrupts)
 	if tracked {
@@ -367,7 +381,7 @@ func (s *bashSession) run(ctx context.Context, request *ExecuteCodeRequest) erro
 	stopGroupKill := killProcessGroupOnDone(ctx, terminateRun)
 	defer stopGroupKill()
 
-	finishState := startBashSessionStateReader(stateR, stateW)
+	finishState := startBashSessionStateReader(stateR, stateHold)
 	scanErr := scanLineFragments(stdoutR, func(fragment string, _ bool) {
 		if request.Hooks.OnExecuteStdout != nil {
 			request.Hooks.OnExecuteStdout(fragment)
@@ -426,7 +440,7 @@ type bashSessionState struct {
 // Drain the state pipe while stdout is being streamed: an export dump
 // can exceed pipe capacity while the shell still holds stdout open.
 // Call the returned function once, after the shell has been reaped.
-func startBashSessionStateReader(stateR, stateW *os.File) func() (bashSessionState, error) {
+func startBashSessionStateReader(stateR, stateHold *os.File) func() (bashSessionState, error) {
 	var state bashSessionState
 	var stateErr error
 	stateDone := make(chan struct{})
@@ -438,15 +452,11 @@ func startBashSessionStateReader(stateR, stateW *os.File) func() (bashSessionSta
 		}
 	})
 	return func() (bashSessionState, error) {
-		// A background subshell may retain a copy of the wrapper's descriptor.
-		// Terminate any partial field and send an empty field on early shell exit
-		// so the state reader never needs to wait for that descendant's EOF.
-		_, finishErr := stateW.WriteString("\x00\x00")
-		if finishErr != nil {
-			_ = stateR.Close()
-		}
+		// Closing execd's last writer after the shell exits
+		// lets the reader drain queued bytes and see EOF even on early exit.
+		_ = stateHold.Close()
 		<-stateDone
-		return state, errors.Join(stateErr, finishErr)
+		return state, stateErr
 	}
 }
 
@@ -457,8 +467,7 @@ func readBashSessionState(r io.Reader) (bashSessionState, error) {
 	var fields [3]string
 	for i := range fields {
 		field, err := reader.ReadString(0)
-		if errors.Is(err, io.EOF) || field == "\x00" {
-			// An exit, exec or signal can bypass the wrapper's final dump.
+		if errors.Is(err, io.EOF) {
 			return bashSessionState{}, nil
 		}
 		if err != nil {
@@ -466,8 +475,6 @@ func readBashSessionState(r io.Reader) (bashSessionState, error) {
 		}
 		fields[i] = strings.TrimSuffix(field, "\x00")
 	}
-	// The parent also writes NULs to unblock an incomplete dump. Only the
-	// shell can supply the final newline of a complete exit status.
 	status, complete := strings.CutSuffix(fields[2], "\n")
 	if !complete {
 		return bashSessionState{}, nil
@@ -597,7 +604,7 @@ func killProcessGroupOnDone(ctx context.Context, cancel func()) (stop func()) {
 	}
 }
 
-func buildWrappedScript(command string, env map[string]string, cwd string) string {
+func buildWrappedScript(command string, env map[string]string, cwd, statePath string) string {
 	var b strings.Builder
 
 	keys := make([]string, 0, len(env))
@@ -626,19 +633,22 @@ func buildWrappedScript(command string, env map[string]string, cwd string) strin
 
 	// As in isolated sessions, eval parses the quoted script one command at
 	// a time in this shell. A brace group would parse aliases before they
-	// are defined. Close FD 3 for user code and restore it for the dump.
+	// are defined.
 	b.WriteString("\\command eval ")
 	b.WriteString(shellEscape("\n" + command))
-	b.WriteString(" 3>&-\n")
+	b.WriteString("\n")
+	stateTarget := shellEscape(statePath)
 	b.WriteString(`{ __USER_EXIT_CODE__=$?; set +x; } 2>/dev/null
-{
-    export -p
-    command printf '\000'
-    command pwd
-    command printf '\000%s\n\000' "$__USER_EXIT_CODE__"
-} >&3
-exit "$__USER_EXIT_CODE__"
+command test -p ` + stateTarget + ` || exit 1
 `)
+	// A group redirect would also send the user's DEBUG trap output
+	// into the FIFO before each command, corrupting the state fields.
+	redirect := " >" + stateTarget + " || exit 1\n"
+	b.WriteString("export -p" + redirect)
+	b.WriteString(`command printf '\000'` + redirect)
+	b.WriteString("command pwd" + redirect)
+	b.WriteString(`command printf '\000%s\n\000' "$__USER_EXIT_CODE__"` + redirect)
+	b.WriteString("exit \"$__USER_EXIT_CODE__\"\n")
 	return b.String()
 }
 
