@@ -42,6 +42,7 @@ import com.alibaba.opensandbox.sandbox.infrastructure.pool.ReconcileState
 import com.alibaba.opensandbox.sandbox.internal.PoolTracer
 import com.alibaba.opensandbox.sandbox.internal.WarmupTrace
 import com.alibaba.opensandbox.sandbox.internal.isCausedByInterruption
+import com.alibaba.opensandbox.sandbox.isAuthRejection
 import okhttp3.ConnectionPool
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -315,6 +316,8 @@ class SandboxPool internal constructor(
      *      skip the bad candidate and try the next idle up to [PoolConfig.maxAcquireRetries]
      *      total attempts. On exhaustion, `_THEN_CREATE` falls through to lifecycle create;
      *      the retry-only variant throws [PoolAcquireFailedException].
+     *    A connect rejected with 401 or 403 is rethrown as it is under every policy, after the
+     *    candidate is removed: no other idle and no direct create can fix rejected credentials.
      * 3. Under [AcquirePolicy.FAIL_FAST] / [AcquirePolicy.RETRY_NEXT_IDLE]:
      *    - throws [PoolEmptyException] when idle buffer is empty (no candidate ever seen);
      *    - throws [PoolAcquireFailedException] with `cause` set to the last connect failure
@@ -407,6 +410,8 @@ class SandboxPool internal constructor(
                         discardAcquireCandidate(run, sandboxId, failure)
                         if (failure is PoolDestroyedException) throw failure
                         if (restoreInterrupt || failure !is Exception) throw failure
+                        // Neither another idle nor a direct create can fix rejected credentials.
+                        if (failure.isAuthRejection()) throw failure
 
                         lastIdleConnectFailure = failure
                         logger.warn(

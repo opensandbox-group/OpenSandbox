@@ -39,6 +39,7 @@ from cryptography.x509.oid import NameOID
 
 LOG_PATH = Path("/tmp/origin-log.jsonl")
 CA_PATH = Path("/run/live-origin/ca.pem")
+LOG_LOCK = threading.Lock()
 
 
 def generate_certificate(sans: list[str]) -> None:
@@ -70,21 +71,30 @@ def generate_certificate(sans: list[str]) -> None:
     )
 
 
-def record(request: BaseHTTPRequestHandler) -> None:
-    credential_headers = sorted(
+def record_raw(method: str, host: str, path: str, header_names: list[str]) -> None:
+    credential_headers = sorted({
         name.lower()
-        for name in request.headers
+        for name in header_names
         if name.lower() in ("authorization", "private-token", "x-api-key")
-    )
+    })
     entry = {
         "time": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "method": request.command,
-        "host": request.headers.get("Host", ""),
-        "path": request.path,
+        "method": method,
+        "host": host,
+        "path": path,
         "credential_headers": credential_headers,
     }
-    with LOG_PATH.open("a") as stream:
+    with LOG_LOCK, LOG_PATH.open("a") as stream:
         stream.write(json.dumps(entry) + "\n")
+
+
+def record(request: BaseHTTPRequestHandler) -> None:
+    record_raw(
+        request.command,
+        request.headers.get("Host", ""),
+        request.path,
+        list(request.headers.keys()),
+    )
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -143,17 +153,109 @@ class Handler(BaseHTTPRequestHandler):
     do_PATCH = _serve
 
 
+def _serve_h2(tls_sock: ssl.SSLSocket) -> None:
+    import h2.config
+    import h2.connection
+    import h2.events
+
+    tls_sock.settimeout(30)
+    conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+    conn.initiate_connection()
+    tls_sock.sendall(conn.data_to_send())
+    streams: dict[int, dict[str, str]] = {}
+    while True:
+        chunk = tls_sock.recv(65535)
+        if not chunk:
+            return
+        for event in conn.receive_data(chunk):
+            if isinstance(event, h2.events.RequestReceived):
+                hdrs: dict[str, str] = {}
+                raw_names: list[str] = []
+                for raw_k, raw_v in event.headers:
+                    k = raw_k.decode("latin1") if isinstance(raw_k, (bytes, bytearray)) else str(raw_k)
+                    v = raw_v.decode("latin1") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v)
+                    hdrs[k.lower()] = v
+                    if not k.startswith(":"):
+                        raw_names.append(k)
+                host = hdrs.get("host") or hdrs.get(":authority", "")
+                if ":" in host and not host.endswith("]"):
+                    host_only, maybe_port = host.rsplit(":", 1)
+                    if maybe_port == "443":
+                        host = host_only
+                method = hdrs.get(":method", "GET")
+                path = hdrs.get(":path", "/")
+                record_raw(method, host, path, raw_names)
+                streams[event.stream_id] = {
+                    "method": method,
+                    "host": host,
+                    "path": path,
+                    "authorization": hdrs.get("authorization", ""),
+                    "private_token": hdrs.get("private-token", ""),
+                    "x_test_signature": hdrs.get("x-test-signature", ""),
+                    "x_test_subject": hdrs.get("x-test-subject", ""),
+                }
+            elif isinstance(event, h2.events.DataReceived) and event.flow_controlled_length:
+                conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+            if isinstance(event, h2.events.StreamEnded) and event.stream_id in streams:
+                payload = json.dumps(streams.pop(event.stream_id)).encode()
+                conn.send_headers(
+                    event.stream_id,
+                    [
+                        (":status", "200"),
+                        ("content-type", "application/json"),
+                        ("content-length", str(len(payload))),
+                    ],
+                    end_stream=False,
+                )
+                conn.send_data(event.stream_id, payload, end_stream=True)
+            elif isinstance(event, h2.events.ConnectionTerminated):
+                out = conn.data_to_send()
+                if out:
+                    tls_sock.sendall(out)
+                return
+        out = conn.data_to_send()
+        if out:
+            tls_sock.sendall(out)
+
+
+class DualProtocolTLSServer(ThreadingHTTPServer):
+    def __init__(self, server_address, handler_class, tls_context: ssl.SSLContext):
+        self._tls_context = tls_context
+        super().__init__(server_address, handler_class)
+
+    def get_request(self):
+        raw_sock, addr = self.socket.accept()
+        return raw_sock, addr
+
+    def process_request_thread(self, request, client_address) -> None:
+        tls_sock = None
+        try:
+            tls_sock = self._tls_context.wrap_socket(request, server_side=True)
+            if tls_sock.selected_alpn_protocol() == "h2":
+                try:
+                    _serve_h2(tls_sock)
+                except OSError:
+                    pass
+                finally:
+                    self.shutdown_request(tls_sock)
+                return
+        except OSError:
+            self.shutdown_request(tls_sock or request)
+            return
+        super().process_request_thread(tls_sock, client_address)
+
+
 def main() -> None:
     sans = sys.argv[1:] or ["origin.example.com"]
     LOG_PATH.touch()
     generate_certificate(sans)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("/run/live-origin/server.pem")
+    context.set_alpn_protocols(["h2", "http/1.1"])
     # :443 covers transparent interception; :4443 provides fresh non-redirected
     # TLS sockets for actual nft Policy/always-file traffic assertions.
-    servers = [ThreadingHTTPServer(("0.0.0.0", port), Handler) for port in (443, 4443)]
+    servers = [DualProtocolTLSServer(("0.0.0.0", port), Handler, context) for port in (443, 4443)]
     for server in servers:
-        server.socket = context.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
     print(json.dumps({"ready": True, "sans": sans}), flush=True)
     threading.Event().wait()

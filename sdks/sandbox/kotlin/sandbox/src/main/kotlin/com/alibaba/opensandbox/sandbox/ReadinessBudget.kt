@@ -78,8 +78,14 @@ internal class ReadinessBudget(timeout: Duration, private val interval: Duration
         }
     }
 
+    /**
+     * Polls [action] until it returns true. With [failOnAuthRejection] a 401 or 403 from [action]
+     * ends the wait at once. Only the built-in ping asks for that: a custom check may be polling
+     * an application whose own authorization is still starting.
+     */
     fun health(
         context: String,
+        failOnAuthRejection: Boolean = false,
         action: () -> Boolean,
     ) {
         this.context = context
@@ -93,6 +99,7 @@ internal class ReadinessBudget(timeout: Duration, private val interval: Duration
                 throw error
             } catch (error: Exception) {
                 if (error.isCausedByInterruption()) throw error
+                if (failOnAuthRejection && error.isAuthRejection()) throw error
                 remaining()
                 lastError = error
             }
@@ -100,3 +107,6 @@ internal class ReadinessBudget(timeout: Duration, private val interval: Duration
         }
     }
 }
+
+/** Whether the server refused the request's credentials (HTTP 401 or 403). */
+internal fun Throwable.isAuthRejection(): Boolean = this is SandboxApiException && (statusCode == 401 || statusCode == 403)

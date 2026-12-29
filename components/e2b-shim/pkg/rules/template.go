@@ -35,6 +35,7 @@ type ResolvedTemplate struct {
 	NativeTemplateID    string
 	Revision            string
 	ExpectedEnvdVersion string
+	DefaultUser         string
 	Ready               bool
 	ProfileCompatible   bool
 	Timeout             TimeoutPolicy
@@ -62,6 +63,7 @@ func NewTemplateCatalog(mappings []config.TemplateMapping, profileTimeout Timeou
 			{"native_template_id", m.NativeTemplateID},
 			{"revision", m.Revision},
 			{"expected_envd_version", m.ExpectedEnvdVersion},
+			{"default_user", m.DefaultUser},
 		} {
 			if f.v == "" || hasWhitespaceOrControl(f.v) {
 				return nil, fmt.Errorf("rules: %s.%s must not be empty or contain whitespace or control characters", at, f.name)
@@ -91,6 +93,7 @@ func NewTemplateCatalog(mappings []config.TemplateMapping, profileTimeout Timeou
 			NativeTemplateID:    m.NativeTemplateID,
 			Revision:            m.Revision,
 			ExpectedEnvdVersion: m.ExpectedEnvdVersion,
+			DefaultUser:         m.DefaultUser,
 			Ready:               m.IsReady(),
 			ProfileCompatible:   m.IsProfileCompatible(),
 			Timeout:             effTimeout,

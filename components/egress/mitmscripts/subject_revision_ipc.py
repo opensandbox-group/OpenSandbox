@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Strict, authenticated, bounded v2 Unix IPC for installation-only subjects.
+"""Strict, authenticated, bounded v2 Unix IPC for Fast Sandbox subject revisions.
 
-This endpoint is consumed by the cross-language harness, not production launch
-configuration. The v1 handler and its exact-key wire contract are unchanged.
+Used by the shared Fast Sandbox mitmdump addon to receive per-subject lifecycle
+and decision-snapshot updates over a private Unix domain socket.
 """
 
 from __future__ import annotations

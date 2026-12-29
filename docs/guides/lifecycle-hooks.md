@@ -117,6 +117,36 @@ sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreate
 | `command` | Yes | Non-empty `string[]` | Command and arguments executed in the sandbox environment. |
 | `timeoutSeconds` | No | `60` (`1`–`300`, up to 5 minutes) | Per-run timeout validated by the Lifecycle Server. |
 
+## Check Hook Status
+
+`GET /v1/lifecycle/status` on the `execd` endpoint (port `44772`) reports how startup and the hooks are doing. Unlike `/ping` and `/ready`, it requires the sandbox access token when one is configured:
+
+```json
+{
+  "startup": { "state": "succeeded" },
+  "preStart": {
+    "lastRunAt": "2026-12-22T09:08:05Z",
+    "lastExitCode": 0,
+    "consecutiveFailures": 0
+  },
+  "periodic": [
+    {
+      "name": "checkpoint",
+      "lastRunAt": "2026-12-22T09:13:05Z",
+      "lastExitCode": 1,
+      "consecutiveFailures": 2,
+      "nextRunAt": "2026-12-22T09:18:05Z"
+    }
+  ]
+}
+```
+
+- `startup.state` is `pending`, `running`, `succeeded`, or `failed`. A `preStart` failure also stops the container, so `failed` may only be visible briefly. A runtime restored from a snapshot reports `succeeded` without `preStart`, because the hook did not run in this `execd` process.
+- The `last*` fields describe the most recent finished run. `lastExitCode` is missing when the command could not be started or was killed, for example on timeout.
+- `nextRunAt` is missing once a periodic hook has been disabled.
+- The status is kept in memory and starts over when the container restarts. Hook output is in the `execd` logs, not in the status.
+- Older `execd` versions return `404`.
+
 ::: tip Best Practices
 Keep `preStart` fast and deterministic since user workloads wait on it, avoid hardcoding secrets inside hook commands (use [Credential Vault](/guides/credential-vault) instead), and write outputs that must survive Pod eviction to a mounted persistent volume or external storage.
 :::

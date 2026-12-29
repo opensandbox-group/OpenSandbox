@@ -31,6 +31,11 @@ func (vmConsoleFormat) Kind() api.RecordKind { return api.RecordKindVMConsole }
 func (vmConsoleFormat) ContentType() string  { return "application/octet-stream" }
 func (vmConsoleFormat) EncodeBatch(batch api.Batch) ([]byte, error) {
 	var out bytes.Buffer
+	size := 0
+	for _, item := range batch.Items {
+		size += len(item.Record.Body)
+	}
+	out.Grow(size)
 	for _, item := range batch.Items {
 		out.Write(item.Record.Body)
 	}

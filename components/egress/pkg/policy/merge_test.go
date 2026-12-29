@@ -45,11 +45,29 @@ func TestMergeRulesMatchesSidecarSemantics(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ActionAllow, merged.DefaultAction)
 	require.Len(t, merged.Egress, 5)
-	require.Equal(t, EgressRule{Action: "allow", Target: "", Ports: []int{587, 25}}, stripInternal(merged.Egress[0]))
-	require.Equal(t, EgressRule{Action: "allow", Target: "a.com"}, stripInternal(merged.Egress[1]))
-	require.Equal(t, EgressRule{Action: "allow", Target: "b.com"}, stripInternal(merged.Egress[2]))
-	require.Equal(t, EgressRule{Action: "allow", Target: "10.0.0.5", Ports: []int{80, 443}}, stripInternal(merged.Egress[3]))
-	require.Equal(t, EgressRule{Action: "deny", Target: "c.com"}, stripInternal(merged.Egress[4]))
+	require.Equal(t, EgressRule{Action: "allow", Target: "a.com"}, stripInternal(merged.Egress[0]))
+	require.Equal(t, EgressRule{Action: "allow", Target: "", Ports: []int{587, 25}}, stripInternal(merged.Egress[1]))
+	require.Equal(t, EgressRule{Action: "allow", Target: "10.0.0.5", Ports: []int{80, 443}}, stripInternal(merged.Egress[2]))
+	require.Equal(t, EgressRule{Action: "deny", Target: "c.com"}, stripInternal(merged.Egress[3]))
+	require.Equal(t, EgressRule{Action: "allow", Target: "b.com"}, stripInternal(merged.Egress[4]))
+}
+
+func TestMergeRulesPrependsSpecificDenyAheadOfWildcardAllow(t *testing.T) {
+	base, err := ParsePolicy(`{
+		"defaultAction": "deny",
+		"egress": [
+			{"action": "allow", "target": "*.example.com"}
+		]
+	}`)
+	require.NoError(t, err)
+	require.Equal(t, ActionAllow, base.Evaluate("secret.example.com"))
+
+	merged, err := MergeRules(base, []EgressRule{
+		{Action: ActionDeny, Target: "secret.example.com"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, ActionDeny, merged.Evaluate("secret.example.com"))
+	require.Equal(t, ActionAllow, merged.Evaluate("api.example.com"))
 }
 
 func TestDeleteRuleTargetsAndEmptyJSONArray(t *testing.T) {

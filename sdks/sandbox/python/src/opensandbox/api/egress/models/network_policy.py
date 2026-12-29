@@ -34,8 +34,9 @@ T = TypeVar("T", bound="NetworkPolicy")
 @_attrs_define
 class NetworkPolicy:
     """Egress network policy matching the sidecar `/policy` request body.
-    If `defaultAction` is omitted, the sidecar defaults to "deny"; passing an empty
-    object or null results in allow-all behavior at startup.
+    If `defaultAction` is omitted, or if an empty object, empty body, or
+    `null` is supplied, the sidecar defaults to deny-all behavior
+    (`defaultAction: "deny"` with no egress rules).
 
         Attributes:
             default_action (NetworkPolicyDefaultAction | Unset): Default action when no egress rule matches. Defaults to

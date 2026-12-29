@@ -14,17 +14,17 @@
 
 import type {
   DiagnosticContentResponse,
+  PaginatedSandboxes,
   K8sEventRow,
   K8sListResponse,
   K8sWorkloadRow,
-  PaginatedSandboxes,
+  PlatformGrafanaSettings,
   PlatformSummary,
-  PoolItem,
   PoolListResponse,
-  PoolUpsertRequest,
+  PoolItem,
   RuntimeStats,
-  TenantListResponse,
   Sandbox,
+  SandboxMonitorResponse,
   SessionUser,
   Snapshot,
   SnapshotListResponse,
@@ -91,9 +91,7 @@ export async function apiRequest<T>(
     headers,
   });
 
-  const requestPath = path.split('?')[0];
-  const isLogin = requestPath === '/api/auth/tenant' || requestPath === '/api/auth/admin';
-  if (res.status === 401 && !isLogin) {
+  if (res.status === 401) {
     onUnauthorized?.();
     throw new ApiError('UNAUTHORIZED', 'Session required', 401);
   }
@@ -109,6 +107,10 @@ export async function apiRequest<T>(
   }
 
   return body as T;
+}
+
+export function isNotFound(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
 }
 
 export const authApi = {
@@ -169,7 +171,7 @@ export const sandboxApi = {
       `/api/sandboxes/${encodeURIComponent(id)}/logs/archive${qs ? `?${qs}` : ''}`,
     );
   },
-  createSnapshot: (id: string, body?: { name?: string }) =>
+  createSnapshot: (id: string, body?: { name?: string; description?: string }) =>
     apiRequest<Snapshot>(`/api/sandboxes/${encodeURIComponent(id)}/snapshots`, {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
@@ -177,16 +179,6 @@ export const sandboxApi = {
 };
 
 export const adminApi = {
-  listTenants: () => apiRequest<TenantListResponse>('/api/admin/tenants'),
-  sandboxes: (query: Record<string, string | number | undefined>) => {
-    const params = new URLSearchParams();
-    Object.entries(query).forEach(([k, v]) => {
-      if (v !== undefined && v !== '') params.set(k, String(v));
-    });
-    const qs = params.toString();
-    return apiRequest<PaginatedSandboxes>(`/api/admin/sandboxes${qs ? `?${qs}` : ''}`);
-  },
-  runtimeStats: () => apiRequest<RuntimeStats>('/api/admin/stats/runtime'),
   diagnosticLogs: (sandboxId: string, tenant: string, scope: string) => {
     const params = new URLSearchParams({ tenant, scope });
     return apiRequest<DiagnosticContentResponse>(
@@ -206,6 +198,17 @@ export const adminApi = {
       `/api/admin/sandboxes/${encodeURIComponent(sandboxId)}/logs/archive?${params}`,
     );
   },
+  listTenants: () =>
+    apiRequest<{ items: { name: string; namespace?: string }[] }>('/api/admin/tenants'),
+  sandboxes: (query: Record<string, string | number | undefined>) => {
+    const params = new URLSearchParams();
+    Object.entries(query).forEach(([k, v]) => {
+      if (v !== undefined && v !== '') params.set(k, String(v));
+    });
+    const qs = params.toString();
+    return apiRequest<PaginatedSandboxes>(`/api/admin/sandboxes${qs ? `?${qs}` : ''}`);
+  },
+  runtimeStats: () => apiRequest<RuntimeStats>('/api/admin/stats/runtime'),
   platformSummary: () => apiRequest<PlatformSummary>('/api/admin/platform/summary'),
   getSandbox: (id: string, tenant: string) =>
     apiRequest<Sandbox>(
@@ -235,20 +238,27 @@ export const adminApi = {
     apiRequest<Record<string, unknown>>(
       `/api/admin/sandboxes/${encodeURIComponent(id)}/endpoints/${port}?tenant=${encodeURIComponent(tenant)}`,
     ),
-  createSnapshot: (sandboxId: string, tenant: string, body?: { name?: string }) => {
+  createSnapshot: (sandboxId: string, tenant: string, body?: { name?: string; description?: string }) => {
     const params = new URLSearchParams({ tenant });
     return apiRequest<Snapshot>(
       `/api/admin/sandboxes/${encodeURIComponent(sandboxId)}/snapshots?${params}`,
       { method: 'POST', body: JSON.stringify(body ?? {}) },
     );
   },
-  listSnapshots: (tenant: string, query?: Record<string, string | number | undefined>) => {
-    const params = new URLSearchParams({ tenant });
+  listSnapshots: (tenant?: string, query?: Record<string, string | number | undefined>) => {
+    const params = new URLSearchParams();
+    if (tenant) params.set('tenant', tenant);
     Object.entries(query ?? {}).forEach(([key, value]) => {
       if (value !== undefined && value !== '') params.set(key, String(value));
     });
-    return apiRequest<SnapshotListResponse>(`/api/admin/snapshots?${params}`);
+    const qs = params.toString();
+    return apiRequest<SnapshotListResponse>(`/api/admin/snapshots${qs ? `?${qs}` : ''}`);
   },
+  getSnapshot: (id: string, tenant: string, signal: AbortSignal) =>
+    apiRequest<Snapshot>(
+      `/api/admin/snapshots/${encodeURIComponent(id)}?tenant=${encodeURIComponent(tenant)}`,
+      { signal },
+    ),
   deleteSnapshot: (snapshotId: string, tenant: string) =>
     apiRequest<void>(
       `/api/admin/snapshots/${encodeURIComponent(snapshotId)}?tenant=${encodeURIComponent(tenant)}`,
@@ -264,6 +274,10 @@ export const adminApi = {
       `/api/admin/k8s/workloads${qs ? `?${qs}` : ''}`,
     );
   },
+  sandboxMonitor: (sandboxId: string, tenant: string) =>
+    apiRequest<SandboxMonitorResponse>(
+      `/api/admin/sandboxes/${encodeURIComponent(sandboxId)}/monitor?tenant=${encodeURIComponent(tenant)}`,
+    ),
   k8sEvents: (query: Record<string, string | undefined>) => {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([k, v]) => {
@@ -277,6 +291,8 @@ export const adminApi = {
 };
 
 export const snapshotApi = {
+  get: (id: string, signal: AbortSignal) =>
+    apiRequest<Snapshot>(`/api/snapshots/${encodeURIComponent(id)}`, { signal }),
   list: (query?: Record<string, string>) => {
     const params = new URLSearchParams(query);
     const qs = params.toString();
@@ -289,9 +305,9 @@ export const snapshotApi = {
 export const poolApi = {
   list: () => apiRequest<PoolListResponse>('/api/pools'),
   get: (name: string) => apiRequest<PoolItem>(`/api/pools/${encodeURIComponent(name)}`),
-  create: (body: PoolUpsertRequest) =>
+  create: (body: Record<string, unknown>) =>
     apiRequest<PoolItem>('/api/pools', { method: 'POST', body: JSON.stringify(body) }),
-  update: (name: string, body: PoolUpsertRequest) =>
+  update: (name: string, body: Record<string, unknown>) =>
     apiRequest<PoolItem>(`/api/pools/${encodeURIComponent(name)}`, {
       method: 'PUT',
       body: JSON.stringify(body),
@@ -303,4 +319,167 @@ export const poolApi = {
 export const platformApi = {
   version: () => apiRequest<Record<string, unknown>>('/api/version'),
   bffHealth: () => apiRequest<{ status: string }>('/health'),
+};
+
+export const platformSettingsApi = {
+  get: () => apiRequest<PlatformGrafanaSettings>('/api/admin/platform/settings'),
+  update: (body: Partial<PlatformGrafanaSettings>) =>
+    apiRequest<PlatformGrafanaSettings>('/api/admin/platform/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+};
+
+export const monitorApi = {
+  getSandboxMonitor: (sandboxId: string) =>
+    apiRequest<SandboxMonitorResponse>(
+      `/api/sandboxes/${encodeURIComponent(sandboxId)}/monitor`,
+    ),
+};
+
+export const historyApi = {
+  getSandbox: (sandboxId: string, tenant?: string) => {
+    const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : '';
+    return apiRequest<import('./types').SandboxHistoryItem>(
+      `/api/history/sandboxes/${encodeURIComponent(sandboxId)}${qs}`,
+    );
+  },
+  listSandboxes: (query?: Record<string, string | number | boolean | undefined>) => {
+    const params = new URLSearchParams();
+    Object.entries(query ?? {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== '') params.set(k, String(v));
+    });
+    const qs = params.toString();
+    return apiRequest<import('./types').SandboxHistoryListResponse>(
+      `/api/history/sandboxes${qs ? `?${qs}` : ''}`,
+    );
+  },
+  createdSeries: (query: { from: string; to: string; bucket: 'day' | 'month'; tenant?: string }) => {
+    const params = new URLSearchParams({
+      from: query.from,
+      to: query.to,
+      bucket: query.bucket,
+    });
+    if (query.tenant) params.set('tenant', query.tenant);
+    return apiRequest<import('./types').CreatedSeriesResponse>(`/api/history/created-series?${params}`);
+  },
+  labelStats: (query: {
+    from: string;
+    to: string;
+    bucket: 'day' | 'month';
+    tenant?: string;
+    labelKey?: string;
+    labelValue?: string;
+  }) => {
+    const params = new URLSearchParams({
+      from: query.from,
+      to: query.to,
+      bucket: query.bucket,
+    });
+    if (query.tenant) params.set('tenant', query.tenant);
+    if (query.labelKey) params.set('labelKey', query.labelKey);
+    if (query.labelValue) params.set('labelValue', query.labelValue);
+    return apiRequest<import('./types').LabelStatsResponse>(`/api/history/label-stats?${params}`);
+  },
+  stats: (query?: { tenant?: string; from?: string; to?: string }) => {
+    const params = new URLSearchParams();
+    if (query?.tenant) params.set('tenant', query.tenant);
+    if (query?.from) params.set('from', query.from);
+    if (query?.to) params.set('to', query.to);
+    const qs = params.toString();
+    return apiRequest<import('./types').SandboxHistoryStats>(
+      `/api/history/stats${qs ? `?${qs}` : ''}`,
+    );
+  },
+  usage: (query: { from: string; to: string; tenant?: string }) => {
+    const params = new URLSearchParams({ from: query.from, to: query.to });
+    if (query.tenant) params.set('tenant', query.tenant);
+    return apiRequest<import('./types').TenantUsageResponse>(`/api/history/usage?${params}`);
+  },
+  imageStats: (query?: { from?: string; to?: string; tenant?: string }) => {
+    const params = new URLSearchParams();
+    if (query?.from) params.set('from', query.from);
+    if (query?.to) params.set('to', query.to);
+    if (query?.tenant) params.set('tenant', query.tenant);
+    const qs = params.toString();
+    return apiRequest<import('./types').ImageStatsResponse>(
+      `/api/history/images/stats${qs ? `?${qs}` : ''}`,
+    );
+  },
+  resourceRecommendations: (query?: {
+    window?: '7d' | '15d';
+    from?: string;
+    to?: string;
+    label?: string;
+    sandboxId?: string;
+    tenant?: string;
+  }) => {
+    const params = new URLSearchParams();
+    if (query?.from && query?.to) {
+      params.set('from', query.from);
+      params.set('to', query.to);
+    } else {
+      params.set('window', query?.window ?? '7d');
+    }
+    if (query?.label) params.set('label', query.label);
+    if (query?.sandboxId) params.set('sandboxId', query.sandboxId);
+    if (query?.tenant) params.set('tenant', query.tenant);
+    return apiRequest<import('./types').ResourceRecommendationResponse>(
+      `/api/history/resource-recommendations?${params.toString()}`,
+    );
+  },
+  resourceRecommendationQueryParams: (query?: {
+    window?: '7d' | '15d';
+    from?: string;
+    to?: string;
+    label?: string;
+    sandboxId?: string;
+    tenant?: string;
+  }) => {
+    const params = new URLSearchParams();
+    if (query?.from && query?.to) {
+      params.set('from', query.from);
+      params.set('to', query.to);
+    } else if (query?.window) {
+      params.set('window', query.window);
+    } else if (!query?.from) {
+      params.set('window', '7d');
+    }
+    if (query?.label) params.set('label', query.label);
+    if (query?.sandboxId) params.set('sandboxId', query.sandboxId);
+    if (query?.tenant) params.set('tenant', query.tenant);
+    return params;
+  },
+  createResourceRecommendationRun: (query?: {
+    window?: '7d' | '15d';
+    from?: string;
+    to?: string;
+    label?: string;
+    sandboxId?: string;
+    tenant?: string;
+  }) => {
+    const params = historyApi.resourceRecommendationQueryParams(query);
+    return apiRequest<import('./types').ResourceRecommendationRunDetail>(
+      `/api/history/resource-recommendation-runs?${params.toString()}`,
+      { method: 'POST' },
+    );
+  },
+  listResourceRecommendationRuns: (query?: { page?: number; pageSize?: number; tenant?: string }) => {
+    const params = new URLSearchParams();
+    if (query?.page) params.set('page', String(query.page));
+    if (query?.pageSize) params.set('pageSize', String(query.pageSize));
+    if (query?.tenant) params.set('tenant', query.tenant);
+    const qs = params.toString();
+    return apiRequest<import('./types').ResourceRecommendationRunListResponse>(
+      `/api/history/resource-recommendation-runs${qs ? `?${qs}` : ''}`,
+    );
+  },
+  getResourceRecommendationRun: (runId: string, query?: { tenant?: string }) => {
+    const params = new URLSearchParams();
+    if (query?.tenant) params.set('tenant', query.tenant);
+    const qs = params.toString();
+    return apiRequest<import('./types').ResourceRecommendationRunDetail>(
+      `/api/history/resource-recommendation-runs/${encodeURIComponent(runId)}${qs ? `?${qs}` : ''}`,
+    );
+  },
 };

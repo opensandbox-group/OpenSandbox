@@ -20,9 +20,15 @@ limitations under the License.
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PR #{{N}} Review · {{title}}</title>
 <!--
-  opensandbox-pr-review report skeleton (v1.4 — low-density, scannable layout).
+  opensandbox-pr-review report skeleton (v1.5 — low-density, scannable layout).
   Fill every {{placeholder}}. Keep sections 1–4 in order (1. Summary & Change,
   2. Security [priority #2, mandatory], 3. Findings, 4. Verification & Environment).
+  MANDATORY TOP RED ALERT (.scope-alert): whenever the PR adds or modifies ANY
+  public configuration file/key/flag/Helm value/CRD field, ANY environment variable,
+  or ANY specs/* / public SDK & CLI contract scope (including newly exposing an
+  internal/dormant spec operation on a public SDK), keep and populate .scope-alert
+  right below .hero with <strong class="hl-red"> items; delete .scope-alert ONLY
+  when zero such changes exist.
   Keep ONE value-card block and delete the other two. Keep section 5 (Evidence)
   collapsed and only when a card row or finding depends on it.
   Classes:
@@ -37,7 +43,7 @@ limitations under the License.
     - Keep each value-card row to 1 crisp sentence (≤2 lines); no repeated prose.
     - Put human-readable check titles in the verification table and tuck verbose commands
       into a muted subline (.cmd) so commands never drown out results.
-    - Keep environment essentials prominent (Mode, OS/Arch, Toolchains, OCR/Cleanup) and
+    - Keep environment essentials prominent (Mode, OS/Arch, Toolchains, OCR Rules/Cleanup) and
       tuck long IDs (template/sandbox/server) into a subtle monospace footer line (.env-meta).
     - HTML-escape all untrusted values (<, >, &, ", '), including inside <pre>.
 -->
@@ -180,6 +186,36 @@ limitations under the License.
   .cond-pill.is-block { color: var(--fail); background: var(--fail-bg); border-color: var(--fail-bd); }
   .hero-summary {
     font-size: 15px; line-height: 1.6; color: var(--fg); margin: 0;
+  }
+
+  /* Top Red Alert for Public Config, Env & Spec/SDK Scope Changes (mandatory when touched) */
+  .scope-alert {
+    margin: 0 0 14px;
+    padding: 15px 18px;
+    background: var(--fail-bg);
+    border: 1px solid var(--fail-bd);
+    border-left: 4px solid var(--fail-bar);
+    border-radius: 12px;
+    box-shadow: var(--shadow);
+  }
+  .scope-alert-head {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    font-size: 13.5px; font-weight: 800; color: var(--fail);
+    margin-bottom: 8px; letter-spacing: -.01em;
+  }
+  .scope-list {
+    margin: 0; padding-left: 18px;
+    font-size: 13.5px; line-height: 1.6; color: var(--fg);
+  }
+  .scope-list li { margin: 4px 0; }
+  .scope-list li::marker { color: var(--fail); }
+  .scope-kind {
+    display: inline-block;
+    font-size: 11px; font-weight: 750; line-height: 1;
+    color: var(--fail); background: var(--surface);
+    border: 1px solid var(--fail-bd);
+    padding: 2.5px 7px; border-radius: 999px;
+    margin-right: 4px; vertical-align: 1px;
   }
 
   /* 4-Tile KPI Strip: big clear numbers/status, zero clutter */
@@ -446,7 +482,7 @@ limitations under the License.
     body { background: #fff; }
     main { max-width: none; padding: 0; }
     .toggle { display: none; }
-    .hero, .kpi, .card, .sec-tile, .finding, .env-card, .table-wrap, details { box-shadow: none; }
+    .hero, .scope-alert, .kpi, .card, .sec-tile, .finding, .env-card, .table-wrap, details { box-shadow: none; }
   }
 
   html[data-lang="zh"] .en, html[data-lang="en"] .zh { display: none !important; }
@@ -487,6 +523,24 @@ limitations under the License.
     <p class="hero-summary"><span class="zh">{{一句话核心结论：直说为什么能合 / 不能合}}</span><span class="en">{{One-sentence bottom line: why to merge or block}}</span></p>
   </div>
 
+  <!-- MANDATORY when PR touches ANY public config file/key/flag/Helm/CRD, env var, or spec / public SDK & CLI scope; delete ONLY when zero such changes exist -->
+  <div class="scope-alert" role="alert">
+    <div class="scope-alert-head">
+      <span class="badge b-crit">SCOPE / CONFIG / ENV</span>
+      <span class="zh">🔴 公开配置 / 环境变量 / Spec 与契约 Scope 变更警示（需重点审视）</span>
+      <span class="en">🔴 Public Config / Env / Spec &amp; Contract Scope Change Alert</span>
+    </div>
+    <ul class="scope-list">
+      <li>
+        <span class="scope-kind"><span class="zh">{{公开配置 / Env / Spec Scope}}</span><span class="en">{{Public Config / Env / Spec Scope}}</span></span>
+        <strong class="hl-red">{{新增或变更的配置项 / ENV_VAR / OpenAPI 端点或 SDK 公开方法}}</strong>
+        <code>{{path:line}}</code> —
+        <span class="zh">{{默认值、契约边界变化（如扩大/收窄公开面、其他语言 SDK 是否暴露）及兼容/安全影响}}</span>
+        <span class="en">{{default value, contract scope delta (e.g. cross-SDK parity / scope expansion), and compatibility or security impact}}</span>
+      </li>
+    </ul>
+  </div>
+
   <!-- 4-Tile KPI Strip -->
   <div class="kpi-strip">
     <div class="kpi">
@@ -507,7 +561,7 @@ limitations under the License.
     <div class="kpi">
       <div class="kpi-label"><span class="zh">执行环境</span><span class="en">Environment</span></div>
       <div class="kpi-val"><span class="zh">{{Dev-Studio 沙箱}}</span><span class="en">{{Dev-Studio Sandbox}}</span></div>
-      <div class="kpi-sub"><span class="zh">{{Ubuntu 24.04 + 宿主机 OCR}}</span><span class="en">{{Ubuntu 24.04 + Host OCR}}</span></div>
+      <div class="kpi-sub"><span class="zh">{{Ubuntu 24.04 + 宿主机 OCR 规则}}</span><span class="en">{{Ubuntu 24.04 + Host OCR Rules}}</span></div>
     </div>
   </div>
 </header>
@@ -681,11 +735,11 @@ limitations under the License.
         <div class="env-item-v">{{Python 3.10.22 · uv · pytest}}</div>
       </div>
       <div>
-        <div class="env-item-k"><span class="zh">OCR &amp; 清理</span><span class="en">OCR &amp; Cleanup</span></div>
-        <div class="env-item-v"><span class="zh">{{宿主机 OCR · 沙箱已销毁}}</span><span class="en">{{Host OCR · Sandbox killed}}</span></div>
+        <div class="env-item-k"><span class="zh">OCR 规则 &amp; 清理</span><span class="en">OCR Rules &amp; Cleanup</span></div>
+        <div class="env-item-v"><span class="zh">{{宿主机 ocr delegate · 沙箱已销毁}}</span><span class="en">{{Host ocr delegate · Sandbox killed}}</span></div>
       </div>
     </div>
-    <div class="env-meta">{{template=tpl_xxx · sandbox=sbx_xxx · server=host · kernel=Linux 6.x · host_ocr=macOS arm64 ocr v1.14.6}}</div>
+    <div class="env-meta">{{template=tpl_xxx · sandbox=sbx_xxx · server=host · kernel=Linux 6.x · host_ocr=macOS arm64 ocr v1.14.15 (delegate rules)}}</div>
   </div>
 
   <div class="table-wrap">

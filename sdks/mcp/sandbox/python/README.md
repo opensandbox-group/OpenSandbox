@@ -4,6 +4,8 @@
 
 OpenSandbox MCP Server exposes the OpenSandbox Python SDK as MCP tools for Claude Code, Cursor, and other MCP-capable clients. It provides focused sandbox lifecycle management, command execution, and text file operations.
 
+<!-- mcp-name: io.github.opensandbox-group/opensandbox-mcp -->
+
 ## 2. Installation & Startup
 
 ### Source
@@ -102,13 +104,15 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 
 Notes:
 
-- All tools operate on a `sandbox_id` returned by `sandbox_create` or `sandbox_connect`.
+- All tools operate on a `sandbox_id` returned by `sandbox_create`, `sandbox_connect`, or `sandbox_resume`.
 - `file_read`/`file_write` are text-only; use `encoding` and `range_header` for large files.
 
 ### Sandbox
 
-- `sandbox_create`: create a new sandbox and register it locally
+- `sandbox_create`: create and register a sandbox from exactly one of `image`, `template_id`, or `snapshot_id`
 - `sandbox_connect`: attach to an existing sandbox and register it locally
+- `sandbox_pause`: pause a running sandbox by ID and forget its local handle
+- `sandbox_resume`: resume a paused sandbox by ID and register it locally
 - `sandbox_kill`: terminate a sandbox by ID
 - `sandbox_get_info`: fetch sandbox info by ID
 - `sandbox_list`: list sandboxes with optional `filter` object

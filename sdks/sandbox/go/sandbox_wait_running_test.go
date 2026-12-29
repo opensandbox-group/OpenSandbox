@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -61,6 +62,68 @@ func TestWaitForRunning_SucceedsWhenRunning(t *testing.T) {
 	}
 
 	require.NoError(t, sb.waitForRunning(context.Background(), 100*time.Millisecond))
+}
+
+func TestCreateSandbox_TerminalStatusBeforeCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status SandboxStatus
+		want   string
+	}{
+		{
+			name:   "failed with diagnostics",
+			status: SandboxStatus{State: StateFailed, Reason: "ContainerFailed", Message: "container sandbox exited with code 1"},
+			want:   "Failed (ContainerFailed): container sandbox exited with code 1",
+		},
+		{
+			name:   "terminated with message only",
+			status: SandboxStatus{State: StateTerminated, Message: "startup deadline exceeded"},
+			want:   "Terminated: startup deadline exceeded",
+		},
+		{
+			name:   "reason only",
+			status: SandboxStatus{State: StateFailed, Reason: "FAILED"},
+			want:   "Failed (FAILED)",
+		},
+		{
+			name:   "no optional fields preserves the original format",
+			status: SandboxStatus{State: StateFailed},
+			want:   "Failed ()",
+		},
+		{
+			name:   "blank message",
+			status: SandboxStatus{State: StateTerminated, Reason: "ttl_expiry", Message: "  "},
+			want:   "Terminated (ttl_expiry)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deletes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /v1/sandboxes":
+					jsonResponse(w, http.StatusCreated, SandboxInfo{ID: "sbx-1", Status: SandboxStatus{State: StatePending}})
+				case "GET /v1/sandboxes/sbx-1":
+					jsonResponse(w, http.StatusOK, SandboxInfo{ID: "sbx-1", Status: tc.status})
+				case "DELETE /v1/sandboxes/sbx-1":
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			config := ConnectionConfig{Domain: srv.URL, Protocol: "http", DisableMetrics: true}
+			_, err := CreateSandbox(context.Background(), config, SandboxCreateOptions{Image: "alpine", ReadyTimeout: time.Second})
+			require.Error(t, err)
+			if want := "opensandbox: sandbox sbx-1 entered terminal state: " + tc.want; err.Error() != want {
+				t.Errorf("error = %q, want %q", err, want)
+			}
+			if got := deletes.Load(); got != 1 {
+				t.Errorf("cleanup requests = %d, want 1", got)
+			}
+		})
+	}
 }
 
 func TestConnectSandbox_MultipleReadyOptionsReturnsError(t *testing.T) {

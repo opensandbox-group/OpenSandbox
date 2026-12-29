@@ -21,7 +21,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/alibaba/opensandbox/egress/pkg/hostselector"
+	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 )
 
 var ErrInvalidDecisionSnapshot = errors.New("invalid credential decision snapshot")

@@ -58,6 +58,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageAuth,
     SandboxImageSpec,
     SandboxInfo,
+    SandboxState,
     SandboxStatus,
     Volume,
 )
@@ -212,6 +213,11 @@ def test_sandbox_image_auth_rejects_blank_username_and_password() -> None:
         SandboxImageAuth(username=" ", password="x")
     with pytest.raises(ValueError):
         SandboxImageAuth(username="u", password=" ")
+
+
+def test_sandbox_states_include_resuming() -> None:
+    assert SandboxState.RESUMING == "Resuming"
+    assert "Resuming" in SandboxState.values()
 
 
 def test_sandbox_filter_validations() -> None:
@@ -515,6 +521,38 @@ def test_execution_text_property() -> None:
     assert ex.text == "line1\nline2"
 
 
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (['{"id":"a', 'b"}\n'], '{"id":"ab"}'),
+        (["1234567", "é"], "1234567é"),
+        (["ééé", "€\n"], "ééé€"),
+        (["12345", "\U0001f600"], "12345\U0001f600"),
+        (["12345678", "", "éééé", "end"], "12345678ééééend"),
+        (["12345678", "\r", "\n", "next"], "12345678\nnext"),
+        # Older servers sent individual lines without terminators.
+        (["1234567", "x"], "1234567\nx"),
+        (["ééé", "é"], "ééé\né"),
+        # A manually constructed message need not be a single UTF-8 line.
+        (["abc\ndefg", "next"], "abc\ndefg\nnext"),
+        (["12345678", "\udcff"], "12345678\n\udcff"),
+    ],
+)
+def test_execution_command_line_fragments(
+    monkeypatch: pytest.MonkeyPatch, parts: list[str], expected: str
+) -> None:
+    monkeypatch.setattr("opensandbox.models.execd._MAX_COMMAND_LINE_BYTES", 8)
+    ex = Execution(
+        logs=ExecutionLogs(
+            stdout=[_make_output(part) for part in parts],
+            stderr=[_make_output(part, is_error=True) for part in parts],
+        ),
+    )
+    ex._command_output = "command"
+    assert ex.text == expected
+    assert str(ex) == f"{expected}\n[stderr]\n{expected}"
+
+
 def test_execution_text_includes_results() -> None:
     """code-interpreter stores return values in result, not stdout."""
     ex = Execution(
@@ -644,13 +682,30 @@ def test_isolated_capabilities_parse_mode_availability() -> None:
             "available": True,
             "setpriv_available": False,
             "userns_available": True,
+            "setpriv_net_available": False,
+            "userns_net_available": True,
         }
     )
 
     assert capabilities.setpriv_available is False
     assert capabilities.userns_available is True
+    assert capabilities.setpriv_net_available is False
+    assert capabilities.userns_net_available is True
     assert not hasattr(capabilities, "commit_supported")
     assert not hasattr(capabilities, "diff_supported")
+
+
+def test_isolated_capabilities_matches_generated_model_fields() -> None:
+    import attrs
+
+    from opensandbox.api.execd.models.capabilities_response import CapabilitiesResponse
+    from opensandbox.models import IsolatedCapabilities
+
+    generated = {
+        field.name for field in attrs.fields(CapabilitiesResponse)
+    } - {"additional_properties"}
+
+    assert set(IsolatedCapabilities.model_fields) == generated
 
 
 def test_secret_fields_and_vault_mutation_dicts_redact_repr() -> None:

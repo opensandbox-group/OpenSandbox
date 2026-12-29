@@ -44,9 +44,11 @@ class _FakeCommands:
         self.status = CommandStatus(id="cmd-1", running=True)
         self.logs = CommandLogs(content="", cursor=0)
         self.error: Exception | None = None
+        self.run_opts: list = []
 
     async def run(self, command, *, opts=None):
         self.calls.append(("run", command, opts.background))
+        self.run_opts.append(opts)
         return Execution(id="cmd-1")
 
     async def interrupt(self, execution_id: str) -> None:
@@ -222,3 +224,24 @@ async def test_background_workflow_keeps_existing_command_tools(server) -> None:
         ("get_background_command_logs", "cmd-1", 0),
         ("interrupt", "cmd-1"),
     ]
+
+
+async def test_run_forwards_timeout_seconds(server) -> None:
+    fake, _, sandbox = server
+
+    await fake.tools["command_run"](
+        "sbx-1", "python3 -m http.server", timeout_seconds=30
+    )
+    await fake.tools["command_run"]("sbx-1", "ls")
+
+    assert sandbox.commands.run_opts[0].timeout.total_seconds() == 30
+    assert sandbox.commands.run_opts[1].timeout is None
+
+
+@pytest.mark.parametrize("timeout_seconds", [0, -5, 1e-7, 0.0005])
+async def test_run_rejects_sub_millisecond_timeout(server, timeout_seconds) -> None:
+    fake, _, sandbox = server
+
+    with pytest.raises(ToolError, match="timeout_seconds"):
+        await fake.tools["command_run"]("sbx-1", "ls", timeout_seconds=timeout_seconds)
+    assert sandbox.commands.calls == []
