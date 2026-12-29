@@ -756,6 +756,117 @@ listen_host: 127.0.0.1
 	require.Equal(t, []string{`^api[0-9]{1,3}\.example\.com$`, `.*\.internal$`}, hosts)
 }
 
+func TestParseMitmproxyIgnoreHostsFallbackYAMLForms(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		want   []string
+	}{
+		{
+			name: "block scalar sequence item",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  - |-
+    ^bank\.example\.com$
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "bare dash with scalar on next line",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  -
+    '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "anchor before block sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: &hosts
+  - '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "tag before block sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: !!seq
+  - '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "multi-line flow sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  [
+    '^bank\.example\.com$'
+  ]
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hosts, err := parseMitmproxyIgnoreHosts(tc.config)
+			require.Error(t, err)
+			require.Equal(t, tc.want, hosts)
+		})
+	}
+}
+
+func TestParseMitmproxyIgnoreHostsFallbackFailsClosed(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name: "malformed flow sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: ['^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+		},
+		{
+			name: "non-string sequence item",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  - '^bank\.example\.com$'
+  - 42
+listen_host: 127.0.0.1
+`,
+		},
+		{
+			name: "non-list mapping value",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  bank: '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+		},
+		{
+			name: "non-string scalar value",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: 42
+listen_host: 127.0.0.1
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hosts, err := parseMitmproxyIgnoreHosts(tc.config)
+			require.Error(t, err)
+			require.Equal(t, []string{".*"}, hosts)
+		})
+	}
+}
+
 func TestCompiledIgnoreHostsMatchesCommentedEntry(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	require.NoError(t, os.WriteFile(path, []byte("ignore_hosts:\n  - '^api\\.example\\.com$'  # pinned\n"), 0o600))
@@ -858,7 +969,7 @@ listen_host: 127.0.0.1
 			}
 			require.Len(t, logger.warnings, 1)
 			require.Contains(t, logger.warnings[0], path)
-			require.Contains(t, logger.warnings[0], "line by line")
+			require.Contains(t, logger.warnings[0], "decoding ignore_hosts blocks separately")
 		})
 	}
 }
