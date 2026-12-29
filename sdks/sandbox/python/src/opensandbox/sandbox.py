@@ -32,12 +32,15 @@ from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
     InvalidArgumentException,
+    SandboxApiException,
     SandboxException,
     SandboxInternalException,
 )
 from opensandbox.internal.fork import (
     ignore_not_found,
+    is_snapshot_delete_conflict,
     snapshot_budget,
+    snapshot_delete_budget,
     snapshot_ready,
     validate_fork,
 )
@@ -97,7 +100,9 @@ async def _gather_fail_fast(*awaitables: Awaitable[_T]) -> list[_T]:
     """
     tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
     try:
-        return list(await asyncio.gather(*tasks))
+        # Cancel children only in the handler below. Otherwise gather can cancel
+        # them first and a second cancel can interrupt an in-flight rollback.
+        return list(await asyncio.gather(*(asyncio.shield(task) for task in tasks)))
     except BaseException:
         for task in tasks:
             if not task.done():
@@ -449,7 +454,12 @@ class Sandbox:
             return SandboxFork(snapshot_id, results, config)
         except BaseException:
             try:
-                await SandboxFork(snapshot_id, tuple(created), config).destroy()
+                if snapshot.status.state == "Ready":
+                    await SandboxFork(snapshot_id, tuple(created), config).destroy()
+                else:
+                    # Do not start another wait after snapshot readiness timed out.
+                    with ignore_not_found():
+                        await self._sandbox_service.delete_snapshot(snapshot_id)
             except Exception:
                 logger.warning(
                     "Failed to clean up fork of snapshot %s", snapshot_id, exc_info=True
@@ -1249,5 +1259,17 @@ class SandboxFork:
                 for branch in self.results:
                     if isinstance(branch, Sandbox):
                         cleanup.push_async_callback(remove, branch)
-            with ignore_not_found():
-                await manager.delete_snapshot(self.snapshot_id)
+            with snapshot_delete_budget(
+                self.snapshot_id, self._config.request_timeout
+            ) as budget:
+                while True:
+                    try:
+                        await budget.run(
+                            lambda: manager.delete_snapshot(self.snapshot_id)
+                        )
+                        return
+                    except SandboxApiException as error:
+                        if not is_snapshot_delete_conflict(error):
+                            raise
+                        budget.last_error = error
+                    await asyncio.sleep(min(budget.interval, budget.remaining()))

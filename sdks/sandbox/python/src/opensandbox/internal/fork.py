@@ -24,6 +24,7 @@ from opensandbox.exceptions import (
     SandboxApiException,
     SandboxException,
     SandboxReadyTimeoutException,
+    SandboxTimeoutException,
 )
 from opensandbox.internal.readiness import ReadinessBudget
 from opensandbox.models.sandboxes import SnapshotInfo
@@ -66,6 +67,15 @@ def snapshot_ready(snapshot: SnapshotInfo) -> bool:
     return True
 
 
+def is_snapshot_delete_conflict(error: SandboxApiException) -> bool:
+    # A restorable snapshot may still be publishing, and a terminated branch
+    # can retain its snapshot reference until finalization completes.
+    return error.status_code == 409 and error.error.code in {
+        "SNAPSHOT::INVALID_STATE",
+        "SNAPSHOT::DELETE_CONFLICT",
+    }
+
+
 @contextmanager
 def ignore_not_found() -> Iterator[None]:
     """A branch may have expired or been destroyed separately before batch cleanup."""
@@ -74,3 +84,18 @@ def ignore_not_found() -> Iterator[None]:
     except SandboxApiException as error:
         if error.status_code != 404:
             raise
+
+
+@contextmanager
+def snapshot_delete_budget(
+    snapshot_id: str, timeout: timedelta
+) -> Iterator[ReadinessBudget]:
+    """Share one request timeout across all attempts to delete the snapshot."""
+    budget = ReadinessBudget(timeout, timedelta(milliseconds=200))
+    try:
+        with ignore_not_found():
+            yield budget
+    except SandboxReadyTimeoutException as error:
+        raise SandboxTimeoutException(
+            f"Timed out deleting snapshot {snapshot_id}"
+        ) from (budget.last_error or error)

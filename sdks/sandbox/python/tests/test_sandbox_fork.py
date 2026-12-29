@@ -30,6 +30,7 @@ from opensandbox.exceptions import (
     SandboxApiException,
     SandboxException,
     SandboxReadyTimeoutException,
+    SandboxTimeoutException,
 )
 from opensandbox.models.sandboxes import NetworkPolicy
 
@@ -256,6 +257,97 @@ async def test_cancellation_rolls_back_finished_branches():
             await task
     assert started == 2
     assert deleted == [f"{_RESTORE}/branch-1", _SNAPSHOT]
+
+
+async def test_cancellation_waits_for_inflight_restore_rollback(monkeypatch):
+    checking_health = asyncio.Event()
+    deleted = []
+
+    async def pending_health_check(self):
+        checking_health.set()
+        await asyncio.Future()
+
+    async def handle(request):
+        if request.url.path == _CAPTURE:
+            return _snapshot()
+        if request.url.path == _RESTORE:
+            return _branch(1)
+        assert request.method == "DELETE"
+        if request.url.path == f"{_RESTORE}/branch-1":
+            # The queued restore finishes cancellation before this DELETE returns.
+            await asyncio.sleep(0.01)
+        deleted.append(request.url.path)
+        return httpx.Response(204)
+
+    async with _source(False, handle) as source:
+        monkeypatch.setattr(Sandbox, "_probe_health", pending_health_check)
+        task = asyncio.create_task(source.fork(2, max_concurrency=1, timeout=None))
+        await asyncio.wait_for(checking_health.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert deleted == [f"{_RESTORE}/branch-1", _SNAPSHOT]
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    "code", ["SNAPSHOT::DELETE_CONFLICT", "SNAPSHOT::INVALID_STATE"]
+)
+async def test_cleanup_retries_transient_snapshot_conflicts(sync, code):
+    deleted = []
+
+    def handle(request):
+        if request.url.path == _CAPTURE:
+            return _snapshot()
+        if request.url.path == _RESTORE:
+            return _branch(1)
+        assert request.method == "DELETE"
+        deleted.append(request.url.path)
+        if request.url.path == _SNAPSHOT and deleted.count(_SNAPSHOT) == 1:
+            return httpx.Response(409, json={"code": code, "message": "busy"})
+        return httpx.Response(204)
+
+    async with _source(sync, handle) as source:
+        if sync:
+            source.fork().destroy()
+        else:
+            forks = await source.fork()
+            await forks.destroy()
+    assert deleted == [f"{_RESTORE}/branch-1", _SNAPSHOT, _SNAPSHOT]
+
+
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("status", "code", "expected"),
+    [
+        (409, "SNAPSHOT::DELETE_CONFLICT", SandboxTimeoutException),
+        (409, "OTHER_CONFLICT", SandboxApiException),
+        (403, "FORBIDDEN", SandboxApiException),
+    ],
+)
+async def test_snapshot_cleanup_respects_deadline_and_error_code(
+    sync, status, code, expected
+):
+    calls = []
+
+    def handle(request):
+        calls.append((request.method, request.url.path))
+        return httpx.Response(status, json={"code": code, "message": "blocked"})
+
+    # The timeout is shorter than the retry interval, so no second DELETE fits.
+    config = ConnectionConfigSync if sync else ConnectionConfig
+    connection = config(
+        transport=httpx.MockTransport(handle),
+        request_timeout=timedelta(milliseconds=50),
+    )
+    with pytest.raises(expected, match="snapshot snap") as exc:
+        if sync:
+            SandboxForkSync("snap", (), connection).destroy()
+        else:
+            await SandboxFork("snap", (), connection).destroy()
+    assert calls == [("DELETE", _SNAPSHOT)]
+    error = exc.value.__cause__ if expected is SandboxTimeoutException else exc.value
+    assert error.error.code == code
 
 
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])

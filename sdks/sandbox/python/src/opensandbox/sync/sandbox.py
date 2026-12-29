@@ -31,12 +31,15 @@ from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
     InvalidArgumentException,
+    SandboxApiException,
     SandboxException,
     SandboxInternalException,
 )
 from opensandbox.internal.fork import (
     ignore_not_found,
+    is_snapshot_delete_conflict,
     snapshot_budget,
+    snapshot_delete_budget,
     snapshot_ready,
     validate_fork,
 )
@@ -431,7 +434,12 @@ class SandboxSync:
             return SandboxForkSync(snapshot_id, results, config)
         except BaseException:
             try:
-                SandboxForkSync(snapshot_id, tuple(created), config).destroy()
+                if snapshot.status.state == "Ready":
+                    SandboxForkSync(snapshot_id, tuple(created), config).destroy()
+                else:
+                    # Do not start another wait after snapshot readiness timed out.
+                    with ignore_not_found():
+                        self._sandbox_service.delete_snapshot(snapshot_id)
             except Exception:
                 logger.warning(
                     "Failed to clean up fork of snapshot %s", snapshot_id, exc_info=True
@@ -1206,5 +1214,17 @@ class SandboxForkSync:
                 for branch in self.results:
                     if isinstance(branch, SandboxSync):
                         cleanup.callback(remove, branch)
-            with ignore_not_found():
-                manager.delete_snapshot(self.snapshot_id)
+            with snapshot_delete_budget(
+                self.snapshot_id, self._config.request_timeout
+            ) as budget:
+                while True:
+                    try:
+                        budget.run_sync(
+                            lambda: manager.delete_snapshot(self.snapshot_id)
+                        )
+                        return
+                    except SandboxApiException as error:
+                        if not is_snapshot_delete_conflict(error):
+                            raise
+                        budget.last_error = error
+                    time.sleep(min(budget.interval, budget.remaining()))
