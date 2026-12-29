@@ -115,6 +115,7 @@ data:
 
 ## Verification and Runtime Caveats
 
+- On **GPU node pools**, `resourceLimits.gpu` alone does not attach an egress sidecar. Check for the `egress` container on an on-demand Pod created with `networkPolicy` and on a Pod from each pre-warmed `Pool` template that requires enforcement. In each sandbox, verify that an allowed endpoint such as your model registry is reachable and that a destination denied by your policy is blocked.
 - **Verify live nftables state**: Run `nft list table inet opensandbox` (sidecar) or `nft list table inet opensandbox-fast-sandbox` (Fastlet) to confirm the port-cap complement and deny sets, and monitor denied counters via [Telemetry](/guides/telemetry#egress-sidecar) and [Kernel Drop Telemetry](/guides/egress-drop-telemetry).
 - **Incompatible layers**: Egress `dns+nft` works with `runc` and Kata Containers, **not** gVisor (see [Compatibility Matrix](/guides/secure-container#compatibility-matrix)) and **not** transparent service-mesh sidecars (exclude sandbox Pods from Istio/Envoy injection).
 - **Revoking established connections**: On classic Pod sidecars, pass `?dropEstablished=true` when calling `PATCH` or `DELETE /sandboxes/{sandboxId}/networkpolicy` to sever existing keep-alive connections to newly denied destinations immediately.

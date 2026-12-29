@@ -1440,7 +1440,9 @@ spec:
 
         assert "resources" not in container
 
-    def test_create_workload_translates_gpu_to_nvidia_extended_resource(self, mock_k8s_client):
+    def test_create_workload_translates_gpu_to_nvidia_extended_resource(
+        self, mock_k8s_client: MagicMock
+    ) -> None:
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "sandbox-test", "uid": "uid"}
@@ -1459,7 +1461,9 @@ spec:
         )
 
         body = mock_k8s_client.create_custom_object.call_args.kwargs["body"]
-        resources = body["spec"]["template"]["spec"]["containers"][0]["resources"]
+        containers = body["spec"]["template"]["spec"]["containers"]
+        assert all(c["name"] != "egress" for c in containers)
+        resources = next(c for c in containers if c["name"] == "sandbox")["resources"]
 
         assert resources["limits"]["nvidia.com/gpu"] == "2"
         assert resources["requests"]["nvidia.com/gpu"] == "2"
@@ -2807,7 +2811,10 @@ class TestBatchSandboxProviderEgress:
         assert "drop" in main_container["securityContext"]["capabilities"]
         assert "NET_ADMIN" in main_container["securityContext"]["capabilities"]["drop"]
 
-    def test_egress_sidecar_contains_network_policy_in_env(self, mock_k8s_client):
+    @pytest.mark.parametrize("gpu_count", [None, "2"], ids=["cpu", "gpu"])
+    def test_egress_sidecar_contains_network_policy_in_env(
+        self, mock_k8s_client: MagicMock, gpu_count: str | None
+    ) -> None:
         provider = BatchSandboxProvider(mock_k8s_client)
         mock_k8s_client.create_custom_object.return_value = {
             "metadata": {"name": "test-id", "uid": "test-uid"}
@@ -2828,7 +2835,7 @@ class TestBatchSandboxProviderEgress:
             image_spec=ImageSpec(uri="python:3.11"),
             entrypoint=["/bin/bash"],
             env={},
-            resource_limits={},
+            resource_limits={"gpu": gpu_count} if gpu_count else {},
             labels={},
             expires_at=expires_at,
             execd_image="execd:latest",
@@ -2841,6 +2848,11 @@ class TestBatchSandboxProviderEgress:
 
         sidecar = next((c for c in containers if c["name"] == "egress"), None)
         assert sidecar is not None
+        if gpu_count is not None:
+            sandbox = next(c for c in containers if c["name"] == "sandbox")
+            for field in ("requests", "limits"):
+                assert sandbox["resources"][field]["nvidia.com/gpu"] == gpu_count
+                assert "nvidia.com/gpu" not in sidecar.get("resources", {}).get(field, {})
 
         env_vars = {e["name"]: e["value"] for e in sidecar.get("env", [])}
         assert "OPENSANDBOX_EGRESS_RULES" in env_vars
