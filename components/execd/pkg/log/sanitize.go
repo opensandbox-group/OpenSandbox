@@ -75,6 +75,19 @@ var sanitizePatterns = []struct {
 		`${1}=****`,
 	},
 
+	// The same names behind a prefix, e.g. OPENAI_API_KEY or MYSQL_ROOT_PASSWORD:
+	// '_' is a word character, so \b never matches in front of them. This runs
+	// after the exact names because \S+ can swallow a later assignment's name.
+	{
+		regexp.MustCompile(
+			`\b(\w*_(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?|` +
+				`AUTH_KEY|SECRET_KEY|SECRET_ID|ACCESS_KEY_ID|SECRET_ACCESS_KEY|` +
+				`ACCOUNT_KEY|SHARED_ACCESS_KEY|AZURE_STORAGE_KEY` +
+				`))\s*=\s*(?:"[^"]*"|'[^']*'|\S+)`,
+		),
+		`${1}=****`,
+	},
+
 	// Alibaba Cloud AccessKey ID: LTAI + 16~32 alphanumeric
 	{
 		regexp.MustCompile(`\bLTAI[a-zA-Z0-9]{16,32}\b`),
