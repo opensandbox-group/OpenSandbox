@@ -63,7 +63,8 @@ internal sealed class EndpointCache
         {
             EndpointAddress = endpoint.EndpointAddress,
             Headers = headers,
-            Origin = endpoint.Origin
+            Origin = endpoint.Origin,
+            EgressRouting = endpoint.EgressRouting
         };
     }
 
