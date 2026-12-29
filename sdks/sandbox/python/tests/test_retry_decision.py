@@ -21,7 +21,7 @@ from http import HTTPStatus
 
 import pytest
 
-from opensandbox.transport import JitterMode, RetryPolicy
+from opensandbox.transport import JitterMode, RetryCause, RetryPolicy
 from opensandbox.transport._decision import (
     Outcome,
     apply_retry_after_cap,
@@ -204,6 +204,37 @@ class TestDecisionNonReplayableBody:
         )
         post_send = Outcome(is_transport_error=True, is_pre_send=False)
         assert not should_retry("POST", post_send, 0, p, timedelta(0))
+
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"])
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            Outcome(is_transport_error=True, cause=RetryCause.READ_TIMEOUT),
+            Outcome(is_transport_error=True, cause=RetryCause.WRITE_TIMEOUT),
+            Outcome(is_transport_error=True, cause=RetryCause.UNEXPECTED_EOF),
+            Outcome(
+                is_transport_error=True,
+                is_opaque_transport=True,
+                cause=RetryCause.OPAQUE_TRANSPORT,
+            ),
+        ],
+    )
+    def test_post_send_and_opaque_transport_suppressed_for_non_replayable_body(
+        self, method: str, outcome: Outcome
+    ) -> None:
+        p = RetryPolicy()
+        assert not should_retry(
+            method, outcome, 0, p, timedelta(0), body_replayable=False
+        )
+        assert should_retry(
+            method, outcome, 0, p, timedelta(0), body_replayable=True
+        )
+
+    def test_idempotent_status_retry_suppressed_for_non_replayable_body(self) -> None:
+        p = RetryPolicy()
+        out = _status_outcome(503)
+        assert should_retry("PUT", out, 0, p, timedelta(0), body_replayable=True)
+        assert not should_retry("PUT", out, 0, p, timedelta(0), body_replayable=False)
 
 
 class TestBackoff:
