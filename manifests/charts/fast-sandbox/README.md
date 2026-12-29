@@ -106,6 +106,7 @@ The following table lists the configurable parameters of the chart and their def
 | controller.podLabels | object | `{}` | Extra labels merged into the controller pod template labels. |
 | controller.replicaCount | int | `1` | Controller replica count. Only 1 is supported because the all-in-one controller does not use leader election. |
 | controller.resources | object | `{"limits":{"cpu":"4","memory":"4Gi"},"requests":{"cpu":"2","memory":"2Gi"}}` | Resource requests and limits for the controller (1:2 overcommit ratio). |
+| controller.sandboxReconcileWorkers | int | `32` | Concurrent Sandbox reconciler workers (upstream "--sandbox-reconcile-workers" flag; per-key serialization is guaranteed by the workqueue). |
 | controller.sandboxtemplateBuilderImage | string | `""` | Image that executes SandboxTemplate golden-image builds (builder Pods are created by the controller; build it with manifests/release/build-fast-sandbox.sh). Empty uses the release-<appVersion> companion image tag. |
 | controller.sandboxtemplateBuilderPodSpec | string | `""` | Raw PodSpec fragment (YAML) merged into every SandboxTemplate build Pod by the controller: whitelisted scheduling fields only (tolerations appended; affinity and topologySpreadConstraints replaced). Rendered as the fast-sandbox-builder-pod-template ConfigMap; editing the live ConfigMap applies to the next build without a rollout. |
 | controller.terminationGracePeriodSeconds | int | `60` | Pod termination grace period in seconds for the controller pod. Null keeps the Kubernetes default; zero is honored. |

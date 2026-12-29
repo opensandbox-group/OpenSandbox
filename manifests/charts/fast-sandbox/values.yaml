@@ -159,6 +159,10 @@ controller:
   # "--kube-client-burst" flag). Must be set together with kubeClientQPS;
   # 0 keeps the client-go default (10).
   kubeClientBurst: 200
+  # -- Concurrent Sandbox reconciler workers (upstream
+  # "--sandbox-reconcile-workers" flag; per-key serialization is guaranteed
+  # by the workqueue).
+  sandboxReconcileWorkers: 32
 
 # Artifact store shared by the controller, the runtime-agent and golden-image
 # builds. Rendered into the fast-sandbox-artifact-store ConfigMap.
