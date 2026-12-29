@@ -1,3 +1,17 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Real SQLite races for the metadata contract; not Kubernetes/VM acceptance."""
 
 from concurrent.futures import ThreadPoolExecutor
@@ -179,4 +193,3 @@ def test_restore_reference_acquire_is_idempotent_and_distinct_refs_coexist(tmp_p
     assert [ref.sandbox_id for ref in two.active_restore_references] == ["sandbox-a", "sandbox-b"]
     assert repo.release_restore_reference(saved.id, "missing") is not None
     assert repo.get(saved.id).active_restore_references == two.active_restore_references
-
