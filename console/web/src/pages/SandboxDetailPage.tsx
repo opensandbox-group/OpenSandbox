@@ -19,6 +19,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { adminApi, sandboxApi } from '../api/client';
 import { SandboxArchiveLogPanel } from '../components/SandboxArchiveLogPanel';
 import { SandboxLogPanel } from '../components/SandboxLogPanel';
+import { SandboxMonitorPanel } from '../components/SandboxMonitorPanel';
 import type { Sandbox } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { statusLabel, useI18n } from '../i18n';
@@ -33,7 +34,8 @@ export function SandboxDetailPage() {
   const { t } = useI18n();
   const adminTenant = searchParams.get('tenant') ?? '';
   const isAdminProxy = user?.role === 'admin' && Boolean(adminTenant);
-  const defaultTab = searchParams.get('tab') === 'logs' ? 'logs' : 'overview';
+  const rawTab = searchParams.get('tab');
+  const defaultTab = rawTab === 'logs' ? 'logs' : rawTab === 'monitor' ? 'monitor' : 'overview';
   const [sandbox, setSandbox] = useState<Sandbox | null>(null);
   const [loading, setLoading] = useState(true);
   const [renewOpen, setRenewOpen] = useState(false);
@@ -300,6 +302,11 @@ export function SandboxDetailPage() {
                 />
               </Card>
             ),
+          },
+          {
+            key: 'monitor',
+            label: 'Monitor',
+            children: id ? <SandboxMonitorPanel sandboxId={id} tenant={logTenant} /> : null,
           },
         ]}
       />

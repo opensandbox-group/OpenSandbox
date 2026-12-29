@@ -257,6 +257,7 @@ export class SandboxesAdapter implements Sandboxes {
       ...(req.idlePolicy == null
         ? {}
         : { lifecycle: { idlePolicy: req.idlePolicy } }),
+      ...(req.secureAccess === undefined ? {} : { secureAccess: req.secureAccess }),
     } as unknown as ApiCreateSandboxRequest;
     const { data, error, response } = await this.client.POST("/sandboxes", {
       body,

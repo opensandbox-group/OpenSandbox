@@ -20,8 +20,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
-	"time"
 
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 )
 
@@ -45,12 +45,12 @@ type UpstreamProxyEndpoint struct {
 }
 
 const (
-	upstreamProxyV4Set  = "upstream_proxy_v4"
-	upstreamProxyV6Set  = "upstream_proxy_v6"
-	telemetryV4Set      = "telemetry_v4"
-	telemetryV6Set      = "telemetry_v6"
-	blockedWebhookV4Set = "blocked_webhook_v4"
-	blockedWebhookV6Set = "blocked_webhook_v6"
+	upstreamProxyV4Set  = constants.NftSetUpstreamProxyV4
+	upstreamProxyV6Set  = constants.NftSetUpstreamProxyV6
+	telemetryV4Set      = constants.NftSetTelemetryV4
+	telemetryV6Set      = constants.NftSetTelemetryV6
+	blockedWebhookV4Set = constants.NftSetBlockedWebhookV4
+	blockedWebhookV6Set = constants.NftSetBlockedWebhookV6
 )
 
 // buildUpstreamProxyStatic renders the scoped sets, literal-IP seed elements,
@@ -138,14 +138,12 @@ func (m *Manager) addScopedEndpointIPs(ctx context.Context, ep *UpstreamProxyEnd
 		} else {
 			continue
 		}
-		fmt.Fprintf(&script, "add element inet %s %s { %s }\n", tableName, set, addr)
-		fmt.Fprintf(&script, "delete element inet %s %s { %s }\n", tableName, set, addr)
-		fmt.Fprintf(&script, "add element inet %s %s { %s timeout %ds }\n", tableName, set, addr, int(ClampTTL(r.TTL)/time.Second))
+		WriteTimedElement(&script, tableName, set, addr, ClampTTL(r.TTL))
 	}
 	if script.Len() == 0 {
 		return nil
 	}
-	if _, err := m.run(ctx, script.String()); err != nil {
+	if _, err := m.dnsLeaseRunner()(ctx, script.String()); err != nil {
 		telemetry.RecordNftablesUpdateFailed(metricOp)
 		return err
 	}

@@ -28,6 +28,8 @@ import click
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import handle_errors, output_option, prepare_output
 
+_LINE_RANGE = click.IntRange(min=1, max=2**63 - 1)
+
 
 def _parse_permission_mode(mode: str) -> int:
     """Keep the octal digits as an integer for the SDK (0644 becomes 644)."""
@@ -61,6 +63,8 @@ def file_group(ctx: click.Context) -> None:
 @click.argument("sandbox_id")
 @click.argument("path")
 @click.option("--encoding", default="utf-8", help="File encoding.")
+@click.option("--offset", type=_LINE_RANGE, help="Starting line number (1-based).")
+@click.option("--limit", type=_LINE_RANGE, help="Maximum number of lines to read.")
 @output_option("raw", help_text="Output format: raw.")
 @click.pass_obj
 @handle_errors
@@ -69,13 +73,15 @@ def file_cat(
     sandbox_id: str,
     path: str,
     encoding: str,
+    offset: int | None,
+    limit: int | None,
     output_format: str | None,
 ) -> None:
     """Read a file from the sandbox."""
     prepare_output(obj, output_format, allowed=("raw",), fallback="raw")
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        content = sandbox.files.read_file(path, encoding=encoding)
+        content = sandbox.files.read_file(path, encoding=encoding, offset=offset, limit=limit)
         click.echo(content, nl=False)
     finally:
         sandbox.close()

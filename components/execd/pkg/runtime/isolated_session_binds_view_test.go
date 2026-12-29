@@ -880,3 +880,71 @@ func TestCreateIsolatedSession_ExtraWritableUpperRootConflictRejected(t *testing
 		_ = runner.DeleteIsolatedSession(id)
 	})
 }
+
+func TestNewMergedView_AccountOverridesMirroredOnlyWhenCovered(t *testing.T) {
+	if _, err := os.Stat(isolation.DefaultPasswdPath); err != nil {
+		t.Skip("host /etc/passwd unavailable")
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsLower := filepath.Join(base, "ws")
+	wsUpper := filepath.Join(base, "upper-ws")
+	etcUpper := filepath.Join(base, "upper-etc")
+	for _, dir := range []string{wsLower, wsUpper, etcUpper} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	uid, gid := uint32(198765), uint32(198766)
+	persist := true
+
+	t.Run("uncovered_workspace_still_rejects_etc_passwd", func(t *testing.T) {
+		s := newIsolatedSession("acct-uncovered", &IsolatedSessionOptions{
+			Profile:  string(isolation.ProfileBalanced),
+			Overlays: []IsolatedOverlayOptions{{Path: wsLower, Mode: "overlay", Persist: &persist}},
+			Uid:      &uid,
+			Gid:      &gid,
+			UidMode:  string(isolation.UidModeUserns),
+		}, newStubIsolator(), nil)
+		s.overlays[0].upperDir = wsUpper
+
+		view := newMergedView(s)
+		if _, err := view.ReadFile(isolation.DefaultPasswdPath); !errors.Is(err, isolation.ErrPathOutsideOverlays) {
+			t.Fatalf("ReadFile /etc/passwd = %v, want ErrPathOutsideOverlays", err)
+		}
+	})
+
+	t.Run("etc_overlay_exposes_readonly_synthesized_account_files", func(t *testing.T) {
+		s := newIsolatedSession("acct-covered", &IsolatedSessionOptions{
+			Profile: string(isolation.ProfileBalanced),
+			Overlays: []IsolatedOverlayOptions{
+				{Path: wsLower, Mode: "overlay", Persist: &persist},
+				{Path: "/etc", Mode: "overlay", Persist: &persist},
+			},
+			Uid:     &uid,
+			Gid:     &gid,
+			UidMode: string(isolation.UidModeUserns),
+		}, newStubIsolator(), nil)
+		s.overlays[0].upperDir = wsUpper
+		s.overlays[1].upperDir = etcUpper
+
+		view := newMergedView(s)
+		passwdBytes, err := view.ReadFile(isolation.DefaultPasswdPath)
+		if err != nil {
+			t.Fatalf("ReadFile /etc/passwd: %v", err)
+		}
+		if !strings.Contains(string(passwdBytes), ":198765:198766:") {
+			t.Fatalf("synthesized UID/GID entry missing from files view /etc/passwd:\n%s", string(passwdBytes))
+		}
+		if err := view.WriteFile(isolation.DefaultPasswdPath, []byte("tamper"), 0o644); err == nil || !strings.Contains(err.Error(), "read-only") {
+			t.Fatalf("WriteFile /etc/passwd = %v, want read-only rejection", err)
+		}
+		if _, err := os.Stat(filepath.Join(etcUpper, "passwd")); !os.IsNotExist(err) {
+			t.Fatalf("rejected write leaked into /etc upper: %v", err)
+		}
+	})
+}

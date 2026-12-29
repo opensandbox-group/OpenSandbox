@@ -85,8 +85,12 @@ func Run(ctx context.Context, spec Spec) error {
 		attempt++
 		curGen := atomic.AddUint64(&gen, 1)
 
-		// Pre-start hooks. Failure aborts the launch, counts toward burst.
-		if hookErr := runHooks(ctx, spec.PreStart, spec.PreStartTimeout, spec.Env, ew, EventPreStart); hookErr != nil {
+		hookErr := runHooks(ctx, spec.PreStart, spec.PreStartTimeout, spec.Env, ew, EventPreStart)
+		// Shutdown can interrupt a hook or race with its successful completion.
+		if ctx.Err() != nil {
+			return shutdown()
+		}
+		if hookErr != nil {
 			spec.Logger.Warnf("supervisor: pre-start hook failed: %v", hookErr)
 			lastFailure = hookErr.Error()
 			starts.record()

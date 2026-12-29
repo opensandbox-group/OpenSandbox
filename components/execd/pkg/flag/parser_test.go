@@ -79,6 +79,81 @@ func TestInitFlagsSanitizesNonPositiveJupyterIdlePollIntervalFromCLI(t *testing.
 	require.Equal(t, defaultPollInterval, JupyterIdlePollInterval)
 }
 
+func TestInitFlagsJupyterDurationEnv(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		env       string
+		value     string
+		args      []string
+		wantIdle  time.Duration
+		wantReply time.Duration
+		wantAck   time.Duration
+		wantPanic bool
+	}{
+		{
+			name:      "valid env overrides defaults",
+			env:       jupyterReplyFinalizeEnv,
+			value:     "3s",
+			wantIdle:  100 * time.Millisecond,
+			wantReply: 3 * time.Second,
+			wantAck:   5 * time.Second,
+		},
+		{
+			name:      "non-positive env keeps default",
+			env:       jupyterExecuteAckEnv,
+			value:     "0s",
+			wantIdle:  100 * time.Millisecond,
+			wantReply: 2 * time.Second,
+			wantAck:   5 * time.Second,
+		},
+		{
+			name:      "cli overrides valid env",
+			env:       jupyterIdlePollIntervalEnv,
+			value:     "250ms",
+			args:      []string{"--jupyter-idle-poll-interval=400ms"},
+			wantIdle:  400 * time.Millisecond,
+			wantReply: 2 * time.Second,
+			wantAck:   5 * time.Second,
+		},
+		{
+			name:      "non-positive cli falls back to default",
+			args:      []string{"--jupyter-reply-finalize-timeout=-1s", "--jupyter-execute-acknowledgment-timeout=0"},
+			wantIdle:  100 * time.Millisecond,
+			wantReply: 2 * time.Second,
+			wantAck:   5 * time.Second,
+		},
+		{
+			name:      "invalid env panics",
+			env:       jupyterIdlePollIntervalEnv,
+			value:     "not-a-duration",
+			wantPanic: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousArgs, previousCommandLine := os.Args, flag.CommandLine
+			t.Cleanup(func() {
+				os.Args, flag.CommandLine = previousArgs, previousCommandLine
+			})
+			flag.CommandLine = flag.NewFlagSet(previousArgs[0], flag.ContinueOnError)
+			os.Args = append([]string{previousArgs[0]}, tc.args...)
+			t.Setenv(jupyterIdlePollIntervalEnv, "")
+			t.Setenv(jupyterReplyFinalizeEnv, "")
+			t.Setenv(jupyterExecuteAckEnv, "")
+			if tc.env != "" {
+				t.Setenv(tc.env, tc.value)
+			}
+			if tc.wantPanic {
+				require.Panics(t, InitFlags)
+				return
+			}
+			InitFlags()
+			require.Equal(t, tc.wantIdle, JupyterIdlePollInterval)
+			require.Equal(t, tc.wantReply, JupyterReplyFinalizeTimeout)
+			require.Equal(t, tc.wantAck, JupyterExecuteAcknowledgmentTimeout)
+		})
+	}
+}
+
 func TestInitFlagsServerAccessTokenFromEnv(t *testing.T) {
 	previousArgs := os.Args
 	previousCommandLine := flag.CommandLine

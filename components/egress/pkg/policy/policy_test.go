@@ -183,28 +183,30 @@ func TestParsePolicy_TooManyPortsRejected(t *testing.T) {
 	require.NoError(t, err, "expected a rule with exactly maxPortsPerRule ports to be accepted")
 }
 
-func TestWithExtraAllowIPs(t *testing.T) {
+func TestWithResolverAllow(t *testing.T) {
 	p, err := ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`)
 	require.NoError(t, err)
-	allowV4, allowV6, _, _ := p.StaticIPSets()
-	require.Empty(t, allowV4, "domain-only policy should have no static allowV4 IPs")
-	require.Empty(t, allowV6, "domain-only policy should have no static allowV6 IPs")
 
-	ips := []netip.Addr{
-		netip.MustParseAddr("192.168.65.7"),
-		netip.MustParseAddr("2001:db8::1"),
-	}
-	merged := p.WithExtraAllowIPs(ips)
+	merged := p.WithResolverAllow([]netip.AddrPort{
+		netip.MustParseAddrPort("192.168.65.7:53"),
+		netip.MustParseAddrPort("[2001:db8::1]:5353"),
+		{},
+	})
 	require.NotSame(t, p, merged, "expected new policy instance")
-	allowV4, allowV6, _, _ = merged.StaticIPSets()
-	require.Len(t, allowV4, 1, "allowV4 length mismatch")
-	require.Equal(t, "192.168.65.7", allowV4[0])
-	require.Len(t, allowV6, 1, "allowV6 length mismatch")
-	require.Equal(t, "2001:db8::1", allowV6[0])
+	require.Len(t, p.Egress, 1, "the input policy must not change")
 
-	// nil/empty ips returns same policy
-	require.Same(t, p, p.WithExtraAllowIPs(nil), "WithExtraAllowIPs(nil) should return same policy")
-	require.Same(t, p, p.WithExtraAllowIPs([]netip.Addr{}), "WithExtraAllowIPs([]) should return same policy")
+	allowV4, allowV6, _, _ := merged.StaticIPSets()
+	require.Empty(t, allowV4, "a resolver must not be allowed on every port")
+	require.Empty(t, allowV6, "a resolver must not be allowed on every port")
+	deny, allow := merged.PortScopedRules()
+	require.Empty(t, deny)
+	require.Equal(t, []PortScopedRule{
+		{Action: ActionAllow, Target: "192.168.65.7", Ports: []int{53}, UDP: true},
+		{Action: ActionAllow, Target: "2001:db8::1", IsV6: true, Ports: []int{5353}, UDP: true},
+	}, allow)
+
+	require.Same(t, p, p.WithResolverAllow(nil), "WithResolverAllow(nil) should return same policy")
+	require.Same(t, p, p.WithResolverAllow([]netip.AddrPort{}), "WithResolverAllow([]) should return same policy")
 }
 
 func TestEvaluate_CompiledIndexMatchesLinear(t *testing.T) {

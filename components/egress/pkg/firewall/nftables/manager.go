@@ -54,6 +54,10 @@ const (
 	preInboundV6Set                  = "pre_inbound_v6"
 	preInboundTimeoutS               = 60
 	defaultConnectionRefreshInterval = 30 * time.Second
+	// leaseExtendMinDelta avoids issuing redundant kernel set refreshes for
+	// concurrent or back-to-back DNS lookups whose new deadline barely moves
+	// past an already-installed lease (nftTTLSlackSec provides a 60s buffer).
+	leaseExtendMinDelta = 10 * time.Second
 )
 
 type runner func(ctx context.Context, script string) ([]byte, error)
@@ -551,29 +555,59 @@ func (m *Manager) addResolvedIPsLocked(ctx context.Context, ips []ResolvedIP) er
 	return nil
 }
 
+func (m *Manager) dnsLeaseRunner() runner {
+	if m.runDNSLease != nil {
+		return m.runDNSLease
+	}
+	return m.run
+}
+
+// skipsKernelDynamicAllowLocked reports whether writing to dyn_allow_v4/v6 is a
+// no-op in the kernel. Under defaultAction=allow with no carried established
+// drops, fresh denies run before dyn_allow and the chain default policy is
+// accept; updating only the in-memory dynamicIPs ledger still preserves
+// keepOrdinaryWholeDNSLocked semantics if a later apply tightens the policy.
+func (m *Manager) skipsKernelDynamicAllowLocked() bool {
+	return m.domainPolicy != nil &&
+		m.domainPolicy.DefaultAction == policy.ActionAllow &&
+		m.lastDrops.Empty()
+}
+
 // addResolvedDeadlinesLocked consumes the caller's batch. The kernel lease
 // must not shorten an independently learned lease or a TCP reconnect grace.
 func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[netip.Addr]time.Time, now time.Time) error {
 	if len(deadlines) == 0 {
 		return nil
 	}
-	var b strings.Builder
-	for addr, expiry := range deadlines {
-		if previous := m.tracker.dynamicIPs[addr]; previous.After(expiry) {
-			expiry = previous
-			deadlines[addr] = expiry
+	if m.skipsKernelDynamicAllowLocked() {
+		for addr, expiry := range deadlines {
+			if previous := m.tracker.dynamicIPs[addr]; expiry.After(previous) {
+				m.tracker.dynamicIPs[addr] = expiry
+			}
 		}
+		return nil
+	}
+	var b strings.Builder
+	var updates map[netip.Addr]time.Time
+	for addr, expiry := range deadlines {
+		previous := m.tracker.dynamicIPs[addr]
+		if previous.After(now) && expiry.Sub(previous) < leaseExtendMinDelta {
+			continue
+		}
+		if updates == nil {
+			updates = make(map[netip.Addr]time.Time, len(deadlines))
+		}
+		updates[addr] = expiry
 		set := resolvedIPSet(addr)
 		// nft uses whole seconds; round up rather than shorten the deadline.
 		WriteTimedElement(&b, tableName, set, addr, expiry.Sub(now)+time.Second-time.Nanosecond)
 	}
-	script := b.String()
-	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(deadlines), script)
-	run := m.runDNSLease
-	if run == nil {
-		run = m.run
+	if len(updates) == 0 {
+		return nil
 	}
-	_, err := run(ctx, script)
+	script := b.String()
+	log.Debugf("nftables: adding %d resolved IP(s) to dynamic allow sets with script statement %s", len(updates), script)
+	_, err := m.dnsLeaseRunner()(ctx, script)
 	if err != nil {
 		// The policy allows these destinations but the kernel does not know it yet, so
 		// the chain's final rule drops them. Indistinguishable from a policy denial
@@ -581,7 +615,7 @@ func (m *Manager) addResolvedDeadlinesLocked(ctx context.Context, deadlines map[
 		telemetry.RecordNftablesUpdateFailed(telemetry.NftOpDynamicAdd)
 		return err
 	}
-	for addr, expiry := range deadlines {
+	for addr, expiry := range updates {
 		m.tracker.dynamicIPs[addr] = expiry
 	}
 	telemetry.RecordNftablesUpdate()
@@ -906,6 +940,10 @@ func writeEstablishedPortRule(b *strings.Builder, pd EstablishedPortDrop, verb s
 		}
 		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n",
 			tableName, chainName, daddr, addr, portsClause, clause)
+		if pd.UDP {
+			fmt.Fprintf(b, "add rule inet %s %s %s %s udp dport { %s } %s\n",
+				tableName, chainName, daddr, addr, portsClause, clause)
+		}
 	case pd.Prefix.IsValid():
 		pfx := pd.Prefix.Masked()
 		daddr := "ip daddr"
@@ -930,7 +968,8 @@ func writeElements(b *strings.Builder, setName string, elems []string) {
 // writePortScopedRules emits one "add rule" line per rule, preserving
 // declaration order. A rule with no Target applies to all destinations
 // (bare "tcp dport { ... }" covers both address families); the dport set
-// mixes ports and lo-hi intervals. TCP only.
+// mixes ports and lo-hi intervals. TCP only, except that a rule for a DNS
+// resolver endpoint (UDP set) also covers UDP.
 func writePortScopedRules(b *strings.Builder, chain string, rules []policy.PortScopedRule, verb string) {
 	for _, r := range rules {
 		members := make([]string, 0, len(r.Ports)+len(r.Ranges))
@@ -950,6 +989,9 @@ func writePortScopedRules(b *strings.Builder, chain string, rules []policy.PortS
 			daddr = "ip6 daddr"
 		}
 		fmt.Fprintf(b, "add rule inet %s %s %s %s tcp dport { %s } %s\n", tableName, chain, daddr, r.Target, portsClause, verb)
+		if r.UDP {
+			fmt.Fprintf(b, "add rule inet %s %s %s %s udp dport { %s } %s\n", tableName, chain, daddr, r.Target, portsClause, verb)
+		}
 	}
 }
 

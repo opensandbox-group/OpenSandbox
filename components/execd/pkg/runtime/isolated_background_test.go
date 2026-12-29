@@ -29,6 +29,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func waitForBackgroundRun(
@@ -1060,4 +1061,45 @@ func TestCapIsolatedRunLog_RefusesSymlinkTarget(t *testing.T) {
 	if st.Size() != 32<<20 {
 		t.Errorf("symlink target truncated to %d bytes, want untouched %d", st.Size(), 32<<20)
 	}
+}
+
+func TestOpenIsolatedControlFile_RefusesFIFO(t *testing.T) {
+	for name, flag := range map[string]int{"read": os.O_RDONLY, "write": os.O_WRONLY} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			fifo := filepath.Join(dir, "run.log")
+			require.NoError(t, unix.Mkfifo(fifo, 0o644))
+			root, err := os.OpenRoot(dir)
+			require.NoError(t, err)
+			defer root.Close()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := openIsolatedControlFile(root, "run.log", flag)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("open blocked on the FIFO")
+			}
+		})
+	}
+}
+
+func TestBackgroundRunCompletesAfterFIFOAtExitCodePath(t *testing.T) {
+	runner := newTestRunner(t)
+	id := newBackgroundTestSession(t, runner, "rw")
+	defer runner.DeleteIsolatedSession(id)
+
+	// $0 is the run's script, next to its exit-code file. The sleep spans at
+	// least one poll of the watcher.
+	runID, _, err := runner.RunInIsolatedSessionBackground(
+		id, `mkfifo "${0%.sh}.code" && sleep 1 && rm "${0%.sh}.code"; exit 3`, nil)
+	require.NoError(t, err)
+
+	snapshot := waitForBackgroundRun(t, runner, id, runID)
+	require.NotNil(t, snapshot.ExitCode)
+	require.Equal(t, 3, *snapshot.ExitCode)
 }
