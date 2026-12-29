@@ -148,6 +148,17 @@ class StateRootSetupTest(unittest.TestCase):
             result.stdout,
             r"ExecStart=\S*losetup --direct-io=on --find --show " + re.escape(str(self.backing)),
         )
+        # The loop service must wait for the filesystem holding the backing
+        # file (e.g. a separate /var) and still finish before local-fs.target
+        # and the StateRoot mount that requires it.
+        self.assertRegex(result.stdout, r"(?m)^After=local-fs-pre\.target$")
+        self.assertRegex(
+            result.stdout,
+            r"(?m)^RequiresMountsFor=" + re.escape(str(self.backing)) + r"$",
+        )
+        self.assertRegex(result.stdout, r"(?m)^Before=local-fs\.target$")
+        self.assertRegex(result.stdout, r"(?m)^WantedBy=local-fs\.target$")
+        self.assertNotIn("Before=local-fs-pre.target", result.stdout)
         names = [op[0] for op in self.operations()]
         self.assertLess(names.index("fallocate"), names.index("mkfs.xfs"))
         self.assertLess(names.index("mkfs.xfs"), names.index("losetup"))

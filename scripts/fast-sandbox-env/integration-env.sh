@@ -1149,8 +1149,8 @@ stateroot_xfs_up() {
 			# still uses the buffered loop worker; remount it with direct I/O.
 			if [[ -f "$XFS_LOOP_FILE" ]]; then
 				log "StateRoot loop mount uses buffered I/O; remounting with direct I/O"
-				sudo_ umount "$XFS_MOUNT_POINT" || die "unmount $XFS_MOUNT_POINT failed"
 				stateroot_xfs_detach_loop
+				sudo_ umount "$XFS_MOUNT_POINT" || die "unmount $XFS_MOUNT_POINT failed"
 				stateroot_xfs_mount_loop "$XFS_LOOP_FILE"
 				pass "XFS StateRoot ready (reflink CoW rootfs, scrubbed, direct I/O)"
 				return 0
@@ -1160,8 +1160,8 @@ stateroot_xfs_up() {
 		else
 			log "StateRoot below ${XFS_MIN_FREE_GIB}GiB free after scrub; recreating the XFS image"
 		fi
-		sudo_ umount "$XFS_MOUNT_POINT" || die "unmount $XFS_MOUNT_POINT failed"
 		stateroot_xfs_detach_loop
+		sudo_ umount "$XFS_MOUNT_POINT" || die "unmount $XFS_MOUNT_POINT failed"
 		rm -f "$XFS_LOOP_FILE"
 	fi
 	ensure_xfsprogs
@@ -1241,23 +1241,34 @@ stateroot_xfs_is_loop_mount() {
 
 # Detach every loop device backed by $XFS_LOOP_FILE. Devices attached with
 # explicit losetup (see stateroot_xfs_up) are not autoclear, so umount leaves
-# them behind; detach them before deleting the backing file.
+# them behind; detach them before deleting the backing file. Call this while
+# the mount is still up: losetup --detach on a busy device marks it autoclear
+# and the kernel releases it on umount, and a loop whose backing file was
+# unlinked while mounted is only reachable through the mount source because
+# losetup -j matches existing paths only.
 stateroot_xfs_detach_loop() {
 	local dev
 	command -v losetup >/dev/null 2>&1 || return 0
 	while read -r dev; do
 		[[ -n "$dev" ]] || continue
 		sudo_ losetup --detach "$dev" 2>/dev/null || true
-	done < <(sudo_ losetup -j "$XFS_LOOP_FILE" -n -O NAME 2>/dev/null || true)
+	done < <(
+		{
+			sudo_ losetup -j "$XFS_LOOP_FILE" -n -O NAME 2>/dev/null || true
+			if stateroot_xfs_is_loop_mount; then
+				findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true
+			fi
+		} | sort -u
+	)
 }
 
 stateroot_xfs_down() {
 	[[ "$XFS_STATEROOT" == 1 ]] || return 0
+	stateroot_xfs_detach_loop
 	if stateroot_xfs_is_loop_mount; then
 		log "unmounting XFS StateRoot $XFS_MOUNT_POINT"
 		sudo_ umount "$XFS_MOUNT_POINT"
 	fi
-	stateroot_xfs_detach_loop
 	rm -f "$XFS_LOOP_FILE"
 }
 

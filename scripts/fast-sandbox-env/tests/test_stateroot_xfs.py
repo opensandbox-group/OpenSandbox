@@ -269,8 +269,13 @@ umount() {
             definitions=stubs,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(f"umount {self.mount_point}", self.calls.read_text())
-        self.assertIn("losetup --detach /dev/loop0", self.calls.read_text())
+        calls = self.calls.read_text()
+        self.assertIn(f"umount {self.mount_point}", calls)
+        self.assertIn("losetup --detach /dev/loop0", calls)
+        self.assertLess(
+            calls.index("losetup --detach /dev/loop0"),
+            calls.index(f"umount {self.mount_point}"),
+        )
         self.assertFalse(self.loop_file.exists())
 
     def test_stateroot_xfs_down_unmounts_unlinked_deleted_loop_backing_file(self):
@@ -299,7 +304,14 @@ umount() {
             definitions=stubs,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn(f"umount {self.mount_point}", self.calls.read_text())
+        calls = self.calls.read_text()
+        self.assertIn(f"umount {self.mount_point}", calls)
+        # losetup -j cannot match the unlinked path, so the mount source is used.
+        self.assertIn("losetup --detach /dev/loop3", calls)
+        self.assertLess(
+            calls.index("losetup --detach /dev/loop3"),
+            calls.index(f"umount {self.mount_point}"),
+        )
 
     def test_stateroot_xfs_down_skips_unrelated_host_xfs_mount(self):
         stubs = r'''

@@ -116,7 +116,9 @@ cat <<EOF
 [Unit]
 Description=Attach fast-sandbox XFS state root loop device with direct I/O
 DefaultDependencies=no
-Before=local-fs-pre.target
+After=local-fs-pre.target
+RequiresMountsFor=$backing
+Before=local-fs.target
 
 [Service]
 Type=oneshot
@@ -124,7 +126,7 @@ RemainAfterExit=yes
 ExecStart=$losetup_bin --direct-io=on --find --show $backing
 
 [Install]
-WantedBy=local-fs-pre.target
+WantedBy=local-fs.target
 EOF
 echo 'Enable it, then add this entry to /etc/fstab (mount reuses the attached loop device):'
 echo '  systemctl daemon-reload && systemctl enable fast-sandbox-state-root-loop.service'
