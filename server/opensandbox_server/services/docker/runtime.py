@@ -19,7 +19,7 @@ import logging
 import posixpath
 import tarfile
 import time
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, suppress
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
@@ -37,6 +37,8 @@ OPENSANDBOX_DIR = "/opt/opensandbox"
 # even when the server runs on Windows.
 EXECED_INSTALL_PATH = posixpath.join(OPENSANDBOX_DIR, "execd")
 BOOTSTRAP_PATH = posixpath.join(OPENSANDBOX_DIR, "bootstrap.sh")
+# Default EXECD_ENVS file, see bootstrap.sh.
+ENV_FILE_PATH = posixpath.join(OPENSANDBOX_DIR, ".env")
 SESSION_GATE_SOURCE_PATH = "/usr/local/libexec/opensandbox-session-gate"
 SESSION_GATE_INSTALL_PATH = posixpath.join(OPENSANDBOX_DIR, "opensandbox-session-gate")
 LAUNCHER_SOURCE_PATH = "/usr/local/libexec/opensandbox-launcher"
@@ -400,6 +402,35 @@ class DockerRuntimeMixin:
                 },
             ) from exc
 
+    def _create_env_file_for_non_root_user(self, container, sandbox_id: str) -> None:
+        """Create the default EXECD_ENVS file for images that run as a non-root user.
+
+        OPENSANDBOX_DIR must stay writable by root only, so bootstrap.sh cannot create the
+        file for them. Access is granted by mode, not owner, because the image user may be
+        a name. Best-effort, as in bootstrap.sh: only persisted variables depend on it.
+        """
+        user = (container.attrs.get("Config") or {}).get("User") or ""
+        if user.split(":", 1)[0] in ("", "0", "root"):
+            return
+
+        tar_stream = io.BytesIO()
+        with tarfile.open(fileobj=tar_stream, mode="w") as tar:
+            file_info = tarfile.TarInfo(name=posixpath.basename(ENV_FILE_PATH))
+            file_info.mode = 0o666
+            file_info.mtime = int(time.time())
+            tar.addfile(file_info)
+        try:
+            with suppress(DockerNotFound):
+                container.get_archive(ENV_FILE_PATH)
+                return  # Keep the variables that a snapshot already contains.
+            with self._docker_operation("create env file in sandbox", sandbox_id):
+                container.put_archive(path=OPENSANDBOX_DIR, data=tar_stream.getvalue())
+        except DockerException as exc:
+            logger.warning(
+                f"Failed to create {ENV_FILE_PATH} in sandbox {sandbox_id}: {exc} "
+                "(persisting environment variables will be unavailable)"
+            )
+
     def _prepare_sandbox_runtime(
         self,
         container,
@@ -411,3 +442,4 @@ class DockerRuntimeMixin:
         self._copy_bwrap_to_container(container, sandbox_id, platform)
         self._copy_session_gate_to_container(container, sandbox_id, platform)
         self._copy_launcher_to_container(container, sandbox_id, platform)
+        self._create_env_file_for_non_root_user(container, sandbox_id)

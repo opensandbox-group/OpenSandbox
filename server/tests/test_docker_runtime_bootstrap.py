@@ -17,7 +17,7 @@ import pathlib
 import tarfile
 from unittest.mock import MagicMock, patch
 
-from docker.errors import DockerException
+from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException
 import pytest
 
@@ -169,3 +169,53 @@ def test_prepare_sandbox_runtime_distributes_session_gate(mock_docker):
         service._prepare_sandbox_runtime(mock_container, "test-sandbox")
 
     copy_gate.assert_called_once_with(mock_container, "test-sandbox", None)
+
+
+@pytest.mark.parametrize(
+    ("image_user", "file_exists", "expect_created"),
+    [
+        ("", False, False),
+        ("root", False, False),
+        ("0:0", False, False),
+        ("app", False, True),
+        ("1000:0", False, True),
+        ("app", True, False),
+    ],
+)
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_prepare_sandbox_runtime_creates_missing_env_file_for_non_root_images(
+    mock_docker, image_user, file_exists, expect_created
+):
+    mock_docker.from_env.return_value = MagicMock()
+    service = DockerSandboxService(config=_app_config())
+    mock_container = MagicMock(attrs={"Config": {"User": image_user}})
+    if not file_exists:
+        mock_container.get_archive.side_effect = DockerNotFound("no such file")
+
+    with patch.object(service, "_docker_operation"), patch.object(
+        service, "_copy_execd_to_container"
+    ), patch.object(service, "_install_bootstrap_script"):
+        service._prepare_sandbox_runtime(mock_container, "test-sandbox")
+
+    created = [
+        (call.kwargs["path"], member.name, member.mode)
+        for call in mock_container.put_archive.call_args_list
+        for member in tarfile.open(fileobj=io.BytesIO(call.kwargs["data"])).getmembers()
+    ]
+    assert created == ([(OPENSANDBOX_DIR, ".env", 0o666)] if expect_created else [])
+
+
+@patch("opensandbox_server.services.docker.docker_service.docker")
+def test_prepare_sandbox_runtime_tolerates_env_file_failure(mock_docker):
+    mock_docker.from_env.return_value = MagicMock()
+    service = DockerSandboxService(config=_app_config())
+    mock_container = MagicMock(attrs={"Config": {"User": "app"}})
+    mock_container.get_archive.side_effect = DockerNotFound("no such file")
+    mock_container.put_archive.side_effect = DockerException("copy failed")
+
+    with patch.object(service, "_copy_execd_to_container"), patch.object(
+        service, "_install_bootstrap_script"
+    ):
+        service._prepare_sandbox_runtime(mock_container, "test-sandbox")
+
+    mock_container.put_archive.assert_called_once()
