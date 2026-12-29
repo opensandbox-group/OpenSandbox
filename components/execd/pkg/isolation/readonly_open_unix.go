@@ -17,14 +17,19 @@
 package isolation
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
 
-// readOnlyNonBlockingFlags keeps a FIFO swapped into a path after a caller's
-// check from blocking open. It has no effect on regular files.
-const readOnlyNonBlockingFlags = syscall.O_NONBLOCK
+// nonBlockingOpenFlag keeps a FIFO swapped into a path after a caller's check
+// from blocking open. It has no effect on regular files.
+const nonBlockingOpenFlag = syscall.O_NONBLOCK
+
+func isNonRegularOpenError(err error) bool {
+	return errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EISDIR)
+}
 
 func openReadOnlyFile(name string) (*os.File, error) {
-	return os.OpenFile(name, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
+	return os.OpenFile(name, os.O_RDONLY|nonBlockingOpenFlag, 0)
 }
