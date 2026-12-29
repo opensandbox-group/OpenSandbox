@@ -96,6 +96,22 @@ def _sanitize_auth(auth: Optional[dict]) -> Optional[dict]:
     return metadata
 
 
+def _sanitize_match(match: Any) -> Any:
+    """Drop write-only request-header selector values from public metadata."""
+    if not isinstance(match, dict):
+        return match
+    sanitized = dict(match)
+    selectors = match.get("requestHeaders")
+    if isinstance(selectors, list):
+        sanitized["requestHeaders"] = [
+            {key: value for key, value in item.items() if key != "value"}
+            if isinstance(item, dict)
+            else item
+            for item in selectors
+        ]
+    return sanitized
+
+
 def sanitize_full_revision(full: dict) -> dict:
     """Strip credential values from an internal relay revision.
 
@@ -121,7 +137,7 @@ def sanitize_full_revision(full: dict) -> dict:
             {
                 "name": record.get("name"),
                 "revision": revision,
-                "match": record.get("match"),
+                "match": _sanitize_match(record.get("match")),
                 "auth": _sanitize_auth(record.get("auth")),
             }
         )
@@ -143,6 +159,12 @@ def _normalize_ack(body: bytes) -> dict:
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Credential Vault ack was not valid JSON.",
         ) from exc
+    if isinstance(payload, dict):
+        bindings = payload.get("bindings")
+        if isinstance(bindings, list):
+            for binding in bindings:
+                if isinstance(binding, dict):
+                    binding["match"] = _sanitize_match(binding.get("match"))
     return CredentialVaultState.model_validate(payload).model_dump(
         by_alias=True, exclude_none=True
     )

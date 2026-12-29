@@ -92,7 +92,7 @@ func probeLazyVaultDiskState(vp *vaultPersistence, subj subject.Subject) lazyVau
 		return out
 	}
 	vf, _, decodeErr := credentialvault.DecodeVaultFile(snapshot.Data())
-	if decodeErr == nil && vf.Version == credentialvault.VaultFileVersion {
+	if decodeErr == nil && (vf.Version == credentialvault.VaultFileVersion || vf.Version == credentialvault.VaultFileVersion3) {
 		return out
 	}
 	out.vaultStateUnknown = true
