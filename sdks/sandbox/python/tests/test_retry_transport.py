@@ -17,8 +17,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import random
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import timedelta
 from http import HTTPStatus
 
@@ -28,6 +30,7 @@ import pytest
 from opensandbox.transport import (
     JitterMode,
     RetryAsyncTransport,
+    RetryCause,
     RetryEvent,
     RetryPolicy,
     RetrySyncTransport,
@@ -827,3 +830,307 @@ async def test_maximum_backoff_is_limited_by_overall_deadline(
                 client.get("https://sandbox.test/ping")
     assert calls == 2
     assert sleeps == pytest.approx([0.001, 0.999])
+
+
+class _StatefulAsyncStream(httpx.AsyncByteStream):
+    """Non-replayable stream that yields remaining chunks instead of raising StreamConsumed."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._iter = iter(chunks)
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._iter:
+            yield chunk
+
+
+class _StatefulSyncStream(httpx.SyncByteStream):
+    """Non-replayable stream that yields remaining chunks instead of raising StreamConsumed."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._iter = iter(chunks)
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._iter
+
+
+class _ConsumingAsyncTransport(httpx.AsyncBaseTransport):
+    """Async transport that consumes request streams like a real wire client."""
+
+    def __init__(
+        self,
+        steps: list[tuple[str, httpx.Response | BaseException]],
+    ) -> None:
+        # Each step is (mode, result) where mode is:
+        # - "pre_send": raise without reading request.stream
+        # - "partial": read first chunk then raise
+        # - "consume": drain request.stream then return/raise
+        self._steps = list(steps)
+        self.calls = 0
+        self.received_bodies: list[bytes] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        if not self._steps:
+            raise AssertionError(f"unexpected extra call #{self.calls}")
+        mode, result = self._steps.pop(0)
+        if mode == "pre_send":
+            assert isinstance(result, BaseException)
+            raise result
+        chunks: list[bytes] = []
+        async for chunk in request.stream:
+            chunks.append(chunk)
+            if mode == "partial":
+                break
+        self.received_bodies.append(b"".join(chunks))
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+class _ConsumingSyncTransport(httpx.BaseTransport):
+    """Sync transport that consumes request streams like a real wire client."""
+
+    def __init__(
+        self,
+        steps: list[tuple[str, httpx.Response | BaseException]],
+    ) -> None:
+        self._steps = list(steps)
+        self.calls = 0
+        self.received_bodies: list[bytes] = []
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.calls += 1
+        if not self._steps:
+            raise AssertionError(f"unexpected extra call #{self.calls}")
+        mode, result = self._steps.pop(0)
+        if mode == "pre_send":
+            assert isinstance(result, BaseException)
+            raise result
+        chunks: list[bytes] = []
+        for chunk in request.stream:
+            chunks.append(chunk)
+            if mode == "partial":
+                break
+        self.received_bodies.append(b"".join(chunks))
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+_POST_SEND_TRANSPORT_ERRORS = [
+    pytest.param(httpx.ReadTimeout("read timed out"), id="read_timeout"),
+    pytest.param(httpx.WriteTimeout("write timed out"), id="write_timeout"),
+    pytest.param(httpx.RemoteProtocolError("unexpected eof"), id="remote_protocol_error"),
+    pytest.param(httpx.ReadError("connection reset"), id="read_error"),
+]
+
+
+class TestNonReplayableBodyTransportErrors:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", _POST_SEND_TRANSPORT_ERRORS)
+    async def test_async_streamed_put_preserves_post_send_transport_error(
+        self, error: httpx.TransportError
+    ) -> None:
+        async def _body() -> AsyncIterator[bytes]:
+            yield b"chunk-1-"
+            yield b"chunk-2"
+
+        events: list[RetryEvent] = []
+        inner = _ConsumingAsyncTransport(
+            [("consume", error), ("consume", httpx.Response(200))]
+        )
+        rt = RetryAsyncTransport(inner, _fast_policy(on_retry=events.append))
+        async with httpx.AsyncClient(transport=rt, base_url="http://x") as client:
+            with pytest.raises(type(error)) as exc_info:
+                await client.put("/upload", content=_body())
+        assert exc_info.value is error
+        assert inner.calls == 1
+        assert inner.received_bodies == [b"chunk-1-chunk-2"]
+        assert events == []
+
+    @pytest.mark.parametrize("error", _POST_SEND_TRANSPORT_ERRORS)
+    def test_sync_streamed_put_preserves_post_send_transport_error(
+        self, error: httpx.TransportError
+    ) -> None:
+        def _body() -> Iterator[bytes]:
+            yield b"chunk-1-"
+            yield b"chunk-2"
+
+        events: list[RetryEvent] = []
+        inner = _ConsumingSyncTransport(
+            [("consume", error), ("consume", httpx.Response(200))]
+        )
+        rt = RetrySyncTransport(inner, _fast_policy(on_retry=events.append))
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            with pytest.raises(type(error)) as exc_info:
+                client.put("/upload", content=_body())
+        assert exc_info.value is error
+        assert inner.calls == 1
+        assert inner.received_bodies == [b"chunk-1-chunk-2"]
+        assert events == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", _POST_SEND_TRANSPORT_ERRORS)
+    async def test_async_replayable_bytes_put_still_retries_post_send_error(
+        self, error: httpx.TransportError
+    ) -> None:
+        inner = _ConsumingAsyncTransport(
+            [("consume", error), ("consume", httpx.Response(200, text="ok"))]
+        )
+        rt = RetryAsyncTransport(inner, _fast_policy())
+        async with httpx.AsyncClient(transport=rt, base_url="http://x") as client:
+            resp = await client.put("/upload", content=b"full-payload")
+        assert resp.status_code == 200
+        assert inner.calls == 2
+        assert inner.received_bodies == [b"full-payload", b"full-payload"]
+
+    @pytest.mark.parametrize("error", _POST_SEND_TRANSPORT_ERRORS)
+    def test_sync_replayable_bytes_put_still_retries_post_send_error(
+        self, error: httpx.TransportError
+    ) -> None:
+        inner = _ConsumingSyncTransport(
+            [("consume", error), ("consume", httpx.Response(200, text="ok"))]
+        )
+        rt = RetrySyncTransport(inner, _fast_policy())
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            resp = client.put("/upload", content=b"full-payload")
+        assert resp.status_code == 200
+        assert inner.calls == 2
+        assert inner.received_bodies == [b"full-payload", b"full-payload"]
+
+    @pytest.mark.asyncio
+    async def test_async_multipart_put_not_retried_after_read_timeout(self) -> None:
+        error = httpx.ReadTimeout("read timed out")
+        inner = _ConsumingAsyncTransport(
+            [("consume", error), ("consume", httpx.Response(200))]
+        )
+        rt = RetryAsyncTransport(inner, _fast_policy())
+        async with httpx.AsyncClient(transport=rt, base_url="http://x") as client:
+            with pytest.raises(httpx.ReadTimeout) as exc_info:
+                await client.put("/upload", files={"f": ("n.txt", b"data")})
+        assert exc_info.value is error
+        assert inner.calls == 1
+        assert len(inner.received_bodies) == 1
+        assert b"data" in inner.received_bodies[0]
+
+    def test_sync_file_like_put_not_retried_after_write_timeout(self) -> None:
+        error = httpx.WriteTimeout("write timed out")
+        inner = _ConsumingSyncTransport(
+            [("consume", error), ("consume", httpx.Response(200))]
+        )
+        rt = RetrySyncTransport(inner, _fast_policy())
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            with pytest.raises(httpx.WriteTimeout) as exc_info:
+                client.put("/upload", content=io.BytesIO(b"file-content"))
+        assert exc_info.value is error
+        assert inner.calls == 1
+        assert inner.received_bodies == [b"file-content"]
+
+    @pytest.mark.asyncio
+    async def test_async_partially_consumed_stream_does_not_upload_truncated_retry(
+        self,
+    ) -> None:
+        error = httpx.WriteTimeout("write timed out mid-stream")
+        inner = _ConsumingAsyncTransport(
+            [("partial", error), ("consume", httpx.Response(200))]
+        )
+        rt = RetryAsyncTransport(inner, _fast_policy())
+        stream = _StatefulAsyncStream([b"part-1-", b"part-2"])
+        async with httpx.AsyncClient(transport=rt, base_url="http://x") as client:
+            with pytest.raises(httpx.WriteTimeout) as exc_info:
+                await client.put("/upload", content=stream)
+        assert exc_info.value is error
+        assert inner.calls == 1
+        assert inner.received_bodies == [b"part-1-"]
+
+    def test_sync_partially_consumed_stream_does_not_upload_truncated_retry(
+        self,
+    ) -> None:
+        error = httpx.WriteTimeout("write timed out mid-stream")
+        inner = _ConsumingSyncTransport(
+            [("partial", error), ("consume", httpx.Response(200))]
+        )
+        rt = RetrySyncTransport(inner, _fast_policy())
+        stream = _StatefulSyncStream([b"part-1-", b"part-2"])
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            with pytest.raises(httpx.WriteTimeout) as exc_info:
+                client.put("/upload", content=stream)
+        assert exc_info.value is error
+        assert inner.calls == 1
+        assert inner.received_bodies == [b"part-1-"]
+
+    @pytest.mark.asyncio
+    async def test_async_per_attempt_timeout_does_not_replay_streamed_put(self) -> None:
+        class _HangingUploadTransport(httpx.AsyncBaseTransport):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def handle_async_request(
+                self, request: httpx.Request
+            ) -> httpx.Response:
+                self.calls += 1
+                async for _ in request.stream:
+                    await asyncio.sleep(60)
+                raise AssertionError("unreachable")
+
+        async def _body() -> AsyncIterator[bytes]:
+            yield b"first-chunk"
+            yield b"second-chunk"
+
+        inner = _HangingUploadTransport()
+        policy = RetryPolicy(
+            max_retries=2,
+            initial_backoff=timedelta(0),
+            max_backoff=timedelta(0),
+            per_attempt_timeout=timedelta(milliseconds=30),
+        )
+        rt = RetryAsyncTransport(inner, policy)
+        async with httpx.AsyncClient(
+            transport=rt, base_url="http://x", timeout=30.0
+        ) as client:
+            with pytest.raises(httpx.ReadTimeout):
+                await client.put("/upload", content=_body())
+        assert inner.calls == 1
+
+    @pytest.mark.asyncio
+    async def test_async_pre_send_retry_then_post_send_error_stops_without_stream_consumed(
+        self,
+    ) -> None:
+        async def _body() -> AsyncIterator[bytes]:
+            yield b"intact-payload"
+
+        events: list[RetryEvent] = []
+        post_err = httpx.ReadTimeout("read timed out after connect retry")
+        inner = _ConsumingAsyncTransport(
+            [
+                ("pre_send", httpx.ConnectError("refused")),
+                ("consume", post_err),
+                ("consume", httpx.Response(200)),
+            ]
+        )
+        rt = RetryAsyncTransport(inner, _fast_policy(on_retry=events.append))
+        async with httpx.AsyncClient(transport=rt, base_url="http://x") as client:
+            with pytest.raises(httpx.ReadTimeout) as exc_info:
+                await client.put("/upload", content=_body())
+        assert exc_info.value is post_err
+        assert inner.calls == 2
+        assert inner.received_bodies == [b"intact-payload"]
+        assert [e.cause for e in events] == [RetryCause.PRE_SEND]
+
+    def test_sync_pre_send_retry_then_success_delivers_intact_streamed_put(self) -> None:
+        def _body() -> Iterator[bytes]:
+            yield b"intact-"
+            yield b"payload"
+
+        inner = _ConsumingSyncTransport(
+            [
+                ("pre_send", httpx.ConnectError("refused")),
+                ("consume", httpx.Response(200, text="ok")),
+            ]
+        )
+        rt = RetrySyncTransport(inner, _fast_policy())
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            resp = client.put("/upload", content=_body())
+        assert resp.status_code == 200
+        assert inner.calls == 2
+        assert inner.received_bodies == [b"intact-payload"]
