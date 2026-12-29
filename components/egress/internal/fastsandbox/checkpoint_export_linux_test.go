@@ -511,6 +511,7 @@ func TestCheckpointExportAbortReencryptsAfterKeyRotation(t *testing.T) {
 	k1, k2 := testSealKey(1), testSealKey(2)
 	kw, _, rewrite := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
 	s.SetVaultKeyring(kw)
+	kw.SetOnKeyringChange(nil) // only the explicit pass and the abort may re-encrypt
 	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
 	require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
 	c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
@@ -527,4 +528,49 @@ func TestCheckpointExportAbortReencryptsAfterKeyRotation(t *testing.T) {
 		return len(ids) == 1 && ids[0] == "k2"
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, 200, doVault(t, s, "GET", testUID, "", "").Code)
+}
+
+// Healing reloads the Vault from disk, where the marker of an unconfirmed
+// abort is already gone. The file must stay untouched until the confirmation.
+func TestCheckpointExportUnconfirmedAbortBlocksReencryption(t *testing.T) {
+	s, reg, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	k1, k2 := testSealKey(1), testSealKey(2)
+	kw, _, _ := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+	s.SetVaultKeyring(kw)
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+	c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+	checkpointAction(t, s, "VAULT_EXPORT", filepath.Join(t.TempDir(), "vault.json"), c, 200)
+
+	next, nextReg, _ := fastSandboxTestServer(t)
+	next.SetVaultFiles(s.vaultFiles)
+	next.SetPolicyFiles(s.policyFiles)
+	nextKeys, _, rewrite := newTestKeyringWatcher(t, "k2", map[string][]byte{"k2": k2})
+	next.SetVaultKeyring(nextKeys)
+	nextKeys.SetOnKeyringChange(nil)
+	setBindingAndReady(t, next, nextReg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, []string{testUID}, next.actionStatusResponse().DegradedVaults)
+	open := next.vaultFiles.newFile
+	next.vaultFiles.newFile = func(path string) (vaultFileStore, error) {
+		f, err := open(path)
+		return unconfirmedSealRemoval{f}, err
+	}
+	checkpointAction(t, next, "VAULT_ABORT_EXPORT", "", c, 503)
+	next.vaultFiles.newFile = open
+
+	rewrite("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+	nextKeys.RefreshIfChanged()
+	next.healDegradedVaults()
+	require.Empty(t, next.actionStatusResponse().DegradedVaults)
+	next.resealLiveVaults()
+	require.Equal(t, []string{"k1"}, next.actionStatusResponse().VaultLocalKeyIds)
+	require.Equal(t, 409, doVault(t, next, "GET", testUID, "", "").Code)
+
+	checkpointAction(t, next, "VAULT_ABORT_EXPORT", "", c, 200)
+	require.Eventually(t, func() bool {
+		ids := next.actionStatusResponse().VaultLocalKeyIds
+		return len(ids) == 1 && ids[0] == "k2"
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, 200, doVault(t, next, "GET", testUID, "", "").Code)
 }

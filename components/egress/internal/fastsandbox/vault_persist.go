@@ -486,7 +486,7 @@ func (s *fastSandboxPolicyServer) resealSubjectVault(vp *vaultPersistence, subj 
 		return
 	}
 	entry, ok := s.vaults[subj]
-	if !ok || entry.fence != fence || entry.store == nil || entry.degraded != "" || entry.vaultStateUnknown || entry.sealed {
+	if !ok || entry.fence != fence || entry.store == nil || entry.degraded != "" || entry.vaultStateUnknown || s.vaultSealedLocked(subj) {
 		s.mu.RUnlock()
 		return
 	}

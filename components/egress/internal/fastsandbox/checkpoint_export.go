@@ -356,7 +356,7 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 		delete(s.checkpointFences, subj)
 	}
 	if vault {
-		if entry, ok := s.vaults[subj]; ok && entry.sealed {
+		if entry, ok := s.vaults[subj]; ok && sealed {
 			entry.sealed = false
 			s.setSubjectVaultEntryLocked(subj, entry)
 			keyID = entry.localKeyID
