@@ -268,6 +268,49 @@ type policyServer struct {
 
 	// One-way health projection; reason, base and tickets remain owned under mu.
 	revisionRecoveryRequired atomic.Bool
+
+	// Lock-free snapshot of the confirmed live-revision identity for resolveVaultAccess.
+	resolveAdmission atomic.Pointer[resolveAdmissionSnapshot]
+}
+
+type resolveAdmissionSnapshot struct {
+	confirmed   revision.Identity
+	coordinator *revision.Coordinator
+}
+
+func (s *policyServer) clearResolveAdmission() {
+	s.resolveAdmission.Store(nil)
+}
+
+// publishResolveAdmissionLocked publishes an immutable snapshot of the current
+// confirmed revision identity. The caller must hold m.mu (read or write) when m != nil.
+func (s *policyServer) publishResolveAdmissionLocked(m *mitmTransparent) {
+	if s.revisionRecoveryRequired.Load() || m == nil || s.mitm != m || m.stopping || m.running == nil ||
+		(s.mitmGate != nil && s.mitmGate.MitmPending()) {
+		s.clearResolveAdmission()
+		return
+	}
+	session, ok := m.revisionSession.(interface {
+		Coordinator() (*revision.Coordinator, error)
+	})
+	if !ok {
+		s.clearResolveAdmission()
+		return
+	}
+	coordinator, err := session.Coordinator()
+	if err != nil || coordinator == nil {
+		s.clearResolveAdmission()
+		return
+	}
+	confirmed, err := coordinator.Confirmed()
+	if err != nil || confirmed == nil {
+		s.clearResolveAdmission()
+		return
+	}
+	s.resolveAdmission.Store(&resolveAdmissionSnapshot{
+		confirmed:   *confirmed,
+		coordinator: coordinator,
+	})
 }
 
 type policyStatusResponse struct {
@@ -514,6 +557,13 @@ const revisionMutationTimeout = 10 * time.Second
 func (s *policyServer) setRevisionMitm(m *mitmTransparent) {
 	s.mu.Lock()
 	s.mitm = m
+	if m != nil {
+		m.mu.RLock()
+		s.publishResolveAdmissionLocked(m)
+		m.mu.RUnlock()
+	} else {
+		s.clearResolveAdmission()
+	}
 	s.mu.Unlock()
 }
 
@@ -708,24 +758,16 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	}
 	var expected *int64
 	if admission != nil {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		m := s.revisionMitmLocked()
+		snap := s.resolveAdmission.Load()
 		valid := false
-		if admission.SubjectKey == "" && m != nil && !s.revisionRecoveryRequired.Load() {
-			m.mu.RLock()
-			if !m.stopping && m.running != nil {
-				if session, ok := m.revisionSession.(interface {
-					Coordinator() (*revision.Coordinator, error)
-				}); ok {
-					coordinator, e := session.Coordinator()
-					if e == nil {
-						confirmed, e := coordinator.Confirmed()
-						valid = e == nil && confirmed != nil && *confirmed == admission.Revision
-					}
-				}
-			}
-			m.mu.RUnlock()
+		if admission.SubjectKey == "" &&
+			!s.revisionRecoveryRequired.Load() &&
+			(s.mitmGate == nil || !s.mitmGate.MitmPending()) &&
+			snap != nil &&
+			snap.confirmed == admission.Revision &&
+			snap.coordinator != nil {
+			admitted, ok := snap.coordinator.AdmittedIdentity()
+			valid = ok && admitted == snap.confirmed
 		}
 		if !valid {
 			return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusConflict, Reason: "resolution invalidated"}

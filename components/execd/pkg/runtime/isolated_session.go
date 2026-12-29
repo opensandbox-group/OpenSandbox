@@ -138,6 +138,7 @@ type isolatedSession struct {
 	// Immutable after allocation.
 	tmpDir    string
 	overlays  []sessionOverlay
+	account   *isolation.PreparedAccount
 	createdAt time.Time
 	lastRunAt time.Time
 	isolator  isolation.Isolator
@@ -197,13 +198,8 @@ func newIsolatedSession(
 	}
 }
 
-// start launches bwrap and the preferred shell inside a namespace.
-func (s *isolatedSession) start() error {
-	shell, args := shellCommand()
-	cmd := exec.Command(shell, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	s.cmd = cmd
-
+// wrapOptions converts the session's resolved configuration into isolation.WrapOptions.
+func (s *isolatedSession) wrapOptions() (isolation.WrapOptions, error) {
 	wrapOpts := isolation.WrapOptions{
 		ExtraWritable: s.opts.ExtraWritable,
 		Binds:         s.opts.Binds,
@@ -219,7 +215,7 @@ func (s *isolatedSession) start() error {
 	case string(isolation.ProfileStrict), "":
 		wrapOpts.Profile = isolation.ProfileStrict
 	default:
-		return fmt.Errorf("unknown isolation profile %q", s.opts.Profile)
+		return isolation.WrapOptions{}, fmt.Errorf("unknown isolation profile %q", s.opts.Profile)
 	}
 
 	// One mount segment per resolved overlay.
@@ -247,6 +243,23 @@ func (s *isolatedSession) start() error {
 	if s.opts.UidMode != "" {
 		wrapOpts.UidMode = isolation.UidMode(s.opts.UidMode)
 	}
+	return wrapOpts, nil
+}
+
+// start launches bwrap and the preferred shell inside a namespace.
+func (s *isolatedSession) start() error {
+	shell, args := shellCommand()
+	cmd := exec.Command(shell, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	s.cmd = cmd
+
+	wrapOpts, err := s.wrapOptions()
+	if err != nil {
+		return err
+	}
+	account := &isolation.PreparedAccount{}
+	wrapOpts.Account = account
+	s.account = account
 
 	lifecycleIsolator, ok := s.isolator.(isolation.LifecycleIsolator)
 	if !ok {

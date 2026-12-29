@@ -161,6 +161,9 @@ type WrapOptions struct {
 	EnvPassthrough EnvSpec
 	Uid, Gid       *uint32
 	UidMode        UidMode // "" or "setpriv" → setpriv; "userns" → user namespace
+	// Account carries an optional pre-resolved session account snapshot so
+	// the launcher and files view share identical synthesized payloads.
+	Account *PreparedAccount
 }
 
 // OverlaysCoverPath reports whether any overlay mounts over path, either
