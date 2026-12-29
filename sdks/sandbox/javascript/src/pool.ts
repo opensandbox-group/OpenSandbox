@@ -483,7 +483,8 @@ export class SandboxPool {
         try {
           await this.renewAcquired(sandbox, options.sandboxTimeoutSeconds);
           // The sandbox has left the store, so a pool destroy can no longer reach it. Hand it out
-          // only when the pool is confirmed active, whatever the policy.
+          // only when the pool is confirmed active, whatever the policy. Checking after renew keeps
+          // the window for a later destroy small, but does not close it.
           await this.ensurePoolNamespaceActive();
           await this.ensureAcquireStillRunning(generation);
         } catch (cause) {
