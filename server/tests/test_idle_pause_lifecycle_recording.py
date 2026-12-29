@@ -42,7 +42,13 @@ class FakeCRReader:
     def invalidate(self, namespace: str) -> None: ...
 
     def track_external_write(
-        self, namespace: str, sandbox_id: str, *, expected_uid=None, confirm=None
+        self,
+        namespace: str,
+        sandbox_id: str,
+        *,
+        expected_uid=None,
+        confirm=None,
+        preserves_immutable=False,
     ) -> None: ...
 
 

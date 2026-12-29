@@ -194,16 +194,50 @@ class PoolCRReader:
 
 
 class SandboxCRReader:
-    def __init__(self, config: KubernetesRuntimeConfig, client: K8sClient | None = None):
+    def __init__(
+        self,
+        config: KubernetesRuntimeConfig,
+        client: K8sClient | None = None,
+        *,
+        kubernetes: Optional[Callable[[], K8sClient]] = None,
+        kubernetes_if_ready: Optional[Callable[[], Optional[K8sClient]]] = None,
+    ):
         self._config = config
         self._client = client
+        self._kubernetes_provider = kubernetes
+        self._kubernetes_if_ready = kubernetes_if_ready
         self._lock = Lock()
+
+    def _ready_client(self) -> Optional[K8sClient]:
+        if self._client is not None:
+            return self._client
+        if self._kubernetes_if_ready is not None:
+            client = self._kubernetes_if_ready()
+            if client is not None:
+                self._client = client
+            return client
+        return None
 
     def _kubernetes(self) -> K8sClient:
         with self._lock:
             if self._client is None:
-                self._client = K8sClient(self._config)
+                if self._kubernetes_provider is not None:
+                    self._client = self._kubernetes_provider()
+                else:
+                    self._client = K8sClient(self._config)
             return self._client
+
+    def ensure_informer(self, namespace: str) -> None:
+        """Start the namespace Sandbox informer when a ready K8sClient exists.
+
+        Does not lazily load kubeconfig on the event loop; once the shared
+        K8sClient is initialized, ``ensure_custom_object_informer`` only spawns
+        the background watch thread if not already running.
+        """
+        client = self._ready_client()
+        if client is None:
+            return
+        client.ensure_custom_object_informer(GROUP, VERSION, namespace, PLURAL)
 
     def get_cached(self, namespace: str, sandbox_id: str) -> Optional[dict]:
         """Return a Sandbox CR from an already-synced informer cache, or None.
@@ -211,10 +245,23 @@ class SandboxCRReader:
         Does not lazily initialize a K8sClient, start an informer, or hit the
         API server, so callers can invoke it directly on an asyncio event loop.
         """
-        client = self._client
+        client = self._ready_client()
         if client is None:
             return None
         return client.get_cached_custom_object(GROUP, VERSION, namespace, PLURAL, sandbox_id)
+
+    def get_cached_immutable(self, namespace: str, sandbox_id: str) -> Optional[dict]:
+        """Return a cached Sandbox CR for immutable-field reads across pending status updates.
+
+        Does not lazily initialize a K8sClient, start an informer, or hit the
+        API server, so callers can invoke it directly on an asyncio event loop.
+        """
+        client = self._ready_client()
+        if client is None:
+            return None
+        return client.get_cached_immutable_custom_object(
+            GROUP, VERSION, namespace, PLURAL, sandbox_id
+        )
 
     def get(self, namespace: str, sandbox_id: str) -> dict:
         try:
@@ -266,13 +313,15 @@ class SandboxCRReader:
 
     def invalidate(self, namespace: str) -> None:
         with self._lock:
-            if self._client is not None:
-                self._client.invalidate_custom_objects(GROUP, VERSION, PLURAL, namespace)
+            client = self._ready_client()
+            if client is not None:
+                client.invalidate_custom_objects(GROUP, VERSION, PLURAL, namespace)
 
     def track_write(self, namespace: str, response: object) -> None:
         with self._lock:
-            if self._client is not None:
-                self._client.track_custom_object_write(
+            client = self._ready_client()
+            if client is not None:
+                client.track_custom_object_write(
                     GROUP, VERSION, PLURAL, namespace, response
                 )
 
@@ -280,8 +329,9 @@ class SandboxCRReader:
         self, namespace: str, sandbox_id: str, response: object = None
     ) -> None:
         with self._lock:
-            if self._client is not None:
-                self._client.track_custom_object_delete(
+            client = self._ready_client()
+            if client is not None:
+                client.track_custom_object_delete(
                     GROUP, VERSION, PLURAL, namespace, sandbox_id, response
                 )
 
@@ -293,10 +343,12 @@ class SandboxCRReader:
         expected_uid: Optional[str] = None,
         confirm: Optional[Callable[[dict], bool]] = None,
         pre_delete_resource_version: Optional[str] = None,
+        preserves_immutable: bool = False,
     ) -> None:
         with self._lock:
-            if self._client is not None:
-                self._client.track_custom_object_external_write(
+            client = self._ready_client()
+            if client is not None:
+                client.track_custom_object_external_write(
                     GROUP,
                     VERSION,
                     PLURAL,
@@ -305,9 +357,11 @@ class SandboxCRReader:
                     expected_uid=expected_uid,
                     confirm=confirm,
                     pre_delete_resource_version=pre_delete_resource_version,
+                    preserves_immutable=preserves_immutable,
                 )
 
     def close(self) -> None:
         with self._lock:
-            if self._client is not None:
-                self._client.stop_informers()
+            client = self._ready_client()
+            if client is not None:
+                client.stop_informers()

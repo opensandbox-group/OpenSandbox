@@ -362,9 +362,14 @@ class FastSandboxService(SandboxService, ExtensionService):
         self._tenant_provider = None  # type: ignore[assignment]
         self._k8s_client = k8s_client
         self._k8s_client_lock = Lock()
-        self._cr_reader = SandboxCRReader(self._k8s, k8s_client)
-        # Shares the service K8sClient: one Kubernetes configuration and
-        # informer lifecycle for the pool watch and the idle-policy write.
+        # Share one K8sClient across SandboxCRReader and PoolCRReader so
+        # informer lifecycle and per-object write tracking stay unified.
+        self._cr_reader = SandboxCRReader(
+            self._k8s,
+            k8s_client,
+            kubernetes=self._kubernetes_client,
+            kubernetes_if_ready=lambda: self._k8s_client,
+        )
         self._pool_reader = PoolCRReader(
             self._kubernetes_client,
             kubernetes_if_ready=lambda: self._k8s_client,
@@ -920,6 +925,9 @@ class FastSandboxService(SandboxService, ExtensionService):
                     )
 
         sandbox_id = create_request.request_id
+        ensure_informer = getattr(self._cr_reader, "ensure_informer", None)
+        if callable(ensure_informer):
+            ensure_informer(namespace)
         sync_started = time.perf_counter()
         rpc_ms = -1
 
@@ -1028,11 +1036,13 @@ class FastSandboxService(SandboxService, ExtensionService):
             )
 
         info = response.sandbox
+        created_uid = _sandbox_uid(info)
         self._cr_reader.track_external_write(
             namespace,
             sandbox_id,
-            expected_uid=_sandbox_uid(info),
+            expected_uid=created_uid,
             confirm=_confirm_cr_create(info, getattr(response, "generation", 0)),
+            preserves_immutable=bool(created_uid),
         )
 
         if request.secure_access:
@@ -1224,6 +1234,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         metadata = self._get_cr(sandbox_id)["metadata"]
         namespace = metadata["namespace"]
         confirm: Optional[Callable[[dict], bool]] = None
+        preserves_immutable = False
         try:
             response = self._fastpath.pause_sandbox(
                 namespace,
@@ -1232,11 +1243,16 @@ class FastSandboxService(SandboxService, ExtensionService):
                 request_id=get_request_id() or "",
             )
             confirm = _confirm_cr_pause(response)
+            preserves_immutable = bool(metadata["uid"])
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.track_external_write(
-                namespace, sandbox_id, expected_uid=metadata["uid"], confirm=confirm
+                namespace,
+                sandbox_id,
+                expected_uid=metadata["uid"],
+                confirm=confirm,
+                preserves_immutable=preserves_immutable,
             )
 
     def resume_sandbox(self, sandbox_id: str) -> None:
@@ -1260,6 +1276,7 @@ class FastSandboxService(SandboxService, ExtensionService):
                     detail={"code": SandboxErrorCodes.INVALID_PARAMETER, "message": "Resume timeout is too large."},
                 )
         confirm: Optional[Callable[[dict], bool]] = None
+        preserves_immutable = False
         try:
             response = self._fastpath.resume_sandbox(
                 namespace,
@@ -1271,6 +1288,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             confirm = _confirm_cr_resume(
                 metadata["uid"], getattr(response, "generation", 0)
             )
+            preserves_immutable = bool(metadata["uid"])
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         else:
@@ -1279,7 +1297,11 @@ class FastSandboxService(SandboxService, ExtensionService):
             self._record_activity(sandbox_id)
         finally:
             self._cr_reader.track_external_write(
-                namespace, sandbox_id, expected_uid=metadata["uid"], confirm=confirm
+                namespace,
+                sandbox_id,
+                expected_uid=metadata["uid"],
+                confirm=confirm,
+                preserves_immutable=preserves_immutable,
             )
 
     def renew_expiration(
@@ -1298,6 +1320,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         expires_at_unix_seconds = int(normalized.timestamp())
         confirm: Optional[Callable[[dict], bool]] = None
         uid = None
+        preserves_immutable = False
         try:
             current = (
                 prefetched
@@ -1316,11 +1339,16 @@ class FastSandboxService(SandboxService, ExtensionService):
                 uid,
                 getattr(response, "committed_generation", 0),
             )
+            preserves_immutable = bool(uid)
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.track_external_write(
-                namespace, sandbox_id, expected_uid=uid, confirm=confirm
+                namespace,
+                sandbox_id,
+                expected_uid=uid,
+                confirm=confirm,
+                preserves_immutable=preserves_immutable,
             )
         return RenewSandboxExpirationResponse(
             expires_at=datetime.fromtimestamp(expires_at_unix_seconds, tz=timezone.utc)
@@ -1349,6 +1377,7 @@ class FastSandboxService(SandboxService, ExtensionService):
             ) from exc
         metadata = current["metadata"]
         namespace = metadata["namespace"]
+        preserves_immutable = False
         try:
             self._fastpath.update_metadata(
                 namespace,
@@ -1358,11 +1387,15 @@ class FastSandboxService(SandboxService, ExtensionService):
                 expected_uid=metadata["uid"],
                 expected_generation=metadata["generation"],
             )
+            preserves_immutable = bool(metadata["uid"])
         except FastPathError as exc:
             raise self._fastpath_http_error(exc) from exc
         finally:
             self._cr_reader.track_external_write(
-                namespace, sandbox_id, expected_uid=metadata["uid"]
+                namespace,
+                sandbox_id,
+                expected_uid=metadata["uid"],
+                preserves_immutable=preserves_immutable,
             )
         return sandbox_from_cr(self._cr_reader.get(namespace, sandbox_id))
 
@@ -1510,7 +1543,7 @@ class FastSandboxService(SandboxService, ExtensionService):
         ignores them.
         """
         namespace = self._resolve_namespace()
-        cr = self._cr_reader.get_cached(namespace, sandbox_id)
+        cr = self._cr_reader.get_cached_immutable(namespace, sandbox_id)
         if cr is None:
             return None
         endpoint = build_endpoint(

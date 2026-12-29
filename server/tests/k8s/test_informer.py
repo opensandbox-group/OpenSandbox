@@ -1743,3 +1743,165 @@ def test_subscriber_receives_object_while_cache_is_invalid():
     informer._handle_event({"type": "MODIFIED", "object": obj})
     callback.assert_called_once_with("MODIFIED", obj)
     assert informer.get_if_synced("alpha") is None
+
+
+def test_get_immutable_if_synced_allows_same_uid_non_delete_pending_writes_only():
+    informer = _make_informer(list_fn=MagicMock(return_value={"metadata": {"resourceVersion": "1"}, "items": []}))
+    assert informer._full_resync() is True
+
+    spec_only = {
+        "metadata": {
+            "name": "fsb-1",
+            "uid": "uid-1",
+            "generation": 1,
+            "resourceVersion": "2",
+            "annotations": {"opensandbox.io/secure-access": "v1:k"},
+        },
+        "spec": {"actionBindings": [{"handler": "runtime-init", "input": "{}"}]},
+    }
+    # WATCH delivers ADDED (spec-only) before CreateSandbox finishes and installs /status barrier.
+    informer._handle_event({"type": "ADDED", "object": spec_only})
+    informer.track_external_write(
+        "fsb-1",
+        expected_uid="uid-1",
+        confirm=lambda cr: ((cr.get("status") or {}).get("runtime") or {}).get("state") == "Ready",
+        preserves_immutable=True,
+    )
+    assert informer.get_if_synced("fsb-1") is None
+    assert informer.get_immutable_if_synced("fsb-1") == spec_only
+
+    # Direct K8s annotation patch (e.g. idlePolicy) on the same UID also preserves immutable reads.
+    patched = {
+        "metadata": {
+            "name": "fsb-1",
+            "uid": "uid-1",
+            "generation": 1,
+            "resourceVersion": "3",
+        }
+    }
+    informer.track_write(patched)
+    assert informer.get_if_synced("fsb-1") is None
+    assert informer.get_immutable_if_synced("fsb-1") == spec_only
+
+    # Same-name write for a replacement UID must fail closed until WATCH delivers the replacement.
+    informer.track_write(
+        {"metadata": {"name": "fsb-1", "uid": "uid-2", "resourceVersion": "4"}}
+    )
+    assert informer.get_immutable_if_synced("fsb-1") is None
+
+    # Resync to a clean uid-2 object, then verify delete / live-404 / anonymous delete fail closed.
+    replacement = {
+        "metadata": {"name": "fsb-1", "uid": "uid-2", "generation": 1, "resourceVersion": "5"},
+        "spec": {},
+    }
+    informer.list_fn = MagicMock(
+        return_value={"metadata": {"resourceVersion": "5"}, "items": [replacement]}
+    )
+    assert informer._full_resync() is True
+    assert informer.get_immutable_if_synced("fsb-1") == replacement
+
+    # Pending delete (preserves_immutable=False) blocks get_immutable_if_synced.
+    informer.track_external_write(
+        "fsb-1",
+        expected_uid="uid-2",
+        confirm=lambda cr: bool((cr.get("metadata") or {}).get("deletionTimestamp")),
+    )
+    assert informer.get_immutable_if_synced("fsb-1") is None
+
+
+def test_get_immutable_if_synced_preserves_live_404_and_replacement_barriers_for_pending_rvs():
+    initial = {
+        "metadata": {"name": "fsb-1", "uid": "uid-1", "generation": 1, "resourceVersion": "1"},
+        "spec": {"actionBindings": [{"handler": "runtime-init", "input": "{}"}]},
+    }
+    informer = _make_informer(
+        list_fn=MagicMock(
+            return_value={"metadata": {"resourceVersion": "1"}, "items": [initial]}
+        )
+    )
+    assert informer._full_resync() is True
+
+    seq_before_write = informer.write_sequence
+    patched = {
+        "metadata": {"name": "fsb-1", "uid": "uid-1", "generation": 1, "resourceVersion": "2"},
+        "spec": initial["spec"],
+    }
+    informer.track_write(patched)
+    assert informer.get_if_synced("fsb-1") is None
+    assert informer.get_immutable_if_synced("fsb-1") == initial
+
+    # An older in-flight 404 started before track_write must not clobber the write.
+    informer.observe_live_get("fsb-1", None, seq_before_write)
+    assert informer.get_immutable_if_synced("fsb-1") == initial
+
+    # A live 404 started after track_write must block cached immutable reads even if
+    # WATCH subsequently delivers the delayed MODIFIED("2") before DELETED.
+    informer.observe_live_get("fsb-1", None, informer.write_sequence)
+    assert informer.get_if_synced("fsb-1") is None
+    assert informer.get_immutable_if_synced("fsb-1") is None
+
+    informer._handle_event({"type": "MODIFIED", "object": patched})
+    assert informer.get_if_synced("fsb-1") is None
+    assert informer.get_immutable_if_synced("fsb-1") is None
+
+    informer._handle_event(
+        {
+            "type": "DELETED",
+            "object": {
+                "metadata": {"name": "fsb-1", "uid": "uid-1", "resourceVersion": "3"}
+            },
+        }
+    )
+    assert "fsb-1" not in informer._pending_writes
+    assert "fsb-1" not in informer._pending_immutable_uids
+
+    # Promoted external write (concrete RV token) absent from a complete live LIST
+    # also installs an absence barrier.
+    fsb2 = {
+        "metadata": {"name": "fsb-2", "uid": "uid-2", "generation": 1, "resourceVersion": "10"},
+        "spec": {},
+    }
+    informer._handle_event({"type": "ADDED", "object": fsb2})
+    informer.track_external_write("fsb-2", expected_uid="uid-2", preserves_immutable=True)
+    informer.observe_live_get(
+        "fsb-2",
+        {"metadata": {"name": "fsb-2", "uid": "uid-2", "generation": 2, "resourceVersion": "11"}},
+        informer.write_sequence,
+    )
+    assert list(informer._pending_writes["fsb-2"]) == ["11"]
+    assert informer.get_immutable_if_synced("fsb-2") == fsb2
+
+    informer.observe_live_list([], informer.write_sequence, complete=True)
+    assert informer.get_immutable_if_synced("fsb-2") is None
+
+    # Concrete pending RV invalidated when a live GET observes deletionTimestamp or UID replacement.
+    fsb3 = {
+        "metadata": {"name": "fsb-3", "uid": "uid-3a", "generation": 1, "resourceVersion": "20"},
+        "spec": {},
+    }
+    informer._handle_event({"type": "ADDED", "object": fsb3})
+    informer.track_write(
+        {"metadata": {"name": "fsb-3", "uid": "uid-3a", "resourceVersion": "21"}}
+    )
+    assert informer.get_immutable_if_synced("fsb-3") == fsb3
+
+    informer.observe_live_get(
+        "fsb-3",
+        {
+            "metadata": {
+                "name": "fsb-3",
+                "uid": "uid-3a",
+                "resourceVersion": "22",
+                "deletionTimestamp": "2026-01-01T00:00:00Z",
+            }
+        },
+        informer.write_sequence,
+    )
+    assert informer.get_immutable_if_synced("fsb-3") is None
+    informer._handle_event(
+        {
+            "type": "MODIFIED",
+            "object": {"metadata": {"name": "fsb-3", "uid": "uid-3a", "resourceVersion": "21"}},
+        }
+    )
+    assert informer.get_immutable_if_synced("fsb-3") is None

@@ -34,6 +34,9 @@ def stub_workload_informer(monkeypatch):
         def get_if_synced(self, name):
             return None
 
+        def get_immutable_if_synced(self, name):
+            return None
+
         def list_if_synced(self):
             return None
 
@@ -51,7 +54,13 @@ def stub_workload_informer(monkeypatch):
             return None
 
         def track_external_write(
-            self, name, *, expected_uid=None, confirm=None, pre_delete_resource_version=None
+            self,
+            name,
+            *,
+            expected_uid=None,
+            confirm=None,
+            pre_delete_resource_version=None,
+            preserves_immutable=False,
         ):
             return None
 
