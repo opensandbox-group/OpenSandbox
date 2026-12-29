@@ -3437,6 +3437,19 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
         vault.subject = subject
         return vault
 
+    def test_env_int_range_oversized_integer_uses_default(self) -> None:
+        system = _load_system_module()
+        env = system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV
+        with mock.patch.dict(os.environ, {env: "9" * 5000}):
+            self.assertEqual(
+                system.DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+                system._env_int_range(
+                    env,
+                    system.DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+                    system.CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
+                ),
+            )
+
     def test_active_vault_executor_config_and_restart(self) -> None:
         system = _load_system_module()
         self.addCleanup(system.done)
