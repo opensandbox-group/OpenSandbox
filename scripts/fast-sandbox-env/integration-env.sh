@@ -3097,13 +3097,13 @@ egress_vault_sealed_ready() {
 	egress_vault_keyring_matches "" ""
 }
 
-# Assert the P2P outcome from DART block counters: the artifact set is
-# pulled ~once per 4MiB block from the origin cluster-wide, and extra nodes
-# must be fed by peers, not the origin.
+# Coalesced DART reads count once per caller, but only one copy crosses
+# the wire. Compare transfer bytes with the three published object sizes.
 p2p_evidence() { # description
 	local description="$1"
-	local pods pod manifest_ref manifest_key build_dir expected_blocks=0 stat_json
-	local origin_total=0 peer_total=0 cache_total=0 size source value active_nodes=0 node_total
+	local pods pod manifest_ref manifest_key build_dir expected_bytes=0 stat_json
+	local origin_total=0 peer_total=0 size counters origin peer client active_nodes=0
+	local allowance=$((4 * 4194304)) # four 4 MiB blocks
 	manifest_ref="$(osb_api template get "$TEMPLATE_ID" -o json 2>/dev/null | jq -r '.status.manifest_ref // empty')"
 	manifest_key="${manifest_ref#s3://$RUSTFS_BUCKET/}"
 	build_dir="$(dirname "$manifest_key")"
@@ -3113,39 +3113,35 @@ p2p_evidence() { # description
 			|| die "rc stat failed for published $object (publish incomplete?): $stat_json"
 		size="$(jq -er '.size_bytes | numbers' <<<"$stat_json" 2>/dev/null)" \
 			|| die "rc stat returned no numeric size_bytes for published $object"
-		expected_blocks=$((expected_blocks + (size + 4194303) / 4194304))
+		expected_bytes=$((expected_bytes + size))
 	done
 	pods="$(runtime_pods)"
 	for pod in $pods; do
-		node_total=0
-		while read -r source value; do
-			case "$source" in
-				origin) origin_total=$((origin_total + value)); node_total=$((node_total + value)) ;;
-				peer) peer_total=$((peer_total + value)); node_total=$((node_total + value)) ;;
-				cache) cache_total=$((cache_total + value)); node_total=$((node_total + value)) ;;
-			esac
-		done < <(dart_source_counters "$pod")
-		[[ "$node_total" -gt 0 ]] && active_nodes=$((active_nodes + 1))
+		counters="$(dart_byte_counters "$pod")" || fail "missing DART transfer counters on $pod"
+		read -r origin peer client <<<"$counters"
+		origin_total=$((origin_total + origin))
+		peer_total=$((peer_total + peer))
+		[[ "$client" -gt 0 ]] && active_nodes=$((active_nodes + 1))
 	done
-	log "p2p evidence ($description): expected origin=$expected_blocks blocks; cluster origin=$origin_total peer=$peer_total cache=$cache_total active-nodes=$active_nodes"
-	[[ "$origin_total" -ge "$expected_blocks" ]] || fail "cluster origin $origin_total < expected $expected_blocks blocks"
-	[[ "$origin_total" -le $((expected_blocks + 4)) ]] \
-		|| fail "origin amplified: $origin_total > $((expected_blocks + 4)): pulls were not deduplicated by DART"
+	log "p2p evidence ($description): expected origin=$expected_bytes bytes; cluster origin=$origin_total peer=$peer_total active-nodes=$active_nodes"
+	[[ "$origin_total" -ge "$expected_bytes" ]] || fail "cluster origin $origin_total < expected $expected_bytes bytes"
+	[[ "$origin_total" -le $((expected_bytes + allowance)) ]] \
+		|| fail "origin amplified: $origin_total > $((expected_bytes + allowance)) bytes"
 	if [[ "$active_nodes" -ge 2 ]]; then
 		[[ "$peer_total" -gt 0 ]] || fail "no peer traffic across $active_nodes nodes: the second node was not served by the peer"
-		pass "P2P evidence ($description): origin ~1 fetch per block (cluster=$origin_total/$expected_blocks), peer=$peer_total, nodes=$active_nodes"
-	else
-		pass "P2P evidence ($description): origin ~1 fetch per block (cluster=$origin_total/$expected_blocks) on $active_nodes node (no peer needed)"
 	fi
+	pass "P2P evidence ($description): origin=$origin_total/$expected_bytes bytes, peer=$peer_total bytes, nodes=$active_nodes"
 }
 
-dart_source_counters() { # pod -> "<source> <value>" lines
+dart_byte_counters() { # pod -> origin_in peer_in client
 	local pod="$1"
 	kubectl exec -n "$NS" "$pod" -- sh -c 'curl -fsS --noproxy "*" http://127.0.0.1:8147/metrics' 2>/dev/null \
-		| awk '/^dart_block_source_total\{source="(cache|peer|origin)"\}/ {
-			match($0, /source="[^"]+"/); s = substr($0, RSTART + 8, RLENGTH - 9)
-			match($0, /} [0-9]+$/); print s, substr($0, RSTART + 2)
-		}'
+		| awk -F'[" ]' '
+			/^dart_bytes_total\{direction="(origin_in|peer_in|client)"\} [0-9]+$/ { bytes[$2] = $4 }
+			END {
+				if (!("origin_in" in bytes) || !("peer_in" in bytes) || !("client" in bytes)) exit 1
+				print bytes["origin_in"], bytes["peer_in"], bytes["client"]
+			}'
 }
 
 # --- stage: idle-pause Redis (OSEP-0024 profile)
