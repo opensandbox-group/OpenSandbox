@@ -134,7 +134,7 @@ cp() { printf 'cp %s\n' "$*" >> "$CALLS"; return 0; }
 rm() { printf 'rm %s\n' "$*" >> "$CALLS"; }
 '''
         proc = self.run_shell(
-            ["ensure_xfsprogs", "stateroot_xfs_up"],
+            ["ensure_xfsprogs", "stateroot_xfs_mount_loop", "stateroot_xfs_up"],
             "stateroot_xfs_up",
             definitions=stubs,
             XFS_SIZE="48G",
@@ -160,13 +160,90 @@ losetup() {
 mount() { return 1; }
 '''
         proc = self.run_shell(
-            ["ensure_xfsprogs", "stateroot_xfs_up"],
+            ["ensure_xfsprogs", "stateroot_xfs_mount_loop", "stateroot_xfs_up"],
             "stateroot_xfs_up",
             definitions=stubs,
             XFS_SIZE="48G",
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("losetup --detach /dev/loop7", self.calls.read_text())
+
+    def test_stateroot_xfs_up_remounts_leftover_buffered_loop_mount(self):
+        stubs = r'''
+findmnt() {
+    case "$*" in
+        *"FSTYPE"*) printf 'xfs\n' ;;
+        *"SOURCE"*) printf '/dev/loop3\n' ;;
+    esac
+}
+df() { printf 'Avail\n30G\n'; }
+cat() {
+    case "$*" in
+        *"/loop/dio"*) printf '0\n' ;;
+        *) command cat "$@" ;;
+    esac
+}
+umount() { printf 'umount %s\n' "$*" >> "$CALLS"; }
+losetup() {
+    printf 'losetup %s\n' "$*" >> "$CALLS"
+    case "$*" in
+        *"--show"*) printf '/dev/loop7\n' ;;
+        *"-j "*) printf '/dev/loop3\n' ;;
+    esac
+}
+mount() { printf 'mount %s\n' "$*" >> "$CALLS"; }
+'''
+        proc = self.run_shell(
+            [
+                "stateroot_scrub",
+                "stateroot_free_gib",
+                "stateroot_xfs_detach_loop",
+                "stateroot_xfs_direct_io",
+                "stateroot_xfs_mount_loop",
+                "stateroot_xfs_up",
+            ],
+            "stateroot_xfs_up",
+            definitions=stubs,
+            XFS_SIZE="48G",
+            XFS_MIN_FREE_GIB="28",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self.calls.read_text()
+        self.assertIn(f"umount {self.mount_point}", calls)
+        self.assertIn("losetup --detach /dev/loop3", calls)
+        self.assertIn(f"losetup --find --show --direct-io=on {self.loop_file}", calls)
+        self.assertIn(f"mount -o noatime /dev/loop7 {self.mount_point}", calls)
+        self.assertIn("direct I/O", proc.stdout)
+
+    def test_stateroot_xfs_up_reuses_leftover_direct_io_loop_mount(self):
+        stubs = r'''
+findmnt() {
+    case "$*" in
+        *"FSTYPE"*) printf 'xfs\n' ;;
+        *"SOURCE"*) printf '/dev/loop3\n' ;;
+    esac
+}
+df() { printf 'Avail\n30G\n'; }
+cat() {
+    case "$*" in
+        *"/loop/dio"*) printf '1\n' ;;
+        *) command cat "$@" ;;
+    esac
+}
+umount() { printf 'umount %s\n' "$*" >> "$CALLS"; }
+losetup() { printf 'losetup %s\n' "$*" >> "$CALLS"; }
+mount() { printf 'mount %s\n' "$*" >> "$CALLS"; }
+'''
+        proc = self.run_shell(
+            ["stateroot_scrub", "stateroot_free_gib", "stateroot_xfs_direct_io", "stateroot_xfs_up"],
+            "stateroot_xfs_up",
+            definitions=stubs,
+            XFS_SIZE="48G",
+            XFS_MIN_FREE_GIB="28",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("XFS StateRoot ready (reflink CoW rootfs, scrubbed)", proc.stdout)
+        self.assertEqual(self.calls.read_text(), "")
 
     def test_stateroot_xfs_down_unmounts_loop_device_matched_by_losetup_j(self):
         stubs = r'''

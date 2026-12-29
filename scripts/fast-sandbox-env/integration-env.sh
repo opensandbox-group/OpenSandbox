@@ -1107,6 +1107,28 @@ ensure_xfsprogs() {
 	fi
 }
 
+# Attach $1 with direct I/O and mount it at $XFS_MOUNT_POINT. mount's implicit
+# `loop` setup has no direct-io option and leaves the backing file on buffered
+# I/O, which caches every checkpoint write twice (XFS page cache + loop worker)
+# and gets fastlet OOM-killed when checkpoints run back to back (#4352).
+stateroot_xfs_mount_loop() { # <backing-file>
+	local loopdev
+	loopdev="$(sudo_ losetup --find --show --direct-io=on "$1")" \
+		|| die "losetup --direct-io=on $1 failed (loop support? try XFS_STATEROOT=0)"
+	sudo_ mount -o noatime "$loopdev" "$XFS_MOUNT_POINT" \
+		|| { sudo_ losetup --detach "$loopdev" || true; die "mount $loopdev ($1) at $XFS_MOUNT_POINT failed (loop support? try XFS_STATEROOT=0)"; }
+}
+
+# True when $XFS_MOUNT_POINT is not loop-backed, or its loop device is already
+# attached with direct I/O (sysfs loop/dio == 1).
+stateroot_xfs_direct_io() {
+	local src dio
+	src="$(findmnt -no SOURCE "$XFS_MOUNT_POINT" 2>/dev/null || true)"
+	[[ "$src" == /dev/loop* ]] || return 0
+	dio="$(cat "/sys/block/${src#/dev/}/loop/dio" 2>/dev/null || true)"
+	[[ -z "$dio" || "$dio" == 1 ]]
+}
+
 stateroot_xfs_up() {
 	[[ "$XFS_STATEROOT" == 1 ]] || {
 		sudo_ mkdir -p "$XFS_MOUNT_POINT"
@@ -1119,10 +1141,25 @@ stateroot_xfs_up() {
 		# node label and template builds stop scheduling).
 		stateroot_scrub
 		if (( $(stateroot_free_gib) >= XFS_MIN_FREE_GIB )); then
-			pass "XFS StateRoot ready (reflink CoW rootfs, scrubbed)"
-			return 0
+			if stateroot_xfs_direct_io; then
+				pass "XFS StateRoot ready (reflink CoW rootfs, scrubbed)"
+				return 0
+			fi
+			# A mount left over from before direct I/O (or mounted by hand)
+			# still uses the buffered loop worker; remount it with direct I/O.
+			if [[ -f "$XFS_LOOP_FILE" ]]; then
+				log "StateRoot loop mount uses buffered I/O; remounting with direct I/O"
+				sudo_ umount "$XFS_MOUNT_POINT" || die "unmount $XFS_MOUNT_POINT failed"
+				stateroot_xfs_detach_loop
+				stateroot_xfs_mount_loop "$XFS_LOOP_FILE"
+				pass "XFS StateRoot ready (reflink CoW rootfs, scrubbed, direct I/O)"
+				return 0
+			fi
+			# The backing file was unlinked while mounted; recreate it below.
+			log "StateRoot backing file $XFS_LOOP_FILE is gone; recreating the XFS image"
+		else
+			log "StateRoot below ${XFS_MIN_FREE_GIB}GiB free after scrub; recreating the XFS image"
 		fi
-		log "StateRoot below ${XFS_MIN_FREE_GIB}GiB free after scrub; recreating the XFS image"
 		sudo_ umount "$XFS_MOUNT_POINT" || die "unmount $XFS_MOUNT_POINT failed"
 		stateroot_xfs_detach_loop
 		rm -f "$XFS_LOOP_FILE"
@@ -1134,15 +1171,7 @@ stateroot_xfs_up() {
 		sudo_ mkfs.xfs -f "$XFS_LOOP_FILE" >/dev/null 2>&1 || die "mkfs.xfs failed on $XFS_LOOP_FILE"
 	fi
 	sudo_ mkdir -p "$XFS_MOUNT_POINT"
-	# Attach the loop device with direct I/O explicitly: mount's implicit
-	# `loop` setup leaves the backing file on buffered I/O, which caches every
-	# checkpoint write twice (XFS page cache + loop worker) and gets fastlet
-	# OOM-killed when checkpoints run back to back (#4352).
-	local loopdev
-	loopdev="$(sudo_ losetup --find --show --direct-io=on "$XFS_LOOP_FILE")" \
-		|| die "losetup --direct-io=on $XFS_LOOP_FILE failed (loop support? try XFS_STATEROOT=0)"
-	sudo_ mount -o noatime "$loopdev" "$XFS_MOUNT_POINT" \
-		|| { sudo_ losetup --detach "$loopdev" || true; die "mount $loopdev ($XFS_LOOP_FILE) at $XFS_MOUNT_POINT failed (loop support? try XFS_STATEROOT=0)"; }
+	stateroot_xfs_mount_loop "$XFS_LOOP_FILE"
 	local a b
 	a="$XFS_MOUNT_POINT/.reflink-a"
 	b="$XFS_MOUNT_POINT/.reflink-b"

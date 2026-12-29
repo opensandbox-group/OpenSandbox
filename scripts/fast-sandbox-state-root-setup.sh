@@ -110,7 +110,23 @@ probe=$(mktemp -d "$target/.reflink-check.XXXXXX")
 printf 'reflink verification\n' > "$probe/source"
 cp --reflink=always -- "$probe/source" "$probe/clone"
 echo 'OK: XFS mounted; reflink copy verified.'
-echo 'For persistence, attach the loop device with direct I/O, then add this entry to /etc/fstab:'
-printf '  losetup --direct-io=on --find --show %s\n' "$backing"
-printf '%s %s xfs loop,noatime 0 0\n' "$backing" "$target"
+losetup_bin=$(command -v losetup)
+echo 'For persistence, create /etc/systemd/system/fast-sandbox-state-root-loop.service so the loop device keeps direct I/O across reboots:'
+cat <<EOF
+[Unit]
+Description=Attach fast-sandbox XFS state root loop device with direct I/O
+DefaultDependencies=no
+Before=local-fs-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$losetup_bin --direct-io=on --find --show $backing
+
+[Install]
+WantedBy=local-fs-pre.target
+EOF
+echo 'Enable it, then add this entry to /etc/fstab (mount reuses the attached loop device):'
+echo '  systemctl daemon-reload && systemctl enable fast-sandbox-state-root-loop.service'
+printf '%s %s xfs loop,noatime,x-systemd.requires=fast-sandbox-state-root-loop.service 0 0\n' "$backing" "$target"
 echo 'Mount before deploying the runtime; otherwise drain workloads and restart the runtime Pods.'

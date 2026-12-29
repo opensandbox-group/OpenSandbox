@@ -21,6 +21,7 @@ large allocations are made. Run as root to include these cases.
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -138,7 +139,15 @@ class StateRootSetupTest(unittest.TestCase):
     def test_provision_and_refuse_second_run(self):
         result = self.run_setup(dry_run=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f"{self.backing} {self.target} xfs loop,noatime 0 0", result.stdout)
+        self.assertIn(
+            f"{self.backing} {self.target} xfs loop,noatime,"
+            "x-systemd.requires=fast-sandbox-state-root-loop.service 0 0",
+            result.stdout,
+        )
+        self.assertRegex(
+            result.stdout,
+            r"ExecStart=\S*losetup --direct-io=on --find --show " + re.escape(str(self.backing)),
+        )
         names = [op[0] for op in self.operations()]
         self.assertLess(names.index("fallocate"), names.index("mkfs.xfs"))
         self.assertLess(names.index("mkfs.xfs"), names.index("losetup"))
