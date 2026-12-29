@@ -106,6 +106,9 @@ When creating from a template, supply the ID of a `Succeeded` Fast Sandbox templ
 | `command_get_status` | Poll `running`, `exit_code`, and `error` for a background command ID |
 | `command_get_logs` | Read incremental background output using the server-returned `cursor` (up to 16 MiB per page) |
 | `command_interrupt` | Send an interrupt signal to a running command |
+| `command_session_create` | Create a persistent bash session that carries the working directory and exported variables from one run to the next |
+| `command_session_run` | Execute a foreground command in a session |
+| `command_session_delete` | Delete a session and release its resources |
 
 ### Text Filesystem
 
