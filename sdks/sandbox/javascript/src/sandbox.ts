@@ -1103,7 +1103,7 @@ export class Sandbox {
    */
   async getLifecycleStatus(): Promise<LifecycleStatus> {
     if (typeof this.health.getLifecycleStatus !== "function") {
-      throw new Error("The selected health adapter does not support lifecycle status");
+      throw new Error("Lifecycle status is not available: the selected health adapter does not implement getLifecycleStatus");
     }
     return this.health.getLifecycleStatus();
   }

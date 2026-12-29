@@ -237,6 +237,8 @@ On Linux Docker and Kubernetes Pod sandboxes, use `lifecycle` on `Sandbox.create
 
 The default health check can pass while `preStart` is still running. Each call to `getLifecycleStatus()` returns the [current hook status](/guides/lifecycle-hooks#check-hook-status) without waiting for startup to finish. Check `startup.state === "succeeded"` before starting work that depends on initialization. When present, `lastRunAt` and `nextRunAt` are `Date` objects.
 
+Hook status covers only the current `execd` process and resets when the container restarts. On older `execd` versions that lack this endpoint, `getLifecycleStatus()` throws a `SandboxApiException` with `statusCode` 404.
+
 ```ts
 const sandbox = await Sandbox.create({
   connectionConfig: config,

@@ -83,7 +83,7 @@ test("Sandbox.getLifecycleStatus reads execd on demand, independently of ping re
     if (url.pathname === "/ping") return new Response(null);
     assert.equal(request.headers.get("X-EXECD-ACCESS-TOKEN"), "endpoint-token");
     assert.equal(request.headers.has("OPEN-SANDBOX-API-KEY"), false);
-    if (calls.length === 2) return Response.json({ startup: { state: "running" } });
+    if (calls.length === 2) return Response.json({ startup: { state: "running", extra: "ignored" } });
     return Response.json({
       startup: { state: "succeeded" },
       preStart: { lastRunAt, lastExitCode: 0, consecutiveFailures: 0 },
@@ -109,16 +109,19 @@ test("Sandbox.getLifecycleStatus reads execd on demand, independently of ping re
   assert.deepEqual(calls, ["GET /ping", "GET /v1/lifecycle/status", "GET /v1/lifecycle/status"]);
 });
 
-test("getLifecycleStatus preserves a failed preStart without an exit code", async () => {
-  const status = {
-    startup: { state: "failed" },
-    preStart: { consecutiveFailures: 1 },
-  };
+test("getLifecycleStatus preserves lastRunAt when a failed preStart has no exit code", async () => {
+  const lastRunAt = "2026-12-22T09:08:05Z";
   const health = new HealthAdapter(createExecdClient({
     baseUrl: "http://execd.test",
-    fetch: async () => Response.json(status),
+    fetch: async () => Response.json({
+      startup: { state: "failed" },
+      preStart: { lastRunAt, consecutiveFailures: 1 },
+    }),
   }));
-  assert.deepEqual(await health.getLifecycleStatus(), status);
+  assert.deepEqual(await health.getLifecycleStatus(), {
+    startup: { state: "failed" },
+    preStart: { lastRunAt: new Date(lastRunAt), consecutiveFailures: 1 },
+  });
 });
 
 test("getLifecycleStatus rejects a missing startup state and invalid timestamps", async () => {

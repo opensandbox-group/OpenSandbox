@@ -119,7 +119,7 @@ test("custom health adapters can still provide ping alone", async (t) => {
   });
   t.after(() => sandbox.close());
   assert.equal(await sandbox.isHealthy(), true);
-  await assert.rejects(sandbox.getLifecycleStatus(), /does not support lifecycle status/);
+  await assert.rejects(sandbox.getLifecycleStatus(), /Lifecycle status is not available: .*getLifecycleStatus/);
 });
 
 test("Sandbox.resume refreshes endpoints through connect after resuming lifecycle", async () => {

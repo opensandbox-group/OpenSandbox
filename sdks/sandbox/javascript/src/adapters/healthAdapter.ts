@@ -44,7 +44,7 @@ export class HealthAdapter implements ExecdHealth {
     if (!data?.startup?.state) {
       throw new Error("Get lifecycle status failed: missing startup state");
     }
-    const status: LifecycleStatus = { startup: data.startup };
+    const status: LifecycleStatus = { startup: { state: data.startup.state } };
     if (data.preStart) status.preStart = normalizeHook(data.preStart);
     if (data.periodic) {
       status.periodic = data.periodic.map((hook) => ({
