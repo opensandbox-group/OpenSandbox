@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"net/http"
@@ -104,6 +105,8 @@ func (s *fastSandboxPolicyServer) actionStatusResponse() fastSandboxActionStatus
 	return fastSandboxActionStatusResponse{StatusResponse: resp, SubjectLifecycleDegraded: s.subjectLifecycleDegraded()}
 }
 
+const bindingProxyInstallationNotConfirmed = "Binding update: proxy installation not confirmed"
+
 // handleActions serves POST /_fastlet/v1/actions. HTTP 200 is success; any
 // other status is a failed attempt. Parse-level errors
 // are 400 (permanently invalid input); enforcement failures are 500 (retried).
@@ -128,7 +131,10 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 		// behind this wait.
 		s.awaitSubjectReadyACK(r.Context(), subject.FromSandboxUID(env.Sandbox.UID), subject.FromRevision(env))
 	}
-	status, err := s.dispatchAction(r.Context(), env)
+	status, err, confirm := s.dispatchAction(r.Context(), env)
+	if err == nil && confirm != nil {
+		status, err = confirm()
+	}
 	if err != nil {
 		shared.LogEgressUpdateFailedError(fmt.Sprintf("action %s for sandbox %s failed: %v", env.Operation, env.Sandbox.UID, err))
 		http.Error(w, err.Error(), status)
@@ -140,50 +146,73 @@ func (s *fastSandboxPolicyServer) handleActions(w http.ResponseWriter, r *http.R
 // dispatchAction validates effect-free input before entering the cancellable
 // action gate. Every runtime registry writer is reached through this gate;
 // snapshot transfers retain their own Vault transaction/guard semantics.
-func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actionhandler.Envelope) (int, error) {
+// When credential-bound confirmation is required for a live update, dispatchAction
+// returns a non-nil confirm callback that callers invoke after releasing actionGate.
+func (s *fastSandboxPolicyServer) dispatchAction(ctx context.Context, env *actionhandler.Envelope) (int, error, func() (int, error)) {
 	var pol *policy.NetworkPolicy
 	switch env.Operation {
 	case actionhandler.OperationVaultExport:
-		return s.applyVaultExport(env)
+		status, err := s.applyVaultExport(env)
+		return status, err, nil
 	case actionhandler.OperationVaultImport:
-		return s.applyVaultImport(env)
+		return s.applyVaultImport(ctx, env)
 	case actionhandler.OperationPolicyExport:
-		return s.applyPolicyExport(env)
+		status, err := s.applyPolicyExport(env)
+		return status, err, nil
 	case actionhandler.OperationPolicyImport:
-		return s.applyPolicyImport(env)
+		return s.applyPolicyImport(ctx, env)
 	case actionhandler.OperationSetBinding:
 		if !env.Binding.IsRemoval() {
 			input, err := env.Binding.InputString()
 			if err != nil {
-				return http.StatusBadRequest, err
+				return http.StatusBadRequest, err, nil
 			}
 			pol, err = policy.ParsePolicy(input)
 			if err != nil {
-				return http.StatusBadRequest, fmt.Errorf("invalid binding input policy: %v", err)
+				return http.StatusBadRequest, fmt.Errorf("invalid binding input policy: %v", err), nil
 			}
 		}
 	case actionhandler.OperationLifecycleHook, actionhandler.OperationRemoveBinding:
 	default:
-		return http.StatusBadRequest, fmt.Errorf("unknown operation %q", env.Operation)
+		return http.StatusBadRequest, fmt.Errorf("unknown operation %q", env.Operation), nil
 	}
 	release, err := s.acquireAction(ctx)
 	if err != nil {
-		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err)
+		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err), nil
 	}
 	defer release()
 	switch env.Operation {
 	case actionhandler.OperationSetBinding:
 		return s.applySetBinding(ctx, env, pol)
 	case actionhandler.OperationLifecycleHook:
-		return s.applyLifecycleHook(env)
+		status, err := s.applyLifecycleHook(env)
+		return status, err, nil
 	default:
-		return s.applyRemoveBinding(env)
+		status, err := s.applyRemoveBinding(env)
+		return status, err, nil
+	}
+}
+
+func (s *fastSandboxPolicyServer) confirmSnapshotAction(
+	ctx context.Context,
+	intent fastSandboxSubjectIntent,
+	unconfirmedMsg string,
+	onConfirmed func(),
+) func() (int, error) {
+	return func() (int, error) {
+		if s.awaitVaultWriteACK(ctx, intent) {
+			if onConfirmed != nil {
+				onConfirmed()
+			}
+			return http.StatusOK, nil
+		}
+		return http.StatusServiceUnavailable, errors.New(unconfirmedMsg)
 	}
 }
 
 // applySetBinding holds the action gate. The policy has already been parsed;
 // same-fence network rejection precedes every effect, including Vault reload.
-func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *actionhandler.Envelope, pol *policy.NetworkPolicy) (int, error) {
+func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *actionhandler.Envelope, pol *policy.NetworkPolicy) (int, error, func() (int, error)) {
 	subj := subject.FromSandboxUID(env.Sandbox.UID)
 	fence := subject.FromRevision(env)
 	att := env.Network()
@@ -204,7 +233,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			unlockStale()
 		}
 		if purgeErr != nil {
-			return status, fmt.Errorf("stale subject cleanup blocked: %w", purgeErr)
+			return status, fmt.Errorf("stale subject cleanup blocked: %w", purgeErr), nil
 		}
 	}
 	s.mu.RLock()
@@ -222,7 +251,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	// Waiting for an in-progress Vault commit may outlive the request too.
 	if err := s.actionCanceled(ctx); err != nil {
 		s.mu.Unlock()
-		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err)
+		return http.StatusServiceUnavailable, fmt.Errorf("action canceled: %w", err), nil
 	}
 	oldAtt, knownNetwork := s.subjAtt[subj]
 	knownNetwork = knownNetwork && oldAtt.IP.IsValid()
@@ -238,7 +267,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			// active. Missing metadata here is an internal inconsistency, not a
 			// reason to mutate a live subject or acknowledge an uninstalled update.
 			s.mu.Unlock()
-			return http.StatusInternalServerError, fmt.Errorf("active subject %s has no registered network", subj)
+			return http.StatusInternalServerError, fmt.Errorf("active subject %s has no registered network", subj), nil
 		}
 	}
 	willPurge := (token != nil && (!token.expectedNew.Matches(fence) || !token.purged)) || (token == nil && registered && !old.Matches(fence))
@@ -246,11 +275,11 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		if mightPurge {
 			if precheckedPurgeErr != nil {
 				s.mu.Unlock()
-				return precheckedPurgeStatus, fmt.Errorf("subject rebind blocked: %w", precheckedPurgeErr)
+				return precheckedPurgeStatus, fmt.Errorf("subject rebind blocked: %w", precheckedPurgeErr), nil
 			}
 		} else if memStatus, memErr := s.vaultPurgeMemoryStatusLocked(subj); memErr != nil {
 			s.mu.Unlock()
-			return memStatus, fmt.Errorf("subject rebind blocked: %w", memErr)
+			return memStatus, fmt.Errorf("subject rebind blocked: %w", memErr), nil
 		}
 	}
 	// A null binding may omit attachment only for its own known identity.
@@ -262,13 +291,13 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			att = oldAtt
 		} else if registered || token != nil {
 			s.mu.Unlock()
-			return http.StatusBadRequest, fmt.Errorf("attachment required for registration identity")
+			return http.StatusBadRequest, fmt.Errorf("attachment required for registration identity"), nil
 		}
 	}
 	if (token != nil && token.expectedNew.Matches(fence) && !sameBindingNetwork(token.newNetwork, att)) ||
 		(registered && old.Matches(fence) && knownNetwork && !sameBindingNetwork(oldAtt, att)) {
 		s.mu.Unlock()
-		return http.StatusConflict, fmt.Errorf("same-fence network change for subject %s", subj)
+		return http.StatusConflict, fmt.Errorf("same-fence network change for subject %s", subj), nil
 	}
 	if token != nil && !token.expectedNew.Matches(fence) {
 		// The latest valid, uncanceled SET supersedes an abandoned intent. Its
@@ -286,7 +315,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 	if token != nil {
 		if needsReset {
 			if err := s.unloadEnforcement(subj); err != nil {
-				return http.StatusInternalServerError, fmt.Errorf("superseded registration reset: %w", err)
+				return http.StatusInternalServerError, fmt.Errorf("superseded registration reset: %w", err), nil
 			}
 			s.reg.Unregister(subj)
 			purgeStatus, purgeErr := s.vaultPurgeStatus(subj)
@@ -298,7 +327,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			}
 			if purgeErr != nil { // preserve this exact token through C publication
 				s.mu.Unlock()
-				return normalizePurgeFailureStatus(purgeStatus), fmt.Errorf("subject reset purge: %w", purgeErr)
+				return normalizePurgeFailureStatus(purgeStatus), fmt.Errorf("subject reset purge: %w", purgeErr), nil
 			}
 			sandboxID := s.detachSubjectMemoryStateLocked(subj)
 			token.needsReset = false
@@ -328,7 +357,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			}
 			if rebindPurgeErr != nil {
 				s.mu.Unlock()
-				return normalizePurgeFailureStatus(rebindPurgeStatus), fmt.Errorf("subject rebind purge: %w", rebindPurgeErr)
+				return normalizePurgeFailureStatus(rebindPurgeStatus), fmt.Errorf("subject rebind purge: %w", rebindPurgeErr), nil
 			}
 			sandboxID = s.detachSubjectMemoryStateLocked(subj)
 			s.recordSubjectIntentLocked(subj, token.old, true)
@@ -345,7 +374,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			err := s.nft.Remove(nftCtx, subj)
 			cancel()
 			if err != nil {
-				return http.StatusInternalServerError, fmt.Errorf("old network removal: %w", err)
+				return http.StatusInternalServerError, fmt.Errorf("old network removal: %w", err), nil
 			}
 			s.mu.Lock()
 			token.oldRemoved = true
@@ -355,10 +384,10 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		// Legacy/unknown attempt metadata cannot prove reset will remove old IP
 		// dispatch. A conservative Remove is retryable; do not invent a network.
 		if err := s.unloadEnforcement(subj); err != nil {
-			return http.StatusInternalServerError, fmt.Errorf("unknown network removal: %w", err)
+			return http.StatusInternalServerError, fmt.Errorf("unknown network removal: %w", err), nil
 		}
 		if err := s.reg.UnsetPolicy(subj); err != nil {
-			return http.StatusInternalServerError, err
+			return http.StatusInternalServerError, err, nil
 		}
 	}
 	if !env.Binding.IsRemoval() {
@@ -415,7 +444,7 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 		}
 	}
 	if err != nil {
-		return http.StatusInternalServerError, fmt.Errorf("deny-first install: %w", err)
+		return http.StatusInternalServerError, fmt.Errorf("deny-first install: %w", err), nil
 	}
 	denyFirstInstall := time.Since(installStarted)
 	s.recordRegisteredFence(subj, fence)
@@ -429,31 +458,57 @@ func (s *fastSandboxPolicyServer) applySetBinding(ctx context.Context, env *acti
 			// The durable removal did not confirm: fail the action so the
 			// Fastlet's retry re-runs the purge/tombstone instead of acking
 			// a removal whose file may still carry the removed policy.
-			return http.StatusInternalServerError, fmt.Errorf("policy record removal: %w", err)
+			return http.StatusInternalServerError, fmt.Errorf("policy record removal: %w", err), nil
 		}
 		if state == subject.StateActive {
 			if err := s.revertToDenyFirst(subj, att); err != nil {
-				return http.StatusInternalServerError, err
+				return http.StatusInternalServerError, err, nil
 			}
 		}
 		s.finishRebind(subj, token)
-		s.recordBindingSnapshot(subj, fence)
+		var confirm func() (int, error)
+		s.mu.Lock()
+		d := s.subjectDrain
+		needConfirm := state == subject.StateActive || (d != nil && d.removalConfirmPending[subj].Matches(fence))
+		if needConfirm && d != nil && d.tlsAdmission {
+			if d.removalConfirmPending == nil {
+				d.removalConfirmPending = make(map[subject.Subject]subject.Fencing)
+			}
+			d.removalConfirmPending[subj] = fence
+			intent := s.recordSubjectSnapshotLocked(subj, fence)
+			confirm = s.confirmSnapshotAction(ctx, intent, bindingProxyInstallationNotConfirmed, func() {
+				s.mu.Lock()
+				if d := s.subjectDrain; d != nil && d.removalConfirmPending[subj].Matches(fence) && d.registrations[subj] == intent.registration {
+					delete(d.removalConfirmPending, subj)
+				}
+				s.mu.Unlock()
+			})
+		} else {
+			s.recordSubjectSnapshotLocked(subj, fence)
+		}
+		s.mu.Unlock()
 		log.Infof("subject %s: binding removed (deny-first)", subj)
-		return http.StatusOK, nil
+		return http.StatusOK, nil, confirm
 	}
 	// Install the binding policy (or honor the file-backed record that
 	// supersedes it) through the policy commit protocol.
 	policyStarted := time.Now()
 	if err := s.applyBindingPolicyLocked(subj, fence, pol, state == subject.StateActive); err != nil {
 		log.Errorf("subject %s: binding policy commit failed: %v", subj, err)
-		return http.StatusInternalServerError, fmt.Errorf("binding policy commit: %w", err)
+		return http.StatusInternalServerError, fmt.Errorf("binding policy commit: %w", err), nil
 	}
-	s.recordBindingSnapshot(subj, fence)
+	var confirm func() (int, error)
+	s.mu.Lock()
+	intent := s.recordSubjectSnapshotLocked(subj, fence)
+	if state == subject.StateActive && s.subjectDrain != nil && s.subjectDrain.tlsAdmission {
+		confirm = s.confirmSnapshotAction(ctx, intent, bindingProxyInstallationNotConfirmed, nil)
+	}
+	s.mu.Unlock()
 	s.finishRebind(subj, token)
 	policyCommit := time.Since(policyStarted)
 	log.Infof("subject %s: SET_BINDING applied (state=%s) total=%dms denyFirstInstall=%dms policyCommit=%dms",
 		subj, state, time.Since(setBindingStarted).Milliseconds(), denyFirstInstall.Milliseconds(), policyCommit.Milliseconds())
-	return http.StatusOK, nil
+	return http.StatusOK, nil, confirm
 }
 
 // applyLifecycleHook processes a reached lifecycle checkpoint. runtime-ready
@@ -575,6 +630,7 @@ func (s *fastSandboxPolicyServer) applyLifecycleHook(env *actionhandler.Envelope
 		s.mu.Lock()
 		if s.subjectDrain != nil {
 			delete(s.subjectDrain.revertPending, subj)
+			delete(s.subjectDrain.removalConfirmPending, subj)
 		}
 		s.mu.Unlock()
 		s.recordBindingSnapshot(subj, fence)
