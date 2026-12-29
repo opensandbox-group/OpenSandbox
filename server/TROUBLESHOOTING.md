@@ -1,5 +1,11 @@
 # Troubleshooting
 
+## Kubernetes sandbox creation failed before readiness
+
+Check the `message` returned by `POST /v1/sandboxes`. For `KUBERNETES::POD_FAILED` (HTTP 500) and `KUBERNETES::POD_READY_TIMEOUT` (HTTP 504), the server can include a Pod startup summary before cleanup. For example, `container sandbox terminated (exit=1): Error` means the main process exited before the server observed readiness. Check the image's entrypoint and arguments. An `ImagePullBackOff` indicates that Kubernetes is retrying an image pull.
+
+Use the HTTP status and `code` for programmatic decisions. Details depend on the workload status, available Kubernetes events and the server's read permissions. For Pool sandboxes, check the workload's task status. A warm Pod can serve multiple tasks, so its container logs cannot reliably explain a particular task's failure.
+
 ## `exec /opt/opensandbox/bootstrap.sh: operation not permitted`
 
 If sandbox logs show:
