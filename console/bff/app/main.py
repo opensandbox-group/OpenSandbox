@@ -26,7 +26,7 @@ from app.history import reconcile
 from app.history.store import close_history_pool, init_history_pool
 from app.lifecycle import LifecycleClient, bind_http_client
 from app.platform_settings import init_platform_settings
-from app.routes import admin, auth, history, pools, sandboxes, shell, snapshots
+from app.routes import admin, auth, history, platform, pools, sandboxes, shell, snapshots
 
 _history_poll_task: asyncio.Task[None] | None = None
 
@@ -97,4 +97,6 @@ api.include_router(snapshots.router)
 api.include_router(pools.router)
 api.include_router(admin.router)
 api.include_router(history.router)
+api.include_router(platform.router)
+api.include_router(platform.admin_router)
 app.mount("/api", api)

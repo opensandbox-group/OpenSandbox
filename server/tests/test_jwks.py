@@ -431,3 +431,295 @@ def test_pool_refresh_failure_serves_cached_v1_returns_503_for_v2_and_recovers()
     assert resp_v2.status_code == 200
     assert resp_v2.json()["keys"][0]["kid"] == "pool.pool-a.v2"
 
+
+def test_sidecar_invalidation_during_inflight_lookup_does_not_resurrect_stale_entry():
+    import threading
+
+    material = generate_sidecar_signing_material("sbx-race", scope="tenant-a")
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+    retired = False
+
+    def sidecar_reader(_scope: str, _sbx: str, _kid: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            assert release.wait(timeout=5.0)
+            # Snapshot read before deletion/rotation completed.
+            return material.jwk
+        return None if retired else material.jwk
+
+    svc = JWKSService(
+        secret_names=[],
+        reader=lambda _n: None,
+        sidecar_reader=sidecar_reader,
+    )
+
+    result_box: list[dict | None] = []
+    t = threading.Thread(target=lambda: result_box.append(svc.get(material.kid)))
+    t.start()
+    assert started.wait(timeout=5.0)
+
+    # Sandbox is deleted while the lookup is in flight.
+    retired = True
+    svc.invalidate_sandbox("sbx-race")
+
+    release.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+
+    # The stale pre-invalidation JWK must not remain cached.
+    assert svc.get(material.kid) is None
+    assert calls == 2
+
+
+def test_sidecar_invalidate_kid_during_inflight_miss_does_not_cache_stale_404():
+    import threading
+
+    material = generate_sidecar_signing_material("sbx-resume", scope="tenant-a")
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+    ready = False
+
+    def sidecar_reader(_scope: str, _sbx: str, _kid: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            assert release.wait(timeout=5.0)
+            return None
+        return material.jwk if ready else None
+
+    svc = JWKSService(
+        secret_names=[],
+        reader=lambda _n: None,
+        sidecar_reader=sidecar_reader,
+    )
+
+    t = threading.Thread(target=lambda: svc.get(material.kid))
+    t.start()
+    assert started.wait(timeout=5.0)
+
+    # New incarnation becomes active and invalidates the kid while the negative read is in flight.
+    ready = True
+    svc.invalidate_kid(material.kid)
+
+    release.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+
+    # Next lookup must observe the new JWK immediately instead of a cached 404.
+    assert svc.get(material.kid) == material.jwk
+    assert calls == 2
+
+
+def test_sidecar_set_reader_during_inflight_lookup_does_not_poison_new_reader():
+    import threading
+
+    material = generate_sidecar_signing_material("sbx-swap", scope="tenant-a")
+    started = threading.Event()
+    release = threading.Event()
+    new_reader_calls = 0
+
+    def old_reader(_scope: str, _sbx: str, _kid: str):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return None
+
+    def new_reader(_scope: str, _sbx: str, _kid: str):
+        nonlocal new_reader_calls
+        new_reader_calls += 1
+        return material.jwk
+
+    svc = JWKSService(
+        secret_names=[],
+        reader=lambda _n: None,
+        sidecar_reader=old_reader,
+    )
+
+    t = threading.Thread(target=lambda: svc.get(material.kid))
+    t.start()
+    assert started.wait(timeout=5.0)
+
+    svc.set_sidecar_reader(new_reader)
+
+    release.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+
+    assert svc.get(material.kid) == material.jwk
+    assert new_reader_calls == 1
+
+
+def test_sidecar_singleflight_preserved_across_waiters_and_refreshes_clock():
+    import threading
+
+    material = generate_sidecar_signing_material("sbx-sf", scope="tenant-a")
+    now_box = [100.0]
+
+    first_started = threading.Event()
+    first_release = threading.Event()
+    second_started = threading.Event()
+    second_release = threading.Event()
+
+    state_lock = threading.Lock()
+    calls = 0
+    active_calls = 0
+    max_active_calls = 0
+
+    def sidecar_reader(_scope: str, _sbx: str, _kid: str):
+        nonlocal calls, active_calls, max_active_calls
+        with state_lock:
+            calls += 1
+            call_num = calls
+            active_calls += 1
+            max_active_calls = max(max_active_calls, active_calls)
+        try:
+            if call_num == 1:
+                first_started.set()
+                assert first_release.wait(timeout=5.0)
+                raise JWKSBackendError("transient error")
+            if call_num == 2:
+                second_started.set()
+                assert second_release.wait(timeout=5.0)
+                # Advance clock during the RPC to verify cache timestamp uses completion time.
+                now_box[0] = 120.0
+                return material.jwk
+            return material.jwk
+        finally:
+            with state_lock:
+                active_calls -= 1
+
+    svc = JWKSService(
+        secret_names=[],
+        reader=lambda _n: None,
+        cache_ttl=45.0,
+        clock=lambda: now_box[0],
+        sidecar_reader=sidecar_reader,
+    )
+
+    errors: list[Exception] = []
+    results: list[dict | None] = []
+
+    def run_first():
+        try:
+            svc.get(material.kid)
+        except JWKSBackendError as exc:
+            errors.append(exc)
+
+    def run_waiter():
+        results.append(svc.get(material.kid))
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    assert first_started.wait(timeout=5.0)
+
+    # Queue t2 behind t1 on the same flight lock.
+    t2 = threading.Thread(target=run_waiter)
+    t2.start()
+    import time
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        flight = svc._sidecar_flights.get(material.kid)
+        if flight is not None and flight.waiters >= 2:
+            break
+        time.sleep(0.005)
+    assert svc._sidecar_flights[material.kid].waiters == 2
+    # Give t2 a moment to block on flight.lock after incrementing waiters.
+    time.sleep(0.02)
+
+    # Release t1 (fails with JWKSBackendError); t2 now enters sidecar_reader.
+    first_release.set()
+    t1.join(timeout=5.0)
+    assert len(errors) == 1
+    assert second_started.wait(timeout=5.0)
+
+    # While t2 is in flight, start t3 for the same kid: it must serialize behind t2,
+    # not start a concurrent backend read.
+    t3 = threading.Thread(target=run_waiter)
+    t3.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        flight = svc._sidecar_flights.get(material.kid)
+        if flight is not None and flight.waiters >= 2:
+            break
+        time.sleep(0.005)
+    assert svc._sidecar_flights[material.kid].waiters == 2
+    time.sleep(0.02)
+
+    second_release.set()
+    t2.join(timeout=5.0)
+    t3.join(timeout=5.0)
+
+    assert max_active_calls == 1
+    assert calls == 2
+    assert results == [material.jwk, material.jwk]
+    assert svc._sidecar_flights == {}
+
+    # Cached at t=120 with TTL=45 -> still fresh at t=160 (would have expired at t=145 if stamped at t=100).
+    now_box[0] = 160.0
+    assert svc.get(material.kid) == material.jwk
+    assert calls == 2
+
+
+def test_sidecar_waiter_queued_during_invalidation_reads_fresh_value():
+    import threading
+    import time
+
+    material = generate_sidecar_signing_material("sbx-waiter", scope="tenant-a")
+    first_started = threading.Event()
+    first_release = threading.Event()
+    calls = 0
+    retired = False
+
+    def sidecar_reader(_scope: str, _sbx: str, _kid: str):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            first_started.set()
+            assert first_release.wait(timeout=5.0)
+            return material.jwk
+        return None if retired else material.jwk
+
+    svc = JWKSService(
+        secret_names=[],
+        reader=lambda _n: None,
+        sidecar_reader=sidecar_reader,
+    )
+
+    t1_results: list[dict | None] = []
+    t2_results: list[dict | None] = []
+
+    t1 = threading.Thread(target=lambda: t1_results.append(svc.get(material.kid)))
+    t1.start()
+    assert first_started.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=lambda: t2_results.append(svc.get(material.kid)))
+    t2.start()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        flight = svc._sidecar_flights.get(material.kid)
+        if flight is not None and flight.waiters >= 2:
+            break
+        time.sleep(0.005)
+    assert svc._sidecar_flights[material.kid].waiters == 2
+
+    # Invalidate while t1 is reading and t2 is waiting on the same flight.
+    retired = True
+    svc.invalidate_sandbox("sbx-waiter")
+
+    first_release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    # t1 skipped caching the invalidated result, so queued t2 performed a fresh read.
+    assert t2_results == [None]
+    assert calls == 2
+    assert svc._sidecar_flights == {}
+
+
+

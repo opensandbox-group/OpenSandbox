@@ -145,6 +145,7 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 	nftCommitted := false
 	if s.nft != nil {
 		s.invalidateRevisionBootstrapLocked()
+		s.clearResolveAdmission()
 		if err := s.nft.ApplyStatic(ctx, nftPolicy); err != nil {
 			if nftables.ApplyEffectOf(err) != nftables.ApplyUnchanged {
 				s.requireRevisionRecoveryLocked(revisionRecoveryExternalEffectsUnknown)
@@ -154,6 +155,8 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 			}
 			if s.revisionRecovery.recoveryErrorLocked() != nil {
 				s.detachRevisionMutationLocked(m)
+			} else {
+				s.publishResolveAdmissionLocked(m)
 			}
 			return nil, &nftables.ApplyError{Effect: nftables.ApplyEffectOf(err), Err: errRevisionPolicyNft}
 		}
@@ -167,11 +170,12 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 		}
 		return nil, err
 	}
-	if err := updateRevisionSnapshotLocked(ctx, session, config, snapshot, candidate.PolicyEpoch(), candidate.Digest()); err != nil {
+	if err := updateRevisionSnapshotLocked(ctx, session, config, snapshot, candidate.PolicyEpoch(), candidate.Digest(), s.clearResolveAdmission); err != nil {
 		// Rejection cannot undo committed nft rules, dynamic sets, conntrack or sent
 		// requests. Never replay old nft as a healthy rollback.
 		if !nftCommitted && errors.Is(err, revision.ErrPrepareRejected) {
 			if restoreErr := restore(); restoreErr == nil {
+				s.publishResolveAdmissionLocked(m)
 				return nil, err
 			}
 		}
@@ -184,6 +188,7 @@ func (s *policyServer) applyRevisionPolicyLocked(ctx context.Context, m *mitmTra
 		s.detachRevisionMutationLocked(m)
 		return nil, revision.ErrTransportUnavailable
 	}
+	s.publishResolveAdmissionLocked(m)
 	return base, nil
 }
 

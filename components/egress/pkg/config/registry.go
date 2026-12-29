@@ -48,6 +48,7 @@ func AllEnvSpecs() []EnvSpec {
 		{Key: constants.EnvMaxEgressRules, Category: "policy", Type: "int", Default: "4096", Description: "Maximum egress rules per policy (0 disables cap)"},
 		{Key: constants.EnvEgressPolicyDir, Category: "policy", Type: "path", Description: "Fast Sandbox per-subject persistent policy directory"},
 		{Key: constants.EnvEgressVaultDir, Category: "policy", Type: "path", Description: "Fast Sandbox per-subject persistent vault directory"},
+		{Key: constants.EnvEgressVaultKeyringFile, Category: "vault", Type: "path", Description: "Fast Sandbox credential vault at-rest encryption keyring JSON file"},
 
 		// DNS & Firewall
 		{Key: constants.EnvDNSUpstream, Category: "dns", Type: "csv(ip[:port])", Description: "Comma-separated literal upstream DNS resolvers"},
