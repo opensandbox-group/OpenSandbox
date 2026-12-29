@@ -8,7 +8,7 @@ description: Web UI and FastAPI BFF for managing sandboxes, endpoints, and diagn
 OpenSandbox ships an optional web console under [`console/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/console) (React SPA + FastAPI BFF) for day-to-day sandbox management:
 
 - **Sign in safely**: Authenticate with a tenant API key or platform `BFF_ADMIN_TOKEN`. The BFF holds credentials server-side and issues `httpOnly` session cookies so API keys never enter browser storage.
-- **Lifecycle operations**: List, create, renew, and terminate sandboxes, open an interactive browser shell (`/sandboxes/:id/shell` bridged through BFF WebSocket to `execd` PTY), inspect exposed endpoints, and view workload diagnostics (note that `/pools` views are platform-scoped rather than tenant-isolated).
+- **Lifecycle operations**: List, create, renew, and terminate sandboxes, open an interactive browser shell (`/sandboxes/:id/shell` bridged through BFF WebSocket to `execd` PTY), inspect exposed endpoints, and view workload diagnostics. Admins select a tenant on `/pools` to manage pools in that tenant's namespace.
 
 ```text
 Browser ──(httpOnly cookie)──► Console Web (SPA) ──► Console BFF (/api) ──► Lifecycle Server (/v1)
