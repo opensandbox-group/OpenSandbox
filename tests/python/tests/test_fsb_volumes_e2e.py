@@ -270,6 +270,66 @@ def _read_claim_meta(claim_name: str) -> dict | None:
         return None
 
 
+def _log_claim_recovery_diagnostics(
+    claim_name: str,
+    *,
+    previous_sandbox_id: str,
+    fastlet_pod: str,
+) -> None:
+    """Capture claim meta.json and owning fastlet logs immediately on failure.
+
+    Later tests (e.g. test_12 fastlet crash recovery) may terminate the fastlet
+    Pod before the end-of-suite dump runs, erasing the quiesce log line that
+    explained why ``needsRecovery`` was set.
+    """
+    logger.error(
+        "[diag] claim=%s meta.json=%r (prev_sandbox=%s fastlet_pod=%s)",
+        claim_name,
+        _read_claim_meta(claim_name),
+        previous_sandbox_id,
+        fastlet_pod or "<unknown>",
+    )
+    if not fastlet_pod or not _kubectl_available():
+        return
+    proc = _kubectl(
+        "-n",
+        VOLUME_KUBE_NS,
+        "logs",
+        fastlet_pod,
+        "-c",
+        "fastlet",
+        "--tail=300",
+        check=False,
+    )
+    if proc.returncode != 0:
+        logger.error(
+            "[diag] failed to fetch logs for fastlet pod %s (rc=%d): %s",
+            fastlet_pod,
+            proc.returncode,
+            proc.stderr.strip(),
+        )
+        return
+    needles = (
+        previous_sandbox_id,
+        claim_name,
+        "quiesce",
+        "NeedsRecovery",
+        "busyMounts",
+        "lifecycle.go",
+    )
+    lines = proc.stdout.splitlines()
+    matched = [line for line in lines if any(needle and needle in line for needle in needles)]
+    excerpt = matched[-40:] if matched else lines[-30:]
+    if excerpt:
+        logger.error(
+            "[diag] fastlet pod %s relevant log lines (%d/%d):\n%s",
+            fastlet_pod,
+            len(excerpt),
+            len(lines),
+            "\n".join(excerpt),
+        )
+
+
 def _assert_api_error(exc: SandboxApiException, *, status_code: int, code: str) -> None:
     assert exc.status_code == status_code, (
         f"expected HTTP {status_code}, got {exc.status_code} ({exc})"
@@ -509,7 +569,10 @@ PY
             ],
             metadata={"origin": "fsb-volumes-e2e-5k-write"},
         )
+        writer_fastlet = ""
         try:
+            if _kubectl_available():
+                _, writer_fastlet = _sandbox_node_and_fastlet(writer.id)
             write_out = (await _run_ok(writer, write_script)).strip().splitlines()[-1]
             write_stats = json.loads(write_out)
             logger.info(
@@ -525,22 +588,30 @@ PY
 
         _maybe_e2fsck_claim(claim)
 
-        verifier = await Sandbox.create_from_template(
-            SECONDARY_PCI_TEMPLATE_ID,
-            timeout=timedelta(minutes=30),
-            secure_access=FSB_SECURE_ACCESS,
-            ready_timeout=WARM_READY_TIMEOUT,
-            connection_config=connection_config,
-            volumes=[
-                Volume(
-                    name="bench",
-                    pvc=PVC(claim_name=claim, create_if_not_exists=False),
-                    mount_path="/mnt/bench",
-                    read_only=True,
-                )
-            ],
-            metadata={"origin": "fsb-volumes-e2e-5k-verify"},
-        )
+        try:
+            verifier = await Sandbox.create_from_template(
+                SECONDARY_PCI_TEMPLATE_ID,
+                timeout=timedelta(minutes=30),
+                secure_access=FSB_SECURE_ACCESS,
+                ready_timeout=WARM_READY_TIMEOUT,
+                connection_config=connection_config,
+                volumes=[
+                    Volume(
+                        name="bench",
+                        pvc=PVC(claim_name=claim, create_if_not_exists=False),
+                        mount_path="/mnt/bench",
+                        read_only=True,
+                    )
+                ],
+                metadata={"origin": "fsb-volumes-e2e-5k-verify"},
+            )
+        except SandboxApiException:
+            _log_claim_recovery_diagnostics(
+                claim,
+                previous_sandbox_id=writer.id,
+                fastlet_pod=writer_fastlet,
+            )
+            raise
         try:
             verify_out = (await _run_ok(verifier, verify_script)).strip().splitlines()[-1]
             verify_stats = json.loads(verify_out)
