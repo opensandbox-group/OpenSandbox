@@ -549,7 +549,7 @@ class SandboxSync:
             volumes: Optional list of volumes to mount in the sandbox.
             connection_config: Connection configuration
             health_check: Custom sync health check function
-            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
+            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health. Must be positive.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
             lifecycle: Optional pre-start and periodic lifecycle hooks.
 
@@ -658,7 +658,7 @@ class SandboxSync:
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
             connection_config: Connection configuration
             health_check: Custom sync health check function
-            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
+            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health. Must be positive.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
 
         Returns:
