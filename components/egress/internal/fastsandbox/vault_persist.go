@@ -344,7 +344,8 @@ func (s *fastSandboxPolicyServer) healDegradedVaultSubject(subj subject.Subject)
 		return
 	}
 	entry, ok := s.vaults[subj]
-	if !ok || entry.fence != fence || !entry.vaultStateUnknown || !entry.allowLifecyclePurge {
+	// A reload may delete the file, so it waits for a pending checkpoint abort.
+	if !ok || entry.fence != fence || !entry.vaultStateUnknown || !entry.allowLifecyclePurge || s.checkpointFences[subj].vault != nil {
 		s.mu.RUnlock()
 		return
 	}

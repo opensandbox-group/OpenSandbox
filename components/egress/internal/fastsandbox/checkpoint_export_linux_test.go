@@ -530,9 +530,9 @@ func TestCheckpointExportAbortReencryptsAfterKeyRotation(t *testing.T) {
 	require.Equal(t, 200, doVault(t, s, "GET", testUID, "", "").Code)
 }
 
-// Healing reloads the Vault from disk, where the marker of an unconfirmed
-// abort is already gone. The file must stay untouched until the confirmation.
-func TestCheckpointExportUnconfirmedAbortBlocksReencryption(t *testing.T) {
+// Healing may delete or re-encrypt the file. After an unconfirmed abort the
+// marker is already gone from disk, so healing has to wait for confirmation.
+func TestCheckpointExportUnconfirmedAbortDefersHealing(t *testing.T) {
 	s, reg, _ := fastSandboxTestServer(t)
 	mutationPersistence(t, s)
 	k1, k2 := testSealKey(1), testSealKey(2)
@@ -562,8 +562,7 @@ func TestCheckpointExportUnconfirmedAbortBlocksReencryption(t *testing.T) {
 	rewrite("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
 	nextKeys.RefreshIfChanged()
 	next.healDegradedVaults()
-	require.Empty(t, next.actionStatusResponse().DegradedVaults)
-	next.resealLiveVaults()
+	require.Equal(t, []string{testUID}, next.actionStatusResponse().DegradedVaults)
 	require.Equal(t, []string{"k1"}, next.actionStatusResponse().VaultLocalKeyIds)
 	require.Equal(t, 409, doVault(t, next, "GET", testUID, "", "").Code)
 
@@ -573,4 +572,49 @@ func TestCheckpointExportUnconfirmedAbortBlocksReencryption(t *testing.T) {
 		return len(ids) == 1 && ids[0] == "k2"
 	}, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, 200, doVault(t, next, "GET", testUID, "", "").Code)
+}
+
+// The marker can reach the disk although its export reported a failure. That
+// seal exists only on disk, but rotation skips the Vault all the same.
+func TestCheckpointExportAbortReencryptsAfterFailedSeal(t *testing.T) {
+	s, reg, _ := fastSandboxTestServer(t)
+	mutationPersistence(t, s)
+	k1, k2 := testSealKey(1), testSealKey(2)
+	kw, _, rewrite := newTestKeyringWatcher(t, "k1", map[string][]byte{"k1": k1})
+	s.SetVaultKeyring(kw)
+	kw.SetOnKeyringChange(nil)
+	setBindingAndReady(t, s, reg, testUID, testIP, vaultAllowPolicy())
+	require.Equal(t, 201, doVault(t, s, "POST", testUID, vaultCredential(), "").Code)
+	c := actionhandler.CheckpointExport{UID: "a", Epoch: s.actionStatusResponse().CheckpointExportEpoch, HandlerInstanceID: s.instanceID}
+	marker := filepath.Join(s.vaultFiles.dir, testUID+".json.sealed")
+	open := s.vaultFiles.newFile
+	s.vaultFiles.newFile = func(path string) (vaultFileStore, error) {
+		f, err := open(path)
+		if path == marker {
+			return unconfirmedSave{f}, err
+		}
+		return f, err
+	}
+	checkpointAction(t, s, "VAULT_EXPORT", filepath.Join(t.TempDir(), "vault.json"), c, 500)
+	require.FileExists(t, marker)
+	s.vaultFiles.newFile = open
+
+	rewrite("..v2", "k2", map[string][]byte{"k1": k1, "k2": k2}, "")
+	kw.RefreshIfChanged()
+	s.resealLiveVaults()
+	require.Equal(t, []string{"k1"}, s.actionStatusResponse().VaultLocalKeyIds)
+	checkpointAction(t, s, "VAULT_ABORT_EXPORT", "", c, 200)
+	require.Eventually(t, func() bool {
+		ids := s.actionStatusResponse().VaultLocalKeyIds
+		return len(ids) == 1 && ids[0] == "k2"
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+type unconfirmedSave struct{ vaultFileStore }
+
+func (f unconfirmedSave) SaveRaw(data []byte) (policy.FileMutationState, error) {
+	if _, err := f.vaultFileStore.SaveRaw(data); err != nil {
+		return policy.FileUnknown, err
+	}
+	return policy.FileUnknown, errors.New("directory sync unconfirmed after rename")
 }

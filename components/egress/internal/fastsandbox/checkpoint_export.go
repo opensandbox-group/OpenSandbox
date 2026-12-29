@@ -344,6 +344,7 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 	}
 
 	var keyID string
+	var heal bool
 	s.mu.Lock()
 	*pending = nil
 	if registered && c.HandlerInstanceID == s.instanceID {
@@ -356,10 +357,11 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 		delete(s.checkpointFences, subj)
 	}
 	if vault {
-		if entry, ok := s.vaults[subj]; ok && sealed {
+		if entry, ok := s.vaults[subj]; ok {
 			entry.sealed = false
 			s.setSubjectVaultEntryLocked(subj, entry)
 			keyID = entry.localKeyID
+			heal = entry.vaultStateUnknown
 		}
 	} else if entry := s.policies[subj]; entry != nil {
 		if entry.sealsNothing() {
@@ -370,9 +372,11 @@ func (s *fastSandboxPolicyServer) abortCheckpointExport(env *actionhandler.Envel
 		entry.sealed = false
 	}
 	s.mu.Unlock()
-	// Key rotation skips sealed Vaults, so catch up once the seal is gone. The
+	// Healing and key rotation skip a sealed Vault, so catch up now. The
 	// keyring may notify on reload and must be read outside s.mu.
-	if kr := s.currentVaultKeyring(); keyID != "" && kr != nil && keyID != kr.ActiveKid() {
+	if heal {
+		s.scheduleHealDegradedVaults()
+	} else if kr := s.currentVaultKeyring(); keyID != "" && kr != nil && keyID != kr.ActiveKid() {
 		s.scheduleSubjectVaultReseal(subj)
 	}
 	return http.StatusOK, nil
