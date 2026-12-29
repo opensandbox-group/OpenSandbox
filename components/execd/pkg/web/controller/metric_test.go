@@ -76,6 +76,71 @@ func TestGetMetricsReturnsPublishedSampleDuringNextCPUWindow(t *testing.T) {
 	})
 }
 
+func TestGetMetricsWaitsForInitialSnapshot(t *testing.T) {
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "wait-test"})
+	t.Cleanup(func() { binding.Apply(previous) })
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := resources.StartSampler(ctx)
+		defer func() {
+			cancel()
+			<-done
+		}()
+		_, ok := resources.Latest()
+		require.False(t, ok, "cold allocation must not have a snapshot yet")
+
+		ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+		start := time.Now()
+		ctrl.GetMetrics()
+		elapsed := time.Since(start)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Greater(t, elapsed, time.Duration(0))
+		assert.Less(t, elapsed, metricSnapshotWaitTimeout)
+
+		var metrics model.Metrics
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &metrics))
+		assert.Greater(t, metrics.CpuCount, 0.0)
+		assert.Greater(t, metrics.MemTotalMiB, 0.0)
+	})
+}
+
+func TestGetMetricsDoesNotWaitAfterAccessChange(t *testing.T) {
+	previous := binding.Apply(&binding.RuntimeBinding{SandboxID: "original"})
+	t.Cleanup(func() { binding.Apply(previous) })
+
+	ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return resources.Snapshot{}, false }
+	waitCalled := false
+	ctrl.waitSnapshot = func(context.Context) error {
+		waitCalled = true
+		return nil
+	}
+
+	binding.Apply(&binding.RuntimeBinding{SandboxID: "new"})
+	ctrl.GetMetrics()
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.False(t, waitCalled, "must not wait once request admission is invalidated")
+}
+
+func TestGetMetricsWaitFailureReturns500(t *testing.T) {
+	ctrl, w := setupMetricController(http.MethodGet, "/metrics")
+	ctrl.readSnapshot = func() (resources.Snapshot, bool) { return resources.Snapshot{}, false }
+	waitCalled := false
+	ctrl.waitSnapshot = func(ctx context.Context) error {
+		waitCalled = true
+		_, hasDeadline := ctx.Deadline()
+		assert.True(t, hasDeadline, "wait must be bounded by a deadline")
+		return context.DeadlineExceeded
+	}
+	ctrl.GetMetrics()
+	require.True(t, waitCalled)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	var response model.ErrorResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+	assert.Equal(t, model.ErrorCodeRuntimeError, response.Code)
+	assert.Equal(t, "error reading runtime metrics. resource snapshot unavailable", response.Message)
+}
+
 func TestGetMetricsUnavailable(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -91,6 +156,7 @@ func TestGetMetricsUnavailable(t *testing.T) {
 			ctrl, w := setupMetricController(http.MethodGet, "/metrics")
 			tc.sample.Revision = binding.CurrentSnapshot()
 			ctrl.readSnapshot = func() (resources.Snapshot, bool) { return tc.sample, tc.ok }
+			ctrl.waitSnapshot = nil
 			ctrl.GetMetrics()
 			require.Equal(t, http.StatusInternalServerError, w.Code)
 			var response model.ErrorResponse

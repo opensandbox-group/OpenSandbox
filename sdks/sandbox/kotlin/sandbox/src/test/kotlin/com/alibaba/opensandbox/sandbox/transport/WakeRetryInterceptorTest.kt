@@ -300,14 +300,16 @@ class WakeRetryInterceptorTest {
                 .url(server.url("/"))
                 .post("x".toRequestBody())
                 .build()
-        val response = OkHttpClient.Builder().build().newCall(req).execute()
-        response.close()
+        try {
+            code.newCall(req).execute().close()
+        } catch (_: RetryDeadlineExceededException) {
+            // If wall-clock scheduling after Attempt 1 consumed the 200ms budget,
+            // Attempt 2 aborts immediately after recording the clamped sleep.
+        }
         // The interceptor clamped the sleep; verify via the recorded sleep and
         // that the call did not take anywhere near 30s.
         val elapsed = Duration.ofNanos(System.nanoTime() - started)
         assertTrue(elapsed < Duration.ofSeconds(5), "elapsed=$elapsed")
-        if (slept != null) {
-            assertTrue(slept!! <= Duration.ofMillis(300), "slept=$slept")
-        }
+        assertTrue(slept != null && slept!! <= Duration.ofMillis(200), "slept=$slept")
     }
 }

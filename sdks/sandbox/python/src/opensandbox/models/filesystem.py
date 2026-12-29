@@ -100,6 +100,74 @@ class AsyncReadBytesStream(Protocol):
     ) -> None: ...
 
 
+class FilesystemEvent(BaseModel):
+    """
+    One event of a filesystem watch.
+
+    ``type`` is ``init`` first, once the watch is live; then ``create``,
+    ``write``, ``remove``, ``rename`` or ``chmod`` for a change; ``overflow``
+    when events were lost, so rescan; and ``error`` when the stream ends with a
+    failure. A ``rename`` with ``new_path`` is a move within the watched tree;
+    without it, a move out of the tree. A move into the tree is a ``create``.
+    Types added by newer servers are passed through.
+    """
+
+    type: str = Field(description="Event type")
+    path: str | None = Field(
+        default=None,
+        description="Entry that changed, or the watched directory on init",
+    )
+    new_path: str | None = Field(
+        default=None, description="Destination of a rename within the watched tree"
+    )
+    is_dir: bool | None = Field(
+        default=None, description="Whether the entry is a directory, on change events"
+    )
+    recursive: bool | None = Field(
+        default=None, description="Whether subdirectories are watched, on init"
+    )
+    error: str | None = Field(default=None, description="Why the stream ended, on error")
+    timestamp: int = Field(description="When execd read the event (Unix milliseconds)")
+
+
+class FilesystemWatch(Protocol):
+    """Closeable synchronous stream of filesystem events."""
+
+    def __iter__(self) -> Iterator[FilesystemEvent]: ...
+
+    def __next__(self) -> FilesystemEvent: ...
+
+    def close(self) -> None: ...
+
+    def __enter__(self) -> "FilesystemWatch": ...
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object | None,
+    ) -> None: ...
+
+
+class AsyncFilesystemWatch(Protocol):
+    """Closeable asynchronous stream of filesystem events."""
+
+    def __aiter__(self) -> AsyncIterator[FilesystemEvent]: ...
+
+    async def __anext__(self) -> FilesystemEvent: ...
+
+    async def aclose(self) -> None: ...
+
+    async def __aenter__(self) -> "AsyncFilesystemWatch": ...
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: object | None,
+    ) -> None: ...
+
+
 class EntryInfo(BaseModel):
     """
     Metadata information for a file or directory entry.

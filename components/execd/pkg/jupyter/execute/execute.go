@@ -354,7 +354,9 @@ func (c *Client) registerExecuteCodeStreamHandlersLocked(state *streamExecutionS
 		}
 	}
 	register(MsgExecuteInput, func(*Message) {})
-	register(MsgDisplayData, func(*Message) {})
+	register(MsgDisplayData, func(msg *Message) {
+		c.handleDisplayData(msg, state, resultChan)
+	})
 	register(MsgExecuteReply, func(msg *Message) {
 		c.handleExecuteReply(msg, state, resultChan)
 	})
@@ -470,6 +472,24 @@ func (c *Client) handleExecuteResult(msg *Message, state *streamExecutionState, 
 	state.resultMutex.Lock()
 	state.result.ExecutionCount = execResult.ExecutionCount
 	state.resultMutex.Unlock()
+}
+
+func (c *Client) handleDisplayData(msg *Message, state *streamExecutionState, resultChan chan *ExecutionResult) {
+	if msg.ParentHeader.MessageID != state.requestID {
+		return
+	}
+
+	var display DisplayData
+	if err := json.Unmarshal(msg.Content, &display); err != nil {
+		return
+	}
+	if len(display.Data) == 0 {
+		return
+	}
+
+	state.sendOutput(resultChan, &ExecutionResult{
+		ExecutionData: display.Data,
+	})
 }
 
 func (c *Client) handleStreamOutput(msg *Message, state *streamExecutionState, resultChan chan *ExecutionResult) {

@@ -13,7 +13,11 @@
 // limitations under the License.
 
 import type { ExecdClient, ExecdPaths } from "@alibaba-group/opensandbox/internal";
-import { inferExecutionExitCode } from "@alibaba-group/opensandbox/internal";
+import {
+  inferExecutionExitCode,
+  parseJsonEventStream,
+  throwOnOpenApiFetchError,
+} from "@alibaba-group/opensandbox/internal";
 import type { ServerStreamEvent } from "@alibaba-group/opensandbox";
 import type { Execution, ExecutionHandlers } from "@alibaba-group/opensandbox";
 import {
@@ -22,9 +26,7 @@ import {
 } from "@alibaba-group/opensandbox";
 
 import type { Codes } from "../services/codes.js";
-import type { CodeContext, SupportedLanguage } from "../models.js";
-import { throwOnOpenApiFetchError } from "./openapiError.js";
-import { parseJsonEventStream } from "./sse.js";
+import type { CodeContext, RunCodeRequest, SupportedLanguage } from "../models.js";
 
 type ApiCreateContextRequest =
   ExecdPaths["/code/context"]["post"]["requestBody"]["content"]["application/json"];
@@ -34,8 +36,12 @@ type ApiGetContextOk =
   ExecdPaths["/code/contexts/{context_id}"]["get"]["responses"][200]["content"]["application/json"];
 type ApiListContextsOk =
   ExecdPaths["/code/contexts"]["get"]["responses"][200]["content"]["application/json"];
-type ApiRunCodeRequest =
-  ExecdPaths["/code"]["post"]["requestBody"]["content"]["application/json"];
+type ApiRunCodeRequest = Omit<
+  ExecdPaths["/code"]["post"]["requestBody"]["content"]["application/json"],
+  "cancel_on_disconnect"
+> & {
+  cancel_on_disconnect?: boolean;
+};
 
 /**
  * Single-layer codes adapter for the Code Interpreter SDK.
@@ -47,6 +53,14 @@ function joinUrl(baseUrl: string, pathname: string): string {
   const base = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
   const path = pathname.startsWith("/") ? pathname : `/${pathname}`;
   return `${base}${path}`;
+}
+
+function toApiRunCodeRequest(req: RunCodeRequest): ApiRunCodeRequest {
+  return {
+    code: req.code,
+    context: req.context,
+    ...(req.cancelOnDisconnect ? { cancel_on_disconnect: true } : {}),
+  };
 }
 
 export class CodesAdapter implements Codes {
@@ -146,16 +160,15 @@ export class CodesAdapter implements Codes {
     return true;
   }
 
-  async *runStream(req: ApiRunCodeRequest, signal?: AbortSignal): AsyncIterable<ServerStreamEvent> {
+  async *runStream(req: RunCodeRequest, signal?: AbortSignal): AsyncIterable<ServerStreamEvent> {
     const url = joinUrl(this.opts.baseUrl, "/code");
-    const body = JSON.stringify(req);
+    const body = JSON.stringify(toApiRunCodeRequest(req));
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/event-stream");
+    headers.set("content-type", "application/json");
     const res = await this.fetch(url, {
       method: "POST",
-      headers: {
-        "accept": "text/event-stream",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body,
       signal,
     });
@@ -167,7 +180,13 @@ export class CodesAdapter implements Codes {
 
   async run(
     code: string,
-    opts: { context?: CodeContext; language?: SupportedLanguage; handlers?: ExecutionHandlers; signal?: AbortSignal } = {},
+    opts: {
+      context?: CodeContext;
+      language?: SupportedLanguage;
+      handlers?: ExecutionHandlers;
+      signal?: AbortSignal;
+      cancelOnDisconnect?: boolean;
+    } = {},
   ): Promise<Execution> {
     if (!code.trim()) {
       throw new InvalidArgumentException({ message: "Code cannot be empty" });
@@ -187,10 +206,10 @@ export class CodesAdapter implements Codes {
         ? { language: opts.language }
         : { language: "python" });
 
-    // Make the OpenAPI contract explicit so backend schema changes surface quickly.
-    const req: ApiRunCodeRequest = {
+    const req: RunCodeRequest = {
       code,
       context: { id: context.id, language: context.language },
+      ...(opts.cancelOnDisconnect ? { cancelOnDisconnect: true } : {}),
     };
 
     const execution: Execution = {

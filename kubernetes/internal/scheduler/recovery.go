@@ -17,6 +17,7 @@ package scheduler
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	v1 "k8s.io/api/core/v1"
@@ -34,7 +35,7 @@ func (sch *defaultTaskScheduler) recover() error {
 	return nil
 }
 
-func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
+func (sch *defaultTaskScheduler) recoverTaskNodesStatus() (err error) {
 	ips := make([]string, 0, len(sch.allPods)/2)
 	pods := make([]*v1.Pod, 0, len(sch.allPods)/2)
 	for i := range sch.allPods {
@@ -52,6 +53,8 @@ func (sch *defaultTaskScheduler) recoverTaskNodesStatus() error {
 	// the recovery may complete after the agent has already finished stopping the task and returned an empty task list.
 	// This could cause the scheduler to be unable to determine whether the task was never executed or has already completed.
 	// It might lead to duplicate execution, but it ensures at-least-once delivery semantics.
+	start := time.Now()
+	defer func() { recordStartup("recovery", start, err) }()
 	tasks, err := sch.taskStatusCollector.Collect(context.Background(), ips)
 	if err != nil {
 		return fmt.Errorf("collect task status during recovery: %w", err)

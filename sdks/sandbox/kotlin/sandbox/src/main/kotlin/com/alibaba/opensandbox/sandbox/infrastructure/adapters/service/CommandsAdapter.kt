@@ -98,6 +98,12 @@ private fun buildSetEnvCommand(
             "'EXECD_ENVS is not set; cannot persist environment variable $key' " +
             ">&2; exit 1; fi",
         "mkdir -p \"\$(dirname \"\$EXECD_ENVS\")\"",
+        // Command substitution strips LF. If tail fails, execd ignores extra blank lines.
+        "if [ -s \"\$EXECD_ENVS\" ]; then",
+        "  if ! last=\$(tail -c 1 2>/dev/null < \"\$EXECD_ENVS\") || [ -n \"\$last\" ]; then",
+        "    printf '\\n' >> \"\$EXECD_ENVS\" || exit 1",
+        "  fi",
+        "fi",
         "printf '%s\\n' ${shellQuote(entry)} >> \"\$EXECD_ENVS\"",
     ).joinToString("\n")
 }
@@ -117,7 +123,7 @@ internal class CommandsAdapter(
 
     private val commandJson = Json(jsonParser) { explicitNulls = false }
     private val logger = LoggerFactory.getLogger(CommandsAdapter::class.java)
-    private val execdBaseUrl = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val execdApiClient =
         httpClientProvider.httpClient.newBuilder()
             .addInterceptor { chain ->
@@ -350,8 +356,8 @@ internal class CommandsAdapter(
 
             response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                 val dispatcher = ExecutionEventDispatcher(execution, handlers)
-                for (line in ExecdEventSupport.eventLines(reader)) {
-                    val eventNode = decodeEventLine(line) ?: continue
+                for (payload in ExecdEventSupport.eventPayloads(reader)) {
+                    val eventNode = decodeEvent(payload) ?: continue
                     dispatcher.dispatch(eventNode)
                     if (isBackground && eventNode.type == "execution_complete") break
                 }
@@ -375,9 +381,9 @@ internal class CommandsAdapter(
         throw response.toSandboxApiException(message = failureMessage)
     }
 
-    private fun decodeEventLine(line: String): EventNode? =
-        ExecdEventSupport.decodeEventLine(line) { failingLine, error ->
-            logger.error("Failed to parse SSE line: {}", failingLine, error)
+    private fun decodeEvent(payload: String): EventNode? =
+        ExecdEventSupport.decodeEvent(payload) { failingPayload, error ->
+            logger.error("Failed to parse SSE event: {}", failingPayload, error)
         }
 
     private fun inferForegroundExitCode(execution: Execution): Int? = ExecdEventSupport.inferForegroundExitCode(execution)

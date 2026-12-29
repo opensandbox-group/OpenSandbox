@@ -16,14 +16,15 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import sys
 from collections.abc import Callable
 from datetime import timedelta
-from functools import partial
+from time import monotonic, sleep
 
 import click
-from opensandbox.exceptions import SandboxInternalException
+from opensandbox.exceptions import SandboxInternalException, SandboxTimeoutException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -263,7 +264,8 @@ def _drain_background_logs(
         logs = sandbox.commands.get_background_command_logs(
             execution_id, cursor=requested
         )
-        next_cursor = logs.cursor if logs.cursor is not None else requested
+        # A missing cursor ends pagination but does not invalidate this page.
+        next_cursor = logs.cursor
         if requested is not None and next_cursor == requested:
             # No page beyond what was already returned; stop without
             # duplicating the content of the last read.
@@ -273,16 +275,24 @@ def _drain_background_logs(
                 emit(logs.content)
             else:
                 pages.append(logs.content)
-        if not logs.content or logs.cursor is None or not drain:
+        if not logs.content or next_cursor is None or not drain:
             break
         requested = next_cursor
     return "".join(pages), next_cursor
 
 
+_cursor_option = click.option(
+    "--cursor",
+    type=click.IntRange(min=0, max=2**63 - 1),
+    default=None,
+    help="Byte offset for incremental reads.",
+)
+
+
 @command_group.command("logs")
 @click.argument("sandbox_id")
 @click.argument("execution_id")
-@click.option("--cursor", type=int, default=None, help="Cursor for incremental reads.")
+@_cursor_option
 @output_option("table", "json", "yaml", "raw")
 @click.pass_obj
 @handle_errors
@@ -309,13 +319,21 @@ def command_logs(
         if obj.output.fmt == "raw":
             # Echo each page as it arrives so a long log is never buffered
             # twice (page list plus joined copy).
+            last_chunk = ""
+
+            def _emit_chunk(chunk: str) -> None:
+                nonlocal last_chunk
+                last_chunk = chunk
+                click.echo(chunk, nl=False)
+
             _drain_background_logs(
                 sandbox,
                 execution_id,
                 cursor,
-                emit=partial(click.echo, nl=False),
+                emit=_emit_chunk,
             )
-            click.echo()
+            if last_chunk and not last_chunk.endswith("\n"):
+                click.echo()
         else:
             content, next_cursor = _drain_background_logs(sandbox, execution_id, cursor)
             # The next cursor is the only way to continue an incremental read.
@@ -323,6 +341,113 @@ def command_logs(
             obj.output.panel(content, title="Content")
     finally:
         sandbox.close()
+
+
+def _print_wait_record(obj: ClientContext, record: dict) -> None:
+    if obj.output.fmt == "json":
+        click.echo(json.dumps(record))
+    else:
+        obj.output.print_dict(record, yaml_document_start=True)
+
+
+@command_group.command("wait")
+@click.argument("sandbox_id")
+@click.argument("execution_id")
+@_cursor_option
+@click.option("-t", "--timeout", type=DURATION, help="Limit the local wait (e.g. 30s, 5m).")
+@output_option(
+    "raw", "json", "yaml", default="raw", help_text="Stream text, JSON lines or YAML documents."
+)
+@click.pass_obj
+@handle_errors
+def command_wait(
+    obj: ClientContext,
+    sandbox_id: str,
+    execution_id: str,
+    cursor: int | None,
+    timeout: timedelta | None,
+    output_format: str,
+) -> None:
+    """Follow a background command's logs and exit with its exit code.
+
+    Timeout (124) and Ctrl+C (130) stop waiting without interrupting the command.
+    """
+    if timeout is not None and timeout <= timedelta(0):
+        raise click.BadParameter("Must be positive.", param_hint="--timeout")
+    prepare_output(obj, output_format, allowed=("raw", "json", "yaml"), fallback="raw")
+    cursor = cursor or 0
+    deadline = monotonic() + timeout.total_seconds() if timeout is not None else None
+    sandbox = None
+    status = None
+    completed = None
+    try:
+        sandbox = obj.connect_sandbox(sandbox_id)
+        while deadline is None or monotonic() < deadline:
+            if status is None or status.running:
+                status = sandbox.commands.get_command_status(execution_id)
+                if status.running is None:
+                    raise click.ClickException("Command running state is unknown.")
+                if deadline is not None and monotonic() >= deadline:
+                    break
+
+            page = sandbox.commands.get_background_command_logs(execution_id, cursor=cursor)
+            if deadline is not None and monotonic() >= deadline:
+                break
+            if (
+                page.cursor is None
+                or page.cursor < cursor
+                or (page.content and page.cursor == cursor)
+            ):
+                raise click.ClickException(f"Invalid command log cursor at byte {cursor}.")
+            if page.content:
+                if obj.output.fmt == "raw":
+                    sys.stdout.write(page.content)
+                    sys.stdout.flush()
+                else:
+                    _print_wait_record(obj, page.model_dump())
+                cursor = page.cursor
+
+            # Only an empty page read after a terminal status proves we drained the tail.
+            if not status.running and not page.content:
+                completed = status
+                break
+            if status.running:
+                delay = 0.5 if deadline is None else min(0.5, deadline - monotonic())
+                if delay > 0:
+                    sleep(delay)
+    except SandboxTimeoutException:
+        if deadline is None or monotonic() < deadline:
+            raise
+    except KeyboardInterrupt:
+        click.echo(f"Stopped waiting. Resume with --cursor {cursor}.", err=True)
+        sys.exit(130)
+    finally:
+        if sandbox is not None:
+            sandbox.close()
+
+    if completed is None:
+        exit_code = None
+        error = f"Timed out waiting for command. Resume with --cursor {cursor}."
+    else:
+        exit_code = completed.exit_code
+        error = completed.error
+        if exit_code is None and not error:
+            error = "Command finished without an exit code."
+    if obj.output.fmt == "raw":
+        if error:
+            obj.output.error(error)
+    else:
+        _print_wait_record(obj, {
+            "cursor": cursor,
+            "exit_code": exit_code,
+            "error": error,
+            "timed_out": completed is None,
+        })
+    if completed is None:
+        sys.exit(124)
+    if exit_code is None or not 0 <= exit_code <= 255 or (error and exit_code == 0):
+        sys.exit(1)
+    sys.exit(exit_code)
 
 
 @command_group.command("interrupt")
@@ -412,13 +537,18 @@ def session_run(
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
         handlers, flush_newline = _stream_handlers()
-        execution = sandbox.commands.run_in_session(
-            session_id,
-            cmd_str,
-            working_directory=workdir,
-            timeout=timeout,
-            handlers=handlers,
-        )
+        try:
+            execution = sandbox.commands.run_in_session(
+                session_id,
+                cmd_str,
+                working_directory=workdir,
+                timeout=timeout,
+                handlers=handlers,
+            )
+        except SandboxInternalException as exc:
+            if exc.error.code != "COMMAND_STREAM_INCOMPLETE":
+                raise
+            execution = None
         flush_newline()
         _handle_execution_error(obj, execution)
     finally:

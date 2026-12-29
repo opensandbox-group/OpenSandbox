@@ -25,7 +25,11 @@ import (
 	"strings"
 )
 
-var errEmptySSEStream = errors.New("opensandbox: empty sse stream")
+var (
+	errEmptySSEStream = errors.New("opensandbox: empty sse stream")
+	// errSSERead wraps a failure to read the stream once it has started.
+	errSSERead = errors.New("opensandbox: sse read")
+)
 
 // StreamEvent represents a single Server-Sent Event received from the server.
 type StreamEvent struct {
@@ -72,7 +76,7 @@ func streamSSE(ctx context.Context, resp *http.Response, handler EventHandler) e
 			// A failed read does not complete the pending event. In particular,
 			// a terminal callback must not hide the original transport failure.
 			if err := scanner.Err(); err != nil {
-				return fmt.Errorf("opensandbox: sse read: %w", err)
+				return fmt.Errorf("%w: %w", errSSERead, err)
 			}
 			// Normal EOF retains the legacy pending-event dispatch behavior.
 			if len(dataLines) > 0 {

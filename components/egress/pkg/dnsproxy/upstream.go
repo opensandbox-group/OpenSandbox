@@ -16,9 +16,7 @@ package dnsproxy
 
 import (
 	"context"
-	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -26,14 +24,15 @@ import (
 
 	"github.com/alibaba/opensandbox/internal/safego"
 
+	"github.com/alibaba/opensandbox/egress/pkg/config"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
 	"github.com/alibaba/opensandbox/egress/pkg/log"
 )
 
-const defaultUpstreamProbeInterval = 10 * time.Second
+const defaultUpstreamProbeInterval = constants.DefaultDNSUpstreamProbeInterval
 
 func upstreamProbeIntervalFromEnv() time.Duration {
-	s := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstreamProbeIntervalSec))
+	s := config.EnvGet(constants.EnvDNSUpstreamProbeIntervalSec)
 	if s == "" {
 		return defaultUpstreamProbeInterval
 	}
@@ -52,7 +51,7 @@ func upstreamProbeIntervalFromEnv() time.Duration {
 // Set OPENSANDBOX_EGRESS_DNS_UPSTREAM_PROBE to an FQDN that your resolvers always
 // answer (e.g. split-horizon internal name) when the default is inappropriate.
 func upstreamProbeFromEnv() (name string, qtype uint16) {
-	raw := strings.TrimSpace(os.Getenv(constants.EnvDNSUpstreamProbe))
+	raw := config.EnvGet(constants.EnvDNSUpstreamProbe)
 	if raw == "" || raw == "." {
 		return ".", dns.TypeNS
 	}

@@ -91,10 +91,14 @@ func (c *Controller) Interrupt(sessionID string) error {
 		if snapshot == nil || !snapshot.running || snapshot.pid <= 0 {
 			return fmt.Errorf("command session %s is not running", sessionID)
 		}
-		return c.killPid(sessionID, snapshot.pid)
+		return c.killCommandSnapshot(sessionID, snapshot)
 	default:
 		return errors.New("no such session")
 	}
+}
+
+func (c *Controller) killCommandSnapshot(commandID string, snapshot *commandKernel) error {
+	return c.killPid(commandID, snapshot.pid)
 }
 
 // killPid terminates a process on Windows.

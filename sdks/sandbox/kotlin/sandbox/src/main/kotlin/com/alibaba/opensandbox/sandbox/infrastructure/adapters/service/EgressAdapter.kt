@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.egress.PolicyApi
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialBindingMetadata
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialMetadata
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialVaultCreateRequest
@@ -41,7 +42,7 @@ internal class EgressAdapter(
     private val egressEndpoint: SandboxEndpoint,
 ) : Egress, CredentialVault {
     private val logger = LoggerFactory.getLogger(EgressAdapter::class.java)
-    private val egressBaseUrl = "${httpClientProvider.config.protocol}://${egressEndpoint.endpoint}"
+    private val egressBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(egressEndpoint.endpoint)
     private val egressClient =
         httpClientProvider.httpClient.newBuilder()
             .addInterceptor { chain ->
@@ -58,8 +59,8 @@ internal class EgressAdapter(
             egressClient,
         )
 
-    override fun create(request: CredentialVaultCreateRequest): CredentialVaultState {
-        return try {
+    override fun create(request: CredentialVaultCreateRequest): CredentialVaultState =
+        vaultCall("Create credential vault") {
             val responseBody =
                 requestJson(
                     method = "POST",
@@ -67,28 +68,20 @@ internal class EgressAdapter(
                     jsonBody = request.toJsonObject(),
                 ) ?: throw IllegalStateException("Credential Vault create response did not contain body")
             responseBody.toCredentialVaultState()
-        } catch (e: Exception) {
-            logger.error("Failed to create credential vault via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun get(): CredentialVaultState {
-        return try {
+    override fun get(): CredentialVaultState =
+        vaultCall("Get credential vault") {
             val responseBody =
                 requestJson(
                     method = "GET",
                     operation = "Get credential vault",
                 ) ?: throw IllegalStateException("Credential Vault get response did not contain body")
             responseBody.toCredentialVaultState()
-        } catch (e: Exception) {
-            logger.error("Failed to get credential vault via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun patch(request: CredentialVaultPatchRequest): CredentialVaultState {
-        return try {
+    override fun patch(request: CredentialVaultPatchRequest): CredentialVaultState =
+        vaultCall("Patch credential vault") {
             val responseBody =
                 requestJson(
                     method = "PATCH",
@@ -96,26 +89,18 @@ internal class EgressAdapter(
                     jsonBody = request.toJsonObject(),
                 ) ?: throw IllegalStateException("Credential Vault patch response did not contain body")
             responseBody.toCredentialVaultState()
-        } catch (e: Exception) {
-            logger.error("Failed to patch credential vault via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun delete() {
-        try {
+    override fun delete(): Unit =
+        vaultCall("Delete credential vault") {
             requestJson(
                 method = "DELETE",
                 operation = "Delete credential vault",
             )
-        } catch (e: Exception) {
-            logger.error("Failed to delete credential vault via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun listCredentials(): List<CredentialMetadata> {
-        return try {
+    override fun listCredentials(): List<CredentialMetadata> =
+        vaultCall("List credential vault credentials") {
             val responseBody =
                 requestJson(
                     method = "GET",
@@ -123,14 +108,10 @@ internal class EgressAdapter(
                     pathSegments = listOf("credentials"),
                 ) ?: throw IllegalStateException("Credential Vault credentials response did not contain body")
             responseBody.toCredentialListResponse().credentials
-        } catch (e: Exception) {
-            logger.error("Failed to list credential vault credentials via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun getCredential(name: String): CredentialMetadata {
-        return try {
+    override fun getCredential(name: String): CredentialMetadata =
+        vaultCall("Get credential vault credential") {
             val responseBody =
                 requestJson(
                     method = "GET",
@@ -138,14 +119,10 @@ internal class EgressAdapter(
                     pathSegments = listOf("credentials", name),
                 ) ?: throw IllegalStateException("Credential Vault credential response did not contain body")
             responseBody.toCredentialMetadata()
-        } catch (e: Exception) {
-            logger.error("Failed to get credential vault credential via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun listBindings(): List<CredentialBindingMetadata> {
-        return try {
+    override fun listBindings(): List<CredentialBindingMetadata> =
+        vaultCall("List credential vault bindings") {
             val responseBody =
                 requestJson(
                     method = "GET",
@@ -153,14 +130,10 @@ internal class EgressAdapter(
                     pathSegments = listOf("bindings"),
                 ) ?: throw IllegalStateException("Credential Vault bindings response did not contain body")
             responseBody.toCredentialBindingListResponse().bindings
-        } catch (e: Exception) {
-            logger.error("Failed to list credential vault bindings via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
-    override fun getBinding(name: String): CredentialBindingMetadata {
-        return try {
+    override fun getBinding(name: String): CredentialBindingMetadata =
+        vaultCall("Get credential vault binding") {
             val responseBody =
                 requestJson(
                     method = "GET",
@@ -168,11 +141,7 @@ internal class EgressAdapter(
                     pathSegments = listOf("bindings", name),
                 ) ?: throw IllegalStateException("Credential Vault binding response did not contain body")
             responseBody.toCredentialBindingMetadata()
-        } catch (e: Exception) {
-            logger.error("Failed to get credential vault binding via endpoint {}", egressEndpoint.endpoint, e)
-            throw e.toSandboxException()
         }
-    }
 
     override fun getPolicy(): NetworkPolicy {
         return try {
@@ -203,6 +172,26 @@ internal class EgressAdapter(
             throw e.toSandboxException()
         }
     }
+
+    private fun <T> vaultCall(
+        operation: String,
+        block: () -> T,
+    ): T =
+        try {
+            block()
+        } catch (e: SandboxApiException) {
+            // Log operation and status only so echoed vault material never enters logs.
+            logger.error(
+                "Credential Vault {} failed via endpoint {} with HTTP status {}",
+                operation,
+                egressEndpoint.endpoint,
+                e.statusCode,
+            )
+            throw e
+        } catch (e: Exception) {
+            logger.error("Credential Vault {} failed via endpoint {}", operation, egressEndpoint.endpoint, e)
+            throw e.toSandboxException()
+        }
 
     private fun requestJson(
         method: String,

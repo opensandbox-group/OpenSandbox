@@ -411,6 +411,7 @@ class CredentialAuth private constructor(
         fun customHeaders(headers: List<CustomHeaderEntry>): CredentialAuth = builder().type(Type.CUSTOM_HEADERS).headers(headers).build()
 
         @JvmStatic
+        @JvmOverloads
         fun passthrough(substitutions: List<CredentialSubstitution> = emptyList()): CredentialAuth =
             builder().type(Type.PASSTHROUGH).substitutions(substitutions).build()
 
@@ -736,6 +737,7 @@ class CredentialAuthMetadata(
     val credential: String?,
     val bodyDigest: String?,
 ) {
+    @JvmOverloads
     constructor(type: String?, name: String?, credential: String? = null) : this(type, name, credential, null)
 }
 

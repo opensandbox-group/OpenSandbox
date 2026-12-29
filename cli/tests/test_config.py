@@ -134,6 +134,49 @@ class TestResolveConfig:
         assert result["domain"] == "12345"
         assert result["default_timeout"] == "300"
 
+    def test_protocol_is_normalized_and_validated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[connection]\nprotocol = "HTTPS"\n')
+        assert resolve_config(config_path=cfg)["protocol"] == "https"
+
+        monkeypatch.setenv("OPEN_SANDBOX_PROTOCOL", "ftp")
+        with pytest.raises(click.ClickException, match="Protocol must be 'http' or 'https'"):
+            resolve_config(config_path=cfg)
+
+    def test_default_config_path_follows_runtime_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        written = init_config_file()
+        assert written == tmp_path / ".opensandbox" / "config.toml"
+        written.write_text('[connection]\ndomain = "home.host"\n', encoding="utf-8")
+        assert load_config_file()["connection"]["domain"] == "home.host"
+
+    @pytest.mark.parametrize(
+        ("var_name", "raw", "match"),
+        [
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", "abc", "positive whole number"),
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", "0", "positive number of seconds"),
+            ("OPEN_SANDBOX_USE_SERVER_PROXY", "maybe", "must be a boolean"),
+        ],
+    )
+    def test_invalid_env_vars_fail_loudly(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        var_name: str,
+        raw: str,
+        match: str,
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv(var_name, raw)
+        with pytest.raises(click.ClickException, match=match):
+            resolve_config(config_path=cfg)
+
 
 class TestInitConfigFile:
     def test_creates_default_config(self, tmp_path: Path) -> None:
@@ -316,7 +359,7 @@ class TestConfigSet:
         assert result.exit_code == 1
         assert "Must be a boolean" in result.stderr
 
-    @pytest.mark.parametrize("raw", ["1h30m", "90s", "none"])
+    @pytest.mark.parametrize("raw", ["1h30m", "90s", "60s", "1m", "60", "none"])
     def test_default_timeout_accepts_duration_or_none(
         self, tmp_path: Path, raw: str
     ) -> None:
@@ -325,6 +368,19 @@ class TestConfigSet:
         result = self._invoke_set(cfg, "defaults.timeout", raw)
         assert result.exit_code == 0
         assert load_config_file(cfg)["defaults"]["timeout"] == raw
+
+    @pytest.mark.parametrize("raw", ["0s", "30s", "59", "59s"])
+    def test_default_timeout_below_server_minimum_is_rejected(
+        self, tmp_path: Path, raw: str
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        init_config_file(cfg)
+        assert self._invoke_set(cfg, "defaults.timeout", "10m").exit_code == 0
+        before = cfg.read_text(encoding="utf-8")
+        result = self._invoke_set(cfg, "defaults.timeout", raw)
+        assert result.exit_code == 1
+        assert "at least 60s" in result.stderr
+        assert cfg.read_text(encoding="utf-8") == before
 
     def test_default_timeout_rejects_other_text(self, tmp_path: Path) -> None:
         cfg = tmp_path / "config.toml"

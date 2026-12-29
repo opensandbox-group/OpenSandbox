@@ -306,6 +306,14 @@ func (r *BatchSandboxReconciler) dispatchPauseResume(ctx context.Context, bs *sa
 				result, err := r.handlePause(ctx, bs)
 				return result, true, err
 			}
+			if bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhaseSucceed ||
+				bs.Status.Phase == sandboxv1alpha1.BatchSandboxPhasePending {
+				// spec.pause stays false after a resume, so the resume's own template
+				// rewrite or a renew-only spec change also lands here. A live sandbox
+				// has nothing to resume; the normal flow ACKs the generation.
+				log.Info("Dispatch: sandbox is not paused, skipping resume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
+				return ctrl.Result{}, false, nil
+			}
 			log.Info("Dispatch: handleResume", "generation", generation, "pauseObservedGeneration", pauseObservedGen, "currentPhase", bs.Status.Phase)
 			result, err := r.handleResume(ctx, bs)
 			return result, true, err
@@ -504,12 +512,24 @@ func (r *BatchSandboxReconciler) syncPauseOrClear(ctx context.Context, bs *sandb
 			reason = "PodNotFound"
 		}
 
-		if err := r.ackPauseWithPhase(ctx, bs, phase, ""); err != nil {
-			return ctrl.Result{}, err
+		// Once we leave Pausing, reconciliation no longer visits this snapshot.
+		// Publish PauseFailed with the phase so the server can retry the pause.
+		// This intentionally diverges from the RetryOnConflict helpers above:
+		// a status write conflict returns to controller-runtime and the fresh
+		// reconcile recomputes the pod check instead of retrying in place.
+		// PauseObservedGeneration is the generation that informed this decision;
+		// Status().Update carries that same version, so a conflict cannot leave
+		// the acknowledgement ahead of the observed spec.
+		updated := bs.DeepCopy()
+		updated.Status.Phase = phase
+		updated.Status.PauseObservedGeneration = bs.Generation
+		applyBatchSandboxPhaseConditions(&updated.Status)
+		setConditionInStatus(&updated.Status, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, reason, msg)
+		if err := r.Status().Update(ctx, updated); err != nil {
+			return ctrl.Result{}, fmt.Errorf("record pause failure: %w", err)
 		}
-		if err := r.setCondition(ctx, bs, sandboxv1alpha1.BatchSandboxConditionPauseFailed, sandboxv1alpha1.ConditionTrue, reason, msg); err != nil {
-			return ctrl.Result{}, err
-		}
+		r.StatusRVExpectation.Expect(updated)
+		bs.Status = updated.Status
 		return ctrl.Result{}, nil
 	case sandboxv1alpha1.SandboxSnapshotPhasePending, sandboxv1alpha1.SandboxSnapshotPhaseCommitting:
 		log.Info("SandboxSnapshot in progress", "phase", snapshot.Status.Phase)

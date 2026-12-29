@@ -34,18 +34,20 @@ type bwrapLifecycleArgv struct {
 	statusFD   string
 }
 
-// buildArgv constructs the legacy bwrap command line from wrap options.
-func buildArgv(opts WrapOptions, seccompFd string) ([]string, error) {
-	return buildArgvWithLifecycle(opts, seccompFd, nil)
+type bwrapAccountArgv struct {
+	passwdFD string
+	groupFD  string
+	spec     accountSpec
 }
 
-// buildArgvWithLifecycle constructs the bwrap command line and, when lifecycle
-// is non-nil, executes the native fail-closed workload gate directly through
-// its inherited descriptor.
-func buildArgvWithLifecycle(
+// buildArgvFull constructs the bwrap command line and, when lifecycle is
+// non-nil, executes the native fail-closed workload gate directly through its
+// inherited descriptor.
+func buildArgvFull(
 	opts WrapOptions,
 	seccompFd string,
 	lifecycle *bwrapLifecycleArgv,
+	account *bwrapAccountArgv,
 ) ([]string, error) {
 	if err := validateWrapOptions(opts); err != nil {
 		return nil, err
@@ -84,6 +86,8 @@ func buildArgvWithLifecycle(
 		argv = append(argv, "--bind", p, p)
 	}
 
+	argv = append(argv, bwrapAccountFileSegment(account)...)
+
 	for _, b := range opts.Binds {
 		dest := b.Dest
 		if dest == "" {
@@ -99,8 +103,10 @@ func buildArgvWithLifecycle(
 	// Mount trusted /run, /dev and /proc last to hide host state and protect the gate's /proc/self/fd path.
 	// The parent mount namespace is trusted; concurrent procfs replacement requires an execveat-based launcher.
 	argv = append(argv, "--tmpfs", "/run", "--dev", "/dev", "--proc", "/proc")
+	argv = append(argv, bwrapAccountHomeSegment(account, useUserns)...)
 
 	argv = append(argv, bwrapEnvSegment(opts.EnvPassthrough)...)
+	argv = append(argv, bwrapAccountEnvSegment(account, opts.EnvPassthrough)...)
 
 	if seccompFd != "" {
 		argv = append(argv, "--seccomp", seccompFd)
@@ -222,7 +228,127 @@ func validateWrapOptions(opts WrapOptions) error {
 			)
 		}
 	}
+	if err := validateExtraWritableOpts(opts.ExtraWritable, opts.Overlays, tmpRoot); err != nil {
+		return err
+	}
 	return validateBinds(opts.Binds)
+}
+
+func bwrapAccountFileSegment(account *bwrapAccountArgv) []string {
+	if account == nil {
+		return nil
+	}
+	var argv []string
+	// --perms 0444 must precede each --ro-bind-data (bwrap defaults to 0600).
+	if account.passwdFD != "" {
+		argv = append(argv, "--perms", "0444", "--ro-bind-data", account.passwdFD, DefaultPasswdPath)
+	}
+	if account.groupFD != "" {
+		argv = append(argv, "--perms", "0444", "--ro-bind-data", account.groupFD, DefaultGroupPath)
+	}
+	return argv
+}
+
+func bwrapAccountHomeSegment(account *bwrapAccountArgv, useUserns bool) []string {
+	if account == nil || !account.spec.createRunHome {
+		return nil
+	}
+	perms := "0777"
+	if useUserns {
+		perms = "0700"
+	}
+	return []string{"--perms", perms, "--dir", DefaultRuntimeHomeMount}
+}
+
+func bwrapAccountEnvSegment(account *bwrapAccountArgv, envSpec EnvSpec) []string {
+	if account == nil || !account.spec.setIdentityEnv {
+		return nil
+	}
+	var argv []string
+	if account.spec.homeDir != "" && !envKeyExplicitlyDenied(envSpec, "HOME") {
+		argv = append(argv, "--setenv", "HOME", account.spec.homeDir)
+	}
+	if account.spec.username != "" {
+		if !envKeyExplicitlyDenied(envSpec, "USER") {
+			argv = append(argv, "--setenv", "USER", account.spec.username)
+		}
+		if !envKeyExplicitlyDenied(envSpec, "LOGNAME") {
+			argv = append(argv, "--setenv", "LOGNAME", account.spec.username)
+		}
+	} else if account.spec.unsetUserEnv {
+		argv = append(argv, "--unsetenv", "USER", "--unsetenv", "LOGNAME")
+	}
+	return argv
+}
+
+func envKeyExplicitlyDenied(spec EnvSpec, key string) bool {
+	if spec.Mode != EnvModeDeny {
+		return false
+	}
+	for _, k := range spec.Keys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExtraWritableOpts(extraWritable []string, overlays []OverlaySpec, extraHideRoot string) error {
+	hideRoots := distinctUpperRoots(overlays)
+	if extraHideRoot != "" {
+		hideRoots = append(hideRoots, extraHideRoot)
+	}
+	for _, p := range extraWritable {
+		if p == "" {
+			return errors.New("isolation: extra_writable path is required")
+		}
+		if !filepath.IsAbs(p) {
+			return fmt.Errorf("isolation: extra_writable %q must be an absolute path", p)
+		}
+		extra := filepath.Clean(p)
+		if extra == "/" {
+			return fmt.Errorf(`isolation: extra_writable "/" would shadow the namespace root`)
+		}
+		for _, upperRoot := range hideRoots {
+			cleanedRoot := filepath.Clean(upperRoot)
+			if extra == cleanedRoot || strings.HasPrefix(extra, cleanedRoot+"/") || pathStrictAncestor(extra, cleanedRoot) {
+				return fmt.Errorf(
+					"isolation: extra_writable %q conflicts with upper-root tmpfs at %s",
+					p,
+					upperRoot,
+				)
+			}
+		}
+		for _, ov := range overlays {
+			ovPath := filepath.Clean(ov.Path)
+			if pathStrictAncestor(extra, ovPath) {
+				return fmt.Errorf(
+					"isolation: extra_writable %q shadows overlay %q",
+					p,
+					ov.Path,
+				)
+			}
+			if extra == ovPath && ov.Mode != WorkspaceRW {
+				return fmt.Errorf(
+					"isolation: extra_writable %q overrides %s overlay %q",
+					p,
+					ov.Mode,
+					ov.Path,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+func pathStrictAncestor(ancestor, descendant string) bool {
+	if ancestor == descendant {
+		return false
+	}
+	if ancestor == "/" {
+		return descendant != "/"
+	}
+	return strings.HasPrefix(descendant, ancestor+"/")
 }
 
 func validateOverlaySpecs(overlays []OverlaySpec, extraHideRoot string) error {
@@ -370,43 +496,6 @@ func sortOverlaysShallowFirst(overlays []OverlaySpec) []OverlaySpec {
 		return pathDepth(ordered[i].Path) < pathDepth(ordered[j].Path)
 	})
 	return ordered
-}
-
-// upperHideRoots returns the roots to hide in-namespace: one per overlay
-// upper root plus the /tmp backing dir's derived root, deduped. Dir(Dir(
-// upper|tmpDir)) yields the operator-configured upper root for both.
-func upperHideRoots(overlays []OverlaySpec, tmpDir string) []string {
-	roots := distinctUpperRoots(overlays)
-	if tmpDir == "" {
-		return roots
-	}
-	root := filepath.Dir(filepath.Dir(tmpDir))
-	for _, r := range roots {
-		if r == root {
-			return roots
-		}
-	}
-	return append(roots, root)
-}
-
-// distinctUpperRoots returns one hidden root per distinct upper root
-// containing a persistent overlay upper: filepath.Dir(filepath.Dir(upper)),
-// i.e. the operator-configured upper_root itself.
-func distinctUpperRoots(overlays []OverlaySpec) []string {
-	seen := make(map[string]struct{})
-	var roots []string
-	for _, ov := range overlays {
-		if ov.Mode != WorkspaceOverlay || ov.UpperDir == "" {
-			continue
-		}
-		root := filepath.Dir(filepath.Dir(ov.UpperDir))
-		if _, ok := seen[root]; ok {
-			continue
-		}
-		seen[root] = struct{}{}
-		roots = append(roots, root)
-	}
-	return roots
 }
 
 func bwrapOverlaySegments(overlays []OverlaySpec) ([]string, error) {

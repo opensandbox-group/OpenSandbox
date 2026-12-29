@@ -25,10 +25,18 @@ from opensandbox_server.integrations.otel import record_http_request_duration
 logger = logging.getLogger(__name__)
 
 
+_MATCHED_ROUTE_SCOPE_KEY = "opensandbox.matched_route"
+
+
 def _matched_route_path(scope: Scope) -> str:
     route_path = getattr(scope.get("route"), "path", None)
     if route_path:
+        scope[_MATCHED_ROUTE_SCOPE_KEY] = route_path
         return route_path
+
+    cached = scope.get(_MATCHED_ROUTE_SCOPE_KEY)
+    if isinstance(cached, str):
+        return cached
 
     router = scope.get("router")
     if not isinstance(router, Router):
@@ -41,11 +49,14 @@ def _matched_route_path(scope: Scope) -> str:
         if not registered_path:
             continue
         if match == Match.FULL:
+            scope[_MATCHED_ROUTE_SCOPE_KEY] = registered_path
             return registered_path
         if match == Match.PARTIAL and partial_path is None:
             partial_path = registered_path
 
-    return partial_path or "unknown"
+    resolved = partial_path or "unknown"
+    scope[_MATCHED_ROUTE_SCOPE_KEY] = resolved
+    return resolved
 
 
 class HttpMetricsMiddleware:

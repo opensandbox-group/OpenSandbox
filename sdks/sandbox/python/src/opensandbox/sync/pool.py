@@ -391,52 +391,52 @@ class SandboxPoolSync:
                 # borrowable idle: any failure below (renew rejection, namespace fenced) is
                 # NOT a candidate-specific problem, so we must not treat it as "stale idle"
                 # and burn another retry. Dispose the sandbox and surface the error.
+                fence_cleaned = False
                 try:
                     if sandbox_timeout is not None:
                         sandbox.renew(sandbox_timeout)
-                    self._ensure_pool_namespace_active_after_create(sandbox)
+                    try:
+                        self._ensure_pool_namespace_active_after_create(
+                            sandbox, policy=policy
+                        )
+                    except BaseException:
+                        fence_cleaned = True
+                        raise
                     self._ensure_acquire_run_active(operation_generation)
-                except PoolDestroyedException:
-                    self._schedule_kill_discarded_alive(
-                        pool_name, tuple(pending_kill), source="acquire"
-                    )
-                    raise
-                except Exception as exc:
-                    # Renew failed against a healthy sandbox. try_take_idle already popped this
-                    # id out of the store; a bare close() would only release local HTTP resources
-                    # and leave the remote sandbox alive-but-untracked until its server-side TTL
-                    # expires. Kill it best-effort, then close local resources and re-raise.
-                    logger.warning(
-                        "Acquire renew failed after idle connect; killing remote sandbox and "
-                        "not retrying (renew errors are not candidate-specific): "
-                        "pool_name=%s sandbox_id=%s policy=%s error=%s",
-                        pool_name,
-                        sandbox_id,
-                        policy.value,
-                        exc,
-                    )
-                    try:
-                        sandbox.kill()
-                    except Exception as kill_exc:
-                        logger.warning(
-                            "Best-effort kill after renew failure failed: "
-                            "pool_name=%s sandbox_id=%s error=%s",
-                            pool_name,
-                            sandbox_id,
-                            kill_exc,
-                        )
-                    try:
-                        sandbox.close()
-                    except Exception as close_exc:
-                        # Best-effort local resource release; original renew error must be the
-                        # one that surfaces, so log at debug and continue with the raise below.
-                        logger.debug(
-                            "Best-effort close after renew failure failed: "
-                            "pool_name=%s sandbox_id=%s error=%s",
-                            pool_name,
-                            sandbox_id,
-                            close_exc,
-                        )
+                except BaseException as exc:
+                    if not fence_cleaned:
+                        if isinstance(exc, Exception) and not isinstance(
+                            exc, PoolDestroyedException
+                        ):
+                            logger.warning(
+                                "Acquire failed after idle connect; killing remote sandbox and "
+                                "not retrying (post-connect errors are not candidate-specific): "
+                                "pool_name=%s sandbox_id=%s policy=%s error=%s",
+                                pool_name,
+                                sandbox_id,
+                                policy.value,
+                                exc,
+                            )
+                        try:
+                            sandbox.kill()
+                        except Exception as kill_exc:
+                            logger.warning(
+                                "Best-effort kill after acquire failure failed: "
+                                "pool_name=%s sandbox_id=%s error=%s",
+                                pool_name,
+                                sandbox_id,
+                                kill_exc,
+                            )
+                        try:
+                            sandbox.close()
+                        except Exception as close_exc:
+                            logger.debug(
+                                "Best-effort close after acquire failure failed: "
+                                "pool_name=%s sandbox_id=%s error=%s",
+                                pool_name,
+                                sandbox_id,
+                                close_exc,
+                            )
                     self._schedule_kill_discarded_alive(
                         pool_name, tuple(pending_kill), source="acquire"
                     )
@@ -487,7 +487,7 @@ class SandboxPoolSync:
                 raise
             try:
                 self._ensure_acquire_run_active(operation_generation)
-            except PoolNotRunningException:
+            except BaseException:
                 self._cleanup_uncommitted_warmup(sandbox)
                 raise
             return sandbox
@@ -945,6 +945,14 @@ class SandboxPoolSync:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if is_readiness_auth_error(exc):
+                    annotate_health_span(
+                        trace_span,  # type: ignore[arg-type]
+                        attempt_count=attempt_count,
+                        false_count=false_count,
+                        exception_count=exception_count + 1,
+                    )
+                    raise
                 exception_count += 1
                 last_error = exc
             remaining = deadline - loop.time()
@@ -1657,12 +1665,6 @@ class SandboxPoolSync:
             # together, so a thread inside this section can always take
             # _lifecycle_lock without inverting the order, and start()'s failure
             # path re-enters this lock on the same thread.
-            self._release_primary_lock_best_effort()
-            # Idempotent bookkeeping. Kept inside _stop_lock: start() holds
-            # _stop_lock and _lifecycle_lock together, so a thread inside this
-            # section can always take _lifecycle_lock without inverting the
-            # order, and start()'s failure path re-enters this lock on the
-            # same thread.
             self._release_primary_lock_best_effort()
             self._mark_primary_lost()
 

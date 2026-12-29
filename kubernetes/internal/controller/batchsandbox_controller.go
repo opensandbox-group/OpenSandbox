@@ -769,15 +769,24 @@ func (r *BatchSandboxReconciler) scaleBatchSandbox(ctx context.Context, batchSan
 			if err != nil {
 				return fmt.Errorf("failed to apply shard patch for index %d: %w", idx, err)
 			}
-			if err := json.Unmarshal(modifiedPodBytes, pod); err != nil {
+			// Decode into a new Pod. Decoding over the template Pod would keep
+			// every field the patch removed.
+			patchedPod := &corev1.Pod{}
+			if err := json.Unmarshal(modifiedPodBytes, patchedPod); err != nil {
 				return fmt.Errorf("failed to unmarshal patched pod for index %d: %w", idx, err)
 			}
+			pod = patchedPod
 		}
 		if err := applyPodLabelOverrides(batchSandbox, pod); err != nil {
 			return err
 		}
 		if err := ctrl.SetControllerReference(pod, batchSandbox, r.Scheme); err != nil {
 			return err
+		}
+		// A Pod decoded from a shard patch has no label map when the result
+		// carries no labels.
+		if pod.Labels == nil {
+			pod.Labels = make(map[string]string)
 		}
 		pod.Labels[labelBatchSandboxPodIndexKey] = strconv.Itoa(idx)
 		pod.Labels[labelBatchSandboxNameKey] = batchSandbox.Name
@@ -889,13 +898,17 @@ func allocatedPoolPodKey(poolName, podName string) string {
 
 func (r *BatchSandboxReconciler) findBatchSandboxesForPooledPod(ctx context.Context, obj client.Object) []reconcile.Request {
 	pod, ok := obj.(*corev1.Pod)
-	if !ok || pod.Labels[labelPoolName] == "" {
+	if !ok {
+		return nil
+	}
+	poolName := poolNameForPod(pod)
+	if poolName == "" {
 		return nil
 	}
 
 	batchSandboxes := &sandboxv1alpha1.BatchSandboxList{}
 	if err := r.List(ctx, batchSandboxes, client.InNamespace(pod.Namespace), client.MatchingFields{
-		allocatedPoolPodIndex: allocatedPoolPodKey(pod.Labels[labelPoolName], pod.Name),
+		allocatedPoolPodIndex: allocatedPoolPodKey(poolName, pod.Name),
 	}); err != nil {
 		logf.FromContext(ctx).Error(err, "Failed to find BatchSandbox for pooled Pod", "pod", pod.Name)
 		return nil

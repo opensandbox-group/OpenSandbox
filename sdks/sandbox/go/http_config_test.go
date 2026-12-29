@@ -99,3 +99,21 @@ func TestNewClient_NilCustomHTTPClientFallsBackToDefaultSecureTransport(t *testi
 	require.NotNil(t, tr.TLSClientConfig)
 	require.NotNil(t, tr.TLSClientConfig.VerifyConnection)
 }
+
+func TestConnectionConfig_ProtocolInferenceAndOverride(t *testing.T) {
+	t.Setenv("OPEN_SANDBOX_PROTOCOL", "")
+	t.Setenv("OPEN_SANDBOX_DOMAIN", "")
+
+	inferred := ConnectionConfig{Domain: "HTTPS://api.example.com:8443/"}
+	require.Equal(t, "https", inferred.GetProtocol())
+	require.Equal(t, "https://api.example.com:8443", inferred.GetBaseURL())
+
+	overridden := ConnectionConfig{Domain: "https://api.example.com:8443", Protocol: "http"}
+	require.Equal(t, "http", overridden.GetProtocol())
+	require.Equal(t, "https://api.example.com:8443", overridden.GetBaseURL())
+
+	t.Setenv("OPEN_SANDBOX_DOMAIN", "https://env.example.com")
+	var fromEnv ConnectionConfig
+	require.Equal(t, "https", fromEnv.GetProtocol())
+	require.Equal(t, "https://env.example.com", fromEnv.GetBaseURL())
+}

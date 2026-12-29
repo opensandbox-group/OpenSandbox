@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -28,6 +30,7 @@ from fastapi import BackgroundTasks, HTTPException
 from opensandbox_server.api.schema import (
     CreateSandboxRequest,
     CreateSandboxResponse,
+    RenewSandboxExpirationResponse,
     ResourceLimits,
     Sandbox,
 )
@@ -327,13 +330,11 @@ def schedule_lifecycle_history_metadata(
     """Replace the open history row's label map with the sandbox's current metadata."""
     if not lifecycle_history_enabled():
         return
-    if sandbox.metadata is None:
-        return
-    labels = _history_metadata(sandbox.metadata)
+    labels = _history_metadata(sandbox.metadata) if sandbox.metadata is not None else {}
     background_tasks.add_task(
         _record_metadata,
         sandbox_id=sandbox.id,
-        metadata=labels,
+        metadata=labels or {},
     )
 
 
@@ -371,6 +372,90 @@ def schedule_lifecycle_history_delete(
         )
 
 
+# Renewal writes go through one thread, in the order the renewals were applied,
+# so the HTTP route never waits on PostgreSQL (OSEP-0029 Goal 4). The expiry
+# update is last-write-wins, so only the newest pending deadline per sandbox is
+# kept: the backlog is bounded by the number of sandboxes, not renewals.
+_renew_writer: ThreadPoolExecutor | None = None
+_renew_writer_guard = threading.Lock()
+_pending_renewals: dict[str, datetime] = {}
+# Striped so the lock table stays a fixed size however many sandboxes renew.
+_renew_order_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _write_pending_renewal(sandbox_id: str) -> None:
+    with _renew_writer_guard:
+        expires_at = _pending_renewals.pop(sandbox_id, None)
+    if expires_at is not None:
+        _record_expiration(sandbox_id=sandbox_id, expires_at=expires_at)
+
+
+def _submit_renew_write(sandbox_id: str, expires_at: datetime) -> None:
+    global _renew_writer
+    with _renew_writer_guard:
+        already_queued = sandbox_id in _pending_renewals
+        _pending_renewals[sandbox_id] = expires_at
+        if already_queued:
+            return
+        if _renew_writer is None:
+            _renew_writer = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="lifecycle-history-renew"
+            )
+        _renew_writer.submit(_write_pending_renewal, sandbox_id)
+
+
+def renew_with_lifecycle_history(
+    sandbox_id: str,
+    renew: Callable[[], RenewSandboxExpirationResponse],
+) -> RenewSandboxExpirationResponse:
+    """Run ``renew`` and queue its deadline for lifecycle history (OSEP-0029 R10).
+
+    Renewals of one sandbox in this process, from the route or the renew-intent
+    worker, run and queue under the same lock, so the writer records them in
+    the order they were applied. Queueing never waits on PostgreSQL.
+
+    The lock is striped and held across ``renew()``, so a slow renewal can delay
+    renewals of other sandboxes that hash to the same stripe.
+    """
+    if not lifecycle_history_enabled():
+        return renew()
+    with _renew_order_locks[hash(sandbox_id) % len(_renew_order_locks)]:
+        result = renew()
+        expires_at = _ensure_utc(result.expires_at)
+        if expires_at is not None:
+            _submit_renew_write(sandbox_id, expires_at)
+    return result
+
+
+def drain_lifecycle_history_renewals() -> None:
+    """Wait for queued renewal writes and stop the writer; the next renewal starts a new one."""
+    global _renew_writer
+    with _renew_writer_guard:
+        writer, _renew_writer = _renew_writer, None
+    if writer is not None:
+        writer.shutdown(wait=True)
+
+
+def record_lifecycle_history_expired(sandbox_id: str, final_sandbox: Sandbox | None) -> None:
+    """A runtime removed the sandbox at its TTL, with no DELETE route (OSEP-0029 R10).
+
+    Runs on the runtime's own thread, so there is no tenant context: the row
+    keeps the tenant and namespace its create write recorded.
+    """
+    if not lifecycle_history_enabled():
+        return
+    _record_delete(
+        sandbox_id=sandbox_id,
+        tenant_name="",
+        namespace="",
+        final_state=final_sandbox.status.state if final_sandbox and final_sandbox.status else None,
+        image_uri=_image_uri_from_sandbox(final_sandbox),
+        lifecycle_created_at=_ensure_utc(final_sandbox.created_at) if final_sandbox else None,
+        expires_at=_ensure_utc(final_sandbox.expires_at) if final_sandbox else None,
+        metadata=_history_metadata(final_sandbox.metadata) if final_sandbox else None,
+    )
+
+
 def _provenance_snapshot(
     request: CreateSandboxRequest,
     *,
@@ -379,10 +464,13 @@ def _provenance_snapshot(
 ) -> dict[str, Any]:
     template_id = (request.template_id or "").strip()
     snapshot_id = (request.snapshot_id or "").strip()
+    pool_ref = ((request.extensions or {}).get("poolRef") or "").strip()
     if snapshot_id:
         kind = "snapshot"
     elif template_id:
         kind = "template"
+    elif pool_ref and request.image is None:
+        kind = "pool"
     else:
         kind = "image"
     provenance: dict[str, Any] = {"provisioning_kind": kind}
@@ -393,6 +481,8 @@ def _provenance_snapshot(
         provenance["template_id"] = template_id
     if snapshot_id:
         provenance["snapshot_id"] = snapshot_id
+    if pool_ref:
+        provenance["pool_ref"] = pool_ref
     if resolved_image_uri:
         provenance["resolved_image_uri"] = resolved_image_uri
     if artifact_refs:
@@ -408,8 +498,7 @@ def _record_create(**fields: Any) -> None:
         repo.upsert_created(**fields)
     except Exception:
         logger.exception(
-            "lifecycle history create failed for sandbox %s",
-            fields.get("sandbox_id"),
+            f"lifecycle history create failed for sandbox {fields.get('sandbox_id')}"
         )
 
 
@@ -420,7 +509,19 @@ def _record_metadata(*, sandbox_id: str, metadata: dict[str, str]) -> None:
             return
         repo.update_metadata(sandbox_id, metadata)
     except Exception:
-        logger.exception("lifecycle history metadata update failed for sandbox %s", sandbox_id)
+        logger.exception(f"lifecycle history metadata update failed for sandbox {sandbox_id}")
+
+
+def _record_expiration(*, sandbox_id: str, expires_at: datetime | None) -> None:
+    if expires_at is None:
+        return
+    try:
+        repo = get_lifecycle_history_repository()
+        if repo is None:
+            return
+        repo.update_expiration(sandbox_id, expires_at)
+    except Exception:
+        logger.exception(f"lifecycle history renew update failed for sandbox {sandbox_id}")
 
 
 def _record_delete(**fields: Any) -> None:
@@ -431,6 +532,5 @@ def _record_delete(**fields: Any) -> None:
         repo.mark_deleted(**fields)
     except Exception:
         logger.exception(
-            "lifecycle history delete failed for sandbox %s",
-            fields.get("sandbox_id"),
+            f"lifecycle history delete failed for sandbox {fields.get('sandbox_id')}"
         )

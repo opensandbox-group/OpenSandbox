@@ -12,8 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import {DEFAULT_USER_AGENT} from "../core/constants.js";
+import {DEFAULT_REQUEST_TIMEOUT_SECONDS, DEFAULT_USER_AGENT} from "../core/constants.js";
 import {ensureClientIpReady, withClientIp} from "./clientIp.js";
+import {
+  CROSS_ORIGIN_CREDENTIAL_HEADERS,
+  PROTECTED_HEADER_NAMES,
+  PROTECTED_HEADER_PREFIXES,
+} from "./redirectFetch.js";
 import {createWakeRetryFetch, type WakeRetryOptions} from "./wakeRetry.js";
 
 export type ConnectionProtocol = "http" | "https";
@@ -122,16 +127,23 @@ function isNodeRuntime(): boolean {
 }
 
 const REDACTED_LOG_HEADERS = new Set([
-  "open-sandbox-api-key",
-  "x-execd-access-token",
+  ...PROTECTED_HEADER_NAMES,
+  ...CROSS_ORIGIN_CREDENTIAL_HEADERS,
+  "set-cookie",
 ]);
+
+function isSensitiveLogHeader(lowerName: string): boolean {
+  if (lowerName === "open-sandbox-client-ip") return false;
+  if (REDACTED_LOG_HEADERS.has(lowerName)) return true;
+  return PROTECTED_HEADER_PREFIXES.some((prefix) => lowerName.startsWith(prefix));
+}
 
 function redactHeaders(
   headers: Record<string, string>
 ): Record<string, string> {
   const out: Record<string, string> = { ...headers };
   for (const k of Object.keys(out)) {
-    if (REDACTED_LOG_HEADERS.has(k.toLowerCase())) out[k] = "***";
+    if (isSensitiveLogHeader(k.toLowerCase())) out[k] = "***";
   }
   return out;
 }
@@ -161,8 +173,8 @@ function normalizeDomainBase(input: string): {
   protocol?: ConnectionProtocol;
   domainBase: string;
 } {
-  // Accept a full URL and preserve its path prefix (if any).
-  if (input.startsWith("http://") || input.startsWith("https://")) {
+  // Accept a full URL (case-insensitive scheme) and preserve its path prefix (if any).
+  if (/^https?:\/\//i.test(input)) {
     const u = new URL(input);
     const proto = u.protocol === "https:" ? "https" : "http";
     // Keep origin + pathname, drop query/hash.
@@ -207,7 +219,8 @@ function createNodeFetch(opts: {
   const ensureDispatchers = (): Promise<void> => {
     dispatcherPromise ??= (async () => {
       try {
-        const mod = await import("undici");
+        const undiciModule = "undici";
+        const mod = await import(/* @vite-ignore */ undiciModule);
         const Agent = (mod as { Agent?: new (...args: any[]) => unknown }).Agent;
         if (!Agent) {
           return;
@@ -289,11 +302,14 @@ function createTimedFetch(opts: {
   const label = opts.label;
 
   return async (input: RequestInfo | URL, init?: RequestInit) => {
-    const method = init?.method ?? "GET";
+    const isRequestObj = typeof Request !== "undefined" && input instanceof Request;
+    const method = init?.method ?? (isRequestObj ? input.method : "GET");
     const url =
       typeof input === "string"
         ? input
-        : (input as any)?.toString?.() ?? String(input);
+        : isRequestObj
+          ? input.url
+          : (input as any)?.toString?.() ?? String(input);
 
     const ac = new AbortController();
     const requestSignal =
@@ -401,6 +417,10 @@ export class ConnectionConfig {
   private _transportInitialized = false;
   /** Whether this instance allocated the transport it wraps. */
   private _ownsTransport = false;
+  /** Whether the caller explicitly supplied an `open-sandbox-api-key` header in `opts.headers`. */
+  readonly _hasExplicitApiKeyHeader: boolean;
+  /** Whether the caller explicitly supplied `opts.protocol`. */
+  readonly _hasExplicitProtocol: boolean;
 
   /**
    * Create a connection configuration.
@@ -417,14 +437,15 @@ export class ConnectionConfig {
     const rawDomain = opts.domain ?? envDomain ?? "localhost:8080";
     const normalized = normalizeDomainBase(rawDomain);
 
-    // If the domain includes a scheme, it overrides `protocol`.
-    this.protocol = normalized.protocol ?? opts.protocol ?? "http";
+    this._hasExplicitProtocol = opts.protocol !== undefined;
+    // Explicit `opts.protocol` overrides data-plane protocol; otherwise infer from `domain` scheme.
+    this.protocol = opts.protocol ?? normalized.protocol ?? "http";
     this.domain = normalized.domainBase;
     this.apiKey = opts.apiKey ?? envApiKey;
     this.requestTimeoutSeconds =
       typeof opts.requestTimeoutSeconds === "number"
         ? opts.requestTimeoutSeconds
-        : 30;
+        : DEFAULT_REQUEST_TIMEOUT_SECONDS;
     this.debug = !!opts.debug;
     this.useServerProxy = !!opts.useServerProxy;
     this.endpointCacheTtlMs = opts.endpointCacheTtlMs ?? 600_000;
@@ -453,16 +474,18 @@ export class ConnectionConfig {
     };
 
     const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    this._hasExplicitApiKeyHeader = Object.keys(headers).some(
+      (name) => name.toLowerCase() === "open-sandbox-api-key"
+    );
     // Attach API key via header unless the user already provided one.
-    if (this.apiKey && !Object.keys(headers).some((name) => name.toLowerCase() === "open-sandbox-api-key")) {
+    if (this.apiKey && !this._hasExplicitApiKeyHeader) {
       headers["OPEN-SANDBOX-API-KEY"] = this.apiKey;
     }
     // Best-effort user-agent (Node only).
     if (
       isNodeRuntime() &&
       this.userAgent &&
-      !headers["user-agent"] &&
-      !headers["User-Agent"]
+      !Object.keys(headers).some((name) => name.toLowerCase() === "user-agent")
     ) {
       headers["user-agent"] = this.userAgent;
     }
@@ -494,10 +517,7 @@ export class ConnectionConfig {
 
   getBaseUrl(): string {
     // If `domain` already contains a scheme, treat it as a full base URL prefix.
-    if (
-      this.domain.startsWith("http://") ||
-      this.domain.startsWith("https://")
-    ) {
+    if (/^https?:\/\//i.test(this.domain)) {
       return `${stripV1Suffix(this.domain)}/v1`;
     }
     return `${this.protocol}://${stripV1Suffix(this.domain)}/v1`;
@@ -606,11 +626,19 @@ export function cloneConnectionConfig(
   config: ConnectionConfig,
   overrides: Partial<ConnectionConfigOptions> = {},
 ): ConnectionConfig {
+  const clonedHeaders = { ...config.headers };
+  if (overrides.headers === undefined && !config._hasExplicitApiKeyHeader) {
+    for (const key of Object.keys(clonedHeaders)) {
+      if (key.toLowerCase() === "open-sandbox-api-key") {
+        delete clonedHeaders[key];
+      }
+    }
+  }
   return new ConnectionConfig({
     domain: config.domain,
-    protocol: config.protocol,
+    ...(config._hasExplicitProtocol ? { protocol: config.protocol } : {}),
     apiKey: config.apiKey,
-    headers: { ...config.headers },
+    headers: clonedHeaders,
     requestTimeoutSeconds: config.requestTimeoutSeconds,
     debug: config.debug,
     useServerProxy: config.useServerProxy,

@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, WebSocket
 
 from app.config import get_settings
 from app.routes.session_keys import api_key_for_tenant_name, tenant_api_key
-from app.session import decode_session
+from app.session import decode_session, session_credential_is_current
 from app.shell import serve_shell
 
 router = APIRouter(tags=["shell"])
@@ -35,7 +35,10 @@ def _session_payload(websocket: WebSocket) -> dict | None:
     cookie = websocket.cookies.get(settings.bff_session_cookie_name)
     if not cookie:
         return None
-    return decode_session(settings, cookie)
+    payload = decode_session(settings, cookie)
+    if payload is None or not session_credential_is_current(settings, payload):
+        return None
+    return payload
 
 
 def _http_error(exc: HTTPException) -> tuple[str, str]:
@@ -45,7 +48,12 @@ def _http_error(exc: HTTPException) -> tuple[str, str]:
 
 @router.websocket("/sandboxes/{sandbox_id}/shell/ws")
 async def tenant_shell(websocket: WebSocket, sandbox_id: str) -> None:
-    payload = _session_payload(websocket)
+    try:
+        payload = _session_payload(websocket)
+    except HTTPException as exc:
+        code, message = _http_error(exc)
+        await _reject(websocket, code, message, 4401)
+        return
     if payload is None:
         await _reject(websocket, "UNAUTHORIZED", "Session required", 4401)
         return
@@ -63,7 +71,12 @@ async def tenant_shell(websocket: WebSocket, sandbox_id: str) -> None:
 
 @router.websocket("/admin/sandboxes/{sandbox_id}/shell/ws")
 async def admin_shell(websocket: WebSocket, sandbox_id: str) -> None:
-    payload = _session_payload(websocket)
+    try:
+        payload = _session_payload(websocket)
+    except HTTPException as exc:
+        code, message = _http_error(exc)
+        await _reject(websocket, code, message, 4401)
+        return
     if payload is None:
         await _reject(websocket, "UNAUTHORIZED", "Session required", 4401)
         return

@@ -94,7 +94,7 @@ func TestObservedWebSocketHTTPClientRecordsTCPConnect(t *testing.T) {
 
 func TestProxyConfiguresBothObservedDialers(t *testing.T) {
 	observer := connectivity.ObserverFunc(func(connectivity.Observation) {})
-	proxy := NewProxy(context.Background(), nil, ModeHeader, nil, nil, nil, WithConnectObserver(observer))
+	proxy := NewProxy(nil, ModeHeader, nil, nil, nil, WithConnectObserver(observer))
 
 	if proxy.httpTransport == nil || proxy.websocketClient == nil {
 		t.Fatalf("observed transports were not configured: %+v", proxy)
@@ -121,7 +121,7 @@ func TestHTTPConnectionPoolLeavesOtherTransportsUnchanged(t *testing.T) {
 	base := http.DefaultTransport.(*http.Transport)
 	previous := base.Clone()
 	observer := connectivity.ObserverFunc(func(connectivity.Observation) {})
-	proxy := NewProxy(context.Background(), nil, ModeHeader, nil, nil, nil,
+	proxy := NewProxy(nil, ModeHeader, nil, nil, nil,
 		WithConnectObserver(observer), WithHTTPConnectionPool(1000, 8, time.Minute))
 	transport := proxy.httpTransport.(*http.Transport)
 	websocketTransport := proxy.websocketClient.Transport.(*http.Transport)

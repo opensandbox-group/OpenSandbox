@@ -220,7 +220,9 @@ class Fake(object):
         sid, kind = path.split("/")[2], path.split("/")[3]
         sbx = self.st["sbx"][sid]
         if kind == "networkpolicy":
-            sbx["deny"] = body["egress"][0]["action"] == "deny"
+            if method != "PATCH" or not isinstance(body, list):
+                return 1
+            sbx["deny"] = body[0]["action"] == "deny"
             self.note("policy %s deny=%d" % (sid, int(sbx["deny"])))
             print("{}")
             return 0

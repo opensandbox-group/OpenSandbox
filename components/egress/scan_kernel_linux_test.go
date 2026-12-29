@@ -30,12 +30,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alibaba/opensandbox/egress/internal/scan"
+	"github.com/alibaba/opensandbox/egress/internal/shared"
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/droptelemetry"
-	"github.com/alibaba/opensandbox/egress/pkg/events"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/droptelemetry"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/events"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/scandetection"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/scandetection"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,22 +82,22 @@ func TestScanDetectionKernelPrivateNS(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer server.Close()
-	cfg := scanConfiguration{mode: "quarantine", detector: scandetection.DefaultConfig(), ingress: []uint16{18080}, webhook: server.URL}
-	cfg.detector.CanaryCIDRs = []netip.Prefix{netip.MustParsePrefix("198.18.10.0/24")}
-	cfg.detector.CanaryPorts = nil
-	scan, err := newScanRuntime(ctx, cfg, nil)
+	cfg := scan.Config{Mode: "quarantine", Detector: scandetection.DefaultConfig(), Ingress: []uint16{18080}, Webhook: server.URL}
+	cfg.Detector.CanaryCIDRs = []netip.Prefix{netip.MustParsePrefix("198.18.10.0/24")}
+	cfg.Detector.CanaryPorts = nil
+	scanRt, err := scan.NewRuntime(ctx, cfg, nil)
 	require.NoError(t, err)
-	require.NoError(t, scan.configureDNS())
+	require.NoError(t, scanRt.ConfigureDNS())
 	dns := &fakeScanDNS{}
-	scan.start(ctx, dns)
-	defer scan.close()
+	scanRt.Start(ctx, dns)
+	defer scanRt.Close()
 	// Bind/probe before installing sample rules, with no host module changes.
-	rt, stop, err := startDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil, scan.observe)
+	rt, stop, err := shared.StartDropTelemetry(ctx, nftables.TableName, nftables.RunDropProbe, nil, scanRt.Observe)
 	require.NoError(t, err)
 	defer stop()
 	mgr := nftables.NewManagerWithOptions(nftables.Options{DropTelemetry: rt, ControlTraffic: true})
 	require.NoError(t, mgr.ApplyStatic(ctx, policy.DefaultDenyPolicy()))
-	for i := 0; i < 8 && !scan.active.Load(); i++ {
+	for i := 0; i < 8 && !scanRt.Active(); i++ {
 		c, err := net.DialTimeout("tcp", "198.18.10.2:12345", 150*time.Millisecond)
 		require.Error(t, err)
 		if c != nil {
@@ -118,16 +120,16 @@ func TestScanDetectionKernelPrivateNS(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("NFLOG -> detector -> containment -> webhook did not complete (check NFLOG capability)")
 	}
-	require.True(t, scan.active.Load())
+	require.True(t, scanRt.Active())
 	require.True(t, dns.active.Load())
-	restored, err := newScanRuntime(ctx, cfg, nil)
+	restored, err := scan.NewRuntime(ctx, cfg, nil)
 	require.NoError(t, err)
 	restoredDNS := &fakeScanDNS{}
-	restored.start(ctx, restoredDNS)
-	defer restored.close()
+	restored.Start(ctx, restoredDNS)
+	defer restored.Close()
 	require.True(t, restoredDNS.active.Load())
-	restored.observe(droptelemetry.Packet{DstIP: netip.MustParseAddr("198.18.10.2"), DstPort: 12345, Proto: "tcp"})
-	require.Empty(t, restored.samples)
+	restored.Observe(droptelemetry.Packet{DstIP: netip.MustParseAddr("198.18.10.2"), DstPort: 12345, Proto: "tcp"})
+	require.Zero(t, restored.PendingSamples())
 	require.Empty(t, delivered)
 	out, err := exec.CommandContext(ctx, "nft", "list", "table", "inet", "opensandbox_containment").CombinedOutput()
 	require.NoError(t, err)

@@ -222,6 +222,28 @@ func TestFastSandboxProviderInvalidateIfCurrentPreservesReplacement(t *testing.T
 	require.NotContains(t, provider.cache, target)
 }
 
+func TestFastSandboxProviderMarksCachedEndpointsFromCache(t *testing.T) {
+	resolver := &fakeFastPathResolver{now: time.Unix(2_000_000_000, 0)}
+	provider := NewFastSandboxProviderWithResolver(resolver, time.Second, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return resolver.now }
+	target := EndpointTarget{Namespace: "tenant-a", SandboxID: "sandbox", Port: ExecdPort}
+
+	first, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.False(t, first.FromCache)
+	require.False(t, provider.cache[target].FromCache)
+
+	second, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.True(t, second.FromCache)
+	require.False(t, provider.cache[target].FromCache)
+
+	provider.InvalidateIfCurrent(target, *second)
+	third, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.False(t, third.FromCache)
+}
+
 func TestWaitForFastPathReady(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -343,6 +365,11 @@ func TestMapFastPathErrorDoesNotExposeInternalDetails(t *testing.T) {
 	detailed, ok := err.(interface{ InternalCause() error })
 	require.True(t, ok)
 	require.Contains(t, detailed.InternalCause().Error(), internalDetail)
+
+	timeoutErr := mapFastPathError(status.Error(codes.DeadlineExceeded, internalDetail))
+	require.ErrorIs(t, timeoutErr, ErrResolutionUnavailable)
+	require.NotErrorIs(t, timeoutErr, ErrSandboxNotReady)
+	require.NotContains(t, timeoutErr.Error(), internalDetail)
 
 	err = mapFastPathError(status.Error(codes.Internal, internalDetail))
 	require.False(t, strings.Contains(err.Error(), internalDetail))
@@ -877,6 +904,68 @@ func TestFastSandboxProviderInvalidateStartsFreshFlightWhileStaleFlightRetires(t
 			require.Equal(t, int32(2), rpcCalls.Load())
 		})
 	}
+}
+
+func TestFastPathProxyErrorClassificationAndTransientResolveRetry(t *testing.T) {
+	for _, code := range []string{"stale_route", "credential_rejected", "route_unavailable"} {
+		h := http.Header{FastSandboxProxyError: []string{code}}
+		require.True(t, IsStaleFastPathResponse(h))
+		require.False(t, IsTransientFastPathUpstreamResponse(h))
+	}
+	upstream := http.Header{FastSandboxProxyError: []string{"upstream_unavailable"}}
+	require.False(t, IsStaleFastPathResponse(upstream))
+	require.True(t, IsTransientFastPathUpstreamResponse(upstream))
+
+	now := time.Unix(2_000_000_000, 0)
+	target := EndpointTarget{RouteKind: RouteKindFastSandbox, Namespace: "tenant-a", SandboxID: "sb-retry", Port: ExecdPort}
+	var calls atomic.Int32
+	resolver := fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		if calls.Add(1) == 1 {
+			return nil, status.Error(codes.Unavailable, "transient blip")
+		}
+		return &fastpathv2.ResolveEndpointResponse{
+			ProxyEndpoint:        "http://fastlet-proxy:5780/v1/sandboxes/sb-retry",
+			RequiredHeaders:      map[string]string{FastSandboxCredential: "cred-ok"},
+			ExpiresAtUnixSeconds: now.Add(time.Minute).Unix(),
+		}, nil
+	})
+	provider := NewFastSandboxProviderWithResolver(resolver, 100*time.Millisecond, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	provider.now = func() time.Time { return now }
+	info, err := provider.ResolveEndpoint(context.Background(), target)
+	require.NoError(t, err)
+	require.Equal(t, "cred-ok", info.UpstreamHeaders.Get(FastSandboxCredential))
+	require.Equal(t, int32(2), calls.Load())
+
+	// Paused/unassigned sandboxes return Unavailable("Sandbox assignment is not ready")
+	// and must skip the retry delay and surface ErrSandboxNotReady for Waker.Wake.
+	var pausedCalls atomic.Int32
+	pausedProvider := NewFastSandboxProviderWithResolver(fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		pausedCalls.Add(1)
+		return nil, status.Error(codes.Unavailable, "Sandbox assignment is not ready")
+	}), 100*time.Millisecond, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	_, err = pausedProvider.ResolveEndpoint(context.Background(), target)
+	require.ErrorIs(t, err, ErrSandboxNotReady)
+	require.Equal(t, int32(1), pausedCalls.Load())
+
+	var overloadCalls atomic.Int32
+	overloadProvider := NewFastSandboxProviderWithResolver(fastPathResolverFunc(func(_ context.Context, _ *fastpathv2.ResolveEndpointRequest, _ ...grpc.CallOption) (*fastpathv2.ResolveEndpointResponse, error) {
+		overloadCalls.Add(1)
+		return nil, status.Error(codes.ResourceExhausted, "rate limited")
+	}), 100*time.Millisecond, fastpathv2.EndpointAccessMode_DIRECT_FASTLET_PROXY)
+	_, err = overloadProvider.ResolveEndpoint(context.Background(), target)
+	require.ErrorIs(t, err, ErrResolutionUnavailable)
+	require.Equal(t, int32(2), overloadCalls.Load())
+
+	expiredCtx, cancelExpired := context.WithCancel(context.Background())
+	cancelExpired()
+	require.False(t, sleepRetry(expiredCtx, 10*time.Millisecond))
+
+	cancelMidCtx, cancelMid := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		cancelMid()
+	}()
+	require.False(t, sleepRetry(cancelMidCtx, time.Second))
 }
 
 type benchFastPathServer struct {

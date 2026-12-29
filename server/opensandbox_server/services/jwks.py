@@ -23,6 +23,7 @@ index; sidecar kids (``sbx.<scope>.<sandboxId>.<incarnation>``) route O(1) via
 from __future__ import annotations
 
 import base64
+from dataclasses import dataclass
 import logging
 import threading
 import time
@@ -63,6 +64,16 @@ class JWKSBackendError(Exception):
     """Transient backend failure surfaced as HTTP 503 (never cached as 404)."""
 
 
+@dataclass
+class _SidecarFlight:
+    """Refcounted per-kid singleflight state and invalidation generation."""
+
+    lock: threading.Lock
+    sandbox_id: str
+    waiters: int = 0
+    generation: int = 0
+
+
 class JWKSService:
     """Serves RFC 7517 per-kid JWKS objects for pool and sidecar callers."""
 
@@ -87,17 +98,22 @@ class JWKSService:
         self._sidecar_cache: dict[str, tuple[Optional[dict], float]] = {}
         self._sidecar_cache_cap = 4096
         self._refresh_flight = threading.Lock()
-        self._sidecar_flights: dict[str, threading.Lock] = {}
+        self._sidecar_flights: dict[str, _SidecarFlight] = {}
 
     def set_sidecar_reader(self, reader: SidecarKeyReader) -> None:
         with self._lock:
             self._sidecar_reader = reader
             self._sidecar_cache.clear()
+            for flight in self._sidecar_flights.values():
+                flight.generation += 1
 
     def invalidate_kid(self, kid: str) -> None:
         """Immediately evict a rotated or retired sidecar kid from cache."""
         with self._lock:
             self._sidecar_cache.pop(kid, None)
+            flight = self._sidecar_flights.get(kid)
+            if flight is not None:
+                flight.generation += 1
 
     def invalidate_sandbox(self, sandbox_id: str) -> None:
         """Evict all cached sidecar kids belonging to sandbox_id (e.g. on K8s resume)."""
@@ -109,6 +125,9 @@ class JWKSService:
             ]
             for k in to_drop:
                 del self._sidecar_cache[k]
+            for flight in self._sidecar_flights.values():
+                if flight.sandbox_id == sandbox_id:
+                    flight.generation += 1
 
     @property
     def configured_secret_count(self) -> int:
@@ -149,7 +168,7 @@ class JWKSService:
             cached = self._sidecar_cache.get(kid)
             if cached is not None and now - cached[1] <= self._cache_ttl:
                 return cached[0]
-        return self._sidecar_lookup(parsed, now)
+        return self._sidecar_lookup(parsed)
 
     def _refresh_pool_keys(self, now: float) -> Optional[JWKSBackendError]:
         with self._refresh_flight:
@@ -171,20 +190,27 @@ class JWKSService:
                 self._refreshed_at = now
             return None
 
-    def _sidecar_lookup(self, parsed: ParsedSidecarKid, now: float) -> Optional[dict]:
+    def _sidecar_lookup(self, parsed: ParsedSidecarKid) -> Optional[dict]:
         kid = parsed.raw
         with self._lock:
-            flight = self._sidecar_flights.setdefault(kid, threading.Lock())
+            flight = self._sidecar_flights.get(kid)
+            if flight is None:
+                flight = _SidecarFlight(lock=threading.Lock(), sandbox_id=parsed.sandbox_id)
+                self._sidecar_flights[kid] = flight
+            flight.waiters += 1
         try:
-            with flight:
+            with flight.lock:
                 with self._lock:
+                    check_now = self._clock()
                     cached = self._sidecar_cache.get(kid)
-                    if cached is not None and now - cached[1] <= self._cache_ttl:
+                    if cached is not None and check_now - cached[1] <= self._cache_ttl:
                         return cached[0]
                     reader = self._sidecar_reader
+                    start_gen = flight.generation
                 if reader is None:
                     with self._lock:
-                        self._record_sidecar(kid, None, now)
+                        if flight.generation == start_gen:
+                            self._record_sidecar(kid, None, self._clock())
                     return None
                 try:
                     jwk = reader(parsed.scope, parsed.sandbox_id, kid)
@@ -197,11 +223,13 @@ class JWKSService:
                 if jwk is not None and jwk.get("kid") != kid:
                     jwk = None
                 with self._lock:
-                    self._record_sidecar(kid, jwk, now)
+                    if flight.generation == start_gen:
+                        self._record_sidecar(kid, jwk, self._clock())
                 return jwk
         finally:
             with self._lock:
-                if self._sidecar_flights.get(kid) is flight:
+                flight.waiters -= 1
+                if flight.waiters == 0 and self._sidecar_flights.get(kid) is flight:
                     del self._sidecar_flights[kid]
 
     def _record_sidecar(self, kid: str, jwk: Optional[dict], now: float) -> None:
@@ -294,19 +322,6 @@ def build_k8s_secret_reader(
         return decoded
 
     return reader
-
-
-def build_jwks_service_from_config(
-    kubernetes_config,
-    core_v1_api: object,
-    sidecar_reader: Optional[SidecarKeyReader] = None,
-) -> JWKSService:
-    namespace = kubernetes_config.namespace or "default"
-    return JWKSService(
-        secret_names=kubernetes_config.egress_signing_key_secrets,
-        reader=build_k8s_secret_reader(core_v1_api, namespace),
-        sidecar_reader=sidecar_reader,
-    )
 
 
 def build_sidecar_only_jwks_service(

@@ -112,9 +112,9 @@ def sync_detailed(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -158,9 +158,9 @@ def sync(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -199,9 +199,9 @@ async def asyncio_detailed(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -243,9 +243,9 @@ async def asyncio(
     with specific user/group IDs, and `envs` to inject environment variables.
 
     Args:
+        x_request_id (str | Unset):
         body (RunCommandRequest): Execute exactly one of command (shell text) or argv (native
             arguments).
-        x_request_id (str | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

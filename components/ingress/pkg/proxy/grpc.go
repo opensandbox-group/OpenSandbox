@@ -26,7 +26,14 @@ func isGRPCRequest(r *http.Request) bool {
 	if r.ProtoMajor != 2 {
 		return false
 	}
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	raw := r.Header.Get("Content-Type")
+	if raw == "" {
+		return false
+	}
+	if raw == "application/grpc" || raw == "application/grpc+proto" {
+		return true
+	}
+	mediaType, _, err := mime.ParseMediaType(raw)
 	if err != nil {
 		return false
 	}

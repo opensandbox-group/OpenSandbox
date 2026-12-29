@@ -85,7 +85,7 @@ func (b *BindView) rawResolve(path string) (string, error) {
 	} else if cleaned == b.Source {
 		cleaned = "."
 	}
-	if strings.HasPrefix(cleaned, "..") {
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal denied: %s", path)
 	}
 	return filepath.Join(b.Source, cleaned), nil
@@ -221,7 +221,7 @@ func (b *BindView) Open(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(p)
+	return openReadOnlyFile(p)
 }
 
 // Search walks the source directory (no whiteout masking) and returns paths

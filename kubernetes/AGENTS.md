@@ -60,7 +60,7 @@ Do not change annotation keys or JSON shapes without updating both writers and a
 
 ## Label Contracts
 
-- `sandbox.opensandbox.io/pool-name`: labels pool-owned pods
+- `sandbox.opensandbox.io/pool-name`: identifies the Pool that owns a Pod. The value is the Pool name if it fits the 63-character label limit, or `uid_<pool-uid>` otherwise. For a UID-encoded value, resolve the Pool name from the Pod's Pool controller reference and verify that the UID matches the label.
 - `sandbox.opensandbox.io/pool-revision`: revision hash for rolling updates
 - `batch-sandbox.sandbox.opensandbox.io/pod-index`: pod index within a BatchSandbox
 - `pool.opensandbox.io/evict`: marks idle pool pods for eviction

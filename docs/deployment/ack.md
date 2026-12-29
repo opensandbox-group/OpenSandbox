@@ -27,6 +27,17 @@ Isolate sandbox workloads from control-plane components using dedicated ACK node
   1. **Bare-metal instances (`ecs.ebm*`)**: Firecracker requires `/dev/kvm` hardware virtualization.
   2. **Homogeneous CPU model**: Every node in a `SandboxPool` must share the same CPU identity (`fast-sandbox.io/cpu-identity`, vendor-family-model) so microVM memory snapshots can resume across nodes. Pin a single bare-metal instance type per node pool.
   3. **Load `kvm` kernel modules at boot**: ACK bare-metal OS images often do not load `kvm` automatically, causing `firecracker-runtime` readiness to fail with `/dev/kvm unusable`. Add `modprobe kvm && (modprobe kvm_intel || modprobe kvm_amd)` to the node pool's **bootstrap / user-data script** (or custom image) so it persists across reboots. If enabling manually on running nodes, restart the DaemonSet afterward (`kubectl rollout restart daemonset/firecracker-runtime -n opensandbox-system`).
+  4. **Raise kubelet `podPidsLimit` on high-density nodes**: In cgroup v2, all nested Firecracker microVM sub-cgroups (`<pod-slice>/fast-sandbox/fsb-*`) and sibling containers (`fastlet`, `fastlet-proxy`, `egress`) share the parent Fastlet Pod slice's `pids.max`, which is controlled by kubelet's `podPidsLimit`. ACK managed bare-metal nodes (`/var/lib/kubelet/ack-managed-config.yaml`) default to `podPidsLimit: 16384` — even though container-level `pids.max` and `ulimit -u` appear unbounded inside a container, the Pod slice ceiling can be exhausted at `maxSandboxesPerPod: 500–1000`, causing kernel fork rejections (`cgroup: fork rejected by pids controller`), sidecar crashes (`EAGAIN` / `fatal error: newosproc`), and stalled burst teardown. Configure kubelet `podPidsLimit` to `>= 65536` (or `-1` for unlimited) on high-density Fast Sandbox node pools, and verify on a node:
+
+     ```bash
+     # 1. Check kubelet's configured podPidsLimit (expect >= 65536 or -1)
+     grep -E 'podPidsLimit' /var/lib/kubelet/ack-managed-config.yaml /var/lib/kubelet/config.yaml 2>/dev/null
+
+     # 2. Check a running Fastlet Pod slice's effective cgroup v2 pids.max (expect >= 65536 or "max")
+     # Replace <pod_uid> with the Fastlet Pod's metadata.uid (hyphens converted to underscores;
+     # use kubepods.slice/kubepods-pod<pod_uid>.slice/pids.max for Guaranteed QoS Pods)
+     cat /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<pod_uid>.slice/pids.max
+     ```
 
 ## 3. Fast Sandbox Artifact Store on OSS
 

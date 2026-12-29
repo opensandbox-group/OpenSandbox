@@ -180,6 +180,7 @@ type SinkStream struct {
 	Device               uint64                `json:"device,omitempty"`
 	Inode                uint64                `json:"inode,omitempty"`
 	CRC64State           []byte                `json:"crc64_state,omitempty"`
+	OSSChecksum          *OSSChecksumState     `json:"oss_checksum,omitempty"`
 	ObjectKey            string                `json:"object_key"`
 	AppendIntent         *AppendIntent         `json:"append_intent,omitempty"`
 	GenerationTransition *GenerationTransition `json:"generation_transition,omitempty"`
@@ -189,6 +190,15 @@ type SinkStream struct {
 	FinalizedRevision    uint64                `json:"finalized_revision,omitempty"`
 	CleanupPhase         string                `json:"cleanup_phase,omitempty"`
 	CleanupPath          string                `json:"cleanup_path,omitempty"`
+}
+
+// OSSChecksumState binds the cumulative CRC to its object and byte position.
+// Older agents ignore this field and reserve CRC64State for the file sink.
+type OSSChecksumState struct {
+	Generation    uint64  `json:"generation"`
+	Position      int64   `json:"position"`
+	CRC64         uint64  `json:"crc64"`
+	ExpectedCRC64 *uint64 `json:"expected_crc64,omitempty"` // CRC after the pending append
 }
 
 // AppendIntent records an append that may or may not have reached storage

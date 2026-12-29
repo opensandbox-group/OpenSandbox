@@ -18,4 +18,11 @@ package credentialvault
 
 import "net"
 
-func activeSocketPID(net.Conn) int { return 0 }
+type activeSocketPeer struct {
+	pid   int
+	uid   uint32
+	gid   uint32
+	known bool
+}
+
+func readActiveSocketPeer(net.Conn) activeSocketPeer { return activeSocketPeer{} }

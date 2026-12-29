@@ -32,6 +32,7 @@ const (
 	StateRunning    SandboxState = "Running"
 	StatePausing    SandboxState = "Pausing"
 	StatePaused     SandboxState = "Paused"
+	StateResuming   SandboxState = "Resuming"
 	StateStopping   SandboxState = "Stopping"
 	StateTerminated SandboxState = "Terminated"
 	StateFailed     SandboxState = "Failed"
@@ -668,11 +669,23 @@ type RenewExpirationResponse struct {
 }
 
 type PolicyStatusResponse struct {
-	Status          string         `json:"status,omitempty"`
-	Mode            string         `json:"mode,omitempty"`
-	EnforcementMode string         `json:"enforcementMode,omitempty"`
-	Reason          string         `json:"reason,omitempty"`
-	Policy          *NetworkPolicy `json:"policy,omitempty"`
+	Status             string         `json:"status,omitempty"`
+	Mode               string         `json:"mode,omitempty"`
+	EnforcementMode    string         `json:"enforcementMode,omitempty"`
+	Reason             string         `json:"reason,omitempty"`
+	Policy             *NetworkPolicy `json:"policy,omitempty"`
+	DroppedEstablished *int           `json:"droppedEstablished,omitempty"`
+}
+
+// PolicyMutationOptions configures optional parameters for egress policy rule
+// mutations (PATCH and DELETE).
+type PolicyMutationOptions struct {
+	// DropEstablished asks a dns+nft egress sidecar to tear down established
+	// and related flows to destinations removed by the mutation
+	// (query parameter dropEstablished=true). Omitted when false.
+	// Unsupported sidecar configurations return HTTP 501 without changing the
+	// policy; template-backed (Fsb) sandboxes ignore this parameter.
+	DropEstablished bool
 }
 
 type CredentialSourceType string
@@ -914,6 +927,43 @@ func (e *APIError) Error() string {
 // Execd types are hand-written: execd uses SSE streaming, multipart upload, and
 // text responses that do not fit this SDK's higher-level API ergonomics.
 
+// LifecycleStatus reports startup and hook results for the current execd process.
+type LifecycleStatus struct {
+	Startup  LifecycleStartupStatus        `json:"startup"`
+	PreStart *LifecycleHookStatus          `json:"preStart,omitempty"`
+	Periodic []PeriodicLifecycleHookStatus `json:"periodic,omitempty"`
+}
+
+// LifecycleStartupStatus describes startup even when no preStart hook is configured.
+type LifecycleStartupStatus struct {
+	State LifecycleStartupState `json:"state"`
+}
+
+// LifecycleStartupState tracks execd startup independently of the sandbox phase.
+type LifecycleStartupState string
+
+const (
+	LifecycleStartupPending   LifecycleStartupState = "pending"
+	LifecycleStartupRunning   LifecycleStartupState = "running"
+	LifecycleStartupSucceeded LifecycleStartupState = "succeeded"
+	LifecycleStartupFailed    LifecycleStartupState = "failed"
+)
+
+// LifecycleHookStatus describes the most recent finished run of a hook.
+type LifecycleHookStatus struct {
+	LastRunAt *time.Time `json:"lastRunAt,omitempty"`
+	// LastExitCode is nil if no exit code was available, for example after a timeout.
+	LastExitCode        *int `json:"lastExitCode,omitempty"`
+	ConsecutiveFailures int  `json:"consecutiveFailures"`
+}
+
+// PeriodicLifecycleHookStatus includes the next scheduled run if the hook is enabled.
+type PeriodicLifecycleHookStatus struct {
+	Name string `json:"name"`
+	LifecycleHookStatus
+	NextRunAt *time.Time `json:"nextRunAt,omitempty"`
+}
+
 // CodeContext represents a code execution context identifier and language.
 type CodeContext struct {
 	ID       string `json:"id,omitempty"`
@@ -929,6 +979,9 @@ type CreateContextRequest struct {
 type RunCodeRequest struct {
 	Context *CodeContext `json:"context,omitempty"`
 	Code    string       `json:"code"`
+	// CancelOnDisconnect cancels the foreground execution when the HTTP/SSE
+	// client disconnects. Default false keeps execution decoupled.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
 }
 
 // Session represents a bash session with a unique identifier.
@@ -950,6 +1003,10 @@ type RunCommandRequest struct {
 	Cwd  string   `json:"cwd,omitempty"`
 	// Background runs the command asynchronously when true.
 	Background bool `json:"background,omitempty"`
+	// CancelOnDisconnect cancels a foreground command when the HTTP/SSE client
+	// disconnects. Default false keeps execution decoupled; ignored when
+	// Background is true.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
 	// Timeout is the maximum command duration in milliseconds. Zero omits the
 	// field and the server enforces no timeout (see execd-api.yaml). Note this
 	// differs from the second-based TimeoutSeconds fields elsewhere in the SDK.
@@ -1004,7 +1061,10 @@ type FileInfo struct {
 type Permission struct {
 	Owner string `json:"owner,omitempty"`
 	Group string `json:"group,omitempty"`
-	Mode  int    `json:"mode"`
+
+	// Mode is omitted when zero, preserving existing permissions apart from
+	// any effects of changing ownership. Mode 0000 requires a raw API request.
+	Mode int `json:"mode,omitempty"`
 }
 
 // PermissionsRequest maps file paths to their desired permission settings.

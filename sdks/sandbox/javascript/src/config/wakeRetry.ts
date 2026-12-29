@@ -306,41 +306,52 @@ export function createWakeRetryFetch(opts: {
       return baseFetch(input, { ...init, signal, body: replay.body });
     };
 
-    while (true) {
-      const res = firstAttempt ? await baseFetch(input, init) : await dispatchRetry();
-      firstAttempt = false;
-      if (!isWakeTimeoutResponse(res)) {
-        return res;
+    const releaseUnusedClone = (): void => {
+      if (replay.kind === "request" && replay.bufferedBody === undefined && !replay.clone.bodyUsed) {
+        void replay.clone.body?.cancel().catch(() => undefined);
       }
+    };
 
-      budgetHooks?.pause();
-      wakeAttemptsUsed += 1;
-      const elapsedMs = performance.now() - startedAt;
-      const remainingMs =
-        policy.overallDeadlineSeconds == null
-          ? null
-          : Math.max(0, policy.overallDeadlineSeconds * 1000 - elapsedMs);
+    try {
+      while (true) {
+        const res = firstAttempt ? await baseFetch(input, init) : await dispatchRetry();
+        firstAttempt = false;
+        if (!isWakeTimeoutResponse(res)) {
+          releaseUnusedClone();
+          return res;
+        }
 
-      const retryAfterMs = resolveWakeRetryAfterMs(res, Date.now());
+        budgetHooks?.pause();
+        wakeAttemptsUsed += 1;
+        const elapsedMs = performance.now() - startedAt;
+        const remainingMs =
+          policy.overallDeadlineSeconds == null
+            ? null
+            : Math.max(0, policy.overallDeadlineSeconds * 1000 - elapsedMs);
 
-      // Budget checks bound retries, not a committed resume: the
-      // server-side restore is never canceled by giving up here.
-      if (wakeAttemptsUsed >= policy.maxAttempts || (remainingMs != null && retryAfterMs > remainingMs)) {
-        const rawBody = await res.text().catch(() => undefined);
-        throw new SandboxWakeTimeoutException({
-          message:
-            "sandbox wake timeout: restore did not finish within the wake retry budget; the request was never forwarded and is safe to retry",
-          attempts: wakeAttemptsUsed,
-          waitedMs: elapsedMs,
-          requestId: res.headers.get("x-request-id") ?? undefined,
-          rawBody,
-        });
+        const retryAfterMs = resolveWakeRetryAfterMs(res, Date.now());
+
+        // Budget checks bound retries, not a committed resume: the
+        // server-side restore is never canceled by giving up here.
+        if (wakeAttemptsUsed >= policy.maxAttempts || (remainingMs != null && retryAfterMs > remainingMs)) {
+          const rawBody = await res.text().catch(() => undefined);
+          throw new SandboxWakeTimeoutException({
+            message:
+              "sandbox wake timeout: restore did not finish within the wake retry budget; the request was never forwarded and is safe to retry",
+            attempts: wakeAttemptsUsed,
+            waitedMs: elapsedMs,
+            requestId: res.headers.get("x-request-id") ?? undefined,
+            rawBody,
+          });
+        }
+
+        // Release the marked response's connection before waiting.
+        void res.body?.cancel().catch(() => undefined);
+        await sleepWithAbort(retryAfterMs, signal);
+        budgetHooks?.resume();
       }
-
-      // Release the marked response's connection before waiting.
-      void res.body?.cancel().catch(() => undefined);
-      await sleepWithAbort(retryAfterMs, signal);
-      budgetHooks?.resume();
+    } finally {
+      releaseUnusedClone();
     }
   };
 }

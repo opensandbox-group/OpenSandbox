@@ -42,14 +42,23 @@ type BatchSandboxProvider struct {
 func NewBatchSandboxProvider(
 	config *rest.Config,
 	resyncPeriod time.Duration,
-) *BatchSandboxProvider {
-	clientset, err := clientset.NewForConfig(config)
-	if err != nil {
-		panic(fmt.Sprintf("failed to create sandbox clientset: %v", err))
+) (*BatchSandboxProvider, error) {
+	if config == nil {
+		return nil, errors.New("kubernetes rest config is required")
 	}
+	client, err := clientset.NewForConfig(config)
+	if err != nil {
+		return nil, fmt.Errorf("create sandbox clientset: %w", err)
+	}
+	return newBatchSandboxProviderWithClient(client, resyncPeriod)
+}
 
+func newBatchSandboxProviderWithClient(
+	client clientset.Interface,
+	resyncPeriod time.Duration,
+) (*BatchSandboxProvider, error) {
 	informerFactory := informers.NewSharedInformerFactoryWithOptions(
-		clientset,
+		client,
 		resyncPeriod,
 		informers.WithNamespace(metav1.NamespaceAll),
 	)
@@ -64,7 +73,7 @@ func NewBatchSandboxProvider(
 			return []string{bs.Name}, nil
 		},
 	}); err != nil {
-		panic(fmt.Sprintf("failed to add BatchSandbox indexer: %v", err))
+		return nil, fmt.Errorf("add BatchSandbox indexer: %w", err)
 	}
 
 	return &BatchSandboxProvider{
@@ -72,7 +81,7 @@ func NewBatchSandboxProvider(
 		lister:          batchSandboxInformer.Lister(),
 		informer:        batchSandboxInformer.Informer(),
 		informerSynced:  batchSandboxInformer.Informer().HasSynced,
-	}
+	}, nil
 }
 
 func (p *BatchSandboxProvider) Start(ctx context.Context) error {
@@ -134,9 +143,9 @@ func (p *BatchSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, err
 	if err != nil {
 		return nil, err
 	}
-	accessToken := ""
-	if batchSandbox.Annotations != nil {
-		accessToken = strings.TrimSpace(batchSandbox.Annotations[AnnotationAccessToken])
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(batchSandbox.Annotations)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %s/%s: %w", ErrResolutionUnavailable, batchSandbox.Namespace, sandboxId, parseErr)
 	}
 
 	if batchSandbox.Status.Ready < 1 {
@@ -147,6 +156,34 @@ func (p *BatchSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, err
 	endpoints, err := utils.GetEndpoints(batchSandbox)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s/%s: %w", ErrSandboxNotReady, batchSandbox.Namespace, sandboxId, err)
+	}
+
+	if secureRequired {
+		ns := strings.TrimSpace(batchSandbox.Namespace)
+		name := strings.TrimSpace(batchSandbox.Name)
+		uid := strings.TrimSpace(string(batchSandbox.UID))
+		if ns == "" || name == "" || uid == "" {
+			return nil, fmt.Errorf(
+				"%w: %s/%s: incomplete sandbox identity for %s",
+				ErrResolutionUnavailable,
+				batchSandbox.Namespace,
+				sandboxId,
+				AnnotationSecureAccess,
+			)
+		}
+		return &EndpointInfo{
+			Endpoint:             endpoints[0],
+			SecureAccessRequired: true,
+			SecureAccessKeyID:    secureKeyID,
+			SandboxNamespace:     ns,
+			SandboxName:          name,
+			SandboxUID:           uid,
+		}, nil
+	}
+
+	accessToken := ""
+	if batchSandbox.Annotations != nil {
+		accessToken = strings.TrimSpace(batchSandbox.Annotations[AnnotationAccessToken])
 	}
 
 	return &EndpointInfo{

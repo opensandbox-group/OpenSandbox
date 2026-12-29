@@ -124,10 +124,13 @@ if (ready.Status.State != "Ready")
     throw new InvalidOperationException($"Snapshot failed: {ready.Status.State} ({ready.Status.Reason})");
 ```
 
-:::
+```bash [CLI (osb)]
+osb snapshot create <sandbox-id> --name workspace-baseline --mode rootfsOnly -o json
 
-::: info CLI Support
-`osb snapshot create` currently uses the default `full` mode, so create `rootfsOnly` snapshots via an SDK. You can inspect and restore `rootfsOnly` snapshots with `osb snapshot get` and `osb sandbox create --snapshot-id`.
+# Repeat until status.state is Ready
+osb snapshot get <snapshot-id> -o json
+```
+
 :::
 
 ## 2. Boot a New Sandbox from the Snapshot

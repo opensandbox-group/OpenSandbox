@@ -1047,4 +1047,82 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             await _sandbox.Commands.RunAsync($"rm -rf {srcDir}");
         }
     }
+
+    [Fact]
+    public async Task TestUnmappedUidSynthesizesPasswdAndHome()
+    {
+        var caps = await _sandbox!.Isolation.CapabilitiesAsync();
+        var hostUidExec = await _sandbox.Commands.RunAsync("id -u");
+        var hostUid = StdoutText(hostUidExec).Trim();
+        const long uid = 142424;
+        const long gid = 142425;
+        var wsDir = $"/tmp/uid_e2e_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+
+        IIsolationSession? session = null;
+        if (hostUid == "0" && caps.SetprivAvailable)
+        {
+            var probe = await _sandbox.Commands.RunAsync(
+                $"setpriv --reuid={uid} --regid={gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO");
+            if (StdoutText(probe).Trim() == "OK")
+            {
+                await _sandbox.Commands.RunAsync($"mkdir -p {wsDir} && chown {uid}:{gid} {wsDir}");
+                try
+                {
+                    session = await _sandbox.Isolation.CreateAsync(
+                        new CreateIsolatedSessionRequest(
+                            new IsolatedWorkspaceSpec(wsDir, "rw"),
+                            Profile: "strict",
+                            EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
+                            Uid: uid,
+                            Gid: gid,
+                            UidMode: "setpriv"));
+                }
+                catch (SandboxApiException ex)
+                {
+                    if (!ex.Message.Contains("cannot switch"))
+                    {
+                        await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+                        throw;
+                    }
+                }
+            }
+        }
+        if (session == null)
+        {
+            if (!caps.UsernsAvailable)
+            {
+                await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+                return;
+            }
+            await _sandbox.Commands.RunAsync($"rm -rf {wsDir} && mkdir -p {wsDir}");
+            session = await _sandbox.Isolation.CreateAsync(
+                new CreateIsolatedSessionRequest(
+                    new IsolatedWorkspaceSpec(wsDir, "rw"),
+                    Profile: "strict",
+                    EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
+                    Uid: uid,
+                    Gid: gid,
+                    UidMode: "userns"));
+        }
+        try
+        {
+            var exec = await session.RunAsync(
+                "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && "
+                + "echo ENV=$USER:$LOGNAME:$HOME && "
+                + "echo -n home-ok > \"$HOME/.toolrc\"");
+            var text = StdoutText(exec);
+            Assert.Contains($"ID={uid}:{gid}:session_{uid}:session_{gid}", text);
+            Assert.Contains($"ENV=session_{uid}:session_{uid}:/tmp/home", text);
+            Assert.Equal("home-ok", await session.Files.ReadFileAsync("/tmp/home/.toolrc"));
+
+            var hostCheck = await _sandbox.Commands.RunAsync(
+                $"grep -c '^session_{uid}:' /etc/passwd || true");
+            Assert.Equal("0", StdoutText(hostCheck).Trim());
+        }
+        finally
+        {
+            await session.DeleteAsync();
+            await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+        }
+    }
 }

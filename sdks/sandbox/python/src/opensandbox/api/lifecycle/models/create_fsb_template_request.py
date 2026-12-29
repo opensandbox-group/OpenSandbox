@@ -40,7 +40,7 @@ class CreateFsbTemplateRequest:
     The server persists the build intent, projects it onto a
     SandboxTemplate CRD, and reports the asynchronous build through the
     template status. Kernel, execd and guest init are server-side build
-    inputs supplied from the `[fsb]` configuration, not client fields.
+    inputs supplied from the `[kubernetes]` configuration, not client fields.
 
         Attributes:
             image (str): Source OCI image reference the golden image is built from.

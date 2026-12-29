@@ -3,8 +3,8 @@ title: Optional E2B Compatibility for Core Agent Workflows
 authors:
   - "@hpliStartAgain"
 creation-date: 2026-11-04
-last-updated: 2026-11-11
-status: draft
+last-updated: 2026-12-26
+status: implementing
 ---
 
 # OSEP-0027: Optional E2B Compatibility for Core Agent Workflows

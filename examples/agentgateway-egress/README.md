@@ -4,4 +4,7 @@ Enforce centralized sandbox egress with [agentgateway](https://github.com/agentg
 
 > **Full documentation**: [docs/examples/agentgateway-egress.md](../../docs/examples/agentgateway-egress.md)
 
-> **Note:** The sample configurations under `docker/` and `kubernetes/` include demo credentials (`api_key` and `Proxy-Authorization` bearer tokens) for local walkthroughs. Replace them before exposing the server or gateway outside a local test environment.
+- `docker/` & `kubernetes/` + `main.py`: TLS SNI passthrough and HTTP `Host` routing walkthroughs.
+- `dynamic-ca/`: Hermetic Docker verification (`./dynamic-ca/verify.sh`) for inner `dynamicCa` TLS termination, preserving `source.connectHeaders["opensandbox-sandbox-id"]`, and scoping `X-API-Key` injection by sandbox, host, method, and path.
+
+> **Note:** The sample configurations under `docker/`, `kubernetes/`, and `dynamic-ca/` include demo credentials (`api_key`, `Proxy-Authorization` bearer tokens, and a demo upstream `X-API-Key`) for local walkthroughs. Replace them before exposing the server or gateway outside a local test environment.

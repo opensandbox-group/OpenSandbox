@@ -18,9 +18,9 @@ import "sync"
 
 const replayBufferSize = 1 << 20 // 1 MiB
 
-// replayBuffer is a fixed-capacity circular byte buffer with a monotonic write counter.
+// replayBuffer grows on demand up to a fixed replay window.
 //
-// Invariant: head == total % size (where size is the buffer capacity).
+// Invariant: head == total % size, even while len(buf) < size.
 // This means the byte at absolute offset o (o >= oldest) is stored at buf[o % size].
 type replayBuffer struct {
 	mu      sync.Mutex
@@ -32,10 +32,7 @@ type replayBuffer struct {
 }
 
 func newReplayBuffer() *replayBuffer {
-	return &replayBuffer{
-		buf:  make([]byte, replayBufferSize),
-		size: replayBufferSize,
-	}
+	return &replayBuffer{size: replayBufferSize}
 }
 
 func (r *replayBuffer) write(p []byte) {
@@ -44,6 +41,19 @@ func (r *replayBuffer) write(p []byte) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	// Before the first wrap the history is contiguous. Grow in fourfold
+	// steps to limit copying under the lock as busy sessions fill the window.
+	if len(r.buf) < r.size && len(p) > len(r.buf)-r.head {
+		needed := r.head + min(len(p), r.size-r.head)
+		capacity := 4 << 10
+		for capacity < needed {
+			capacity *= 4
+		}
+		buf := make([]byte, min(capacity, r.size))
+		copy(buf, r.buf[:r.head])
+		r.buf = buf
+	}
 
 	// When p is larger than the whole buffer we only keep the last size bytes,
 	// but we still advance total by the full len(p) to maintain the invariant.

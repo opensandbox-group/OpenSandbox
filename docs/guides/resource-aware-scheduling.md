@@ -57,6 +57,7 @@ spec:
 ## Sizing Overcommit Ratios and Rollout
 
 - **Start conservative on memory**: Free Page Reporting (FPR) reclaims freed guest pages on idle VMs, but cannot prevent OOM if active VMs peak simultaneously or hold large kernel page caches. Start with `overcommitRatio.memory: "1"` when concurrent memory peaks overlap, and raise gradually only after measuring shared cgroup `memory.current` / `memory.max` and PSI on real workloads.
+- **Experimental L1 soft reclamation**: To proactively reclaim cold guest page caches on short-idle Firecracker microVMs ahead of admission watermarks, see [Soft Memory Reclamation](/guides/soft-memory-reclamation).
 - **Immutable rollout**: Because `spec.sandboxResources` is immutable, roll out or roll back by creating a new `SandboxPool` CR and switching `extensions.poolRef` (or the server's `[kubernetes].fastpath_resource_pool` default) to the new pool name.
 
 ## Monitoring

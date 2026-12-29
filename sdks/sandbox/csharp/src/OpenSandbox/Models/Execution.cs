@@ -82,6 +82,13 @@ public class ExecutionError
     /// Gets or sets the traceback lines.
     /// </summary>
     public required IReadOnlyList<string> Traceback { get; set; }
+
+    /// <summary>
+    /// Gets or sets the process exit code reported on structured error events when available.
+    /// </summary>
+    [JsonPropertyName("exit_code")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ExitCode { get; set; }
 }
 
 /// <summary>

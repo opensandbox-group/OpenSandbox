@@ -40,10 +40,11 @@ func InitFlags() {
 	flag.StringVar(&ProviderType, "provider-type", "batchsandbox", "The sandbox provider type (batchsandbox, agent-sandbox, fast-sandbox)")
 	flag.StringVar(&Mode, "mode", "header", "The sandbox service discovery mode")
 	flag.BoolVar(&H2CEnabled, "h2c-enabled", false, "Accept cleartext HTTP/2 (h2c prior knowledge) alongside HTTP/1.1 on the listener port, for native gRPC")
+	flag.DurationVar(&ShutdownTimeout, "shutdown-timeout", 45*time.Second, "Maximum time to drain active HTTP and WebSocket connections during graceful shutdown")
 
 	// HTTP upstream connection pooling.
-	flag.IntVar(&HTTPMaxIdleConns, "http-max-idle-conns", 100, "Maximum idle upstream HTTP connections across all hosts per ingress replica (0 = no limit)")
-	flag.IntVar(&HTTPMaxIdleConnsPerHost, "http-max-idle-conns-per-host", 2, "Maximum idle upstream HTTP connections per host (0 = Go default of 2)")
+	flag.IntVar(&HTTPMaxIdleConns, "http-max-idle-conns", 1024, "Maximum idle upstream HTTP connections across all hosts per ingress replica (0 = no limit)")
+	flag.IntVar(&HTTPMaxIdleConnsPerHost, "http-max-idle-conns-per-host", 128, "Maximum idle upstream HTTP connections per host (0 = Go default of 2)")
 	flag.DurationVar(&HTTPIdleConnTimeout, "http-idle-conn-timeout", 90*time.Second, "Maximum time an upstream HTTP connection remains idle (0 = no idle timeout)")
 
 	// Renew-intent publishing.
@@ -67,8 +68,8 @@ func InitFlags() {
 	flag.Float64Var(&WakeRetryFactor, "wake-retry-factor", wake.DefaultRetryFactor, "Exponential growth factor of the wake poll interval")
 	flag.Float64Var(&WakeRetryJitter, "wake-retry-jitter", wake.DefaultRetryJitter, "Relative jitter applied to the wake poll interval")
 
-	// Secure access (signed routes) and FastPath (Fast Sandbox) routing.
-	flag.StringVar(&SecureAccessKeys, "secure-access-keys", "", "Verification keys for signed ingress routes and Fast Sandbox route scopes: a=base64,b=base64 (comma-separated; key_id is 1 char [0-9a-z])")
+	// Secure access (stateless static tokens, signed routes) and FastPath (Fast Sandbox) routing.
+	flag.StringVar(&SecureAccessKeys, "secure-access-keys", "", "Verification keys for signed ingress routes, stateless Kubernetes Pod/Fast Sandbox secureAccess static tokens, and Fast Sandbox route scopes: a=base64,b=base64 (comma-separated; key_id is 1 char [0-9a-z])")
 	flag.StringVar(&FastPathEndpoint, "fastpath-endpoint", "", "FastPath v2 gRPC endpoint; a non-empty value enables Fast Sandbox routing")
 	FastSandboxNamespace = ""
 	namespaceSet := false

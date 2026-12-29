@@ -201,6 +201,7 @@ class CommandsAdapterSync(CommandsSync):
         execution = self._run_command(command, opts, handlers)
         if not background:
             require_command_terminal(execution)
+            execution._command_output = "command"
         return execution
 
     def _run_command(
@@ -345,12 +346,14 @@ class CommandsAdapterSync(CommandsSync):
         if not (command and command.strip()):
             raise InvalidArgumentException("command cannot be empty")
 
+        from urllib.parse import quote
+
         timeout_ms = _resolve_run_in_session_timeout(timeout)
         body = _build_run_in_session_request_body(
             command, working_directory, timeout_ms
         )
         url = self._get_execd_url(
-            self.RUN_IN_SESSION_PATH.format(session_id=session_id)
+            self.RUN_IN_SESSION_PATH.format(session_id=quote(session_id, safe=""))
         )
         try:
             execution = self._execute_streaming_request(
@@ -363,6 +366,7 @@ class CommandsAdapterSync(CommandsSync):
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
         require_command_terminal(execution)
+        execution._command_output = "session"
         return execution
 
     def delete_session(self, session_id: str) -> None:

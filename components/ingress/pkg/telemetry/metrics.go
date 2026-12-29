@@ -225,14 +225,14 @@ func RecordHTTPRequest(method string, statusCode int, proxyType string, outcome 
 	if httpRequestCount == nil || httpRequestDuration == nil {
 		return
 	}
-	attrs := []attribute.KeyValue{
-		attribute.String("http_method", method),
-		attribute.Int("http_status_code", statusCode),
-		attribute.String("proxy_type", proxyType),
-	}
+	var attrs [4]attribute.KeyValue
+	attrs[0] = attribute.String("http_method", method)
+	attrs[1] = attribute.Int("http_status_code", statusCode)
+	attrs[2] = attribute.String("proxy_type", proxyType)
+	attrs[3] = attribute.String("outcome", outcome)
 	// Keep outcome off the histogram to avoid multiplying bucket cardinality.
-	httpRequestDuration.Record(context.Background(), durationMs, metric.WithAttributes(attrs...))
-	httpRequestCount.Add(context.Background(), 1, metric.WithAttributes(append(attrs, attribute.String("outcome", outcome))...))
+	httpRequestDuration.Record(context.Background(), durationMs, metric.WithAttributes(attrs[:3]...))
+	httpRequestCount.Add(context.Background(), 1, metric.WithAttributes(attrs[:4]...))
 }
 
 // RecordRequestDelta adjusts the count of active requests by proxy type.

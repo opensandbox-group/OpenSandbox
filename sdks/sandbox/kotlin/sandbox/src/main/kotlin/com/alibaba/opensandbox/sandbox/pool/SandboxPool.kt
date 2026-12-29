@@ -42,6 +42,7 @@ import com.alibaba.opensandbox.sandbox.infrastructure.pool.ReconcileState
 import com.alibaba.opensandbox.sandbox.internal.PoolTracer
 import com.alibaba.opensandbox.sandbox.internal.WarmupTrace
 import com.alibaba.opensandbox.sandbox.internal.isCausedByInterruption
+import com.alibaba.opensandbox.sandbox.isAuthRejection
 import okhttp3.ConnectionPool
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -315,6 +316,8 @@ class SandboxPool internal constructor(
      *      skip the bad candidate and try the next idle up to [PoolConfig.maxAcquireRetries]
      *      total attempts. On exhaustion, `_THEN_CREATE` falls through to lifecycle create;
      *      the retry-only variant throws [PoolAcquireFailedException].
+     *    A connect rejected with 401 or 403 is rethrown as it is under every policy, after the
+     *    candidate is removed: no other idle and no direct create can fix rejected credentials.
      * 3. Under [AcquirePolicy.FAIL_FAST] / [AcquirePolicy.RETRY_NEXT_IDLE]:
      *    - throws [PoolEmptyException] when idle buffer is empty (no candidate ever seen);
      *    - throws [PoolAcquireFailedException] with `cause` set to the last connect failure
@@ -329,6 +332,7 @@ class SandboxPool internal constructor(
      * @throws PoolAcquireFailedException when the effective policy throws and an idle candidate was attempted.
      * @throws SandboxException for lifecycle create/connect/renew errors.
      */
+    @JvmOverloads
     fun acquire(
         sandboxTimeout: Duration? = null,
         policy: AcquirePolicy = AcquirePolicy.DIRECT_CREATE,
@@ -406,6 +410,8 @@ class SandboxPool internal constructor(
                         discardAcquireCandidate(run, sandboxId, failure)
                         if (failure is PoolDestroyedException) throw failure
                         if (restoreInterrupt || failure !is Exception) throw failure
+                        // Neither another idle nor a direct create can fix rejected credentials.
+                        if (failure.isAuthRejection()) throw failure
 
                         lastIdleConnectFailure = failure
                         logger.warn(
@@ -717,6 +723,7 @@ class SandboxPool internal constructor(
      * acquire() is rejected while pool is not RUNNING. If [graceful] is false, stops immediately.
      */
     @Synchronized
+    @JvmOverloads
     fun shutdown(graceful: Boolean = true) {
         if (lifecycleState.get() == LifecycleState.STOPPED) return
         val run = currentRun
@@ -2373,22 +2380,34 @@ class SandboxPool internal constructor(
     }
 
     private fun stopAfterNamespaceDestroyed() {
-        if (!lifecycleState.compareAndSet(LifecycleState.RUNNING, LifecycleState.STOPPED)) return
-        val run = currentRun
-        run?.warmupSubmissionsOpen?.set(false)
-        retireRun(run)
-        reconcileTask?.cancel(false)
-        reconcileTask = null
-        primaryHeartbeatTask?.cancel(false)
-        primaryHeartbeatTask = null
-        warmupDispatcher?.shutdownNow()
-        warmupDispatcher = null
-        createExecutor?.let { completeDroppedTasks(it.shutdownNow()) }
-        createExecutor = null
-        warmupExecutor?.let { completeDroppedTasks(it.shutdownNow()) }
-        warmupExecutor = null
-        scheduler?.shutdown()
-        scheduler = null
+        if (lifecycleState.get() != LifecycleState.RUNNING) return
+        val run: RunContext?
+        val disp: ExecutorService?
+        val createExec: ExecutorService?
+        val warmupExec: ExecutorService?
+        val sched: ScheduledExecutorService?
+        synchronized(this) {
+            if (!lifecycleState.compareAndSet(LifecycleState.RUNNING, LifecycleState.STOPPED)) return
+            run = currentRun
+            run?.warmupSubmissionsOpen?.set(false)
+            retireRun(run)
+            reconcileTask?.cancel(false)
+            reconcileTask = null
+            primaryHeartbeatTask?.cancel(false)
+            primaryHeartbeatTask = null
+            disp = warmupDispatcher
+            warmupDispatcher = null
+            createExec = createExecutor
+            createExecutor = null
+            warmupExec = warmupExecutor
+            warmupExecutor = null
+            sched = scheduler
+            scheduler = null
+        }
+        disp?.shutdownNow()
+        createExec?.let { completeDroppedTasks(it.shutdownNow()) }
+        warmupExec?.let { completeDroppedTasks(it.shutdownNow()) }
+        sched?.shutdown()
         releasePrimaryLockBestEffort(run)
         closeProvider()
     }
@@ -2676,6 +2695,7 @@ class SandboxPool internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun acquireSkipHealthCheck(acquireSkipHealthCheck: Boolean = true): Builder {
             configBuilder.acquireSkipHealthCheck(acquireSkipHealthCheck)
             return this
@@ -2721,6 +2741,7 @@ class SandboxPool internal constructor(
             return this
         }
 
+        @JvmOverloads
         fun warmupSkipHealthCheck(warmupSkipHealthCheck: Boolean = true): Builder {
             configBuilder.warmupSkipHealthCheck(warmupSkipHealthCheck)
             return this

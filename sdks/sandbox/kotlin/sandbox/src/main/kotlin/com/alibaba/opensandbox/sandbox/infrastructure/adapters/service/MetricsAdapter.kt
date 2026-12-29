@@ -35,7 +35,7 @@ internal class MetricsAdapter(
     private val logger = LoggerFactory.getLogger(MetricsAdapter::class.java)
     private val api =
         MetricApi(
-            "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}",
+            httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint),
             httpClientProvider.httpClient.newBuilder()
                 .addInterceptor { chain ->
                     val requestBuilder = chain.request().newBuilder()

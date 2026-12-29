@@ -44,6 +44,7 @@ from opensandbox_server.services.k8s.workload_mapper import _build_sandbox_from_
 
 if TYPE_CHECKING:
     from opensandbox_server.services.k8s.client import K8sClient
+    from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
 
 
 def _allocated_pods_from_provider(workload_provider: Any, workload: Any) -> list[str]:
@@ -75,6 +76,13 @@ DEFAULT_LOG_CONTAINER = "sandbox"
 class K8sDiagnosticsMixin:
     """Mixin that implements diagnostics methods for the Kubernetes backend."""
 
+    if TYPE_CHECKING:
+        k8s_client: K8sClient
+        workload_provider: WorkloadProvider
+
+        def _resolve_namespace(self) -> str: ...
+        def _resolve_namespace_for_lookup(self, sandbox_id: str) -> str: ...
+
     def get_sandbox_diagnostic_context(self, sandbox_id: str) -> DiagnosticContext:
         try:
             namespace = self._resolve_namespace_for_lookup(sandbox_id)
@@ -83,7 +91,7 @@ class K8sDiagnosticsMixin:
         except HTTPException:
             raise
         except Exception as exc:
-            logger.exception("Error getting sandbox diagnostic context %s", sandbox_id)
+            logger.exception(f"Error getting sandbox diagnostic context {sandbox_id}")
             raise _build_k8s_api_error("get sandbox diagnostic context", exc) from exc
         metadata = workload.get("metadata", {}) if isinstance(workload, dict) else workload.metadata
         name = metadata.get("name") if isinstance(metadata, dict) else metadata.name
@@ -170,7 +178,12 @@ class K8sDiagnosticsMixin:
         )
 
     def _find_pod_for_sandbox(self, sandbox_id: str):
-        namespace = self._resolve_namespace()
+        resolve_lookup_ns = getattr(self, "_resolve_namespace_for_lookup", None)
+        namespace = (
+            str(resolve_lookup_ns(sandbox_id))
+            if callable(resolve_lookup_ns)
+            else self._resolve_namespace()
+        )
         workload = None
         workload_provider = getattr(self, "workload_provider", None)
         if workload_provider is not None:

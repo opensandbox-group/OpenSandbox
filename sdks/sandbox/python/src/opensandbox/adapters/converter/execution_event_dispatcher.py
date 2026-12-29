@@ -99,9 +99,13 @@ class ExecutionEventDispatcher:
 
     async def _handle_result(self, event_node: EventNode, timestamp: int) -> None:
         result_text = event_node.results.get_text() if event_node.results else ""
+        extra_properties = (
+            event_node.results.get_mime_properties() if event_node.results else {}
+        )
         result = ExecutionResult(
             text=result_text,
             timestamp=timestamp,
+            extra_properties=extra_properties,
         )
         self.execution.add_result(result)
         if self.handlers and self.handlers.on_result:

@@ -24,7 +24,16 @@ import pytest
 from opensandbox_server.config import AppConfig, IngressConfig, RuntimeConfig, ServerConfig
 from opensandbox_server.services.constants import SandboxErrorCodes
 from opensandbox_server.services.docker import DockerSandboxService
+from opensandbox_server.services.docker.metadata import DockerMetadataStore
 from opensandbox_server.services.docker.runtime import OPENSANDBOX_DIR
+
+
+@pytest.fixture(autouse=True)
+def _isolate_docker_metadata_store(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(
+        "opensandbox_server.services.docker.docker_service.DockerMetadataStore",
+        lambda root=None: DockerMetadataStore(root=root or (tmp_path / "metadata")),
+    )
 
 
 def _app_config() -> AppConfig:

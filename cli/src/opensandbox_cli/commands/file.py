@@ -28,6 +28,8 @@ import click
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import handle_errors, output_option, prepare_output
 
+_LINE_RANGE = click.IntRange(min=1, max=2**63 - 1)
+
 
 def _parse_permission_mode(mode: str) -> int:
     """Keep the octal digits as an integer for the SDK (0644 becomes 644)."""
@@ -61,6 +63,8 @@ def file_group(ctx: click.Context) -> None:
 @click.argument("sandbox_id")
 @click.argument("path")
 @click.option("--encoding", default="utf-8", help="File encoding.")
+@click.option("--offset", type=_LINE_RANGE, help="Starting line number (1-based).")
+@click.option("--limit", type=_LINE_RANGE, help="Maximum number of lines to read.")
 @output_option("raw", help_text="Output format: raw.")
 @click.pass_obj
 @handle_errors
@@ -69,13 +73,15 @@ def file_cat(
     sandbox_id: str,
     path: str,
     encoding: str,
+    offset: int | None,
+    limit: int | None,
     output_format: str | None,
 ) -> None:
     """Read a file from the sandbox."""
     prepare_output(obj, output_format, allowed=("raw",), fallback="raw")
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        content = sandbox.files.read_file(path, encoding=encoding)
+        content = sandbox.files.read_file(path, encoding=encoding, offset=offset, limit=limit)
         click.echo(content, nl=False)
     finally:
         sandbox.close()
@@ -128,7 +134,7 @@ def file_write(
 
 @file_group.command("upload")
 @click.argument("sandbox_id")
-@click.argument("local_path", type=click.Path(exists=True))
+@click.argument("local_path", type=click.Path(exists=True, dir_okay=False))
 @click.argument("remote_path")
 @output_option("table", "json", "yaml")
 @click.pass_obj
@@ -154,7 +160,7 @@ def file_upload(
 @file_group.command("download")
 @click.argument("sandbox_id")
 @click.argument("remote_path")
-@click.argument("local_path", type=click.Path(readable=False))
+@click.argument("local_path", type=click.Path(readable=False, dir_okay=False))
 @output_option("table", "json", "yaml")
 @click.pass_obj
 @handle_errors
@@ -167,27 +173,36 @@ def file_download(
 ) -> None:
     """Download a file to the host; regular files are replaced only on success."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
+    destination = Path(local_path)
+    try:
+        destination_stat = destination.stat()
+    except FileNotFoundError:
+        destination_stat = None
+    destination_mode = destination_stat.st_mode if destination_stat is not None else None
+    if destination_mode is not None and stat.S_ISDIR(destination_mode):
+        raise click.ClickException(
+            f"Destination '{local_path}' is a directory; specify a file path."
+        )
+    try:
+        destination_is_stdout = destination_stat is not None and os.path.samestat(
+            destination_stat, os.fstat(sys.stdout.fileno())
+        )
+        if not destination_is_stdout and destination_stat is not None:
+            # macOS reports different stat/fstat identities for /dev/fd entries.
+            destination_is_stdout = destination.samefile(f"/dev/fd/{sys.stdout.fileno()}")
+    except (OSError, ValueError):
+        destination_is_stdout = False
+    is_special_dest = destination_is_stdout or (
+        destination_mode is not None and not stat.S_ISREG(destination_mode)
+    )
+    if not is_special_dest and destination_mode is not None:
+        # Check write permission locally before opening a remote sandbox session.
+        os.close(os.open(destination.resolve(), os.O_WRONLY))
+
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        destination = Path(local_path)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            destination_stat = destination.stat()
-        except FileNotFoundError:
-            destination_stat = None
-        destination_mode = destination_stat.st_mode if destination_stat is not None else None
-        try:
-            destination_is_stdout = destination_stat is not None and os.path.samestat(
-                destination_stat, os.fstat(sys.stdout.fileno())
-            )
-            if not destination_is_stdout and destination_stat is not None:
-                # macOS reports different stat/fstat identities for /dev/fd entries.
-                destination_is_stdout = destination.samefile(f"/dev/fd/{sys.stdout.fileno()}")
-        except (OSError, ValueError):
-            destination_is_stdout = False
-        if destination_is_stdout or (
-            destination_mode is not None and not stat.S_ISREG(destination_mode)
-        ):
+        if is_special_dest:
             # Special files stream directly and are never replaced; dup stdout
             # to preserve its offset/append mode.
             stream = (
@@ -200,10 +215,6 @@ def file_download(
                     out.write(chunk)
         else:
             destination = destination.resolve()
-            if destination_mode is not None:
-                # Check write permission without truncating the existing file.
-                os.close(os.open(destination, os.O_WRONLY))
-
             with TemporaryDirectory(prefix=".osb-download-", dir=destination.parent) as temp_dir:
                 staged = Path(temp_dir) / "download"
                 with staged.open("wb") as out:
@@ -361,16 +372,12 @@ def file_search(
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
         results = sandbox.files.search(SearchEntry(path=path, pattern=pattern))
-        if not results:
-            if obj.output.fmt in ("json", "yaml"):
-                obj.output.print_models([], columns=[])
-            else:
-                obj.output.info("No files found.")
+        if not results and obj.output.fmt == "table":
+            obj.output.info("No files found.")
             return
-        if obj.output.fmt in ("json", "yaml"):
-            obj.output.print_models(results, columns=["path", "size", "mode", "owner", "modified_at"])
-        else:
-            obj.output.print_models(results, columns=["path", "size", "owner"], title="Search Results")
+        obj.output.print_models(
+            results, columns=["path", "size", "owner"], title="Search Results"
+        )
     finally:
         sandbox.close()
 

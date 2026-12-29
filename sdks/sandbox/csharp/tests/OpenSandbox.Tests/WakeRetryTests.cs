@@ -165,6 +165,120 @@ public class WakeRetryTests
         handler.Requests.Should().HaveCount(1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Marked503IsRetriedOnlyWhenNoRedirectPrecededIt(bool redirected)
+    {
+        var handler = new ScriptedHandler();
+        if (redirected)
+        {
+            handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+            {
+                Headers = { Location = new Uri(request.RequestUri!, "/v1/wake-target") },
+            });
+        }
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        // The SDK pipeline follows redirects itself by retargeting the same request.
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(new ProtectedRedirectHandler(handler)), "http://localhost:8080/v1");
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        if (redirected)
+        {
+            // The marker only proves that the last hop was parked. The redirect target
+            // may have run the first delivery, so the request is not sent a third time.
+            var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+            thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        }
+        else
+        {
+            var result = await act();
+            result.GetProperty("id").GetString().Should().Be("sbx-1");
+        }
+        handler.Requests.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task CommandRunIsNotReplayedWhenAMarked503FollowsARedirect()
+    {
+        // A command whose first hop reached the sandbox could run twice if it were resent.
+        var sseHandler = new ScriptedHandler();
+        sseHandler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new Uri(request.RequestUri!, "/command/wake-target") },
+        });
+        sseHandler.EnqueueMarked();
+        sseHandler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"type\":\"execution_complete\",\"timestamp\":2,\"execution_time\":1}\n\n",
+                Encoding.UTF8,
+                "text/event-stream"),
+        });
+        var commands = new CommandsAdapter(
+            NewWrapper(new ScriptedHandler()),
+            new HttpClient(new ProtectedRedirectHandler(sseHandler)),
+            "http://localhost:8080",
+            new Dictionary<string, string>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+        var act = async () => await commands.RunAsync("echo once");
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        sseHandler.Requests.Should().HaveCount(2);
+        sseHandler.Bodies[1].Should().Be(sseHandler.Bodies[0]);
+    }
+
+    [Fact]
+    public async Task Marked503IsNotRetriedWhenARedirectEndsOnAnEqualUri()
+    {
+        // The redirect only changes the case of the host, so the final URI equals the one the
+        // request was built with although another hop received the request.
+        var handler = new ScriptedHandler();
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new UriBuilder(request.RequestUri!) { Host = "LOCALHOST" }.Uri },
+        });
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(new ProtectedRedirectHandler(handler)), "http://localhost:8080/v1");
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        handler.Requests.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Marked503IsNotRetriedWhenARedirectChainReturnsToTheRequestUri()
+    {
+        var handler = new ScriptedHandler();
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new Uri(request.RequestUri!, "/v1/wake-target") },
+        });
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.PermanentRedirect)
+        {
+            Headers = { Location = new Uri(request.RequestUri!, "/v1/sandboxes") },
+        });
+        handler.EnqueueMarked();
+        handler.EnqueueOk();
+        var wrapper = new HttpClientWrapper(
+            new HttpClient(new ProtectedRedirectHandler(handler)), "http://localhost:8080/v1");
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        handler.Requests.Should().HaveCount(3);
+    }
+
     [Fact]
     public async Task DisabledPolicyReturnsMarked503Untouched()
     {
@@ -492,5 +606,82 @@ public class WakeRetryTests
         var thrown = await act.Should().ThrowAsync<SandboxApiException>();
         thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
         handler.Requests.Should().HaveCount(1);
+    }
+
+    [Fact]
+    public async Task StreamingAdaptersRetryMarked503DuringBootstrapButNotBare503()
+    {
+        // CommandsAdapter SSE bootstrap retries marked 503 and replays body identically.
+        var sseHandler = new ScriptedHandler();
+        sseHandler.EnqueueMarked();
+        sseHandler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"type\":\"stdout\",\"text\":\"ok\",\"timestamp\":1}\n\n" +
+                "data: {\"type\":\"execution_complete\",\"timestamp\":2,\"execution_time\":1}\n\n",
+                Encoding.UTF8,
+                "text/event-stream")
+        });
+        sseHandler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StringContent("{\"message\":\"upstream overloaded\"}", Encoding.UTF8, "application/json")
+        });
+
+        var wrapper = NewWrapper(new ScriptedHandler());
+        var commands = new CommandsAdapter(
+            wrapper,
+            new HttpClient(sseHandler),
+            "http://localhost:8080",
+            new Dictionary<string, string>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+        var exec = await commands.RunAsync("echo ok");
+        exec.ExitCode.Should().Be(0);
+        sseHandler.Requests.Should().HaveCount(2);
+        sseHandler.Bodies[1].Should().Be(sseHandler.Bodies[0]);
+
+        // Bare 503 on SSE bootstrap must never be retried.
+        var bareAct = async () => await commands.RunAsync("echo fail");
+        var bareThrown = await bareAct.Should().ThrowAsync<SandboxApiException>();
+        bareThrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        sseHandler.Requests.Should().HaveCount(3);
+
+        // FilesystemAdapter.ReadBytesStreamAsync bootstrap retries marked 503.
+        var downloadHandler = new ScriptedHandler();
+        downloadHandler.EnqueueMarked();
+        downloadHandler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(new byte[] { 7, 8, 9 })
+        });
+        var fsWrapper = NewWrapper(downloadHandler);
+        var files = new FilesystemAdapter(fsWrapper, "http://localhost:8080", new Dictionary<string, string>());
+        var collected = new List<byte>();
+        await foreach (var chunk in files.ReadBytesStreamAsync("/tmp/data.bin"))
+        {
+            collected.AddRange(chunk);
+        }
+        collected.Should().Equal(new byte[] { 7, 8, 9 });
+        downloadHandler.Requests.Should().HaveCount(2);
+
+        // IsolatedSessionsAdapter foreground SSE run retries marked 503 during bootstrap.
+        var isoSseHandler = new ScriptedHandler();
+        isoSseHandler.EnqueueMarked();
+        isoSseHandler.Enqueue(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"type\":\"execution_complete\",\"timestamp\":2,\"execution_time\":1}\n\n",
+                Encoding.UTF8,
+                "text/event-stream")
+        });
+        var iso = new IsolatedSessionsAdapter(
+            new HttpClient(new ScriptedHandler()),
+            new HttpClient(isoSseHandler),
+            "http://localhost:8080",
+            new Dictionary<string, string>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance,
+            wakeRetry: new WakeRetryOptions(true, 5, TimeSpan.FromMinutes(1)));
+        var isoExec = await iso.RunInternalAsync("sess-1", "echo hi");
+        isoExec.ExitCode.Should().Be(0);
+        isoSseHandler.Requests.Should().HaveCount(2);
     }
 }

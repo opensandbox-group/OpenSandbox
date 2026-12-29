@@ -46,7 +46,7 @@ docker build \
 - `pkg/wake/` — bounded wake-on-access orchestration.
 - `pkg/idlepolicy/` — Sandbox CR idle-policy validation.
 - `pkg/telemetry/` — OpenTelemetry metrics.
-- `vendor/github.com/alibaba/opensandbox/internal/version` — build metadata (ldflags).
+- `../internal/version/` — build metadata (ldflags).
 
 ## Tips
 - Health check: `/status.ok`

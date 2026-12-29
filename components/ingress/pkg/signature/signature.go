@@ -15,6 +15,7 @@
 package signature
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -24,6 +25,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+)
+
+const (
+	fastSandboxStaticTokenTag    = "opensandbox-fsb-secure-v1"
+	kubernetesStaticTokenTag     = "opensandbox-k8s-secure-v1"
+	staticSecureAccessTokenBytes = 24
 )
 
 var (
@@ -209,7 +216,7 @@ func ExpectedHex8(inner []byte) string {
 // VerifySignature checks route signature and expiry (now must be before or at expires).
 func (v *Verifier) VerifySignature(signature, sandboxID string, port int, expiresB36 string) error {
 	if !v.Enabled() {
-		return nil
+		return ErrVerifierNotConfigured
 	}
 	if err := ValidateSignatureFormat(signature); err != nil {
 		return err
@@ -238,4 +245,38 @@ func (v *Verifier) VerifySignature(signature, sandboxID string, port int, expire
 		return fmt.Errorf("%w: signature mismatch", ErrUnauthorized)
 	}
 	return nil
+}
+
+// DeriveFastSandboxStaticToken deterministically derives the per-sandbox static
+// OpenSandbox-Secure-Access token for a Fast Sandbox instance from the shared
+// secure-access key ring and immutable sandbox identity.
+func (v *Verifier) DeriveFastSandboxStaticToken(keyID, namespace, sandboxID, sandboxUID string) (string, error) {
+	return v.deriveStaticToken(fastSandboxStaticTokenTag, keyID, namespace, sandboxID, sandboxUID)
+}
+
+// DeriveKubernetesStaticToken deterministically derives the per-sandbox static
+// OpenSandbox-Secure-Access token for a Kubernetes BatchSandbox or AgentSandbox
+// CR from the shared secure-access key ring and immutable CR identity
+// (metadata.namespace, metadata.name, metadata.uid).
+func (v *Verifier) DeriveKubernetesStaticToken(keyID, namespace, resourceName, sandboxUID string) (string, error) {
+	return v.deriveStaticToken(kubernetesStaticTokenTag, keyID, namespace, resourceName, sandboxUID)
+}
+
+func (v *Verifier) deriveStaticToken(tag, keyID, namespace, resourceName, sandboxUID string) (string, error) {
+	if !v.Enabled() {
+		return "", ErrVerifierNotConfigured
+	}
+	if len(keyID) != 1 || !((keyID[0] >= '0' && keyID[0] <= '9') || (keyID[0] >= 'a' && keyID[0] <= 'z')) {
+		return "", fmt.Errorf("%w: invalid access control key_id", ErrVerifierNotConfigured)
+	}
+	if namespace == "" || resourceName == "" || sandboxUID == "" {
+		return "", fmt.Errorf("%w: incomplete sandbox identity for secure access", ErrVerifierNotConfigured)
+	}
+	secret, ok := v.Keys[keyID]
+	if !ok || len(secret) == 0 {
+		return "", fmt.Errorf("%w: unknown access control key_id %q", ErrVerifierNotConfigured, keyID)
+	}
+	h := hmac.New(sha256.New, secret)
+	_, _ = h.Write([]byte(fmt.Sprintf("%s\n%s\n%s\n%s\n", tag, namespace, resourceName, sandboxUID)))
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil)[:staticSecureAccessTokenBytes]), nil
 }

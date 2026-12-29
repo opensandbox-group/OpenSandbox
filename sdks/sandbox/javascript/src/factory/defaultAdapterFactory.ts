@@ -176,6 +176,7 @@ export class DefaultAdapterFactory implements AdapterFactory {
       baseUrl: opts.execdBaseUrl,
       fetch: execdFetch,
       uploadFetch: execdUploadFetch,
+      sseFetch: execdSseFetch,
       headers,
     });
     const commands = new CommandsAdapter(execdClient, {

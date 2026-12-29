@@ -73,6 +73,20 @@ def _valid_live_snapshot() -> dict:
     }
 
 
+def _valid_mitmdump_resources() -> dict:
+    return {
+        "pid": 29,
+        "uid": 10042,
+        "start": "112",
+        "open_fds": 14,
+        "threads": 2,
+        "rss_kib": 62400,
+        "downstream_active": [],
+        "downstream_close_wait": [],
+        "upstream_443": [],
+    }
+
+
 def _sanitized_vault_state(revision: int = 1) -> dict:
     return {
         "status": 200,
@@ -175,6 +189,8 @@ class ScriptedLiveRuntime:
         self.fail_origin_log_on_outage = False
         self.origin_entries: list[dict] = []
         self.live_evidence: dict = {}
+        self.mitm_resources: list[dict] = []
+        self.h2_alpn: str = "h2"
         self._pre_outage_sig: str | None = None
         self._in_outage = False
 
@@ -198,6 +214,11 @@ class ScriptedLiveRuntime:
 
     def live_runtime_snapshot(self) -> dict:
         return copy.deepcopy(self.snapshot)
+
+    def mitmdump_resource_snapshot(self) -> dict:
+        if self.mitm_resources:
+            return copy.deepcopy(self.mitm_resources.pop(0))
+        return _valid_mitmdump_resources()
 
     def origin_log(self) -> list[dict]:
         if self._in_outage and self.fail_origin_log_on_outage:
@@ -248,7 +269,11 @@ class ScriptedLiveRuntime:
         if self._pre_outage_sig is None:
             self._pre_outage_sig = sig
         self.origin_entries.append(_origin_entry(path, host=host, credential_headers=["authorization"]))
-        return _echo_success(path, host=host, signature=sig, trust=trust)
+        out = _echo_success(path, host=host, signature=sig, trust=trust)
+        if extra.get("protocol") == "h2":
+            out["protocol"] = "h2"
+            out["alpn"] = self.h2_alpn
+        return out
 
 
 class ProfileAndLiveGateTests(unittest.TestCase):
@@ -275,6 +300,7 @@ class ProfileAndLiveGateTests(unittest.TestCase):
             [
                 "TestExchangeSidecarImagePrerequisites",
                 "TestUDSHappyPathSignature",
+                "TestH2ClientDisconnectResourceCleanup",
                 "TestMixedStaticBindingIndependent",
                 "TestR4ResolverSocketAccessControl",
                 "TestResolverDownFailClosedMatrix",
@@ -537,6 +563,51 @@ class LiveVerdictAndNegativeExperimentTests(unittest.TestCase):
                 with self.assertRaises(runner.Failure):
                     runner.test_live_outage_and_recovery(faulty)
 
+    def test_h2_client_disconnect_resource_cleanup_verdicts_and_leak_detection(self) -> None:
+        clean = ScriptedLiveRuntime()
+        runner.test_h2_client_disconnect_resource_cleanup(clean)
+
+        leaked_close_wait = _valid_mitmdump_resources()
+        leaked_close_wait["downstream_active"] = [{"state": "CLOSE_WAIT", "remote_port": 51000}]
+        leaked_close_wait["downstream_close_wait"] = [{"state": "CLOSE_WAIT", "remote_port": 51000}]
+
+        leaked_upstream = _valid_mitmdump_resources()
+        leaked_upstream["upstream_443"] = [{"state": "ESTABLISHED", "local_port": 42000}]
+
+        leaked_fds = _valid_mitmdump_resources()
+        leaked_fds["open_fds"] = 26
+
+        leaked_threads = _valid_mitmdump_resources()
+        leaked_threads["threads"] = 8
+
+        restarted_pid = _valid_mitmdump_resources()
+        restarted_pid["pid"] = 77
+
+        failures = {
+            "downstream_close_wait_leak": lambda s: setattr(
+                s, "mitm_resources", [_valid_mitmdump_resources(), leaked_close_wait]
+            ),
+            "upstream_established_leak": lambda s: setattr(
+                s, "mitm_resources", [_valid_mitmdump_resources(), leaked_upstream]
+            ),
+            "open_fd_leak": lambda s: setattr(
+                s, "mitm_resources", [_valid_mitmdump_resources(), leaked_fds]
+            ),
+            "thread_leak": lambda s: setattr(
+                s, "mitm_resources", [_valid_mitmdump_resources(), leaked_threads]
+            ),
+            "mitmdump_pid_restarted": lambda s: setattr(
+                s, "mitm_resources", [_valid_mitmdump_resources(), restarted_pid]
+            ),
+            "alpn_downgraded_to_h1": lambda s: setattr(s, "h2_alpn", "http/1.1"),
+        }
+        for name, inject in failures.items():
+            with self.subTest(name=name):
+                faulty = ScriptedLiveRuntime()
+                inject(faulty)
+                with self.assertRaises(runner.Failure):
+                    runner.test_h2_client_disconnect_resource_cleanup(faulty)
+
 
 class CleanupSanitizeAndMainAccountingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -619,6 +690,8 @@ class CleanupSanitizeAndMainAccountingTests(unittest.TestCase):
                     code = argv[4]
                     if "healthz" in code:
                         return _completed(0, "200\n")
+                    if "mitmdump_resource_probe" in code:
+                        return _completed(0, json.dumps(scripted.mitmdump_resource_snapshot()))
                     return _completed(0, json.dumps(scripted.live_runtime_snapshot()))
                 if target.endswith("-egress") and argv[2:4] == ("python3", "/tmp/live_vault_client.py"):
                     plan = json.loads(argv[4])
