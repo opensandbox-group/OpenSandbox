@@ -66,7 +66,7 @@ export function AppLayout() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const isAdmin = user?.role === 'admin';
   const sandboxListKey = isAdmin ? '/admin/sandboxes' : '/sandboxes';
@@ -151,7 +151,7 @@ export function AppLayout() {
   const params = useParams();
   const breadcrumbItems = useMemo(
     () => buildRouteBreadcrumbs(location.pathname, params, isAdmin, t),
-    [location.pathname, params, isAdmin, t],
+    [location.pathname, params, isAdmin, t, locale],
   );
 
   return (
