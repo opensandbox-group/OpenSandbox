@@ -17,7 +17,7 @@ import type { ColumnsType } from 'antd/es/table';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
-import { historyApi } from '../api/client';
+import { historyApi, isRetryablePollError } from '../api/client';
 import type {
   ResourceRecommendationRunDetail,
   ResourceRecommendationRunSummary,
@@ -28,6 +28,7 @@ import { useAuth } from '../auth/AuthContext';
 import { formatDateTime } from '../utils/format';
 
 const PAGE_SIZE = 20;
+const POLL_INTERVAL_MS = 3000;
 
 const EXCLUSION_REASON_LABELS: Record<string, string> = {
   no_metrics_in_window: 'Pod 有监控序列，但在该沙箱有效运行时段内没有 CPU/内存样本。',
@@ -261,13 +262,15 @@ function RecommendationRunDetail({ runId }: { runId: string }) {
         if (cancelled) return;
         setRun(data);
         if (isActiveRun(data.status)) {
-          timer = window.setTimeout(() => void load(true), 3000);
+          timer = window.setTimeout(() => void load(true), POLL_INTERVAL_MS);
         }
       } catch (e) {
         if (cancelled) return;
         if (!silent) {
           setRun(null);
           setError(e instanceof Error ? e.message : '加载失败');
+        } else if (isRetryablePollError(e)) {
+          timer = window.setTimeout(() => void load(true), POLL_INTERVAL_MS);
         }
       } finally {
         if (!cancelled && !silent) setLoading(false);
@@ -333,6 +336,7 @@ export function SandboxResourceRecommendationPage() {
   const [totalItems, setTotalItems] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [tenantFilter, setTenantFilter] = useState(ALL_TENANTS);
+  const [pollRetry, setPollRetry] = useState(0);
 
   const loadList = useCallback(async (options?: { silent?: boolean }) => {
     if (!options?.silent) {
@@ -353,6 +357,8 @@ export function SandboxResourceRecommendationPage() {
         setItems([]);
         setTotalItems(0);
         setError(e instanceof Error ? e.message : '加载记录失败');
+      } else if (isRetryablePollError(e)) {
+        setPollRetry((retry) => retry + 1);
       }
     } finally {
       if (!options?.silent) setLoading(false);
@@ -366,9 +372,9 @@ export function SandboxResourceRecommendationPage() {
 
   useEffect(() => {
     if (runId || !items.some((item) => isActiveRun(item.status))) return;
-    const timer = window.setTimeout(() => void loadList({ silent: true }), 3000);
+    const timer = window.setTimeout(() => void loadList({ silent: true }), POLL_INTERVAL_MS);
     return () => window.clearTimeout(timer);
-  }, [items, loadList, runId]);
+  }, [items, loadList, pollRetry, runId]);
 
   const columns: ColumnsType<ResourceRecommendationRunSummary> = useMemo(
     () => [

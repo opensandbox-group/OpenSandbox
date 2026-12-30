@@ -113,6 +113,16 @@ export function isNotFound(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404;
 }
 
+/**
+ * Whether a failed background poll may succeed on the next tick: network
+ * failures and transient server/rate-limit responses are retryable, while
+ * other HTTP errors are not.
+ */
+export function isRetryablePollError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return true;
+  return err.status === 408 || err.status === 429 || err.status >= 500;
+}
+
 export const authApi = {
   me: () => apiRequest<SessionUser>('/api/auth/me'),
   loginTenant: (apiKey: string) =>
