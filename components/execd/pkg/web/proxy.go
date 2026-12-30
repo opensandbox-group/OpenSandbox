@@ -145,7 +145,11 @@ func ProxyMiddleware() gin.HandlerFunc {
 			req.URL.RawPath = rawPath
 			req.RequestURI = ""
 
-			req.Header.Set("X-Forwarded-For", getClientIP(r))
+			// ReverseProxy appends the peer's IP to this header itself.
+			req.Header.Del("X-Forwarded-For")
+			if ip := getClientIP(r); ip != "" {
+				req.Header.Set("X-Forwarded-For", ip)
+			}
 			req.Header.Set("X-Forwarded-Proto", "http")
 			req.Header.Del("X-Forwarded-Host")
 
@@ -171,6 +175,8 @@ func ProxyMiddleware() gin.HandlerFunc {
 	}
 }
 
+// getClientIP returns the client IP that an earlier proxy reported, or "" when
+// the request came directly from the client.
 func getClientIP(r *http.Request) string {
 	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
 		return strings.Split(ip, ",")[0]
@@ -178,7 +184,7 @@ func getClientIP(r *http.Request) string {
 	if ip := r.Header.Get("X-Real-IP"); ip != "" {
 		return ip
 	}
-	return r.RemoteAddr
+	return ""
 }
 
 // maxUnreadRequestBody is net/http's maxPostHandlerReadBytes: after the
