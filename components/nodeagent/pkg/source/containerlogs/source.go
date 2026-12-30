@@ -1610,6 +1610,13 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 		changed = true
 		line, parseErr := parseCRILine(raw)
 		span := sourceSpan{FileID: fileState.fileID, Path: path, StartOffset: start, EndOffset: readOffset, Device: fileState.fingerprint.Device, Inode: fileState.fingerprint.Inode, PrefixHash: fileState.fingerprint.PrefixHash, HashBytes: fileState.fingerprint.HashBytes, RepairGapID: fileState.repairGapID, fingerprint: fileState.fingerprint, restart: fileState.restart}
+		// A busy file scan can outlive the timer's deadline. Check before
+		// this line can refresh or complete an expired partial, even when
+		// that partial belongs to another container.
+		now := time.Now()
+		if err := s.flushExpiredIfDue(ctx, now); err != nil {
+			return false, err
+		}
 		flushedMalformedLines := 0
 		runtime.mu.Lock()
 		fileState.readOffset = readOffset
@@ -1621,9 +1628,6 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			malformedLines++
 			malformedEnd = readOffset
 			runtime.mu.Unlock()
-			if err := s.flushExpiredIfDue(ctx, time.Now()); err != nil {
-				return false, err
-			}
 			continue
 		}
 		if malformedLines > 0 {
@@ -1636,7 +1640,6 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			malformedLines = 0
 		}
 		appendPendingSpan(runtime, fileState, line, span)
-		now := time.Now()
 		records := runtime.assembler.consume(line, span, now)
 		runtime.mu.Unlock()
 		if line.Partial {
@@ -1644,11 +1647,6 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			if s.partialDeadline.IsZero() || deadline.Before(s.partialDeadline) {
 				s.partialDeadline = deadline
 			}
-		}
-		// A busy file scan can outlive the timer's deadline, even for
-		// partials belonging to a different container.
-		if err := s.flushExpiredIfDue(ctx, now); err != nil {
-			return false, err
 		}
 		if flushedMalformedLines > 0 {
 			s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, flushedMalformedLines)
@@ -1868,6 +1866,9 @@ func endTokenID(streamRef string, value []byte) string {
 }
 
 func (s *containerLogSource) finishStream(ctx context.Context, streamRef api.StreamRef, runtime *streamRuntime) error {
+	// Stable EOF has been observed. Snapshot its time before locking and
+	// persisting the final tail gaps.
+	now := time.Now()
 	runtime.mu.Lock()
 	for _, file := range runtime.files {
 		if file.observedSize > file.readOffset {
@@ -1877,7 +1878,11 @@ func (s *containerLogSource) finishStream(ctx context.Context, streamRef api.Str
 			}
 		}
 	}
-	records := runtime.assembler.finish()
+	// A scan can remain backpressured past a partial's deadline and reach
+	// stable EOF without reading another line. The timeout must win if it
+	// has already elapsed, before finishing the remaining partials.
+	records := runtime.assembler.expired(now)
+	records = append(records, runtime.assembler.finish()...)
 	runtime.mu.Unlock()
 	for _, record := range records {
 		if err := s.emit(ctx, streamRef, runtime, record); err != nil {
