@@ -229,11 +229,12 @@ public class SandboxWakeTimeoutException : SandboxApiException
         string? message = null,
         string? requestId = null,
         object? rawBody = null,
-        Exception? innerException = null)
+        Exception? innerException = null,
+        int statusCode = 503)
         : base(
             message ?? "sandbox wake timeout: restore did not finish within the wake retry budget; " +
                 "the request was never forwarded and is safe to retry",
-            statusCode: 503,
+            statusCode: statusCode,
             requestId: requestId,
             rawBody: rawBody,
             innerException: innerException,

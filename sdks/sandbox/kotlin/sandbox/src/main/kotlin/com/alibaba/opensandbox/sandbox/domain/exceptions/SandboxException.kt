@@ -164,10 +164,11 @@ class SandboxWakeTimeoutException
         error: SandboxError = SandboxError(SandboxError.WAKE_TIMEOUT, message),
         requestId: String? = null,
         responseBody: String? = null,
+        statusCode: Int = 503,
     ) : SandboxApiException(
             message = message,
             cause = cause,
-            statusCode = 503,
+            statusCode = statusCode,
             error = error,
             requestId = requestId,
             responseBody = responseBody,

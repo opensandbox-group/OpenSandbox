@@ -172,6 +172,7 @@ class RetryInterceptor
                             waited = elapsedNow,
                             requestId = requestId,
                             responseBody = rawBody,
+                            statusCode = response.code,
                         )
                     }
                     // Clamp the wake sleep to the remaining generic
@@ -203,11 +204,12 @@ class RetryInterceptor
                             exception = null,
                         )
                     logger.warn(
-                        "wake retrying {} {}: attempt={} cause={} status=503 backoff={}ms request_id={}",
+                        "wake retrying {} {}: attempt={} cause={} status={} backoff={}ms request_id={}",
                         wakeEvent.method,
                         wakeEvent.url,
                         wakeEvent.attempt,
                         wakeEvent.cause.value,
+                        wakeEvent.statusCode,
                         wakeEvent.backoff.toMillis(),
                         wakeEvent.requestId,
                     )

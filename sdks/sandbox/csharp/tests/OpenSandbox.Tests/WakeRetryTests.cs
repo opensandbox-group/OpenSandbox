@@ -42,11 +42,14 @@ public class WakeRetryTests
 
         public void Enqueue(Func<HttpRequestMessage, HttpResponseMessage> response) => _responses.Enqueue(response);
 
-        public void EnqueueMarked(string retryAfter = "0", string marker = "expired")
+        public void EnqueueMarked(
+            string retryAfter = "0",
+            string marker = "expired",
+            HttpStatusCode statusCode = HttpStatusCode.ServiceUnavailable)
         {
             Enqueue(_ =>
             {
-                var response = new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                var response = new HttpResponseMessage(statusCode);
                 if (marker != null)
                 {
                     response.Headers.TryAddWithoutValidation("OpenSandbox-Wake", marker);
@@ -139,6 +142,49 @@ public class WakeRetryTests
     {
         var handler = new ScriptedHandler();
         handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StringContent("{}", Encoding.UTF8, "application/json")
+        });
+        var wrapper = NewWrapper(handler);
+
+        var act = async () => await wrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        var thrown = await act.Should().ThrowAsync<SandboxApiException>();
+        thrown.Which.Should().NotBeOfType<SandboxWakeTimeoutException>();
+        handler.Requests.Should().HaveCount(1);
+    }
+
+    [Fact]
+    public async Task Marked429OnPostIsRetriedAndExhaustionPreservesStatus429()
+    {
+        var handler = new ScriptedHandler();
+        handler.EnqueueMarked(statusCode: HttpStatusCode.TooManyRequests);
+        handler.EnqueueOk();
+        var wrapper = NewWrapper(handler);
+
+        var result = await wrapper.PostAsync<JsonElement>("/sandboxes", new { image = "python:3.12" });
+
+        result.GetProperty("id").GetString().Should().Be("sbx-1");
+        handler.Requests.Should().HaveCount(2);
+
+        var exhaustedHandler = new ScriptedHandler();
+        exhaustedHandler.EnqueueMarked(statusCode: HttpStatusCode.TooManyRequests);
+        exhaustedHandler.EnqueueMarked(statusCode: HttpStatusCode.TooManyRequests);
+        var exhaustedWrapper = NewWrapper(exhaustedHandler, new WakeRetryOptions(true, 2, TimeSpan.FromMinutes(1)));
+
+        var act = async () => await exhaustedWrapper.PostAsync<JsonElement>("/sandboxes", new { x = 1 });
+
+        var exception = await act.Should().ThrowAsync<SandboxWakeTimeoutException>();
+        exception.Which.Attempts.Should().Be(2);
+        exception.Which.StatusCode.Should().Be(429);
+        exhaustedHandler.Requests.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task Bare429IsReturnedUntouched()
+    {
+        var handler = new ScriptedHandler();
+        handler.Enqueue(request => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
         {
             Content = new StringContent("{}", Encoding.UTF8, "application/json")
         });

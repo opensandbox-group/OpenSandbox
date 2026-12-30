@@ -550,7 +550,10 @@ func (c *Client) doStreamRequest(ctx context.Context, method, path string, body 
 // gateway-owned OSEP-0024 wake marker for the wake retry contract.
 func handleError(resp *http.Response) error {
 	retryAfter, retryAfterPresent := parseRetryAfterValue(resp.Header.Get("Retry-After"))
-	wakeExpired := resp.StatusCode == http.StatusServiceUnavailable &&
+	// Accept 429 alongside 503 when the gateway-owned wake marker is present so
+	// deployments behind L7 gateways that intercept 503 can still wake-retry.
+	wakeExpired := (resp.StatusCode == http.StatusServiceUnavailable ||
+		resp.StatusCode == http.StatusTooManyRequests) &&
 		resp.Header.Get(wakeMarkerHeader) == wakeMarkerExpired
 	// The marker only proves that the final hop never forwarded the request.
 	// When the client followed a redirect first, an earlier hop already

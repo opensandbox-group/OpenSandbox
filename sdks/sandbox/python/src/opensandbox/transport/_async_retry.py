@@ -68,6 +68,7 @@ def _wake_timeout(
         waited=elapsed,
         request_id=response.headers.get("X-Request-ID"),
         response_body=body,
+        status_code=response.status_code,
     )
 
 
@@ -311,6 +312,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                     # one past every consumed cycle, general and wake
                     # alike, so interleaved paths never regress.
                     event=retries_used + wake_attempts_used,
+                    status_code=response.status_code,
                     sleep_for=retry_after,
                     request_id=response.headers.get("X-Request-ID"),
                 )
@@ -425,6 +427,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
         *,
         request: httpx.Request,
         event: int,
+        status_code: int,
         sleep_for: timedelta,
         request_id: str | None,
     ) -> None:
@@ -434,7 +437,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
             request.url,
             event + 1,
             RetryCause.WAKE_TIMEOUT.value,
-            503,
+            status_code,
             sleep_for.total_seconds(),
             request_id,
         )
@@ -447,7 +450,7 @@ class RetryAsyncTransport(httpx.AsyncBaseTransport):
                         method=request.method.upper(),
                         url=str(request.url),
                         cause=RetryCause.WAKE_TIMEOUT,
-                        status_code=503,
+                        status_code=status_code,
                         backoff=sleep_for,
                         request_id=request_id,
                         exception=None,

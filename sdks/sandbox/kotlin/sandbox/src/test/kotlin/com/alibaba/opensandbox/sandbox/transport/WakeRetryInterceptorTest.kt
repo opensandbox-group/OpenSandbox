@@ -312,4 +312,37 @@ class WakeRetryInterceptorTest {
         assertTrue(elapsed < Duration.ofSeconds(5), "elapsed=$elapsed")
         assertTrue(slept != null && slept!! <= Duration.ofMillis(200), "slept=$slept")
     }
+
+    @Test
+    fun `marked 429 on POST is retried and exhaustion preserves statusCode 429`() {
+        val marked429 = {
+            MockResponse()
+                .setResponseCode(429)
+                .setHeader("OpenSandbox-Wake", "expired")
+                .setHeader("Retry-After", "1")
+        }
+        server.enqueue(marked429())
+        server.enqueue(MockResponse().setResponseCode(200))
+        val code = post(client(wakePolicy()), "x".toRequestBody()).use { it.code }
+        assertEquals(200, code)
+        assertEquals(2, server.requestCount)
+
+        repeat(2) { server.enqueue(marked429()) }
+        val exception =
+            assertThrows(SandboxWakeTimeoutException::class.java) {
+                post(client(wakePolicy(maxAttempts = 2)), "x".toRequestBody()).use { it.code }
+            }
+        assertEquals(2, exception.attempts)
+        assertEquals(429, exception.statusCode)
+        assertEquals(SandboxError.WAKE_TIMEOUT, exception.error.code)
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test
+    fun `bare 429 on POST is not wake-retried`() {
+        server.enqueue(MockResponse().setResponseCode(429))
+        val code = post(client(wakePolicy()), "x".toRequestBody()).use { it.code }
+        assertEquals(429, code)
+        assertEquals(1, server.requestCount)
+    }
 }
