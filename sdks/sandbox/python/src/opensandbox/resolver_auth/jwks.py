@@ -28,7 +28,10 @@ import os
 import ssl
 import threading
 import time
+import weakref
+from collections import deque
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import httpx
@@ -104,6 +107,24 @@ class JWKSFetchError(Exception):
     """Transient JWKS fetch failure (5xx, network, malformed body); never negative-cached."""
 
 
+class _WaiterToken:
+    """Stack-scoped waiter marker tracking whether its call has exited."""
+
+    __slots__ = ("exited", "__weakref__")
+    exited: bool
+
+    def __init__(self) -> None:
+        self.exited = False
+
+
+@dataclass
+class _KidFlight:
+    """Per-kid singleflight state tracking active waiters via weak tokens."""
+
+    lock: threading.Lock
+    waiters: set[weakref.ref[_WaiterToken]] = field(default_factory=set)
+
+
 class JWKSClient:
     """Bounded-caching RFC 7517 JWKS client with one-call credential verification."""
 
@@ -144,7 +165,8 @@ class JWKSClient:
         self._lock = threading.Lock()
         self._keys: dict[str, tuple[Mapping[str, Any], float]] = {}
         self._misses: dict[str, float] = {}
-        self._inflight: dict[str, threading.Lock] = {}
+        self._inflight: dict[str, _KidFlight] = {}
+        self._abandoned_waiters: deque[tuple[str, weakref.ref[_WaiterToken]]] = deque()
         self._fetch_semaphore = threading.BoundedSemaphore(max_concurrent_fetches)
         self._total_fetches = 0
 
@@ -198,24 +220,28 @@ class JWKSClient:
                 "kid_grammar", "kid does not match the platform identifier grammar"
             )
 
-        with self._lock:
-            cached = self._keys.get(kid)
-            if cached is not None and self._now() - cached[1] <= self._max_cache_age:
-                return cached[0]
-            missed_at = self._misses.get(kid)
-            if missed_at is not None and self._now() - missed_at <= self._negative_ttl:
-                return None
-            flight = self._inflight.setdefault(kid, threading.Lock())
-        with flight:
-            now = self._now()
-            try:
-                with self._lock:
-                    cached = self._keys.get(kid)
-                    if cached is not None and now - cached[1] <= self._max_cache_age:
-                        return cached[0]
-                    missed_at = self._misses.get(kid)
-                    if missed_at is not None and now - missed_at <= self._negative_ttl:
-                        return None
+        hit, cached_jwk = self._lookup_cached(kid)
+        if hit:
+            return cached_jwk
+
+        token = _WaiterToken()
+        token_ref = weakref.ref(token)
+        flight: _KidFlight | None = None
+        released = False
+        try:
+            with self._lock:
+                self._drain_abandoned_locked()
+                flight = self._inflight.get(kid)
+                if flight is None:
+                    flight = _KidFlight(lock=threading.Lock(), waiters={token_ref})
+                    self._inflight[kid] = flight
+                else:
+                    flight.waiters.add(token_ref)
+
+            with flight.lock:
+                hit, cached_jwk = self._lookup_cached(kid)
+                if hit:
+                    return cached_jwk
                 if not self._fetch_semaphore.acquire(timeout=self._fetch_timeout):
                     raise JWKSFetchError("JWKS fetch concurrency budget exhausted")
                 try:
@@ -233,22 +259,84 @@ class JWKSClient:
                     self._total_fetches += 1
                 if status == 200:
                     jwk = self._parse_jwks(body, kid)
+                    recorded_at = self._now()
                     with self._lock:
-                        self._record(self._keys, kid, (jwk, now))
+                        self._record(self._keys, kid, (jwk, recorded_at))
                         self._misses.pop(kid, None)
-                        self._sweep_locked(now)
+                        self._sweep_locked(recorded_at)
                     return jwk
                 if status == 404:
+                    recorded_at = self._now()
                     with self._lock:
-                        self._record(self._misses, kid, now)
+                        self._record(self._misses, kid, recorded_at)
                         self._keys.pop(kid, None)
-                        self._sweep_locked(now)
+                        self._sweep_locked(recorded_at)
                     return None
                 raise JWKSFetchError(f"JWKS fetch returned HTTP {status}")
+        finally:
+            try:
+                if flight is not None:
+                    interrupted = self._release_flight(kid, flight, token_ref)
+                    released = True
+                    if interrupted is not None:
+                        raise interrupted
             finally:
+                token.exited = True
+                if flight is not None and not released:
+                    self._abandoned_waiters.append((kid, token_ref))
+                del token
+
+    def _lookup_cached(self, kid: str) -> tuple[bool, Mapping[str, Any] | None]:
+        with self._lock:
+            self._drain_abandoned_locked()
+            cached = self._keys.get(kid)
+            missed_at = self._misses.get(kid)
+        if cached is None and missed_at is None:
+            return False, None
+        now = self._now()
+        if cached is not None and now - cached[1] <= self._max_cache_age:
+            return True, cached[0]
+        if missed_at is not None and now - missed_at <= self._negative_ttl:
+            return True, None
+        return False, None
+
+    def _drain_abandoned_locked(self) -> None:
+        while self._abandoned_waiters:
+            stale_kid, stale_ref = self._abandoned_waiters.popleft()
+            inflight = self._inflight.get(stale_kid)
+            if inflight is None:
+                continue
+            inflight.waiters.discard(stale_ref)
+            if inflight.waiters:
+                stale_refs = [
+                    ref
+                    for ref in inflight.waiters
+                    if (token := ref()) is None or token.exited
+                ]
+                if stale_refs:
+                    inflight.waiters.difference_update(stale_refs)
+            if not inflight.waiters:
+                del self._inflight[stale_kid]
+
+    def _release_flight(
+        self,
+        kid: str,
+        flight: _KidFlight,
+        token_ref: weakref.ref[_WaiterToken],
+    ) -> BaseException | None:
+        interrupted: BaseException | None = None
+        while True:
+            try:
                 with self._lock:
-                    if self._inflight.get(kid) is flight:
+                    flight.waiters.discard(token_ref)
+                    self._drain_abandoned_locked()
+                    if not flight.waiters and self._inflight.get(kid) is flight:
                         del self._inflight[kid]
+                return interrupted
+            except BaseException as exc:
+                if interrupted is not None:
+                    raise
+                interrupted = exc
 
     def _sweep_locked(self, now: float) -> None:
         for stale_kid, missed_at in list(self._misses.items()):
