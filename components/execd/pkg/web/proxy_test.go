@@ -89,9 +89,9 @@ func TestProxyMiddlewareForwardsEscapedPathUnchanged(t *testing.T) {
 
 func TestProxyMiddlewareForwardsClientIP(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	received := make(chan string, 1)
+	received := make(chan []string, 1)
 	backend := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		received <- r.Header.Get("X-Forwarded-For")
+		received <- r.Header.Values("X-Forwarded-For")
 	}))
 	defer backend.Close()
 
@@ -107,7 +107,10 @@ func TestProxyMiddlewareForwardsClientIP(t *testing.T) {
 		name, header, value, want string
 	}{
 		{name: "direct request", want: "127.0.0.1"},
+		// Only the first hop is kept; the hops between it and execd are dropped.
 		{name: "X-Forwarded-For", header: "X-Forwarded-For", value: "203.0.113.7, 10.0.0.1", want: "203.0.113.7, 127.0.0.1"},
+		{name: "space before the comma", header: "X-Forwarded-For", value: "203.0.113.7 , 10.0.0.1", want: "203.0.113.7, 127.0.0.1"},
+		{name: "empty first hop", header: "X-Forwarded-For", value: ", 10.0.0.1", want: "127.0.0.1"},
 		{name: "X-Real-IP", header: "X-Real-IP", value: "203.0.113.7", want: "203.0.113.7, 127.0.0.1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -121,7 +124,7 @@ func TestProxyMiddlewareForwardsClientIP(t *testing.T) {
 			require.NoError(t, resp.Body.Close())
 
 			require.Equal(t, http.StatusOK, resp.StatusCode)
-			require.Equal(t, tc.want, <-received)
+			require.Equal(t, []string{tc.want}, <-received)
 		})
 	}
 }

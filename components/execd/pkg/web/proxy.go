@@ -178,8 +178,9 @@ func ProxyMiddleware() gin.HandlerFunc {
 // getClientIP returns the client IP that an earlier proxy reported, or "" when
 // the request came directly from the client.
 func getClientIP(r *http.Request) string {
-	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-		return strings.Split(ip, ",")[0]
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
+	if first = strings.TrimSpace(first); first != "" {
+		return first
 	}
 	if ip := r.Header.Get("X-Real-IP"); ip != "" {
 		return ip
