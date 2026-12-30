@@ -188,23 +188,23 @@
       "stage_attribution": [
         {
           "span_name": "client.api_ack",
-          "p50_self_ms": 123.461,
-          "p99_self_ms": 676.296,
-          "critical_share_pct": 96.3,
+          "p50_self_ms": 389.016,
+          "p99_self_ms": 3048.728,
+          "critical_share_pct": 98.8,
           "note": "client POST /v1/sandboxes ack"
         },
         {
           "span_name": "client.endpoint_resolve",
-          "p50_self_ms": 1.1089999999999947,
-          "p99_self_ms": 46.084,
-          "critical_share_pct": 6.6,
+          "p50_self_ms": 21.612,
+          "p99_self_ms": 838.018,
+          "critical_share_pct": 27.2,
           "note": "per-request delta (t_endpoint_resolve - t_api_ack)"
         },
         {
           "span_name": "client.first_ping_wait",
-          "p50_self_ms": 10.048000000000002,
-          "p99_self_ms": 90.142,
-          "critical_share_pct": 12.8,
+          "p50_self_ms": 10.343,
+          "p99_self_ms": 73.951,
+          "critical_share_pct": 2.4,
           "note": "per-request delta (t_first_ping - t_endpoint_resolve)"
         },
         {

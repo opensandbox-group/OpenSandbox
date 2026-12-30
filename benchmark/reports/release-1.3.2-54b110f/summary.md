@@ -39,9 +39,9 @@ Running continuous create-exec-delete cycles at `10 RPS` for 120 seconds on the 
 
 ## 2. Multi-Node Capacity (`high-density-soak`)
 
-With two Fastlets (`2 × 1,000` slots), the cluster sustained `0.50x` (`371`), `1.00x` (`742`), `2.00x` (`1,485`), and `2.69x` (**`1,996` active sandboxes**) with **zero OOM kills** across all four tiers (`6,433 / 6,483` ops = `99.23%`; `0` admission denials through `2.00x`, `1` denial at near-full `2.69x` saturation). Firecracker PSS measured `19.55–22.61 MiB/sbx` across `0.50x–2.00x` (per-process PSS/RSS telemetry was not sampled at the `2.69x` plateau), Create API latency averaged `133.1 ms` P50 / `488.8 ms` P99 across all churn/ramp operations, exec P99 stayed at `217.7–291.0 ms`, and Drain Recovery completed in `22.15 s` (`0.50x`), `33.60 s` (`1.00x`), `53.15 s` (`2.00x`), and `82.00 s` (`2.69x`).
+With two Fastlets (`2 × 1,000` slots), the cluster reached `0.50x` (`371`), `1.00x` (`742`), `2.00x` (`1,485`), and `2.69x` (**`1,996` active sandboxes**) with **zero OOM kills** across all four tiers (`6,433 / 6,483` ops = `99.23%`). There were `0` HTTP `429` rejections through `2.00x` and `50` at near-full `2.69x` saturation (`1` scale-up and `49` churn), so the raw bundle records the suite as `failed`. Firecracker PSS measured `19.55–22.61 MiB/sbx` across `0.50x–2.00x` (per-process PSS/RSS telemetry was not sampled at the `2.69x` plateau), Create API latency averaged `133.1 ms` P50 / `488.8 ms` P99 across all churn/ramp operations, exec P99 stayed at `217.7–291.0 ms`, and Drain Recovery completed in `22.15 s` (`0.50x`), `33.60 s` (`1.00x`), `53.15 s` (`2.00x`), and `82.00 s` (`2.69x`).
 
-| Oversell Ratio | Active Sandboxes | Admission Denials | OOM Kills | FC PSS (MiB/sbx) | FC RSS (MiB/sbx) | Exec P99 (ms) | Drain Recovery (s) |
+| Oversell Ratio | Active Sandboxes | Scale-up Admission Denials | OOM Kills | FC PSS (MiB/sbx) | FC RSS (MiB/sbx) | Exec P99 (ms) | Drain Recovery (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | `0.50x` | 371 | 0 | 0 | 22.61 | 98.99 | 217.7 | 22.15 |
 | `1.00x` | 742 | 0 | 0 | 20.58 | 96.23 | 220.8 | 33.60 |
@@ -72,8 +72,8 @@ This suite ramps a single Fastlet (`1,000`-slot capacity) from `50` to `800` liv
 
 ## 5. Data-Plane Performance & Multi-Tenant Isolation
 
-- **Guest compute & storage (`dataplane-microbench`, `11 / 11` PASS, 2 Fastlets)**: Single-sandbox CPU throughput measured `2,233.7 events/s` vs. `2,133.9 events/s` mean across 4 concurrent sandboxes (**`0.955×`** scaling efficiency). Direct-I/O writable-layer storage achieved **828.5k IOPS** (4K random read), **709.8k IOPS** (4K random write), **7,597 MiB/s** (1M sequential cold read), **18,948 MiB/s** (1M sequential hot read), and **871 MiB/s** (1M sequential write). External network throughput was intentionally skipped in this air-gapped cluster profile.
-- **Same-node noisy neighbor (`noisy-neighbor`, `742 / 742` PASS, single Fastlet `1,000` slots)**: Co-locating 2 CPU+disk+network aggressors with 18 victim sandboxes on the same Fastlet for 30 s held victim exec P99 to `223.9 ms` under stress vs. `219.1 ms` baseline (**`1.022×`** degradation ratio, `0%` failures).
+- **Guest compute & storage (`dataplane-microbench`, `11 / 11` PASS, 2 Fastlets)**: Single-sandbox CPU throughput measured `2,233.7 events/s` vs. `2,133.9 events/s` mean across 4 concurrent sandboxes (**`0.955×`** scaling efficiency). Direct-I/O writable-layer storage achieved **828.5k IOPS** (4K random read), **709.8k IOPS** (4K random write), **7,597 MiB/s** (1M sequential cold read), and **871 MiB/s** (1M sequential write). Buffered hot reads reached **18,948 MiB/s** (1M sequential read). External network throughput was intentionally skipped in this air-gapped cluster profile.
+- **Same-node noisy neighbor (`noisy-neighbor`, `742 / 742` PASS, single Fastlet `1,000` slots)**: Co-locating 2 CPU+disk aggressors with 18 victim sandboxes on the same Fastlet during 20 victim-probe rounds held victim exec P99 to `223.9 ms` under stress vs. `219.1 ms` baseline (**`1.022×`** degradation ratio, `0%` failures).
 
 ## 6. Stability & Leak Audit
 
