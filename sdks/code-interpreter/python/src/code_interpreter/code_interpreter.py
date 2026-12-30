@@ -164,7 +164,15 @@ class CodeInterpreter:
         return self._code_service
 
     async def ping(self) -> bool:
-        """Probe execd, not the Jupyter runtime."""
+        """
+        Probe execd, not the Jupyter runtime.
+
+        Returns:
+            True if the code execution service is responsive, False otherwise.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
+        """
         return await self._code_service.ping()
 
     async def _probe_health(self) -> bool:
@@ -218,6 +226,7 @@ class CodeInterpreter:
         Wait for the code interpreter to pass the strict health check with polling.
 
         Raises:
+            SandboxApiException: If the built-in execd ping or runtime check receives HTTP 401 or 403.
             SandboxReadyTimeoutException: if the health check doesn't pass within timeout
         """
         logger.info(
@@ -304,6 +313,7 @@ class CodeInterpreter:
 
         Raises:
             InvalidArgumentException: If sandbox is not provided
+            SandboxApiException: If the built-in readiness check receives HTTP 401 or 403.
             SandboxException: If creation fails
             SandboxReadyTimeoutException: If the code execution service health check
                 times out and ``skip_health_check`` is False

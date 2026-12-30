@@ -148,6 +148,7 @@ public sealed class CodeInterpreter
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new code interpreter instance.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when <paramref name="sandbox"/> is null.</exception>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxException">Thrown when endpoint discovery or adapter initialization fails.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when the code execution service health check times out.</exception>
     public static async Task<CodeInterpreter> CreateAsync(

@@ -359,6 +359,9 @@ class CodesAdapterSync(CodesSync):
 
         Uses the shared generated API client so the ping exercises the same
         HTTP client and endpoint that serve code execution requests.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         try:
             from opensandbox.api.execd.api.health import ping as ping_api

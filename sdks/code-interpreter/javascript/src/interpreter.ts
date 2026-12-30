@@ -110,6 +110,14 @@ export class CodeInterpreter {
     private readonly execdHeaders: Record<string, string>,
   ) {}
 
+  /**
+   * Create a code interpreter attached to an existing sandbox.
+   *
+   * Runs the strict readiness check unless `skipHealthCheck` is set.
+   *
+   * @throws {SandboxApiException} When the built-in readiness probe receives HTTP 401 or 403.
+   * @throws {SandboxReadyTimeoutException} When the readiness check times out.
+   */
   static async create(sandbox: Sandbox, opts: CodeInterpreterCreateOptions = {}): Promise<CodeInterpreter> {
     const endpoint = await sandbox.getEndpoint(DEFAULT_EXECD_PORT);
     const execdBaseUrl = `${sandbox.connectionConfig.protocol}://${endpoint.endpoint}`;
@@ -261,6 +269,8 @@ export class CodeInterpreter {
    * Poll the strict health check (execd `GET /ping` + runtime process alive)
    * until it passes, or throw {@link SandboxReadyTimeoutException} when the
    * deadline expires.
+   *
+   * @throws {SandboxApiException} When the built-in readiness probe receives HTTP 401 or 403.
    */
   async waitUntilReady(opts: {
     readyTimeoutSeconds: number;

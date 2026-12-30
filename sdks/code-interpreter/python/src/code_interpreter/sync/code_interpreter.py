@@ -150,6 +150,9 @@ class CodeInterpreterSync:
 
         Returns:
             True if the code execution service is responsive, False otherwise
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         return self._code_service.ping()
 
@@ -199,6 +202,7 @@ class CodeInterpreterSync:
         Wait for the code interpreter to pass the strict health check with polling (blocking).
 
         Raises:
+            SandboxApiException: If the built-in execd ping or runtime check receives HTTP 401 or 403.
             SandboxReadyTimeoutException: if the health check doesn't pass within timeout
         """
         logger.info(
@@ -266,6 +270,7 @@ class CodeInterpreterSync:
 
         Raises:
             InvalidArgumentException: If sandbox is not provided
+            SandboxApiException: If the built-in readiness check receives HTTP 401 or 403.
             SandboxException: If creation fails
             SandboxReadyTimeoutException: If the code execution service health check
                 times out and ``skip_health_check`` is False

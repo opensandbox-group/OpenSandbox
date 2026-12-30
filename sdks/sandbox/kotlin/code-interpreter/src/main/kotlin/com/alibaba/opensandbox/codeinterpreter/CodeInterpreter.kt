@@ -108,6 +108,7 @@ class CodeInterpreter internal constructor(
      * Checks whether the code execution service (execd) is responsive.
      *
      * @return `true` if the code execution service is responsive
+     * @throws SandboxApiException if execd rejects the credentials with HTTP 401 or 403
      */
     fun ping(): Boolean = codeService.ping()
 
@@ -261,6 +262,7 @@ class CodeInterpreter internal constructor(
          * @param readyTimeout Max time to wait for the readiness check
          * @param healthCheckPollingInterval Polling interval for the readiness check
          * @return CodeInterpreter instance wrapping the sandbox
+         * @throws SandboxApiException if the built-in health probe receives HTTP 401 or 403
          * @throws SandboxException if creation fails
          * @throws SandboxInternalException if internal service initialization fails
          */
@@ -396,6 +398,7 @@ class CodeInterpreter internal constructor(
          *
          * @return CodeInterpreter instance wrapping the specified sandbox
          * @throws InvalidArgumentException if no sandbox was specified via fromSandbox()
+         * @throws SandboxApiException if the built-in health probe receives HTTP 401 or 403
          * @throws com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
          * if the code execution service health check times out
          */
