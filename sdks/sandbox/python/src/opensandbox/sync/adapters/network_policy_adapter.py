@@ -53,7 +53,10 @@ from opensandbox.adapters.converter.sandbox_model_converter import (
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
-from opensandbox.internal.lifecycle_headers import apply_default_lifecycle_api_key
+from opensandbox.internal.lifecycle_headers import (
+    apply_default_lifecycle_api_key,
+    resolve_lifecycle_api_key,
+)
 from opensandbox.models.sandboxes import (
     Credential,
     CredentialBinding,
@@ -101,7 +104,7 @@ class NetworkPolicyAdapterSync(EgressSync):
 
         self._client = AuthenticatedClient(
             base_url=self.connection_config.get_base_url(),
-            token=api_key or "",
+            token=resolve_lifecycle_api_key(headers, api_key),
             prefix="",
             auth_header_name="OPEN-SANDBOX-API-KEY",
             timeout=timeout,

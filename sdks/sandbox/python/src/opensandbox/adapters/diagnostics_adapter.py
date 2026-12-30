@@ -32,7 +32,10 @@ from opensandbox.adapters.converter.response_handler import (
     require_parsed,
 )
 from opensandbox.config import ConnectionConfig
-from opensandbox.internal.lifecycle_headers import apply_default_lifecycle_api_key
+from opensandbox.internal.lifecycle_headers import (
+    apply_default_lifecycle_api_key,
+    resolve_lifecycle_api_key,
+)
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.services.diagnostics import Diagnostics
 
@@ -61,7 +64,7 @@ class DiagnosticsAdapter(Diagnostics):
 
         self._client = AuthenticatedClient(
             base_url=self.connection_config.get_base_url(),
-            token=api_key or "",
+            token=resolve_lifecycle_api_key(headers, api_key),
             prefix="",
             auth_header_name="OPEN-SANDBOX-API-KEY",
             timeout=timeout,

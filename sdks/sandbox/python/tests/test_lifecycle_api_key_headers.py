@@ -27,6 +27,7 @@ from opensandbox.internal.lifecycle_headers import (
     LIFECYCLE_API_KEY_HEADER,
     apply_default_lifecycle_api_key,
     has_header,
+    resolve_lifecycle_api_key,
 )
 from opensandbox.models.sandboxes import SandboxFilter
 from opensandbox.sync.adapters.diagnostics_adapter import DiagnosticsAdapterSync
@@ -75,6 +76,28 @@ def test_lifecycle_header_helpers() -> None:
         resolved = apply_default_lifecycle_api_key(explicit, "default-key")
         assert resolved == explicit
         assert httpx.Headers(resolved).get_list(LIFECYCLE_API_KEY_HEADER) == [""]
+
+    assert resolve_lifecycle_api_key(original, "default-key") == "default-key"
+    assert resolve_lifecycle_api_key(original, None) == ""
+    assert (
+        resolve_lifecycle_api_key({"open-sandbox-api-key": ""}, "default-key") == ""
+    )
+    assert (
+        resolve_lifecycle_api_key(
+            {"Open-Sandbox-Api-Key": "explicit"}, "default-key"
+        )
+        == "explicit"
+    )
+
+    both_spellings = {
+        "open-sandbox-api-key": "first-key",
+        "OPEN-SANDBOX-API-KEY": "second-key",
+        "X-Request-ID": "req-1",
+    }
+    resolved = apply_default_lifecycle_api_key(both_spellings, "default-key")
+    assert resolved == {"open-sandbox-api-key": "first-key", "X-Request-ID": "req-1"}
+    assert resolve_lifecycle_api_key(both_spellings, "default-key") == "first-key"
+    assert httpx.Headers(resolved).get_list(LIFECYCLE_API_KEY_HEADER) == ["first-key"]
 
 
 @pytest.mark.parametrize(
@@ -207,12 +230,73 @@ async def test_lifecycle_api_key_header_precedence(
             finally:
                 await adapter._httpx_client.aclose()
 
+    expected = _expected_api_key_values(key_source, explicit_header, explicit_value)
+    assert adapter._client.token == (expected[0] if expected else "")
     assert len(captured) == 1
     assert captured[0].url.path == expected_path
-    expected = _expected_api_key_values(key_source, explicit_header, explicit_value)
     assert captured[0].headers.get_list("OPEN-SANDBOX-API-KEY") == expected
     assert captured[0].headers["X-Request-ID"] == "test-request"
     assert config.headers == original_headers
+
+
+@pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("key_source", ["configured", "none"])
+async def test_lifecycle_duplicate_api_key_spellings_send_one_header(
+    monkeypatch: pytest.MonkeyPatch,
+    synchronous: bool,
+    key_source: str,
+) -> None:
+    monkeypatch.delenv("OPEN_SANDBOX_API_KEY", raising=False)
+    headers = {
+        "open-sandbox-api-key": "first-key",
+        "OPEN-SANDBOX-API-KEY": "second-key",
+    }
+    captured: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "items": [],
+                "pagination": {
+                    "page": 1,
+                    "pageSize": 20,
+                    "totalItems": 0,
+                    "totalPages": 0,
+                    "hasNextPage": False,
+                },
+            },
+        )
+
+    config_type = ConnectionConfigSync if synchronous else ConnectionConfig
+    config = config_type(
+        domain="lifecycle.example.test",
+        api_key="configured-key" if key_source == "configured" else None,
+        headers=headers,
+        transport=httpx.MockTransport(respond),
+        disable_metrics=True,
+    )
+
+    if synchronous:
+        assert isinstance(config, ConnectionConfigSync)
+        adapter = SandboxesAdapterSync(config)
+        try:
+            adapter.list_sandboxes(SandboxFilter())
+        finally:
+            adapter._httpx_client.close()
+    else:
+        assert isinstance(config, ConnectionConfig)
+        adapter = SandboxesAdapter(config)
+        try:
+            await adapter.list_sandboxes(SandboxFilter())
+        finally:
+            await adapter._httpx_client.aclose()
+
+    assert adapter._client.token == "first-key"
+    assert len(captured) == 1
+    assert captured[0].headers.get_list(LIFECYCLE_API_KEY_HEADER) == ["first-key"]
+    assert config.headers == headers
 
 
 @pytest.mark.parametrize("synchronous", [False, True], ids=["async", "sync"])

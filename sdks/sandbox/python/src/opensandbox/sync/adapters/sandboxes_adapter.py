@@ -42,7 +42,10 @@ from opensandbox.adapters.converter.template_model_converter import (
 from opensandbox.adapters.sandboxes_adapter import encode_metadata_filter
 from opensandbox.api.lifecycle.types import UNSET
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.internal.lifecycle_headers import apply_default_lifecycle_api_key
+from opensandbox.internal.lifecycle_headers import (
+    apply_default_lifecycle_api_key,
+    resolve_lifecycle_api_key,
+)
 from opensandbox.internal.readiness import constrain_readiness_request
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
@@ -104,7 +107,7 @@ class SandboxesAdapterSync(SandboxesSync):
 
         self._client = AuthenticatedClient(
             base_url=self.connection_config.get_base_url(),
-            token=api_key or "",
+            token=resolve_lifecycle_api_key(headers, api_key),
             prefix="",
             auth_header_name="OPEN-SANDBOX-API-KEY",
             timeout=timeout,

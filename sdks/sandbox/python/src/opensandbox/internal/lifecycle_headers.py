@@ -20,18 +20,48 @@ from collections.abc import Mapping
 LIFECYCLE_API_KEY_HEADER = "OPEN-SANDBOX-API-KEY"
 
 
+def _api_key_header_names(headers: Mapping[str, str]) -> list[str]:
+    target = LIFECYCLE_API_KEY_HEADER.lower()
+    return [name for name in headers if name.lower() == target]
+
+
 def has_header(headers: Mapping[str, str], name: str) -> bool:
     """Return True if ``headers`` contains ``name`` (case-insensitive)."""
     target = name.lower()
     return any(existing.lower() == target for existing in headers)
 
 
+def resolve_lifecycle_api_key(
+    headers: Mapping[str, str],
+    api_key: str | None,
+) -> str:
+    """Return the API key lifecycle requests will send for ``headers``.
+
+    An explicit API-key header wins over the configured key, including an
+    empty one. When the same header is present under several spellings, the
+    first one wins, matching :func:`apply_default_lifecycle_api_key`.
+    """
+    supplied = _api_key_header_names(headers)
+    if supplied:
+        return headers[supplied[0]]
+    return api_key or ""
+
+
 def apply_default_lifecycle_api_key(
     headers: Mapping[str, str],
     api_key: str | None,
 ) -> dict[str, str]:
-    """Return a copy of ``headers`` with the default API key unless explicitly set."""
+    """Return a copy of ``headers`` with one API-key spelling and the default.
+
+    Header names are case-insensitive but dict keys are not, so an explicit
+    key may appear under several spellings. Only the first spelling is kept;
+    any duplicates are dropped so the request cannot send two key values.
+    """
     resolved = dict(headers)
-    if api_key and not has_header(resolved, LIFECYCLE_API_KEY_HEADER):
+    supplied = _api_key_header_names(resolved)
+    if supplied:
+        for duplicate in supplied[1:]:
+            del resolved[duplicate]
+    elif api_key:
         resolved[LIFECYCLE_API_KEY_HEADER] = api_key
     return resolved
