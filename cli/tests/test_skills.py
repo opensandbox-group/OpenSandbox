@@ -694,6 +694,7 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`--timeout` or `defaults.timeout` to at least 60 seconds" in content
         assert "`--timeout` (required), `--env`, `--metadata`" in content
         assert "runtime environment overrides for new commands and sessions" in content
         assert "does not restart the template entrypoint" in content
@@ -714,14 +715,20 @@ class TestSkillCliAlignment:
         run_cmd = _command(["command", "run"])
         session_run_cmd = _command(["command", "session", "run"])
         logs_cmd = _command(["command", "logs"])
+        wait_cmd = _command(["command", "wait"])
         session_delete_cmd = _command(["command", "session", "delete"])
 
         assert {"-d", "--background", "-w", "--workdir", "-t", "--timeout", "-o", "--output"} <= _option_names(run_cmd)
         assert {"-w", "--workdir", "-t", "--timeout", "-o", "--output"} <= _option_names(session_run_cmd)
         assert {"--cursor", "-o", "--output"} <= _option_names(logs_cmd)
+        assert {"--cursor", "-t", "--timeout", "-o", "--output"} <= _option_names(wait_cmd)
+        content = _read_builtin_skill("opensandbox-command-execution.md")
+        assert "osb command wait <sandbox-id> <execution-id>" in content
         assert {"-o", "--output"} <= _option_names(session_delete_cmd)
 
     def test_sandbox_lifecycle_skill_matches_sandbox_cli(self) -> None:
+        content = _read_builtin_skill("opensandbox-sandbox-lifecycle.md")
+        assert "`osb sandbox create -o json`" in content
         create_cmd = _command(["sandbox", "create"])
         resume_cmd = _command(["sandbox", "resume"])
         endpoint_cmd = _command(["sandbox", "endpoint"])

@@ -56,7 +56,7 @@ async def main() -> None:
     api_key = os.getenv("SANDBOX_API_KEY")
     openai_api_key = _required_env("OPENAI_API_KEY")
     openai_base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    openai_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    openai_model = os.getenv("OPENAI_MODEL", "gpt-6-luna")
     image = os.getenv(
         "SANDBOX_IMAGE",
         "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/code-interpreter:v1.1.0",

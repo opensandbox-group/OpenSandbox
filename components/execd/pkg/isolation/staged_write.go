@@ -146,7 +146,9 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 	case statErr == nil:
 		// A rename only needs a writable directory, so probe the file itself to
 		// keep rejecting a read-only destination the way an in-place write did.
-		probe, err := fsys.OpenFile(target, os.O_WRONLY, 0)
+		// The non-blocking open and descriptor check keep a FIFO swapped in
+		// after the stat from blocking the probe.
+		probe, err := openWritableRegularFile(fsys, target)
 		if err != nil {
 			return 0, err
 		}
@@ -243,6 +245,29 @@ func stagedWrite(fsys stagingFS, target string, perm os.FileMode, followLink boo
 	return n, nil
 }
 
+// openWritableRegularFile opens an existing destination for writing without
+// blocking on a FIFO that may have replaced it after a prior stat, and verifies
+// the opened descriptor is a regular file before returning it.
+func openWritableRegularFile(fsys stagingFS, target string) (*os.File, error) {
+	file, err := fsys.OpenFile(target, os.O_WRONLY|nonBlockingOpenFlag, 0)
+	if err != nil {
+		if isNonRegularOpenError(err) {
+			return nil, &os.PathError{Op: "write", Path: target, Err: ErrNotRegularFile}
+		}
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, &os.PathError{Op: "write", Path: target, Err: ErrNotRegularFile}
+	}
+	return file, nil
+}
+
 // writeError reports a failed staged write against the destination the caller
 // asked for, so the staging temp file never appears in an API response.
 func writeError(target string, err error) error {
@@ -261,7 +286,7 @@ func writeError(target string, err error) error {
 // writable but whose file is. Unlike the staged path it truncates first, so a
 // copy that fails partway loses the previous content.
 func writeInPlace(fsys stagingFS, target string, perm os.FileMode, owner fileOwner, write func(io.Writer) (int64, error)) (int64, error) {
-	file, err := fsys.OpenFile(target, os.O_WRONLY|os.O_TRUNC, 0)
+	file, err := openWritableRegularFile(fsys, target)
 	if err != nil {
 		return 0, err
 	}
@@ -271,6 +296,12 @@ func writeInPlace(fsys stagingFS, target string, perm os.FileMode, owner fileOwn
 			_ = file.Close()
 		}
 	}()
+	if err := file.Truncate(0); err != nil {
+		return 0, err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
 
 	n, err := write(file)
 	if err != nil {

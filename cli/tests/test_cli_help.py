@@ -56,6 +56,11 @@ class TestRootCLI:
 
 
 class TestSandboxHelp:
+    def test_create_help_describes_minimum_lifetime(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["sandbox", "create", "--help"])
+        assert result.exit_code == 0
+        assert "at least 60 seconds" in " ".join(result.output.split())
+
     def test_create_help_describes_template_env(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["sandbox", "create", "--help"])
         assert result.exit_code == 0
@@ -101,8 +106,16 @@ class TestCommandHelp:
     def test_command_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["command", "--help"])
         assert result.exit_code == 0
-        for subcmd in ("run", "status", "logs", "interrupt", "session"):
+        for subcmd in ("run", "status", "logs", "wait", "interrupt", "session"):
             assert subcmd in result.output
+
+    def test_command_wait_help(self, runner: CliRunner) -> None:
+        result = runner.invoke(cli, ["command", "wait", "--help"])
+        assert result.exit_code == 0
+        assert "SANDBOX_ID EXECUTION_ID" in result.output
+        assert "--cursor" in result.output
+        assert "--timeout" in result.output
+        assert "local" in result.output
 
     def test_command_session_help(self, runner: CliRunner) -> None:
         result = runner.invoke(cli, ["command", "session", "--help"])
@@ -132,6 +145,8 @@ class TestTerminalHelp:
         assert result.exit_code == 0
         assert "SANDBOX_ID" in result.output
         assert "--workdir" in result.output
+        assert "~." in result.output
+        assert "~~" in result.output
 
 
 class TestEgressHelp:

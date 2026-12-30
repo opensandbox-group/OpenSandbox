@@ -197,6 +197,17 @@ class OSSFSMixin:
             return ""
         return option
 
+    @staticmethod
+    def _path_within_root(path: str, root: str) -> bool:
+        """Whether a resolved path equals ``root`` or lies below it."""
+        if path == root:
+            return True
+        try:
+            return os.path.commonpath([path, root]) == root
+        except ValueError:
+            # Different drives on Windows, or mixed absolute and relative paths.
+            return False
+
     def _resolve_ossfs_paths(self, volume) -> tuple[str, str]:
         """
         Resolve OSSFS base mount path and bind path.
@@ -218,6 +229,10 @@ class OSSFSMixin:
             )
 
         mount_root = posixpath.normpath(mount_root)
+        # The bucket name is a single path component below mount_root. Reject an
+        # invalid name before joining it, so a value with separators or ".."
+        # cannot escape mount_root and make callers act outside it.
+        self._validate_bucket_name(volume.ossfs.bucket)
         bucket_root = posixpath.normpath(posixpath.join(mount_root, volume.ossfs.bucket))
         prefix = (volume.sub_path or "").lstrip("/")
         backend_path = posixpath.normpath(posixpath.join(bucket_root, prefix))
@@ -230,6 +245,34 @@ class OSSFSMixin:
                     "code": SandboxErrorCodes.INVALID_SUB_PATH,
                     "message": (
                         f"Volume '{volume.name}': resolved OSSFS prefix escapes bucket root."
+                    ),
+                },
+            )
+
+        # The checks above are lexical. Resolve symlinks already present under
+        # mount_root as well, so a symlinked bucket or prefix cannot point
+        # makedirs or the ossfs mount at a path outside the mount root.
+        mount_real = os.path.realpath(mount_root)
+        bucket_real = os.path.realpath(bucket_root)
+        backend_real = os.path.realpath(backend_path)
+        if not self._path_within_root(bucket_real, mount_real) or bucket_real == mount_real:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Invalid bucket name '{volume.ossfs.bucket}': resolved path leaves "
+                        "storage.ossfs_mount_root."
+                    ),
+                },
+            )
+        if not self._path_within_root(backend_real, bucket_real):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_SUB_PATH,
+                    "message": (
+                        f"Volume '{volume.name}': resolved OSSFS prefix leaves bucket root."
                     ),
                 },
             )
@@ -370,7 +413,6 @@ class OSSFSMixin:
         access_key_secret = volume.ossfs.access_key_secret
         version = volume.ossfs.version or "2.0"
         self._validate_ossfs_credentials(access_key_id, access_key_secret, version)
-        os.makedirs(backend_path, exist_ok=True)
 
         bucket = volume.ossfs.bucket
         prefix = (volume.sub_path or "").strip("/")
@@ -419,6 +461,9 @@ class OSSFSMixin:
                         ),
                     },
                 )
+            # Create the mount point only after the command and config have been
+            # validated, so a rejected request leaves no host directories behind.
+            os.makedirs(backend_path, exist_ok=True)
             self._run_ossfs_mount_command(cmd, volume.name)
         except OSError as exc:
             raise HTTPException(
