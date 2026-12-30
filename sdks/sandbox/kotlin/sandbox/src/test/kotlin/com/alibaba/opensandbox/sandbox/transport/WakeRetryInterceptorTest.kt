@@ -345,4 +345,41 @@ class WakeRetryInterceptorTest {
         assertEquals(429, code)
         assertEquals(1, server.requestCount)
     }
+
+    @Test
+    fun `SandboxWakeTimeoutException preserves legacy 7-arg ABI alongside 8-arg statusCode overload`() {
+        val defaultCtor = SandboxWakeTimeoutException(attempts = 1)
+        assertEquals(1, defaultCtor.attempts)
+        assertEquals(503, defaultCtor.statusCode)
+
+        val explicit429 =
+            SandboxWakeTimeoutException(
+                message = "wake timeout",
+                cause = null,
+                attempts = 2,
+                waited = Duration.ofSeconds(3),
+                error = SandboxError(SandboxError.WAKE_TIMEOUT, "wake timeout"),
+                requestId = "req-1",
+                responseBody = "{}",
+                statusCode = 429,
+            )
+        assertEquals(2, explicit429.attempts)
+        assertEquals(429, explicit429.statusCode)
+
+        // Verify the original 7-parameter Kotlin synthetic $default constructor remains intact.
+        val defaultMarker = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker")
+        val legacyDefaultCtor =
+            SandboxWakeTimeoutException::class.java.getDeclaredConstructor(
+                String::class.java,
+                Throwable::class.java,
+                Int::class.javaPrimitiveType,
+                Duration::class.java,
+                SandboxError::class.java,
+                String::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                defaultMarker,
+            )
+        assertEquals(9, legacyDefaultCtor.parameterCount)
+    }
 }

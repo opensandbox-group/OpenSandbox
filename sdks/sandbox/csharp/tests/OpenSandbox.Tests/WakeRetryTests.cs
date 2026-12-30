@@ -616,4 +616,29 @@ public class WakeRetryTests
         isoExec.ExitCode.Should().Be(0);
         isoSseHandler.Requests.Should().HaveCount(2);
     }
+
+    [Fact]
+    public void SandboxWakeTimeoutExceptionPreservesLegacy6ArgConstructorAlongsideStatusCodeOverload()
+    {
+        var legacyCtor = typeof(SandboxWakeTimeoutException).GetConstructor(new[]
+        {
+            typeof(int),
+            typeof(TimeSpan),
+            typeof(string),
+            typeof(string),
+            typeof(object),
+            typeof(Exception),
+        });
+        legacyCtor.Should().NotBeNull("existing compiled callers bind to the original 6-parameter CLR constructor");
+
+        var default503 = new SandboxWakeTimeoutException(2, TimeSpan.FromSeconds(1), requestId: "req-503");
+        default503.Attempts.Should().Be(2);
+        default503.StatusCode.Should().Be(503);
+        default503.RequestId.Should().Be("req-503");
+
+        var explicit429 = new SandboxWakeTimeoutException(3, TimeSpan.FromSeconds(2), 429, requestId: "req-429");
+        explicit429.Attempts.Should().Be(3);
+        explicit429.StatusCode.Should().Be(429);
+        explicit429.RequestId.Should().Be("req-429");
+    }
 }

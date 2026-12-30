@@ -642,9 +642,9 @@ internal sealed class HttpClientWrapper
                     throw new SandboxWakeTimeoutException(
                         attempts,
                         elapsed,
+                        (int)response.StatusCode,
                         requestId: requestId,
-                        rawBody: content,
-                        statusCode: (int)response.StatusCode);
+                        rawBody: content);
                 }
                 finally
                 {
