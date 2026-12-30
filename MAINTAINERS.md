@@ -21,7 +21,9 @@ In addition to the Project Maintainers above:
 
 ## Emeritus Maintainers
 
-None.
+- [@Generalwin](https://github.com/Generalwin)
+- [@Spground](https://github.com/Spground)
+- [@kevinlynx](https://github.com/kevinlynx)
 
 ## Membership Changes
 
