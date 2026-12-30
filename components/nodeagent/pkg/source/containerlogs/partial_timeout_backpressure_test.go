@@ -144,3 +144,142 @@ func TestSourcePartialTimeoutBeforeLateSameStreamFragment(t *testing.T) {
 		})
 	}
 }
+
+func TestSourcePartialTimeoutAfterBlockedExpiryDelivery(t *testing.T) {
+	const (
+		initial  = "2026-07-23T10:00:00Z stdout P stuck\n"
+		blocking = "2026-07-23T10:00:01Z stderr F block\n"
+	)
+	for _, tc := range []struct {
+		name        string
+		stream      string
+		timeout     time.Duration
+		secondStall bool
+	}{
+		{"other-stream", "stderr", 500 * time.Millisecond, true},
+		{"same-stream", "stdout", 500 * time.Millisecond, true},
+		{"no-second-stall", "stderr", 500 * time.Millisecond, false},
+		{"default-timeout", "stderr", 5 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, db, path, resource := partialTimeoutSource(t)
+			source.cfg.PartialTimeout = tc.timeout
+			if err := os.WriteFile(path, []byte(initial+blocking), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*tc.timeout+5*time.Second)
+			events := make(chan api.SourceEvent)
+			if err := source.Start(ctx, events); err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+			defer stopSource(t, source, cancel)
+			ref := streamRef(resource)
+
+			// Wait for an assigned token, without draining the unbuffered
+			// channel. This establishes that the scan has reached emit.
+			waitPending := func(offset int64, condition func(*streamRuntime) bool) {
+				t.Helper()
+				for {
+					source.mu.Lock()
+					rt := source.streams[ref.ID]
+					source.mu.Unlock()
+					if rt != nil {
+						rt.mu.Lock()
+						for _, pending := range rt.pending {
+							if pending.span.StartOffset == offset && pending.tokenID != "" && condition(rt) {
+								rt.mu.Unlock()
+								return
+							}
+						}
+						rt.mu.Unlock()
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("scanner never reached blocked delivery at offset %d", offset)
+					case <-time.After(time.Millisecond):
+					}
+				}
+			}
+
+			var expires time.Time
+			waitPending(int64(len(initial)), func(rt *streamRuntime) bool {
+				for key, partial := range rt.assembler.streams {
+					if key.stream == "stdout" {
+						expires = partial.updatedAt.Add(tc.timeout)
+						return true
+					}
+				}
+				return false
+			})
+			time.Sleep(time.Until(expires) + 30*time.Millisecond)
+			tail := "2026-07-23T10:00:02Z " + tc.stream + " P new\n" +
+				"2026-07-23T10:00:02Z " + tc.stream + " F end\n"
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(tail); err != nil {
+				_ = f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			receive := func() *api.Delivery {
+				t.Helper()
+				select {
+				case ev, ok := <-events:
+					if !ok || ev.Delivery == nil {
+						t.Fatalf("unexpected event: %+v", ev)
+					}
+					return ev.Delivery
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for delivery")
+					return nil
+				}
+			}
+			ack := func(d *api.Delivery) {
+				t.Helper()
+				if err := source.Acknowledge(ctx, []api.AckResult{{Token: d.AckToken, Disposition: api.AckDelivered, Guarantee: api.GuaranteeDurable}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			block := receive()
+			if string(block.Record.Body) != "block" || block.Record.Attributes["stream"] != "stderr" {
+				t.Fatalf("unexpected first delivery: %+v", block)
+			}
+			ack(block)
+			waitPending(0, func(rt *streamRuntime) bool {
+				return len(rt.assembler.streams) == 0
+			})
+			if tc.secondStall {
+				// The old timeout is already assembled, but its emit is
+				// blocked. No new partial exists during this entire wait.
+				time.Sleep(tc.timeout + 30*time.Millisecond)
+			}
+			wantLast := "newend"
+			if tc.stream == "stdout" {
+				wantLast = markerContinuationTimeout + wantLast
+			}
+			want := []string{"stdout:stuck" + markerPartialTimeout, tc.stream + ":" + wantLast}
+			eof := int64(len(initial + blocking + tail))
+			var got []string
+			for {
+				d := receive()
+				got = append(got, d.Record.Attributes["stream"]+":"+string(d.Record.Body))
+				ack(d)
+				cp, found, err := db.GetFileCheckpoint(ref.ID, path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if found && cp.Offset == eof {
+					if !slices.Equal(got, want) {
+						t.Fatalf("records=%q, want=%q; checkpoint=%d/%d", got, want, cp.Offset, eof)
+					}
+					return
+				}
+			}
+		})
+	}
+}

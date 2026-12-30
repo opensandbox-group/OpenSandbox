@@ -1640,6 +1640,8 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			malformedLines = 0
 		}
 		appendPendingSpan(runtime, fileState, line, span)
+		// The expiry flush may have blocked while delivering older records.
+		now = time.Now()
 		records := runtime.assembler.consume(line, span, now)
 		runtime.mu.Unlock()
 		if line.Partial {
