@@ -41,7 +41,7 @@ def file_settings(tmp_path, monkeypatch):
     return _file_settings(tmp_path)
 
 
-def test_rejected_recommendation_patch_does_not_apply_grafana_fields(file_settings):
+def test_rejected_recommendation_patch_does_not_apply_grafana_fields(file_settings, tmp_path):
     with pytest.raises(ValueError, match="cpuPercentile"):
         save_platform_settings(
             file_settings,
@@ -58,18 +58,54 @@ def test_rejected_recommendation_patch_does_not_apply_grafana_fields(file_settin
     effective = get_platform_settings(file_settings)
     assert effective["enabled"] is False
     assert effective["baseUrl"] == ""
+    assert not (tmp_path / "platform-settings.json").exists()
 
 
-def test_persistence_failure_keeps_previous_settings(file_settings, monkeypatch):
+def test_file_persistence_failure_keeps_previous_settings(file_settings, monkeypatch):
     platform_settings._OVERRIDES = {"refresh": "45s"}
 
-    def fail_write(self, *args, **kwargs):
+    def fail_write(path, overrides):
         raise OSError("disk full")
 
-    monkeypatch.setattr(platform_settings.Path, "write_text", fail_write)
+    monkeypatch.setattr(platform_settings, "_write_platform_settings_file", fail_write)
     with pytest.raises(OSError):
         save_platform_settings(file_settings, {"refresh": "60s"})
 
+    assert get_platform_settings(file_settings)["refresh"] == "45s"
+
+
+def test_db_persistence_failure_keeps_previous_settings(file_settings, monkeypatch):
+    from app.history import store as history_store
+
+    platform_settings._OVERRIDES = {"refresh": "45s"}
+    monkeypatch.setattr(platform_settings, "_PERSIST_MODE", "db")
+
+    def fail_write(overrides):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(history_store, "save_platform_settings_to_db", fail_write)
+    with pytest.raises(RuntimeError):
+        save_platform_settings(file_settings, {"refresh": "60s"})
+
+    assert get_platform_settings(file_settings)["refresh"] == "45s"
+
+
+def test_file_replace_failure_keeps_existing_file_and_settings(
+    file_settings, tmp_path, monkeypatch
+):
+    save_platform_settings(file_settings, {"refresh": "45s"})
+    path = tmp_path / "platform-settings.json"
+    original = path.read_text(encoding="utf-8")
+
+    def fail_replace(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(platform_settings.os, "replace", fail_replace)
+    with pytest.raises(OSError):
+        save_platform_settings(file_settings, {"refresh": "60s"})
+
+    assert path.read_text(encoding="utf-8") == original
+    assert [p.name for p in tmp_path.iterdir()] == ["platform-settings.json"]
     assert get_platform_settings(file_settings)["refresh"] == "45s"
 
 
