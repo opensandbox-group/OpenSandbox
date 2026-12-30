@@ -90,3 +90,21 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 	require.Equal(t, &memPressure, got[2].MemFullPressureAvg10)
 	require.Equal(t, &ioPressure, got[2].IOFullPressureAvg10)
 }
+
+func TestWatchMetrics_IndentedSnapshot(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("{\"timestamp\":1}\n \t{\"timestamp\":2}\n{\"timestamp\":3}\n"))
+	})
+	var timestamps []int64
+	err := client.WatchMetrics(context.Background(), func(event StreamEvent) error {
+		var m struct{ Timestamp int64 }
+		if err := json.Unmarshal([]byte(event.Data), &m); err != nil {
+			return err
+		}
+		timestamps = append(timestamps, m.Timestamp)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2, 3}, timestamps)
+}
