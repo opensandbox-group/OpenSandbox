@@ -21,7 +21,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import CommandLogs, CommandStatus, Execution
 from opensandbox.models.sandboxes import SandboxEndpoint
 
@@ -99,6 +99,18 @@ class _FakeSandbox:
     def __init__(self, sandbox_id: str) -> None:
         self.id = sandbox_id
         self.commands = _FakeCommands()
+
+
+async def _add_adapter_sandbox(state, handler) -> CommandsAdapter:
+    """Register sandbox "sbx-adapter", whose commands go through the SDK adapter."""
+    adapter = CommandsAdapter(
+        ConnectionConfig(transport=httpx.MockTransport(handler)),
+        SandboxEndpoint(endpoint="localhost:44772"),
+    )
+    sandbox = _FakeSandbox("sbx-adapter")
+    sandbox.commands = adapter
+    await state.add(sandbox)
+    return adapter
 
 
 @pytest.fixture()
@@ -348,13 +360,7 @@ async def test_session_run_minimum_timeout_reaches_execd_as_one_millisecond(
             ),
         )
 
-    adapter = CommandsAdapter(
-        ConnectionConfig(transport=httpx.MockTransport(handler)),
-        SandboxEndpoint(endpoint="localhost:44772", port=44772),
-    )
-    sandbox = _FakeSandbox("sbx-adapter")
-    sandbox.commands = adapter
-    await state.add(sandbox)
+    adapter = await _add_adapter_sandbox(state, handler)
 
     try:
         await fake.tools["command_session_run"](
@@ -409,12 +415,24 @@ async def test_session_sdk_errors_become_tool_errors(server, tool_name, args) ->
         await fake.tools[tool_name]("sbx-1", *args)
 
 
-async def test_session_sdk_argument_errors_become_tool_errors(server) -> None:
-    fake, _, sandbox = server
-    sandbox.commands.error = InvalidArgumentException("session_id cannot be empty")
+@pytest.mark.parametrize("session_id", ["", " "])
+async def test_session_run_rejects_a_blank_session_id(server, session_id) -> None:
+    fake, state, _ = server
+    requests: list[httpx.Request] = []
 
-    with pytest.raises(ToolError, match="session_id cannot be empty"):
-        await fake.tools["command_session_run"]("sbx-1", " ", "ls")
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(500)
+
+    adapter = await _add_adapter_sandbox(state, handler)
+
+    try:
+        with pytest.raises(ToolError, match="session_id cannot be empty"):
+            await fake.tools["command_session_run"]("sbx-adapter", session_id, "ls")
+    finally:
+        await adapter.aclose()
+
+    assert requests == []
 
 
 @pytest.mark.parametrize(("tool_name", "args"), _SESSION_TOOL_ARGS)

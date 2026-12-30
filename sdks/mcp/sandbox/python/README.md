@@ -162,7 +162,7 @@ The `cursor` is a server-side position: pass back the returned value instead of 
 
 ### Bash Sessions
 
-`command_run` starts from a clean shell on every call, so a `cd` or `export` in one call is gone in the next. When later commands depend on earlier ones:
+`command_run` starts from a fresh shell on every call, so a `cd` or `export` in one call is gone in the next. When later commands depend on earlier ones:
 
 1. `command_session_create` -> keep the `session_id`.
 2. `command_session_run` for each command; the working directory and exported variables carry over between runs.

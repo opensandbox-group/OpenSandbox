@@ -881,7 +881,7 @@ def register_tools(
     ) -> CommandSessionResponse:
         """Create a persistent bash session inside a sandbox.
 
-        command_run starts from a clean shell on every call. A command run
+        command_run starts from a fresh shell on every call. A command run
         with command_session_run starts in the working directory and with the
         exported environment variables that the previous run in the same
         session left behind, so a `cd`, an `export`, or an activated
@@ -1279,8 +1279,9 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "For command_run with background=True, poll command_get_status and read "
             "new output with command_get_logs, passing back the returned cursor; "
             "once the status reports running=false, read the logs one last time. "
-            "When later commands depend on an earlier cd or export, create a bash "
-            "session with command_session_create and run them with command_session_run."
+            "When commands depend on an earlier cd or export, create a bash session "
+            "with command_session_create and run all of them, the cd or export "
+            "included, with command_session_run."
         ),
         lifespan=_lifespan,
     )
