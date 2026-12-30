@@ -39,6 +39,9 @@ EXECED_INSTALL_PATH = posixpath.join(OPENSANDBOX_DIR, "execd")
 BOOTSTRAP_PATH = posixpath.join(OPENSANDBOX_DIR, "bootstrap.sh")
 # Default EXECD_ENVS file, see bootstrap.sh.
 ENV_FILE_PATH = posixpath.join(OPENSANDBOX_DIR, ".env")
+# The caller chooses the image, and /etc/passwd can be anything there, even a link to
+# the root directory, so only this much of it is read.
+PASSWD_MAX_BYTES = 1024 * 1024
 SESSION_GATE_SOURCE_PATH = "/usr/local/libexec/opensandbox-session-gate"
 SESSION_GATE_INSTALL_PATH = posixpath.join(OPENSANDBOX_DIR, "opensandbox-session-gate")
 LAUNCHER_SOURCE_PATH = "/usr/local/libexec/opensandbox-launcher"
@@ -406,30 +409,57 @@ class DockerRuntimeMixin:
         """Create the default EXECD_ENVS file for images that run as a non-root user.
 
         OPENSANDBOX_DIR must stay writable by root only, so bootstrap.sh cannot create the
-        file for them. Access is granted by mode, not owner, because the image user may be
-        a name. Best-effort, as in bootstrap.sh: only persisted variables depend on it.
+        file for them. The image user owns the file, so other users cannot add variables.
+        Best-effort, as in bootstrap.sh: only persisted variables depend on it.
         """
-        user = (container.attrs.get("Config") or {}).get("User") or ""
-        if user.split(":", 1)[0] in ("", "0", "root"):
-            return
-
-        tar_stream = io.BytesIO()
-        with tarfile.open(fileobj=tar_stream, mode="w") as tar:
-            file_info = tarfile.TarInfo(name=posixpath.basename(ENV_FILE_PATH))
-            file_info.mode = 0o666
-            file_info.mtime = int(time.time())
-            tar.addfile(file_info)
         try:
+            uid = self._image_uid(container)
+            if uid == 0:
+                return
             with suppress(DockerNotFound):
                 container.get_archive(ENV_FILE_PATH)
                 return  # Keep the variables that a snapshot already contains.
+
+            tar_stream = io.BytesIO()
+            with tarfile.open(fileobj=tar_stream, mode="w") as tar:
+                file_info = tarfile.TarInfo(name=posixpath.basename(ENV_FILE_PATH))
+                file_info.uid = uid
+                file_info.mode = 0o644
+                file_info.mtime = int(time.time())
+                tar.addfile(file_info)
             with self._docker_operation("create env file in sandbox", sandbox_id):
                 container.put_archive(path=OPENSANDBOX_DIR, data=tar_stream.getvalue())
-        except DockerException as exc:
+        except Exception as exc:  # The image can hold any kind of passwd file.
             logger.warning(
                 f"Failed to create {ENV_FILE_PATH} in sandbox {sandbox_id}: {exc} "
                 "(persisting environment variables will be unavailable)"
             )
+
+    @staticmethod
+    def _image_uid(container) -> int:
+        """Return the uid the image runs as, looking up a user name in its passwd file."""
+        user = ((container.attrs.get("Config") or {}).get("User") or "").split(":", 1)[0]
+        if user in ("", "root"):
+            return 0
+        if user.isdecimal():
+            return int(user)
+
+        stream, stat = container.get_archive("/etc/passwd")
+        if stat["linkTarget"]:
+            stream, _ = container.get_archive(stat["linkTarget"])
+        archive = bytearray()
+        for chunk in stream:
+            archive += chunk
+            if len(archive) > PASSWD_MAX_BYTES:
+                raise ValueError("/etc/passwd is too large")
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+            passwd = tar.extractfile(tar.getmembers()[0])
+            lines = passwd.read().decode(errors="replace").splitlines() if passwd else []
+        for line in lines:
+            fields = line.split(":")
+            if fields[0] == user and len(fields) > 2:
+                return int(fields[2])
+        raise LookupError(f"user {user!r} not found in /etc/passwd")
 
     def _prepare_sandbox_runtime(
         self,
