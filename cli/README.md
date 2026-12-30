@@ -186,7 +186,7 @@ To inherit the snapshot's resource limits on a backend that supports it:
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
-`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive. To use `defaults.image`, omit all three options. The CLI rejects empty or whitespace-only template and snapshot IDs.
 
 Create from a request file (`-f`, like `kubectl apply -f`):
 

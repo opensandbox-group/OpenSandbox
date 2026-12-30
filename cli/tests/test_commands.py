@@ -322,6 +322,25 @@ class TestSandboxCreate:
         assert result.exit_code != 0
         assert "Sandbox image is required" in result.output
 
+    @pytest.mark.parametrize("option", ["--template", "--snapshot-id"])
+    @pytest.mark.parametrize("value", ["", " \t"])
+    def test_create_rejects_blank_source_id_with_default_image(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text('[defaults]\nimage = "python:3.12"\n')
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = runner.invoke(
+                cli,
+                ["--config", str(config), "sandbox", "create", option, value, "--timeout", "30m"],
+                catch_exceptions=False,
+            )
+
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
+        assert result.exit_code != 0
+        assert f"{option} must not be blank" in result.output
+
     def test_create_supports_timeout_none(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
@@ -1041,7 +1060,14 @@ class TestSandboxCreate:
 
     @pytest.mark.parametrize(
         "flags",
-        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+        [
+            ["--image", "python:3.11"],
+            ["--template", ""],
+            ["--snapshot-id", ""],
+            ["--env", "K=V"],
+            ["--inherit-snapshot-resources"],
+            ["--secure-access"],
+        ],
     )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
@@ -1049,10 +1075,13 @@ class TestSandboxCreate:
         request_path = tmp_path / "sandbox-request.json"
         request_path.write_text(json.dumps({"image": "python:3.12"}))
 
-        result = _invoke(
-            runner,
-            ["sandbox", "create", "-f", str(request_path), *flags],
-        )
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = _invoke(
+                runner,
+                ["sandbox", "create", "-f", str(request_path), *flags],
+            )
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
         assert result.exit_code != 0
         assert f"--file cannot be combined with: {flags[0]}" in result.output
 
