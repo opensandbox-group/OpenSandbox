@@ -671,8 +671,9 @@ func (e *ExecdClient) CreateDirectory(ctx context.Context, path string, mode int
 
 // OctalMode converts a Go os.FileMode to the octal-digits-as-int format
 // expected by the OpenSandbox server (e.g. os.FileMode(0755) -> 755).
+// File type bits from FileInfo.Mode (such as os.ModeDir) are not part of the mode digits.
 func OctalMode(m os.FileMode) int {
-	v, _ := strconv.Atoi(fmt.Sprintf("%o", m))
+	v, _ := strconv.Atoi(fmt.Sprintf("%o", m&^os.ModeType))
 	return v
 }
 

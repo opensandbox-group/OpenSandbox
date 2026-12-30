@@ -3021,6 +3021,8 @@ func TestOctalMode(t *testing.T) {
 		{0644, 644},
 		{0700, 700},
 		{0777, 777},
+		{os.ModeDir | 0755, 755},
+		{os.ModeDir | 0700, 700},
 	}
 	for _, tc := range tests {
 		got := OctalMode(tc.mode)
