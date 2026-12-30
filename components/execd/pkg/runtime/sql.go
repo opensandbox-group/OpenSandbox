@@ -176,53 +176,128 @@ var rowReturningStatements = map[string]bool{
 	"DESCRIBE": true,
 	"DESC":     true,
 	"EXPLAIN":  true,
-	"WITH":     true,
+	"WITH":     true, // Parenthesized WITH queries.
 	"TABLE":    true,
 	"VALUES":   true,
 }
 
-// returnsRows reports whether query's first keyword starts a statement that
-// returns rows, so its result set is read instead of discarded.
+// returnsRows reports whether to read a result set instead of an affected-row count.
 func returnsRows(query string) bool {
-	// Preserve the routing of WITH statements whether or not they contain
-	// comments; distinguishing CTE queries from CTE updates is separate.
-	return rowReturningStatements[firstSQLKeyword(query)]
+	token, query := nextSQLToken(query)
+	if strings.EqualFold(token, "WITH") {
+		return withReturnsRows(query)
+	}
+	// Only a query can be wrapped in parentheses.
+	for token == "(" {
+		token, query = nextSQLToken(query)
+	}
+	return rowReturningStatements[strings.ToUpper(token)]
+}
+
+// MySQL permits WITH before SELECT, UPDATE and DELETE. Keep the query path
+// unless the token immediately after the CTE list identifies a write.
+func withReturnsRows(query string) bool {
+	name, query := nextSQLToken(query)
+	if strings.EqualFold(name, "RECURSIVE") {
+		name, query = nextSQLToken(query)
+	}
+	for {
+		if name == "" || !(isSQLIdentifierByte(name[0]) || name[0] == '`' || name[0] == '"') {
+			return true
+		}
+		token, rest := nextSQLToken(query)
+		if token == "(" { // optional column list
+			token, rest = tokenAfterSQLGroup(rest)
+		}
+		if !strings.EqualFold(token, "AS") {
+			return true
+		}
+		token, rest = nextSQLToken(rest)
+		if token != "(" {
+			return true
+		}
+		token, rest = tokenAfterSQLGroup(rest)
+		if token != "," {
+			return !strings.EqualFold(token, "UPDATE") && !strings.EqualFold(token, "DELETE")
+		}
+		name, query = nextSQLToken(rest)
+	}
+}
+
+// The opening parenthesis has already been consumed.
+func tokenAfterSQLGroup(query string) (string, string) {
+	for depth := 1; depth > 0; {
+		token, rest := nextSQLToken(query)
+		query = rest
+		switch token {
+		case "":
+			return "", ""
+		case "(":
+			depth++
+		case ")":
+			depth--
+		}
+	}
+	return nextSQLToken(query)
 }
 
 const sqlWhitespace = " \t\n\r\v\f"
 
-func firstSQLKeyword(query string) string {
+// nextSQLToken skips ordinary comments and keeps quoted text opaque so
+// parentheses and keywords inside it cannot affect statement routing.
+func nextSQLToken(query string) (string, string) {
 	for {
 		query = strings.TrimLeft(query, sqlWhitespace)
 		switch {
+		case query == "":
+			return "", ""
 		case strings.HasPrefix(query, "#"), startsSQLDashComment(query):
 			end := strings.IndexByte(query, '\n')
 			if end < 0 {
-				return ""
+				return "", ""
 			}
 			query = query[end+1:]
 		case strings.HasPrefix(query, "/*"):
 			// Executable comments may depend on the server version. A leading
 			// optimizer hint, on the other hand, is an ordinary comment.
 			if strings.HasPrefix(query, "/*!") {
-				return ""
+				return "", ""
 			}
 			end := strings.Index(query[2:], "*/")
 			if end < 0 {
-				return ""
+				return "", ""
 			}
 			query = query[end+4:]
-		case strings.HasPrefix(query, "("):
-			// Only a query can be wrapped in parentheses.
-			query = query[1:]
-		default:
-			end := 0
+		case isSQLIdentifierByte(query[0]):
+			end := 1
 			for end < len(query) && isSQLIdentifierByte(query[end]) {
 				end++
 			}
-			return strings.ToUpper(query[:end])
+			return query[:end], query[end:]
+		case query[0] == '\'', query[0] == '"', query[0] == '`':
+			end := sqlQuotedEnd(query)
+			return query[:end], query[end:]
+		default:
+			return query[:1], query[1:]
 		}
 	}
+}
+
+func sqlQuotedEnd(query string) int {
+	quote := query[0]
+	for i := 1; i < len(query); i++ {
+		switch {
+		case query[i] == '\\' && quote != '`':
+			i++
+		case query[i] == quote:
+			if i+1 < len(query) && query[i+1] == quote {
+				i++
+				continue
+			}
+			return i + 1
+		}
+	}
+	return len(query)
 }
 
 // isSQLIdentifierByte reports whether b can be part of an unquoted MySQL
