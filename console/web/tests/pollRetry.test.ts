@@ -15,7 +15,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { ApiError, isRetryablePollError } from '../src/api/client.ts';
+import { ApiError } from '../src/api/client.ts';
+import {
+  MAX_CONSECUTIVE_POLL_FAILURES,
+  isRetryablePollError,
+  shouldRetryPoll,
+} from '../src/utils/pollRetry.ts';
 
 test('network and transient server failures are retried', () => {
   assert.equal(isRetryablePollError(new TypeError('Failed to fetch')), true);
@@ -25,15 +30,25 @@ test('network and transient server failures are retried', () => {
       true,
       `status ${status}`,
     );
+    assert.equal(
+      shouldRetryPoll(new ApiError('ERROR', 'temporary failure', status), 1),
+      true,
+      `status ${status}`,
+    );
   }
 });
 
 test('non-retryable client errors stop polling', () => {
   for (const status of [400, 401, 403, 404]) {
-    assert.equal(
-      isRetryablePollError(new ApiError('ERROR', 'permanent failure', status)),
-      false,
-      `status ${status}`,
-    );
+    const error = new ApiError('ERROR', 'permanent failure', status);
+    assert.equal(isRetryablePollError(error), false, `status ${status}`);
+    assert.equal(shouldRetryPoll(error, 1), false, `status ${status}`);
   }
+});
+
+test('non-HTTP failures stop after the consecutive failure cap', () => {
+  const error = new TypeError('unexpected runtime error');
+  assert.equal(shouldRetryPoll(error, 1), true);
+  assert.equal(shouldRetryPoll(error, MAX_CONSECUTIVE_POLL_FAILURES - 1), true);
+  assert.equal(shouldRetryPoll(error, MAX_CONSECUTIVE_POLL_FAILURES), false);
 });

@@ -14,10 +14,10 @@
 
 import { Alert, Button, Card, Col, Row, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
-import { historyApi, isRetryablePollError } from '../api/client';
+import { historyApi } from '../api/client';
 import type {
   ResourceRecommendationRunDetail,
   ResourceRecommendationRunSummary,
@@ -26,9 +26,9 @@ import { AdminTenantSelect, ALL_TENANTS, tenantFilterToQuery } from '../componen
 import { TenantTag } from '../components/SemanticTags';
 import { useAuth } from '../auth/AuthContext';
 import { formatDateTime } from '../utils/format';
+import { POLL_INTERVAL_MS, shouldRetryPoll } from '../utils/pollRetry';
 
 const PAGE_SIZE = 20;
-const POLL_INTERVAL_MS = 3000;
 
 const EXCLUSION_REASON_LABELS: Record<string, string> = {
   no_metrics_in_window: 'Pod 有监控序列，但在该沙箱有效运行时段内没有 CPU/内存样本。',
@@ -251,6 +251,7 @@ function RecommendationRunDetail({ runId }: { runId: string }) {
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
+    let consecutiveFailures = 0;
 
     const load = async (silent: boolean) => {
       if (!silent) {
@@ -260,6 +261,7 @@ function RecommendationRunDetail({ runId }: { runId: string }) {
       try {
         const data = await historyApi.getResourceRecommendationRun(runId);
         if (cancelled) return;
+        consecutiveFailures = 0;
         setRun(data);
         if (isActiveRun(data.status)) {
           timer = window.setTimeout(() => void load(true), POLL_INTERVAL_MS);
@@ -269,8 +271,13 @@ function RecommendationRunDetail({ runId }: { runId: string }) {
         if (!silent) {
           setRun(null);
           setError(e instanceof Error ? e.message : '加载失败');
-        } else if (isRetryablePollError(e)) {
+          return;
+        }
+        consecutiveFailures += 1;
+        if (shouldRetryPoll(e, consecutiveFailures)) {
           timer = window.setTimeout(() => void load(true), POLL_INTERVAL_MS);
+        } else {
+          setError(e instanceof Error ? e.message : '加载失败');
         }
       } finally {
         if (!cancelled && !silent) setLoading(false);
@@ -337,6 +344,7 @@ export function SandboxResourceRecommendationPage() {
   const [error, setError] = useState<string | null>(null);
   const [tenantFilter, setTenantFilter] = useState(ALL_TENANTS);
   const [pollRetry, setPollRetry] = useState(0);
+  const pollFailures = useRef(0);
 
   const loadList = useCallback(async (options?: { silent?: boolean }) => {
     if (!options?.silent) {
@@ -350,6 +358,7 @@ export function SandboxResourceRecommendationPage() {
         pageSize: PAGE_SIZE,
         ...(tenant ? { tenant } : {}),
       });
+      pollFailures.current = 0;
       setItems(resp.items ?? []);
       setTotalItems(resp.pagination?.totalItems ?? 0);
     } catch (e) {
@@ -357,8 +366,13 @@ export function SandboxResourceRecommendationPage() {
         setItems([]);
         setTotalItems(0);
         setError(e instanceof Error ? e.message : '加载记录失败');
-      } else if (isRetryablePollError(e)) {
-        setPollRetry((retry) => retry + 1);
+      } else {
+        pollFailures.current += 1;
+        if (shouldRetryPoll(e, pollFailures.current)) {
+          setPollRetry((retry) => retry + 1);
+        } else {
+          setError(e instanceof Error ? e.message : '加载记录失败');
+        }
       }
     } finally {
       if (!options?.silent) setLoading(false);
