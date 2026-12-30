@@ -197,10 +197,23 @@ func (h *defaultRestartHandler) TryRestart(ctx context.Context, pool *sandboxv1a
 	cfg := parseConfig(ctx, annotations)
 
 	// If no annotation exists yet, or the existing record belongs to a different sandbox,
-	// initialize a new restart record and issue the first restart attempt.
+	// initialize a new restart record. When replacing a record left by a previous sandbox
+	// on a reused pod while that restart is still pending, carry its retry bookkeeping
+	// over: otherwise the fresh record has no lastRetryTime (so retryInterval is skipped
+	// and `kill 1` is re-issued immediately on every sandbox-ID change) and the retry
+	// budget restarts from zero. A completed previous restart (its recorded containers
+	// already restarted) starts the new sandbox with a fresh budget and no interval delay.
 	info, err := h.loadInfo(pod)
 	if err != nil || info.ID != opts.ID {
+		var previous *restartInfo
+		if err == nil {
+			previous = info
+		}
 		info = h.initInfo(cfg, pod, opts)
+		if previous != nil && h.evalState(pod, previous) != StateSucceeded {
+			info.LastRetryTime = previous.LastRetryTime
+			info.RetryCount = previous.RetryCount
+		}
 		if err := h.persistInfo(ctx, pod, info); err != nil {
 			return nil, fmt.Errorf("failed to initialize restart record: %w", err)
 		}

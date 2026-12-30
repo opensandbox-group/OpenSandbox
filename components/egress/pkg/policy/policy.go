@@ -81,6 +81,8 @@ type EgressRule struct {
 	// port floor (never serialized: the always overlay is re-read from file
 	// on every reload). Enforced like Ports via PortScopedRules.
 	PortRanges []PortRange `json:"-"`
+	// udp applies Ports to UDP as well as TCP. Set only by WithResolverAllow.
+	udp bool
 
 	targetKind targetKind
 	ip         netip.Addr
@@ -423,27 +425,30 @@ func normalizePorts(ports []int) error {
 	return nil
 }
 
-// WithExtraAllowIPs appends per-IP allow rules (e.g. resolv nameservers, explicit upstream) so client and
-// proxy can reach the same address; does not change domain-mode egress rules.
-func (p *NetworkPolicy) WithExtraAllowIPs(ips []netip.Addr) *NetworkPolicy {
-	if p == nil || len(ips) == 0 {
+// WithResolverAllow appends allow rules for DNS resolver endpoints (resolv nameservers, explicit upstreams),
+// over TCP and UDP and on the given port only: the same address can host other services, which stay subject
+// to the policy. Does not change domain-mode egress rules.
+func (p *NetworkPolicy) WithResolverAllow(resolvers []netip.AddrPort) *NetworkPolicy {
+	if p == nil || len(resolvers) == 0 {
 		return p
 	}
 	out := *p
-	n, m := len(p.Egress), len(ips)
+	n, m := len(p.Egress), len(resolvers)
 	if m > math.MaxInt-n {
 		panic("policy: egress rule slice capacity overflow")
 	}
 	out.Egress = make([]EgressRule, n, n+m)
 	copy(out.Egress, p.Egress)
-	for _, ip := range ips {
-		if !ip.IsValid() {
+	for _, resolver := range resolvers {
+		if !resolver.IsValid() {
 			continue
 		}
-		ip = ip.Unmap().WithZone("")
+		ip := resolver.Addr().Unmap().WithZone("")
 		out.Egress = append(out.Egress, EgressRule{
 			Action:     ActionAllow,
 			Target:     ip.String(),
+			Ports:      []int{int(resolver.Port())},
+			udp:        true,
 			targetKind: targetIP,
 			ip:         ip,
 		})
@@ -513,6 +518,8 @@ type PortScopedRule struct {
 	Ports  []int
 	// Ranges is the interval form of Ports (platform port floor rules).
 	Ranges []PortRange
+	// UDP applies the rule to UDP as well as TCP (DNS resolver endpoints).
+	UDP bool
 }
 
 // PortScopedRules returns the policy's port-constrained rules split into deny
@@ -529,7 +536,7 @@ func (p *NetworkPolicy) PortScopedRules() (deny, allow []PortScopedRule) {
 		if len(r.Ports) == 0 && len(r.PortRanges) == 0 {
 			continue
 		}
-		rule := PortScopedRule{Action: r.Action, Ports: r.Ports, Ranges: r.PortRanges}
+		rule := PortScopedRule{Action: r.Action, Ports: r.Ports, Ranges: r.PortRanges, UDP: r.udp}
 		switch r.targetKind {
 		case targetIP:
 			rule.Target = r.ip.String()

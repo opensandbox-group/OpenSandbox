@@ -25,7 +25,7 @@ For configuration, `idlePolicy` fields, and SDK retry behavior, see the [Auto-Pa
 
 1. **Observe (Ingress → Redis)**: Every proxied request updates a coalesced, fire-and-forget last-activity timestamp in Redis off the forwarding hot path. Workloads running background jobs without inbound traffic can additionally declare an `activeProbe` HTTP check so the sweeper verifies application idleness before pausing.
 2. **Pause (Server Idle Sweeper → FastPath)**: Server replicas periodically scan opted-in `Running` sandboxes. Using short-lived Redis locks and idempotent Compare-And-Swap `PauseSandbox` RPCs (no leader election required), an idle candidate is checkpointed to the artifact store and evicted from its Fastlet.
-3. **Wake (Ingress Singleflight → FastPath)**: When a request hits a `Paused` (or `Pausing`/`Resuming`) route, the gateway deduplicates concurrent arrivals into one resume flight per sandbox, triggers `ResumeSandbox` fenced on the recorded checkpoint ID, and parks requests (holding no upstream socket) until the restored microVM becomes ready or the wake budget **Y** expires.
+3. **Wake (Ingress Singleflight → FastPath)**: When a request hits a `Paused` (or `Pausing`/`Publishing`/`Resuming`) route, the gateway deduplicates concurrent arrivals into one resume flight per sandbox, triggers `ResumeSandbox` fenced on the recorded checkpoint ID, and parks requests (holding no upstream socket) until the restored microVM becomes ready or the wake budget **Y** expires.
 
 ## Fail-Safe Properties
 

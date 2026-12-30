@@ -57,6 +57,7 @@ var sanitizePatterns = []struct {
 		regexp.MustCompile(
 			`\b(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|AUTH_TOKEN|ACCESS_TOKEN|` +
 				`PRIVATE_KEY|CLIENT_SECRET|REFRESH_TOKEN|CREDENTIAL|AUTH_KEY|SECRET_KEY|SECRET_ID|` +
+				`(?i:PGPASSWORD|MYSQL_PWD)|` +
 				// Cloud-provider specific
 				`ACCESS_KEY_ID|ACCESS_KEY_SECRET|SECRET_ACCESS_KEY|` +
 				`AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|` +
@@ -71,6 +72,19 @@ var sanitizePatterns = []struct {
 				`GCP_CREDENTIALS|GOOGLE_APPLICATION_CREDENTIALS|` +
 				`DOCKER_PASSWORD|DOCKER_TOKEN|REGISTRY_PASSWORD` +
 				`)\s*=\s*(?:"[^"]*"|'[^']*'|\S+)`,
+		),
+		`${1}=****`,
+	},
+
+	// The same names behind a prefix, e.g. OPENAI_API_KEY or MYSQL_ROOT_PASSWORD:
+	// '_' is a word character, so \b never matches in front of them. This runs
+	// after the exact names because \S+ can swallow a later assignment's name.
+	{
+		regexp.MustCompile(
+			`\b(\w*_(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?|` +
+				`AUTH_KEY|SECRET_KEY|SECRET_ID|ACCESS_KEY_ID|SECRET_ACCESS_KEY|` +
+				`ACCOUNT_KEY|SHARED_ACCESS_KEY|AZURE_STORAGE_KEY` +
+				`))\s*=\s*(?:"[^"]*"|'[^']*'|\S+)`,
 		),
 		`${1}=****`,
 	},

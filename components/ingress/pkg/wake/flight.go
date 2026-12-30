@@ -95,6 +95,10 @@ func (f *flight) wait(ctx context.Context, deadline time.Time) error {
 // finish records the outcome and detaches the flight from the registry so
 // later requests start a fresh one.
 func (f *flight) finish(err error) {
+	// A resume re-probe can observe Ready before polling starts.
+	if err == nil && f.waker.activity != nil {
+		f.waker.activity.Record(f.target.Namespace, f.target.SandboxID)
+	}
 	f.err = err
 	close(f.done)
 	f.removeOnce.Do(func() {
@@ -250,9 +254,6 @@ func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
 		if err == nil {
 			switch probe.Phase {
 			case sandbox.SandboxPhaseReady:
-				if w.activity != nil {
-					w.activity.Record(f.target.Namespace, f.target.SandboxID)
-				}
 				f.finish(nil)
 				return
 			case sandbox.SandboxPhaseTerminal:

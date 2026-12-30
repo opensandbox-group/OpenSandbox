@@ -17,11 +17,15 @@ import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/compon
 import * as echarts from 'echarts/core';
 import type { EChartsCoreOption } from 'echarts/core';
 import { CanvasRenderer } from 'echarts/renderers';
+import 'echarts/theme/v5.js';
 import { useEffect, useRef } from 'react';
 
 import { CREATED_SERIES_COLORS, createdSeriesColor, type CreatedBucket, type CreatedSeriesRow } from '../utils/createdTrend';
 
 echarts.use([BarChart, LineChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
+
+/** ECharts 6 changed its default theme; the bundled v5 theme keeps this chart's existing look. */
+const CHART_THEME = 'v5';
 
 const TOTAL_COLOR = '#10239e';
 /** Legend label for the total line (display only). */
@@ -126,7 +130,7 @@ export function CreatedTrendChart({
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
-    const chart = echarts.init(host);
+    const chart = echarts.init(host, CHART_THEME);
     chart.setOption(buildOption(points, series, totals, bucket, showTotal, variant));
     if (showTotal) {
       chart.on('legendselectchanged', (raw: unknown) => {

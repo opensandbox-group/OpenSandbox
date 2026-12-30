@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from contextlib import aclosing, closing
 from datetime import timedelta
 
 import httpx
@@ -24,6 +25,7 @@ import pytest
 
 from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.config import ConnectionConfig
+from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
     InvalidArgumentException,
     SandboxApiException,
@@ -33,6 +35,7 @@ from opensandbox.exceptions import (
 )
 from opensandbox.models.execd import ExecutionHandlers, OutputMessage, RunCommandOpts
 from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 
 _UNICODE_SEPARATORS = "before\u0085middle\u2028middle\u2029after"
 
@@ -199,6 +202,66 @@ async def test_run_command_streaming_preserves_unicode_separators() -> None:
     assert execution.logs.stdout[0].text == _UNICODE_SEPARATORS
     assert execution.complete is not None
     assert execution.exit_code == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize(
+    ("session", "parts", "expected"),
+    [
+        (False, ["x" * 64, "end\n"], "x" * 64 + "end"),
+        (False, ["x" * 47, "next"], "x" * 47 + "\nnext"),
+        # Bash holds 17 bytes for __ENV_DUMP_START__ and prepends them to
+        # the next piece. Both the scan and the hold-back respect UTF-8.
+        (
+            True,
+            ["x" * 47, "y" * 64, "z" * 18 + "\r", "\n", "next"],
+            "x" * 47 + "y" * 64 + "z" * 18 + "\nnext",
+        ),
+        # With two four-byte characters both cuts retreat three bytes.
+        # The next piece starts with 20 held bytes and grows to 67 bytes.
+        (
+            True,
+            ["x" * 41, "💡" + "y" * 16 + "💡" + "a" * 43, "a" * 27 + "\n"],
+            "x" * 41 + "💡" + "y" * 16 + "💡" + "a" * 70,
+        ),
+        (True, ["x" * 47, "y"], "x" * 47 + "y"),
+        (True, ["x" * 46, "next"], "x" * 46 + "\nnext"),
+        (True, ["short", "next"], "short\nnext"),
+    ],
+    ids=["command", "legacy", "bash", "bash-utf8", "bash-eof", "near-cut", "short"],
+)
+async def test_command_output_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    sync: bool,
+    session: bool,
+    parts: list[str],
+    expected: str,
+) -> None:
+    monkeypatch.setattr("opensandbox.models.execd._MAX_COMMAND_LINE_BYTES", 64)
+    events = [{"type": "stdout", "text": part, "timestamp": 1} for part in parts]
+    events.append({"type": "execution_complete", "timestamp": 2})
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200, headers={"Content-Type": "text/event-stream"}, content=body
+        )
+    )
+    endpoint = SandboxEndpoint(endpoint="localhost:44772", port=44772)
+    if sync:
+        cfg = ConnectionConfigSync(transport=transport)
+        with closing(CommandsAdapterSync(cfg, endpoint)) as client:
+            execution = client.run_in_session("sess", "cmd") if session else client.run("cmd")
+    else:
+        config = ConnectionConfig(transport=transport)
+        async with aclosing(CommandsAdapter(config, endpoint)) as adapter:
+            execution = (
+                await adapter.run_in_session("sess", "cmd")
+                if session
+                else await adapter.run("cmd")
+            )
+    assert execution.text == expected
+    assert [m.text for m in execution.logs.stdout] == parts
 
 
 @pytest.mark.asyncio

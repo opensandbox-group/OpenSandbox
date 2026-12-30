@@ -67,6 +67,12 @@ func buildSetEnvCommand(key, value string) (string, error) {
 	return strings.Join([]string{
 		fmt.Sprintf("if [ -z \"${EXECD_ENVS:-}\" ]; then printf '%%s\\n' 'EXECD_ENVS is not set; cannot persist environment variable %s' >&2; exit 1; fi", key),
 		`mkdir -p "$(dirname "$EXECD_ENVS")"`,
+		// Command substitution strips LF. If tail fails, execd ignores extra blank lines.
+		`if [ -s "$EXECD_ENVS" ]; then`,
+		`  if ! last=$(tail -c 1 2>/dev/null < "$EXECD_ENVS") || [ -n "$last" ]; then`,
+		`    printf '\n' >> "$EXECD_ENVS" || exit 1`,
+		`  fi`,
+		`fi`,
 		fmt.Sprintf("printf '%%s\\n' %s >> \"$EXECD_ENVS\"", shellQuote(entry)),
 	}, "\n"), nil
 }

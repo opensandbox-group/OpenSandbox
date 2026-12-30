@@ -135,6 +135,34 @@ class K8sClient:
             return None
         return informer.get_if_synced(name)
 
+    def get_cached_immutable_custom_object(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached custom resource for immutable-field reads across pending status updates.
+
+        Never starts an informer or performs a network call, so it is safe to
+        invoke directly on an asyncio event loop.
+        """
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer is None:
+            return None
+        return informer.get_immutable_if_synced(name)
+
+    def ensure_custom_object_informer(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+    ) -> None:
+        """Start the informer for ``resource+namespace`` if not already running."""
+        self._get_informer(group, version, plural, namespace)
+
     def _get_informer(
         self,
         group: str,
@@ -380,6 +408,7 @@ class K8sClient:
         expected_uid: Optional[str] = None,
         confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
         pre_delete_resource_version: Optional[str] = None,
+        preserves_immutable: bool = False,
     ) -> None:
         """Track an external control-plane write to one object without invalidating other objects."""
         informer = self._lookup_informer(group, version, plural, namespace)
@@ -389,6 +418,7 @@ class K8sClient:
                 expected_uid=expected_uid,
                 confirm=confirm,
                 pre_delete_resource_version=pre_delete_resource_version,
+                preserves_immutable=preserves_immutable,
             )
 
     def stop_informers(self) -> None:

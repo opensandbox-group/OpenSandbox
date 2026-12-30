@@ -392,3 +392,62 @@ export interface ResourceRecommendationRunListResponse {
   };
 }
 
+export interface ResourceRecommendationSettings {
+  enabled?: boolean;
+  prometheusUrl?: string;
+  memoryPromql?: string;
+  cpuPromql?: string;
+  cpuPeakPromql?: string;
+  percentile?: number;
+  cpuPercentile?: number;
+  memoryPercentile?: number;
+  cpuLimitRatio?: number;
+  cpuLimitFloor?: string;
+  memoryLimitRatio?: number;
+  memoryLimitFloor?: string;
+  schemaVersion?: number;
+}
+
+export interface PlatformGrafanaSettings {
+  enabled?: boolean;
+  baseUrl?: string;
+  dashboardSlug?: string;
+  dashboardUid?: string;
+  refresh?: string;
+  embedMode?: 'direct' | 'proxy';
+  varNamespace?: string;
+  varPod?: string;
+  varNode?: string;
+  varDatasource?: string;
+  datasourceUid?: string;
+  authProxyEnabled?: boolean;
+  authProxyUserHeader?: string;
+  embedExpandRows?: boolean;
+  resourceRecommendation?: ResourceRecommendationSettings;
+  persisted?: boolean;
+  source?: string;
+}
+
+export interface SandboxMonitorPod {
+  name?: string;
+  namespace?: string;
+  nodeName?: string;
+  phase?: string;
+}
+
+export interface SandboxMonitorResponse {
+  enabled?: boolean;
+  message?: string;
+  embedMode?: string;
+  iframeUrl?: string;
+  externalUrl?: string;
+  datasourceVar?: string;
+  datasourceUid?: string;
+  namespace?: string;
+  tenant?: string;
+  sandboxId?: string;
+  pods?: SandboxMonitorPod[];
+  timeRange?: { from?: string; to?: string };
+  warnings?: string[];
+}
+
