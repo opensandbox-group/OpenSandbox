@@ -163,7 +163,7 @@ Precedence, highest first: `--listen` flag, environment variable, configuration 
 
 ## Limitations
 
-- The binary exposes no E2B routes. The handler, initializer and router tests use local fixtures and do not exercise the pinned SDK candidate `e2b==2.62.1`, envd `0.8.0`, or a Fast Sandbox backend.
+- The binary exposes no E2B routes. The regular Go tests use local fixtures. The [optional Docker test](DEVELOPMENT.md#run-the-python-sdk-against-envd) runs `e2b==2.62.1` against envd `0.8.0` with a simulated native lifecycle API. Fast Sandbox requires separate verification.
 - `/healthz` is liveness only.
 - `timeout_max_seconds` is not checked against the native server.
 - Template mappings are not checked against native templates.
