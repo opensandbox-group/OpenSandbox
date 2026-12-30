@@ -692,7 +692,7 @@ await sandbox.patch_egress_rules(
 )
 ```
 
-A change only applies to new connections. Pass `drop_established=True` to `patch_egress_rules` or `delete_egress_rules` to also drop connections that are already open to destinations the change no longer allows:
+By default, connections that are already open are not closed when a change forbids their destination. Pass `drop_established=True` to `patch_egress_rules` or `delete_egress_rules` to drop them as well:
 
 ```python
 await sandbox.delete_egress_rules(["www.github.com"], drop_established=True)

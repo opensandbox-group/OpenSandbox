@@ -255,12 +255,11 @@ def test_sync_patch_egress_rules_uses_injected_egress_service() -> None:
 
 
 def test_sync_egress_rule_changes_forward_drop_established() -> None:
-    svc = _SandboxServiceStub()
     egress_service = _EgressServiceStub()
 
     sbx = SandboxSync(
         sandbox_id=str(uuid4()),
-        sandbox_service=svc,
+        sandbox_service=_SandboxServiceStub(),
         filesystem_service=_Noop(),
         command_service=_Noop(),
         health_service=_Noop(),

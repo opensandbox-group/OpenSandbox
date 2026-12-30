@@ -310,15 +310,12 @@ async def test_patch_egress_rules_uses_injected_egress_service(
 
 
 @pytest.mark.asyncio
-async def test_egress_rule_changes_forward_drop_established(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    svc = _SandboxServiceStub()
+async def test_egress_rule_changes_forward_drop_established() -> None:
     egress_service = _EgressServiceStub()
 
     sbx = Sandbox(
         sandbox_id=str(uuid4()),
-        sandbox_service=svc,
+        sandbox_service=_SandboxServiceStub(),
         filesystem_service=_Noop(),
         command_service=_Noop(),
         health_service=_HealthServiceStub(),

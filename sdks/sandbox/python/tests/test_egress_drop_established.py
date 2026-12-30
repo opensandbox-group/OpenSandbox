@@ -15,6 +15,8 @@
 #
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import httpx
 import pytest
 
@@ -28,6 +30,8 @@ from opensandbox.sync.adapters.network_policy_adapter import (
     NetworkPolicyAdapterSync,
 )
 
+_Handler = Callable[[httpx.Request], httpx.Response]
+
 _RULES = [NetworkRule(action="deny", target="example.org")]
 _TARGETS = ["example.org"]
 _ENDPOINT = SandboxEndpoint(endpoint="sandbox.example.com:18080")
@@ -36,17 +40,14 @@ _SERVER_PATH = "/v1/sandboxes/sbx-1/networkpolicy"
 
 
 class _Recorder:
-    """Answers every request with status and keeps the requests it saw."""
+    """Accepts every policy change and keeps the requests it saw."""
 
-    def __init__(self, status: int = 200) -> None:
+    def __init__(self) -> None:
         self.requests: list[httpx.Request] = []
-        self._status = status
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if self._status == 501:
-            return httpx.Response(501, text="dropEstablished is not supported")
-        return httpx.Response(self._status, json={"status": "ok"})
+        return httpx.Response(200, json={"status": "ok"})
 
     def sent(self) -> list[tuple[str, str, str | None]]:
         return [
@@ -55,9 +56,11 @@ class _Recorder:
         ]
 
 
-def _async_adapter(kind: str, recorder: _Recorder) -> EgressAdapter | NetworkPolicyAdapter:
+def _async_adapter(
+    kind: str, handler: _Handler
+) -> EgressAdapter | NetworkPolicyAdapter:
     config = ConnectionConfig(
-        domain="example.com:8080", transport=httpx.MockTransport(recorder)
+        domain="example.com:8080", transport=httpx.MockTransport(handler)
     )
     if kind == "sidecar":
         return EgressAdapter(config, _ENDPOINT)
@@ -65,10 +68,10 @@ def _async_adapter(kind: str, recorder: _Recorder) -> EgressAdapter | NetworkPol
 
 
 def _sync_adapter(
-    kind: str, recorder: _Recorder
+    kind: str, handler: _Handler
 ) -> EgressAdapterSync | NetworkPolicyAdapterSync:
     config = ConnectionConfigSync(
-        domain="example.com:8080", transport=httpx.MockTransport(recorder)
+        domain="example.com:8080", transport=httpx.MockTransport(handler)
     )
     if kind == "sidecar":
         return EgressAdapterSync(config, _ENDPOINT)
@@ -144,7 +147,9 @@ def test_sync_drop_established_is_off_by_default(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["sidecar", "server"])
 async def test_unsupported_drop_established_raises_501(kind: str) -> None:
-    adapter = _async_adapter(kind, _Recorder(status=501))
+    adapter = _async_adapter(
+        kind, lambda _: httpx.Response(501, text="dropEstablished is not supported")
+    )
 
     with pytest.raises(SandboxApiException) as raised:
         await adapter.patch_rules(_RULES, drop_established=True)
