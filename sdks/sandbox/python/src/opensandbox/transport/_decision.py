@@ -220,7 +220,7 @@ def parse_retry_after(
     # HTTP-date
     try:
         parsed = email.utils.parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if parsed is None:
         return None
