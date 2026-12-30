@@ -49,6 +49,7 @@ dependencies = [
     "starlette>=1.3.1",
     "httpx[socks]",
     # 36 changed ApiClient.call_api(), which the PVC and Pod patches call directly.
+    # Drop this limit once both use the generated patch methods.
     "kubernetes<36",
     "opentelemetry-api",
     "opentelemetry-sdk",

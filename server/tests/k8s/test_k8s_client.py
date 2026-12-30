@@ -727,6 +727,7 @@ class TestK8sClient:
         c._core_v1_api = CoreV1Api(api_client)
         body = {"metadata": {"ownerReferences": [{"name": "x"}]}}
         try:
+            # autospec checks the arguments against the real signature, which 36 changed.
             with patch.object(
                 api_client, "call_api", autospec=True, return_value="patched"
             ) as mock_call_api:
