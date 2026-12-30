@@ -298,6 +298,78 @@ class TestSandboxCreate:
         assert "OverflowError" not in result.output
         create.assert_not_called()
 
+    @pytest.mark.parametrize("value", ["0s", "59s"])
+    def test_create_rejects_short_timeout(self, runner: CliRunner, value: str) -> None:
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(
+                runner, ["sandbox", "create", "--image", "alpine", "--timeout", value]
+            )
+
+        assert result.exit_code != 0
+        assert "--timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("value", [0, 59, True, "60"])
+    def test_create_rejects_invalid_file_timeout(
+        self, runner: CliRunner, tmp_path: Path, value: object
+    ) -> None:
+        path = tmp_path / "request.json"
+        path.write_text(json.dumps({"image": "alpine", "timeout": value}))
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(path)])
+
+        assert result.exit_code == 1
+        assert str(path) in result.output
+        assert "timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    def test_create_rejects_inherited_short_timeout(
+        self, runner: CliRunner, tmp_path: Path, from_file: bool
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[defaults]\ntimeout = "30s"\n')
+        args = ["--image", "alpine"]
+        if from_file:
+            path = tmp_path / "request.json"
+            path.write_text(json.dumps({"image": "alpine"}))
+            args = ["-f", str(path)]
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = runner.invoke(cli, ["--config", str(cfg), "sandbox", "create", *args])
+
+        assert result.exit_code == 1
+        assert "defaults.timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    @pytest.mark.parametrize(("flag", "seconds"), [("60s", 60), ("none", None)])
+    def test_create_overrides_short_default_timeout(
+        self, runner: CliRunner, tmp_path: Path, from_file: bool, flag: str, seconds: int | None
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[defaults]\ntimeout = "30s"\n')
+        args = ["--image", "alpine", "--timeout", flag]
+        if from_file:
+            path = tmp_path / "request.json"
+            path.write_text(json.dumps({"image": "alpine", "timeout": seconds}))
+            args = ["-f", str(path)]
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            create.return_value.id = "sb-123"
+            result = runner.invoke(
+                cli, ["--config", str(cfg), "sandbox", "create", *args, "--ready-timeout", "5s"]
+            )
+
+        assert result.exit_code == 0, result.output
+        expected = timedelta(seconds=seconds) if seconds is not None else None
+        assert create.call_args.kwargs["timeout"] == expected
+        assert create.call_args.kwargs["ready_timeout"] == timedelta(seconds=5)
+
     def test_create_uses_config_defaults(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
@@ -321,6 +393,25 @@ class TestSandboxCreate:
         result = _invoke(runner, ["sandbox", "create"])
         assert result.exit_code != 0
         assert "Sandbox image is required" in result.output
+
+    @pytest.mark.parametrize("option", ["--template", "--snapshot-id"])
+    @pytest.mark.parametrize("value", ["", " \t"])
+    def test_create_rejects_blank_source_id_with_default_image(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text('[defaults]\nimage = "python:3.12"\n')
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = runner.invoke(
+                cli,
+                ["--config", str(config), "sandbox", "create", option, value, "--timeout", "30m"],
+                catch_exceptions=False,
+            )
+
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
+        assert result.exit_code != 0
+        assert f"{option} must not be blank" in result.output
 
     def test_create_supports_timeout_none(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1041,7 +1132,14 @@ class TestSandboxCreate:
 
     @pytest.mark.parametrize(
         "flags",
-        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+        [
+            ["--image", "python:3.11"],
+            ["--template", ""],
+            ["--snapshot-id", ""],
+            ["--env", "K=V"],
+            ["--inherit-snapshot-resources"],
+            ["--secure-access"],
+        ],
     )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
@@ -1049,10 +1147,13 @@ class TestSandboxCreate:
         request_path = tmp_path / "sandbox-request.json"
         request_path.write_text(json.dumps({"image": "python:3.12"}))
 
-        result = _invoke(
-            runner,
-            ["sandbox", "create", "-f", str(request_path), *flags],
-        )
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = _invoke(
+                runner,
+                ["sandbox", "create", "-f", str(request_path), *flags],
+            )
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
         assert result.exit_code != 0
         assert f"--file cannot be combined with: {flags[0]}" in result.output
 
