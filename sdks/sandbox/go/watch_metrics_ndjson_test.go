@@ -32,7 +32,8 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 		flusher, _ := w.(http.Flusher)
 		for _, msg := range []string{
 			`{"cpu_count":1,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":1}`,
-			`{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":2,"cpu_nr_throttled":0,"cpu_throttled_usec":0,"workload_cpu_nr_throttled":0,"workload_cpu_throttled_usec":0,"cpu_some_pressure_avg10":0,"io_full_pressure_avg10":25.5}`,
+			// An NDJSON producer may indent an object with horizontal whitespace.
+			" \t" + `{"cpu_count":2,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":2,"cpu_nr_throttled":0,"cpu_throttled_usec":0,"workload_cpu_nr_throttled":0,"workload_cpu_throttled_usec":0,"cpu_some_pressure_avg10":0,"io_full_pressure_avg10":25.5}`,
 			`{"cpu_count":3,"cpu_used_pct":0,"mem_total_mib":100,"mem_used_mib":0,"timestamp":3,"cpu_nr_throttled":7,"cpu_throttled_usec":900,"workload_cpu_nr_throttled":11,"workload_cpu_throttled_usec":2800,"cpu_some_pressure_avg10":12.5,"io_full_pressure_avg10":30.25,"mem_full_pressure_avg10":1.5}`,
 		} {
 			_, _ = w.Write([]byte(msg + "\n"))
@@ -89,22 +90,4 @@ func TestWatchMetrics_DeliversNewlineDelimitedSnapshots(t *testing.T) {
 	require.Equal(t, &cpuPressure, got[2].CPUSomePressureAvg10)
 	require.Equal(t, &memPressure, got[2].MemFullPressureAvg10)
 	require.Equal(t, &ioPressure, got[2].IOFullPressureAvg10)
-}
-
-func TestWatchMetrics_IndentedSnapshot(t *testing.T) {
-	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte("{\"timestamp\":1}\n \t{\"timestamp\":2}\n{\"timestamp\":3}\n"))
-	})
-	var timestamps []int64
-	err := client.WatchMetrics(context.Background(), func(event StreamEvent) error {
-		var m struct{ Timestamp int64 }
-		if err := json.Unmarshal([]byte(event.Data), &m); err != nil {
-			return err
-		}
-		timestamps = append(timestamps, m.Timestamp)
-		return nil
-	})
-	require.NoError(t, err)
-	require.Equal(t, []int64{1, 2, 3}, timestamps)
 }
