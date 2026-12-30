@@ -15,11 +15,23 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 
 import httpx
 import pytest
 from opensandbox.config import ConnectionConfig
-from opensandbox.models.sandboxes import SandboxInfo
+from opensandbox.models.sandboxes import (
+    PagedSnapshotInfos,
+    PaginationInfo,
+    SandboxInfo,
+    SnapshotFilter,
+    SnapshotInfo,
+)
+from opensandbox.models.templates import (
+    PagedTemplateInfos,
+    TemplateFilter,
+    TemplateInfo,
+)
 
 from opensandbox_mcp.server import ServerState, register_tools
 
@@ -45,6 +57,7 @@ class _FakeManager:
         self.closed = False
         self.killed: list[str] = []
         self.paused: list[str] = []
+        self.calls: list[tuple] = []
         _FakeManager.instances.append(self)
 
     @classmethod
@@ -60,8 +73,65 @@ class _FakeManager:
     async def list_sandbox_infos(self, filter=None):
         return None
 
+    async def create_snapshot(self, sandbox_id, name=None, mode=None):
+        self.calls.append(("create_snapshot", sandbox_id, name, mode))
+        return _snapshot("snap-1", sandbox_id, name=name)
+
+    async def get_snapshot(self, snapshot_id):
+        self.calls.append(("get_snapshot", snapshot_id))
+        return _snapshot(snapshot_id, "sbx-1", state="Ready")
+
+    async def list_snapshots(self, filter):
+        self.calls.append(("list_snapshots", filter))
+        return PagedSnapshotInfos(
+            snapshot_infos=[_snapshot("snap-1", "sbx-1", state="Ready")],
+            pagination=_PAGE,
+        )
+
+    async def delete_snapshot(self, snapshot_id):
+        self.calls.append(("delete_snapshot", snapshot_id))
+
+    async def get_template(self, template_id):
+        self.calls.append(("get_template", template_id))
+        return _template(template_id)
+
+    async def list_templates(self, filter):
+        self.calls.append(("list_templates", filter))
+        return PagedTemplateInfos(template_infos=[_template("tpl-1")], pagination=_PAGE)
+
     async def close(self) -> None:
         self.closed = True
+
+
+_CREATED_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_PAGE = PaginationInfo(
+    page=1, page_size=20, total_items=1, total_pages=1, has_next_page=False
+)
+
+
+def _snapshot(
+    snapshot_id: str, sandbox_id: str, *, name=None, state: str = "Creating"
+) -> SnapshotInfo:
+    return SnapshotInfo(
+        id=snapshot_id,
+        sandbox_id=sandbox_id,
+        name=name,
+        mode="full",
+        status={"state": state},
+        created_at=_CREATED_AT,
+    )
+
+
+def _template(template_id: str) -> TemplateInfo:
+    return TemplateInfo(
+        template_id=template_id,
+        image="python:3.12",
+        publish="s3://templates/python",
+        format="native",
+        status={"phase": "Succeeded"},
+        created_at=_CREATED_AT,
+        updated_at=_CREATED_AT,
+    )
 
 
 class _SpyTransport(httpx.AsyncBaseTransport):
@@ -897,3 +967,143 @@ async def test_create_server_lifespan_closes_owned_transport_on_exit() -> None:
     async with mcp._lowlevel_server.lifespan(mcp._lowlevel_server):
         assert spy.closed is False
     assert spy.closed is True
+
+
+@pytest.mark.asyncio
+async def test_snapshot_create_goes_through_the_manager(server) -> None:
+    fake, state = server
+    spy = _SpyTransport(state.connection_config.transport)
+    state.connection_config.transport = spy
+
+    info = await fake.tools["snapshot_create"](
+        "sbx-1", name="before-upgrade", mode="rootfsOnly"
+    )
+
+    assert info.id == "snap-1"
+    assert info.name == "before-upgrade"
+    manager = _FakeManager.instances[-1]
+    assert manager.calls == [("create_snapshot", "sbx-1", "before-upgrade", "rootfsOnly")]
+    assert manager.closed
+    assert spy.closed is False
+
+
+@pytest.mark.asyncio
+async def test_snapshot_create_leaves_the_registered_handle_alone(server) -> None:
+    fake, state = server
+    sandbox = _FakeSandbox("sbx-1")
+    state.sandboxes["sbx-1"] = sandbox
+
+    await fake.tools["snapshot_create"]("sbx-1")
+
+    assert state.sandboxes["sbx-1"] is sandbox
+    assert sandbox.closed is False
+    assert _FakeManager.instances[-1].calls == [
+        ("create_snapshot", "sbx-1", None, None)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_snapshot_get_list_and_delete(server) -> None:
+    fake, _ = server
+
+    info = await fake.tools["snapshot_get"]("snap-1")
+    assert info.status.state == "Ready"
+
+    page = await fake.tools["snapshot_list"]()
+    assert [s.id for s in page.snapshot_infos] == ["snap-1"]
+    listed_with = _FakeManager.instances[-1].calls[0][1]
+    assert isinstance(listed_with, SnapshotFilter)
+
+    response = await fake.tools["snapshot_delete"]("snap-1")
+    assert response.status == "deleted"
+    assert _FakeManager.instances[-1].calls == [("delete_snapshot", "snap-1")]
+    assert all(manager.closed for manager in _FakeManager.instances)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_list_passes_the_filter_through(server) -> None:
+    fake, _ = server
+    wanted = SnapshotFilter(sandbox_id="sbx-1", states=["Ready"], page_size=5)
+
+    await fake.tools["snapshot_list"](filter=wanted)
+
+    assert _FakeManager.instances[-1].calls == [("list_snapshots", wanted)]
+
+
+@pytest.mark.asyncio
+async def test_template_get_and_list(server) -> None:
+    fake, _ = server
+
+    info = await fake.tools["template_get"]("tpl-1")
+    assert info.template_id == "tpl-1"
+    assert info.status.phase == "Succeeded"
+
+    wanted = TemplateFilter(metadata={"team": "ml"}, page_size=10)
+    page = await fake.tools["template_list"](filter=wanted)
+    assert [t.template_id for t in page.template_infos] == ["tpl-1"]
+    assert _FakeManager.instances[-1].calls == [("list_templates", wanted)]
+
+    await fake.tools["template_list"]()
+    assert isinstance(_FakeManager.instances[-1].calls[0][1], TemplateFilter)
+    assert all(manager.closed for manager in _FakeManager.instances)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_sdk_error_is_reported_as_a_tool_error(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, _ = server
+
+    async def _missing(self, snapshot_id) -> None:
+        raise SandboxException(f"snapshot {snapshot_id} not found")
+
+    monkeypatch.setattr(_FakeManager, "delete_snapshot", _missing)
+
+    with pytest.raises(ToolError, match="snap-gone not found"):
+        await fake.tools["snapshot_delete"]("snap-gone")
+
+    assert _FakeManager.instances[-1].closed
+
+
+@pytest.mark.asyncio
+async def test_snapshot_create_timeout_warns_against_a_blind_retry(
+    server, monkeypatch
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxError, SandboxException
+
+    fake, _ = server
+
+    async def _timeout(self, sandbox_id, name=None, mode=None):
+        raise SandboxException(
+            "Request timed out", error=SandboxError(SandboxError.TIMEOUT, "Request timed out")
+        )
+
+    monkeypatch.setattr(_FakeManager, "create_snapshot", _timeout)
+
+    with pytest.raises(ToolError, match="may still have been created") as raised:
+        await fake.tools["snapshot_create"]("sbx-slow")
+
+    assert "filter.sandbox_id='sbx-slow'" in str(raised.value)
+    assert _FakeManager.instances[-1].closed
+
+
+@pytest.mark.asyncio
+async def test_snapshot_create_other_errors_are_unchanged(server, monkeypatch) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+    from opensandbox.exceptions import SandboxException
+
+    fake, _ = server
+
+    async def _not_running(self, sandbox_id, name=None, mode=None):
+        raise SandboxException("Snapshot can only be created from a Running sandbox.")
+
+    monkeypatch.setattr(_FakeManager, "create_snapshot", _not_running)
+
+    with pytest.raises(ToolError) as raised:
+        await fake.tools["snapshot_create"]("sbx-paused")
+
+    assert str(raised.value) == "Snapshot can only be created from a Running sandbox."

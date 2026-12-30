@@ -78,7 +78,7 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 
 ## Available MCP Tools
 
-Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_create`, `sandbox_connect`, or `sandbox_resume` (`sandbox_list` queries the server directly). Use the [SDKs](/sdks/) or [CLI](/cli/) to manage snapshots and templates, work with [Client Pool](/guides/client-pool), or configure [Credential Vault](/guides/credential-vault).
+Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_create`, `sandbox_connect`, or `sandbox_resume` (`sandbox_list` queries the server directly). Use the [SDKs](/sdks/) or [CLI](/cli/) to build or delete templates, work with [Client Pool](/guides/client-pool), or configure [Credential Vault](/guides/credential-vault).
 
 ### Sandbox Lifecycle
 
@@ -95,6 +95,19 @@ Tools operating on a sandbox require a `sandbox_id` registered via `sandbox_crea
 | `sandbox_get_metrics` | Read current sandbox CPU and memory utilization |
 | `sandbox_get_endpoint` | Resolve the external endpoint URL and headers for a sandbox port |
 | `sandbox_kill` | Terminate a sandbox |
+
+### Snapshots and Templates
+
+| Tool | Description |
+|------|-------------|
+| `snapshot_create` | Start a `full` or `rootfsOnly` snapshot of a sandbox; poll `snapshot_get` until it is `Ready` |
+| `snapshot_get` | Inspect a snapshot's mode and status |
+| `snapshot_list` | List snapshots with optional sandbox, name, state and paging filters |
+| `snapshot_delete` | Delete a snapshot; sandboxes already restored from it are not affected |
+| `template_get` | Inspect a Fast Sandbox template and its latest build status |
+| `template_list` | List Fast Sandbox templates with optional metadata and paging filters |
+
+Pass a `Ready` snapshot ID or a `Succeeded` template ID to `sandbox_create`. On Fast Sandbox, the server replies to `snapshot_create` only once the snapshot is taken, which can take longer than the default 30-second request timeout; start the MCP server with a higher `--request-timeout-seconds` (for example 120). If the call still times out, the snapshot may have been created anyway, so check `snapshot_list` before retrying. MCP does not build or delete templates: template builds are slow, operator-level jobs. It does not write Credential Vault entries or egress rules either, so secrets do not pass through the model's context and an agent cannot widen its own sandbox's network access.
 
 When creating from a template, supply the ID of a `Succeeded` Fast Sandbox template. The template supplies its resource limits. MCP accepts empty `env` and `resource` maps for templates. To set [per-create environment variables](/guides/oci-templates#per-create-environment-variables) on a template, use a Python SDK version that supports template env overrides with runtime-init enabled. With `snapshot_id`, pass `resource` for snapshots that require explicit CPU and memory limits. Fast Sandbox rootfs-only snapshots inherit their recorded limits when `resource` is omitted or empty. Registry credentials and `entrypoint` apply to image-based creation.
 

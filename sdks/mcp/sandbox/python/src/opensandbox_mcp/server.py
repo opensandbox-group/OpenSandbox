@@ -22,12 +22,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from typing import Literal
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from opensandbox import Sandbox, SandboxManager
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import SandboxException
+from opensandbox.exceptions import SandboxError, SandboxException
 from opensandbox.models.execd import (
     CommandLogs,
     CommandStatus,
@@ -45,6 +46,7 @@ from opensandbox.models.filesystem import (
 from opensandbox.models.sandboxes import (
     NetworkPolicy,
     PagedSandboxInfos,
+    PagedSnapshotInfos,
     SandboxEndpoint,
     SandboxFilter,
     SandboxImageAuth,
@@ -52,6 +54,13 @@ from opensandbox.models.sandboxes import (
     SandboxInfo,
     SandboxMetrics,
     SandboxRenewResponse,
+    SnapshotFilter,
+    SnapshotInfo,
+)
+from opensandbox.models.templates import (
+    PagedTemplateInfos,
+    TemplateFilter,
+    TemplateInfo,
 )
 from pydantic import BaseModel, Field
 
@@ -1124,6 +1133,168 @@ def register_tools(
         endpoint = await sandbox.get_endpoint(port)
         return endpoint
 
+    @tool()
+    async def snapshot_create(
+        sandbox_id: str,
+        *,
+        name: str | None = None,
+        mode: Literal["full", "rootfsOnly"] | None = None,
+    ) -> SnapshotInfo:
+        """Start a snapshot of a sandbox.
+
+        Poll snapshot_get until the returned status is Ready before passing
+        its ID to sandbox_create as snapshot_id. The sandbox does not need to
+        be registered in this session. Some runtimes only reply once the
+        snapshot is taken, which can outlast the default request timeout; if
+        this call times out, check snapshot_list for the sandbox before
+        retrying, since the snapshot may still have been created.
+
+        Parameters:
+            sandbox_id: Source sandbox identifier.
+            name: Optional snapshot name.
+            mode: "full" (server default) is the most complete capture the
+                runtime supports: on Fast Sandbox it also keeps memory and
+                process state, while Docker and Kubernetes snapshots keep the
+                filesystem only and do not restore running processes.
+                "rootfsOnly" keeps only the writable filesystem and requires
+                the Fast Sandbox backend.
+
+        Returns:
+            Snapshot info, including its id and current status.
+
+        Example:
+            result = await snapshot_create(sandbox_id="sbx_123", name="before-upgrade")
+        """
+        manager = await SandboxManager.create(
+            connection_config=_borrowed_config(state)
+        )
+        try:
+            return await manager.create_snapshot(sandbox_id, name=name, mode=mode)
+        except SandboxException as exc:
+            if exc.error.code != SandboxError.TIMEOUT:
+                raise
+            # The server may finish the snapshot after the client gives up;
+            # a blind retry would take a second one.
+            raise ToolError(
+                f"{exc} The snapshot may still have been created: call "
+                f"snapshot_list with filter.sandbox_id={sandbox_id!r} before "
+                "retrying, or raise --request-timeout-seconds."
+            ) from exc
+        finally:
+            await manager.close()
+
+    @tool()
+    async def snapshot_get(
+        snapshot_id: str,
+    ) -> SnapshotInfo:
+        """Fetch snapshot info by ID, including its status.
+
+        Parameters:
+            snapshot_id: Target snapshot identifier.
+
+        Returns:
+            Snapshot info dict from the SDK.
+        """
+        manager = await SandboxManager.create(
+            connection_config=_borrowed_config(state)
+        )
+        try:
+            return await manager.get_snapshot(snapshot_id)
+        finally:
+            await manager.close()
+
+    @tool()
+    async def snapshot_list(
+        *,
+        filter: SnapshotFilter | None = None,
+    ) -> PagedSnapshotInfos:
+        """List snapshots matching filter criteria.
+
+        Parameters:
+            filter: SnapshotFilter object (sandbox_id, name, states, page, page_size).
+
+        Returns:
+            Paginated snapshot list.
+        """
+        manager = await SandboxManager.create(
+            connection_config=_borrowed_config(state)
+        )
+        try:
+            return await manager.list_snapshots(filter or SnapshotFilter())
+        finally:
+            await manager.close()
+
+    @tool()
+    async def snapshot_delete(
+        snapshot_id: str,
+    ) -> StatusResponse:
+        """Delete a snapshot by ID.
+
+        Sandboxes already restored from the snapshot are not affected, but it
+        can no longer be passed to sandbox_create.
+
+        Parameters:
+            snapshot_id: Target snapshot identifier.
+
+        Returns:
+            {"status": "deleted"} when successful.
+        """
+        manager = await SandboxManager.create(
+            connection_config=_borrowed_config(state)
+        )
+        try:
+            await manager.delete_snapshot(snapshot_id)
+        finally:
+            await manager.close()
+        return StatusResponse(status="deleted")
+
+    @tool()
+    async def template_get(
+        template_id: str,
+    ) -> TemplateInfo:
+        """Fetch a Fast Sandbox template by ID, with its latest build status.
+
+        Only templates whose status phase is Succeeded can be passed to
+        sandbox_create as template_id.
+
+        Parameters:
+            template_id: Target template identifier.
+
+        Returns:
+            Template info dict from the SDK.
+        """
+        manager = await SandboxManager.create(
+            connection_config=_borrowed_config(state)
+        )
+        try:
+            return await manager.get_template(template_id)
+        finally:
+            await manager.close()
+
+    @tool()
+    async def template_list(
+        *,
+        filter: TemplateFilter | None = None,
+    ) -> PagedTemplateInfos:
+        """List Fast Sandbox templates matching filter criteria.
+
+        Use it to find a template_id for sandbox_create. Building and deleting
+        templates is left to the SDKs and CLI.
+
+        Parameters:
+            filter: TemplateFilter object (metadata, page, page_size).
+
+        Returns:
+            Paginated template list.
+        """
+        manager = await SandboxManager.create(
+            connection_config=_borrowed_config(state)
+        )
+        try:
+            return await manager.list_templates(filter or TemplateFilter())
+        finally:
+            await manager.close()
+
     return state
 
 
@@ -1147,6 +1318,9 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "Use command_run for execution, file_read/file_write for file IO, and "
             "sandbox_kill to terminate remote sandboxes. Use sandbox_get_endpoint to "
             "expose sandbox ports; for large files, prefer range reads. "
+            "Use template_list to find a template_id for sandbox_create, and "
+            "snapshot_create then snapshot_get (until Ready) to checkpoint a sandbox "
+            "that sandbox_create can restore with snapshot_id. "
             "For command_run with background=True, poll command_get_status and read "
             "new output with command_get_logs, passing back the returned cursor; "
             "once the status reports running=false, read the logs one last time."

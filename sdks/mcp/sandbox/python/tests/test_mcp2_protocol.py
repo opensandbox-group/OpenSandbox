@@ -30,15 +30,27 @@ from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERS
 from opensandbox import Sandbox
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import CommandLogs, CommandStatus
-from opensandbox.models.sandboxes import SandboxImageAuth, SandboxImageSpec, SandboxInfo
+from opensandbox.models.sandboxes import (
+    PaginationInfo,
+    SandboxImageAuth,
+    SandboxImageSpec,
+    SandboxInfo,
+)
+from opensandbox.models.templates import (
+    PagedTemplateInfos,
+    TemplateFilter,
+    TemplateInfo,
+)
 
 from opensandbox_mcp.server import create_server
 
-_EXPECTED_TOOL_COUNT = 23
+_EXPECTED_TOOL_COUNT = 29
 _EXPECTED_NEGOTIATED_VERSION = LATEST_HANDSHAKE_VERSION
 
 
 class _FakeManager:
+    template_filters: list[TemplateFilter] = []
+
     def __init__(self, config) -> None:
         self.config = config
         self.closed = False
@@ -54,6 +66,25 @@ class _FakeManager:
 
     async def pause_sandbox(self, sandbox_id: str) -> None:
         self.paused.append(sandbox_id)
+
+    async def list_templates(self, filter: TemplateFilter) -> PagedTemplateInfos:
+        _FakeManager.template_filters.append(filter)
+        return PagedTemplateInfos(
+            template_infos=[
+                TemplateInfo(
+                    template_id="tpl-1",
+                    image="python:3.12",
+                    publish="s3://templates/python",
+                    format="native",
+                    status={"phase": "Succeeded"},
+                    created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                    updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                )
+            ],
+            pagination=PaginationInfo(
+                page=1, page_size=10, total_items=1, total_pages=1, has_next_page=False
+            ),
+        )
 
     async def close(self) -> None:
         self.closed = True
@@ -145,6 +176,12 @@ async def test_mcp2_initialize_and_list_tools() -> None:
         "command_get_logs",
         "file_read",
         "file_write",
+        "snapshot_create",
+        "snapshot_get",
+        "snapshot_list",
+        "snapshot_delete",
+        "template_get",
+        "template_list",
     } <= names
 
 
@@ -178,6 +215,27 @@ async def test_mcp2_sandbox_pause_round_trips_structured_output(
     assert isinstance(result, types.CallToolResult)
     assert result.is_error is False
     assert result.structured_content == {"status": "paused"}
+
+
+async def test_mcp2_template_list_round_trips_filter_and_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _FakeManager)
+    _FakeManager.template_filters = []
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        result = await mcp_session.call_tool(
+            "template_list",
+            {"filter": {"metadata": {"team": "ml"}, "pageSize": 10}},
+        )
+
+    assert result.is_error is False
+    assert _FakeManager.template_filters == [
+        TemplateFilter(metadata={"team": "ml"}, page_size=10)
+    ]
+    infos = result.structured_content["template_infos"]
+    assert [info["templateId"] for info in infos] == ["tpl-1"]
 
 
 @pytest.mark.parametrize(
