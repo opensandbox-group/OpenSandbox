@@ -17,17 +17,16 @@ using System.Net.Http.Headers;
 namespace OpenSandbox.Internal;
 
 /// <summary>
-/// Follows redirects without forwarding OpenSandbox credentials to another origin.
+/// Follows redirects without forwarding OpenSandbox credentials to another origin or
+/// downgrading non-GET/HEAD requests to GET.
 /// Runs below HttpClient so its default headers are merged only on the first send.
 /// </summary>
 internal sealed class ProtectedRedirectHandler : DelegatingHandler
 {
     private const int MaxRedirects = 50; // HttpClientHandler's default.
-    private const string BodyRequiredKey = "OpenSandbox.BodyRequiredOnRedirect";
     private const string RedirectedKey = "OpenSandbox.Redirected";
 
 #if NET5_0_OR_GREATER
-    private static readonly HttpRequestOptionsKey<bool> BodyRequiredOption = new(BodyRequiredKey);
     private static readonly HttpRequestOptionsKey<bool> RedirectedOption = new(RedirectedKey);
 #endif
 
@@ -56,10 +55,10 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             }
 
             var status = (int)response.StatusCode;
-            var dropsBody = (status is 300 or 301 or 302 && request.Method == HttpMethod.Post) ||
-                (status == 303 && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head);
-            if (dropsBody && BodyRequired(request))
+            if (WouldDowngradeToGet(status, request.Method))
             {
+                // Refuse redirects that .NET's native handler would resend as a GET without the
+                // request body: otherwise a 2xx from the target would mask a lost write.
                 return response;
             }
 
@@ -80,14 +79,6 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             request.Headers.Authorization = null;
             MarkRedirected(request);
             request.RequestUri = location;
-            if (dropsBody)
-            {
-                request.Method = HttpMethod.Get;
-                var oldContent = request.Content;
-                request.Content = null;
-                oldContent?.Dispose();
-                request.Headers.TransferEncodingChunked = false;
-            }
 
             // Reuse content as the native redirect handler does. StreamContent
             // can rewind seekable streams; non-replayable uploads are never buffered.
@@ -97,19 +88,9 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
         return response;
     }
 
-    /// <summary>
-    /// Marks <paramref name="request"/> so that a redirect which would resend it as a GET without
-    /// its body is returned to the caller instead of followed. Redirects that keep the method and
-    /// body are still followed.
-    /// </summary>
-    internal static void RequireBodyOnRedirect(HttpRequestMessage request)
-    {
-#if NET5_0_OR_GREATER
-        request.Options.Set(BodyRequiredOption, true);
-#else
-        request.Properties[BodyRequiredKey] = true;
-#endif
-    }
+    private static bool WouldDowngradeToGet(int status, HttpMethod method) =>
+        (status is 300 or 301 or 302 && method == HttpMethod.Post) ||
+        (status == 303 && method != HttpMethod.Get && method != HttpMethod.Head);
 
     /// <summary>
     /// Reports whether this handler followed a redirect for <paramref name="request"/>. The
@@ -131,15 +112,6 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
         request.Options.Set(RedirectedOption, true);
 #else
         request.Properties[RedirectedKey] = true;
-#endif
-    }
-
-    private static bool BodyRequired(HttpRequestMessage request)
-    {
-#if NET5_0_OR_GREATER
-        return request.Options.TryGetValue(BodyRequiredOption, out var required) && required;
-#else
-        return request.Properties.TryGetValue(BodyRequiredKey, out var required) && required is true;
 #endif
     }
 

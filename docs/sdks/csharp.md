@@ -320,6 +320,8 @@ await secured.PatchEgressRulesAsync(new[] { new NetworkRule { Action = NetworkRu
 | `Headers` | `{}` | — | Extra headers (OpenSandbox auth headers are stripped on cross-origin redirects) |
 | `DisableMetrics` | `false` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
 
+Redirects that would turn a non-`GET`/`HEAD` request into `GET` (`300`/`301`/`302` for `POST`, and `303` for any method other than `GET` or `HEAD`) are rejected in both same-origin and cross-origin cases and surface as `SandboxApiException` with the 3xx status code. `GET`/`HEAD` redirects and redirects that preserve the method and body (such as `307`/`308` with a replayable body) are followed as usual, stripping OpenSandbox authentication headers on cross-origin hops. A rejected redirect does not tell the caller whether the write already landed on the first hop (for example, a server answering `303 See Other` after a `POST`), so non-idempotent writes should not be retried blindly.
+
 *(Note: Apart from wake-on-access retry, the C# SDK does not automatically retry failed API calls; wrap transient operations with your preferred `.NET` resilience policy such as Polly. Client Pool is not currently implemented in C#.)*
 
 ### `SandboxCreateOptions`

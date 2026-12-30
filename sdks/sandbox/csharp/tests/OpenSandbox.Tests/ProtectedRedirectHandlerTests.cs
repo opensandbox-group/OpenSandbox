@@ -33,17 +33,31 @@ public class ProtectedRedirectHandlerTests
     }
 
     [Theory]
-    [InlineData(300, "POST", "GET")]
-    [InlineData(301, "POST", "GET")]
-    [InlineData(302, "POST", "GET")]
-    [InlineData(303, "PUT", "GET")]
-    [InlineData(303, "HEAD", "HEAD")]
-    [InlineData(301, "PUT", "PUT")]
-    [InlineData(307, "POST", "POST")]
-    [InlineData(308, "PATCH", "PATCH")]
-    public async Task RedirectPreservesNativeMethodAndBodyRules(int status, string method, string expected)
+    [InlineData(300, "GET")]
+    [InlineData(301, "GET")]
+    [InlineData(302, "GET")]
+    [InlineData(303, "GET")]
+    [InlineData(307, "GET")]
+    [InlineData(308, "GET")]
+    [InlineData(301, "HEAD")]
+    [InlineData(302, "HEAD")]
+    [InlineData(303, "HEAD")]
+    [InlineData(307, "HEAD")]
+    [InlineData(308, "HEAD")]
+    [InlineData(300, "PUT")]
+    [InlineData(301, "PUT")]
+    [InlineData(302, "PUT")]
+    [InlineData(301, "PATCH")]
+    [InlineData(302, "DELETE")]
+    [InlineData(307, "POST")]
+    [InlineData(307, "PUT")]
+    [InlineData(307, "DELETE")]
+    [InlineData(308, "POST")]
+    [InlineData(308, "PATCH")]
+    [InlineData(308, "DELETE")]
+    public async Task RedirectPreservesMethodAndBodyWhenNotDowngradingToGet(int status, string method)
     {
-        using var body = new StringContent("synthetic body");
+        using var body = method is "GET" or "HEAD" ? null : new StringContent("synthetic body");
         using var redirectBody = new TrackingContent();
         var calls = 0;
         using var client = Client((request, _) =>
@@ -52,15 +66,86 @@ public class ProtectedRedirectHandlerTests
             {
                 return Task.FromResult(Redirect(status, "/final", redirectBody));
             }
-            Assert.Equal(expected, request.Method.Method);
+            Assert.Equal(method, request.Method.Method);
             Assert.Equal(new Uri("http://example.test/final#part"), request.RequestUri);
-            Assert.Same(expected == "GET" ? null : body, request.Content);
+            Assert.Same(body, request.Content);
             Assert.True(redirectBody.Disposed);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
         });
         using var message = new HttpRequestMessage(new HttpMethod(method), "http://example.test/start#part") { Content = body };
         using var response = await client.SendAsync(message);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(2, calls);
+        Assert.True(ProtectedRedirectHandler.WasRedirected(message));
+    }
+
+    [Theory]
+    [InlineData(300, "POST", false)]
+    [InlineData(300, "POST", true)]
+    [InlineData(301, "POST", false)]
+    [InlineData(301, "POST", true)]
+    [InlineData(302, "POST", false)]
+    [InlineData(302, "POST", true)]
+    [InlineData(303, "POST", false)]
+    [InlineData(303, "POST", true)]
+    [InlineData(303, "PUT", false)]
+    [InlineData(303, "PUT", true)]
+    [InlineData(303, "PATCH", false)]
+    [InlineData(303, "PATCH", true)]
+    [InlineData(303, "DELETE", false)]
+    [InlineData(303, "DELETE", true)]
+    public async Task DeclinesRedirectsThatWouldDowngradeNonGetOrHeadToGet(int status, string method, bool crossOrigin)
+    {
+        using var body = method == "DELETE" ? null : new StringContent("synthetic body");
+        using var redirectBody = new TrackingContent();
+        var calls = 0;
+        var location = crossOrigin ? "http://other.test/final" : "/final";
+        using var client = Client((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(Redirect(status, location, redirectBody));
+        });
+        using var message = new HttpRequestMessage(new HttpMethod(method), "http://example.test/start") { Content = body };
+
+        using var response = await client.SendAsync(message);
+
+        Assert.Equal(1, calls);
+        Assert.Equal((HttpStatusCode)status, response.StatusCode);
+        Assert.False(redirectBody.Disposed);
+        Assert.Equal(method, message.Method.Method);
+        Assert.Same(body, message.Content);
+        Assert.False(ProtectedRedirectHandler.WasRedirected(message));
+    }
+
+    [Theory]
+    [InlineData(307, 302, "POST")]
+    [InlineData(308, 303, "DELETE")]
+    public async Task DeclinesDowngradingRedirectAfterMethodPreservingHop(int firstStatus, int secondStatus, string method)
+    {
+        using var firstBody = new TrackingContent();
+        using var secondBody = new TrackingContent();
+        using var payload = method == "DELETE" ? null : new StringContent("synthetic body");
+        var calls = 0;
+        using var client = Client((request, _) =>
+        {
+            calls++;
+            return calls switch
+            {
+                1 => Task.FromResult(Redirect(firstStatus, "/hop2", firstBody)),
+                2 => Task.FromResult(Redirect(secondStatus, "/final", secondBody)),
+                _ => throw new InvalidOperationException("Downgrading hop must not be followed"),
+            };
+        });
+        using var message = new HttpRequestMessage(new HttpMethod(method), "http://example.test/start") { Content = payload };
+
+        using var response = await client.SendAsync(message);
+
+        Assert.Equal(2, calls);
+        Assert.Equal((HttpStatusCode)secondStatus, response.StatusCode);
+        Assert.True(firstBody.Disposed);
+        Assert.False(secondBody.Disposed);
+        Assert.Equal(method, message.Method.Method);
+        Assert.Same(payload, message.Content);
     }
 
     [Theory]
@@ -90,35 +175,6 @@ public class ProtectedRedirectHandlerTests
         Assert.False(content.Disposed);
         Assert.Equal(HttpStatusCode.Found, response.StatusCode);
         Assert.Equal(new Uri(location), response.Headers.Location);
-    }
-
-    [Theory]
-    [InlineData(301, 1)]
-    [InlineData(303, 1)]
-    [InlineData(307, 2)]
-    [InlineData(308, 2)]
-    public async Task BodyRequiredStopsOnlyRedirectsThatDropTheBody(int status, int expectedCalls)
-    {
-        using var redirectBody = new TrackingContent();
-        var calls = 0;
-        using var client = Client((request, _) =>
-        {
-            if (calls++ == 0)
-            {
-                return Task.FromResult(Redirect(status, "/final", redirectBody));
-            }
-            Assert.Equal("POST", request.Method.Method);
-            Assert.NotNull(request.Content);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
-        });
-        using var message = new HttpRequestMessage(HttpMethod.Post, "http://example.test/start") { Content = new StringContent("upload") };
-        ProtectedRedirectHandler.RequireBodyOnRedirect(message);
-
-        using var response = await client.SendAsync(message);
-
-        Assert.Equal(expectedCalls, calls);
-        Assert.Equal(expectedCalls == 1 ? (HttpStatusCode)status : HttpStatusCode.OK, response.StatusCode);
-        Assert.Equal(expectedCalls == 2, redirectBody.Disposed);
     }
 
     [Fact]

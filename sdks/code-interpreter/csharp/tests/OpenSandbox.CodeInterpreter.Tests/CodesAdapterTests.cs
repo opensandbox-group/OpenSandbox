@@ -281,6 +281,51 @@ public class CodesAdapterTests
         Assert.Equal(3, attempts);
     }
 
+    [Fact]
+    public async Task RedirectDowngrade_RefusesCreateRunAndDeleteWithoutFollowing()
+    {
+        var httpCalls = 0;
+        var httpHandler = new StubHttpMessageHandler((request, _) =>
+        {
+            httpCalls++;
+            var status = request.Method == HttpMethod.Delete
+                ? HttpStatusCode.SeeOther
+                : HttpStatusCode.Found;
+            var response = new HttpResponseMessage(status)
+            {
+                Headers = { Location = new Uri("http://other.example/final") }
+            };
+            return Task.FromResult(response);
+        });
+
+        var sseCalls = 0;
+        var sseHandler = new StubHttpMessageHandler((_, _) =>
+        {
+            sseCalls++;
+            var response = new HttpResponseMessage(HttpStatusCode.Found)
+            {
+                Headers = { Location = new Uri("http://other.example/final") }
+            };
+            return Task.FromResult(response);
+        });
+
+        var adapter = CreateAdapter(
+            new ProtectedRedirectHandler(httpHandler),
+            new ProtectedRedirectHandler(sseHandler));
+
+        var createEx = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.CreateContextAsync("python"));
+        Assert.Equal(302, createEx.StatusCode);
+        Assert.Equal(1, httpCalls);
+
+        var deleteEx = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.DeleteContextAsync("ctx-1"));
+        Assert.Equal(303, deleteEx.StatusCode);
+        Assert.Equal(2, httpCalls);
+
+        var runEx = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.RunAsync("print('hello')"));
+        Assert.Equal(302, runEx.StatusCode);
+        Assert.Equal(1, sseCalls);
+    }
+
     private static StubHttpMessageHandler CompletingSseHandler()
     {
         return new StubHttpMessageHandler((_, _) =>

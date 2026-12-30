@@ -15,9 +15,12 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using Microsoft.Extensions.Logging.Abstractions;
+using OpenSandbox.Adapters;
 using OpenSandbox.Config;
 using OpenSandbox.Core;
 using OpenSandbox.Internal;
+using OpenSandbox.Models;
 using Xunit;
 
 namespace OpenSandbox.Tests;
@@ -148,6 +151,134 @@ public class RedirectCredentialTests
         Assert.Equal("en", redirected.Headers["Content-Language"]);
     }
 
+    [Theory]
+    [InlineData(301, false)]
+    [InlineData(301, true)]
+    [InlineData(302, false)]
+    [InlineData(302, true)]
+    [InlineData(303, false)]
+    [InlineData(303, true)]
+    public async Task LifecycleCreateSandbox_RedirectDowngrade_FailsAndNeverReachesTarget(int status, bool crossOrigin)
+    {
+        var targetHits = 0;
+        await using var target = new LoopbackServer(_ =>
+        {
+            Interlocked.Increment(ref targetHits);
+            return OkJson;
+        });
+        var sourceHits = 0;
+        await using var source = new LoopbackServer(request =>
+        {
+            Interlocked.Increment(ref sourceHits);
+            return request.Path == "/v1/sandboxes"
+                ? RedirectWithStatus(status, crossOrigin ? target.Url + "/final" : "/final")
+                : OkJson;
+        });
+        var config = Config(source.Url);
+        using var client = config.CreateHttpClient();
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, config.GetBaseUrl()));
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.CreateSandboxAsync(
+            new CreateSandboxRequest
+            {
+                Image = new ImageSpec { Uri = "python:3.11" },
+                Entrypoint = new[] { "tail", "-f", "/dev/null" }
+            }));
+
+        Assert.Equal(status, ex.StatusCode);
+        Assert.Equal(1, sourceHits);
+        Assert.Equal(0, targetHits);
+        var original = Assert.Single(await source.Captured);
+        Assert.Equal("POST", original.Method);
+        Assert.Contains("python:3.11", original.Body);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LifecycleDeleteSandbox_303Redirect_FailsAndNeverReachesTarget(bool crossOrigin)
+    {
+        var targetHits = 0;
+        await using var target = new LoopbackServer(_ =>
+        {
+            Interlocked.Increment(ref targetHits);
+            return Ok;
+        });
+        var sourceHits = 0;
+        await using var source = new LoopbackServer(request =>
+        {
+            Interlocked.Increment(ref sourceHits);
+            return request.Path == "/v1/sandboxes/sbx-1"
+                ? RedirectWithStatus(303, crossOrigin ? target.Url + "/final" : "/final")
+                : Ok;
+        });
+        var config = Config(source.Url);
+        using var client = config.CreateHttpClient();
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, config.GetBaseUrl()));
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.DeleteSandboxAsync("sbx-1"));
+
+        Assert.Equal(303, ex.StatusCode);
+        Assert.Equal(1, sourceHits);
+        Assert.Equal(0, targetHits);
+        var original = Assert.Single(await source.Captured);
+        Assert.Equal("DELETE", original.Method);
+    }
+
+    [Fact]
+    public async Task CommandRun_302Redirect_FailsAndNeverReachesTarget()
+    {
+        var targetHits = 0;
+        await using var target = new LoopbackServer(_ =>
+        {
+            Interlocked.Increment(ref targetHits);
+            return Ok;
+        });
+        await using var source = new LoopbackServer(_ => RedirectWithStatus(302, target.Url + "/final"));
+        var config = Config(source.Url);
+        using var client = config.CreateHttpClient();
+        using var sseClient = config.CreateSseHttpClient();
+        var commands = new CommandsAdapter(
+            new HttpClientWrapper(client, source.Url),
+            sseClient,
+            source.Url,
+            new Dictionary<string, string>(),
+            NullLogger.Instance);
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => commands.RunAsync("echo hello"));
+
+        Assert.Equal(302, ex.StatusCode);
+        Assert.Equal(0, targetHits);
+        var original = Assert.Single(await source.Captured);
+        Assert.Equal("POST", original.Method);
+    }
+
+    [Fact]
+    public async Task SyncPost_302Redirect_DeclinesWithoutContactingTarget()
+    {
+        var targetHits = 0;
+        await using var target = new LoopbackServer(_ =>
+        {
+            Interlocked.Increment(ref targetHits);
+            return Ok;
+        });
+        await using var source = new LoopbackServer(_ => RedirectWithStatus(302, target.Url + "/final"));
+        using var client = Config(source.Url).CreateHttpClient();
+        using var request = new HttpRequestMessage(HttpMethod.Post, source.Url + "/write")
+        {
+            Content = new StringContent("payload")
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+
+        using var response = client.Send(request, timeout.Token);
+
+        Assert.Equal(HttpStatusCode.Found, response.StatusCode);
+        Assert.Equal(0, targetHits);
+        var original = Assert.Single(await source.Captured);
+        Assert.Equal("POST", original.Method);
+        Assert.Equal("payload", original.Body);
+    }
+
     private static ConnectionConfig Config(string url) => new(new ConnectionConfigOptions
     {
         Domain = url,
@@ -189,9 +320,12 @@ public class RedirectCredentialTests
     }
 
     private const string Ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    private const string OkJson = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
 
-    private static string Redirect(string location) =>
-        $"HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    private static string Redirect(string location) => RedirectWithStatus(307, location);
+
+    private static string RedirectWithStatus(int status, string location) =>
+        $"HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
     private sealed record CapturedRequest(string Method, string Path, Dictionary<string, string> Headers, string Body);
 
