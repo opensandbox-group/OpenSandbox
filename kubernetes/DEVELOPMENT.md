@@ -555,7 +555,7 @@ To step through the task-executor with Delve, run it in a local container (requi
 ./hack/debug-task.sh
 ```
 
-The script builds `Dockerfile.debug`, runs the task-executor under Delve, and rebuilds it when a `.go` file changes. Connect a debugger to `localhost:2345` and continue; the API on port 5758 does not respond until you do.
+The script builds `Dockerfile.debug`, runs the task-executor under Delve, and rebuilds it when a `.go` file changes. Connect a debugger to `localhost:2345` and continue; the API on port 5758 does not respond until you do. Neither port requires authentication, so the script publishes both on `127.0.0.1` only.
 
 ### Common Issues
 
