@@ -168,6 +168,8 @@ The `cursor` is a server-side position: pass back the returned value instead of 
 2. `command_session_run` for each command; the working directory and exported variables carry over between runs.
 3. `command_session_delete` when finished.
 
+A session is held in memory by execd inside the sandbox. It ends with the sandbox, and whether it survives `sandbox_pause` and `sandbox_resume` depends on the runtime, so create a new session if the old one is not found after a resume.
+
 ## 6. Usage Examples
 
 Here are some examples of what you can ask an LLM to do:

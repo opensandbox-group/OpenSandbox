@@ -888,6 +888,11 @@ def register_tools(
         virtualenv carries over. Unexported variables, functions, and aliases
         do not.
 
+        The session is held in memory by execd inside the sandbox. It ends
+        with the sandbox, and whether it survives sandbox_pause and
+        sandbox_resume depends on the runtime, so create a new one if the
+        old session is not found after a resume.
+
         Parameters:
             sandbox_id: Target sandbox identifier.
             working_directory: Initial working directory for the session.
@@ -923,8 +928,11 @@ def register_tools(
 
         The command starts in the directory and with the exported environment
         the previous run in this session ended with, and leaves its own for
-        the next one. It always runs in the foreground; use command_run with
-        background=True for long-running work.
+        the next one. A run that times out, or that ends the shell itself
+        (`exit`, or a failing command under `set -e`), leaves the session as
+        it was before that run. Output written to stderr arrives in the
+        stdout logs. The command always runs in the foreground; use
+        command_run with background=True for long-running work.
 
         Parameters:
             sandbox_id: Target sandbox identifier.
@@ -933,8 +941,8 @@ def register_tools(
             working_directory: Directory to change to before the command runs.
                 Later runs continue from wherever the command ends.
             timeout_seconds: Maximum run time in seconds (at least 0.001); the
-                server terminates the command when it is reached. Omit to use
-                the server default.
+                server terminates the command when it is reached. Omit for
+                the session default of 24 hours.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
@@ -945,7 +953,8 @@ def register_tools(
             await command_session_run("sbx_123", "sess_abc", "cd /app && export ENV=ci")
             result = await command_session_run("sbx_123", "sess_abc", "pwd; echo $ENV")
         """
-        # Same rule as command_run: execd treats a timeout of 0 as no limit.
+        # Same floor as command_run. For a session, execd reads 0 as its
+        # 24 h default.
         if timeout_seconds is not None and not timeout_seconds >= 0.001:
             raise ToolError("timeout_seconds must be at least 0.001")
         sandbox = await _get_or_connect_sandbox(
