@@ -220,7 +220,7 @@ func TestUploadFileRefusesWhileAnInitRuns(t *testing.T) {
 }
 
 // TestInitInProgressSpansTheApply verifies that an init counts as running from
-// the moment it takes the manager's lock until it returns, on both apply paths,
+// the moment it takes the manager's lock until it is ready, on both apply paths,
 // and not before or after.
 func TestInitInProgressSpansTheApply(t *testing.T) {
 	for _, tt := range []struct {
@@ -237,7 +237,7 @@ func TestInitInProgressSpansTheApply(t *testing.T) {
 
 			var seen []bool
 			// The snapshot trigger runs inside the locked section, once the
-			// binding is applied and before the init returns.
+			// binding is applied and before the init counts as done.
 			var manager *RuntimeInitManager
 			manager = newTestInitManager(t, RuntimeInitConfig{TriggerResourceSnapshot: func() {
 				seen = append(seen, manager.InitInProgress())
@@ -250,8 +250,22 @@ func TestInitInProgressSpansTheApply(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, status)
-			require.Equal(t, []bool{true}, seen, "the init must count as running until it returns")
+			require.Equal(t, []bool{true}, seen, "the init must count as running until it is ready")
 			require.False(t, manager.InitInProgress())
 		})
 	}
+}
+
+// TestMarkingReadyEndsTheInit verifies that the init stops counting as running
+// once the server is ready: a request of the new access that passes the gate
+// from then on is not refused.
+func TestMarkingReadyEndsTheInit(t *testing.T) {
+	clearInitManager(t)
+	manager := newTestInitManager(t, RuntimeInitConfig{})
+	manager.initInProgress.Store(true)
+
+	manager.markBindingReady()
+
+	require.True(t, manager.Ready())
+	require.False(t, manager.InitInProgress(), "a ready server must not count as replacing its binding")
 }

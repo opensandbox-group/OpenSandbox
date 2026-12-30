@@ -98,7 +98,8 @@ type RuntimeInitManager struct {
 
 	mu    sync.Mutex
 	ready atomic.Bool
-	// initInProgress is set for the whole locked section of ApplyWithFence.
+	// initInProgress is set once ApplyWithFence takes its lock, until the
+	// binding is applied and the server is ready again.
 	initInProgress atomic.Bool
 
 	// startup and periodic are readable without mu, which is held for as long
@@ -177,6 +178,10 @@ func (m *RuntimeInitManager) markBindingReady() {
 	if m.cfg.TriggerResourceSnapshot != nil {
 		m.cfg.TriggerResourceSnapshot()
 	}
+	// From here on the gate lets requests of the new access through, so the
+	// init must stop refusing them before ready is published. The deferred
+	// clear in ApplyWithFence covers the paths that return before this.
+	m.initInProgress.Store(false)
 	m.MarkReady()
 }
 
