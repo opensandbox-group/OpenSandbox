@@ -335,6 +335,7 @@ class SQLiteSnapshotRepository:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
             conn.row_factory = sqlite3.Row
+        # Also close on interrupts during setup, such as KeyboardInterrupt.
         except BaseException:
             conn.close()
             raise
