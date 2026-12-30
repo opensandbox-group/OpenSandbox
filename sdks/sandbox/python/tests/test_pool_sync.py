@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -737,6 +738,57 @@ def test_forced_shutdown_cleans_create_that_finishes_after_warmup_loop_retired(
         assert SlowSandbox.last_created.closed
     finally:
         release_create.set()
+        pool.shutdown(False)
+
+
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+def test_forced_shutdown_finishes_warmup_cancelled_before_its_first_step(
+    caplog: pytest.LogCaptureFixture,
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    """Regression for issue #4378: a warmup that is still queued on the loop
+    when it is cancelled has no token left to wait for. Its task must still be
+    done before the loop is closed.
+    """
+    pool = _create_pool(max_idle=0)
+    pool.start()
+    loop = pool._warmup_loop
+    loop_thread = pool._warmup_loop_thread
+    assert loop is not None
+    assert loop_thread is not None
+    paused = threading.Event()
+    resume = threading.Event()
+
+    def pause() -> None:
+        paused.set()
+        resume.wait(timeout=5)
+
+    call_soon_threadsafe = loop.call_soon_threadsafe
+
+    def resume_after_call(*args: Any, **kwargs: Any) -> asyncio.Handle:
+        handle = call_soon_threadsafe(*args, **kwargs)
+        resume.set()
+        return handle
+
+    try:
+        call_soon_threadsafe(pause)
+        assert paused.wait(timeout=2)
+        pool._submit_warmups(1)
+        # The next call shutdown() makes on the paused loop is the one to stop it.
+        cast(Any, loop).call_soon_threadsafe = resume_after_call
+        pool.shutdown(graceful=False)
+
+        assert resume.is_set()
+        assert not loop_thread.is_alive()
+        assert loop.is_closed()
+        gc.collect()
+        assert "Task was destroyed but it is pending" not in caplog.text
+        assert not [w for w in recwarn if "was never awaited" in str(w.message)]
+
+        pool.start()
+        assert pool.snapshot().lifecycle_state is PoolLifecycleState.RUNNING
+    finally:
+        resume.set()
         pool.shutdown(False)
 
 
