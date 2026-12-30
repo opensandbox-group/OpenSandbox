@@ -378,6 +378,8 @@ Reuse a single `ConnectionConfig` across sandboxes to share TLS certificate load
 | `enable_tracing` | `False` | — | Emit OpenTelemetry spans during [pool warmup](/sdks/observability#pool-warmup-tracing) |
 | `disable_metrics` | `False` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
 
+An `OPEN-SANDBOX-API-KEY` header supplied through `headers` (any casing, including an empty value) is kept ahead of `api_key` and the `OPEN_SANDBOX_API_KEY` fallback on lifecycle management and metrics requests; the SDK does not add a second copy.
+
 With `follow_redirects=True`, the Python SDK raises `SandboxApiException` before following a redirect that would turn a write into a GET. An apparent success from the redirect target could otherwise hide a lost write. Use the final URL directly or configure the proxy to return 307 or 308.
 
 The SDKs reject only the method changes their HTTP clients would make. For example, a 302 after PUT raises in Python but preserves PUT in JavaScript.
