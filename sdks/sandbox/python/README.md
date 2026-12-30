@@ -692,6 +692,14 @@ await sandbox.patch_egress_rules(
 )
 ```
 
+A change only applies to new connections. Pass `drop_established=True` to `patch_egress_rules` or `delete_egress_rules` to also drop connections that are already open to destinations the change no longer allows:
+
+```python
+await sandbox.delete_egress_rules(["www.github.com"], drop_established=True)
+```
+
+This needs `dns+nft` enforcement. A sidecar that cannot do it answers `501` (raised as `SandboxApiException`) and leaves the policy unchanged. Fast Sandbox ignores the option.
+
 ### 4. Credential Vault
 
 Credential Vault injects outbound credentials from the egress sidecar while keeping real secrets out of sandbox environment variables, commands, files, and logs. Create the sandbox with `credential_proxy` enabled, then write credentials and bindings through `sandbox.credential_vault`.

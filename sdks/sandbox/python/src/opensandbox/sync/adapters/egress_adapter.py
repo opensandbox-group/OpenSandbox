@@ -285,7 +285,9 @@ class EgressAdapterSync(EgressSync):
             )
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    def patch_rules(self, rules: list[NetworkRule]) -> None:
+    def patch_rules(
+        self, rules: list[NetworkRule], *, drop_established: bool = False
+    ) -> None:
         try:
             from opensandbox.api.egress.api.policy import patch_policy
             from opensandbox.api.egress.models.network_rule import (
@@ -298,6 +300,7 @@ class EgressAdapterSync(EgressSync):
 
             response_obj = patch_policy.sync_detailed(
                 client=self._client,
+                drop_established=drop_established,
                 body=[
                     ApiNetworkRule(
                         action=NetworkRuleAction(rule.action),
@@ -316,13 +319,16 @@ class EgressAdapterSync(EgressSync):
             )
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
-    def delete_rules(self, targets: list[str]) -> None:
+    def delete_rules(
+        self, targets: list[str], *, drop_established: bool = False
+    ) -> None:
         try:
             from opensandbox.api.egress.api.policy import delete_policy
 
             response_obj = delete_policy.sync_detailed(
                 client=self._client,
                 body=list(targets),
+                drop_established=drop_established,
             )
             handle_api_error(response_obj, "Delete egress rules")
         except Exception as e:

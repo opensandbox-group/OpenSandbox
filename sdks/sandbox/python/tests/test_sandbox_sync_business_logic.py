@@ -55,6 +55,7 @@ class _SandboxServiceStub:
 class _EgressServiceStub:
     def __init__(self) -> None:
         self.patch_calls: list[list[NetworkRule]] = []
+        self.drop_established: list[bool] = []
 
     def get_policy(self) -> NetworkPolicy:
         return NetworkPolicy(
@@ -62,8 +63,16 @@ class _EgressServiceStub:
             egress=[NetworkRule(action="allow", target="pypi.org")],
         )
 
-    def patch_rules(self, rules: list[NetworkRule]) -> None:
+    def patch_rules(
+        self, rules: list[NetworkRule], *, drop_established: bool = False
+    ) -> None:
         self.patch_calls.append(rules)
+        self.drop_established.append(drop_established)
+
+    def delete_rules(
+        self, targets: list[str], *, drop_established: bool = False
+    ) -> None:
+        self.drop_established.append(drop_established)
 
 
 class _DiagnosticsServiceStub:
@@ -243,6 +252,31 @@ def test_sync_patch_egress_rules_uses_injected_egress_service() -> None:
 
     assert svc.endpoint_calls == []
     assert egress_service.patch_calls == [rules]
+
+
+def test_sync_egress_rule_changes_forward_drop_established() -> None:
+    svc = _SandboxServiceStub()
+    egress_service = _EgressServiceStub()
+
+    sbx = SandboxSync(
+        sandbox_id=str(uuid4()),
+        sandbox_service=svc,
+        filesystem_service=_Noop(),
+        command_service=_Noop(),
+        health_service=_Noop(),
+        metrics_service=_Noop(),
+        egress_service=egress_service,
+        diagnostics_service=_DiagnosticsServiceStub(),
+        connection_config=ConnectionConfigSync(use_server_proxy=False),
+    )
+    rules = [NetworkRule(action="allow", target="www.github.com")]
+
+    sbx.patch_egress_rules(rules)
+    sbx.delete_egress_rules(["www.github.com"])
+    sbx.patch_egress_rules(rules, drop_established=True)
+    sbx.delete_egress_rules(["www.github.com"], drop_established=True)
+
+    assert egress_service.drop_established == [False, False, True, True]
 
 
 def test_sync_get_diagnostics_uses_injected_diagnostics_service() -> None:

@@ -93,24 +93,32 @@ class Egress(CredentialVault, Protocol):
         """
         ...
 
-    async def patch_rules(self, rules: list[NetworkRule]) -> None:
+    async def patch_rules(
+        self, rules: list[NetworkRule], *, drop_established: bool = False
+    ) -> None:
         """
         Patch egress rules via the sidecar policy API.
 
         Matching (case-insensitive target, sorted ports) scopes are replaced;
         the first patch rule wins, and other scopes/defaultAction stay unchanged.
+        ``drop_established`` also drops open connections to destinations the
+        change no longer allows.
 
         Raises:
             SandboxException: if the operation fails
         """
         ...
 
-    async def delete_rules(self, targets: list[str]) -> None:
+    async def delete_rules(
+        self, targets: list[str], *, drop_established: bool = False
+    ) -> None:
         """
         Delete egress rules by target via the sidecar policy API.
 
         Targets may be domains, wildcards, IPs, CIDRs, or empty for port-only rules;
         misses are ignored and defaultAction stays unchanged.
+        ``drop_established`` also drops open connections to destinations the
+        change no longer allows.
 
         Raises:
             SandboxException: if the operation fails

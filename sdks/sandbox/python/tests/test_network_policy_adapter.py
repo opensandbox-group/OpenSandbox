@@ -94,7 +94,7 @@ async def test_patch_rules_delegates_to_lifecycle_patch(
 ) -> None:
     calls = []
 
-    async def _fake_patch(*, client, sandbox_id, body):
+    async def _fake_patch(*, client, sandbox_id, body, drop_established):
         calls.append(("patch", sandbox_id, [r.to_dict() for r in body]))
         return _Resp(status_code=200, parsed=_api_policy_status())
 
@@ -129,7 +129,7 @@ async def test_delete_rules_delegates_to_lifecycle_delete(
 ) -> None:
     calls = []
 
-    async def _fake_delete(*, client, sandbox_id, body):
+    async def _fake_delete(*, client, sandbox_id, body, drop_established):
         calls.append(("delete", sandbox_id, list(body)))
         return _Resp(status_code=200, parsed=_api_policy_status())
 
