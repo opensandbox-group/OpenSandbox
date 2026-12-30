@@ -100,6 +100,8 @@ osb sandbox list --state running --state paused
 osb sandbox metrics <sandbox-id> --watch -o raw
 osb sandbox endpoint <sandbox-id> --port 8080 -o json
 osb sandbox pause <sandbox-id> -o json
+# Fast Sandbox only, opt-in pre-pause memory reclamation
+osb sandbox pause <sandbox-id> --optimize -o json
 # Poll `osb sandbox get <sandbox-id>` until status.state == "Paused", then:
 osb sandbox resume <sandbox-id> --resume-timeout 60s -o json
 # Fast Sandbox only, with a new one-hour lifetime

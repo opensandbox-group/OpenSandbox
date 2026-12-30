@@ -24,6 +24,10 @@ Pin the exact [`specs/`](/api/) revision and SDK version you target — implemen
 
 For example, in the [AIO Sandbox example](/examples/aio-sandbox), OpenSandbox manages container creation and resolves port `8080`, while `AioSandboxClient` talks directly to the image's own browser/shell API using the resolved URL and headers.
 
+## Pause optimization
+
+`POST /v1/sandboxes/{sandboxId}/pause` accepts an optional JSON body `{"optimize": true}` requesting best-effort pre-pause memory reclamation for that single pause call. Omit the body or pass `{}`, `{"optimize": false}`, or `{"optimize": null}` for standard pause behavior; non-boolean values return `400 Bad Request`. Fast Sandbox forwards `optimize: true` to FastPath/Fastlet (and legacy templates or VMs without Free Page Reporting degrade gracefully); Docker and Kubernetes backends accept `optimize: true` and perform a standard pause as a no-op.
+
 ## Resume timeout
 
 `POST /v1/sandboxes/{sandboxId}/resume` accepts an optional JSON body with a `timeout` in seconds on runtimes that support setting a new lifetime during resume. For example, `{"timeout": 3600}` requests a one-hour lifetime starting when the sandbox resumes. Omit the body or leave `timeout` unset or null to use the runtime's resume defaults. On Create, omitting `timeout` or setting it to null requests a sandbox without automatic expiration. Resume accepts positive seconds and uses the runtime's resume-specific limits. The Create limits do not automatically apply. Fast Sandbox accepts an explicit lifetime with a FastPath controller that supports resume deadlines. Docker and Kubernetes BatchSandbox return `400 Bad Request` before resuming if a lifetime is supplied.

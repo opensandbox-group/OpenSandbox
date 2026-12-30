@@ -23,12 +23,17 @@ import httpx
 from ... import errors
 from ...client import AuthenticatedClient, Client
 from ...models.error_response import ErrorResponse
-from ...types import Response
+from ...models.pause_sandbox_request import PauseSandboxRequest
+from ...types import UNSET, Response, Unset
 
 
 def _get_kwargs(
     sandbox_id: str,
+    *,
+    body: PauseSandboxRequest | Unset = UNSET,
 ) -> dict[str, Any]:
+    headers: dict[str, Any] = {}
+
     _kwargs: dict[str, Any] = {
         "method": "post",
         "url": "/sandboxes/{sandbox_id}/pause".format(
@@ -36,6 +41,12 @@ def _get_kwargs(
         ),
     }
 
+    if not isinstance(body, Unset):
+        _kwargs["json"] = body.to_dict()
+
+    headers["Content-Type"] = "application/json"
+
+    _kwargs["headers"] = headers
     return _kwargs
 
 
@@ -43,6 +54,14 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
     if response.status_code == 202:
         response_202 = cast(Any, None)
         return response_202
+
+    if response.status_code == 400:
+        try:
+            response_400 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        return response_400
 
     if response.status_code == 401:
         try:
@@ -111,6 +130,7 @@ def sync_detailed(
     sandbox_id: str,
     *,
     client: AuthenticatedClient | Client,
+    body: PauseSandboxRequest | Unset = UNSET,
 ) -> Response[Any | ErrorResponse]:
     """Pause execution while retaining state
 
@@ -119,6 +139,7 @@ def sync_detailed(
 
     Args:
         sandbox_id (str):
+        body (PauseSandboxRequest | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -130,6 +151,7 @@ def sync_detailed(
 
     kwargs = _get_kwargs(
         sandbox_id=sandbox_id,
+        body=body,
     )
 
     response = client.get_httpx_client().request(
@@ -143,6 +165,7 @@ def sync(
     sandbox_id: str,
     *,
     client: AuthenticatedClient | Client,
+    body: PauseSandboxRequest | Unset = UNSET,
 ) -> Any | ErrorResponse | None:
     """Pause execution while retaining state
 
@@ -151,6 +174,7 @@ def sync(
 
     Args:
         sandbox_id (str):
+        body (PauseSandboxRequest | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -163,6 +187,7 @@ def sync(
     return sync_detailed(
         sandbox_id=sandbox_id,
         client=client,
+        body=body,
     ).parsed
 
 
@@ -170,6 +195,7 @@ async def asyncio_detailed(
     sandbox_id: str,
     *,
     client: AuthenticatedClient | Client,
+    body: PauseSandboxRequest | Unset = UNSET,
 ) -> Response[Any | ErrorResponse]:
     """Pause execution while retaining state
 
@@ -178,6 +204,7 @@ async def asyncio_detailed(
 
     Args:
         sandbox_id (str):
+        body (PauseSandboxRequest | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -189,6 +216,7 @@ async def asyncio_detailed(
 
     kwargs = _get_kwargs(
         sandbox_id=sandbox_id,
+        body=body,
     )
 
     response = await client.get_async_httpx_client().request(**kwargs)
@@ -200,6 +228,7 @@ async def asyncio(
     sandbox_id: str,
     *,
     client: AuthenticatedClient | Client,
+    body: PauseSandboxRequest | Unset = UNSET,
 ) -> Any | ErrorResponse | None:
     """Pause execution while retaining state
 
@@ -208,6 +237,7 @@ async def asyncio(
 
     Args:
         sandbox_id (str):
+        body (PauseSandboxRequest | Unset):
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -221,5 +251,6 @@ async def asyncio(
         await asyncio_detailed(
             sandbox_id=sandbox_id,
             client=client,
+            body=body,
         )
     ).parsed

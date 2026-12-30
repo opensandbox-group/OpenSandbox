@@ -25,7 +25,7 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter for the sandbox lifecycle service.
 /// </summary>
-internal sealed class SandboxesAdapter : ISandboxes, IResumeSandboxWithTimeout
+internal sealed class SandboxesAdapter : ISandboxes, IResumeSandboxWithTimeout, IPauseSandboxWithOptions
 {
     private readonly HttpClientWrapper _client;
     private readonly EndpointCache? _endpointCache;
@@ -171,6 +171,21 @@ internal sealed class SandboxesAdapter : ISandboxes, IResumeSandboxWithTimeout
     {
         RequireNonBlank(sandboxId, nameof(sandboxId));
         await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/pause", cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task PauseSandboxWithOptionsAsync(
+        string sandboxId,
+        bool optimize,
+        CancellationToken cancellationToken = default)
+    {
+        RequireNonBlank(sandboxId, nameof(sandboxId));
+        if (!optimize)
+        {
+            await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/pause", cancellationToken: cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await _client.PostAsync($"/sandboxes/{Uri.EscapeDataString(sandboxId)}/pause",
+            new { optimize = true }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task ResumeSandboxAsync(

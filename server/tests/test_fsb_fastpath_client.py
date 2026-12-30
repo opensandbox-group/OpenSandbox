@@ -67,6 +67,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         self.get_error: grpc.StatusCode | None = None
         self.create_time_remaining: float | None = None
         self.pause_time_remaining: float | None = None
+        self.last_pause: pb2.PauseSandboxRequest | None = None
         self.snapshot_create_time_remaining: float | None = None
         self.last_snapshot_create: pb2.CreateSandboxSnapshotRequest | None = None
         self.last_snapshot_get: pb2.GetSandboxSnapshotRequest | None = None
@@ -140,6 +141,7 @@ class _FakeFastPathService(pb2_grpc.FastPathServiceServicer):
         )
 
     def PauseSandbox(self, request, context):
+        self.last_pause = request
         self.pause_time_remaining = context.time_remaining()
         info = _sandbox(request.sandbox.namespaced_name.name)
         info.runtime.state = pb2.RUNTIME_STATE_PUBLISHING
@@ -400,13 +402,16 @@ def test_snapshot_and_pause_use_checkpoint_deadline(client_and_server):
 
     assert 100 < (service.snapshot_create_time_remaining or 0) <= 125
     assert 100 < (service.pause_time_remaining or 0) <= 125
+    assert service.last_pause is not None
+    assert service.last_pause.optimize is False
     assert paused.sandbox.runtime.state == pb2.RUNTIME_STATE_PUBLISHING
     assert paused.sandbox.checkpoint.publish_state == pb2.CHECKPOINT_PUBLISH_STATE_PUBLISHING
 
     client.create_sandbox_snapshot(req, timeout_seconds=75.0)
-    client.pause_sandbox("ns-1", "fsb-sbx-1", timeout_seconds=65.0)
+    client.pause_sandbox("ns-1", "fsb-sbx-1", optimize=True, timeout_seconds=65.0)
     assert 60 < (service.snapshot_create_time_remaining or 0) <= 78
     assert 50 < (service.pause_time_remaining or 0) <= 68
+    assert service.last_pause.optimize is True
 
 
 @pytest.mark.parametrize(

@@ -93,6 +93,7 @@ from .ossfs import OSSFS
 from .ossfs_version import OSSFSVersion
 from .pagination_info import PaginationInfo
 from .patch_sandbox_metadata_request import PatchSandboxMetadataRequest
+from .pause_sandbox_request import PauseSandboxRequest
 from .periodic_lifecycle_hook import PeriodicLifecycleHook
 from .platform_spec import PlatformSpec
 from .platform_spec_arch import PlatformSpecArch
@@ -193,6 +194,7 @@ __all__ = (
     "OSSFSVersion",
     "PaginationInfo",
     "PatchSandboxMetadataRequest",
+    "PauseSandboxRequest",
     "PeriodicLifecycleHook",
     "PlatformSpec",
     "PlatformSpecArch",

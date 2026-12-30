@@ -239,18 +239,22 @@ class SandboxManagerSync:
             sandbox_id, new_expiration
         )
 
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         """
         Pause a single sandbox while preserving its state.
 
         Args:
             sandbox_id: Sandbox ID to pause
+            optimize: Request best-effort pre-pause memory reclamation (Fast Sandbox).
 
         Raises:
             SandboxException: if the operation fails
         """
         logger.info(f"Pausing sandbox: {sandbox_id}")
-        self._sandbox_service.pause_sandbox(sandbox_id)
+        if optimize is False:
+            self._sandbox_service.pause_sandbox(sandbox_id)
+        else:
+            self._sandbox_service.pause_sandbox(sandbox_id, optimize=optimize)
 
     def resume_sandbox(
         self, sandbox_id: str, *, timeout: timedelta | None = None

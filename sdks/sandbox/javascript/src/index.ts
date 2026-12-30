@@ -82,6 +82,7 @@ export type {
   NetworkRuleAction,
   OSSFS,
   PaginationInfo,
+  PauseSandboxOptions,
   PeriodicLifecycleHook,
   PlatformSpec,
   PVC,

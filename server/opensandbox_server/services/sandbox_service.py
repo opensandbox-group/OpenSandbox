@@ -113,7 +113,7 @@ class SandboxService(ABC):
         pass
 
     @abstractmethod
-    def pause_sandbox(self, sandbox_id: str) -> None:
+    def pause_sandbox(self, sandbox_id: str, *, optimize: bool = False) -> None:
         """Raise HTTPException when the sandbox is missing or cannot be paused."""
         pass
 
