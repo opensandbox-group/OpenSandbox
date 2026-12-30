@@ -52,6 +52,8 @@ from opensandbox_cli.utils import (
     validation_message,
 )
 
+_MIN_CREATE_TIMEOUT_SECONDS = 60
+
 
 @click.group("sandbox", invoke_without_command=True)
 @click.pass_context
@@ -72,12 +74,22 @@ def _supports_kwarg(func: Any, name: str) -> bool:
     )
 
 
+def _parse_create_timeout(raw: str) -> timedelta | None:
+    timeout = parse_nullable_duration(raw)
+    if timeout is not None and timeout.total_seconds() < _MIN_CREATE_TIMEOUT_SECONDS:
+        raise click.BadParameter(
+            f"Sandbox lifetime must be at least {_MIN_CREATE_TIMEOUT_SECONDS} seconds.",
+            param_hint="--timeout",
+        )
+    return timeout
+
+
 def _parse_default_timeout(raw: str) -> timedelta | None:
     try:
-        return parse_nullable_duration(raw)
+        return _parse_create_timeout(raw)
     except click.BadParameter as exc:
         raise click.ClickException(
-            f"Invalid defaults.timeout '{raw}' in CLI config: {exc.format_message()}"
+            f"Invalid defaults.timeout '{raw}' in CLI config: {exc.message}"
         ) from exc
 
 
@@ -127,7 +139,10 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     "-t",
     "timeout_raw",
     default=None,
-    help="Sandbox lifetime (e.g. 10m, 1h), 'none' for manual cleanup, or omit to use defaults.timeout / SDK default TTL.",
+    help=(
+        f"Sandbox lifetime of at least {_MIN_CREATE_TIMEOUT_SECONDS} seconds (e.g. 10m, 1h). "
+        "Use 'none' for manual cleanup or omit to use defaults.timeout / SDK default TTL."
+    ),
 )
 @click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable. With --template, requires --extension bootstrap.execd.runtime-init=enable and overrides env for new standard commands/sessions without restarting the entrypoint.")
 @click.option("--metadata", "-m", "metadata_kv", multiple=True, type=KEY_VALUE, help="Metadata (KEY=VALUE). Repeatable.")
@@ -319,7 +334,7 @@ def sandbox_create(
 
         timeout_is_set = False
         if timeout_raw is not None:
-            timeout = parse_nullable_duration(timeout_raw)
+            timeout = _parse_create_timeout(timeout_raw)
             timeout_is_set = True
         else:
             timeout = None
@@ -672,12 +687,11 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
         if raw_timeout is None:
             req["timeout"] = None
             req["timeout_is_set"] = True
-        elif isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool):
-            if raw_timeout <= 0:
-                raise click.ClickException(
-                    f"Request file field 'timeout' in '{path}' must be a positive integer "
-                    "of seconds, or null for manual cleanup."
-                )
+        elif (
+            isinstance(raw_timeout, int)
+            and not isinstance(raw_timeout, bool)
+            and raw_timeout >= _MIN_CREATE_TIMEOUT_SECONDS
+        ):
             try:
                 req["timeout"] = timedelta(seconds=raw_timeout)
             except OverflowError as exc:
@@ -687,8 +701,8 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
             req["timeout_is_set"] = True
         else:
             raise click.ClickException(
-                f"Request file field 'timeout' in '{path}' must be a positive integer of "
-                "seconds, or null for manual cleanup."
+                f"Request file field 'timeout' in '{path}' must be an integer of "
+                f"at least {_MIN_CREATE_TIMEOUT_SECONDS} seconds, or null for manual cleanup."
             )
 
     req["env"] = _file_str_dict(data, "env", path)
