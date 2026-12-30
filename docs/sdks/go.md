@@ -363,6 +363,8 @@ config := opensandbox.ConnectionConfig{
 
 SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects (including file transfers and SSE streams).
 
+Redirects that would change a non-`GET`/`HEAD` method to `GET` are rejected. Because Go's `net/http` rewrites every non-`GET`/`HEAD` method to `GET` after `301`/`302`/`303`, those redirects are refused for writes in both same-origin and cross-origin cases; `307`/`308` preserve the method and body when the body is replayable.
+
 ### Low-Level Protocol Clients
 
 When you need direct protocol access without the high-level `Sandbox` wrapper:

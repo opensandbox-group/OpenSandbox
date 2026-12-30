@@ -616,6 +616,7 @@ func (s *isolatedSession) backgroundRunPaths() (backgroundRunPaths, error) {
 // a regular file. The workspace is writable by sandbox code, which could
 // otherwise replace a control file with a symlink and have host-side execd
 // read, truncate, or remove an arbitrary host file through it.
+// O_NONBLOCK keeps a FIFO in its place from blocking the open.
 func openIsolatedControlFile(root *os.Root, rel string, flag int) (*os.File, error) {
 	fi, err := root.Lstat(rel)
 	if err != nil {
@@ -624,7 +625,7 @@ func openIsolatedControlFile(root *os.Root, rel string, flag int) (*os.File, err
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("control file %s is a symlink", rel)
 	}
-	f, err := root.OpenFile(rel, flag, 0)
+	f, err := root.OpenFile(rel, flag|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

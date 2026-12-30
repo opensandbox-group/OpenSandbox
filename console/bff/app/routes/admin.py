@@ -26,6 +26,7 @@ from app.lifecycle import LifecycleClient
 from app.k8s_platform import probe_platform_deployment
 from app.k8s_probe import probe_node_agent
 from app.k8s_resources import list_events, list_workloads
+from app.monitor_context import sandbox_monitor_response
 from app.nodeagent_archive import fetch_archive_logs
 from app.query_params import forwarded_query_params, parse_archive_max_bytes, parse_query_int
 from app.history import tasks as history_tasks
@@ -302,6 +303,21 @@ async def admin_sandbox_endpoint(
         "GET",
         f"/sandboxes/{sandbox_id}/endpoints/{port}",
         request=request,
+    )
+
+
+@router.get("/sandboxes/{sandbox_id}/monitor")
+async def admin_sandbox_monitor(
+    sandbox_id: str,
+    request: Request,
+    payload: dict = Depends(get_session_payload),
+):
+    require_admin_session(payload)
+    tenant = _require_tenant_query(request)
+    return await sandbox_monitor_response(
+        get_settings(),
+        sandbox_id=sandbox_id,
+        tenant_name=tenant,
     )
 
 

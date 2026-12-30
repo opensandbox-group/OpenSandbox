@@ -140,6 +140,8 @@ class TestTerminalHelp:
         assert result.exit_code == 0
         assert "SANDBOX_ID" in result.output
         assert "--workdir" in result.output
+        assert "~." in result.output
+        assert "~~" in result.output
 
 
 class TestEgressHelp:
