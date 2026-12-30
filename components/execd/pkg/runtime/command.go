@@ -160,9 +160,10 @@ func sameIdentityRequest(uid, gid *uint32) bool {
 // switching identity. With capabilities dropped the kernel rejects the
 // child's setgroups/setgid/setuid calls, and the raw error surfaces as a
 // bare "fork/exec ...: operation not permitted" that gives the caller no
-// way to discover the missing grant (#1802).
+// way to discover the missing grant (#1802). EACCES gets no hint: it means
+// that the user may not enter the working directory or execute the file.
 func credentialStartHint(err error, cred *syscall.Credential) error {
-	if cred == nil || !errors.Is(err, os.ErrPermission) {
+	if cred == nil || !errors.Is(err, syscall.EPERM) {
 		return err
 	}
 	return fmt.Errorf(
