@@ -74,8 +74,9 @@ func parseUploadForm(ctx *gin.Context) ([]*multipart.FileHeader, []*multipart.Fi
 		return nil, nil, newUploadError(http.StatusBadRequest, model.ErrorCodeInvalidFile, "multipart form is empty")
 	}
 	// The whole body is in by now and the files are about to be written, so
-	// the request must still be under the access it was admitted with.
-	if !accessInCharge(ctx) {
+	// the request must still be under the access it was admitted with, and no
+	// init may be replacing it.
+	if !accessInCharge(ctx) || !bindingSettled() {
 		return nil, nil, newUploadError(http.StatusUnauthorized, model.ErrorCodeRuntimeError, "Unauthorized: "+errAccessChanged.Error())
 	}
 

@@ -167,3 +167,91 @@ func TestUploadFileGoesOnUnderARenewedAllocation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "multipart payload", string(got))
 }
+
+// TestBindJSONRefusesWhileAnInitRuns verifies that a request is refused when
+// its body is read while /internal/init is replacing the allocation: the
+// previous access is still the current binding then, but no longer serves.
+func TestBindJSONRefusesWhileAnInitRuns(t *testing.T) {
+	withInitHeldAtReset(t)
+	ctx, w := newTestContext(http.MethodPost, "/", []byte(`{"path":"/tmp"}`))
+	admit(ctx)
+
+	var target struct{ Path string }
+	err := newBasicController(ctx).bindJSON(&target)
+
+	require.ErrorIs(t, err, errAccessChanged)
+	require.Contains(t, w.Body.String(), "Unauthorized: "+errAccessChanged.Error())
+	requireOneResponse(t, w, http.StatusUnauthorized)
+}
+
+// TestRuntimeInitRequestGoesOnWhileAnInitRuns verifies that /internal/init is
+// not refused while another init runs: it queues behind it on the manager's
+// lock, where its fence is verified.
+func TestRuntimeInitRequestGoesOnWhileAnInitRuns(t *testing.T) {
+	withInitHeldAtReset(t)
+	ctx, w := newTestContext(http.MethodPost, "/internal/init", []byte(`{"sandboxId":"next"}`))
+	admit(ctx)
+
+	var req struct {
+		SandboxID string `json:"sandboxId"`
+	}
+	err := NewInitController(ctx).bindJSON(&req)
+
+	require.NoError(t, err)
+	require.Equal(t, "next", req.SandboxID)
+	require.Zero(t, w.Body.Len(), "the init request was answered")
+}
+
+// TestUploadFileRefusesWhileAnInitRuns verifies that an upload whose body
+// arrived while /internal/init was replacing the allocation writes nothing.
+func TestUploadFileRefusesWhileAnInitRuns(t *testing.T) {
+	withInitHeldAtReset(t)
+	target := filepath.Join(t.TempDir(), "uploaded.txt")
+	payload, contentType := uploadRequest(t, target)
+	ctrl, w := newFilesystemController(t, http.MethodPost, "/files/upload", payload)
+	ctrl.ctx.Request.Header.Set("Content-Type", contentType)
+	admit(ctrl.ctx)
+
+	ctrl.UploadFile()
+
+	requireOneResponse(t, w, http.StatusUnauthorized)
+	_, err := os.Stat(target)
+	require.ErrorIs(t, err, os.ErrNotExist, "the file was written while the init was replacing the allocation")
+}
+
+// TestInitInProgressSpansTheApply verifies that an init counts as running from
+// the moment it takes the manager's lock until it returns, on both apply paths,
+// and not before or after.
+func TestInitInProgressSpansTheApply(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		preserve bool
+	}{
+		{name: "complete initialization"},
+		{name: "runtime state preserved", preserve: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearInitManager(t)
+			prev := binding.Apply(nil)
+			t.Cleanup(func() { binding.Apply(prev) })
+
+			var seen []bool
+			// The snapshot trigger runs inside the locked section, once the
+			// binding is applied and before the init returns.
+			var manager *RuntimeInitManager
+			manager = newTestInitManager(t, RuntimeInitConfig{TriggerResourceSnapshot: func() {
+				seen = append(seen, manager.InitInProgress())
+			}})
+			require.False(t, manager.InitInProgress())
+
+			req := validInitRequest()
+			req.PreserveRuntimeState = tt.preserve
+			_, _, status, err := manager.Apply(req)
+
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, []bool{true}, seen, "the init must count as running until it returns")
+			require.False(t, manager.InitInProgress())
+		})
+	}
+}

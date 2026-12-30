@@ -186,3 +186,75 @@ func TestCommandGoesOnUnderARenewedAllocation(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	require.True(t, held.ran(), "the command did not run")
 }
+
+// blockingResetter holds /internal/init inside its apply, after it dropped
+// ready and before it applies the new binding.
+type blockingResetter struct {
+	entered   chan struct{}
+	enterOnce sync.Once
+	release   chan struct{}
+}
+
+func newBlockingResetter() *blockingResetter {
+	return &blockingResetter{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (r *blockingResetter) Reset() error {
+	r.enterOnce.Do(func() { close(r.entered) })
+	<-r.release
+	return nil
+}
+
+// TestCommandRefusesTheBodyReleasedWhileAnInitRuns verifies that a request is
+// refused when its body arrives while /internal/init is replacing the
+// allocation. From the moment the init starts, the previous access has stopped
+// serving (the gate answers 503, which anyone can watch for) but stays the
+// current binding until the new one is applied.
+func TestCommandRefusesTheBodyReleasedWhileAnInitRuns(t *testing.T) {
+	controller.InitCodeRunner()
+	resetter := newBlockingResetter()
+	controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{IsolatedResetter: resetter})
+	var released bool
+	releaseInit := func() {
+		if !released {
+			released = true
+			close(resetter.release)
+		}
+	}
+	t.Cleanup(releaseInit)
+	withTestBinding(t, boundAccess(t, "sandbox-1", "token-1"))
+	r := NewRouter("")
+
+	held := startCommand(t, r, "token-1")
+	held.waitUntilAdmitted(t)
+
+	initDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/internal/init", strings.NewReader(
+			fmt.Sprintf(`{"sandboxId":"sandbox-2","generation":1,"accessTokenHash":%q}`, binding.HashAccessToken("token-2"))))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		initDone <- w
+	}()
+	select {
+	case <-resetter.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the init did not reach the workload reset")
+	}
+	// The window: the previous access no longer serves, but is still current.
+	require.False(t, controller.GetRuntimeInitManager().Ready())
+	require.Equal(t, "sandbox-1", binding.Current().SandboxID)
+
+	w := held.release(t)
+	require.Equal(t, http.StatusUnauthorized, w.Code, w.Body.String())
+	require.False(t, held.ran(), "the command ran while the init was replacing the allocation")
+
+	releaseInit()
+	select {
+	case w := <-initDone:
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("the init did not finish")
+	}
+}

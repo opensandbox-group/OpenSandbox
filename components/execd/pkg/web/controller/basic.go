@@ -32,6 +32,10 @@ import (
 // request was admitted under.
 const AdmittedRevisionKey = "admittedBindingRevision"
 
+// errAccessChanged is what a request gets once the access it was admitted
+// under stopped being in charge, as a watch stream gets while it runs.
+var errAccessChanged = errors.New("the sandbox's runtime binding changed")
+
 type basicController struct {
 	ctx          *gin.Context
 	sseSetupOnce sync.Once
@@ -41,6 +45,9 @@ type basicController struct {
 	// Set once the request was refused because the access it was admitted
 	// under is no longer in charge: the 401 is already sent.
 	refused bool
+	// True for /internal/init, which queues behind a running init on the
+	// manager's lock and has its fence verified there.
+	isRuntimeInit bool
 }
 
 func newBasicController(ctx *gin.Context) *basicController {
@@ -78,8 +85,9 @@ func (c *basicController) QueryInt64(query string, defaultValue int64) int64 {
 }
 
 // AdmittedRevision returns the access a request was admitted under, and
-// whether that was recorded. The revision is nil for a request that arrived
-// before the first /internal/init.
+// whether that was recorded: it is for every request that passed the access
+// token check, with a nil revision for one that arrived before the first
+// /internal/init installed an allocation.
 func AdmittedRevision(ctx *gin.Context) (*binding.Snapshot, bool) {
 	value, recorded := ctx.Get(AdmittedRevisionKey)
 	revision, _ := value.(*binding.Snapshot)
@@ -96,10 +104,20 @@ func accessInCharge(ctx *gin.Context) bool {
 	return !recorded || admitted.SameAccess(binding.CurrentSnapshot())
 }
 
-// admittedAccessInCharge is accessInCharge for this request. It answers the
-// request with 401 when the access is no longer in charge.
+// bindingSettled reports whether no /internal/init is replacing the binding.
+// An init stops the previous access from serving as soon as it starts (ready
+// drops, which the gate answers with 503) but keeps it as the current binding
+// until the new one is applied, so a request must not act in that span.
+func bindingSettled() bool {
+	return !GetRuntimeInitManager().InitInProgress()
+}
+
+// admittedAccessInCharge is accessInCharge for this request, and refuses the
+// request while an init replaces the binding: it answers 401 when the access it
+// was admitted under is no longer in charge. /internal/init itself is not held
+// back by an init in progress.
 func (c *basicController) admittedAccessInCharge() bool {
-	if accessInCharge(c.ctx) {
+	if accessInCharge(c.ctx) && (c.isRuntimeInit || bindingSettled()) {
 		return true
 	}
 	c.RespondError(http.StatusUnauthorized, model.ErrorCodeRuntimeError, "Unauthorized: "+errAccessChanged.Error())
@@ -108,9 +126,11 @@ func (c *basicController) admittedAccessInCharge() bool {
 }
 
 // bindJSON decodes the request body. A request acts on the sandbox once its
-// body is read, so it is refused when another allocation was installed while
-// the body arrived: the token was verified before that, under the access in
-// charge at the time.
+// body is read, so it is refused when another allocation was installed, or an
+// init to install one started, while the body arrived: the token was verified
+// before that, under the access in charge at the time. The handlers report a
+// failed bind through RespondError, which the refusal silences, so the request
+// gets that one 401.
 func (c *basicController) bindJSON(target any) error {
 	decoder := json.NewDecoder(c.ctx.Request.Body)
 	err := decoder.Decode(target)

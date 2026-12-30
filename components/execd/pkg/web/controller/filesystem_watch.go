@@ -48,10 +48,7 @@ var (
 // its final error event.
 const watchFinalWriteTimeout = time.Second
 
-var (
-	errShuttingDown  = errors.New("execd is shutting down")
-	errAccessChanged = errors.New("the sandbox's runtime binding changed")
-)
+var errShuttingDown = errors.New("execd is shutting down")
 
 // InitFileWatches sets the limits shared by all watch streams from the flags.
 func InitFileWatches() {
