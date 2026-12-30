@@ -785,9 +785,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 # Volume validation calls the Docker API and may create
                 # volumes, so it runs here, off the event loop, where a failed
                 # create removes them below.
-                pvc_inspect_cache, auto_created_volumes = self._validate_volumes(
-                    request, sandbox_id
-                )
+                auto_created_volumes = self._validate_volumes(request, sandbox_id)
                 # The sandbox is visible to GET and list as soon as its
                 # container exists. Hold its lifecycle lock until provisioning
                 # ends, so a delete, renew or pause sent meanwhile runs after
@@ -795,7 +793,7 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
                 with self._sandbox_lifecycle_lock(sandbox_id):
                     result = self._provision_sandbox(
                         sandbox_id, request, created_at, expires_at, resource_limits,
-                        pvc_inspect_cache, auto_created_volumes,
+                        auto_created_volumes,
                         sandbox_env=sandbox_env, egress_env=egress_env,
                     )
                 with state_lock:
@@ -876,7 +874,6 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
         created_at: datetime,
         expires_at: Optional[datetime],
         resource_limits: tuple[Optional[int], Optional[int], Optional[int], Optional[int]],
-        pvc_inspect_cache: Optional[dict[str, dict]] = None,
         auto_created_volumes: Optional[list[str]] = None,
         sandbox_env: Optional[Dict[str, Optional[str]]] = None,
         egress_env: Optional[Dict[str, Optional[str]]] = None,
@@ -973,9 +970,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             effective_gpu_count = None if requested_windows_profile else gpu_count
             effective_disk_quota = None if requested_windows_profile else disk_quota
 
-            # pvc_inspect_cache carries Docker volume inspect data from the
-            # validation phase, avoiding a redundant API call.
-            volume_binds = self._build_volume_binds(request.volumes, pvc_inspect_cache)
+            volume_binds = self._build_volume_binds(request.volumes)
+            volume_mounts = self._build_volume_mounts(request.volumes)
 
             host_config_kwargs: Dict[str, Any]
             exposed_ports: Optional[list[str]] = ["44772", "8080"]
@@ -1107,6 +1103,8 @@ class DockerSandboxService(DockerDiagnosticsMixin, DockerRuntimeMixin, DockerVol
             all_binds = list(self.app_config.docker.sandbox_binds or []) + (volume_binds or [])
             if all_binds:
                 host_config_kwargs["binds"] = all_binds
+            if volume_mounts:
+                host_config_kwargs["mounts"] = volume_mounts
             if requested_windows_profile:
                 host_config_kwargs = apply_windows_runtime_host_config_defaults(
                     host_config_kwargs,

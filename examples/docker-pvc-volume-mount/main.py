@@ -266,9 +266,9 @@ async def demo_subpath_mount(config: ConnectionConfig, image: str) -> None:
     Scenario 4: SubPath mount on a named volume.
 
     Mount only a subdirectory (datasets/train) of the named volume.  The server
-    resolves the volume's host-side Mountpoint via ``docker volume inspect`` and
-    appends the subPath, producing a standard bind mount.  This keeps the API
-    consistent with Kubernetes PVC subPath semantics.
+    mounts the volume with Docker's native volume subpath option, so the daemon
+    resolves the path inside the volume.  This keeps the API consistent with
+    Kubernetes PVC subPath semantics.
     """
     print("\n" + "=" * 60)
     print("Scenario 4: SubPath PVC (Named Volume) Mount")

@@ -516,6 +516,38 @@ def test_execution_text_property() -> None:
     assert ex.text == "line1\nline2"
 
 
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (['{"id":"a', 'b"}\n'], '{"id":"ab"}'),
+        (["1234567", "é"], "1234567é"),
+        (["ééé", "€\n"], "ééé€"),
+        (["12345", "\U0001f600"], "12345\U0001f600"),
+        (["12345678", "", "éééé", "end"], "12345678ééééend"),
+        (["12345678", "\r", "\n", "next"], "12345678\nnext"),
+        # Older servers sent individual lines without terminators.
+        (["1234567", "x"], "1234567\nx"),
+        (["ééé", "é"], "ééé\né"),
+        # A manually constructed message need not be a single UTF-8 line.
+        (["abc\ndefg", "next"], "abc\ndefg\nnext"),
+        (["12345678", "\udcff"], "12345678\n\udcff"),
+    ],
+)
+def test_execution_command_line_fragments(
+    monkeypatch: pytest.MonkeyPatch, parts: list[str], expected: str
+) -> None:
+    monkeypatch.setattr("opensandbox.models.execd._MAX_COMMAND_LINE_BYTES", 8)
+    ex = Execution(
+        logs=ExecutionLogs(
+            stdout=[_make_output(part) for part in parts],
+            stderr=[_make_output(part, is_error=True) for part in parts],
+        ),
+    )
+    ex._command_output = "command"
+    assert ex.text == expected
+    assert str(ex) == f"{expected}\n[stderr]\n{expected}"
+
+
 def test_execution_text_includes_results() -> None:
     """code-interpreter stores return values in result, not stdout."""
     ex = Execution(

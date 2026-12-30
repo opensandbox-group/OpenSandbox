@@ -120,6 +120,8 @@ Basic:
 osb sandbox create --image python:3.12
 ```
 
+Set `--timeout` or `defaults.timeout` to at least 60 seconds (for example, `1m`) for automatic expiration. Use `none` for manual cleanup where supported.
+
 Private image:
 
 ```bash
@@ -186,7 +188,7 @@ To inherit the snapshot's resource limits on a backend that supports it:
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
-`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive. To use `defaults.image`, omit all three options. The CLI rejects empty or whitespace-only template and snapshot IDs.
 
 Create from a request file (`-f`, like `kubectl apply -f`):
 
@@ -209,7 +211,8 @@ osb sandbox create -f sandbox-request.json -o json
 }
 ```
 
-- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool); `timeout` is integer seconds, or `null` for manual cleanup.
+- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool).
+- Set `timeout` to an integer of at least 60 seconds or `null` for manual cleanup. If omitted, the CLI uses `defaults.timeout` when configured.
 - Supported fields: `image`, `templateId`, `snapshotId`, `platform`, `timeout`, `resourceLimits`, `resourceRequests`, `env`, `metadata`, `extensions`, `entrypoint`, `networkPolicy`, `credentialProxy`, `secureAccess`, `volumes`, `lifecycle`.
 - `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `env`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required). Non-empty `env` requires `extensions["bootstrap.execd.runtime-init"] = "enable"` and has the same runtime override semantics as `--env`; an empty object is accepted without the extension.
 
@@ -331,7 +334,11 @@ osb command session delete <sandbox-id> <session-id> -o json
 
 `osb terminal` attaches your current terminal to a real PTY inside the sandbox (colors, `stty`, and resize all behave like a local shell). Exit the remote shell (or press Ctrl-D) to leave; the remote exit code becomes the command's exit code.
 
+To disconnect locally even if the sandbox freezes, press Enter then type `~.` (or type `~.` immediately after connecting). The CLI exits with status 0 and prints the retained PTY session ID. At the start of a line, type `~~` to send a literal `~`.
+
 If the sandbox stops responding, the CLI restores your local terminal and reports the retained PTY session ID.
+
+The CLI queues up to 1,024 input chunks while writes are stalled. A chunk can be a single keystroke or part of a paste. If another chunk arrives while the queue is full, the CLI disconnects with `Terminal input buffer full.`, exits with status 1, and prints the retained session ID and cleanup instructions. Unsent input is lost.
 
 ```bash
 osb terminal <sandbox-id>
@@ -545,7 +552,7 @@ For scripts or agents, use structured output:
 osb skills install sandbox-lifecycle --target codex --scope project -o json
 ```
 
-If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged` and exits with status 1. Skills installed by a CLI release that did not write the marker are reported the same way; run the install once with `--force` to replace them.
+If a file without the osb marker already exists at a per-skill location, `install` keeps it, reports it as `unmanaged`, and exits with status 1 (`uninstall` likewise keeps it and reports it as `unmanaged`, exiting with status 0). Skills installed by an older CLI release that did not write the marker are reported the same way; inspect and back up any reported `unmanaged` files first, then run `osb skills install <skill> ... --force` only for older built-in files you have confirmed are safe to replace.
 
 ## Configuration Model
 

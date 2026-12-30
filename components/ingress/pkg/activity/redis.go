@@ -41,6 +41,10 @@ const (
 	recordPipeBatchSize = 64
 	recordPipeFlush     = 50 * time.Millisecond
 
+	// lostWriteRetryInterval is how soon a sandbox may record again after its
+	// write was lost, instead of waiting out MinInterval.
+	lostWriteRetryInterval = time.Second
+
 	// warnDropIntervalSeconds rate-limits the escalated drop warnings.
 	warnDropIntervalSeconds = 30
 
@@ -230,6 +234,7 @@ func (r *RedisRecorder) Record(namespace, sandboxID string) {
 	select {
 	case r.ch <- obs:
 	default:
+		r.allowRetry(obs)
 		telemetry.RecordActivityWriteDropped(1)
 	}
 }
@@ -255,6 +260,18 @@ func (r *RedisRecorder) shouldRecord(obs observation) bool {
 	}
 }
 
+// allowRetry shortens the throttle held by a lost write. A newer reservation,
+// or one that ends sooner anyway, is left alone.
+func (r *RedisRecorder) allowRetry(obs observation) {
+	reservedAt := time.UnixMilli(obs.atMillis)
+	retryFrom := time.UnixMilli(r.nowMillis()).Add(lostWriteRetryInterval - r.cfg.MinInterval)
+	if !retryFrom.Before(reservedAt) {
+		return
+	}
+	key := struct{ namespace, sandboxID string }{namespace: obs.namespace, sandboxID: obs.sandboxID}
+	r.lastSent.CompareAndSwap(key, reservedAt, retryFrom)
+}
+
 // doRecordBatch flushes one batch as a single pipelined round trip.
 func (r *RedisRecorder) doRecordBatch(batch []observation) {
 	ctx, cancel := context.WithTimeout(context.Background(), redisOpTimeout)
@@ -262,6 +279,9 @@ func (r *RedisRecorder) doRecordBatch(batch []observation) {
 	for attempt := 0; ; attempt++ {
 		sha, err := r.loadedScriptSHA(ctx)
 		if err != nil {
+			for _, obs := range batch {
+				r.allowRetry(obs)
+			}
 			r.dropBatch(len(batch), err)
 			return
 		}
@@ -278,10 +298,14 @@ func (r *RedisRecorder) doRecordBatch(batch []observation) {
 		cmds, err := pipe.Exec(ctx)
 		if attempt == 0 && isNoScriptErr(cmds, err) {
 			// Redis lost the script (restart, SCRIPT FLUSH): reload once and
-			// replay the whole batch.
+			// replay only the observations rejected for that reason.
 			r.scriptMu.Lock()
 			r.scriptSHA.Store("")
 			r.scriptMu.Unlock()
+			if missed, answered, answeredCmds := splitNoScript(batch, cmds); len(missed) > 0 {
+				r.reportBatchOutcome(answered, answeredCmds, nil)
+				batch = missed
+			}
 			continue
 		}
 		r.reportBatchOutcome(batch, cmds, err)
@@ -322,15 +346,33 @@ func (r *RedisRecorder) loadedScriptSHA(ctx context.Context) (string, error) {
 }
 
 func isNoScriptErr(cmds []redis.Cmder, err error) bool {
-	if err != nil && strings.Contains(err.Error(), "NOSCRIPT") {
+	if isNoScript(err) {
 		return true
 	}
 	for _, cmd := range cmds {
-		if cmd.Err() != nil && strings.Contains(cmd.Err().Error(), "NOSCRIPT") {
+		if isNoScript(cmd.Err()) {
 			return true
 		}
 	}
 	return false
+}
+
+func isNoScript(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "NOSCRIPT")
+}
+
+// splitNoScript separates the observations Redis rejected for a missing script
+// from those whose outcome is already known.
+func splitNoScript(batch []observation, cmds []redis.Cmder) (missed, answered []observation, answeredCmds []redis.Cmder) {
+	for i, cmd := range cmds {
+		if isNoScript(cmd.Err()) {
+			missed = append(missed, batch[i])
+		} else {
+			answered = append(answered, batch[i])
+			answeredCmds = append(answeredCmds, cmd)
+		}
+	}
+	return missed, answered, answeredCmds
 }
 
 // dropBatch records dropped activity writes; the first drop of a warn window
@@ -349,12 +391,25 @@ func (r *RedisRecorder) dropBatch(dropped int, err error) {
 	r.cfg.Logger.With(fields...).Debugf("activity: redis batch dropped")
 }
 
+// scriptRan reports whether Redis answered cmd. The reply can sit next to an
+// error: when go-redis resends a pipeline after a broken connection and that
+// fails, it also sets the error on commands that were already answered.
+func scriptRan(cmd redis.Cmder) bool {
+	eval, ok := cmd.(*redis.Cmd)
+	if !ok {
+		return false
+	}
+	_, ok = eval.Val().(int64)
+	return ok
+}
+
 func (r *RedisRecorder) reportBatchOutcome(batch []observation, cmds []redis.Cmder, err error) {
 	dropped := 0
 	firstErr := err
 	if len(cmds) == len(batch) {
-		for _, cmd := range cmds {
-			if cmdErr := cmd.Err(); cmdErr != nil {
+		for i, cmd := range cmds {
+			if cmdErr := cmd.Err(); cmdErr != nil && !scriptRan(cmd) {
+				r.allowRetry(batch[i])
 				dropped++
 				if firstErr == nil {
 					firstErr = cmdErr
@@ -363,6 +418,9 @@ func (r *RedisRecorder) reportBatchOutcome(batch []observation, cmds []redis.Cmd
 		}
 	}
 	if dropped == 0 && err != nil {
+		for _, obs := range batch {
+			r.allowRetry(obs)
+		}
 		dropped = len(batch)
 	}
 	if dropped > 0 {
@@ -376,7 +434,7 @@ func (r *RedisRecorder) runCleanupThrottle(_ context.Context) {
 	cutoff := time.UnixMilli(r.nowMillis()).Add(-r.cfg.MinInterval * 2)
 	r.lastSent.Range(func(key, value any) bool {
 		if value.(time.Time).Before(cutoff) {
-			r.lastSent.Delete(key)
+			r.lastSent.CompareAndDelete(key, value)
 		}
 		return true
 	})

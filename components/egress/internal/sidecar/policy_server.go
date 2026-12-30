@@ -70,7 +70,7 @@ type nftApplier interface {
 	RemoveEnforcement(context.Context) error
 }
 
-// startPolicyServer: runtime POST/GET /policy, GET /healthz. nameserverIPs are merged into every nft
+// startPolicyServer: runtime POST/GET /policy, GET /healthz. resolvers are merged into every nft
 // static apply so the pod’s resolv / private DNS still works alongside user egress rules.
 func startPolicyServer(
 	proxy policyUpdater,
@@ -78,14 +78,14 @@ func startPolicyServer(
 	enforcementMode string,
 	addr string,
 	token string,
-	nameserverIPs []netip.Addr,
+	resolvers []netip.AddrPort,
 	policyFile string,
 	alwaysDeny, alwaysAllow []policy.EgressRule,
 	mitmGate *mitmproxy.HealthGate,
 	quarantineOwners ...*revisionQuarantine,
 ) (*http.Server, *policyServer, error) {
 	return startPolicyServerWithLoader(
-		proxy, nft, enforcementMode, addr, token, nameserverIPs, policyFile,
+		proxy, nft, enforcementMode, addr, token, resolvers, policyFile,
 		alwaysDeny, alwaysAllow, policy.NewAlwaysRuleLoader(time.Minute), mitmGate, quarantineOwners...,
 	)
 }
@@ -96,7 +96,7 @@ func startPolicyServerWithLoader(
 	enforcementMode string,
 	addr string,
 	token string,
-	nameserverIPs []netip.Addr,
+	resolvers []netip.AddrPort,
 	policyFile string,
 	alwaysDeny, alwaysAllow []policy.EgressRule,
 	alwaysLoader alwaysRulesLoader,
@@ -131,7 +131,7 @@ func startPolicyServerWithLoader(
 		nft:               nft,
 		token:             token,
 		enforcementMode:   enforcementMode,
-		nameserverIPs:     nameserverIPs,
+		resolvers:         resolvers,
 		policyFile:        strings.TrimSpace(policyFile),
 		maxEgressRules:    maxEgressRules,
 		alwaysLoader:      alwaysLoader,
@@ -244,7 +244,7 @@ type policyServer struct {
 	server            *http.Server
 	token             string
 	enforcementMode   string
-	nameserverIPs     []netip.Addr
+	resolvers         []netip.AddrPort
 	policyFile        string     // optional persistence; experimental owner uses atomicPolicyFile
 	maxEgressRules    int        // 0 = unlimited; cap len(Egress) for POST/PATCH
 	mu                sync.Mutex // serializes /policy updates with effective-policy reads and Vault writes
@@ -268,6 +268,49 @@ type policyServer struct {
 
 	// One-way health projection; reason, base and tickets remain owned under mu.
 	revisionRecoveryRequired atomic.Bool
+
+	// Lock-free snapshot of the confirmed live-revision identity for resolveVaultAccess.
+	resolveAdmission atomic.Pointer[resolveAdmissionSnapshot]
+}
+
+type resolveAdmissionSnapshot struct {
+	confirmed   revision.Identity
+	coordinator *revision.Coordinator
+}
+
+func (s *policyServer) clearResolveAdmission() {
+	s.resolveAdmission.Store(nil)
+}
+
+// publishResolveAdmissionLocked publishes an immutable snapshot of the current
+// confirmed revision identity. The caller must hold m.mu (read or write) when m != nil.
+func (s *policyServer) publishResolveAdmissionLocked(m *mitmTransparent) {
+	if s.revisionRecoveryRequired.Load() || m == nil || s.mitm != m || m.stopping || m.running == nil ||
+		(s.mitmGate != nil && s.mitmGate.MitmPending()) {
+		s.clearResolveAdmission()
+		return
+	}
+	session, ok := m.revisionSession.(interface {
+		Coordinator() (*revision.Coordinator, error)
+	})
+	if !ok {
+		s.clearResolveAdmission()
+		return
+	}
+	coordinator, err := session.Coordinator()
+	if err != nil || coordinator == nil {
+		s.clearResolveAdmission()
+		return
+	}
+	confirmed, err := coordinator.Confirmed()
+	if err != nil || confirmed == nil {
+		s.clearResolveAdmission()
+		return
+	}
+	s.resolveAdmission.Store(&resolveAdmissionSnapshot{
+		confirmed:   *confirmed,
+		coordinator: coordinator,
+	})
 }
 
 type policyStatusResponse struct {
@@ -514,6 +557,13 @@ const revisionMutationTimeout = 10 * time.Second
 func (s *policyServer) setRevisionMitm(m *mitmTransparent) {
 	s.mu.Lock()
 	s.mitm = m
+	if m != nil {
+		m.mu.RLock()
+		s.publishResolveAdmissionLocked(m)
+		m.mu.RUnlock()
+	} else {
+		s.clearResolveAdmission()
+	}
 	s.mu.Unlock()
 }
 
@@ -708,24 +758,16 @@ func (s *policyServer) resolveVaultAccess(r *http.Request) (credentialvault.Reso
 	}
 	var expected *int64
 	if admission != nil {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		m := s.revisionMitmLocked()
+		snap := s.resolveAdmission.Load()
 		valid := false
-		if admission.SubjectKey == "" && m != nil && !s.revisionRecoveryRequired.Load() {
-			m.mu.RLock()
-			if !m.stopping && m.running != nil {
-				if session, ok := m.revisionSession.(interface {
-					Coordinator() (*revision.Coordinator, error)
-				}); ok {
-					coordinator, e := session.Coordinator()
-					if e == nil {
-						confirmed, e := coordinator.Confirmed()
-						valid = e == nil && confirmed != nil && *confirmed == admission.Revision
-					}
-				}
-			}
-			m.mu.RUnlock()
+		if admission.SubjectKey == "" &&
+			!s.revisionRecoveryRequired.Load() &&
+			(s.mitmGate == nil || !s.mitmGate.MitmPending()) &&
+			snap != nil &&
+			snap.confirmed == admission.Revision &&
+			snap.coordinator != nil {
+			admitted, ok := snap.coordinator.AdmittedIdentity()
+			valid = ok && admitted == snap.confirmed
 		}
 		if !valid {
 			return credentialvault.ResolveAccess{}, &credentialvault.ResolveAccessError{Status: http.StatusConflict, Reason: "resolution invalidated"}
@@ -1046,11 +1088,11 @@ func (s *policyServer) commitPolicy(ctx context.Context, w http.ResponseWriter, 
 	if s.nft != nil {
 		nftCtx, nftCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer nftCancel()
-		effective := merged.WithExtraAllowIPs(s.nameserverIPs)
+		effective := merged.WithResolverAllow(s.resolvers)
 		var err error
 		if dropEstablished {
 			oldUser := s.proxy.CurrentPolicy()
-			oldEffective := policy.MergeAlwaysOverlay(oldUser, alwaysDeny, alwaysAllow).WithExtraAllowIPs(s.nameserverIPs)
+			oldEffective := policy.MergeAlwaysOverlay(oldUser, alwaysDeny, alwaysAllow).WithResolverAllow(s.resolvers)
 			var matched int
 			matched, err = s.nft.ApplyStaticComputingEstablishedDrops(nftCtx, oldEffective, effective)
 			dropped = &matched
@@ -1170,7 +1212,7 @@ func (s *policyServer) reloadAlwaysRules() (bool, error) {
 		merged := policy.MergeAlwaysOverlay(current, deny, stagedAllow)
 		nftCtx, nftCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer nftCancel()
-		if err := s.nft.ApplyStatic(nftCtx, merged.WithExtraAllowIPs(s.nameserverIPs)); err != nil {
+		if err := s.nft.ApplyStatic(nftCtx, merged.WithResolverAllow(s.resolvers)); err != nil {
 			log.Warnf("policy API: apply reloaded always rules to nftables failed: %v", err)
 			return err
 		}

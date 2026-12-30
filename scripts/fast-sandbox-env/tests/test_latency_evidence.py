@@ -102,6 +102,46 @@ class LatencyEvidenceTest(unittest.TestCase):
         self.assertEqual(shell_function("dump_latency_evidence"),
                          shell_function("dump_latency_evidence", SANDBOX_SH))
 
+    def test_pause_and_resume_timing_excludes_probes(self):
+        definitions = r'''
+TEMPLATE_ID=template
+GEN_DIR="$WORK"
+clock=0
+now_ms() { printf '%d' "$((clock * 1000000))"; }
+osb_api() {
+    case "$1 $2" in
+        "sandbox create") printf '{"id":"example"}' ;;
+        "sandbox pause") echo pause >> "$CALLS"; clock=$((clock + 20)) ;;
+        "sandbox resume") clock=$((clock + 30)) ;;
+    esac
+}
+wait_for() {
+    case "$3" in
+        sandbox_paused) clock=$((clock + 4)) ;;
+        sandbox_running) clock=$((clock + 5)) ;;
+    esac
+}
+runtime_auth_verify() { clock=$((clock + 100)); }
+execd_ping_ok() { clock=$((clock + 200)); return 1; }
+runtime_token() { echo token; }
+runtime_state_seed() { echo session; }
+runtime_state_verify() { :; }
+prune_artifact_store() { :; }
+kubectl_get() { echo uid; }
+server_api() { :; }
+pause_bundle_revision() { wc -l < "$CALLS"; }
+'''
+        for path in (ENV_SH, ENV_DIR / "verify" / "pause-resume.sh"):
+            with self.subTest(path=path):
+                stage = shell_function("pause_resume_verify", path)
+                proc = self.run_shell("pause_resume_verify", definitions + stage)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("create->Running 5ms", proc.stderr)
+                self.assertIn("pause->Paused (resumable) 24ms", proc.stderr)
+                self.assertIn("resume->Running (checkpoint restored) 35ms", proc.stderr)
+                if path == ENV_SH:
+                    self.assertIn("pause->Paused 24ms, resume->Running 35ms", proc.stdout)
+
     def test_scoped_logs_include_cli_details_and_exclude_other_sandboxes(self):
         proc = self.run_shell('dump_latency_evidence restored "rootfs-only overlaybd cold boot"')
         self.assertEqual(proc.returncode, 0, proc.stderr)

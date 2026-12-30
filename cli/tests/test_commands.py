@@ -67,6 +67,8 @@ from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import (
     _connect_and_stream,
     _delete_pty_session,
+    _LocalDisconnect,
+    _make_stdin_reader,
     _raw_mode,
     _TerminalHeartbeatTimeout,
     stream_pty,
@@ -297,6 +299,78 @@ class TestSandboxCreate:
         assert "OverflowError" not in result.output
         create.assert_not_called()
 
+    @pytest.mark.parametrize("value", ["0s", "59s"])
+    def test_create_rejects_short_timeout(self, runner: CliRunner, value: str) -> None:
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(
+                runner, ["sandbox", "create", "--image", "alpine", "--timeout", value]
+            )
+
+        assert result.exit_code != 0
+        assert "--timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("value", [0, 59, True, "60"])
+    def test_create_rejects_invalid_file_timeout(
+        self, runner: CliRunner, tmp_path: Path, value: object
+    ) -> None:
+        path = tmp_path / "request.json"
+        path.write_text(json.dumps({"image": "alpine", "timeout": value}))
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(path)])
+
+        assert result.exit_code == 1
+        assert str(path) in result.output
+        assert "timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    def test_create_rejects_inherited_short_timeout(
+        self, runner: CliRunner, tmp_path: Path, from_file: bool
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[defaults]\ntimeout = "30s"\n')
+        args = ["--image", "alpine"]
+        if from_file:
+            path = tmp_path / "request.json"
+            path.write_text(json.dumps({"image": "alpine"}))
+            args = ["-f", str(path)]
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = runner.invoke(cli, ["--config", str(cfg), "sandbox", "create", *args])
+
+        assert result.exit_code == 1
+        assert "defaults.timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    @pytest.mark.parametrize(("flag", "seconds"), [("60s", 60), ("none", None)])
+    def test_create_overrides_short_default_timeout(
+        self, runner: CliRunner, tmp_path: Path, from_file: bool, flag: str, seconds: int | None
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[defaults]\ntimeout = "30s"\n')
+        args = ["--image", "alpine", "--timeout", flag]
+        if from_file:
+            path = tmp_path / "request.json"
+            path.write_text(json.dumps({"image": "alpine", "timeout": seconds}))
+            args = ["-f", str(path)]
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            create.return_value.id = "sb-123"
+            result = runner.invoke(
+                cli, ["--config", str(cfg), "sandbox", "create", *args, "--ready-timeout", "5s"]
+            )
+
+        assert result.exit_code == 0, result.output
+        expected = timedelta(seconds=seconds) if seconds is not None else None
+        assert create.call_args.kwargs["timeout"] == expected
+        assert create.call_args.kwargs["ready_timeout"] == timedelta(seconds=5)
+
     def test_create_uses_config_defaults(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
@@ -320,6 +394,25 @@ class TestSandboxCreate:
         result = _invoke(runner, ["sandbox", "create"])
         assert result.exit_code != 0
         assert "Sandbox image is required" in result.output
+
+    @pytest.mark.parametrize("option", ["--template", "--snapshot-id"])
+    @pytest.mark.parametrize("value", ["", " \t"])
+    def test_create_rejects_blank_source_id_with_default_image(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text('[defaults]\nimage = "python:3.12"\n')
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = runner.invoke(
+                cli,
+                ["--config", str(config), "sandbox", "create", option, value, "--timeout", "30m"],
+                catch_exceptions=False,
+            )
+
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
+        assert result.exit_code != 0
+        assert f"{option} must not be blank" in result.output
 
     def test_create_supports_timeout_none(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1040,7 +1133,14 @@ class TestSandboxCreate:
 
     @pytest.mark.parametrize(
         "flags",
-        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+        [
+            ["--image", "python:3.11"],
+            ["--template", ""],
+            ["--snapshot-id", ""],
+            ["--env", "K=V"],
+            ["--inherit-snapshot-resources"],
+            ["--secure-access"],
+        ],
     )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
@@ -1048,10 +1148,13 @@ class TestSandboxCreate:
         request_path = tmp_path / "sandbox-request.json"
         request_path.write_text(json.dumps({"image": "python:3.12"}))
 
-        result = _invoke(
-            runner,
-            ["sandbox", "create", "-f", str(request_path), *flags],
-        )
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = _invoke(
+                runner,
+                ["sandbox", "create", "-f", str(request_path), *flags],
+            )
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
         assert result.exit_code != 0
         assert f"--file cannot be combined with: {flags[0]}" in result.output
 
@@ -3223,6 +3326,7 @@ class _FakePTYWebSocket:
     """Minimal stand-in for a websockets client connection."""
 
     def __init__(self, incoming: list[bytes | str]) -> None:
+        self.transport = MagicMock()
         self._incoming = list(incoming)
         self.sent: list[bytes | str] = []
 
@@ -3423,6 +3527,103 @@ class TestTerminal:
             ("ws://execd.example:44772/pty/sess-1/ws", {"User-Agent": "osb-test"})
         ]
         assert delete.call_args.args[2] == "sess-1"
+
+    @pytest.mark.parametrize("chunks", [[b"~."], [b"\r~."], [b"\n", b"~", b"."]])
+    def test_local_disconnect(self, runner: CliRunner, chunks: list[bytes]) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], stdin_chunks=chunks, websocket=ws
+        )
+        assert result.exit_code == 0
+        if chunks == [b"\r~."]:
+            assert not any(isinstance(frame, bytes) for frame in ws.sent)
+        assert "Disconnected locally. PTY session kept: sess-1" in result.output
+        assert all(b"~" not in data for data in ws.sent if isinstance(data, bytes))
+        ws.transport.abort.assert_called_once()
+        delete.assert_not_called()
+
+    def test_input_overflow_reports_disconnect(self, runner: CliRunner) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner,
+            ["terminal", "sbx-1"],
+            incoming=[],
+            stdin_chunks=[b"x"] * 1025,
+            websocket=ws,
+        )
+        assert result.exit_code == 1
+        assert "Terminal input buffer full." in result.output
+        assert "The PTY session was kept on the sandbox: sess-1" in result.output
+        assert "DELETE http://execd.example:44772/pty/sess-1" in result.output
+        ws.transport.abort.assert_called_once()
+        delete.assert_not_called()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_literal_input(self, runner: CliRunner, split: bool) -> None:
+        data = b"~~.\r~~\n~/\r~x\n\x00\xff~.\r~"
+        chunks = [bytes([b]) for b in data] if split else [data]
+        result, ws, _, _, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"],
+            incoming=['{"type":"exit","exit_code":7}'], stdin_chunks=chunks,
+        )
+        assert result.exit_code == 7
+        sent = b"".join(frame[1:] for frame in ws.sent if isinstance(frame, bytes))
+        assert sent == b"~.\r~\n~/\r~x\n\x00\xff~.\r~"
+
+    @pytest.mark.parametrize("block_resize", [False, True])
+    def test_escape_restores_tty_during_blocked_send(self, block_resize: bool) -> None:
+        pty = pytest.importorskip("pty")
+        termios = pytest.importorskip("termios")
+
+        async def scenario() -> None:
+            master, slave = pty.openpty()
+            cancelled = asyncio.Event()
+
+            async def handle(ws: websockets.ServerConnection) -> None:
+                await ws.wait_closed()
+
+            async def send(ws: websockets.ClientConnection, data: bytes | str) -> None:
+                if isinstance(data, str) and not block_resize:
+                    os.write(master, b"x")
+                    return
+                os.write(master, b"\r~.")
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            try:
+                async with websockets.serve(handle, "127.0.0.1", 0) as server:
+                    port = server.sockets[0].getsockname()[1]
+                    previous = termios.tcgetattr(slave)
+                    with (
+                        patch.object(websockets.ClientConnection, "send", send),
+                        pytest.raises(_LocalDisconnect),
+                        _raw_mode(slave),
+                    ):
+                        assert termios.tcgetattr(slave) != previous
+                        await asyncio.wait_for(
+                            _connect_and_stream(
+                                f"ws://127.0.0.1:{port}",
+                                {},
+                                stdin_read=_make_stdin_reader(slave),
+                                stdout_write=lambda _: None,
+                                get_size=lambda: (80, 24),
+                            ),
+                            timeout=1,
+                        )
+                    assert cancelled.is_set()
+                    restored = termios.tcgetattr(slave)
+                    if sys.platform == "darwin":
+                        restored[3] &= ~termios.PENDIN
+                        previous[3] &= ~termios.PENDIN
+                    assert restored == previous
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        asyncio.run(scenario())
 
     def test_unresponsive_sandbox_times_out_but_keeps_session(
         self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch

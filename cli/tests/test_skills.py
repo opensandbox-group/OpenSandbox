@@ -695,6 +695,7 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`--timeout` or `defaults.timeout` to at least 60 seconds" in content
         assert "`--timeout` (required), `--env`, `--metadata`" in content
         assert "runtime environment overrides for new commands and sessions" in content
         assert "does not restart the template entrypoint" in content
@@ -727,6 +728,8 @@ class TestSkillCliAlignment:
         assert {"-o", "--output"} <= _option_names(session_delete_cmd)
 
     def test_sandbox_lifecycle_skill_matches_sandbox_cli(self) -> None:
+        content = _read_builtin_skill("opensandbox-sandbox-lifecycle.md")
+        assert "`osb sandbox create -o json`" in content
         create_cmd = _command(["sandbox", "create"])
         patch_cmd = _command(["sandbox", "patch-metadata"])
         resume_cmd = _command(["sandbox", "resume"])

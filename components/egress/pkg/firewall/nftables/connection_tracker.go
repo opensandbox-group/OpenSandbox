@@ -109,11 +109,13 @@ func (t *connectionTracker) refreshActiveConnections(ctx context.Context, connec
 	plan := t.refreshCandidates(connections)
 	credits := manager.authorizeDNSRefreshLocked(&plan)
 	if len(plan.addresses) > 0 {
-		script := buildRefreshResolvedIPsScript(tableName, plan.addresses)
-		if _, err := manager.run(ctx, script); err != nil {
-			return err
+		if !manager.skipsKernelDynamicAllowLocked() {
+			script := buildRefreshResolvedIPsScript(tableName, plan.addresses)
+			if _, err := manager.dnsLeaseRunner()(ctx, script); err != nil {
+				return err
+			}
+			telemetry.RecordNftablesUpdate()
 		}
-		telemetry.RecordNftablesUpdate()
 		grace := plan.at.Add(dynSetTimeoutS * time.Second)
 		for _, credit := range credits {
 			lease := credit.domain.addresses[credit.addr]

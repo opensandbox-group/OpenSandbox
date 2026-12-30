@@ -687,3 +687,45 @@ add rule inet opensandbox-fast-sandbox subj_b drop
 	_, ok = MergeBatches(nil)
 	assert.False(t, ok)
 }
+
+func TestCompileSidecarScopedEndpointTimedSetOps(t *testing.T) {
+	script := `
+add element inet opensandbox upstream_proxy_v4 { 10.9.8.7 }
+delete element inet opensandbox upstream_proxy_v4 { 10.9.8.7 }
+add element inet opensandbox upstream_proxy_v4 { 10.9.8.7 timeout 120s }
+add element inet opensandbox upstream_proxy_v6 { fd00::1 }
+delete element inet opensandbox upstream_proxy_v6 { fd00::1 }
+add element inet opensandbox upstream_proxy_v6 { fd00::1 timeout 120s }
+add element inet opensandbox telemetry_v4 { 10.8.7.6 timeout 90s }
+add element inet opensandbox telemetry_v6 { fd00::2 timeout 90s }
+add element inet opensandbox blocked_webhook_v4 { 10.7.6.5 timeout 60s }
+add element inet opensandbox blocked_webhook_v6 { fd00::3 timeout 60s }
+`
+	batch, ok, err := CompileScript(script)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Len(t, batch.Messages, 10)
+	assert.Equal(t, []string{"opensandbox"}, batch.Tables)
+
+	checkTimedElem := func(msg netlink.Message, wantSet string, wantIP []byte, wantTimeoutMs uint64) {
+		t.Helper()
+		assert.Equal(t, netlink.HeaderType((nfnlSubsysNftables<<8)|nftMsgNewSetElem), msg.Header.Type)
+		attrs := decodeAttrs(t, msg.Data[4:])
+		assert.Equal(t, wantSet+"\x00", string(attrs[nftaSetElemListSet]))
+		elems := decodeListElems(t, attrs[nftaSetElemListElements])
+		require.Len(t, elems, 1)
+		elemAttrs := decodeAttrs(t, elems[0])
+		assert.Equal(t, wantIP, decodeAttrs(t, elemAttrs[nftaSetElemKey])[nftaDataValue])
+		assert.Equal(t, wantTimeoutMs, binary.BigEndian.Uint64(elemAttrs[nftaSetElemTimeout]))
+	}
+
+	checkTimedElem(batch.Messages[2], "upstream_proxy_v4", []byte{10, 9, 8, 7}, 120_000)
+	v6Proxy := netip.MustParseAddr("fd00::1").As16()
+	checkTimedElem(batch.Messages[5], "upstream_proxy_v6", v6Proxy[:], 120_000)
+	checkTimedElem(batch.Messages[6], "telemetry_v4", []byte{10, 8, 7, 6}, 90_000)
+	v6Tel := netip.MustParseAddr("fd00::2").As16()
+	checkTimedElem(batch.Messages[7], "telemetry_v6", v6Tel[:], 90_000)
+	checkTimedElem(batch.Messages[8], "blocked_webhook_v4", []byte{10, 7, 6, 5}, 60_000)
+	v6Hook := netip.MustParseAddr("fd00::3").As16()
+	checkTimedElem(batch.Messages[9], "blocked_webhook_v6", v6Hook[:], 60_000)
+}

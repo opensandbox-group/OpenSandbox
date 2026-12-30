@@ -884,3 +884,28 @@ def test_sync_same_origin_redirect_preserves_execd_access_token() -> None:
         ("sandbox.local", "endpoint-secret"),
         ("sandbox.local", "endpoint-secret"),
     ]
+
+
+def test_write_redirect_respects_caller_policy() -> None:
+    def redirect(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        return httpx.Response(303, headers={"Location": "/final"})
+
+    def reject(response: httpx.Response) -> None:
+        raise ValueError("caller policy")
+
+    for follow in (False, True):
+        config = ConnectionConfigSync(
+            transport=httpx.MockTransport(redirect),
+            follow_redirects=follow,
+            event_hooks={"response": [reject]} if follow else {},
+        )
+        adapter = SandboxesAdapterSync(config)
+        try:
+            if follow:
+                with pytest.raises(ValueError, match="caller policy"):
+                    adapter._httpx_client.post("/start")
+            else:
+                assert adapter._httpx_client.post("/start").status_code == 303
+        finally:
+            adapter.close()
