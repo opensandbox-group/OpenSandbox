@@ -47,6 +47,7 @@ def test_repository_closes_connection_on_wal_setup_failure(
 
     def connect(*args, **kwargs):
         # Keep a reference so eventual GC cannot hide a missing explicit close.
+        # Fail immediately on an exclusive lock to keep this case deterministic.
         conn = real_connect(*args, **kwargs, timeout=0)
         connections.append(conn)
         return conn
