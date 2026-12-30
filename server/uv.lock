@@ -830,7 +830,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.137.0" },
     { name = "grpcio", specifier = ">=1.83.0" },
     { name = "httpx", extras = ["socks"] },
-    { name = "kubernetes" },
+    { name = "kubernetes", specifier = "<36" },
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },

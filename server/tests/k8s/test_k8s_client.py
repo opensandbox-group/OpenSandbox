@@ -728,7 +728,7 @@ class TestK8sClient:
         body = {"metadata": {"ownerReferences": [{"name": "x"}]}}
         try:
             with patch.object(
-                api_client, "call_api", return_value="patched"
+                api_client, "call_api", autospec=True, return_value="patched"
             ) as mock_call_api:
                 result = c.patch_pvc("ns", "pvc-a", body)
 

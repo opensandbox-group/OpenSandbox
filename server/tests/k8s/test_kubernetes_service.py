@@ -4510,7 +4510,7 @@ class TestMetadataPodLabelSync:
         k8s_service.k8s_client = client
         with (
             patch.object(client._core_v1_api, "list_namespaced_pod", return_value=SimpleNamespace(items=[pod])),
-            patch.object(api_client, "call_api") as pod_request,
+            patch.object(api_client, "call_api", autospec=True) as pod_request,
         ):
             yield k8s_service, client._custom_objects_api, pod_request, workload
         api_client.close()
