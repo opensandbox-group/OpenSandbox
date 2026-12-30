@@ -30,9 +30,9 @@ const (
 	// sandboxNameIndex indexes sandbox resources by metadata.name.
 	sandboxNameIndex = "sandbox-name"
 
-	// AnnotationAccessToken marks a sandbox that requires signed ingress routes when non-empty.
+	// AnnotationAccessToken marks a legacy sandbox that carries a plaintext static token.
 	AnnotationAccessToken = "opensandbox.io/secure-access-token"
-	// AnnotationSecureAccess stores stateless secure-access metadata ("v1:<key_id>") on Fast Sandbox CRs.
+	// AnnotationSecureAccess stores stateless secure-access metadata ("v1:<key_id>") on sandbox CRs.
 	AnnotationSecureAccess = "opensandbox.io/secure-access"
 )
 

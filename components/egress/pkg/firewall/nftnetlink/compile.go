@@ -203,9 +203,15 @@ func knownSetMeta(table, name string) (setMeta, bool) {
 	switch table {
 	case constants.NftTableSidecar:
 		switch name {
-		case constants.NftSetDynamicAllowV4:
+		case constants.NftSetDynamicAllowV4,
+			constants.NftSetUpstreamProxyV4,
+			constants.NftSetTelemetryV4,
+			constants.NftSetBlockedWebhookV4:
 			return setMeta{hasTimeout: true}, true
-		case constants.NftSetDynamicAllowV6:
+		case constants.NftSetDynamicAllowV6,
+			constants.NftSetUpstreamProxyV6,
+			constants.NftSetTelemetryV6,
+			constants.NftSetBlockedWebhookV6:
 			return setMeta{isV6: true, hasTimeout: true}, true
 		}
 	case "opensandbox-fast-sandbox":

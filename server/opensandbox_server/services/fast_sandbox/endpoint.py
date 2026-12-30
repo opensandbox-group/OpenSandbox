@@ -34,6 +34,12 @@ from opensandbox_server.services.constants import (
     OPEN_SANDBOX_INGRESS_HEADER,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.endpoint_auth import (
+    FSB_STATIC_TOKEN_TAG as _FSB_STATIC_TOKEN_TAG,
+    derive_static_secure_access_token as _derive_static_secure_access_token,
+    format_secure_access_annotation as format_secure_access_annotation,
+    parse_secure_access_annotation as parse_secure_access_annotation,
+)
 from opensandbox_server.services.signing import (
     MAX_UINT64,
     build_canonical_bytes,
@@ -41,28 +47,7 @@ from opensandbox_server.services.signing import (
     encode_expires_b36,
 )
 
-_FSB_STATIC_TOKEN_TAG = "opensandbox-fsb-secure-v1"
-_FSB_STATIC_TOKEN_BYTES = 24
 _FSB_WILDCARD_ID_RE = re.compile(r"fsb-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?")
-_FSB_SECURE_ACCESS_KEY_ID_RE = re.compile(r"^[0-9a-z]$")
-
-
-def format_secure_access_annotation(key_id: str) -> str:
-    """Format the opensandbox.io/secure-access annotation value ('v1:<key_id>')."""
-    if not _FSB_SECURE_ACCESS_KEY_ID_RE.fullmatch(key_id):
-        raise ValueError(f"Invalid secure_access key_id {key_id!r}.")
-    return f"v1:{key_id}"
-
-
-def parse_secure_access_annotation(raw: str) -> str:
-    """Parse 'v1:<key_id>' from opensandbox.io/secure-access, returning key_id."""
-    trimmed = raw.strip()
-    if not trimmed.startswith("v1:"):
-        raise ValueError(f"Invalid secure-access annotation format: {raw!r}")
-    key_id = trimmed[3:]
-    if not _FSB_SECURE_ACCESS_KEY_ID_RE.fullmatch(key_id):
-        raise ValueError(f"Invalid secure-access key_id in annotation: {raw!r}")
-    return key_id
 
 
 def derive_static_secure_access_token(
@@ -73,14 +58,14 @@ def derive_static_secure_access_token(
     sandbox_uid: str,
 ) -> str:
     """Deterministically derive the static OpenSandbox-Secure-Access token for a Fast Sandbox."""
-    if not key_id or not namespace or not sandbox_id or not sandbox_uid:
-        raise ValueError("Incomplete sandbox identity or key_id for secure access token derivation.")
-    secret = signing.get_secret_bytes(key_id)
-    if secret is None:
-        raise ValueError(f"Unknown secure_access key_id {key_id!r}.")
-    canonical = f"{_FSB_STATIC_TOKEN_TAG}\n{namespace}\n{sandbox_id}\n{sandbox_uid}\n".encode("utf-8")
-    mac = hmac.new(secret, canonical, hashlib.sha256).digest()[:_FSB_STATIC_TOKEN_BYTES]
-    return base64.urlsafe_b64encode(mac).rstrip(b"=").decode("ascii")
+    return _derive_static_secure_access_token(
+        signing,
+        key_id,
+        namespace,
+        sandbox_id,
+        sandbox_uid,
+        tag=_FSB_STATIC_TOKEN_TAG,
+    )
 
 
 def _validate_expires(expires: int, now_unix: int | None = None) -> str:

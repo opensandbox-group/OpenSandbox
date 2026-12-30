@@ -56,6 +56,22 @@ spec:
             #   value: "your-bucket"
             # - name: BFF_NODEAGENT_OSS_KEY_PREFIX
             #   value: "logs"
+            # Optional sandbox lifecycle history (shared PostgreSQL with Server [store])
+            # - name: BFF_HISTORY_ENABLED
+            #   value: "true"
+            # - name: BFF_HISTORY_DATABASE_URL
+            #   value: "postgresql://opensandbox:pass@postgres:5432/opensandbox?sslmode=disable"
+            # - name: BFF_HISTORY_RECONCILE_ON_READ
+            #   value: "false"
+            # - name: BFF_HISTORY_RECONCILE_INTERVAL_SECONDS
+            #   value: "600"
+            # Resource recommendations (requires Prometheus reachable from BFF)
+            # - name: BFF_RESOURCE_RECOMMENDATION_ENABLED
+            #   value: "true"
+            # - name: BFF_PROMETHEUS_URL
+            #   value: "http://prometheus.monitoring.svc.cluster.local:9090"
+            # - name: BFF_PROMETHEUS_ALLOW_INTERNAL
+            #   value: "true"
           envFrom:
             - secretRef:
                 name: opensandbox-console-bff

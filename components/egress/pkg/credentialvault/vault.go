@@ -1470,7 +1470,7 @@ func compiledIgnoreHosts(path string) []*regexp.Regexp {
 	}
 	patterns, err := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
 	if err != nil {
-		log.Warnf("credential vault: cannot decode mitmproxy config %s as YAML (%v); reading ignore_hosts line by line instead", path, err)
+		log.Warnf("credential vault: cannot decode mitmproxy config %s as YAML (%v); decoding ignore_hosts blocks separately instead", path, err)
 	}
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, part := range patterns {
@@ -1525,9 +1525,9 @@ var yamlVersionDirective = regexp.MustCompile(`(?m)^%YAML[ \t]+1\.[0-9]+[ \t]*$`
 // parseMitmproxyIgnoreHosts reads ignore_hosts with a YAML decoder, as
 // mitmproxy does, so quoting, escapes and trailing comments match what
 // mitmproxy itself sees. If the document cannot be decoded (for example a
-// duplicate key, which yaml.v3 rejects), it returns the decode error together
-// with the entries found by a line scan, so the ignore_hosts check does not
-// silently turn off.
+// duplicate key, which yaml.v3 rejects), it falls back to decoding the
+// individual ignore_hosts values with YAML and returns the decode error
+// alongside them, so the ignore_hosts check does not silently turn off.
 func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 	var options struct {
 		IgnoreHosts any `yaml:"ignore_hosts"`
@@ -1536,9 +1536,13 @@ func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 	if err := yaml.Unmarshal([]byte(doc), &options); err != nil {
 		return scanMitmproxyIgnoreHosts(config), err
 	}
-	switch hosts := options.IgnoreHosts.(type) {
+	return ignoreHostsFromYAML(options.IgnoreHosts), nil
+}
+
+func ignoreHostsFromYAML(value any) []string {
+	switch hosts := value.(type) {
 	case string:
-		return []string{hosts}, nil
+		return []string{hosts}
 	case []any:
 		var out []string
 		for _, item := range hosts {
@@ -1551,81 +1555,113 @@ func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
 				out = append(out, s)
 			}
 		}
-		return out, nil
+		return out
+	default:
+		return nil
 	}
-	return nil, nil
 }
 
-// scanMitmproxyIgnoreHosts is the line-based fallback for configs the YAML
-// decoder rejects. It collects entries from every ignore_hosts key, so a
-// duplicated key errs towards rejecting more bindings, not fewer.
+// scanMitmproxyIgnoreHosts decodes every ignore_hosts block separately when
+// the full document cannot be decoded. Collecting the complete YAML block
+// keeps anchors, tags, block scalars, bare sequence dashes and multi-line flow
+// sequences intact instead of line-splitting them. Any block that cannot be
+// decoded or does not contain a string or a list of strings fails closed with
+// a catch-all pattern, so the ignore_hosts check does not silently turn off.
 func scanMitmproxyIgnoreHosts(config string) []string {
-	lines := strings.Split(config, "\n")
+	lines := strings.Split(strings.ReplaceAll(config, "\r\n", "\n"), "\n")
 	var out []string
-	for i, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		key, value, ok := strings.Cut(trimmed, ":")
+		key, _, ok := strings.Cut(trimmed, ":")
 		if !ok || strings.TrimSpace(key) != "ignore_hosts" {
 			continue
 		}
-		value = strings.TrimSpace(value)
-		if value != "" {
-			out = append(out, scanMitmproxyInlineList(value)...)
-			continue
-		}
-		for _, itemLine := range lines[i+1:] {
-			itemTrimmed := strings.TrimSpace(itemLine)
-			if itemTrimmed == "" || strings.HasPrefix(itemTrimmed, "#") {
+		keyIndent := yamlLineIndent(line)
+		block := []string{line}
+		end := i + 1
+		for ; end < len(lines); end++ {
+			next := lines[end]
+			nextTrimmed := strings.TrimSpace(next)
+			if nextTrimmed == "" || strings.HasPrefix(nextTrimmed, "#") {
+				block = append(block, next)
 				continue
 			}
-			if !strings.HasPrefix(itemLine, " ") && !strings.HasPrefix(itemLine, "\t") {
+			nextIndent := yamlLineIndent(next)
+			if nextIndent < keyIndent {
 				break
 			}
-			if !strings.HasPrefix(itemTrimmed, "-") {
-				continue
+			if nextIndent == keyIndent && !isYAMLBlockSequenceItem(nextTrimmed) {
+				break
 			}
-			item := strings.TrimSpace(strings.TrimPrefix(itemTrimmed, "-"))
-			if item != "" {
-				out = append(out, trimYAMLScalar(item))
-			}
+			block = append(block, next)
 		}
+		hosts, ok := decodeIgnoreHostsBlock(block, keyIndent)
+		if !ok {
+			return []string{".*"}
+		}
+		out = append(out, hosts...)
+		i = end - 1
 	}
 	return out
 }
 
-func scanMitmproxyInlineList(value string) []string {
-	value = strings.TrimSpace(value)
-	if value == "" || value == "[]" {
-		return nil
+func yamlLineIndent(line string) int {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
 	}
-	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
-		return []string{trimYAMLScalar(value)}
-	}
-	value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
-	if value == "" {
-		return nil
-	}
-	var out []string
-	for _, part := range strings.Split(value, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, trimYAMLScalar(part))
-		}
-	}
-	return out
+	return i
 }
 
-func trimYAMLScalar(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) >= 2 {
-		if (value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"') {
-			return value[1 : len(value)-1]
+func dedentYAMLBlock(lines []string, indent int) string {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		remove := 0
+		for remove < indent && remove < len(line) && (line[remove] == ' ' || line[remove] == '\t') {
+			remove++
 		}
+		out[i] = line[remove:]
 	}
-	return value
+	return strings.Join(out, "\n")
+}
+
+func decodeIgnoreHostsBlock(lines []string, indent int) ([]string, bool) {
+	var parsed struct {
+		IgnoreHosts any `yaml:"ignore_hosts"`
+	}
+	if err := yaml.Unmarshal([]byte(dedentYAMLBlock(lines, indent)), &parsed); err != nil {
+		return nil, false
+	}
+	return strictIgnoreHostsFromYAML(parsed.IgnoreHosts)
+}
+
+func strictIgnoreHostsFromYAML(value any) ([]string, bool) {
+	switch hosts := value.(type) {
+	case string:
+		return []string{hosts}, true
+	case []any:
+		out := make([]string, 0, len(hosts))
+		for _, item := range hosts {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func isYAMLBlockSequenceItem(trimmed string) bool {
+	return trimmed == "-" || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")
 }
 
 func validateBindingAmbiguity(bindings map[string]Binding) error {

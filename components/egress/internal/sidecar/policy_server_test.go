@@ -1082,10 +1082,10 @@ func TestRevisionRecoveryAlwaysCallback(t *testing.T) {
 				s.credentialVault = policyCandidateStore(t, policyCandidateInputs(t))
 				loader.candidateDeny = []policy.EgressRule{mustRule(t, policy.ActionDeny, "api.example.com")}
 				if kind == "nameserver-binding" {
-					s.nameserverIPs = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+					s.resolvers = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}
 				}
 			case "success-nft":
-				s.nameserverIPs = []netip.Addr{netip.MustParseAddr("192.0.2.53")}
+				s.resolvers = []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}
 			case "nft-failure":
 				nft.err = errors.New("private-nft-detail")
 			case "success-no-nft":
@@ -1123,11 +1123,14 @@ func TestRevisionRecoveryAlwaysCallback(t *testing.T) {
 				require.Equal(t, effectiveAllow, allow)
 				if s.nft != nil {
 					require.Equal(t, effectiveAllow, nft.applied.Egress[:len(effectiveAllow)])
+					resolverAllow := policy.PortScopedRule{Action: policy.ActionAllow, Target: "192.0.2.53", Ports: []int{53}, UDP: true}
+					_, nftAllow := nft.applied.PortScopedRules()
+					require.Contains(t, nftAllow, resolverAllow)
 					nftAllowV4, _, _, _ := nft.applied.StaticIPSets()
-					require.Contains(t, nftAllowV4, "192.0.2.53")
+					require.NotContains(t, nftAllowV4, "192.0.2.53", "a resolver is allowed on its DNS port only")
 					basePolicy := policy.MergeAlwaysOverlay(inputs.user, inputs.alwaysDeny, effectiveAllow)
-					baseAllowV4, _, _, _ := basePolicy.StaticIPSets()
-					require.NotContains(t, baseAllowV4, "192.0.2.53", "nameserver allowances belong only to nft derivation")
+					_, baseAllow := basePolicy.PortScopedRules()
+					require.NotContains(t, baseAllow, resolverAllow, "nameserver allowances belong only to nft derivation")
 				}
 				require.Equal(t, int64(1), s.revisionRecovery.current.epoch)
 				require.False(t, s.mitmGate.MitmPending())

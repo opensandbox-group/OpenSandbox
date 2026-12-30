@@ -27,6 +27,8 @@ from typing import Protocol, TypedDict, TypeVar
 
 import httpx
 
+from opensandbox.exceptions import SandboxApiException
+
 SyncEventHook = Callable[..., None]
 AsyncEventHook = Callable[..., Awaitable[None]]
 SyncEventHooks = Mapping[str, Sequence[SyncEventHook]]
@@ -99,6 +101,30 @@ def _copy_event_hooks(
     return {event: list(hooks) for event, hooks in event_hooks.items()}
 
 
+_WRITE_REDIRECT = "opensandbox.write_redirect"
+
+
+def _record_write_redirect(response: httpx.Response) -> None:
+    # This relies on httpx running response hooks before _build_redirect_request
+    # and propagating request.extensions to the next hop. Check the actual method
+    # there, after caller hooks and only if httpx really follows the redirect.
+    if response.has_redirect_location and response.request.method not in ("GET", "HEAD"):
+        response.request.extensions[_WRITE_REDIRECT] = (
+            response.status_code,
+            response.request.method,
+        )
+
+
+def _reject_write_downgrade(request: httpx.Request) -> None:
+    redirect = request.extensions.pop(_WRITE_REDIRECT, None)
+    if redirect and request.method == "GET":
+        status, method = redirect
+        raise SandboxApiException(
+            f"Refusing {status} redirect that would change {method} to GET.",
+            status_code=status,
+        )
+
+
 def build_redirect_event_hooks(
     base_url: str,
     event_hooks: SyncEventHooks | None = None,
@@ -112,12 +138,14 @@ def build_redirect_event_hooks(
     base_origin = _origin(httpx.URL(base_url))
 
     def strip_protected_headers(request: httpx.Request) -> None:
+        _reject_write_downgrade(request)
         _strip_protected_headers_for_cross_origin_request(
             request, base_origin=base_origin
         )
 
     hooks = _copy_event_hooks(event_hooks)
     hooks.setdefault("request", []).append(strip_protected_headers)
+    hooks.setdefault("response", []).append(_record_write_redirect)
     return hooks
 
 
@@ -134,12 +162,17 @@ def build_async_redirect_event_hooks(
     base_origin = _origin(httpx.URL(base_url))
 
     async def strip_protected_headers(request: httpx.Request) -> None:
+        _reject_write_downgrade(request)
         _strip_protected_headers_for_cross_origin_request(
             request, base_origin=base_origin
         )
 
+    async def record_write_redirect(response: httpx.Response) -> None:
+        _record_write_redirect(response)
+
     hooks = _copy_event_hooks(event_hooks)
     hooks.setdefault("request", []).append(strip_protected_headers)
+    hooks.setdefault("response", []).append(record_write_redirect)
     return hooks
 
 

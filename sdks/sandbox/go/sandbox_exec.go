@@ -42,6 +42,9 @@ func (s *Sandbox) RunCommandWithOpts(ctx context.Context, req RunCommandRequest,
 	}
 
 	exec := &Execution{}
+	if !req.Background {
+		exec.commandOutput = commandOutputCommand
+	}
 	err := s.execd.RunCommand(ctx, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
@@ -114,7 +117,7 @@ func (s *Sandbox) RunInSession(ctx context.Context, sessionID string, req RunInS
 	if s.execd == nil {
 		return nil, fmt.Errorf("opensandbox: execd client not initialized")
 	}
-	exec := &Execution{}
+	exec := &Execution{commandOutput: commandOutputSession}
 	err := s.execd.RunInSession(ctx, sessionID, req, func(event StreamEvent) error {
 		return processStreamEvent(exec, event, handlers)
 	})
@@ -130,6 +133,15 @@ func (s *Sandbox) DeleteSession(ctx context.Context, sessionID string) error {
 		return fmt.Errorf("opensandbox: execd client not initialized")
 	}
 	return s.execd.DeleteSession(ctx, sessionID)
+}
+
+// GetLifecycleStatus returns the startup state and hook results without waiting
+// for startup to finish. [Sandbox.Ping] can succeed while preStart is running.
+func (s *Sandbox) GetLifecycleStatus(ctx context.Context) (*LifecycleStatus, error) {
+	if s.execd == nil {
+		return nil, fmt.Errorf("opensandbox: execd client not initialized")
+	}
+	return s.execd.GetLifecycleStatus(ctx)
 }
 
 // GetMetrics returns current system resource metrics from the sandbox.
