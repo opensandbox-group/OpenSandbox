@@ -126,6 +126,7 @@ func TestServerSpanMarksServerErrorsOnly(t *testing.T) {
 		ended := recorder.Ended()
 		require.Len(t, ended, 1)
 		require.Equal(t, "GET", ended[0].Name(), "an unmatched route must not put the raw path in the name")
+		require.NotContains(t, spanAttributes(ended[0]), attribute.Key("http.route"))
 		require.Equal(t, code, ended[0].Status().Code, "status %d", status)
 	}
 }

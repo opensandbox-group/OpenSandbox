@@ -26,10 +26,6 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/propagation"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/web/controller"
@@ -39,15 +35,8 @@ func TestRunCommandIsTracedWithoutItsContent(t *testing.T) {
 	previousTimeout := flag.ApiGracefulShutdownTimeout
 	flag.ApiGracefulShutdownTimeout = 0
 	controller.InitCodeRunner()
-	recorder := tracetest.NewSpanRecorder()
-	provider, propagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
-	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
-	otel.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() {
-		flag.ApiGracefulShutdownTimeout = previousTimeout
-		otel.SetTracerProvider(provider)
-		otel.SetTextMapPropagator(propagator)
-	})
+	t.Cleanup(func() { flag.ApiGracefulShutdownTimeout = previousTimeout })
+	recorder := recordSpans(t)
 
 	srv := httptest.NewServer(NewRouter(""))
 	t.Cleanup(srv.Close)

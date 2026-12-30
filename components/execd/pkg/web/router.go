@@ -74,11 +74,12 @@ func recoveryMiddleware() gin.HandlerFunc {
 func NewRouter(accessToken string) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(recoveryMiddleware())
+	// Tracing wraps recovery so that a span carries the status of a recovered panic.
+	r.Use(otelTracingMiddleware(), recoveryMiddleware())
 	// The runtime-init gate runs before auth: pre-init business APIs answer
 	// a uniform 503 regardless of credentials, and the access-token check
 	// only sees requests that passed the gate.
-	r.Use(logMiddleware(), otelTracingMiddleware(), otelHTTPMetricsMiddleware(), runtimeInitGate(), accessTokenMiddleware(accessToken), ProxyMiddleware())
+	r.Use(logMiddleware(), otelHTTPMetricsMiddleware(), runtimeInitGate(), accessTokenMiddleware(accessToken), ProxyMiddleware())
 
 	r.GET("/ping", controller.PingHandler)
 	r.POST(internalInitPath, withInit(func(c *controller.InitController) { c.Init() }))

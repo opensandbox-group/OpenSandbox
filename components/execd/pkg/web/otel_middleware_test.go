@@ -23,7 +23,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -32,9 +31,8 @@ import (
 
 const sampledTraceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
 
-// traceRequest sends one request through the tracing middleware and returns
-// the spans it ended and the span context the handler saw.
-func traceRequest(t *testing.T, path, traceparent string, status int) ([]sdktrace.ReadOnlySpan, trace.SpanContext) {
+// recordSpans enables tracing for the test and keeps the ended spans in memory.
+func recordSpans(t *testing.T) *tracetest.SpanRecorder {
 	t.Helper()
 	recorder := tracetest.NewSpanRecorder()
 	provider, propagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
@@ -44,6 +42,14 @@ func traceRequest(t *testing.T, path, traceparent string, status int) ([]sdktrac
 		otel.SetTracerProvider(provider)
 		otel.SetTextMapPropagator(propagator)
 	})
+	return recorder
+}
+
+// traceRequest sends one request through the tracing middleware and returns
+// the spans it ended and the span context the handler saw.
+func traceRequest(t *testing.T, path, traceparent string, status int) ([]sdktrace.ReadOnlySpan, trace.SpanContext) {
+	t.Helper()
+	recorder := recordSpans(t)
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -92,23 +98,34 @@ func TestTracingMiddlewareTracesPingOnlyForACaller(t *testing.T) {
 	require.Equal(t, "GET /ping", spans[0].Name())
 }
 
-func TestTracingMiddlewareReportsARecoveredPanic(t *testing.T) {
-	recorder := tracetest.NewSpanRecorder()
-	provider := otel.GetTracerProvider()
-	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
-	t.Cleanup(func() { otel.SetTracerProvider(provider) })
+func TestRouterTracesTheStatusSentWhenAHandlerPanics(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler gin.HandlerFunc
+		status  int
+	}{
+		{"before the response", func(*gin.Context) { panic("boom") }, http.StatusInternalServerError},
+		{"after the headers were sent", func(ctx *gin.Context) {
+			ctx.String(http.StatusOK, "partial")
+			panic(http.ErrAbortHandler)
+		}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := recordSpans(t)
+			router := NewRouter("")
+			router.GET("/panic", tc.handler)
 
-	gin.SetMode(gin.TestMode)
-	router := gin.New()
-	router.Use(recoveryMiddleware(), otelTracingMiddleware())
-	router.GET("/boom", func(*gin.Context) { panic("boom") })
+			response := httptest.NewRecorder()
+			func() {
+				// ErrAbortHandler is passed on to the server.
+				defer func() { _ = recover() }()
+				router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/panic", nil))
+			}()
 
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/boom", nil))
-
-	require.Equal(t, http.StatusInternalServerError, response.Code)
-	spans := recorder.Ended()
-	require.Len(t, spans, 1)
-	require.Equal(t, codes.Error, spans[0].Status().Code)
-	require.Contains(t, spans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusInternalServerError))
+			require.Equal(t, tc.status, response.Code)
+			spans := recorder.Ended()
+			require.Len(t, spans, 1)
+			require.Contains(t, spans[0].Attributes(), attribute.Int("http.response.status_code", tc.status))
+		})
+	}
 }

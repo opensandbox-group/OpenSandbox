@@ -38,14 +38,12 @@ func tracer() trace.Tracer {
 // requested path, and is empty for an unmatched request.
 func StartServerSpan(parent context.Context, method, route string) (context.Context, trace.Span) {
 	name := method
+	attrs := append([]attribute.KeyValue{}, sharedAttrs()...)
+	attrs = append(attrs, attribute.String("http.request.method", method))
 	if route != "" {
 		name += " " + route
+		attrs = append(attrs, attribute.String("http.route", route))
 	}
-	attrs := append([]attribute.KeyValue{}, sharedAttrs()...)
-	attrs = append(attrs,
-		attribute.String("http.request.method", method),
-		attribute.String("http.route", route),
-	)
 	return tracer().Start(parent, name, //nolint:spancheck // EndServerSpan ends it
 		trace.WithSpanKind(trace.SpanKindServer),
 		trace.WithAttributes(attrs...),

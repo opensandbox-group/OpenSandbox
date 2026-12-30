@@ -16,7 +16,6 @@ package web
 
 import (
 	"context"
-	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -41,11 +40,8 @@ func otelTracingMiddleware() gin.HandlerFunc {
 
 		spanCtx, span := telemetry.StartServerSpan(parent, ctx.Request.Method, ctx.FullPath())
 		ctx.Request = ctx.Request.WithContext(spanCtx)
-		// A panic unwinds through here before recoveryMiddleware answers 500.
-		status := http.StatusInternalServerError
-		defer func() { telemetry.EndServerSpan(span, status) }()
+		defer func() { telemetry.EndServerSpan(span, ctx.Writer.Status()) }()
 		ctx.Next()
-		status = ctx.Writer.Status()
 	}
 }
 

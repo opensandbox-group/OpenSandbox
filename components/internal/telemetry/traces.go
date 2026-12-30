@@ -62,7 +62,7 @@ func TracesDisabled() bool {
 // is set. A component that exports metrics by default uses it to keep traces
 // an explicit choice.
 func OTLPTracesEndpointEnvSet() bool {
-	return firstEndpoint(os.Getenv(envOTLPTracesEndpoint), "") != ""
+	return strings.TrimSpace(os.Getenv(envOTLPTracesEndpoint)) != ""
 }
 
 func otlpTracesEndpointFromEnv() string {

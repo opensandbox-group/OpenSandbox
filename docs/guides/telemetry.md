@@ -101,7 +101,7 @@ In Go, use `GetMetricsWithPressure` for snapshots or decode `WatchMetrics` event
 
 ### Traces
 
-`execd` exports traces only when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set in its environment. `OTEL_EXPORTER_OTLP_ENDPOINT` and the node-IP fallback still export metrics only, so existing sandboxes do not start sending traces after an upgrade. `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, and `OTEL_TRACES_EXPORTER=none` work as they do for the other Go components.
+`execd` exports traces only when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set in its environment. `OTEL_EXPORTER_OTLP_ENDPOINT` and the node-IP fallback still export metrics only, so existing sandboxes do not start sending traces after an upgrade. `execd` shares the environment of the sandbox container, so a traces endpoint set there for your own application enables `execd` traces too. `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, and `OTEL_TRACES_EXPORTER=none` work as they do for the other Go components.
 
 | Span | Kind | Attributes | Description |
 |---|---|---|---|
