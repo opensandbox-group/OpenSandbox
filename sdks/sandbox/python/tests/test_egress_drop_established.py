@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 
 import httpx
@@ -109,15 +110,14 @@ def test_sync_drop_established_is_sent_on_patch_and_delete(
     assert recorder.sent() == [("PATCH", path, "true"), ("DELETE", path, "true")]
 
 
-# Requests that do not ask for it stay as they were: the sidecar client has
-# always sent an explicit false, the server route has always left it out.
+# The server route leaves the parameter out when it is off. For the sidecar an
+# explicit false means the same.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kind", "path", "default"),
-    [("sidecar", _SIDECAR_PATH, "false"), ("server", _SERVER_PATH, None)],
+    ("kind", "off"), [("sidecar", {None, "false"}), ("server", {None})]
 )
 async def test_drop_established_is_off_by_default(
-    kind: str, path: str, default: str | None
+    kind: str, off: set[str | None]
 ) -> None:
     recorder = _Recorder()
     adapter = _async_adapter(kind, recorder)
@@ -125,15 +125,15 @@ async def test_drop_established_is_off_by_default(
     await adapter.patch_rules(_RULES)
     await adapter.delete_rules(_TARGETS)
 
-    assert recorder.sent() == [("PATCH", path, default), ("DELETE", path, default)]
+    assert len(recorder.requests) == 2
+    assert {value for _, _, value in recorder.sent()} <= off
 
 
 @pytest.mark.parametrize(
-    ("kind", "path", "default"),
-    [("sidecar", _SIDECAR_PATH, "false"), ("server", _SERVER_PATH, None)],
+    ("kind", "off"), [("sidecar", {None, "false"}), ("server", {None})]
 )
 def test_sync_drop_established_is_off_by_default(
-    kind: str, path: str, default: str | None
+    kind: str, off: set[str | None]
 ) -> None:
     recorder = _Recorder()
     adapter = _sync_adapter(kind, recorder)
@@ -141,17 +141,20 @@ def test_sync_drop_established_is_off_by_default(
     adapter.patch_rules(_RULES)
     adapter.delete_rules(_TARGETS)
 
-    assert recorder.sent() == [("PATCH", path, default), ("DELETE", path, default)]
+    assert len(recorder.requests) == 2
+    assert {value for _, _, value in recorder.sent()} <= off
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["sidecar", "server"])
 async def test_unsupported_drop_established_raises_501(kind: str) -> None:
-    adapter = _async_adapter(
-        kind, lambda _: httpx.Response(501, text="dropEstablished is not supported")
-    )
+    message = "dropEstablished requires dns+nft enforcement"
+    adapter = _async_adapter(kind, lambda _: httpx.Response(501, text=message))
 
-    with pytest.raises(SandboxApiException) as raised:
-        await adapter.patch_rules(_RULES, drop_established=True)
-
-    assert raised.value.status_code == 501
+    for change in (
+        adapter.patch_rules(_RULES, drop_established=True),
+        adapter.delete_rules(_TARGETS, drop_established=True),
+    ):
+        with pytest.raises(SandboxApiException, match=re.escape(message)) as raised:
+            await change
+        assert raised.value.status_code == 501

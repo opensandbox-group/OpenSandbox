@@ -698,7 +698,7 @@ By default, connections that are already open are not closed when a change forbi
 await sandbox.delete_egress_rules(["www.github.com"], drop_established=True)
 ```
 
-This needs `dns+nft` enforcement. A sidecar that cannot do it answers `501` (raised as `SandboxApiException`) and leaves the policy unchanged. Fast Sandbox ignores the option.
+This needs `dns+nft` enforcement. A sidecar that cannot do it answers `501` (raised as `SandboxApiException`) and leaves the policy unchanged. Fast Sandbox ignores the option without an error, so open connections stay open there. The methods do not return how many connections were dropped.
 
 ### 4. Credential Vault
 
