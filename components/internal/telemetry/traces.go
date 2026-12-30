@@ -58,6 +58,13 @@ func TracesDisabled() bool {
 		strings.EqualFold(os.Getenv(envTracesExporter), "none")
 }
 
+// OTLPTracesEndpointEnvSet reports whether OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
+// is set. A component that exports metrics by default uses it to keep traces
+// an explicit choice.
+func OTLPTracesEndpointEnvSet() bool {
+	return firstEndpoint(os.Getenv(envOTLPTracesEndpoint), "") != ""
+}
+
 func otlpTracesEndpointFromEnv() string {
 	return firstEndpoint(os.Getenv(envOTLPTracesEndpoint), os.Getenv(envOTLPEndpoint))
 }

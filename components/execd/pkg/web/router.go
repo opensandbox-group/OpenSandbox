@@ -78,7 +78,7 @@ func NewRouter(accessToken string) *gin.Engine {
 	// The runtime-init gate runs before auth: pre-init business APIs answer
 	// a uniform 503 regardless of credentials, and the access-token check
 	// only sees requests that passed the gate.
-	r.Use(logMiddleware(), otelHTTPMetricsMiddleware(), runtimeInitGate(), accessTokenMiddleware(accessToken), ProxyMiddleware())
+	r.Use(logMiddleware(), otelTracingMiddleware(), otelHTTPMetricsMiddleware(), runtimeInitGate(), accessTokenMiddleware(accessToken), ProxyMiddleware())
 
 	r.GET("/ping", controller.PingHandler)
 	r.POST(internalInitPath, withInit(func(c *controller.InitController) { c.Init() }))

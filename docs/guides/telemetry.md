@@ -11,7 +11,7 @@ OpenSandbox components export OpenTelemetry metrics (and distributed traces on s
 |---|---|---|
 | [Lifecycle server](#lifecycle-server) | `opensandbox-server` | HTTP request histograms, SDK create latency, idle-pause counters, W3C traces |
 | [Kubernetes controller](#kubernetes-controller) | `opensandbox-controller` (`opensandbox/controller`) | Pool allocator and task startup histograms, capacity gauges (+ `controller-runtime` `/metrics`) |
-| [Execd](#execd) | `opensandbox-execd-<version>` (`opensandbox/execd`) | HTTP, command/code execution, CPU/memory/disk/network gauges, OOM kills |
+| [Execd](#execd) | `opensandbox-execd-<version>` (`opensandbox/execd`) | HTTP, command/code execution, CPU/memory/disk/network gauges, OOM kills, opt-in W3C traces |
 | [Egress sidecar](#egress-sidecar) | `opensandbox-egress-<version>` (`opensandbox/egress`) | DNS, policy denials, nftables updates, blocked-packet telemetry, quarantine, Fast Sandbox relay traces |
 | [Ingress gateway](#ingress-gateway) | `opensandbox-ingress-<version>` (`opensandbox/ingress`) | Proxied HTTP/WebSocket traffic, upstream dials, wake-on-access, W3C traces |
 | [Node agent](#node-agent) | `opensandbox.nodeagent.*` | Log/syscall/console admission, delivery, drops, errors, queue bytes, sink latency |
@@ -98,6 +98,17 @@ Shared attributes: `sandbox_id` (from runtime binding or `OPENSANDBOX_ID`) and o
 Execd reports pressure for dedicated Linux cgroup v2 containers when it can identify the sandbox's own cgroup at the private mount root. If QoS moves processes into child cgroups, sampling stays at the original sandbox base. CPU and memory limits are optional. Each unavailable value is omitted independently and a measured zero is returned as a number. Pressure is omitted once the container enters runtime binding, including after a rolled-back initialization.
 
 In Go, use `GetMetricsWithPressure` for snapshots or decode `WatchMetrics` event data into `MetricsWithPressure`.
+
+### Traces
+
+`execd` exports traces only when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set in its environment. `OTEL_EXPORTER_OTLP_ENDPOINT` and the node-IP fallback still export metrics only, so existing sandboxes do not start sending traces after an upgrade. `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG`, and `OTEL_TRACES_EXPORTER=none` work as they do for the other Go components.
+
+| Span | Kind | Attributes | Description |
+|---|---|---|---|
+| `<METHOD> <route>` | Server | `http.request.method`, `http.route`, `http.response.status_code` | One per HTTP request, named by its route template. It continues the trace from the request's `traceparent` header, which `ingress` sets on proxied requests. `GET /ping` is traced only when it carries a `traceparent`. A streaming request stays open for the whole stream. |
+| `execd.<operation>` | Internal | `execd.execution.result` (`success`/`failure`) | Child of the request span for `run_code`, `run_command`, `run_in_session`, and `run_isolated`, covering the same time as `execd.execution.duration`. |
+
+Spans also carry the shared attributes above. They never contain code, commands, environment values, or output.
 
 ## Egress sidecar
 
