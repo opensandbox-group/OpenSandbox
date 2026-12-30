@@ -15,7 +15,7 @@
 /components/e2b-shim/ @hpliStartAgain @jianpingpei @Pangjiping
 
 # Kubernetes controller
-/kubernetes/ @fengcone @ninan-nn @hittyt @Pangjiping
+/kubernetes/ @fengcone @hittyt @Pangjiping
 
 # SDKs
 /sdks/ @ninan-nn @jwx0925 @hittyt @Pangjiping
