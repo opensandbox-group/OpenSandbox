@@ -184,17 +184,18 @@ internal val WAKE_DEFAULT_RETRY_AFTER: Duration = Duration.ofSeconds(1)
 /**
  * Whether the response is the OSEP-0024 wake-timeout answer.
  *
- * Recognition is header-only on a 503: the gateway strips
+ * Recognition is header-only on a 503 or 429: the gateway strips
  * `OpenSandbox-Wake` from every upstream response, so a matching marker
- * proves the gateway parked the request and never forwarded it. The JSON
- * `code` in the body is documentation for humans, not a recognition
- * signal — a forged body without the header follows the SDK's existing
- * (bare 503) retry rules untouched.
+ * proves the gateway parked the request and never forwarded it. HTTP 429 is
+ * accepted alongside 503 for deployments behind L7 gateways that intercept or
+ * rewrite upstream 503 responses. The JSON `code` in the body is documentation
+ * for humans, not a recognition signal — a forged body without the header
+ * follows the SDK's existing (bare 503/429) retry rules untouched.
  */
 internal fun isWakeTimeoutResponse(
     statusCode: Int,
     wakeMarker: String?,
-): Boolean = statusCode == 503 && wakeMarker == WAKE_MARKER_VALUE
+): Boolean = (statusCode == 503 || statusCode == 429) && wakeMarker == WAKE_MARKER_VALUE
 
 /**
  * Effective wake retry wait for a marked response: the parsed `Retry-After`

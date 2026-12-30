@@ -154,25 +154,54 @@ class SandboxRateLimitException
  * [waited] carries the total wall-clock time spent across waits, retries, and
  * request time.
  */
-class SandboxWakeTimeoutException
+class SandboxWakeTimeoutException : SandboxApiException {
+    val attempts: Int
+    val waited: Duration
+
+    // Preserves the original 7-parameter JVM overloads and Kotlin synthetic
+    // $default constructor descriptor for binary compatibility with older callers.
     @JvmOverloads
     constructor(
         message: String? = null,
         cause: Throwable? = null,
-        val attempts: Int = 0,
-        val waited: Duration = Duration.ZERO,
+        attempts: Int = 0,
+        waited: Duration = Duration.ZERO,
         error: SandboxError = SandboxError(SandboxError.WAKE_TIMEOUT, message),
         requestId: String? = null,
         responseBody: String? = null,
-    ) : SandboxApiException(
-            message = message,
-            cause = cause,
-            statusCode = 503,
-            error = error,
-            requestId = requestId,
-            responseBody = responseBody,
-            isRetryable = false,
-        )
+    ) : this(
+        message = message,
+        cause = cause,
+        attempts = attempts,
+        waited = waited,
+        error = error,
+        requestId = requestId,
+        responseBody = responseBody,
+        statusCode = 503,
+    )
+
+    constructor(
+        message: String?,
+        cause: Throwable?,
+        attempts: Int,
+        waited: Duration,
+        error: SandboxError,
+        requestId: String?,
+        responseBody: String?,
+        statusCode: Int,
+    ) : super(
+        message = message,
+        cause = cause,
+        statusCode = statusCode,
+        error = error,
+        requestId = requestId,
+        responseBody = responseBody,
+        isRetryable = false,
+    ) {
+        this.attempts = attempts
+        this.waited = waited
+    }
+}
 
 /**
  * Thrown when the control plane reports that the target sandbox instance does not exist.
