@@ -22,6 +22,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -88,4 +90,25 @@ func TestTracingMiddlewareTracesPingOnlyForACaller(t *testing.T) {
 	spans, _ = traceRequest(t, "/ping", sampledTraceparent, http.StatusOK)
 	require.Len(t, spans, 1)
 	require.Equal(t, "GET /ping", spans[0].Name())
+}
+
+func TestTracingMiddlewareReportsARecoveredPanic(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := otel.GetTracerProvider()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
+	t.Cleanup(func() { otel.SetTracerProvider(provider) })
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(recoveryMiddleware(), otelTracingMiddleware())
+	router.GET("/boom", func(*gin.Context) { panic("boom") })
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/boom", nil))
+
+	require.Equal(t, http.StatusInternalServerError, response.Code)
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	require.Equal(t, codes.Error, spans[0].Status().Code)
+	require.Contains(t, spans[0].Attributes(), attribute.Int("http.response.status_code", http.StatusInternalServerError))
 }
