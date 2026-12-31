@@ -12,10 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Shared template loader and merger for Kubernetes Sandbox CR manifests.
-"""
-
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,9 +22,6 @@ logger = logging.getLogger(__name__)
 
 
 class BaseSandboxTemplateManager:
-    """
-    Shared manager for loading YAML templates and merging runtime manifests.
-    """
 
     def __init__(self, template_file_path: Optional[str], template_kind: str):
         self.template_file_path = template_file_path
@@ -66,6 +59,10 @@ class BaseSandboxTemplateManager:
             raise RuntimeError(
                 f"Failed to load {self._template_kind} template from {template_path}: {e}"
             ) from e
+
+    def peek_base_template(self) -> Dict[str, Any]:
+        """Return a read-only view of the loaded template; callers must not mutate it."""
+        return self._template if self._template is not None else {}
 
     def get_base_template(self) -> Dict[str, Any]:
         if self._template:

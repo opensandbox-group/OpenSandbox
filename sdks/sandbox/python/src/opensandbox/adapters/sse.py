@@ -15,48 +15,70 @@
 #
 """SSE parsing with compatibility for execd's legacy bare-JSON frames."""
 
+import re
+from codecs import BOM_UTF8
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Iterator
 
 import httpx
 from httpx_sse import EventSource, ServerSentEvent
+
+_LEGACY_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
 
 class _LegacyJsonSseNormalizer:
     """Turn legacy ``JSON\n\n`` frames into standard SSE data events.
 
     Current and older execd versions write one bare JSON object followed by
-    two LF bytes. Standard SSE streams are passed through byte-for-byte and
-    parsed entirely by ``httpx-sse``.
+    two LF bytes. After removing an optional initial BOM, standard SSE streams
+    are passed through byte-for-byte and parsed entirely by ``httpx-sse``.
     """
 
     def __init__(self) -> None:
         self._legacy: bool | None = None
         self._buffer = bytearray()
+        self._at_start = True
+        self._detect_offset = 0
+        self._scan_offset = 0
 
     def decode(self, chunk: bytes) -> list[bytes]:
         if self._legacy is False:
             return [chunk]
 
         self._buffer.extend(chunk)
+        if self._at_start:
+            prefix = bytes(self._buffer[: len(BOM_UTF8)])
+            if len(prefix) < len(BOM_UTF8) and BOM_UTF8.startswith(prefix):
+                return []
+            if prefix.startswith(BOM_UTF8):
+                del self._buffer[: len(BOM_UTF8)]
+            self._at_start = False
         if self._legacy is None:
-            first = bytes(self._buffer).lstrip()[:1]
+            stripped = self._buffer[self._detect_offset :].lstrip()
+            first = stripped[:1]
             if not first:
+                self._detect_offset = len(self._buffer)
                 return []
             self._legacy = first in (b"{", b"[")
             if not self._legacy:
                 data = bytes(self._buffer)
                 self._buffer.clear()
                 return [data]
+            leading_ws = len(self._buffer) - len(stripped)
+            if leading_ws:
+                del self._buffer[:leading_ws]
+            self._detect_offset = 0
+            self._scan_offset = 0
 
         output: list[bytes] = []
-        separator = b"\n\n"
-        while True:
-            boundary = self._buffer.find(separator)
-            if boundary < 0:
-                break
-            frame = bytes(self._buffer[:boundary])
-            del self._buffer[: boundary + len(separator)]
-            output.append(b"data: " + frame + separator)
+        consumed = 0
+        for match in _LEGACY_SEPARATOR.finditer(self._buffer, self._scan_offset):
+            frame = bytes(self._buffer[consumed : match.start()])
+            consumed = match.end()
+            output.append(b"data: " + frame + b"\n\n")
+        # A CRLF blank line may be split after any of its first three bytes.
+        self._scan_offset = max(consumed, len(self._buffer) - 3) - consumed
+        if consumed:
+            del self._buffer[:consumed]
         return output
 
     def flush(self) -> list[bytes]:
@@ -64,6 +86,8 @@ class _LegacyJsonSseNormalizer:
             return []
         data = bytes(self._buffer)
         self._buffer.clear()
+        self._detect_offset = 0
+        self._scan_offset = 0
         if self._legacy:
             return [b"data: " + data + b"\n\n"]
         return [data]

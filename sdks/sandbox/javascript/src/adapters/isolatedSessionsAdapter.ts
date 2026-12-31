@@ -14,10 +14,12 @@
 
 import { createExecdClient } from "../openapi/execdClient.js";
 import { IsolatedFilesystemAdapter } from "./isolatedFilesystemAdapter.js";
+import { throwOnFailedResponse } from "./openapiError.js";
 import { parseJsonEventStream } from "./sse.js";
 import type { components as ExecdComponents } from "../api/execd.js";
 import type { CommandExecution, ServerStreamEvent } from "../models/execd.js";
 import type { ExecutionHandlers } from "../models/execution.js";
+import { inferExecutionExitCode } from "../models/execution.js";
 import { ExecutionEventDispatcher } from "../models/executionEventDispatcher.js";
 import type { SandboxFiles } from "../services/filesystem.js";
 import type {
@@ -58,21 +60,10 @@ function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
-function inferExitCode(execution: CommandExecution): number | null {
-  const errorValue = execution.error?.value?.trim();
-  const parsedExitCode =
-    errorValue && /^-?\d+$/.test(errorValue) ? Number(errorValue) : Number.NaN;
-  return execution.error != null
-    ? (Number.isFinite(parsedExitCode) ? parsedExitCode : null)
-    : execution.complete
-      ? 0
-      : null;
-}
-
 export interface IsolatedSessionsAdapterOptions {
   baseUrl: string;
   fetch?: typeof fetch;
-  /** Unbounded-timeout fetch for SSE streaming (run endpoint). Falls back to `fetch`. */
+  /** Fetch for SSE streaming (run endpoint): bounds headers, leaves body open. Falls back to `fetch`. */
   sseFetch?: typeof fetch;
   /**
    * No-overall-timeout fetch for uploads of caller-provided bodies. See
@@ -145,19 +136,16 @@ export class IsolatedSessionsAdapter implements IsolationService {
     body?: unknown,
   ): Promise<T> {
     const url = joinUrl(this.opts.baseUrl, pathname);
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json",
-      ...(this.opts.headers ?? {}),
-    };
+    const headers = new Headers(this.opts.headers);
+    headers.set("content-type", "application/json");
+    headers.set("accept", "application/json");
     const res = await this.fetch(url, {
       method,
       headers,
       body: body != null ? JSON.stringify(body) : undefined,
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`${method} ${pathname} failed: ${res.status} ${text}`);
+      await throwOnFailedResponse(res, `${method} ${pathname} failed (status=${res.status})`);
     }
     if (res.status === 204) return undefined as T;
     const text = await res.text();
@@ -180,10 +168,7 @@ export class IsolatedSessionsAdapter implements IsolationService {
       "GET",
       `/v1/isolated/session/${encodeURIComponent(sessionId)}`,
     );
-    // Build an IsolatedSessionInfo from the SessionState response.
-    // Creation-parameter echo fields are optional; older execd builds omit
-    // them. Unknown/absent fields become `undefined` so the handle is still
-    // usable via sessionId for run/get/delete/files.
+    // Older execd builds omit creation fields; sessionId still permits operations on the handle.
     const info: IsolatedSessionInfo = {
       session_id: sessionId,
       created_at: state.created_at ?? "",
@@ -230,13 +215,12 @@ export class IsolatedSessionsAdapter implements IsolationService {
       this.opts.baseUrl,
       `/v1/isolated/session/${encodeURIComponent(sessionId)}/run`,
     );
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/event-stream");
+    headers.set("content-type", "application/json");
     const res = await this.sseFetch(url, {
       method: "POST",
-      headers: {
-        accept: "text/event-stream",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(body),
       signal,
     });
@@ -253,7 +237,7 @@ export class IsolatedSessionsAdapter implements IsolationService {
       await dispatcher.dispatch(ev as any);
     }
 
-    execution.exitCode = inferExitCode(execution);
+    execution.exitCode = inferExecutionExitCode(execution);
     return execution;
   }
 
@@ -278,18 +262,16 @@ export class IsolatedSessionsAdapter implements IsolationService {
     // timeout_seconds is foreground-only and deliberately not sent.
 
     const pathname = `/v1/isolated/session/${encodeURIComponent(sessionId)}/run`;
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "application/json");
+    headers.set("content-type", "application/json");
     const res = await this.fetch(joinUrl(this.opts.baseUrl, pathname), {
       method: "POST",
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(body),
     });
     if (res.status !== 202) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`POST ${pathname} failed: ${res.status} ${text}`);
+      await throwOnFailedResponse(res, `POST ${pathname} failed (status=${res.status})`);
     }
     const raw = await res.text();
     return JSON.parse(raw) as IsolatedBackgroundRun;
@@ -323,16 +305,14 @@ export class IsolatedSessionsAdapter implements IsolationService {
     if (cursor > 0) {
       url.searchParams.set("cursor", String(cursor));
     }
+    const headers = new Headers(this.opts.headers);
+    headers.set("accept", "text/plain");
     const res = await this.fetch(url.toString(), {
       method: "GET",
-      headers: {
-        accept: "text/plain",
-        ...(this.opts.headers ?? {}),
-      },
+      headers,
     });
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`GET ${pathname} failed: ${res.status} ${text}`);
+      await throwOnFailedResponse(res, `GET ${pathname} failed (status=${res.status})`);
     }
 
     const text = await res.text();

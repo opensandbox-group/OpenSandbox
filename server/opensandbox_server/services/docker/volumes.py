@@ -12,74 +12,163 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Volume management mixin for Docker sandboxes.
-
-Provides volume validation, bind mount building, and volume cleanup.
-Mixed into DockerSandboxService.
-"""
-
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 import logging
 import os
 import posixpath
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import RequestException
 
+from opensandbox_server.extensions.keys import (
+    BOOTSTRAP_EXECD_ISOLATION_KEY,
+    ISOLATION_UPPER_MOUNT_PATH,
+)
 from opensandbox_server.services.constants import (
+    SANDBOX_ID_LABEL,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_PLATFORM_OS_LABEL,
     SandboxErrorCodes,
 )
-from opensandbox_server.services.docker.windows_profile import WINDOWS_OEM_VOLUME_PREFIX
+from opensandbox_server.services.docker.windows_profile import (
+    WINDOWS_OEM_MOUNT_PATH,
+    WINDOWS_OEM_VOLUME_PREFIX,
+)
 from opensandbox_server.services.validators import (
     ensure_valid_host_path,
     ensure_volumes_valid,
 )
+from opensandbox_server.services.windows_common import is_windows_platform
+
+if TYPE_CHECKING:
+    from opensandbox_server.api.schema import CreateSandboxRequest
 
 logger = logging.getLogger(__name__)
 
+# Older daemons ignore ``VolumeOptions.Subpath`` and mount the whole volume.
+VOLUME_SUBPATH_MIN_API_VERSION = (1, 45)
+
+
+def _clean_mount_path(path: str) -> str:
+    # Docker cleans container paths, including repeated leading slashes.
+    return posixpath.normpath("/" + path.lstrip("/"))
+
+
+def _parse_bind_container_path(bind: str) -> Optional[str]:
+    """Extract container destination from ``host_path:container_path[:mode]``."""
+    if len(bind) >= 3 and bind[0].isalpha() and bind[1] == ":" and bind[2] in ("/", "\\"):
+        parts = bind[2:].split(":")
+        return parts[1] if len(parts) > 1 and parts[1] else None
+    parts = bind.split(":")
+    return parts[1] if len(parts) > 1 and parts[1] else None
+
 
 class DockerVolumesMixin:
-    """Mixin providing volume validation, bind mount building, and cleanup."""
+    if TYPE_CHECKING:
+        from opensandbox_server.config import AppConfig
 
-    def _validate_volumes(
-        self, request
-    ) -> tuple[dict[str, dict], list[str]]:
-        """
-        Validate volume definitions for Docker runtime.
+        app_config: AppConfig
+        docker_client: Any
 
-        Returns:
-            A tuple of:
-            - A dict mapping PVC volume names (``pvc.claimName``) to their
-              ``docker volume inspect`` results.  Empty when there are no PVC
-              volumes.  This data is passed to ``_build_volume_binds`` so that
-              bind generation does not need a second API call.
-            - A list of Docker named volume names that were auto-created during
-              validation (empty when ``createIfNotExists`` is false or all
-              volumes already existed).
+        def _validate_ossfs_volume(self, *args: Any, **kwargs: Any) -> None: ...
+        def _resolve_ossfs_paths(self, *args: Any, **kwargs: Any) -> tuple[str, str]: ...
+        def _docker_operation(
+            self, action: str, sandbox_id: Optional[str] = None
+        ) -> AbstractContextManager[object]: ...
 
-        Raises:
-            HTTPException: When any validation fails.
-        """
+
+    def _validate_volume_definitions(self, request: CreateSandboxRequest) -> None:
+        """Validate request volumes before filesystem changes or Docker API calls."""
         if not request.volumes:
-            return {}, []
+            return
 
         allowed_prefixes = self.app_config.storage.allowed_host_paths
         ensure_volumes_valid(request.volumes, allowed_host_prefixes=allowed_prefixes)
 
-        pvc_inspect_cache: dict[str, dict] = {}
+        seen_mount_paths = self._server_mount_paths(request)
+        for volume in request.volumes:
+            if ":" in volume.mount_path:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_MOUNT_PATH,
+                        "message": (
+                            f"Volume '{volume.name}': mount path '{volume.mount_path}' "
+                            "contains ':', which is not supported by the Docker runtime."
+                        ),
+                    },
+                )
+            mount_path = _clean_mount_path(volume.mount_path)
+            # Docker's root check also reads a backslash as "/"; its duplicate check does not.
+            root_path = posixpath.normpath("/" + volume.mount_path.replace("\\", "/").lstrip("/"))
+            if root_path == "/":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_MOUNT_PATH,
+                        "message": (
+                            f"Volume '{volume.name}': mount path '{volume.mount_path}' "
+                            "resolves to '/', which is not supported by the Docker runtime."
+                        ),
+                    },
+                )
+            if mount_path in seen_mount_paths:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_MOUNT_PATH,
+                        "message": (
+                            f"Duplicate mount path '{mount_path}'. Each volume must have "
+                            "a unique mount destination in the Docker runtime, including "
+                            "paths the server mounts itself."
+                        ),
+                    },
+                )
+            seen_mount_paths.add(mount_path)
+
+    def _server_mount_paths(self, request: CreateSandboxRequest) -> set[str]:
+        """Container paths the server mounts itself for this request."""
+        paths: set[str] = set()
+        for bind in self.app_config.docker.sandbox_binds or []:
+            container_path = _parse_bind_container_path(bind)
+            if container_path:
+                paths.add(_clean_mount_path(container_path))
+        if (request.extensions or {}).get(BOOTSTRAP_EXECD_ISOLATION_KEY) == "enable":
+            paths.add(ISOLATION_UPPER_MOUNT_PATH)
+        if is_windows_platform(request.platform):
+            paths.add(WINDOWS_OEM_MOUNT_PATH)
+        return paths
+
+    @staticmethod
+    def _has_volume_at(request: CreateSandboxRequest, path: str) -> bool:
+        """Whether a request volume mounts at ``path`` once Docker cleans it."""
+        return any(
+            _clean_mount_path(volume.mount_path) == path
+            for volume in request.volumes or []
+        )
+
+    def _validate_volumes(self, request, sandbox_id: str) -> list[str]:
+        """
+        Validate volume backends for Docker runtime. Request definitions must
+        already have passed ``_validate_volume_definitions``.
+
+        Returns the names of volumes this sandbox should clean up.
+        """
+        if not request.volumes:
+            return []
+
+        allowed_prefixes = self.app_config.storage.allowed_host_paths
         auto_created_volumes: list[str] = []
         try:
             for volume in request.volumes:
                 if volume.host is not None:
                     self._validate_host_volume(volume, allowed_prefixes)
                 elif volume.pvc is not None:
-                    vol_info, was_created = self._validate_pvc_volume(volume)
-                    pvc_inspect_cache[volume.pvc.claim_name] = vol_info
+                    _, was_created = self._validate_pvc_volume(volume, sandbox_id)
                     if was_created and volume.pvc.delete_on_sandbox_termination:
                         auto_created_volumes.append(volume.pvc.claim_name)
                 elif volume.ossfs is not None:
@@ -88,10 +177,10 @@ class DockerVolumesMixin:
             # If any subsequent volume validation fails, remove volumes we
             # already auto-created so they don't leak — delete_sandbox will
             # never run for a sandbox that was never provisioned.
-            self._cleanup_managed_volumes("<pre-sandbox>", auto_created_volumes)
+            self._cleanup_managed_volumes(sandbox_id, auto_created_volumes)
             raise
 
-        return pvc_inspect_cache, auto_created_volumes
+        return auto_created_volumes
 
     @staticmethod
     def _validate_host_volume(volume, allowed_prefixes: Optional[list[str]]) -> None:
@@ -149,29 +238,27 @@ class DockerVolumesMixin:
                 },
             )
 
-    def _validate_pvc_volume(self, volume) -> tuple[dict, bool]:
+    def _validate_pvc_volume(self, volume, sandbox_id: str) -> tuple[dict, bool]:
         """
-        Docker-specific validation for PVC (named volume) backend.
+        Docker-specific validation for the PVC (named volume) backend.
 
-        In Docker runtime, the ``pvc`` backend maps to a Docker named volume.
+        In Docker runtime, the ``pvc`` backend maps to a Docker named volume;
         ``pvc.claimName`` is used as the Docker volume name.  The volume must
-        already exist (created via ``docker volume create``).
+        already exist unless ``createIfNotExists`` auto-creates it.
 
         When ``subPath`` is specified, the volume must use the ``local`` driver
-        so that the host-side ``Mountpoint`` is a real filesystem path.  The
-        resolved path (``Mountpoint + subPath``) is validated for path-traversal
-        safety but *not* for existence, because the Mountpoint directory is
-        typically owned by root and may not be stat-able by the server process.
+        and the Docker API must support volume subpath mounts, so that the
+        daemon resolves the path inside the volume.
 
-        Returns:
-            A tuple of:
-            - The ``docker volume inspect`` result dict for the named volume.
-            - Whether the volume was auto-created by this call.
-
-        Raises:
-            HTTPException: When the named volume does not exist, inspection
-                fails, or subPath constraints are violated.
+        Returns the Docker volume details and whether the volume was
+        auto-created by this call.  Raises ``HTTPException`` when
+        the named volume does not exist, inspection fails, or subPath
+        constraints are violated.
         """
+        # Checked before createIfNotExists so a rejected request leaves no volume behind.
+        if volume.sub_path:
+            self._ensure_volume_subpath_supported(volume)
+
         volume_name = volume.pvc.claim_name
         auto_created = False
         try:
@@ -179,13 +266,18 @@ class DockerVolumesMixin:
         except DockerNotFound:
             if volume.pvc.create_if_not_exists:
                 try:
-                    self.docker_client.api.create_volume(
+                    vol_info = self.docker_client.api.create_volume(
                         name=volume_name,
-                        labels={SANDBOX_MANAGED_VOLUMES_LABEL: "server"},
+                        labels={
+                            SANDBOX_MANAGED_VOLUMES_LABEL: "server",
+                            SANDBOX_ID_LABEL: sandbox_id,
+                        },
                     )
-                    logger.info(f"Auto-created Docker named volume '{volume_name}'")
-                    vol_info = self.docker_client.api.inspect_volume(volume_name)
-                    auto_created = True
+                    # Docker returns the existing volume if another request created it first.
+                    vol_labels = vol_info.get("Labels") or {}
+                    auto_created = vol_labels.get(SANDBOX_ID_LABEL) == sandbox_id
+                    if auto_created:
+                        logger.info(f"Auto-created Docker named volume '{volume_name}'")
                 except DockerException as create_exc:
                     raise HTTPException(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -236,136 +328,43 @@ class DockerVolumesMixin:
                     },
                 )
 
-            mountpoint = vol_info.get("Mountpoint", "")
-            if not mountpoint:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.PVC_SUBPATH_UNSUPPORTED_DRIVER,
-                        "message": (
-                            f"Volume '{volume.name}': cannot resolve subPath because "
-                            f"Docker named volume '{volume_name}' has no Mountpoint."
-                        ),
-                    },
-                )
-
-            resolved_path = posixpath.normpath(
-                posixpath.join(mountpoint, volume.sub_path)
-            )
-
-            # ── Path-escape check (lexical + symlink) ──
-            #
-            # 1. Lexical check via normpath + path-boundary-aware startswith.
-            #    Use mountpoint + "/" to avoid false positives when one
-            #    mountpoint is a prefix of another (e.g., …/_data vs …/_data2).
-            #    Docker Mountpoint paths are always POSIX, so use "/" directly.
-            mountpoint_prefix = (
-                mountpoint if mountpoint.endswith("/") else mountpoint + "/"
-            )
-            if resolved_path != mountpoint and not resolved_path.startswith(
-                mountpoint_prefix
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail={
-                        "code": SandboxErrorCodes.INVALID_SUB_PATH,
-                        "message": (
-                            f"Volume '{volume.name}': resolved subPath escapes the "
-                            f"volume mountpoint."
-                        ),
-                    },
-                )
-
-            # 2. Symlink-aware check (best-effort).
-            #    Docker volume Mountpoint dirs are typically root-owned and not
-            #    readable by the server process.  Using strict=True so that
-            #    realpath raises OSError when it cannot traverse a directory
-            #    instead of silently returning the unresolved lexical path
-            #    (which would make this check a no-op).  When the path IS
-            #    accessible, this detects symlink-escape attacks (e.g., a
-            #    malicious symlink datasets -> /).
-            try:
-                canonical_mountpoint = os.path.realpath(
-                    mountpoint, strict=True
-                )
-                canonical_resolved = os.path.realpath(
-                    resolved_path, strict=True
-                )
-                # os.path.realpath returns OS-native separators, so use
-                # os.sep here (unlike the lexical check above which operates
-                # on POSIX-normalised Docker Mountpoint strings).
-                canonical_prefix = (
-                    canonical_mountpoint
-                    if canonical_mountpoint.endswith(os.sep)
-                    else canonical_mountpoint + os.sep
-                )
-                if (
-                    canonical_resolved != canonical_mountpoint
-                    and not canonical_resolved.startswith(canonical_prefix)
-                ):
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail={
-                            "code": SandboxErrorCodes.INVALID_SUB_PATH,
-                            "message": (
-                                f"Volume '{volume.name}': resolved subPath escapes "
-                                f"the volume mountpoint after symlink resolution."
-                            ),
-                        },
-                    )
-            except OSError:
-                # Cannot access volume paths (expected for non-root server).
-                # Lexical validation above is still enforced; the symlink
-                # check is skipped because we cannot resolve the real paths.
-                pass
-
-            # NOTE: We intentionally do NOT check os.path.exists(resolved_path)
-            # here.  Docker volume Mountpoint directories (e.g.,
-            # /var/lib/docker/volumes/…/_data) are typically owned by root and
-            # not readable by the server process.  os.path.exists() returns
-            # False when the process lacks permission to stat the path, causing
-            # false-negative rejections.  If the subPath does not actually
-            # exist, Docker will report the error at container creation time.
-
         return vol_info, auto_created
 
-    def _build_volume_binds(
-        self,
-        volumes: Optional[list],
-        pvc_inspect_cache: Optional[dict[str, dict]] = None,
-    ) -> list[str]:
+    def _ensure_volume_subpath_supported(self, volume) -> None:
+        """Reject ``subPath`` unless the Docker API in use resolves it in the daemon."""
+        version = getattr(self.docker_client.api, "api_version", None)
+        parts = version.split(".") if isinstance(version, str) else []
+        try:
+            supported = (int(parts[0]), int(parts[1])) >= VOLUME_SUBPATH_MIN_API_VERSION
+        except (IndexError, ValueError):
+            supported = False
+        if not supported:
+            required = ".".join(str(part) for part in VOLUME_SUBPATH_MIN_API_VERSION)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.VOLUME_SUBPATH_UNSUPPORTED,
+                    "message": (
+                        f"Volume '{volume.name}': subPath requires Docker Engine API "
+                        f"{required} or newer (Docker Engine 26.0+)."
+                    ),
+                },
+            )
+
+    def _build_volume_binds(self, volumes: Optional[list]) -> list[str]:
         """
         Convert Volume definitions into Docker bind/volume mount specs.
 
-        Supported backends:
-        - ``host``: host path bind mount.
-          Format: ``/host/path:/container/path:ro|rw``
-        - ``pvc``: Docker named volume mount.
-          Format (no subPath): ``volume-name:/container/path:ro|rw``
-          Docker recognises non-absolute-path sources as named volume references.
-          Format (with subPath): ``/var/lib/docker/volumes/…/subdir:/container/path:ro|rw``
-          When subPath is specified, the volume's host Mountpoint (obtained from
-          ``pvc_inspect_cache``) is used to produce a standard bind mount.
-        - ``ossfs``: host bind mount to runtime-mounted OSSFS path.
-          Format: ``/mnt/ossfs/<bucket>/<subPath?>:/container/path:ro|rw``
-
-        Each mount string uses ``:ro`` for read-only and ``:rw`` for read-write
-        (default).
-
-        Args:
-            pvc_inspect_cache: Dict mapping PVC claimNames to their
-                ``docker volume inspect`` results, populated by
-                ``_validate_volumes``.  Avoids a redundant API call and
-                eliminates the race window between validation and bind
-                generation.
-
-        Returns:
-            List of Docker bind/volume mount strings.
+        Formats:
+        - ``host``: ``/host/path[/subPath]:/container/path:ro|rw`` bind mount.
+        - ``pvc`` (no subPath): ``claimName:/container/path:ro|rw`` — Docker
+          treats a non-absolute source as a named volume reference.
+        - ``pvc`` (with subPath): none; see ``_build_volume_mounts``.
+        - ``ossfs``: bind of the runtime-mounted OSSFS host path.
         """
         if not volumes:
             return []
 
-        cache = pvc_inspect_cache or {}
         binds: list[str] = []
         for volume in volumes:
             container_path = volume.mount_path
@@ -380,20 +379,7 @@ class DockerVolumesMixin:
                 binds.append(f"{host_path}:{container_path}:{mode}")
 
             elif volume.pvc is not None:
-                if volume.sub_path:
-                    # Resolve the named volume's host-side Mountpoint and append
-                    # the subPath to produce a regular bind mount.  Validation
-                    # has already ensured the driver is "local" and the resolved
-                    # path is safe.  Reuse cached inspect data to avoid a
-                    # redundant Docker API call and potential race condition.
-                    vol_info = cache.get(volume.pvc.claim_name, {})
-                    mountpoint = vol_info.get("Mountpoint", "")
-                    resolved = posixpath.normpath(
-                        posixpath.join(mountpoint, volume.sub_path)
-                    )
-                    binds.append(f"{resolved}:{container_path}:{mode}")
-                else:
-                    # No subPath: use claimName directly as Docker volume ref.
+                if not volume.sub_path:
                     binds.append(
                         f"{volume.pvc.claim_name}:{container_path}:{mode}"
                     )
@@ -402,6 +388,28 @@ class DockerVolumesMixin:
                 binds.append(f"{host_path}:{container_path}:{mode}")
 
         return binds
+
+    @staticmethod
+    def _build_volume_mounts(volumes: Optional[list]) -> list[dict]:
+        """
+        Build Docker mount specs for named volumes mounted with a ``subPath``.
+
+        ``NoCopy`` keeps image content out of the volume, as the bind mount
+        this replaces did.
+        """
+        mounts: list[dict] = []
+        for volume in volumes or []:
+            if volume.pvc is not None and volume.sub_path:
+                mounts.append(
+                    {
+                        "Type": "volume",
+                        "Source": volume.pvc.claim_name,
+                        "Target": volume.mount_path,
+                        "ReadOnly": bool(volume.read_only),
+                        "VolumeOptions": {"NoCopy": True, "Subpath": volume.sub_path},
+                    }
+                )
+        return mounts
 
     def _cleanup_windows_oem_volume(
         self,
@@ -418,7 +426,7 @@ class DockerVolumesMixin:
                 self.docker_client.api.remove_volume(volume_name)
         except DockerNotFound:
             return
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             logger.warning(
                 f"sandbox={sandbox_id} | failed to remove windows OEM "
                 f"volume {volume_name}: {exc}"
@@ -436,10 +444,14 @@ class DockerVolumesMixin:
             try:
                 vol_info = self.docker_client.api.inspect_volume(name)
                 vol_labels = vol_info.get("Labels") or {}
-                if vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server":
+                # Legacy and runtime volumes have no sandbox ID label.
+                if (
+                    vol_labels.get(SANDBOX_MANAGED_VOLUMES_LABEL) != "server"
+                    or vol_labels.get(SANDBOX_ID_LABEL, sandbox_id) != sandbox_id
+                ):
                     logger.debug(
                         f"sandbox={sandbox_id} | volume '{name}' not managed "
-                        "by server, skipping removal"
+                        "by this sandbox, skipping removal"
                     )
                     continue
                 self.docker_client.api.remove_volume(name)
@@ -448,7 +460,7 @@ class DockerVolumesMixin:
                 logger.debug(
                     f"sandbox={sandbox_id} | managed volume '{name}' already removed"
                 )
-            except DockerException as exc:
+            except (DockerException, RequestException) as exc:
                 logger.warning(
                     f"sandbox={sandbox_id} | failed to remove managed volume '{name}': {exc}"
                 )

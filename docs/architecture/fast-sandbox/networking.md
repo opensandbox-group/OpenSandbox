@@ -1,110 +1,51 @@
 ---
 title: Fast Sandbox Networking
-description: How traffic reaches and leaves Fast Sandbox sandboxes — signed route scopes and FastPath resolution inbound; subject-based egress enforcement outbound.
+description: High-level architecture of Fast Sandbox inbound route scopes, lazy FastPath resolution, and multi-subject outbound egress and Credential Vault enforcement.
 ---
 
-# Networking
+# Fast Sandbox Networking
 
-Fast Sandbox traffic flows through two adapters in this repository:
+Because a single Fastlet pod hosts multiple Firecracker microVMs, Fast Sandbox replaces per-pod routing and per-sandbox sidecars with two high-density network planes:
 
-- **Inbound** (client → sandbox): the ingress gateway's `FastSandboxProvider` verifies signed route scopes and forwards traffic to the Fastlet through FastPath endpoint resolution (`components/ingress/`).
-- **Outbound** (sandbox → external): one shared egress process per Fastlet pod enforces per-subject policy for N sandboxes, driven by the Sandbox Actions protocol (`components/egress/`).
+- **Inbound (`Client → Ingress Gateway → Fastlet`)**: Stateless route verification and lazy FastPath endpoint resolution.
+- **Outbound (`MicroVMs → Shared Fastlet Egress → External`)**: One shared egress control plane per Fastlet pod enforcing isolated DNS, `nftables`, and Credential Vault rules across N microVM subjects.
 
-## Design highlights
+## Inbound Routing
 
-- **Authenticated scopes instead of raw routing keys**: a route is a signed `f1.` scope binding tenant namespace, sandbox ID, and port. The ingress verifies before it routes; there is no unauthenticated path to a sandbox.
-- **Lazy resolution**: the upstream address resolves only when traffic arrives, so routes stay valid across Fastlet rescheduling without an invalidation protocol.
-- **Fail-closed egress**: every subject denies traffic from registration until its data plane is ready — policy delivery can be late, never early-open.
-- **Policy as data**: egress policy rides the Sandbox CRD's revisioned `actionBindings`; only credentials travel out of band, memory-only.
-- **One dispatch point**: DNS filtering and network enforcement are shared pod-netns services, dispatched per packet by source IP.
+### Signed route scopes vs. single-namespace wildcards
 
-## Inbound: route scope to Fastlet
+- **Signed `f1.` route scopes (Header and URI modes)**: `opensandbox-server` signs `(tenant namespace, sandbox ID, port)` locally using a key ring shared with `ingress-gateway`. Because signing requires no FastPath RPC or readiness wait, `getEndpoint` is instant and decoupled from VM boot; the gateway verifies the signature and resolves the live Fastlet upstream when traffic arrives.
+- **Single-namespace wildcard hosts**: Operators serving a single trusted namespace can optionally expose unsigned `<fsb-sandbox-id>-<port>.<domain>` hostnames (protected by external network isolation or an authenticating front proxy).
 
-### Route scopes
+### Lazy endpoint resolution
 
-A Fast Sandbox route is an authenticated scope, not a plain host or path. The server signs the tenant namespace, sandbox ID, and port with the `opensandbox-fsb-route-v1` scheme; the `f1.` prefix identifies the scope format version, and the ingress shares the server's signing key ring.
+When a request arrives, `ingress-gateway` resolves the active Fastlet target via FastPath `ResolveEndpoint` (forwarding either directly to the Fastlet pod IP in `direct-fastlet-proxy` mode for minimum latency, or through a `central-proxy` hop). Because resolution happens on demand, routes automatically survive pause/resume migrations across different Fastlet pods without client-side cache invalidation. Unready sandboxes return `503` + `Retry-After` (or trigger [Auto-Pause & Wake-on-Access](/architecture/network/auto-pause-wake-on-access)).
 
-- Header mode expresses the scope as an `OpenSandbox-Ingress-To` header; URI mode encodes it in the path.
-- Wildcard-host scopes are deliberately unsupported: namespace, sandbox ID, and MAC do not fit safely in one DNS label.
-- Clients must preserve the returned route and headers verbatim — the scope is the credential.
-
-The server issues these routes without calling FastPath or waiting for readiness: signing the tenant namespace, sandbox ID, and port is a local operation keyed by the shared ingress key ring. Issuance is therefore decoupled from sandbox state, and endpoint discovery never proves existence — the ingress resolves and verifies when traffic arrives.
-
-### Endpoint resolution
-
-The ingress resolves the upstream address through the FastPath `ResolveEndpoint` RPC when a request arrives. Resolution returns the target endpoint, the proxy address to forward through, and any required headers.
-
-Failure semantics are part of the contract:
-
-- A `FailedPrecondition` — including a not-yet-published route — surfaces as `503` with `Retry-After`. It is never reported as a missing sandbox: the ingress must not leak the difference between "not ready" and "does not exist".
-- The policy port (`18080`) is resolvable for SDK compatibility but returns `501` for traffic; policy operations belong to the server's network policy route, not the data path.
-
-### Access modes
-
-| Mode | Path | Trade-off |
-|---|---|---|
-| `direct-fastlet-proxy` (default) | Ingress → Fastlet pod directly | Lower latency; requires ingress to reach Fastlet pod IPs |
-| `central-proxy` | Ingress → fast-sandbox central proxy → Fastlet | No pod-IP reachability requirement; extra hop |
-
-Direct mode bypasses the central proxy, so the pod network must restrict Fastlet data-plane ports to trusted ingress workloads, and FastPath must admit the ingress namespace when the two systems deploy separately. The mode is chosen per deployment, not per request.
-
-### Transport and interoperability
-
-The ingress speaks only the `ResolveEndpoint` subset of FastPath v2 at a pinned wire revision shared with the server's generated client, so the components stay interoperable as fast-sandbox evolves. gRPC transport is plaintext; isolation between ingress, Fastlets, and FastPath is a deployment concern (network policy), with TLS deferred until both sides support it.
+Connections between `opensandbox-server`, `ingress-gateway`, and FastPath optionally enforce verified TLS and Kubernetes `TokenRequest` caller identities — see [Fast Sandbox System Authentication](/guides/fast-sandbox-system-auth).
 
 ## Outbound: one egress control plane, N subjects
 
-Fastlet pods host many sandboxes in one network domain, so the per-sandbox egress sidecar does not apply. The egress component runs the opt-in **fast-sandbox profile** (`OPENSANDBOX_EGRESS_PROFILE=fast-sandbox`): one egress process per Fastlet pod serves N sandboxes as independent **subjects**, each with its own policy, credentials, and kernel rules. The default sidecar profile is unchanged; the two profiles are mutually exclusive deployment forms.
-
-Policy reaches subjects as data: the server writes it to the Sandbox CRD's revisioned `actionBindings` through the shared lifecycle policy route, with sidecar-compatible semantics — replace is total, merge follows sidecar rules (same-target rules replace in place, first per target wins), removal is by target and idempotent. Writes are fenced by sandbox UID and generation (`409` on a lost race; other tenants are indistinguishable from missing, `404`), and a successful write commits intent only — enforcement converges on the Fastlet asynchronously, and a cleared binding resets the subject to deny-first.
-
-### Network slots
-
-Each sandbox is pre-provisioned with a **network slot** in the Fastlet pod netns before it exists: netns, veth, and masquerading are set up ahead of any create request, and the attachment identity ships in the `SET_BINDING` envelope. A sandbox never waits for network setup, and egress can enforce policy from its first packet.
+Instead of spawning an egress container per microVM, each Fastlet pod runs a single egress process in the **`fast-sandbox` profile**, isolating each microVM as an independent **subject** keyed by its pre-provisioned network slot IP:
 
 ![Fast Sandbox network slots](../../public/images/fast-sandbox-network-slot.svg)
 
-The slot's IP is the dispatch key: the shared DNS proxy selects the subject for each packet by source IP, so one service per Fastlet serves every sandbox with per-subject policy.
-
-| `attachment.network` field | Role |
-|---|---|
-| `ip` | Dispatch key — `ip saddr` matches select the subject's rules |
-| `gateway` | Target of the DNS REDIRECT |
-| `privateCidr` | Sibling-isolation rules between sandboxes |
-| `hostVeth` | Reserved — on the bridge topology, policy hooks see the bridge device, not the veth |
-
-### Subject lifecycle
-
-A **subject** is the unit of policy, credential, and rule ownership — one per sandbox, identified by the sandbox UID. The egress process maintains a per-subject state machine:
-
-```text
-absent ──SET_BINDING──► denying ──data-plane-ready──► active
-   ▲                        │                            │
-   └──────REMOVE_BINDING────┴────────────────────────────┘
-```
-
-Subject lifecycle and policy are delivered by the Fastlet over the public **Sandbox Actions Handler** protocol (`sandbox.fast.io/actions/v1`). The egress process is the handler; two Pod-loopback HTTP endpoints serve it:
-
-- `POST /_fastlet/v1/actions` — `SET_BINDING`, `LIFECYCLE_HOOK`, `REMOVE_BINDING`.
-- `GET /_fastlet/v1/actions/status` — process incarnation probe. A changed `instanceId` makes the Fastlet replay the latest binding and all reached hooks.
-
-Every operation carries fencing fields (`runtimeInstanceId`, `attachmentId`) so a control-plane reset can never look like a rebinding. Unknown protocol versions, operations, or hook names are validation errors and are never silently ignored.
+1. **Pre-provisioned slots**: Before any microVM exists, the Fastlet sets up dedicated per-slot veth pairs, gateways, and sibling-isolation CIDRs.
+2. **Fail-closed subject state machine**: Via the pod-loopback Sandbox Actions protocol, each microVM registers in a `denying` state (`absent → denying → active`) and opens traffic **only** after its policy and vault state reach `data-plane-ready`.
+3. **Source-IP kernel dispatch**: A shared loopback DNS proxy and per-subject `nftables` chains classify traffic by slot source IP (`ip saddr`), enforcing cluster-wide security overlays (`deny.always`, `allow.always`, `reachable.ports.cap`), per-sandbox FQDN/CIDR/port policies, encrypted-DNS blocking, and optional [Chained Upstream Proxy](/guides/egress-upstream-proxy) containment.
 
 ### Credential delivery
 
-Credential vault revisions are pushed by the server over fast-sandbox's proxy-route mechanism and routed per subject by the `X-Fast-Sandbox-Uid` header. Pushes stay memory-only in egress — no Secret volumes, no disk state.
+For [Credential Vault](/guides/credential-vault), raw secrets never enter Kubernetes CRDs, `etcd`, or the microVM guest:
 
-- A push for a UID whose binding has not appeared yet is cached briefly and applied on registration.
-- A push carrying a mismatched `X-Fast-Sandbox-Generation` is discarded.
+- The lifecycle server pushes complete vault revisions synchronously over FastPath's tenant-authorized handler relay directly to the Fastlet's egress process.
+- Egress holds credentials in memory — backed by an optional fenced, pod-local `emptyDir` (`medium: Memory`) file so vault bindings survive egress container restarts without re-pushing, while automatically purging stale files if runtime incarnation fences mismatch.
+- Across **pause and resume**, egress exports and re-imports the subject's vault bundle alongside the checkpoint before `data-plane-ready`, preserving zero-secret authentication even when the microVM resumes on a different Fastlet node.
 
-### Enforcement
+### Interception mode
 
-Enforcement is nftables in the Fastlet pod network namespace, dispatched by source IP — the attachment block of each action envelope supplies the subject's IP, gateway, host veth, and private CIDR.
+Each `SandboxPool`'s shared egress process operates in one of two L7 TLS interception modes:
 
-- **DNS**: one shared proxy on loopback `127.0.0.1:15353`. Per-subject prerouting REDIRECTs forward sandbox DNS addressed to the attachment gateway, preserving the source IP so per-query policy dispatches to the right subject.
-- **Forward path**: per-subject `hook prerouting` chains mark allowed destinations (`meta mark 0x2`); the master forward chain drops unmarked traffic. The path deliberately never emits an explicit `accept` — with `net.bridge.bridge-nf-call-iptables=1` (the fast-sandbox bridge topology) an accept verdict returns the frame to bridge L2 and is lost.
-- **Dynamic sets**: DNS-learned IPs get bounded leases; a per-subject connection refresh loop renews leases of active TCP connections. UDP/QUIC relies on DNS TTLs.
-- **Encrypted DNS**: DoT (853) is always dropped; optional DoH-over-443 blocking applies globally to every subject.
-- **Chained upstream proxy**: when `OPENSANDBOX_EGRESS_UPSTREAM_PROXY` is set alongside transparent MITM, all shared-mitmproxy egress is chained through that proxy via `CONNECT`. The endpoint is infrastructure, not sandbox egress: it is dropped profile-wide in the master dispatch chain (forward and input paths, ahead of every per-subject rule) so no subject policy — default-allow included — can CONNECT the proxy directly. A hostname endpoint is registered as an infrastructure domain on the shared DNS proxy, so its answers never feed the dynamic allow sets; the shared mitmdump resolves the name through the Fastlet pod's own resolver, so it must be resolvable via cluster DNS. Since the DNS proxy's forward upstreams and the pod resolver can return different address sets (split-horizon or operator-configured DNS), the egress's self-resolution refresh queries both authorities and seeds the drop sets with the union — an address only the pod resolver returns is one a sandbox could otherwise CONNECT directly. Drop elements are permanent (no kernel timeout): containment persists through egress downtime like every other rule in the table, and expiry is owned by the egress — the refresh loop prunes addresses both authorities stop returning, while a failed resolve keeps every element (fail-closed retention). The first seed retries with bounded backoff at startup and fails egress startup if the hostname cannot be resolved, before any sandbox action is served.
-- **Upstream proxy refresh and recovery**: both resolver authorities run concurrently. Partial failures are logged and only add returned addresses; pruning requires absence from two successful refreshes of both authorities, and a sandbox DNS lookup renews retention. Before resetting the nft table, startup resolves the hostname with bounded retries and seeds the in-memory addresses. Both authorities must complete successfully with a nonempty union; failure leaves the previous kernel table intact. DNS resolution and nft application have separate timeouts.
-- **Atomicity**: static sets are swapped atomically; on restart the egress wipes stale subject rules while installing the seeded proxy addresses, publishes a new `instanceId`, and the Fastlet replays every live binding.
+- **`credential-bound` (default)**: Decrypts outbound TLS/443 connections **only** when the handshake SNI matches an active Credential Vault binding for that microVM subject (subject to per-sandbox and per-process decrypted connection budgets), passing unbound permitted HTTPS flows through opaquely. Removing a host binding immediately fences existing decrypted connections to that host.
+- **`all` (intercept-all)**: Terminates TLS for all permitted HTTPS traffic across subjects, retaining full L7 request visibility for custom `mitmproxy` addons or audit pipelines at higher memory cost per active connection.
+
+Because interception mode is a property of the hosting Fastlet pool, microVMs resuming onto a pool adopt that pool's configured mode. For operator tuning, HTTP/1.1 bound-host semantics, and rolling migration steps, see [Credential Vault](/guides/credential-vault).

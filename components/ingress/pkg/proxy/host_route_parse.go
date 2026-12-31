@@ -17,7 +17,6 @@ package proxy
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
@@ -40,6 +39,10 @@ type parsedRoute struct {
 	// signedRoute reports that the route came from the signed four-segment URI
 	// format, so four leading segments must be stripped from the request path.
 	signedRoute bool
+
+	// signedScope reports that the route came from a pre-verified expiring
+	// Fast Sandbox scope token (f2.).
+	signedScope bool
 }
 
 // parseHostRoute parses a header-mode route from a host value
@@ -66,7 +69,7 @@ func parseHostRoute(s string) (parsedRoute, error) {
 		return parsedRoute{}, fmt.Errorf("invalid host: %s", s)
 	}
 	sandboxID := strings.Join(ingressAndPort[:len(ingressAndPort)-1], "-")
-	port, err := strconv.Atoi(ingressAndPort[len(ingressAndPort)-1])
+	port, err := signature.ParsePortSegment(ingressAndPort[len(ingressAndPort)-1])
 	if err != nil {
 		return parsedRoute{}, fmt.Errorf("invalid port format: %w", err)
 	}

@@ -16,11 +16,14 @@
 
 package com.alibaba.opensandbox.sandbox.internal
 
+import com.alibaba.opensandbox.sandbox.ProtectedHeadersRedirectInterceptor
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,6 +31,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.slf4j.LoggerFactory
 import java.io.IOException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
@@ -42,6 +47,28 @@ import java.util.concurrent.TimeUnit
 internal object LifecycleMetricsReporter {
     private val logger = LoggerFactory.getLogger(LifecycleMetricsReporter::class.java)
     private val jsonMediaType = "application/json".toMediaType()
+    private val sharedClient: OkHttpClient by lazy {
+        val executor =
+            ThreadPoolExecutor(
+                0,
+                Int.MAX_VALUE,
+                30L,
+                TimeUnit.SECONDS,
+                SynchronousQueue(),
+            ) { runnable ->
+                Thread(runnable, "opensandbox-lifecycle-metrics").apply { isDaemon = true }
+            }
+        val dispatcher =
+            Dispatcher(executor).apply {
+                maxRequests = 8
+                maxRequestsPerHost = 4
+            }
+        OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(4, 30L, TimeUnit.SECONDS))
+            .addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
+            .build()
+    }
 
     /**
      * Best-effort reports the sandbox.create latency event. Never throws.
@@ -101,19 +128,7 @@ internal object LifecycleMetricsReporter {
                 }
             }
 
-            // When the caller supplies an OkHttpClient, they own its lifecycle. Otherwise
-            // we create a client for this single fire-and-forget request and tear it down
-            // in the callback so that high-churn create paths (e.g. SandboxPool prewarm)
-            // do not accumulate OkHttp dispatcher threads or idle connections.
-            val effectiveClient: OkHttpClient
-            val sdkOwnsClient: Boolean
-            if (client != null) {
-                effectiveClient = client
-                sdkOwnsClient = false
-            } else {
-                effectiveClient = defaultClient(connectionConfig)
-                sdkOwnsClient = true
-            }
+            val effectiveClient = client ?: defaultClient(connectionConfig)
 
             try {
                 effectiveClient.newCall(requestBuilder.build()).enqueue(
@@ -122,11 +137,7 @@ internal object LifecycleMetricsReporter {
                             call: Call,
                             e: IOException,
                         ) {
-                            try {
-                                logger.debug("Failed to report sandbox.create metrics: {}", e.message)
-                            } finally {
-                                if (sdkOwnsClient) shutdownQuietly(effectiveClient)
-                            }
+                            logger.debug("Failed to report sandbox.create metrics: {}", e.message)
                         }
 
                         override fun onResponse(
@@ -138,8 +149,6 @@ internal object LifecycleMetricsReporter {
                                 response.use { it.body?.string() }
                             } catch (_: Exception) {
                                 // ignore — best effort
-                            } finally {
-                                if (sdkOwnsClient) shutdownQuietly(effectiveClient)
                             }
                         }
                     },
@@ -147,28 +156,10 @@ internal object LifecycleMetricsReporter {
             } catch (e: Exception) {
                 // Never let telemetry disrupt the caller.
                 logger.debug("Failed to enqueue sandbox.create metrics request: {}", e.message)
-                if (sdkOwnsClient) shutdownQuietly(effectiveClient)
             }
         } catch (e: Exception) {
             // Payload/URL/request construction failed (e.g. invalid baseUrl). Swallow.
             logger.debug("Failed to build sandbox.create metrics request: {}", e.message)
-        }
-    }
-
-    /**
-     * Shuts down an SDK-owned OkHttpClient created solely for a single
-     * telemetry request. Never throws.
-     */
-    private fun shutdownQuietly(client: OkHttpClient) {
-        try {
-            client.dispatcher.executorService.shutdown()
-        } catch (_: Exception) {
-            // ignore
-        }
-        try {
-            client.connectionPool.evictAll()
-        } catch (_: Exception) {
-            // ignore
         }
     }
 
@@ -200,7 +191,7 @@ internal object LifecycleMetricsReporter {
 
     private fun defaultClient(connectionConfig: ConnectionConfig): OkHttpClient {
         val timeoutMs = maxOf(1L, connectionConfig.requestTimeout.toMillis())
-        return OkHttpClient.Builder()
+        return sharedClient.newBuilder()
             .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
             .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)

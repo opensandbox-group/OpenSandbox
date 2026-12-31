@@ -20,15 +20,16 @@ import (
 	gerrors "errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"reflect"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -46,12 +47,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/strategy"
 	taskscheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler"
 	mock_scheduler "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/scheduler/mock"
+	controllerutils "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/controller"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 )
 
@@ -68,6 +71,19 @@ var _ = Describe("BatchSandbox Controller", func() {
 		timeout  = 30 * time.Second
 		interval = 5 * time.Second
 	)
+	It("rejects a Pod name prefix with a named or auto-assigned pool at admission", func() {
+		for _, pool := range []string{"warm", "*"} {
+			bs := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "prefix-admission", Namespace: "default"},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool, PodNamePrefix: "worker"},
+			}
+			err := k8sClient.Create(ctx, bs, client.DryRunAll)
+			Expect(errors.IsInvalid(err)).To(BeTrue(), "pool %q: %v", pool, err)
+			bs.Spec.PodNamePrefix = ""
+			Expect(k8sClient.Create(ctx, bs, client.DryRunAll)).To(Succeed())
+		}
+	})
+
 	// None Pooling Mode
 	Context("When create new batch sandbox, create pod base on pod template", func() {
 		const resourceBaseName = "test-batch-sandbox"
@@ -304,6 +320,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 							},
 						},
 					},
+					PodNamePrefix: "worker-v2.1",
 					ShardPatches: []runtime.RawExtension{
 						{
 							Raw: []byte(`{"spec":{"containers":[{"name":"main","command":["custom-command-0"]}]}}`),
@@ -362,6 +379,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(idx).To(BeNumerically(">=", 0))
 					g.Expect(idx).To(BeNumerically("<", int(*bs.Spec.Replicas)))
+					g.Expect(pod.Name).To(Equal(batchSandboxPodName(bs, idx)))
 
 					// Verify the command was patched
 					g.Expect(len(pod.Spec.Containers)).To(BeNumerically(">", 0))
@@ -379,6 +397,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 	// Pooling Mode
 	Context("When create new batch sandbox, get pod from pool", func() {
 		const resourceBaseName = "test-batch-sandbox-pooling-mode"
+		const poolName = "test-pool"
 		var replicas int32 = 3
 		ctx := context.Background()
 
@@ -396,7 +415,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 				},
 				Spec: sandboxv1alpha1.BatchSandboxSpec{
 					Replicas: ptr.To(replicas),
-					PoolRef:  "test-pool",
+					PoolRef:  poolName,
 				},
 			}
 			Expect(k8sClient.Create(ctx, resource)).Should(Succeed())
@@ -417,7 +436,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
 		})
 
-		It("should successfully update batch sandbox status, sbx endpoints info when get pod from pool alloc", func() {
+		It("should publish endpoints after pool allocation and refresh them when a pooled Pod changes", func() {
 			// mock pool allocation
 			mockPods := []string{}
 			for i := range replicas {
@@ -425,6 +444,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 					ObjectMeta: metav1.ObjectMeta{
 						Namespace: typeNamespacedName.Namespace,
 						Name:      fmt.Sprintf("test-pod-%d", i),
+						Labels:    map[string]string{labelPoolName: poolName},
 					},
 					Spec: v1.PodSpec{
 						Containers: []v1.Container{
@@ -454,9 +474,7 @@ var _ = Describe("BatchSandbox Controller", func() {
 
 			Eventually(func(g Gomega) {
 				bs := &sandboxv1alpha1.BatchSandbox{}
-				if err := k8sClient.Get(ctx, typeNamespacedName, bs); err != nil {
-					return
-				}
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, bs)).To(Succeed())
 				g.Expect(bs.Status.ObservedGeneration).To(Equal(bs.Generation))
 				g.Expect(bs.Status.Replicas).To(Equal(*bs.Spec.Replicas))
 
@@ -479,6 +497,22 @@ var _ = Describe("BatchSandbox Controller", func() {
 					}
 				}
 				g.Expect(gotIPs).To(Equal(expectedIPs), "endpoints should be ordered by pool allocation order, unassigned pods should have empty string")
+			}, timeout, interval).Should(Succeed())
+
+			By("refreshing the sandbox endpoint after updating only the pooled Pod status")
+			podKey := types.NamespacedName{Namespace: typeNamespacedName.Namespace, Name: mockPods[0]}
+			Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				pod := &corev1.Pod{}
+				if err := k8sManager.GetAPIReader().Get(ctx, podKey, pod); err != nil {
+					return err
+				}
+				pod.Status.PodIP = "1.2.3.10"
+				return k8sClient.Status().Update(ctx, pod)
+			})).To(Succeed())
+			Eventually(func(g Gomega) {
+				bs := &sandboxv1alpha1.BatchSandbox{}
+				g.Expect(k8sClient.Get(ctx, typeNamespacedName, bs)).To(Succeed())
+				g.Expect(bs.Annotations[annotationSandboxEndpoints]).To(MatchJSON(`["1.2.3.10","","1.2.3.3"]`))
 			}, timeout, interval).Should(Succeed())
 		})
 	})
@@ -624,10 +658,9 @@ func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
 		}
 	)
 	type fields struct {
-		Client         client.Client
-		Scheme         *runtime.Scheme
-		Recorder       record.EventRecorder
-		taskSchedulers sync.Map
+		Client   client.Client
+		Scheme   *runtime.Scheme
+		Recorder record.EventRecorder
 	}
 	type args struct {
 		ctx      context.Context
@@ -717,6 +750,7 @@ func TestBatchSandboxReconciler_scheduleTasks(t *testing.T) {
 }
 
 func TestFindBatchSandboxesForPooledPod(t *testing.T) {
+	ctx := context.Background()
 	allocated := &sandboxv1alpha1.BatchSandbox{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "allocated",
@@ -748,10 +782,19 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 		},
 		Spec: sandboxv1alpha1.BatchSandboxSpec{PoolRef: "shared-pool"},
 	}
+	otherNamespace := allocated.DeepCopy()
+	otherNamespace.Namespace = "other-namespace"
+	longPool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{
+		Name: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		UID:  "1f09e86e-a4f1-4575-a78b-5596226a1365",
+	}}
+	longAllocated := allocated.DeepCopy()
+	longAllocated.Name = "long-allocated"
+	longAllocated.Spec.PoolRef = longPool.Name
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(testscheme).
-		WithIndex(&sandboxv1alpha1.BatchSandbox{}, fieldindex.IndexNameForPoolRef, fieldindex.PoolRefIndexFunc).
-		WithObjects(allocated, released, other).
+		WithIndex(&sandboxv1alpha1.BatchSandbox{}, allocatedPoolPodIndex, allocatedPoolPodKeys).
+		WithObjects(allocated, released, other, otherNamespace, longAllocated).
 		Build()
 	reconciler := &BatchSandboxReconciler{Client: fakeClient}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -760,17 +803,136 @@ func TestFindBatchSandboxesForPooledPod(t *testing.T) {
 		Labels:    map[string]string{labelPoolName: "shared-pool"},
 	}}
 
-	requests := reconciler.findBatchSandboxesForPooledPod(context.Background(), pod)
-
-	want := []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: "default", Name: "allocated"}}}
-	if !reflect.DeepEqual(requests, want) {
-		t.Fatalf("findBatchSandboxesForPooledPod() = %v, want %v", requests, want)
+	checkRequests := func(sandboxes ...*sandboxv1alpha1.BatchSandbox) {
+		t.Helper()
+		var expected []reconcile.Request
+		for _, sandbox := range sandboxes {
+			expected = append(expected, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)})
+		}
+		require.ElementsMatch(t, expected, reconciler.findBatchSandboxesForPooledPod(ctx, pod))
 	}
 
+	checkRequests(allocated)
 	pod.Labels[labelPoolName] = "unrelated-pool"
-	if requests := reconciler.findBatchSandboxesForPooledPod(context.Background(), pod); len(requests) != 0 {
-		t.Fatalf("findBatchSandboxesForPooledPod() for unrelated pool = %v, want none", requests)
+	checkRequests()
+	pod.Labels[labelPoolName] = "shared-pool"
+
+	pod.Name = "idle-pod"
+	checkRequests()
+	pod.Name = "pool-pod"
+
+	allocated.Annotations[annoAllocReleaseKey] = `{"pods":["pool-pod"]}`
+	require.NoError(t, fakeClient.Update(ctx, allocated))
+	checkRequests()
+
+	other.Annotations[annoAllocStatusKey] = `{"pods":["pool-pod","pool-pod"],"poolRef":"shared-pool","generation":42}`
+	require.NoError(t, fakeClient.Update(ctx, other))
+	checkRequests(other)
+
+	delete(allocated.Annotations, annoAllocReleaseKey)
+	require.NoError(t, fakeClient.Update(ctx, allocated))
+	checkRequests(allocated, other)
+
+	pod.Labels[labelPoolName] = "uid_" + string(longPool.UID)
+	checkRequests()
+	owner := metav1.NewControllerRef(longPool, sandboxv1alpha1.SchemeBuilder.GroupVersion.WithKind("Pool"))
+	pod.OwnerReferences = []metav1.OwnerReference{*owner}
+	checkRequests(longAllocated)
+	pod.OwnerReferences[0].UID = "different-pool"
+	checkRequests()
+}
+
+func TestBatchSandboxPodName(t *testing.T) {
+	bs := &sandboxv1alpha1.BatchSandbox{ObjectMeta: metav1.ObjectMeta{Name: "sandbox", UID: "uid-1"}}
+	require.Equal(t, "sandbox-12", batchSandboxPodName(bs, 12))
+
+	bs.Spec.PodNamePrefix = "worker-v2.1"
+	first := batchSandboxPodName(bs, 0)
+	require.Regexp(t, `^worker-v2\.1-[a-f0-9]{16}-0$`, first)
+	require.Equal(t, first, batchSandboxPodName(bs.DeepCopy(), 0))
+	require.Equal(t, first[:len(first)-1]+"12", batchSandboxPodName(bs, 12))
+
+	bs.UID = "uid-2"
+	require.NotEqual(t, first, batchSandboxPodName(bs, 0))
+}
+
+// TestScaleBatchSandboxAppliesShardPatchAgainstAPIServer creates the patched
+// Pods on a real API server, which rejects a Pod that still carries what the
+// patch removed, such as a volume with two sources.
+func TestScaleBatchSandboxAppliesShardPatchAgainstAPIServer(t *testing.T) {
+	testEnvironment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
 	}
+	config, err := testEnvironment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
+
+	apiClient, err := client.New(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	ctx := context.Background()
+	r := &BatchSandboxReconciler{Client: apiClient, Scheme: testscheme, Recorder: record.NewFakeRecorder(10)}
+
+	scale := func(t *testing.T, name string, template corev1.PodTemplateSpec, patch string) *corev1.Pod {
+		bs := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: sandboxv1alpha1.BatchSandboxSpec{
+				Replicas:     ptr.To(int32(1)),
+				Template:     &template,
+				ShardPatches: []runtime.RawExtension{{Raw: []byte(patch)}},
+			},
+		}
+		require.NoError(t, apiClient.Create(ctx, bs))
+		t.Cleanup(func() {
+			batchSandboxScaleExpectations.DeleteExpectations(controllerutils.GetControllerKey(bs))
+		})
+		require.NoError(t, r.scaleBatchSandbox(ctx, bs, bs.Spec.Template, nil))
+
+		pod := &corev1.Pod{}
+		require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: name + "-0"}, pod))
+		return pod
+	}
+
+	t.Run("what the patch removes is gone from the Pod", func(t *testing.T) {
+		template := corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"tier": "gold", "app": "sandbox"}},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "sidecar", Image: "sidecar:1", Command: []string{"/sidecar"}, Env: []corev1.EnvVar{{Name: "TOKEN", Value: "sidecar-only"}}},
+					{Name: "main", Image: "main:1"},
+				},
+				Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
+			},
+		}
+		pod := scale(t, "shard-patch-removal", template, `{
+			"metadata": {"labels": {"tier": null}},
+			"spec": {
+				"containers": [{"name": "sidecar", "$patch": "delete"}],
+				"volumes": [{"name": "data", "emptyDir": null, "hostPath": {"path": "/mnt/data"}}]
+			}
+		}`)
+
+		require.Len(t, pod.Spec.Containers, 1)
+		require.Equal(t, "main", pod.Spec.Containers[0].Name)
+		require.Empty(t, pod.Spec.Containers[0].Command)
+		require.Empty(t, pod.Spec.Containers[0].Env)
+		require.Nil(t, pod.Spec.Volumes[0].EmptyDir)
+		require.Equal(t, "/mnt/data", pod.Spec.Volumes[0].HostPath.Path)
+		require.NotContains(t, pod.Labels, "tier")
+		require.Equal(t, "sandbox", pod.Labels["app"])
+	})
+
+	t.Run("a template without labels still gets the controller labels", func(t *testing.T) {
+		template := corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "main:1"}}},
+		}
+		pod := scale(t, "shard-patch-unlabeled", template, `{"spec": {"containers": [{"name": "main", "command": ["/shard"]}]}}`)
+
+		require.Equal(t, []string{"/shard"}, pod.Spec.Containers[0].Command)
+		require.Equal(t, "0", pod.Labels[labelBatchSandboxPodIndexKey])
+		require.Equal(t, "shard-patch-unlabeled", pod.Labels[labelBatchSandboxNameKey])
+	})
 }
 
 func Test_parseIndex(t *testing.T) {

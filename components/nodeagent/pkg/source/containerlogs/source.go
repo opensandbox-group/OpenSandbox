@@ -35,6 +35,7 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/config"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/registry"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/store"
@@ -44,9 +45,11 @@ import (
 )
 
 const (
-	sourceName = api.SourceNameContainerLogs
+	sourceName     = api.SourceNameContainerLogs
+	watchBatchSize = 4096
 	// This must not exceed the state package's on-disk checkpoint limit.
 	maxFingerprintHashBytes = 4096
+	placeholderRecordID     = "0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 var logNamePattern = regexp.MustCompile(`^(\d+)\.log(?:\.(.+))?$`)
@@ -72,7 +75,9 @@ func init() {
 			return nil, err
 		}
 		cfg := dependencies.Config
-		return newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg)}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError), nil
+		source := newSource(sourceConfig{LogRoot: cfg.LogRoot, MaxLineBytes: cfg.MaxLineBytes, PartialTimeout: cfg.PartialTimeout, ReconcileInterval: config.InternalReconcileInterval, EndedStateRetention: cfg.EndedStateRetention, PruneEndedState: pruneEndedState(cfg), PerSandboxQueueBytes: cfg.PerSandboxQueueBytes}, dependencies.Store, checkpoints, dependencies.Logger, dependencies.OnError)
+		source.onWatchOverflow = dependencies.OnWatchOverflow
+		return source, nil
 	})
 }
 
@@ -93,20 +98,22 @@ type checkpointStore interface {
 var _ checkpointStore = state.LegacyContainerLogCheckpoint(nil)
 
 type sourceConfig struct {
-	LogRoot             string
-	MaxLineBytes        int
-	PartialTimeout      time.Duration
-	ReconcileInterval   time.Duration
-	EndedStateRetention time.Duration
-	PruneEndedState     bool
+	LogRoot              string
+	MaxLineBytes         int
+	PartialTimeout       time.Duration
+	ReconcileInterval    time.Duration
+	EndedStateRetention  time.Duration
+	PruneEndedState      bool
+	PerSandboxQueueBytes int64
 }
 
 type containerLogSource struct {
-	cfg     sourceConfig
-	store   store.View
-	state   checkpointStore
-	log     logger.Logger
-	onError func(error)
+	cfg             sourceConfig
+	store           store.View
+	state           checkpointStore
+	log             logger.Logger
+	onError         func(error)
+	onWatchOverflow func(bool)
 
 	mu                           sync.Mutex
 	streams                      map[string]*streamRuntime
@@ -114,6 +121,7 @@ type containerLogSource struct {
 	cancel                       context.CancelFunc
 	done                         chan struct{}
 	scanCursor                   int
+	overflowScope                string
 	epochID                      string
 	watches                      map[string]watchIdentity
 	pendingRootWatchReplacements map[string]map[string]struct{}
@@ -137,6 +145,10 @@ type streamRuntime struct {
 	stableEOF   int
 	outcome     api.SourceOutcome
 	persisted   state.SourceStream
+
+	// Only emitted spans are indexed, in their order in pending. Both
+	// structures are protected by mu and advanced after a successful commit.
+	pendingByToken map[string][]*pendingSpan
 }
 
 type streamResource struct {
@@ -274,17 +286,18 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 		}
 		runtime.mu.Lock()
 		oldGuarantee := runtime.persisted.Guarantee
-		oldComplete := make([]bool, len(runtime.pending))
-		oldReasons := make([][]string, len(runtime.pending))
-		for index, pending := range runtime.pending {
-			oldComplete[index] = pending.complete
-			oldReasons[index] = append([]string(nil), pending.dropReasons...)
+		type spanUndo struct {
+			complete    bool
+			dropReasons []string
 		}
+		// Save each touched span once. A blocked prefix can leave many already
+		// acknowledged spans unrelated to this group in pending.
+		undo := make(map[*pendingSpan]spanUndo)
 		rollback := func() {
 			runtime.persisted.Guarantee = oldGuarantee
-			for index, pending := range runtime.pending {
-				pending.complete = oldComplete[index]
-				pending.dropReasons = oldReasons[index]
+			for pending, old := range undo {
+				pending.complete = old.complete
+				pending.dropReasons = old.dropReasons
 			}
 		}
 		for _, item := range group.items {
@@ -299,7 +312,7 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 				runtime.mu.Unlock()
 				return api.Permanent(fmt.Errorf("stream guarantee changed from %q to %q", runtime.persisted.Guarantee, result.Guarantee))
 			}
-			indices, err := runtime.pendingForToken(result.Token.ID, value.Spans)
+			spans, err := runtime.pendingForToken(result.Token.ID, value.Spans)
 			if err != nil {
 				if runtime.allCommitted(value.Spans) {
 					continue
@@ -308,17 +321,20 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 				runtime.mu.Unlock()
 				return api.Permanent(err)
 			}
-			for _, index := range indices {
-				runtime.pending[index].complete = true
+			for _, pending := range spans {
+				if _, saved := undo[pending]; !saved {
+					undo[pending] = spanUndo{complete: pending.complete, dropReasons: append([]string(nil), pending.dropReasons...)}
+				}
+				pending.complete = true
 				for _, reason := range value.DropReasons {
-					runtime.pending[index].dropReasons = api.AddLossReason(runtime.pending[index].dropReasons, reason)
+					pending.dropReasons = api.AddLossReason(pending.dropReasons, reason)
 				}
 				if result.Disposition == api.AckIntentionalDrop {
 					reason := result.Reason
 					if reason == "" {
 						reason = "pipeline-policy-drop"
 					}
-					runtime.pending[index].dropReasons = api.AddLossReason(runtime.pending[index].dropReasons, reason)
+					pending.dropReasons = api.AddLossReason(pending.dropReasons, reason)
 				}
 			}
 			if runtime.persisted.Guarantee == "" {
@@ -424,16 +440,19 @@ func (s *containerLogSource) acknowledgedEndState(current state.SourceStream, re
 	return next, true, nil
 }
 
-func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]int, error) {
-	var indices []int
-	for index, pending := range r.pending {
-		if pending.tokenID == tokenID {
-			indices = append(indices, index)
-		}
+func (r *streamRuntime) assignPendingToken(pending *pendingSpan, tokenID string) {
+	pending.tokenID = tokenID
+	if r.pendingByToken == nil {
+		r.pendingByToken = make(map[string][]*pendingSpan)
 	}
+	r.pendingByToken[tokenID] = append(r.pendingByToken[tokenID], pending)
+}
+
+func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]*pendingSpan, error) {
+	indexed := r.pendingByToken[tokenID]
 	var pendingSpans []sourceSpan
-	for _, index := range indices {
-		pendingSpans = appendSourceSpan(pendingSpans, r.pending[index].span)
+	for _, pending := range indexed {
+		pendingSpans = appendSourceSpan(pendingSpans, pending.span)
 	}
 	if len(pendingSpans) != len(spans) {
 		return nil, errors.New("ack token does not match pending source spans")
@@ -443,7 +462,7 @@ func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]i
 			return nil, errors.New("ack token source span identity mismatch")
 		}
 	}
-	return indices, nil
+	return indexed, nil
 }
 
 func (r *streamRuntime) allCommitted(spans []sourceSpan) bool {
@@ -594,6 +613,24 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 	}
 	runtime.persisted = next
 	runtime.outcome = outcomeFromState(next)
+	// The committed prefix is also a prefix of each affected token's
+	// index. Retire each span once, including partially committed tokens.
+	for _, pending := range runtime.pending[:count] {
+		if pending.tokenID == "" {
+			continue
+		}
+		indexed := runtime.pendingByToken[pending.tokenID]
+		indexed[0] = nil
+		if len(indexed) == 1 {
+			delete(runtime.pendingByToken, pending.tokenID)
+		} else {
+			runtime.pendingByToken[pending.tokenID] = indexed[1:]
+		}
+	}
+	if len(runtime.pendingByToken) == 0 {
+		runtime.pendingByToken = nil
+	}
+	clear(runtime.pending[:count])
 	runtime.pending = runtime.pending[count:]
 	return nil
 }
@@ -601,7 +638,7 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 func (s *containerLogSource) run(ctx context.Context) {
 	defer close(s.done)
 	defer close(s.out)
-	watcher, err := fsnotify.NewWatcher()
+	watcher, err := fsnotify.NewBufferedWatcher(watchBatchSize)
 	if err != nil {
 		s.fail(err)
 		return
@@ -611,19 +648,16 @@ func (s *containerLogSource) run(ctx context.Context) {
 		s.fail(err)
 		return
 	}
-	if err := s.scanAll(ctx, watcher); err != nil {
-		s.fail(err)
-	}
 	ticker := time.NewTicker(s.cfg.ReconcileInterval)
 	defer ticker.Stop()
+	s.reconcile(ctx, watcher, false)
 	for {
+		var tick time.Time
+		var overflow bool
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.store.Changes():
-			if err := s.scanAll(ctx, watcher); err != nil {
-				s.fail(err)
-			}
 		case event, ok := <-watcher.Events:
 			if !ok {
 				if err := s.recordWatchDiscontinuityAll("event-channel-closed"); err != nil {
@@ -632,14 +666,9 @@ func (s *containerLogSource) run(ctx context.Context) {
 				s.fail(errors.New("fsnotify event channel closed"))
 				return
 			}
-			if event.Name != "" {
-				if err := s.recordUnobservedWatchEvent(event); err != nil {
-					s.fail(err)
-					continue
-				}
-				if err := s.scanAll(ctx, watcher); err != nil {
-					s.fail(err)
-				}
+			if err := s.recordWatchBatch(watcher.Events, event); err != nil {
+				s.fail(err)
+				continue
 			}
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -649,21 +678,92 @@ func (s *containerLogSource) run(ctx context.Context) {
 				s.fail(errors.New("fsnotify error channel closed"))
 				return
 			}
-			if err != nil {
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, fsnotify.ErrEventOverflow) {
+				overflow = true
+			} else {
 				if recordErr := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); recordErr != nil {
 					s.fail(recordErr)
 					return
 				}
 				s.fail(fmt.Errorf("fsnotify: %w", err))
-				if scanErr := s.scanAll(ctx, watcher); scanErr != nil {
-					s.fail(scanErr)
-				}
 			}
-		case now := <-ticker.C:
-			if err := s.scanAll(ctx, watcher); err != nil {
-				s.fail(err)
+		case tick = <-ticker.C:
+		}
+		s.reconcile(ctx, watcher, overflow)
+		if !tick.IsZero() {
+			s.flushExpired(ctx, tick)
+		}
+	}
+}
+
+func (s *containerLogSource) recordWatchBatch(events <-chan fsnotify.Event, first fsnotify.Event) error {
+	if err := s.recordUnobservedWatchEvent(first); err != nil {
+		return err
+	}
+	// Rescan at the first non-write event while rotated files may still exist.
+	if first.Op != fsnotify.Write {
+		return nil
+	}
+	pending := len(events)
+	if pending == 0 {
+		return nil
+	}
+	seen := map[fsnotify.Event]bool{first: true}
+	for range pending {
+		event := <-events
+		if event.Op != fsnotify.Write {
+			return s.recordUnobservedWatchEvent(event)
+		}
+		if !seen[event] {
+			seen[event] = true
+			if err := s.recordUnobservedWatchEvent(event); err != nil {
+				return err
 			}
-			s.flushExpired(ctx, now)
+		}
+	}
+	return nil
+}
+
+func (s *containerLogSource) recordOverflow(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Reuse one gap until a complete scan succeeds, including for streams
+	// that start monitoring during an interrupted scan.
+	if s.overflowScope == "" {
+		s.overflowScope = "watch-error-" + uuid.NewString()
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(true)
+		}
+		s.log.Warnf("container log watch overflow; recording coverage gap and rescanning: %v", fsnotify.ErrEventOverflow)
+	}
+	return s.recordWatchDiscontinuityAll(s.overflowScope)
+}
+
+func (s *containerLogSource) reconcile(ctx context.Context, watcher *fsnotify.Watcher, overflow bool) {
+	if overflow || s.overflowScope != "" {
+		if err := s.recordOverflow(ctx); err != nil {
+			s.fail(err)
+			return
+		}
+	}
+	if err := s.scanAll(ctx, watcher); err != nil {
+		// Yield to the event loop if finalization encounters another overflow.
+		if errors.Is(err, fsnotify.ErrEventOverflow) {
+			err = s.recordOverflow(ctx)
+		}
+		if err != nil {
+			s.fail(err)
+		}
+		return
+	}
+	if s.overflowScope != "" {
+		s.overflowScope = ""
+		if s.onWatchOverflow != nil {
+			s.onWatchOverflow(false)
 		}
 	}
 }
@@ -719,6 +819,10 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 }
 
 func isRecognizedLogArtifact(path string) bool {
+	// Like discoverDirectory, ignore kubelet's temporary files during compression.
+	if strings.HasSuffix(path, ".tmp") {
+		return false
+	}
 	name := strings.TrimSuffix(filepath.Base(path), ".gz")
 	return logNamePattern.MatchString(name)
 }
@@ -799,12 +903,12 @@ func (s *containerLogSource) resumeMonitoring(runtime *streamRuntime, leafWatche
 		if !leafWatched {
 			return nil
 		}
-		hadPriorProgress := len(runtime.files) > 0 || next.Revision > 1 || next.AcknowledgedRevision > 0 || next.FinalizingRevision > 0 || len(next.Drops) > 0 || len(next.Gaps) > 0
-		if hadPriorProgress {
+		if hasProgressLocked(runtime) {
 			return api.Permanent(fmt.Errorf("source stream %q has progress without a coverage boundary", next.StreamRef))
 		}
 		next.CoverageStartedAt = canonicalCoverageBoundary(time.Now())
 		next.MonitoringEpoch = s.epochID
+		next.UnadoptedDeadline = nil
 		changed = true
 	} else if next.MonitoringEpoch != s.epochID {
 		reason := "monitor-interrupted"
@@ -957,7 +1061,7 @@ func (s *containerLogSource) recordWatchDiscontinuity(runtime *streamRuntime, sc
 
 func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logDirectory string) (bool, error) {
 	hadRelevantActivity := false
-	for {
+	for range watchBatchSize {
 		select {
 		case event, ok := <-watcher.Events:
 			if !ok {
@@ -979,6 +1083,9 @@ func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logD
 				}
 				return true, errors.New("fsnotify error channel closed")
 			}
+			if errors.Is(watchErr, fsnotify.ErrEventOverflow) {
+				return true, watchErr
+			}
 			if watchErr != nil {
 				if err := s.recordWatchDiscontinuityAll("watch-error-" + uuid.NewString()); err != nil {
 					return true, err
@@ -989,6 +1096,7 @@ func (s *containerLogSource) drainWatcherSignals(watcher *fsnotify.Watcher, logD
 			return hadRelevantActivity, nil
 		}
 	}
+	return true, nil
 }
 
 func watchEventRelevantToStream(logDirectory, eventName string) bool {
@@ -1161,13 +1269,46 @@ func (s *containerLogSource) scanAll(ctx context.Context, watcher *fsnotify.Watc
 	return nil
 }
 
+// hasProgressLocked reports whether runtime has read, dropped or finalized
+// anything. The caller holds runtime.mu.
+func hasProgressLocked(runtime *streamRuntime) bool {
+	persisted := runtime.persisted
+	return len(runtime.files) > 0 || persisted.Revision > 1 || persisted.AcknowledgedRevision > 0 || persisted.FinalizingRevision > 0 || len(persisted.Drops) > 0 || len(persisted.Gaps) > 0
+}
+
+// unadoptedExpiredLocked reports whether runtime belongs to a Pod that ended
+// before kubelet created its log directory, and the directory has had the
+// same window to appear that late data gets after an end. Such a stream was
+// never adopted, so it can never end; nothing was observed, so nothing is
+// finalized. The deadline is persisted the first time the stream is seen this
+// way, so restarts do not extend the window. The caller holds runtime.mu.
+func (s *containerLogSource) unadoptedExpiredLocked(runtime *streamRuntime, now time.Time) (bool, error) {
+	if runtime.ended || !runtime.resource.Terminated || !runtime.persisted.CoverageStartedAt.IsZero() || hasProgressLocked(runtime) {
+		return false, nil
+	}
+	if runtime.persisted.UnadoptedDeadline == nil {
+		next := runtime.persisted
+		deadline := now.UTC().Add(s.cfg.EndedStateRetention)
+		next.UnadoptedDeadline = &deadline
+		if err := s.state.PutSourceStream(next); err != nil {
+			return false, err
+		}
+		runtime.persisted = next
+	}
+	return !now.Before(*runtime.persisted.UnadoptedDeadline), nil
+}
+
 func (s *containerLogSource) pruneEndedRuntime(streamRef api.StreamRef, runtime *streamRuntime, now time.Time) (bool, error) {
 	runtime.mu.Lock()
-	eligible := runtime.ended && runtime.endAcked && runtime.persisted.RepairDeadline != nil && !now.Before(*runtime.persisted.RepairDeadline)
+	endedExpired := runtime.ended && runtime.endAcked && runtime.persisted.RepairDeadline != nil && !now.Before(*runtime.persisted.RepairDeadline)
+	unadoptedExpired, err := s.unadoptedExpiredLocked(runtime, now)
 	logDirectory := runtime.resource.LogDirectory
 	podUID := runtime.resource.PodUID
 	runtime.mu.Unlock()
-	if !eligible {
+	if err != nil {
+		return false, err
+	}
+	if !endedExpired && !unadoptedExpired {
 		return false, nil
 	}
 	if _, err := os.Stat(logDirectory); err == nil {
@@ -1176,16 +1317,13 @@ func (s *containerLogSource) pruneEndedRuntime(streamRef api.StreamRef, runtime 
 		return false, err
 	}
 	s.store.Forget(podUID)
-	if !s.cfg.PruneEndedState {
-		s.mu.Lock()
-		if s.streams[streamRef.ID] == runtime {
-			delete(s.streams, streamRef.ID)
+	// A durable-file sink keeps an ended stream's state until it collects the
+	// stream's files. A never-adopted stream sent nothing, so there is nothing
+	// to collect and its state goes now.
+	if s.cfg.PruneEndedState || unadoptedExpired {
+		if err := s.state.DeleteStream(streamRef.ID); err != nil {
+			return false, err
 		}
-		s.mu.Unlock()
-		return true, nil
-	}
-	if err := s.state.DeleteStream(streamRef.ID); err != nil {
-		return false, err
 	}
 	s.mu.Lock()
 	if s.streams[streamRef.ID] == runtime {
@@ -1466,14 +1604,14 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 			flushedMalformedLines = malformedLines
 			malformedLines = 0
 		}
-		runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: fileState})
-		record := runtime.assembler.consume(line, span, time.Now())
+		appendPendingSpan(runtime, fileState, line, span)
+		records := runtime.assembler.consume(line, span, time.Now())
 		runtime.mu.Unlock()
 		if flushedMalformedLines > 0 {
 			s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, flushedMalformedLines)
 		}
-		if record != nil {
-			if err := s.emit(ctx, streamRef, runtime, *record); err != nil {
+		for _, record := range records {
+			if err := s.emit(ctx, streamRef, runtime, record); err != nil {
 				return false, err
 			}
 		}
@@ -1488,6 +1626,25 @@ func (s *containerLogSource) scanFile(ctx context.Context, streamRef api.StreamR
 		s.log.Warnf("dropping malformed CRI bytes path=%s start=%d end=%d lines=%d", path, malformedStart, malformedEnd, malformedLines)
 	}
 	return changed, nil
+}
+
+func appendPendingSpan(runtime *streamRuntime, file *fileRuntime, line criLine, span sourceSpan) {
+	key := partialKey{restart: span.restart, stream: line.Stream, repairGapID: span.RepairGapID}
+	current := runtime.assembler.streams[key]
+	if current != nil && len(runtime.pending) > 0 {
+		last := runtime.pending[len(runtime.pending)-1]
+		// Only extend the same unfinished logical record. Physical fragment
+		// counting stays in the assembler, including its 4097-fragment limit.
+		if last.file == file && last.tokenID == "" && !last.complete &&
+			sameSpan(last.span, current.spans[len(current.spans)-1]) &&
+			last.span.EndOffset == span.StartOffset && last.span.FileID == span.FileID &&
+			last.span.Path == span.Path && last.span.RepairGapID == span.RepairGapID &&
+			last.span.fingerprint == span.fingerprint {
+			last.span.EndOffset = span.EndOffset
+			return
+		}
+	}
+	runtime.pending = append(runtime.pending, &pendingSpan{span: span, file: file})
 }
 
 func appendCompletedDrop(runtime *streamRuntime, file *fileRuntime, span sourceSpan, reason string) {
@@ -1507,7 +1664,7 @@ func readPhysicalLine(reader *bufio.Reader, retainLimit int) ([]byte, int64, boo
 	if retainLimit < 1 {
 		retainLimit = 1
 	}
-	retained := make([]byte, 0, min(retainLimit, 4096))
+	var retained []byte
 	var consumed int64
 	for {
 		fragment, err := reader.ReadSlice('\n')
@@ -1580,7 +1737,7 @@ func (s *containerLogSource) emit(ctx context.Context, streamRef api.StreamRef, 
 		}
 		for _, span := range record.spans {
 			if pending.span.FileID == span.FileID && pending.span.Path == span.Path && pending.span.StartOffset >= span.StartOffset && pending.span.EndOffset <= span.EndOffset {
-				pending.tokenID = recordID
+				runtime.assignPendingToken(pending, recordID)
 				assigned++
 				break
 			}
@@ -1865,11 +2022,27 @@ func (s *containerLogSource) hydrateFiles(runtime *streamRuntime) error {
 	return nil
 }
 
+func fixedDeliveryCost(resource streamResource, streamRefID string) int64 {
+	r := resource.Resource
+	size := int64(len(placeholderRecordID) + len(placeholderRecordID) + len(sourceName) + len(streamRefID) + len(api.RecordKindContainerLog))
+	size += int64(len(r.SandboxID) + len(r.ClusterName) + len(r.Namespace) + len(r.PodName) + len(r.PodUID) + len(r.NodeName) + len(r.Container))
+	size += int64(3*64 + len("source") + len("container.") + len("stream") + len("log.file.path"))
+	size += int64(64 + len(streamformat.ContainerLogDirectoryMetadata) + len(resource.LogDirectory))
+	return size
+}
+
+func deliveryFitsBudget(perSandboxQueueBytes, fixedCost, tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool {
+	if perSandboxQueueBytes <= 0 {
+		return true
+	}
+	size := recordcost.BodyBytes(int64(bodyLen)) + recordcost.TokenBytes(tokenJSONLen) + fixedCost + int64(2*len(stream)+len(lastPath))
+	return size <= perSandboxQueueBytes
+}
+
 func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state.SourceStream) *streamRuntime {
-	return &streamRuntime{
+	runtime := &streamRuntime{
 		resource:    resource,
 		files:       make(map[string]*fileRuntime),
-		assembler:   newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout),
 		revision:    persisted.Revision,
 		ended:       persisted.Ended && persisted.AcknowledgedRevision >= persisted.Revision,
 		endAcked:    persisted.AcknowledgedRevision >= persisted.Revision,
@@ -1877,6 +2050,16 @@ func runtimeFromState(cfg sourceConfig, resource streamResource, persisted state
 		outcome:     outcomeFromState(persisted),
 		persisted:   persisted,
 	}
+	var fits spanBudgetFunc
+	if cfg.PerSandboxQueueBytes > 0 {
+		budget := cfg.PerSandboxQueueBytes
+		fixedCost := fixedDeliveryCost(resource, streamRef(resource).ID)
+		fits = func(tokenJSONLen int64, lastPath string, bodyLen int, stream string) bool {
+			return deliveryFitsBudget(budget, fixedCost, tokenJSONLen, lastPath, bodyLen, stream)
+		}
+	}
+	runtime.assembler = newAssembler(cfg.MaxLineBytes, cfg.PartialTimeout, fits)
+	return runtime
 }
 
 func freezeResource(resource streamResource) state.FrozenResource {

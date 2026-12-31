@@ -18,18 +18,34 @@ Abstract workload provider interface for Kubernetes resources.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Callable, Dict, List, Any, Optional
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Callable, Dict, List, Any, Mapping, Optional
 
-from opensandbox_server.api.schema import Endpoint, ImageSpec, NetworkPolicy, PlatformSpec, Volume
-from opensandbox_server.config import EgressUpstreamProxyConfig
+from fastapi import HTTPException, status
+from kubernetes.client import ApiException
+
+from opensandbox_server.api.schema import (
+    AllocationSummary,
+    CreateSandboxRequest,
+    Endpoint,
+    ImageSpec,
+    NetworkPolicy,
+    PlatformSpec,
+    Volume,
+)
+from opensandbox_server.config import AppConfig, EgressUpstreamProxyConfig
+from opensandbox_server.services.constants import SandboxErrorCodes
+
+if TYPE_CHECKING:
+    from opensandbox_server.services.k8s.client import K8sClient
+    from opensandbox_server.services.k8s.pool_service import PoolService
 
 
 @dataclass(frozen=True)
 class EgressWorkloadSettings:
     """All server- and request-derived settings needed to build an egress sidecar."""
 
-    network_policy: NetworkPolicy
+    network_policy: Optional[NetworkPolicy]
     image: str
     mode: str
     auth_token: Optional[str]
@@ -40,24 +56,49 @@ class EgressWorkloadSettings:
     resource_limits: Optional[Dict[str, str]]
     otlp_endpoint: Optional[str] = None
     upstream_proxy: Optional[EgressUpstreamProxyConfig] = None
+    dns_upstreams: Optional[List[str]] = None
+    sandbox_namespace: Optional[str] = None
+    tenant_name: Optional[str] = None
+    scan_env: Optional[Dict[str, str]] = None
+    # OSEP-0025 ES512 caller auth: Secret name and public kid only (never private PEM).
+    signing_key_secret_name: Optional[str] = None
+    signing_kid: Optional[str] = None
+
+    @property
+    def scan_quarantine(self) -> bool:
+        return bool(self.scan_env and self.scan_env.get("OPENSANDBOX_EGRESS_SCAN_DETECTION") == "quarantine")
 
 
 class WorkloadProvider(ABC):
     """
     Abstract interface for managing Kubernetes workload resources.
-    
-    This abstraction allows supporting different K8s resource types
-    (Pod, Job, StatefulSet, etc.) with a unified interface.
+
+    This abstraction allows supporting different workload CRDs
+    (BatchSandbox, agent-sandbox Sandbox, etc.) with a unified interface.
     """
-    
+
+    k8s_client: "K8sClient"
+    group: str
+    version: str
+    plural: str
+    expiration_field: Optional[str] = None
+
+    def __init__(
+        self,
+        k8s_client: Optional["K8sClient"] = None,
+        app_config: Optional[AppConfig] = None,
+    ) -> None:
+        if k8s_client is not None:
+            self.k8s_client = k8s_client
+
     @abstractmethod
     def create_workload(
         self,
         sandbox_id: str,
         namespace: str,
-        image_spec: ImageSpec,
-        entrypoint: List[str],
-        env: Dict[str, str],
+        image_spec: Optional[ImageSpec],
+        entrypoint: Optional[List[str]],
+        env: Mapping[str, Optional[str]],
         resource_limits: Dict[str, str],
         labels: Dict[str, str],
         expires_at: Optional[datetime],
@@ -68,31 +109,16 @@ class WorkloadProvider(ABC):
         platform: Optional[PlatformSpec] = None,
         annotations: Optional[Dict[str, str]] = None,
         resource_requests: Optional[Dict[str, str]] = None,
+        egress_signing_private_pem: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Create a new workload resource.
+        Create a new workload resource, raising ApiException on failure.
 
-        Args:
-            sandbox_id: Unique sandbox identifier
-            namespace: Kubernetes namespace
-            image_spec: Container image specification
-            entrypoint: Container entrypoint command
-            env: Environment variables
-            resource_limits: Resource limits (cpu, memory)
-            resource_requests: Resource requests (guaranteed minimums). When omitted, limits are used.
-            labels: Labels to apply to the workload
-            expires_at: Expiration time, or None for manual cleanup (no TTL)
-            execd_image: execd daemon image
-            extensions: General extension field for passing additional configuration.
-                This is a flexible field for various use cases (e.g., ``poolRef`` for pool-based creation).
-            egress_settings: Complete settings for an egress sidecar, or None when the workload does not require egress policy enforcement.
-            volumes: Optional list of volume mounts for the sandbox.
-
-        Returns:
-            Dict containing workload metadata (name, uid, etc.)
-
-        Raises:
-            ApiException: If creation fails
+        ``expires_at=None`` means no TTL (manual cleanup). ``resource_requests``
+        defaults to ``resource_limits`` when omitted. ``egress_settings`` is None
+        when no egress policy enforcement is needed. ``extensions`` is a general
+        field for provider extras (e.g. ``poolRef`` for pool-based creation,
+        where ``image_spec`` and ``entrypoint`` may be ``None``).
         """
         pass
     
@@ -102,46 +128,35 @@ class WorkloadProvider(ABC):
         """Return an unsubscribe callback, or None to use periodic checks only."""
         return None
 
+    def is_current_workload_event(self, namespace: str, obj: Dict[str, Any]) -> bool:
+        """Only reuse the exact object still readable from the shared informer."""
+        return self.k8s_client.get_cached_custom_object(
+            self.group, self.version, namespace, self.plural, obj["metadata"]["name"]
+        ) is obj
+
     @abstractmethod
-    def get_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
-        """
-        Get workload by sandbox ID.
-        
-        Args:
-            sandbox_id: Unique sandbox identifier
-            namespace: Kubernetes namespace
-            
-        Returns:
-            Workload object or None if not found
-        """
+    def get_workload(
+        self,
+        sandbox_id: str,
+        namespace: str,
+        *,
+        allow_informer_start: bool = True,
+    ) -> Optional[Any]:
+        """Get workload by sandbox ID; returns None when not found."""
         pass
     
     @abstractmethod
-    def delete_workload(self, sandbox_id: str, namespace: str) -> None:
-        """
-        Delete a workload resource.
+    def delete_workload(self, sandbox_id: str, namespace: str) -> Optional[Any]:
+        """Delete a workload resource, raising ApiException on failure.
 
-        Args:
-            sandbox_id: Unique sandbox identifier
-            namespace: Kubernetes namespace
-
-        Raises:
-            ApiException: If deletion fails
+        Return the workload object read before deletion, or None if the
+        provider did not read it.
         """
         pass
     
     @abstractmethod
     def list_workloads(self, namespace: str, label_selector: str) -> List[Any]:
-        """
-        List workloads matching label selector.
-        
-        Args:
-            namespace: Kubernetes namespace
-            label_selector: Label selector query
-            
-        Returns:
-            List of workload objects
-        """
+        """List workloads matching the label selector."""
         pass
     
     def list_workloads_all_namespaces(self, label_selector: str) -> List[Any]:
@@ -160,61 +175,156 @@ class WorkloadProvider(ABC):
         """
         return []
     
-    @abstractmethod
     def update_expiration(self, sandbox_id: str, namespace: str, expires_at: datetime) -> None:
-        """
-        Update workload expiration time.
-        
-        Args:
-            sandbox_id: Unique sandbox identifier
-            namespace: Kubernetes namespace
-            expires_at: New expiration time
-            
-        Raises:
-            Exception: If update fails
-        """
-        pass
+        """Set the absolute deadline requested by a manual renewal."""
+        workload = self.get_workload(sandbox_id, namespace)
+        if not workload:
+            raise ApiException(status=404, reason=f"Sandbox {sandbox_id} not found")
+        self._patch_expiration(workload["metadata"]["name"], namespace, expires_at)
+
+    def extend_expiration(
+        self, sandbox_id: str, namespace: str, workload: Any, expires_at: datetime
+    ) -> datetime:
+        """Preserve later deadlines and guard CRD writes with the observed resource version."""
+        if self.expiration_field is None:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail={
+                    "code": SandboxErrorCodes.API_NOT_SUPPORTED,
+                    "message": (
+                        f"Renew-on-access requires {type(self).__name__} to set "
+                        "expiration_field or implement extend_expiration atomically."
+                    ),
+                },
+            )
+
+        retries = 2
+        fresh = False
+        while True:
+            current = self.get_expiration(workload)
+            if current is None:
+                raise ApiException(status=409, reason=f"Sandbox {sandbox_id} has no expiration")
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+
+            metadata = workload["metadata"]
+            name = metadata["name"]
+            if current >= expires_at:
+                # A cached deadline can predate a manual shortening. No PATCH means no 409.
+                if fresh:
+                    return current
+            else:
+                try:
+                    self._patch_expiration(name, namespace, expires_at, metadata["resourceVersion"])
+                    return expires_at
+                except ApiException as exc:
+                    if exc.status != 409 or not retries:
+                        raise
+                    retries -= 1
+
+            latest = self.k8s_client.get_custom_object(
+                group=self.group,
+                version=self.version,
+                namespace=namespace,
+                plural=self.plural,
+                name=name,
+                use_cache=False,
+            )
+            if latest is None or latest["metadata"].get("uid") != metadata.get("uid"):
+                raise ApiException(status=404, reason=f"Sandbox {name} not found")
+            workload = latest
+            fresh = True
+
+    def _patch_expiration(
+        self,
+        name: str,
+        namespace: str,
+        expires_at: datetime,
+        resource_version: Optional[str] = None,
+    ) -> None:
+        if self.expiration_field is None:
+            raise NotImplementedError("Implement update_expiration or set expiration_field")
+        body = {"spec": {self.expiration_field: expires_at.isoformat()}}
+        if resource_version is not None:
+            body["metadata"] = {"resourceVersion": resource_version}
+        self.k8s_client.patch_custom_object(
+            group=self.group,
+            version=self.version,
+            namespace=namespace,
+            plural=self.plural,
+            name=name,
+            body=body,
+        )
     
     @abstractmethod
     def get_expiration(self, workload: Any) -> Optional[datetime]:
-        """
-        Get expiration time from workload.
-        
-        Args:
-            workload: Workload object
-            
-        Returns:
-            Expiration datetime or None if not set
-        """
+        """Get expiration time from workload, or None if not set."""
         pass
     
     @abstractmethod
     def get_status(self, workload: Any) -> Dict[str, Any]:
-        """
-        Get status from workload object.
-        
-        Args:
-            workload: Workload object
-            
-        Returns:
-            Dict with state, reason, message, last_transition_at
+        """Return a dict with ``state``, ``reason``, ``message``, ``last_transition_at``.
+
+        Providers that support pool-based allocation may report
+        ``state="Pending"`` with ``reason="POOL_CAPACITY_EXHAUSTED"`` while
+        waiting for pool capacity; ``KubernetesSandboxService`` enforces
+        ``pool_acquisition_timeout_seconds`` and returns HTTP 429 on timeout.
         """
         pass
-    
+
+    def get_unschedulable_status(self, workload: Any) -> Optional[Dict[str, Any]]:
+        """Return a Failed status if the pods can never be scheduled, else None.
+
+        Meant for a verdict that takes API server calls to reach. Only the
+        create wait loop calls it, off the event loop and at a limited rate
+        while the sandbox is Pending. A provider whose get_status already
+        reports the verdict keeps this default.
+        """
+        return None
+
     @abstractmethod
     def get_endpoint_info(self, workload: Any, port: int, sandbox_id: str) -> Optional[Endpoint]:
-        """
-        Get endpoint information from workload.
-
-        Args:
-            workload: Workload object
-            port: Port number
-            sandbox_id: Sandbox identifier for ingress-based endpoints
-
-        Returns:
-            Endpoint object (including optional headers) or None if not available
-        """
+        """Return the sandbox endpoint, or None when not available."""
         pass
+
+    def validate_create_request(
+        self, request: CreateSandboxRequest, namespace: str
+    ) -> dict[str, Any] | None:
+        """Validate provider-specific create constraints before cluster side effects.
+
+        Providers that support ``extensions.poolRef`` should override this
+        method to validate pool-mode field compatibility and verify that the
+        referenced pool resource exists in ``namespace``. Raising ``ValueError``
+        maps to HTTP 400 ``INVALID_PARAMETER``; ``HTTPException`` propagates as-is.
+        """
+        if (request.extensions or {}).get("poolRef", "").strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.UNSUPPORTED_POOL_REF,
+                    "message": (
+                        f"poolRef is not supported by workload provider "
+                        f"'{self.__class__.__name__}'."
+                    ),
+                },
+            )
+        return None
+
+    def get_allocation(self, workload: Any) -> Optional[AllocationSummary]:
+        """Return confirmed pool allocation metadata for ``workload``, if any."""
+        return None
+
+    def get_allocated_pod_names(self, workload: Any) -> List[str]:
+        """Return pod names allocated to a pooled workload when pods lack the sandbox ID label."""
+        return []
+
+    def create_pool_service(self, namespace: str) -> Optional["PoolService"]:
+        """Return a PoolService for ``/pools`` management routes, or None if unsupported."""
+        return None
+
+    def set_execd_token_manager(self, manager: Optional[Any]) -> None:
+        """Attach an optional ExecdTokenManager for injecting EXECD_ACCESS_TOKEN verifiers."""
+        return None
 
     def get_internal_endpoint(self, workload: Any, port: int, sandbox_id: str) -> Optional[Endpoint]:
         """Get the workload endpoint used by the server-side proxy.
@@ -227,23 +337,15 @@ class WorkloadProvider(ABC):
 
     def pause_sandbox(self, sandbox_id: str, namespace: str) -> None:
         """
-        Pause a running sandbox.
-
-        The provider validates the current state and signals the pause intent.
-        Raises NotImplementedError if the provider does not support pause.
-        Raises ValueError if the sandbox is in an invalid state for pause.
-        Raises Exception if the sandbox is not found or the API call fails.
+        Pause a running sandbox; raises NotImplementedError when unsupported
+        and ValueError when the current state does not allow pause.
         """
         raise NotImplementedError("Pause is not supported by this provider")
 
     def resume_sandbox(self, sandbox_id: str, namespace: str) -> None:
         """
-        Resume a paused sandbox.
-
-        The provider validates the current state and signals the resume intent.
-        Raises NotImplementedError if the provider does not support resume.
-        Raises ValueError if the sandbox is in an invalid state for resume.
-        Raises Exception if the sandbox is not found or the API call fails.
+        Resume a paused sandbox; raises NotImplementedError when unsupported
+        and ValueError when the current state does not allow resume.
         """
         raise NotImplementedError("Resume is not supported by this provider")
 
@@ -264,6 +366,12 @@ class WorkloadProvider(ABC):
             name=name,
             body=body,
         )
+
+    def sync_pod_metadata_labels(
+        self, workload: Any, namespace: str, patch: Dict[str, Optional[str]]
+    ) -> None:
+        """Synchronize requested metadata to Pod labels when supported and enabled."""
+        return None
 
     def supports_image_auth(self) -> bool:
         """
@@ -292,11 +400,6 @@ class WorkloadProvider(ABC):
             return False
         normalized = reason.strip().lower()
         return normalized in {"unschedulable", "failedscheduling"} or "unschedulable" in normalized
-
-    @staticmethod
-    def has_platform_constraints_in_pod_spec(pod_spec: Any) -> bool:
-        has_platform, _ = WorkloadProvider.analyze_platform_constraints_in_pod_spec(pod_spec)
-        return has_platform
 
     @staticmethod
     def analyze_platform_constraints_in_pod_spec(pod_spec: Any) -> tuple[bool, bool]:

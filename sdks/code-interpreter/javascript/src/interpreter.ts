@@ -16,9 +16,16 @@ import {
   DEFAULT_EXECD_PORT,
   DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
   DEFAULT_READY_TIMEOUT_SECONDS,
+  InvalidArgumentException,
+  SandboxApiException,
   SandboxReadyTimeoutException,
 } from "@alibaba-group/opensandbox";
-import { createExecdClient } from "@alibaba-group/opensandbox/internal";
+import {
+  createDataPlaneHeaders,
+  createExecdClient,
+  throwOnOpenApiFetchError,
+} from "@alibaba-group/opensandbox/internal";
+import { createRedirectSafeExecdFetch } from "./transport.js";
 import type { Sandbox } from "@alibaba-group/opensandbox";
 
 import { createDefaultAdapterFactory } from "./factory/defaultAdapterFactory.js";
@@ -62,6 +69,10 @@ function throwIfAborted(signal?: AbortSignal): void {
   signal?.throwIfAborted();
 }
 
+function isReadinessAuthError(error: unknown): boolean {
+  return error instanceof SandboxApiException && (error.statusCode === 401 || error.statusCode === 403);
+}
+
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
   throwIfAborted(signal);
@@ -90,17 +101,34 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
  *   the same instances as on the underlying {@link Sandbox}.
  */
 export class CodeInterpreter {
+  private pingClient?: ReturnType<typeof createExecdClient>;
+
   private constructor(
     readonly sandbox: Sandbox,
     readonly codes: Codes,
     private readonly execdBaseUrl: string,
-    private readonly execdHeaders: Record<string, string> | undefined,
+    private readonly execdHeaders: Record<string, string>,
   ) {}
 
+  /**
+   * Create a code interpreter attached to an existing sandbox.
+   *
+   * Runs the strict readiness check unless `skipHealthCheck` is set.
+   *
+   * @throws {SandboxApiException} When the built-in readiness probe receives HTTP 401 or 403.
+   * @throws {SandboxReadyTimeoutException} When the readiness check times out.
+   */
   static async create(sandbox: Sandbox, opts: CodeInterpreterCreateOptions = {}): Promise<CodeInterpreter> {
     const endpoint = await sandbox.getEndpoint(DEFAULT_EXECD_PORT);
     const execdBaseUrl = `${sandbox.connectionConfig.protocol}://${endpoint.endpoint}`;
-    const execdHeaders = endpoint.headers;
+    // The same data-plane headers the default codes adapter sends, for the
+    // fallback ping below.
+    const execdHeaders = createDataPlaneHeaders(
+      sandbox.connectionConfig.headers ?? {},
+      endpoint.headers,
+      sandbox.connectionConfig.useServerProxy,
+      sandbox.connectionConfig.apiKey,
+    );
     const adapterFactory = opts.adapterFactory ?? createDefaultAdapterFactory();
     const codes = adapterFactory.createCodes({
       sandbox,
@@ -149,19 +177,23 @@ export class CodeInterpreter {
     if (typeof this.codes.ping === "function") {
       return await this.codes.ping(signal);
     }
-    const { response } = await this.execdPingClient().GET("/ping", {
+    const { error, response } = await this.execdPingClient().GET("/ping", {
       parseAs: "text",
       signal,
     });
+    if (response.status === 401 || response.status === 403) {
+      throwOnOpenApiFetchError({ error, response }, "Execd ping failed");
+    }
     return response.ok;
   }
 
   private execdPingClient() {
-    return createExecdClient({
+    this.pingClient ??= createExecdClient({
       baseUrl: this.execdBaseUrl,
-      headers: this.execdHeaders ?? {},
-      fetch: this.sandbox.connectionConfig.fetch,
+      headers: this.execdHeaders,
+      fetch: createRedirectSafeExecdFetch(this.sandbox, this.execdBaseUrl),
     });
+    return this.pingClient;
   }
 
   /**
@@ -177,26 +209,59 @@ export class CodeInterpreter {
    */
   async isHealthy(signal?: AbortSignal): Promise<boolean> {
     try {
-      if (!(await this.pingExecd(signal))) {
-        return false;
-      }
-      return await this.isRuntimeServing(signal);
+      return await this.probeHealth(signal);
     } catch {
       return false;
     }
   }
 
-  private async isRuntimeServing(signal?: AbortSignal): Promise<boolean> {
-    try {
-      const execution = await this.sandbox.commands.run(
-        RUNTIME_CHECK_COMMAND,
-        undefined,
-        undefined,
-        signal,
-      );
-      return execution.error == null;
-    } catch {
+  private async probeHealth(signal?: AbortSignal): Promise<boolean> {
+    if (!(await this.pingExecd(signal))) {
       return false;
+    }
+    const execution = await this.sandbox.commands.run(
+      RUNTIME_CHECK_COMMAND,
+      undefined,
+      undefined,
+      signal,
+    );
+    // Only a confirmed exit code 0 counts; a dropped stream is unknown.
+    return execution.error == null && execution.exitCode === 0;
+  }
+
+  /**
+   * Run health probe for at most `ms`. Each probe carries its own request
+   * timeout, so a stalled one could otherwise hold the caller past the
+   * readiness deadline: when the time is up, or the caller aborts, its requests
+   * are aborted and the attempt counts as unhealthy, even if the probe ignores
+   * the abort.
+   */
+  private async isHealthyWithin(ms: number, signal?: AbortSignal): Promise<boolean> {
+    throwIfAborted(signal);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    // Settles when the time is up or the caller aborts; the caller's reason is
+    // then thrown by waitUntilReady.
+    const expired = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(false);
+      }, Math.max(0, ms));
+      onAbort = () => {
+        controller.abort(signal?.reason);
+        resolve(false);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    const probe = this.isHealthy !== CodeInterpreter.prototype.isHealthy
+      ? this.isHealthy(controller.signal)
+      : this.probeHealth(controller.signal);
+    try {
+      return await Promise.race([probe, expired]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   }
 
@@ -204,22 +269,29 @@ export class CodeInterpreter {
    * Poll the strict health check (execd `GET /ping` + runtime process alive)
    * until it passes, or throw {@link SandboxReadyTimeoutException} when the
    * deadline expires.
+   *
+   * @throws {SandboxApiException} When the built-in readiness probe receives HTTP 401 or 403.
    */
   async waitUntilReady(opts: {
     readyTimeoutSeconds: number;
     pollingIntervalMillis: number;
     signal?: AbortSignal;
   }): Promise<void> {
-    const deadline = Date.now() + opts.readyTimeoutSeconds * 1000;
+    if (opts.pollingIntervalMillis < 0) {
+      throw new InvalidArgumentException({
+        message: `Ready polling interval must not be negative, got: ${opts.pollingIntervalMillis}`,
+      });
+    }
+    const deadline = performance.now() + opts.readyTimeoutSeconds * 1000;
     let attempt = 0;
     let errorDetail = "Health check returned false continuously.";
 
     while (true) {
       throwIfAborted(opts.signal);
-      if (Date.now() >= deadline) break;
+      if (performance.now() >= deadline) break;
       attempt++;
       try {
-        const ok = await this.isHealthy(opts.signal);
+        const ok = await this.isHealthyWithin(deadline - performance.now(), opts.signal);
         throwIfAborted(opts.signal);
         if (ok) {
           return;
@@ -227,12 +299,13 @@ export class CodeInterpreter {
         errorDetail = "Health check returned false continuously.";
       } catch (err) {
         throwIfAborted(opts.signal);
+        if (isReadinessAuthError(err)) throw err;
         const message = err instanceof Error ? err.message : String(err);
         errorDetail = `Last health check error: ${message}`;
       }
       // Clamp the sleep to the remaining budget so the final failed check
       // does not overshoot the timeout by a full polling interval.
-      const remaining = deadline - Date.now();
+      const remaining = deadline - performance.now();
       if (remaining <= 0) break;
       await sleep(Math.min(opts.pollingIntervalMillis, remaining), opts.signal);
     }

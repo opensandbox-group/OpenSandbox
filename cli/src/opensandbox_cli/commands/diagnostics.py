@@ -20,31 +20,25 @@ import click
 from opensandbox.models.diagnostics import DiagnosticContent
 
 from opensandbox_cli.client import ClientContext
+from opensandbox_cli.output import OutputFormatter
 from opensandbox_cli.utils import handle_errors, output_option, prepare_output
 
 
 def render_diagnostic_content(
-    obj: ClientContext,
+    output: OutputFormatter,
     content: DiagnosticContent,
-    output_format: str | None,
     *,
     title: str,
 ) -> None:
     """Render diagnostics descriptor or raw diagnostic payload."""
-    output = prepare_output(
-        obj,
-        output_format,
-        allowed=("table", "json", "yaml", "raw"),
-        fallback="raw",
-    )
-
     if output.fmt == "raw":
         if content.truncated:
             click.echo("Warning: diagnostic content was truncated.", err=True)
         for warning in content.warnings or []:
             click.echo(f"Warning: {warning}", err=True)
         if content.delivery == "inline":
-            click.echo(content.content or "")
+            text = content.content or ""
+            click.echo(text, nl=not text.endswith("\n"))
             return
         if content.content_url:
             click.echo(content.content_url)
@@ -62,6 +56,25 @@ def diagnostics_group(ctx: click.Context) -> None:
     """Stable sandbox diagnostics backed by the OpenSandbox SDK."""
     if ctx.invoked_subcommand is None:
         click.echo(ctx.get_help())
+
+
+@diagnostics_group.command("context")
+@click.argument("sandbox_id")
+@output_option("table", "json", "yaml")
+@click.pass_obj
+@handle_errors
+def diagnostics_context(
+    obj: ClientContext,
+    sandbox_id: str,
+    output_format: str | None,
+) -> None:
+    """Identify the sandbox backend and its diagnostic identifiers."""
+    output = prepare_output(
+        obj, output_format, allowed=("table", "json", "yaml"), fallback="table"
+    )
+    with output.spinner("Fetching diagnostic context..."):
+        context = obj.get_manager().get_diagnostic_context(sandbox_id)
+    output.print_dict(context.model_dump(mode="json"), title="Diagnostic Context")
 
 
 @diagnostics_group.command("logs")
@@ -91,8 +104,14 @@ def diagnostics_logs(
     output_format: str | None,
 ) -> None:
     """Retrieve diagnostic logs for a sandbox."""
+    output = prepare_output(
+        obj,
+        output_format,
+        allowed=("table", "json", "yaml", "raw"),
+        fallback="raw",
+    )
     content = obj.get_manager().get_diagnostic_logs(sandbox_id, scope=scope)
-    render_diagnostic_content(obj, content, output_format, title="Diagnostic Logs")
+    render_diagnostic_content(output, content, title="Diagnostic Logs")
 
 
 @diagnostics_group.command("events")
@@ -122,5 +141,11 @@ def diagnostics_events(
     output_format: str | None,
 ) -> None:
     """Retrieve diagnostic events for a sandbox."""
+    output = prepare_output(
+        obj,
+        output_format,
+        allowed=("table", "json", "yaml", "raw"),
+        fallback="raw",
+    )
     content = obj.get_manager().get_diagnostic_events(sandbox_id, scope=scope)
-    render_diagnostic_content(obj, content, output_format, title="Diagnostic Events")
+    render_diagnostic_content(output, content, title="Diagnostic Events")

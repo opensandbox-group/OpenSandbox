@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	goruntime "runtime"
 
@@ -80,6 +81,30 @@ func TestCommandOutputTail_LongLine(t *testing.T) {
 	require.Equal(t, longLine, got[0], "long line mismatch")
 }
 
+func TestCommandOutputTail_SplitsLineWithoutNewline(t *testing.T) {
+	tmp := t.TempDir()
+	logFile := filepath.Join(tmp, "stdout.log")
+
+	// Over two pieces of output with no newline, and a multi-byte rune
+	// straddling the first cut.
+	content := strings.Repeat("x", maxScanLineBytes-1) + "é" + strings.Repeat("y", maxScanLineBytes+10)
+	require.NoError(t, os.WriteFile(logFile, []byte(content), 0o644))
+
+	var got []string
+	var tail commandOutputTail
+	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+
+	require.Len(t, got, 2, "expected the line to be delivered in bounded pieces")
+	for i, piece := range got {
+		require.LessOrEqual(t, len(piece), maxScanLineBytes, "piece %d too long", i)
+		require.True(t, utf8.ValidString(piece), "piece %d splits a UTF-8 sequence", i)
+	}
+	require.LessOrEqual(t, tail.pending.Len(), maxScanLineBytes, "unfinished output must stay bounded")
+
+	tail.read(logFile, func(s string) { got = append(got, s) }, true)
+	require.Equal(t, content, strings.Join(got, ""))
+}
+
 func TestCommandOutputTail_FlushesTrailingLine(t *testing.T) {
 	tmpDir := t.TempDir()
 	file := filepath.Join(tmpDir, "stdout.log")
@@ -97,12 +122,57 @@ func TestCommandOutputTail_FlushesTrailingLine(t *testing.T) {
 	assert.Equal(t, int64(len(content)), tail.offset)
 	assert.Equal(t, []string{"line1\n"}, lines)
 
-	tail.read(file, onExecute, true)
+	require.NoError(t, tail.read(file, onExecute, true))
 	assert.Equal(t, []string{"line1\n", "lastline-without-newline"}, lines)
 	assert.Equal(t, string(content), strings.Join(lines, ""))
-	tail.read(file, onExecute, true)
+	require.NoError(t, tail.read(file, onExecute, true))
 	assert.Len(t, lines, 2, "final flush must not duplicate output")
 	assert.Zero(t, tail.pending.Cap())
+}
+
+func TestCommandOutputTail_FinalOpenFailureFlushesPending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stdout.log")
+	require.NoError(t, os.WriteFile(path, []byte("partial"), 0o600))
+	var tail commandOutputTail
+	var got []string
+	emit := func(s string) { got = append(got, s) }
+	require.NoError(t, tail.read(path, emit, false))
+	require.Empty(t, got)
+
+	require.NoError(t, os.Remove(path))
+	require.ErrorIs(t, tail.read(path, emit, true), os.ErrNotExist)
+	require.Equal(t, []string{"partial"}, got)
+	require.Zero(t, tail.pending.Len())
+}
+
+func TestCommandOutputTail_FinalReadDoesNotRetryPanickingCallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stdout.log")
+	require.NoError(t, os.WriteFile(path, []byte("hello\n"), 0o600))
+	var tail commandOutputTail
+	var got []string
+	require.PanicsWithValue(t, "callback failed", func() {
+		_ = tail.read(path, func(text string) {
+			got = append(got, text)
+			panic("callback failed")
+		}, true)
+	})
+	require.Equal(t, []string{"hello\n"}, got)
+}
+
+func TestCommandOutputTail_SeekAndReadErrors(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("uses Linux directory read and seek errors")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stdout.log")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	emit := func(string) { t.Fatal("unexpected output") }
+	stdout := commandOutputTail{offset: -1}
+	var stderr commandOutputTail
+	seekErr := stdout.read(path, emit, true)
+	readErr := stderr.read(dir, emit, true)
+	require.Equal(t, []string{"failed to seek stdout", "failed to read stderr"},
+		commandOutputErrors("test", seekErr, readErr))
 }
 
 func TestCommandOutputTail_PreservesBlankLines(t *testing.T) {
@@ -193,7 +263,7 @@ func TestCommandOutputTail_RetainsGrowingLine(t *testing.T) {
 		}
 	}
 	// A failed open must leave the unfinished output intact.
-	tail.read(path+".missing", emit, false)
+	require.ErrorIs(t, tail.read(path+".missing", emit, false), os.ErrNotExist)
 	require.Equal(t, int64(4*len(chunk)), tail.offset)
 	require.Equal(t, strings.Repeat(chunk, 4), tail.pending.String())
 
@@ -335,6 +405,8 @@ func TestRunCommand_Error(t *testing.T) {
 	require.NotNil(t, gotErr, "expected error hook to be called")
 	require.Equal(t, "CommandExecError", gotErr.EName)
 	require.Equal(t, "3", gotErr.EValue)
+	require.NotNil(t, gotErr.ExitCode, "expected exit_code for a command that ran")
+	require.Equal(t, 3, *gotErr.ExitCode)
 }
 
 func TestRunCommand_ExpandsHomeInCwd(t *testing.T) {
@@ -493,6 +565,7 @@ func TestRunCommand_StartErrorIncludesTraceback(t *testing.T) {
 	require.Equal(t, "CommandExecError", gotErr.EName)
 	require.NotEmpty(t, gotErr.Traceback, "expected traceback to be populated")
 	require.Equal(t, gotErr.EValue, gotErr.Traceback[0])
+	require.Nil(t, gotErr.ExitCode, "start failure must not report an exit_code")
 	require.False(t, completeCalled, "did not expect completion hook on start failure")
 }
 

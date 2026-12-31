@@ -229,8 +229,14 @@ docs/.vitepress/dist/
 docs/.vitepress/cache/
 apidocs/
 
+# Benchmark charts are rendered from archived reports during the Pages build.
+/benchmark/reports/*/*.html
+
 # Test results
 test-results/
+[Tt]est[Rr]esults/
+/sdks/**/reports/
+/cli/reports/
 coverage/
 *.coverage
 .nyc_output
@@ -251,6 +257,7 @@ coverage/
 *.iml
 *.ipr
 *.iws
+*.DotSettings.user
 out/
 
 # Eclipse specific
@@ -289,8 +296,14 @@ bin/
 obj/
 
 .qoder/
-/.vs
+**/.vs/
+*.suo
+*.user
 
 # fast-sandbox pinned source checkout (materialized by
 # manifests/release/build-fast-sandbox.sh from manifests/third-party/fast-sandbox.commit)
 .fast-sandbox/
+
+# Test-only localhost certificate pair for the egress OSEP-0025 resolver stub
+# (fixtures/README.md documents regeneration; these certify nothing).
+!components/egress/tests/resolver/fixtures/*.pem

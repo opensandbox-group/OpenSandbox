@@ -19,11 +19,11 @@ operations. All API access goes through this class.
 
 import logging
 import threading
-from functools import partial
+from functools import cached_property, partial
 from typing import Callable, Any, Dict, List, Optional, Tuple
 
 from kubernetes import client, config
-from kubernetes.client import ApiException, CoreV1Api, CustomObjectsApi, NodeV1Api, V1APIResourceList
+from kubernetes.client import ApiException, CoreV1Api, CustomObjectsApi, NodeV1Api
 
 from opensandbox_server.config import KubernetesRuntimeConfig
 from opensandbox_server.services.k8s.informer import WorkloadInformer
@@ -45,8 +45,8 @@ class K8sClient:
     """
     Unified Kubernetes API client.
 
-    Encapsulates all cluster resource operations (CustomObject, Secret, Pod,
-    RuntimeClass). Callers never hold raw API handles directly.
+    Encapsulates all cluster resource operations (CustomObject, Secret, PVC,
+    Pod, RuntimeClass). Callers never hold raw API handles directly.
     """
 
     def __init__(self, k8s_config: KubernetesRuntimeConfig):
@@ -96,6 +96,13 @@ class K8sClient:
             self._custom_objects_api = client.CustomObjectsApi()
         return self._custom_objects_api
 
+    @cached_property
+    def _custom_objects_api_without_retries(self) -> CustomObjectsApi:
+        # The Kubernetes client configures retries per connection pool.
+        cfg = client.Configuration.get_default_copy()
+        cfg.retries = 0  # pyright: ignore[reportAttributeAccessIssue]  # SDK infers None.
+        return client.CustomObjectsApi(client.ApiClient(cfg))
+
     def get_node_v1_api(self) -> NodeV1Api:
         if self._node_v1_api is None:
             self._node_v1_api = client.NodeV1Api()
@@ -109,6 +116,52 @@ class K8sClient:
         key: _InformerKey = (group, version, plural, namespace)
         with self._informers_lock:
             return self._informers.get(key)
+
+    def get_cached_custom_object(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached custom resource from an already-synced informer, or None.
+
+        Never starts an informer or performs a network call, so it is safe to
+        invoke directly on an asyncio event loop.
+        """
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer is None:
+            return None
+        return informer.get_if_synced(name)
+
+    def get_cached_immutable_custom_object(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a cached custom resource for immutable-field reads across pending status updates.
+
+        Never starts an informer or performs a network call, so it is safe to
+        invoke directly on an asyncio event loop.
+        """
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer is None:
+            return None
+        return informer.get_immutable_if_synced(name)
+
+    def ensure_custom_object_informer(
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+    ) -> None:
+        """Start the informer for ``resource+namespace`` if not already running."""
+        self._get_informer(group, version, plural, namespace)
 
     def _get_informer(
         self,
@@ -134,7 +187,7 @@ class K8sClient:
                     list_fn=list_fn,
                     resync_period_seconds=self.config.informer_resync_seconds,
                     watch_timeout_seconds=self.config.informer_watch_timeout_seconds,
-                    thread_name=f"workload-informer-{plural}-{namespace}",
+                    thread_name=f"workload-informer-{plural}.{group}-{namespace}",
                     event_handler=event_handler,
                 )
                 self._informers[key] = informer
@@ -190,11 +243,16 @@ class K8sClient:
         namespace: str,
         plural: str,
         body: Dict[str, Any],
+        *,
+        retry: bool = True,
     ) -> Dict[str, Any]:
         """Create a namespaced custom resource."""
         if self._write_limiter:
             self._write_limiter.acquire()
-        obj = self.get_custom_objects_api().create_namespaced_custom_object(
+        api = self.get_custom_objects_api() if retry else self._custom_objects_api_without_retries
+        before = self._lookup_informer(group, version, plural, namespace)
+        start_sequence = before.write_sequence if before else None
+        obj = api.create_namespaced_custom_object(
             group=group,
             version=version,
             namespace=namespace,
@@ -203,7 +261,7 @@ class K8sClient:
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
-            informer.invalidate()
+            informer.track_write(obj, start_sequence=start_sequence if informer is before else None)
         return obj
 
     def get_custom_object(
@@ -213,18 +271,29 @@ class K8sClient:
         namespace: str,
         plural: str,
         name: str,
+        *,
+        use_cache: bool = True,
+        allow_informer_start: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Get a namespaced custom resource by name.
 
-        Tries the informer cache first when available and synced.
+        Tries the informer cache first when available and synced, unless
+        ``use_cache`` is False. When ``allow_informer_start`` is False, only an
+        already-running informer is consulted so unauthenticated paths (such as
+        JWKS lookups) never lazily spawn background informer threads/watches.
         Returns None on 404.
         """
-        informer = self._get_informer(group, version, plural, namespace)
-        if informer:
+        informer = (
+            self._get_informer(group, version, plural, namespace)
+            if use_cache and allow_informer_start
+            else self._lookup_informer(group, version, plural, namespace)
+        )
+        if use_cache and informer:
             cached = informer.get_if_synced(name)
             if cached is not None:
                 return cached
 
+        read_write_sequence = informer.write_sequence if informer else 0
         if self._read_limiter:
             self._read_limiter.acquire()
         try:
@@ -237,9 +306,13 @@ class K8sClient:
             )
             if not isinstance(obj, dict):
                 raise TypeError("Custom object GET returned a non-dict response")
+            if informer:
+                informer.observe_live_get(name, obj, read_write_sequence)
             return obj
         except ApiException as e:
             if e.status == 404:
+                if informer:
+                    informer.observe_live_get(name, None, read_write_sequence)
                 return None
             raise
 
@@ -272,6 +345,7 @@ class K8sClient:
                         if matches(obj.get("metadata", {}).get("labels") or {}, terms)
                     ]
 
+        read_write_sequence = informer.write_sequence if informer else 0
         if self._read_limiter:
             self._read_limiter.acquire()
         try:
@@ -282,27 +356,16 @@ class K8sClient:
                 plural=plural,
                 label_selector=label_selector,
             )
-            return resp.get("items", [])
+            items = resp.get("items", [])
+            if informer:
+                informer.observe_live_list(
+                    items, read_write_sequence, complete=(not label_selector)
+                )
+            return items
         except ApiException as e:
             if e.status == 404 and ignore_not_found:
                 return []
             raise
-
-    def custom_resource_exists(self, group: str, version: str, plural: str) -> bool:
-        """Distinguish an uninstalled API from a failed namespaced list."""
-        if self._read_limiter:
-            self._read_limiter.acquire()
-        try:
-            resources = self.get_custom_objects_api().get_api_resources(
-                group, version, _request_timeout=(10, 30)
-            )
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
-        if not isinstance(resources, V1APIResourceList) or resources.resources is None:
-            raise TypeError("API discovery returned an invalid APIResourceList response")
-        return any(resource.name == plural for resource in resources.resources)
 
     def invalidate_custom_objects(
         self, group: str, version: str, plural: str, namespace: str
@@ -311,6 +374,52 @@ class K8sClient:
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
             informer.invalidate()
+
+    def track_custom_object_write(
+        self, group: str, version: str, plural: str, namespace: str, response: Any
+    ) -> None:
+        """Track a direct K8s write response on an existing informer without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_write(response)
+
+    def track_custom_object_delete(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str,
+        name: str,
+        response: Any = None,
+    ) -> None:
+        """Track deletion of one object on an existing informer without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_delete(name, response)
+
+    def track_custom_object_external_write(
+        self,
+        group: str,
+        version: str,
+        plural: str,
+        namespace: str,
+        name: str,
+        *,
+        expected_uid: Optional[str] = None,
+        confirm: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        pre_delete_resource_version: Optional[str] = None,
+        preserves_immutable: bool = False,
+    ) -> None:
+        """Track an external control-plane write to one object without invalidating other objects."""
+        informer = self._lookup_informer(group, version, plural, namespace)
+        if informer:
+            informer.track_external_write(
+                name,
+                expected_uid=expected_uid,
+                confirm=confirm,
+                pre_delete_resource_version=pre_delete_resource_version,
+                preserves_immutable=preserves_immutable,
+            )
 
     def stop_informers(self) -> None:
         with self._informers_lock:
@@ -359,7 +468,7 @@ class K8sClient:
         """Delete a namespaced custom resource."""
         if self._write_limiter:
             self._write_limiter.acquire()
-        self.get_custom_objects_api().delete_namespaced_custom_object(
+        response = self.get_custom_objects_api().delete_namespaced_custom_object(
             group=group,
             version=version,
             namespace=namespace,
@@ -370,7 +479,7 @@ class K8sClient:
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
-            informer.invalidate()
+            informer.track_delete(name, response)
 
     def patch_custom_object(
         self,
@@ -394,12 +503,9 @@ class K8sClient:
         )
         informer = self._lookup_informer(group, version, plural, namespace)
         if informer:
-            informer.invalidate()
+            informer.track_write(obj)
         return obj
 
-    # ------------------------------------------------------------------
-    # PersistentVolumeClaim operations
-    # ------------------------------------------------------------------
 
     def get_pvc(
         self,
@@ -450,18 +556,29 @@ class K8sClient:
         self,
         namespace: str,
         name: str,
-    ) -> None:
-        """Delete a PersistentVolumeClaim by name. 404 is swallowed."""
+        uid: Optional[str] = None,
+    ) -> bool:
+        """Delete a PersistentVolumeClaim by name.
+
+        Return True when the delete was accepted and False when the claim was
+        already gone (404). If ``uid`` is set, the API server rejects the
+        delete with 409 when the claim has a different UID.
+        """
         if self._write_limiter:
             self._write_limiter.acquire()
+        kwargs: Dict[str, Any] = {}
+        if uid:
+            kwargs["body"] = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
         try:
             self.get_core_v1_api().delete_namespaced_persistent_volume_claim(
                 name=name,
                 namespace=namespace,
+                **kwargs,
             )
+            return True
         except ApiException as e:
             if e.status == 404:
-                return
+                return False
             raise
 
     def patch_pvc(
@@ -500,9 +617,6 @@ class K8sClient:
             collection_formats={},
         )
 
-    # ------------------------------------------------------------------
-    # Secret operations
-    # ------------------------------------------------------------------
 
     def create_secret(self, namespace: str, body: Any) -> Any:
         """Create a namespaced Secret."""
@@ -513,6 +627,45 @@ class K8sClient:
             body=body,
         )
 
+    def delete_secret(self, namespace: str, name: str) -> None:
+        """Delete a namespaced Secret, ignoring 404."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        try:
+            self.get_core_v1_api().delete_namespaced_secret(
+                name=name,
+                namespace=namespace,
+            )
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+
+
+    def patch_pod_labels(
+        self, namespace: str, name: str, labels: Dict[str, Optional[str]]
+    ) -> Any:
+        """Merge Pod labels, preserving null deletions and unrelated labels."""
+        if self._write_limiter:
+            self._write_limiter.acquire()
+        # Explicitly select merge patch: the generated Pod API defaults to JSON patch.
+        return self.get_core_v1_api().api_client.call_api(
+            "/api/v1/namespaces/{namespace}/pods/{name}",
+            "PATCH",
+            path_params={"namespace": namespace, "name": name},
+            query_params=[],
+            header_params={
+                "Accept": "application/json",
+                "Content-Type": "application/merge-patch+json",
+            },
+            body={"metadata": {"labels": labels}},
+            post_params=[],
+            files={},
+            response_type="V1Pod",
+            auth_settings=["BearerToken"],
+            _return_http_data_only=True,
+            collection_formats={},
+        )
 
     def list_pods(
         self,

@@ -335,6 +335,7 @@ class ECHOpaqueRuntimeTest(unittest.TestCase):
             "OPENSANDBOX_EGRESS_REVISION_TLS_CAPACITY": "64",
             "OPENSANDBOX_EGRESS_REVISION_REQUEST_CAPACITY": "256",
             "OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS": "1",
+            "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS": "[]",
         }
         self.process = self._subprocess.Popen(
             [
@@ -345,6 +346,9 @@ class ECHOpaqueRuntimeTest(unittest.TestCase):
                 "--set", "connection_strategy=lazy",
                 "--set", "flow_detail=0",
                 "--set", "ssl_verify_upstream_trusted_ca=" + str(self.root / "origin.pem"),
+                # The non-ECH control models canonical TLS admission while the
+                # loopback origin uses a high port; this is not 443/nft E2E.
+                "-s", str(Path(__file__).resolve().parent / "fixtures" / "canonical_port_443.py"),
                 "-s", str(MITMSCRIPTS / "system.py"),
             ],
             env=env,

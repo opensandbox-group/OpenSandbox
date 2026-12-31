@@ -27,8 +27,9 @@ import (
 )
 
 type RunCodeRequest struct {
-	Context CodeContext `json:"context,omitempty"`
-	Code    string      `json:"code" validate:"required"`
+	Context            CodeContext `json:"context,omitempty"`
+	Code               string      `json:"code" validate:"required"`
+	CancelOnDisconnect bool        `json:"cancel_on_disconnect,omitempty"`
 }
 
 func (r *RunCodeRequest) Validate() error {
@@ -48,12 +49,14 @@ type CodeContextRequest struct {
 
 // RunCommandRequest selects shell text or native executable arguments.
 type RunCommandRequest struct {
-	Command    string   `json:"command,omitempty"`
-	Argv       []string `json:"argv,omitempty"`
-	Cwd        string   `json:"cwd,omitempty"`
-	Background bool     `json:"background,omitempty"`
-	// TimeoutMs caps execution duration; 0 uses server default.
-	TimeoutMs int64 `json:"timeout,omitempty" validate:"omitempty,gte=1"`
+	Command            string   `json:"command,omitempty"`
+	Argv               []string `json:"argv,omitempty"`
+	Cwd                string   `json:"cwd,omitempty"`
+	Background         bool     `json:"background,omitempty"`
+	CancelOnDisconnect bool     `json:"cancel_on_disconnect,omitempty"`
+	// TimeoutMs caps execution duration; 0 uses server default. The upper
+	// bound is the largest millisecond count a time.Duration can hold.
+	TimeoutMs int64 `json:"timeout,omitempty" validate:"omitempty,gte=1,lte=9223372036854"`
 
 	Uid  *uint32           `json:"uid,omitempty"`
 	Gid  *uint32           `json:"gid,omitempty"`
@@ -134,6 +137,7 @@ type ServerStreamEvent struct {
 	Type           ServerStreamEventType `json:"type,omitempty"`
 	Text           string                `json:"text,omitempty"`
 	ExecutionCount int                   `json:"execution_count,omitempty"`
+	ExitCode       *int                  `json:"exit_code,omitempty"`
 	ExecutionTime  int64                 `json:"execution_time,omitempty"`
 	Timestamp      int64                 `json:"timestamp,omitempty"`
 	Results        map[string]any        `json:"results,omitempty"`

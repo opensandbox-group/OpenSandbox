@@ -23,6 +23,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentRep
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ContentReplaceResult
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.EntryInfo
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.MoveEntry
+import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.ReadBytesResponse
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SearchEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.SetPermissionEntry
 import com.alibaba.opensandbox.sandbox.domain.models.execd.filesystem.WriteEntry
@@ -64,15 +65,14 @@ internal class IsolatedFilesystemAdapter(
     private val execdEndpoint: SandboxEndpoint,
     private val sessionId: String,
 ) : Filesystem {
-    companion object {
-        private const val UPLOAD_PATH = "/v1/isolated/session/{sessionId}/files/upload"
-        private const val DOWNLOAD_PATH = "/v1/isolated/session/{sessionId}/files/download"
-    }
-
     private val logger = LoggerFactory.getLogger(IsolatedFilesystemAdapter::class.java)
-    private val sessionUuid: UUID = UUID.fromString(sessionId)
-    private val execdBaseUrl =
-        "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val sessionUuid: UUID =
+        try {
+            UUID.fromString(sessionId)
+        } catch (e: IllegalArgumentException) {
+            throw InvalidArgumentException("Invalid isolated sessionId: $sessionId", e)
+        }
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val api =
         IsolatedExecutionApi(
             execdBaseUrl,
@@ -87,7 +87,12 @@ internal class IsolatedFilesystemAdapter(
                 .build(),
         )
 
-    private fun resolvedPath(template: String): String = template.replace("{sessionId}", sessionId)
+    private fun sessionFilesUrl(actionSegment: String) =
+        execdBaseUrl.toHttpUrl().newBuilder()
+            .addPathSegments("v1/isolated/session")
+            .addPathSegment(sessionId)
+            .addPathSegments("files/$actionSegment")
+            .build()
 
     override fun readFile(
         path: String,
@@ -118,7 +123,14 @@ internal class IsolatedFilesystemAdapter(
         range: String?,
         offset: Int?,
         limit: Int?,
-    ): ByteArray {
+    ): ByteArray = readByteArrayDetailed(path, range, offset, limit).body
+
+    override fun readByteArrayDetailed(
+        path: String,
+        range: String?,
+        offset: Int?,
+        limit: Int?,
+    ): ReadBytesResponse<ByteArray> {
         try {
             val request = buildDownloadRequest(path, range, offset, limit)
             httpClientProvider.transferClient.newCall(request).execute().use { response ->
@@ -127,7 +139,8 @@ internal class IsolatedFilesystemAdapter(
                         "Failed to read file. Status code: $statusCode, Body: $body"
                     }
                 }
-                return response.body?.bytes() ?: ByteArray(0)
+                val body = response.body?.bytes() ?: ByteArray(0)
+                return response.toReadBytesResponse(body, offset != null || limit != null)
             }
         } catch (e: Exception) {
             logReadFailure("Failed to read file as byte array: $path", e)
@@ -140,7 +153,14 @@ internal class IsolatedFilesystemAdapter(
         range: String?,
         offset: Int?,
         limit: Int?,
-    ): InputStream {
+    ): InputStream = readStreamDetailed(path, range, offset, limit).body
+
+    override fun readStreamDetailed(
+        path: String,
+        range: String?,
+        offset: Int?,
+        limit: Int?,
+    ): ReadBytesResponse<InputStream> {
         try {
             val request = buildDownloadRequest(path, range, offset, limit)
             val response = httpClientProvider.transferClient.newCall(request).execute()
@@ -154,8 +174,12 @@ internal class IsolatedFilesystemAdapter(
                     throw e
                 }
             }
-            return response.body?.byteStream()
-                ?: throw IllegalStateException("Response body is null")
+            val responseBody =
+                response.body ?: run {
+                    response.close()
+                    throw IllegalStateException("Response body is null")
+                }
+            return response.toReadBytesResponse(responseBody.byteStream(), offset != null || limit != null)
         } catch (e: Exception) {
             logReadFailure("Failed to read file as stream: $path", e)
             throw e.toSandboxException()
@@ -198,6 +222,8 @@ internal class IsolatedFilesystemAdapter(
 
                                 override fun contentLength() = -1L
 
+                                override fun isOneShot() = true
+
                                 override fun writeTo(sink: BufferedSink) {
                                     data.source().use { source -> sink.writeAll(source) }
                                 }
@@ -207,15 +233,14 @@ internal class IsolatedFilesystemAdapter(
                 builder.addFormDataPart("file", path, fileBody)
             }
 
-            val url = "$execdBaseUrl${resolvedPath(UPLOAD_PATH)}"
             val request =
                 Request.Builder()
-                    .url(url)
+                    .url(sessionFilesUrl("upload"))
                     .headers(execdEndpoint.headers.toHeaders())
                     .post(builder.build())
                     .build()
 
-            httpClientProvider.transferClient.newCall(request).execute().use { response ->
+            httpClientProvider.uploadClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw response.toSandboxApiException { statusCode, body ->
                         "Failed to write files. Status code: $statusCode, Body: $body"
@@ -323,7 +348,9 @@ internal class IsolatedFilesystemAdapter(
                     )
                 } ?: emptyList()
             } else {
-                emptyList()
+                throw response.toSandboxApiException { statusCode, body ->
+                    "Replace contents failed. Status: $statusCode, Body: $body"
+                }
             }
         } catch (e: Exception) {
             logger.error("Failed to replace contents", e)
@@ -374,9 +401,8 @@ internal class IsolatedFilesystemAdapter(
         offset: Int? = null,
         limit: Int? = null,
     ): Request {
-        val url = "$execdBaseUrl${resolvedPath(DOWNLOAD_PATH)}"
         val urlBuilder =
-            url.toHttpUrl().newBuilder()
+            sessionFilesUrl("download").newBuilder()
                 .addQueryParameter("path", path)
         if (offset != null) urlBuilder.addQueryParameter("offset", offset.toString())
         if (limit != null) urlBuilder.addQueryParameter("limit", limit.toString())

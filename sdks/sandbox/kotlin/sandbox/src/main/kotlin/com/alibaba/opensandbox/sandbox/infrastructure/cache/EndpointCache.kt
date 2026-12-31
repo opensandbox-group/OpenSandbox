@@ -14,6 +14,7 @@
 
 package com.alibaba.opensandbox.sandbox.infrastructure.cache
 
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxInternalException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import java.time.Duration
 import java.util.LinkedHashMap
@@ -126,8 +127,13 @@ class EndpointCache(
             // The fetcher may have died with a non-Exception Throwable (never
             // recorded) or before publishing a result; surface a descriptive
             // error instead of a bare NPE from `result!!`.
-            existingInflight.error?.let { throw it }
-            return existingInflight.result
+            existingInflight.error?.let { err ->
+                if (err is InterruptedException && !Thread.currentThread().isInterrupted) {
+                    throw SandboxInternalException("Endpoint fetch interrupted on another thread", err)
+                }
+                throw err
+            }
+            return existingInflight.result?.let(::cloneEndpoint)
                 ?: throw IllegalStateException("Endpoint fetch for $key produced no result")
         }
 
@@ -139,13 +145,13 @@ class EndpointCache(
                 }
             }
             myInflight!!.result = endpoint
-            return endpoint
+            return cloneEndpoint(endpoint)
         } catch (t: Throwable) {
             // Record every failure so waiters surface the real cause.
             myInflight!!.error = t
             throw t
         } finally {
-            lock.withLock { inflight.remove(key) }
+            lock.withLock { inflight.remove(key, myInflight) }
             myInflight!!.latch.countDown()
         }
     }

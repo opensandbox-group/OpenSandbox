@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,8 @@ import (
 var (
 	pauseResumeNamespace = utils.PauseResumeNamespace()
 	registryServiceAddr  = utils.PauseResumeRegistryAddr()
+	registryServiceHost  = "docker-registry." + pauseResumeNamespace + ".svc.cluster.local"
+	usesRegistryService  = registryServiceAddr == registryServiceHost+":5000"
 	registryUsername     = utils.PauseResumeRegistryUser()
 	registryPassword     = utils.PauseResumeRegistryPass()
 )
@@ -120,6 +123,11 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(output).To(Equal("1"))
 		}, 2*time.Minute).Should(Succeed())
+
+		if utils.IsKind() && usesRegistryService {
+			By("configuring Kind nodes to pull from the in-cluster registry")
+			Expect(configureKindRegistry(pauseResumeNamespace, registryServiceHost, registryServiceAddr)).To(Succeed())
+		}
 	})
 
 	AfterAll(func() {
@@ -166,7 +174,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 		DescribeTable("should complete the full pause-resume flow via spec.pause trigger", func(waitForDeletion bool) {
 			const sandboxName = "test-pause-resume"
 
-			// --- Step 1: Create BatchSandbox ---
 			By("creating BatchSandbox with template")
 			bsYAML, err := renderTemplate("testdata/batchsandbox-non-pooled.yaml", map[string]interface{}{
 				"BatchSandboxName": sandboxName,
@@ -194,7 +201,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Succeed"))
 			}, 2*time.Minute).Should(Succeed())
 
-			// --- Step 2: Write marker file for rootfs verification ---
 			By("getting pod name for marker file")
 			cmd = exec.Command("kubectl", "get", "pods", "-n", pauseResumeNamespace, "-o", "json")
 			podsJSON, err := utils.Run(cmd)
@@ -240,7 +246,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			// --- Step 3: Pause - patch spec.pause=true ---
 			By("triggering pause by patching spec.pause=true")
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "--type=merge",
@@ -275,7 +280,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal("Succeed"), "Internal pause snapshot should be ready after pause")
 
-			// --- Step 4: Resume - patch spec.pause=false ---
 			By("triggering resume by patching spec.pause=false")
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "--type=merge",
@@ -309,7 +313,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			output, err = utils.Run(cmd)
 			Expect(err).To(HaveOccurred(), "Internal pause snapshot should be deleted after successful resume")
 
-			// --- Step 5: Verify rootfs data persistence ---
 			By("getting resumed pod name")
 			cmd = exec.Command("kubectl", "get", "pods", "-n", pauseResumeNamespace, "-o", "json")
 			resumedPodsJSON, err := utils.Run(cmd)
@@ -356,7 +359,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal(markerValue), "Rootfs data should persist across pause/resume")
 
-			// --- Cleanup ---
 			By("cleaning up")
 			cmd = exec.Command("kubectl", "delete", "batchsandbox", sandboxName, "-n", pauseResumeNamespace, "--ignore-not-found=true")
 			utils.Run(cmd)
@@ -369,7 +371,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			const poolName = "test-pool-pause"
 			const sandboxName = "test-pool-pause-resume"
 
-			// --- Step 1: Create Pool CR ---
 			By("creating Pool CR")
 			poolYAML, err := renderTemplate("testdata/pool-basic.yaml", map[string]interface{}{
 				"PoolName":     poolName,
@@ -401,7 +402,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).NotTo(Equal("0"))
 			}, 2*time.Minute).Should(Succeed())
 
-			// --- Step 2: Create BatchSandbox with poolRef ---
 			By("creating BatchSandbox with poolRef")
 			bsYAML, err := renderTemplate("testdata/batchsandbox-pooled-no-expire.yaml", map[string]interface{}{
 				"BatchSandboxName": sandboxName,
@@ -429,7 +429,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Succeed"))
 			}, 2*time.Minute).Should(Succeed())
 
-			// --- Step 3: Get pod name from alloc-status ---
 			By("getting pod name from alloc-status annotation")
 			var podName string
 			Eventually(func(g Gomega) {
@@ -450,7 +449,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			}).Should(Succeed())
 			Expect(podName).NotTo(BeEmpty(), "Should have allocated pod name")
 
-			// --- Step 4: Write marker file ---
 			firstMarkerValue := fmt.Sprintf("pool-pause-test-%d", time.Now().UnixNano())
 			By("writing marker file into container for rootfs verification")
 			cmd = exec.Command("kubectl", "exec", podName, "-n", pauseResumeNamespace,
@@ -458,7 +456,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
-			// --- Step 5: Pause - patch spec.pause=true ---
 			By("triggering pause by patching spec.pause=true")
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "--type=merge",
@@ -475,7 +472,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Paused"))
 			}, 3*time.Minute).Should(Succeed())
 
-			// Verify template was solidified (no longer nil)
 			By("verifying template was solidified from Pool CR")
 			cmd = exec.Command("kubectl", "get", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "-o", "jsonpath={.spec.template.spec.containers[0].name}")
@@ -483,7 +479,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal("sandbox-container"), "Template should be solidified from Pool CR")
 
-			// --- Step 6: Resume - patch spec.pause=false ---
 			By("triggering resume by patching spec.pause=false")
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "--type=merge",
@@ -500,7 +495,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Succeed"))
 			}, 2*time.Minute).Should(Succeed())
 
-			// Verify poolRef was cleared after resume
 			By("verifying poolRef was cleared after resume")
 			cmd = exec.Command("kubectl", "get", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "-o", "jsonpath={.spec.poolRef}")
@@ -508,7 +502,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(BeEmpty(), "poolRef should be cleared after resume")
 
-			// --- Step 7: Verify rootfs data persistence ---
 			By("getting resumed pod name")
 			cmd = exec.Command("kubectl", "get", "pods", "-n", pauseResumeNamespace, "-o", "json")
 			resumedPodsJSON, err := utils.Run(cmd)
@@ -558,7 +551,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(output).To(Equal(firstMarkerValue), "Rootfs data should persist across pool-based pause/resume")
 
-			// --- Cleanup ---
 			By("cleaning up")
 			cmd = exec.Command("kubectl", "delete", "batchsandbox", sandboxName, "-n", pauseResumeNamespace, "--ignore-not-found=true")
 			utils.Run(cmd)
@@ -917,7 +909,10 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 
-		It("should set Phase=Failed+ResumeFailed when resume fails with invalid image", func() {
+		It("should retry Failed+ResumeFailed and recover when the snapshot image becomes available", func() {
+			if !usesRegistryService {
+				Skip("the pull outage requires SNAPSHOT_REGISTRY to point to the in-cluster docker-registry Service")
+			}
 			const sandboxName = "test-resume-image-fail"
 
 			By("creating BatchSandbox with template")
@@ -947,6 +942,19 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Succeed"))
 			}, 2*time.Minute).Should(Succeed())
 
+			podSelector := "batch-sandbox.sandbox.opensandbox.io/name=" + sandboxName
+			podValue := func(path string) string {
+				value, err := utils.Run(exec.Command("kubectl", "get", "pods", "-n", pauseResumeNamespace,
+					"-l", podSelector, "-o", "jsonpath={.items[0]."+path+"}"))
+				Expect(err).NotTo(HaveOccurred())
+				return strings.TrimSpace(value)
+			}
+			podName := podValue("metadata.name")
+			Expect(podName).NotTo(BeEmpty())
+			_, err = utils.Run(exec.Command("kubectl", "exec", podName, "-n", pauseResumeNamespace,
+				"-c", "sandbox-container", "--", "sh", "-c", "mkdir -p /workspace && printf resume-marker > /workspace/retry-marker"))
+			Expect(err).NotTo(HaveOccurred())
+
 			By("triggering pause")
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
 				"-n", pauseResumeNamespace, "--type=merge",
@@ -963,32 +971,36 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				g.Expect(output).To(Equal("Paused"))
 			}, 3*time.Minute).Should(Succeed())
 
-			By("tampering SandboxSnapshot with invalid image URI")
-			cmd = exec.Command("kubectl", "get", "sandboxsnapshot", sandboxName+"-pause",
-				"-n", pauseResumeNamespace, "-o", "jsonpath={.status.containers[0].imageDigest}")
-			digestOutput, err := utils.Run(cmd)
-			Expect(err).NotTo(HaveOccurred())
-			imageDigest := strings.TrimSpace(digestOutput)
-			Expect(imageDigest).NotTo(BeEmpty())
-			// `kubectl patch --subresource=status` requires kubectl v1.24+, so write
-			// the tampered status through the raw status subresource endpoint
-			// instead; that keeps the suite runnable against older kubectl (e.g.
-			// v1.22) with identical semantics: a JSON merge patch of
-			// status.containers replaces the whole array.
-			tamperedContainers := []interface{}{
-				map[string]interface{}{
-					"containerName": "sandbox-container",
-					"imageUri":      "invalid.registry/unreachable/image:nonexistent",
-					"imageDigest":   imageDigest,
-				},
+			// The registry stores snapshots on emptyDir. Change only its Service
+			// selector so the exact snapshot reference becomes pullable again.
+			patchRegistry := func(patch string) error {
+				_, err := utils.Run(exec.Command("kubectl", "patch", "service", "docker-registry",
+					"-n", pauseResumeNamespace, "--type=merge", "-p", patch))
+				return err
 			}
-			Expect(patchSandboxSnapshotStatusContainers(
-				pauseResumeNamespace, sandboxName+"-pause", tamperedContainers)).To(Succeed())
+			const disconnectRegistry = `{"spec":{"selector":{"pause-resume-test":"disconnected"}}}`
+			const reconnectRegistry = `{"spec":{"selector":{"pause-resume-test":null}}}`
+			// Restore the selector before AfterAll deletes the registry Service.
+			defer func() { Expect(patchRegistry(reconnectRegistry)).To(Succeed()) }()
 
-			By("triggering resume with tampered snapshot")
+			By("making the snapshot registry temporarily unreachable")
+			Expect(patchRegistry(disconnectRegistry)).To(Succeed())
+			Eventually(func(g Gomega) {
+				addresses, err := utils.Run(exec.Command("kubectl", "get", "endpointslices",
+					"-n", pauseResumeNamespace, "-l", "kubernetes.io/service-name=docker-registry",
+					"-o", "jsonpath={.items[*].endpoints[*].addresses[*]}"))
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(addresses)).To(BeEmpty())
+			}, time.Minute).Should(Succeed())
+
+			By("triggering resume while the snapshot registry is unreachable")
+			// Force a pull even if the snapshot commit left an image in the node cache.
 			cmd = exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
-				"-n", pauseResumeNamespace, "--type=merge",
-				"-p", `{"spec":{"pause":false}}`)
+				"-n", pauseResumeNamespace, "--type=json",
+				"-p", `[
+					{"op":"add","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"Always"},
+					{"op":"replace","path":"/spec/pause","value":false}
+				]`)
 			_, err = utils.Run(cmd)
 			Expect(err).NotTo(HaveOccurred())
 
@@ -999,7 +1011,6 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 				output, err := utils.Run(cmd)
 				g.Expect(err).NotTo(HaveOccurred())
 
-				// Parse phase from JSON
 				var bs struct {
 					Status struct {
 						Phase string `json:"phase"`
@@ -1034,6 +1045,52 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 			Expect(err).NotTo(HaveOccurred(), "Internal pause snapshot should remain after failed resume")
 			Expect(strings.TrimSpace(output)).To(Equal("sandboxsnapshot.sandbox.opensandbox.io/" + sandboxName + "-pause"))
 
+			failedPodUID := podValue("metadata.uid")
+			Expect(failedPodUID).NotTo(BeEmpty())
+			retryResume := func() int64 {
+				// Match the provider's explicit retry bridge, which changes nil back to false.
+				for _, patch := range []string{`{"spec":{"pause":null}}`, `{"spec":{"pause":false}}`} {
+					output, err = utils.Run(exec.Command("kubectl", "patch", "batchsandbox", sandboxName,
+						"-n", pauseResumeNamespace, "--type=merge", "-p", patch, "-o", "jsonpath={.metadata.generation}"))
+					Expect(err).NotTo(HaveOccurred())
+				}
+				generation, err := strconv.ParseInt(strings.TrimSpace(output), 10, 64)
+				Expect(err).NotTo(HaveOccurred())
+				return generation
+			}
+			waitForRetry := func(generation int64, phase, resumeFailed string) {
+				Eventually(func(g Gomega) {
+					state, err := utils.Run(exec.Command("kubectl", "get", "batchsandbox", sandboxName, "-n", pauseResumeNamespace,
+						"-o", "jsonpath={.status.pauseObservedGeneration}/{.status.phase}/{.status.conditions[?(@.type=='ResumeFailed')].status}"))
+					g.Expect(err).NotTo(HaveOccurred())
+					fields := strings.Split(strings.TrimSpace(state), "/")
+					g.Expect(fields).To(HaveLen(3))
+					observed, err := strconv.ParseInt(fields[0], 10, 64)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(observed).To(BeNumerically(">=", generation))
+					g.Expect(fields[1]).To(Equal(phase))
+					g.Expect(fields[2]).To(Equal(resumeFailed))
+				}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			}
+
+			By("retrying while the snapshot image is still unavailable")
+			waitForRetry(retryResume(), "Failed", "True")
+
+			By("restoring the registry and waiting for the same pod to pull its image")
+			Expect(patchRegistry(reconnectRegistry)).To(Succeed())
+			_, err = utils.Run(exec.Command("kubectl", "wait", "--for=condition=Ready", "--timeout=7m",
+				"pod/"+podValue("metadata.name"), "-n", pauseResumeNamespace))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(podValue("metadata.uid")).To(Equal(failedPodUID))
+
+			By("explicitly retrying once the original snapshot can run")
+			waitForRetry(retryResume(), "Succeed", "")
+			Expect(podValue("metadata.uid")).To(Equal(failedPodUID))
+			output, err = utils.Run(exec.Command("kubectl", "exec", podValue("metadata.name"), "-n", pauseResumeNamespace,
+				"-c", "sandbox-container", "--", "cat", "/workspace/retry-marker"))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.TrimSpace(output)).To(Equal("resume-marker"))
+
 			By("cleaning up")
 			cmd = exec.Command("kubectl", "delete", "batchsandbox", sandboxName, "-n", pauseResumeNamespace, "--ignore-not-found=true")
 			utils.Run(cmd)
@@ -1042,59 +1099,103 @@ var _ = Describe("PauseResume", Ordered, Label("PauseResume"), func() {
 	})
 })
 
-// patchSandboxSnapshotStatusContainers replaces status.containers of the named
-// SandboxSnapshot through the raw status subresource endpoint. It is the
-// equivalent of `kubectl patch --type=merge --subresource=status` for kubectl
-// versions older than v1.24, where the --subresource flag does not exist: read
-// the current object, swap in the new containers array, and PUT it back with
-// `kubectl replace --raw`, which has been available since well before v1.22.
-// The read-modify-write round trip is retried so that a concurrent controller
-// status update (409 Conflict) between the GET and the PUT cannot flake the
-// caller.
-func patchSandboxSnapshotStatusContainers(namespace, name string, containers []interface{}) error {
-	rawPath := fmt.Sprintf("/apis/sandbox.opensandbox.io/v1alpha1/namespaces/%s/sandboxsnapshots/%s/status",
-		namespace, name)
-	bodyFile, err := os.CreateTemp("", "sandboxsnapshot-status-*.json")
+func configureKindRegistry(namespace, host, address string) error {
+	output, err := utils.Run(exec.Command("kubectl", "get", "service", "docker-registry",
+		"-n", namespace, "-o", "jsonpath={.spec.clusterIP}"))
 	if err != nil {
-		return fmt.Errorf("create temp file for the status body: %w", err)
+		return err
 	}
-	defer os.Remove(bodyFile.Name())
+	clusterIP := strings.TrimSpace(output)
+	if clusterIP == "" || clusterIP == "None" {
+		return fmt.Errorf("registry Service has no ClusterIP: %q", clusterIP)
+	}
 
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		current, err := utils.Run(exec.Command("kubectl", "get", "sandboxsnapshot", name,
-			"-n", namespace, "-o", "json"))
-		if err != nil {
-			return fmt.Errorf("get sandboxsnapshot %s: %w", name, err)
-		}
-		var obj map[string]interface{}
-		if err := json.Unmarshal([]byte(current), &obj); err != nil {
-			return fmt.Errorf("parse sandboxsnapshot %s: %w", name, err)
-		}
-		status, ok := obj["status"].(map[string]interface{})
-		if !ok {
-			status = map[string]interface{}{}
-			obj["status"] = status
-		}
-		status["containers"] = containers
-		updated, err := json.Marshal(obj)
-		if err != nil {
-			return fmt.Errorf("serialize sandboxsnapshot %s: %w", name, err)
-		}
-		if err := os.WriteFile(bodyFile.Name(), updated, 0600); err != nil {
-			return fmt.Errorf("write the status body: %w", err)
-		}
-		if _, err := utils.Run(exec.Command("kubectl", "replace", "--raw", rawPath,
-			"-f", bodyFile.Name())); err != nil {
-			lastErr = fmt.Errorf("put the status of sandboxsnapshot %s: %w", name, err)
-			continue
-		}
-		return nil
+	cluster := os.Getenv("KIND_CLUSTER")
+	if cluster == "" {
+		cluster = "kind"
 	}
-	return lastErr
+	output, err = utils.Run(exec.Command("kind", "get", "nodes", "--name", cluster))
+	if err != nil {
+		return err
+	}
+	nodes := strings.Fields(output)
+	if len(nodes) == 0 {
+		return fmt.Errorf("Kind cluster %q has no nodes", cluster)
+	}
+
+	// The committer uses cluster DNS, but containerd runs outside Pod DNS.
+	// Use the Service IP so disconnecting its endpoints still interrupts pulls.
+	const configureNode = `set -eu
+config=/etc/containerd/config.toml
+dump=$(containerd config dump)
+hosts_dir=$(printf '%s\n' "$dump" | awk -F '["\047]' '
+  /^[[:space:]]*\[/ { registry = /\.registry\]/ }
+  registry && /^[[:space:]]*config_path[[:space:]]*=/ { print $2; exit }
+')
+restart=false
+if [ -z "$hosts_dir" ]; then
+  hosts_dir=/etc/containerd/certs.d
+  plugin=io.containerd.grpc.v1.cri
+  if grep -Eq '^[[:space:]]*version[[:space:]]*=[[:space:]]*3([[:space:]]|$)' "$config"; then
+    plugin=io.containerd.cri.v1.images
+  fi
+  # Kind may already declare the registry with an empty config_path.
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  awk -v plugin="$plugin" -v dir="$hosts_dir" '
+    /^[[:space:]]*\[/ {
+      header = $0
+      sub(/#.*/, "", header)
+      gsub(/[[:space:]"\047]/, "", header)
+      registry = (header == "[plugins." plugin ".registry]")
+      if (registry) {
+        print
+        print "  config_path = \"" dir "\""
+        found = 1
+        next
+      }
+    }
+    registry && /^[[:space:]]*["\047]?config_path["\047]?[[:space:]]*=/ { next }
+    { print }
+    END {
+      if (!found) {
+        print "[plugins.\"" plugin "\".registry]"
+        print "  config_path = \"" dir "\""
+      }
+    }
+  ' "$config" > "$tmp"
+  containerd --config "$tmp" config dump >/dev/null
+  cat "$tmp" > "$config"
+  restart=true
+fi
+hosts_dir=${hosts_dir%%:*}/$2
+mkdir -p "$hosts_dir"
+# Explicit capabilities prevent containerd from falling back to HTTPS when
+# resolving an image reference through this plain-HTTP in-cluster registry.
+cat > "$hosts_dir/hosts.toml" <<EOF
+server = "http://$2"
+
+[host."http://$2"]
+  capabilities = ["pull", "resolve"]
+EOF
+awk -v host="$1" '$2 != host' /etc/hosts > /tmp/pause-resume-hosts
+printf '%s %s\n' "$3" "$1" >> /tmp/pause-resume-hosts
+cat /tmp/pause-resume-hosts > /etc/hosts
+rm /tmp/pause-resume-hosts
+if [ "$restart" = true ]; then
+  systemctl restart containerd
+fi
+`
+	for _, node := range nodes {
+		_, err := utils.Run(exec.Command("docker", "exec", node, "sh", "-c", configureNode,
+			"sh", host, address, clusterIP))
+		if err != nil {
+			return fmt.Errorf("configure registry on Kind node %s: %w", node, err)
+		}
+	}
+	return nil
 }
 
-// createHtpasswdSecret creates the htpasswd secret for registry authentication.
 // Docker Registry v2 only supports bcrypt hashes, not MD5 ($apr1$) or SHA1.
 func createHtpasswdSecret(namespace string) error {
 	htpasswdEntry := ""

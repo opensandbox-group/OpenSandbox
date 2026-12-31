@@ -55,7 +55,7 @@ def _stage_running_sandbox(k8s_service, mock_workload, namespace: str = TENANT_N
     }
     k8s_service.workload_provider.get_endpoint_info.return_value = "10.0.0.1:8080"
     k8s_service.workload_provider.get_expiration.return_value = expires_at
-    k8s_service.workload_provider.update_expiration.return_value = None
+    k8s_service.workload_provider.extend_expiration.return_value = expires_at
     return expires_at
 
 
@@ -74,10 +74,12 @@ def test_redis_renew_intent_survives_no_tenant_info(k8s_service, mock_workload):
     extension_service.get_access_renew_extend_seconds.return_value = 600
 
     controller = AccessRenewController(k8s_service, extension_service)
-    ok = controller.attempt_renew_sync("test-sandbox-123", source=RENEW_SOURCE_REDIS_QUEUE)
+    ok = controller._try_renew_sync(
+        "test-sandbox-123", source=RENEW_SOURCE_REDIS_QUEUE, namespace=None
+    )
 
     assert ok is True, "renew intent was silently dropped: sandbox unfindable with no tenant information"
-    k8s_service.workload_provider.update_expiration.assert_called_once()
+    k8s_service.workload_provider.extend_expiration.assert_called_once()
 
 
 class _CapturingHandler(logging.Handler):
@@ -108,7 +110,9 @@ def test_redis_renew_intent_warns_when_sandbox_unfindable(k8s_service, mock_work
     controller_logger.addHandler(handler)
     try:
         controller = AccessRenewController(k8s_service, MagicMock())
-        ok = controller.attempt_renew_sync("missing-sandbox", source=RENEW_SOURCE_REDIS_QUEUE)
+        ok = controller._try_renew_sync(
+            "missing-sandbox", source=RENEW_SOURCE_REDIS_QUEUE, namespace=None
+        )
     finally:
         controller_logger.removeHandler(handler)
 
@@ -203,10 +207,12 @@ def test_renew_attempt_issues_single_cluster_list(k8s_service, mock_workload):
     extension_service.get_access_renew_extend_seconds.return_value = 600
 
     controller = AccessRenewController(k8s_service, extension_service)
-    ok = controller.attempt_renew_sync("memo-attempt-sbx", source=RENEW_SOURCE_REDIS_QUEUE)
+    ok = controller._try_renew_sync(
+        "memo-attempt-sbx", source=RENEW_SOURCE_REDIS_QUEUE, namespace=None
+    )
 
     assert ok is True
-    k8s_service.workload_provider.update_expiration.assert_called_once()
+    k8s_service.workload_provider.extend_expiration.assert_called_once()
     assert k8s_service.workload_provider.list_workloads_all_namespaces.call_count == 1
 
 
@@ -244,12 +250,16 @@ def test_second_attempt_re_resolves_after_sandbox_moves(k8s_service, mock_worklo
     controller = AccessRenewController(k8s_service, extension_service)
 
     _stage_running_sandbox(k8s_service, mock_workload, namespace=TENANT_NS)
-    assert controller.attempt_renew_sync("moved-sbx", source=RENEW_SOURCE_REDIS_QUEUE)
+    assert controller._try_renew_sync(
+        "moved-sbx", source=RENEW_SOURCE_REDIS_QUEUE, namespace=None
+    )
     assert k8s_service.workload_provider.list_workloads_all_namespaces.call_count == 1
 
     # The sandbox "moves": same id, different namespace.
     _stage_running_sandbox(k8s_service, mock_workload, namespace="tenant-beta")
-    assert controller.attempt_renew_sync("moved-sbx", source=RENEW_SOURCE_REDIS_QUEUE)
+    assert controller._try_renew_sync(
+        "moved-sbx", source=RENEW_SOURCE_REDIS_QUEUE, namespace=None
+    )
     # The second attempt went through a fresh cluster LIST, not the memo.
     assert k8s_service.workload_provider.list_workloads_all_namespaces.call_count == 2
 
@@ -312,7 +322,7 @@ def test_observed_namespace_resolves_without_scan_or_list(k8s_service, mock_work
     controller = AccessRenewController(k8s_service, extension_service)
     _run_queue_intent(controller, "observed-sbx", namespace="ingress-said-ns")
 
-    k8s_service.workload_provider.update_expiration.assert_called_once()
+    k8s_service.workload_provider.extend_expiration.assert_called_once()
     # No tenant scan, no cluster-wide LIST: the observed-namespace GET
     # resolved it.
     k8s_service._tenant_provider.list_tenants.assert_not_called()
@@ -331,7 +341,7 @@ def test_stale_observed_namespace_falls_back_to_cluster_list(k8s_service, mock_w
     controller = AccessRenewController(k8s_service, extension_service)
     _run_queue_intent(controller, "stale-observed-sbx", namespace="sandbox-old-home")
 
-    k8s_service.workload_provider.update_expiration.assert_called_once()
+    k8s_service.workload_provider.extend_expiration.assert_called_once()
     # The observed namespace was tried (one GET in the old home) and the
     # cluster LIST picked up the fallback: exactly one LIST, not one per
     # lookup step.

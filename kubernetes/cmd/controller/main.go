@@ -19,8 +19,10 @@ import (
 	"crypto/tls"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,12 +32,17 @@ import (
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -149,6 +156,7 @@ func main() {
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var enableLeaderElection bool
+	var leaseDuration, renewDeadline, retryPeriod time.Duration
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
@@ -167,6 +175,8 @@ func main() {
 	var kubeClientQPS float64
 	var kubeClientBurst int
 
+	var cacheNamespaces, podLabelSelector, jobLabelSelector string
+
 	// Controller concurrency options
 	var concurrencyConfig ConcurrencyConfig
 
@@ -176,6 +186,14 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
+	flag.DurationVar(&leaseDuration, "leader-elect-lease-duration", 15*time.Second,
+		"How long non-leader candidates wait after the last renewal before taking over the lease.")
+	flag.DurationVar(&renewDeadline, "leader-elect-renew-deadline", 10*time.Second,
+		"How long the leader keeps retrying to renew the lease before giving up leadership. "+
+			"Must be less than --leader-elect-lease-duration.")
+	flag.DurationVar(&retryPeriod, "leader-elect-retry-period", 2*time.Second,
+		"How long candidates wait between attempts to acquire or renew the lease. "+
+			"--leader-elect-renew-deadline must be more than 1.2 times this value.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
 	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
@@ -203,6 +221,12 @@ func main() {
 	flag.BoolVar(&logCompress, "log-compress", true, "Compress determines if the rotated log files should be compressed using gzip")
 	flag.Float64Var(&kubeClientQPS, "kube-client-qps", 100, "QPS for Kubernetes client rate limiter.")
 	flag.IntVar(&kubeClientBurst, "kube-client-burst", 200, "Burst for Kubernetes client rate limiter.")
+	flag.StringVar(&cacheNamespaces, "namespaces", "", "Comma-separated namespaces used to scope the informer cache. "+
+		"Empty watches the whole cluster.")
+	flag.StringVar(&podLabelSelector, "pod-label-selector", "", "Kubernetes label selector for the Pod informer cache. "+
+		"Empty applies no label filter.")
+	flag.StringVar(&jobLabelSelector, "job-label-selector", "", "Kubernetes label selector for the Job informer cache. "+
+		"Empty applies no label filter.")
 	flag.Var(&concurrencyConfig, "concurrency", "Controller concurrency settings in format: controller1=N;controller2=M. "+
 		"Available controllers: batchsandbox, pool. "+
 		"Example: --concurrency='batchsandbox=32;pool=128'")
@@ -229,6 +253,9 @@ func main() {
 
 	var snapshotRegistryInsecure bool
 	flag.BoolVar(&snapshotRegistryInsecure, "snapshot-registry-insecure", false, "Use insecure registry mode when pushing snapshot images.")
+
+	var snapshotExcludeContainersValue string
+	flag.StringVar(&snapshotExcludeContainersValue, "snapshot-exclude-containers", "", "Comma-separated container names to exclude from SandboxSnapshot commits (e.g., egress).")
 
 	var snapshotPushSecret string
 	flag.StringVar(&snapshotPushSecret, "snapshot-push-secret", "", "K8s Secret name for pushing snapshots to registry.")
@@ -261,10 +288,44 @@ func main() {
 
 	setupLog.Info("Starting controller", "commitID", commitID, "buildDate", buildDate)
 
+	cacheOpts := cache.Options{
+		DefaultNamespaces: parseCacheNamespaces(cacheNamespaces),
+		ByObject:          make(map[client.Object]cache.ByObject),
+	}
+	if len(cacheOpts.DefaultNamespaces) > 0 {
+		setupLog.Info("scoping informer cache to namespaces", "namespaces", cacheNamespaces)
+	}
+	for _, filter := range []struct {
+		flag, value string
+		object      client.Object
+	}{
+		{"pod-label-selector", podLabelSelector, &corev1.Pod{}},
+		{"job-label-selector", jobLabelSelector, &batchv1.Job{}},
+	} {
+		if strings.TrimSpace(filter.value) == "" {
+			continue
+		}
+		selector, err := labels.Parse(filter.value)
+		if err != nil {
+			setupLog.Error(err, "invalid --"+filter.flag)
+			os.Exit(1)
+		}
+		cacheOpts.ByObject[filter.object] = cache.ByObject{Label: selector}
+	}
+
 	snapshotImageURITemplate, err := controller.ParseSnapshotImageURITemplate(snapshotImageURITemplateValue)
 	if err != nil {
 		setupLog.Error(err, "invalid snapshot image URI template")
 		os.Exit(1)
+	}
+
+	snapshotExcludeContainers, err := parseSnapshotExcludeContainers(snapshotExcludeContainersValue)
+	if err != nil {
+		setupLog.Error(err, "invalid --snapshot-exclude-containers")
+		os.Exit(1)
+	}
+	if len(snapshotExcludeContainers) > 0 {
+		setupLog.Info("excluding containers from SandboxSnapshot commits", "containers", slices.Sorted(maps.Keys(snapshotExcludeContainers)))
 	}
 
 	otelShutdown := setupTelemetry()
@@ -429,6 +490,10 @@ func main() {
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "2fa1c467.opensandbox.io",
+		LeaseDuration:          &leaseDuration,
+		RenewDeadline:          &renewDeadline,
+		RetryPeriod:            &retryPeriod,
+		Cache:                  cacheOpts,
 		// LeaderElectionReleaseOnCancel causes the leader to voluntarily release the lease
 		// when the Manager is stopped, allowing a new leader to acquire it without waiting
 		// for the full LeaseDuration. This is safe because main() exits immediately after
@@ -466,7 +531,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	poolAllocator := controller.NewDefaultAllocator(mgr.GetClient())
+	poolAllocator := controller.NewDefaultAllocator(mgr.GetClient(), mgr.GetAPIReader())
 	if err := controller.SetupCapacityMetricsWithManager(mgr, poolAllocator); err != nil {
 		setupLog.Error(err, "unable to register capacity metrics")
 		os.Exit(1)
@@ -495,8 +560,9 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Pool")
 		os.Exit(1)
 	}
-	if err := (&controller.SandboxSnapshotReconciler{
+	snapshotReconciler := &controller.SandboxSnapshotReconciler{
 		Client:                    mgr.GetClient(),
+		APIReader:                 mgr.GetAPIReader(),
 		Scheme:                    mgr.GetScheme(),
 		Recorder:                  mgr.GetEventRecorderFor("sandboxsnapshot-controller"),
 		ImageCommitterImage:       imageCommitterImage,
@@ -508,7 +574,9 @@ func main() {
 		SnapshotPushSecret:        snapshotPushSecret,
 		ImageCommitterPullSecret:  imageCommitterPullSecret,
 		ImageCommitterPodTemplate: imageCommitterPodTemplate,
-	}).SetupWithManager(mgr); err != nil {
+		SnapshotExcludeContainers: snapshotExcludeContainers,
+	}
+	if err := snapshotReconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SandboxSnapshot")
 		os.Exit(1)
 	}
@@ -569,6 +637,50 @@ func setupTelemetry() func(context.Context) error {
 		setupLog.Info("OpenTelemetry export enabled", "endpoint", telemetry.SanitizeEndpoint(endpoint))
 	}
 	return shutdown
+}
+
+// parseCacheNamespaces converts a comma-separated namespace list into a
+// controller-runtime DefaultNamespaces map. An empty or separator-only input
+// returns nil so the cache stays cluster-wide.
+func parseCacheNamespaces(value string) map[string]cache.Config {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	namespaces := make(map[string]cache.Config)
+	for _, name := range strings.Split(value, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			namespaces[name] = cache.Config{}
+		}
+	}
+	if len(namespaces) == 0 {
+		return nil
+	}
+	return namespaces
+}
+
+// parseSnapshotExcludeContainers converts a comma-separated list of Kubernetes
+// container names into a validated set. An empty or whitespace-only input
+// returns nil. Non-empty input rejects empty entries (such as "," or
+// "egress,,metrics") and requires every entry to be a valid RFC 1123 DNS label
+// so delimiter or case typos fail fast at startup instead of silently leaving
+// sidecars snapshotted.
+func parseSnapshotExcludeContainers(value string) (map[string]struct{}, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	out := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return nil, fmt.Errorf("empty container name in %q", value)
+		}
+		if errs := validation.IsDNS1123Label(name); len(errs) > 0 {
+			return nil, fmt.Errorf("invalid container name %q: %s", name, strings.Join(errs, "; "))
+		}
+		out[name] = struct{}{}
+	}
+	return out, nil
 }
 
 func loadImageCommitterPodTemplate(path string) (*corev1.PodTemplateSpec, error) {

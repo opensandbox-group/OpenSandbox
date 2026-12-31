@@ -25,9 +25,9 @@ drain thread, and fail-closed connection termination. All credential policy
 ``token_for``, ``acquire_request`` and ``finish_request`` from its hooks.
 
 Security invariants (OSEP-0023 phase 3, sidecar experiment):
-- A TLS decision is derived only from the installed immutable snapshot; an
-  unknown or bootstrapping state denies instead of falling back to decrypt-all
-  or to dynamic pass-through.
+- A TLS decision uses frozen static selectors and the installed immutable
+  snapshot. Unknown identities deny; bootstrapping permits only validated
+  static TLS/443 and the existing ECH/no-SNI opaque decisions.
 - A decrypted connection exists only with a registry admission; a request on a
   connection without one is rejected, never silently forwarded with credentials.
 - Removed hosts fence new requests on tracked connections immediately; the
@@ -38,15 +38,18 @@ Security invariants (OSEP-0023 phase 3, sidecar experiment):
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
-import re
 import threading
+import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 from mitmproxy import ctx
+from host_selectors import Selector
 from revision_publication import LiveReceiver
+from static_passthrough import ENV as PASSTHROUGH_ENV, ERROR as PASSTHROUGH_ERROR, NATIVE_OPTIONS_ERROR, parse_handoff
 from tls_registry import (
     AdmissionResult,
     AdmissionToken,
@@ -56,6 +59,7 @@ from tls_registry import (
 
 # Fixed-vocabulary diagnostics; never a host, revision, subject or secret.
 _DRAIN_INTERVAL_SECONDS = 0.5
+_CONNECTION_SAMPLE_SECONDS = 5
 _DRAIN_PAGE_LIMIT = 64
 _LIVE_RUNTIME_ERROR = "credential proxy: invalid revision runtime configuration"
 _H2_PROCESS_EXIT_CODE = 86
@@ -157,11 +161,13 @@ class LiveRuntime:
         self._receiver = receiver
         self.registry = receiver.registry
         self.identity = identity
+        self._static_passthrough = receiver.static_passthrough
         self._lock = threading.Lock()
         # id(client_conn) -> (token, client_conn). Holding the connection
         # reference keeps the id unique while tracked.
         self._connections: dict[int, tuple[AdmissionToken, Any]] = {}
-        self._serials: dict[int, int] = {}
+        # The forward entry keeps the exact token alive for this reverse index.
+        self._token_clients: dict[int, Any] = {}
         # H2 protocol state belongs to one in-loop adapter per tracked client.
         # Transport observations are current tasks, never a request history.
         self._h2: dict[int, tuple[Any, Any]] = {}
@@ -178,6 +184,10 @@ class LiveRuntime:
             target=self._drain_loop, name="credential-bound-drain", daemon=True
         )
         self._closed = False
+
+    @property
+    def static_passthrough(self) -> tuple[Selector, ...]:
+        return self._static_passthrough
 
     def start(self) -> None:
         self._drain_thread.start()
@@ -199,19 +209,8 @@ class LiveRuntime:
 
     # -- TLS decision path -------------------------------------------------
 
-    def static_ignored(self, sni: str | None) -> bool:
-        """Legacy operator regex pass-through keeps its existing precedence."""
-        if not sni:
-            return False
-        for pattern in ctx.options.ignore_hosts or []:
-            try:
-                if re.search(pattern, sni):
-                    return True
-            except re.error:
-                pass
-        return False
-
-    def admit_tls(self, sni: str | None, ech_hidden: bool = False) -> AdmissionResult:
+    def admit_tls(self, sni: str | None, ech_hidden: bool = False,
+                  destination_port: int | None = None) -> AdmissionResult:
         """Classify one ClientHello against the installed snapshot.
 
         ``ech_hidden`` is set by the caller only after inspecting the actual
@@ -222,12 +221,25 @@ class LiveRuntime:
         set, and injection still requires the full request binding match
         plus SNI/authority agreement.
         """
-        return self.registry.admit(
+        result = self.registry.admit(
             identity=self.identity,
             sni=sni,
             ech_hidden=ech_hidden,
-            static_passthrough=(),
+            static_passthrough=self.static_passthrough,
+            destination_port=destination_port,
         )
+        if result.action == "decrypt":
+            self._observe_budget()
+        return result
+
+    def _observe_budget(self) -> None:
+        with suppress(Exception):
+            for scope, occupied, capacity in self.registry.budget_observations():
+                ctx.log.warn(f"credential proxy: tls-budget-v1 {scope} {occupied} {capacity}")
+
+    def release_untracked(self, token: AdmissionToken | None) -> None:
+        if self.registry.release(token):
+            self._observe_budget()
 
     def track(self, token: AdmissionToken | None, client_conn: Any) -> bool:
         """Bind one admitted decrypt decision to its client connection."""
@@ -240,10 +252,13 @@ class LiveRuntime:
             key = id(client_conn)
             previous = self._connections.get(key)
             self._connections[key] = (token, client_conn)
-            self._serials[token.serial] = key
+            if previous is not None and previous[0] is not token:
+                self._token_clients.pop(id(previous[0]), None)
+            self._token_clients[id(token)] = client_conn
         if previous is not None and previous[0] is not token:
             # A repeated handshake on one transport replaces its admission.
-            self.registry.release(previous[0])
+            if self.registry.release(previous[0]):
+                self._observe_budget()
         return True
 
     def token_for(self, client_conn: Any) -> AdmissionToken | None:
@@ -272,7 +287,7 @@ class LiveRuntime:
             or adapter.http_layer.context.client is not client_conn
             or not _exact_entry(adapter.http_layer.connections, client_conn, adapter)
             or self.token_for(client_conn) is not adapter.token
-            or self._connection_for_serial(adapter.token.serial) is not client_conn
+            or self._connection_for_token(adapter.token) is not client_conn
         ):
             raise ValueError(_H2_OWNERSHIP_ERROR)
         with self._lock:
@@ -293,7 +308,7 @@ class LiveRuntime:
             self._on_h2_loop() and not self._closed
             and self.h2_for(client) is adapter
             and self.token_for(client) is adapter.token
-            and self._connection_for_serial(adapter.token.serial) is client
+            and self._connection_for_token(adapter.token) is client
             and isinstance(handler, server.ConnectionHandler)
             and handler.client is client and root.context.client is client
             and any(node is root for node in _layer_chain(handler.layer))
@@ -378,8 +393,7 @@ class LiveRuntime:
         self, token: AdmissionToken | None, *, client_stream_id: int | None = None
     ) -> Any:
         """Delegate to the registry; see BoundConnectionRegistry.acquire_request."""
-        serial = getattr(token, "serial", None)
-        client = self._connection_for_serial(serial) if type(serial) is int else None
+        client = self._connection_for_token(token)
         adapter = self.h2_for(client)
         if adapter is not None and (
             adapter.client_closed or id(client) in self._h2_disconnected
@@ -430,9 +444,10 @@ class LiveRuntime:
             else:
                 entry = None
             if entry is not None:
-                self._serials.pop(entry[0].serial, None)
+                self._token_clients.pop(id(entry[0]), None)
         if entry is not None:
-            self.registry.release(entry[0])
+            if self.registry.release(entry[0]):
+                self._observe_budget()
 
     def _on_h2_loop(self) -> bool:
         try:
@@ -451,7 +466,7 @@ class LiveRuntime:
             return (
                 self._on_h2_loop()
                 and self.token_for(item.client) is item.token
-                and self._connection_for_serial(item.token.serial) is item.client
+                and self._connection_for_token(item.token) is item.client
                 and self.h2_for(item.client) is item.adapter
                 and item.adapter.runtime is self
                 and item.adapter.http_layer is root
@@ -615,7 +630,7 @@ class LiveRuntime:
         # completed task's physical ownership proof has become unverifiable.
         if (self.h2_for(item.client) is not item.adapter
                 or self.token_for(item.client) is not item.token
-                or self._connection_for_serial(item.token.serial) is not item.client):
+                or self._connection_for_token(item.token) is not item.client):
             return
         if not self._h2_ownership_current(item):
             self._block_h2_cleanup(item.adapter)
@@ -742,14 +757,19 @@ class LiveRuntime:
     # -- Drain -------------------------------------------------------------
 
     def _drain_loop(self) -> None:
+        next_sample = 0.0
         while not self._drain_stop.wait(_DRAIN_INTERVAL_SECONDS):
             try:
-                self.drain_sweep_once()
+                now = time.monotonic()
+                sample = now >= next_sample
+                if sample:
+                    next_sample = now + _CONNECTION_SAMPLE_SECONDS
+                self.drain_sweep_once(sample=sample)
             except Exception:  # noqa: BLE001 - diagnostics must never kill the thread
                 with suppress(Exception):
                     ctx.log.warn("credential proxy: credential-bound drain error")
 
-    def drain_sweep_once(self) -> int:
+    def drain_sweep_once(self, *, sample: bool = False) -> int:
         """Close live transports whose retirement deadline expired.
 
         Each sweep restarts at serial zero (lower serials can expire later)
@@ -767,22 +787,30 @@ class LiveRuntime:
                 after_serial=cursor, limit=_DRAIN_PAGE_LIMIT
             )
             if not tokens:
-                return attempts
+                break
             for token in tokens:
                 cursor = token.serial
-                client_conn = self._connection_for_serial(token.serial)
+                client_conn = self._connection_for_token(token)
                 if client_conn is None or self.h2_for(client_conn) is not None:
                     continue
                 # A scheduled close is not a confirmed close: retry every
                 # expired transport that is still registered until the
                 # client_disconnected hook releases it.
-                if self._close_established(client_conn):
+                if self._close_established(client_conn, expected_token=token):
                     attempts += 1
             if len(tokens) < _DRAIN_PAGE_LIMIT:
-                return attempts
+                break
+        if sample:
+            active, draining = self.registry.connection_counts()
+            logging.getLogger(__name__).warning(
+                "credential proxy: tls-connections-v1 %d %d", active, draining
+            )
+        return attempts
 
-    def _close_established(self, client_conn: Any) -> bool:
-        """Force-close one established transport from the drain thread.
+    def _close_established(
+        self, client_conn: Any, *, expected_token: AdmissionToken | None = None
+    ) -> bool:
+        """Close an expired admission or unconditionally stop a failed transport.
 
         mitmproxy owns the socket inside its event loop; the supported path is
         the proxyserver connection registry, reached through a thread-safe
@@ -799,20 +827,43 @@ class LiveRuntime:
                     # retryable on the next sweep until client_disconnected
                     # releases the registry admission.
                     loop.call_soon_threadsafe(
-                        _invoke_handler_close, handler, client_conn
+                        self._invoke_handler_close, handler, client_conn, expected_token
                     )
                     return True
         except Exception:  # noqa: BLE001 - never raise into the drain loop
             pass
-        return close_connection(client_conn)
-
-    def _connection_for_serial(self, serial: int) -> Any:
+        if expected_token is None:
+            return close_connection(client_conn)
         with self._lock:
-            key = self._serials.get(serial)
-            if key is None:
+            return self._can_drain_locked(client_conn, expected_token) and close_connection(client_conn)
+
+    def _invoke_handler_close(
+        self, handler: Any, client_conn: Any, expected_token: AdmissionToken | None
+    ) -> None:
+        """Recheck a queued drain on the proxy loop, where admissions change."""
+        try:
+            if expected_token is not None:
+                with self._lock:
+                    if not self._can_drain_locked(client_conn, expected_token):
+                        return
+            handler.close_connection(client_conn)
+        except Exception:  # noqa: BLE001 - never raise into the event loop
+            pass
+
+    def _can_drain_locked(self, client_conn: Any, token: AdmissionToken) -> bool:
+        entry = self._connections.get(id(client_conn))
+        return (
+            entry is not None and entry[0] is token and entry[1] is client_conn
+            and id(client_conn) not in self._h2
+        )
+
+    def _connection_for_token(self, token: AdmissionToken | None) -> Any:
+        with self._lock:
+            client = self._token_clients.get(id(token))
+            entry = self._connections.get(id(client))
+            if entry is None or entry[0] is not token or entry[1] is not client:
                 return None
-            entry = self._connections.get(key)
-            return None if entry is None else entry[1]
+            return client
 
     # -- Shutdown ----------------------------------------------------------
 
@@ -828,14 +879,6 @@ class LiveRuntime:
             self._drain_thread.join(timeout=2)
         with self._lock:
             self._closed = True
-
-
-def _invoke_handler_close(handler: Any, client_conn: Any) -> None:
-    """Run inside the proxy event loop; never raise into it."""
-    try:
-        handler.close_connection(client_conn)
-    except Exception:  # noqa: BLE001 - transport errors are not actionable
-        pass
 
 
 def _mark_closed(client_conn: Any) -> None:
@@ -886,6 +929,21 @@ def enabled() -> bool:
     return _runtime is not None
 
 
+def validate_live_options(options: Any | None = None) -> None:
+    """Native pre-TLS selectors must never bypass live admission."""
+    if options is None:
+        options = ctx.options
+    if any(
+        getattr(options, name, ())
+        for name in ("ignore_hosts", "allow_hosts", "tcp_hosts", "udp_hosts")
+    ):
+        raise SystemExit(NATIVE_OPTIONS_ERROR) from None
+    if getattr(options, "ssl_insecure", False):
+        _fatal()
+    if getattr(options, "connection_strategy", "lazy") != "lazy":
+        _fatal()
+
+
 def configure(
     socket_path: str,
     token: str,
@@ -907,6 +965,13 @@ def configure(
     if live is None:
         _fatal()
     tls_capacity, request_capacity, drain_timeout = live
+    validate_live_options()
+    try:
+        static_passthrough = parse_handoff(os.environ.get(PASSTHROUGH_ENV))
+    except ValueError:
+        raise SystemExit(PASSTHROUGH_ERROR) from None
+    if static_passthrough and os.environ.get("OPENSANDBOX_EGRESS_UPSTREAM_PROXY", "").strip():
+        _fatal()
     from revision_ipc import Server
 
     receiver = LiveReceiver(
@@ -916,6 +981,7 @@ def configure(
         capacity=tls_capacity,
         request_capacity=request_capacity,
         drain_timeout_seconds=drain_timeout,
+        static_passthrough=static_passthrough,
     )
     server = Server(
         receiver,
@@ -924,17 +990,11 @@ def configure(
         max_snapshot_bytes=limit,
         request_timeout=1,
     )
-    server.start()
     runtime = LiveRuntime(receiver, identity=(control, subject))
+    server.start()
     runtime.start()
     _runtime = runtime
     return runtime, server
-
-
-def reset_for_tests() -> None:
-    """Test-only: detach the module-level runtime without IPC cleanup."""
-    global _runtime
-    _runtime = None
 
 
 def runtime() -> LiveRuntime | None:

@@ -17,8 +17,10 @@ package dnsproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,9 +28,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
-	"github.com/alibaba/opensandbox/egress/pkg/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
+	"github.com/alibaba/opensandbox/egress/pkg/observability/telemetry"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/alibaba/opensandbox/egress/pkg/telemetry"
 )
 
 func TestProxyUpdatePolicy(t *testing.T) {
@@ -123,7 +125,7 @@ func TestForwardAddsEDNS0BufferSize(t *testing.T) {
 	query := new(dns.Msg)
 	query.SetQuestion("example.com.", dns.TypeA)
 
-	resp, failure, err := proxy.forward(query)
+	resp, failure, err := proxy.forward(query, "udp")
 	require.NoError(t, err)
 	require.Empty(t, failure, "a successful forward must not report a failure reason")
 	require.Len(t, resp.Answer, 1)
@@ -200,7 +202,7 @@ func TestForwardClassifiesFailures(t *testing.T) {
 		query := new(dns.Msg)
 		query.SetQuestion("example.com.", dns.TypeA)
 
-		resp, failure, err := proxy.forward(query)
+		resp, failure, err := proxy.forward(query, "udp")
 
 		require.Error(t, err)
 		require.Nil(t, resp)
@@ -222,7 +224,7 @@ func TestForwardClassifiesFailures(t *testing.T) {
 		query := new(dns.Msg)
 		query.SetQuestion("example.com.", dns.TypeA)
 
-		resp, failure, err := proxy.forward(query)
+		resp, failure, err := proxy.forward(query, "udp")
 
 		require.Error(t, err)
 		require.Nil(t, resp)
@@ -259,7 +261,7 @@ func TestForwardClassifiesFailures(t *testing.T) {
 		query := new(dns.Msg)
 		query.SetQuestion("example.com.", dns.TypeA)
 
-		resp, failure, err := proxy.forward(query)
+		resp, failure, err := proxy.forward(query, "udp")
 
 		require.Error(t, err, "SERVFAIL from the only upstream must exhaust the chain")
 		require.Nil(t, resp)
@@ -347,10 +349,10 @@ func TestServeDNSReplyWriteFailuresAreSurfaced(t *testing.T) {
 func TestSetOnResolved(t *testing.T) {
 	proxy, err := New(policy.DefaultDenyPolicy(), "", nil, nil)
 	require.NoError(t, err)
-	proxy.SetOnResolved(func(_ string, _ []nftables.ResolvedIP) {})
-	require.NotNil(t, proxy.onResolved, "SetOnResolved did not set callback")
+	proxy.SetOnResolved(func(_ string, _ []nftables.ResolvedIP) error { return nil })
+	require.NotNil(t, proxy.loadOnResolved(), "SetOnResolved did not set callback")
 	proxy.SetOnResolved(nil)
-	require.Nil(t, proxy.onResolved, "SetOnResolved(nil) did not clear callback")
+	require.Nil(t, proxy.loadOnResolved(), "SetOnResolved(nil) did not clear callback")
 }
 
 func TestMaybeNotifyResolved_CallsCallbackWhenAOrAAAA(t *testing.T) {
@@ -360,18 +362,19 @@ func TestMaybeNotifyResolved_CallsCallbackWhenAOrAAAA(t *testing.T) {
 		domain string
 		ips    []nftables.ResolvedIP
 	}, 1)
-	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) {
+	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) error {
 		ch <- struct {
 			domain string
 			ips    []nftables.ResolvedIP
 		}{domain, ips}
+		return nil
 	})
 
 	msg := new(dns.Msg)
 	msg.Answer = []dns.RR{
 		&dns.A{Hdr: dns.RR_Header{Name: "example.com.", Ttl: 120}, A: net.ParseIP("1.2.3.4")},
 	}
-	proxy.maybeNotifyResolved("example.com.", msg)
+	require.NoError(t, proxy.maybeNotifyResolved("example.com.", msg))
 
 	select {
 	case got := <-ch:
@@ -388,8 +391,7 @@ func TestMaybeNotifyResolved_NoCallWhenOnResolvedNil(t *testing.T) {
 	require.NoError(t, err)
 	msg := new(dns.Msg)
 	msg.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "x.", Ttl: 60}, A: net.ParseIP("10.0.0.1")}}
-	proxy.maybeNotifyResolved("x.", msg)
-	// No callback set; should not panic. No assertion needed.
+	require.NoError(t, proxy.maybeNotifyResolved("x.", msg))
 }
 
 func TestMaybeNotifyResolved_NoCallWhenNoAOrAAAA(t *testing.T) {
@@ -399,22 +401,226 @@ func TestMaybeNotifyResolved_NoCallWhenNoAOrAAAA(t *testing.T) {
 		domain string
 		ips    []nftables.ResolvedIP
 	}, 1)
-	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) {
+	proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) error {
 		ch <- struct {
 			domain string
 			ips    []nftables.ResolvedIP
 		}{domain, ips}
+		return nil
 	})
 
 	msg := new(dns.Msg)
 	msg.Answer = []dns.RR{&dns.CNAME{Hdr: dns.RR_Header{Name: "x."}, Target: "y."}}
-	proxy.maybeNotifyResolved("x.", msg)
+	require.NoError(t, proxy.maybeNotifyResolved("x.", msg))
 
 	select {
 	case <-ch:
 		require.FailNow(t, "callback should not be invoked when resp has no A/AAAA")
 	case <-time.After(200 * time.Millisecond):
 		// Expected: no callback
+	}
+}
+
+func TestMaybeNotifyResolved_ReturnsInstallationError(t *testing.T) {
+	proxy := &Proxy{}
+	installErr := errors.New("policy installation failed")
+	proxy.SetOnResolved(func(string, []nftables.ResolvedIP) error { return installErr })
+	msg := &dns.Msg{Answer: []dns.RR{
+		&dns.A{Hdr: dns.RR_Header{Name: "example.com.", Ttl: 60}, A: net.ParseIP("1.2.3.4")},
+	}}
+
+	require.ErrorIs(t, proxy.maybeNotifyResolved("example.com.", msg), installErr)
+}
+
+func TestServeDNS_ClampsClientTTLInDefaultDenyNFTMode(t *testing.T) {
+	upstreamConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	upstreamSrv := &dns.Server{
+		PacketConn: upstreamConn,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			resp := new(dns.Msg)
+			resp.SetReply(r)
+			resp.Answer = []dns.RR{
+				&dns.CNAME{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 3600}, Target: "cdn.example.com."},
+				&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 3600}, A: net.ParseIP("192.0.2.1")},
+				&dns.AAAA{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 1800}, AAAA: net.ParseIP("2001:db8::1")},
+				&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("192.0.2.2")},
+			}
+			_ = w.WriteMsg(resp)
+		}),
+	}
+	upStarted := make(chan struct{})
+	upstreamSrv.NotifyStartedFunc = func() { close(upStarted) }
+	go func() { _ = upstreamSrv.ActivateAndServe() }()
+	t.Cleanup(func() { _ = upstreamSrv.Shutdown() })
+	<-upStarted
+
+	cases := []struct {
+		name     string
+		policy   string
+		withNFT  bool
+		wantTTLs []uint32
+	}{
+		{
+			name:     "default-deny dns+nft clamps TTLs",
+			policy:   `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`,
+			withNFT:  true,
+			wantTTLs: []uint32{nftables.MaxClientDNSTTLSec, nftables.MaxClientDNSTTLSec, nftables.MaxClientDNSTTLSec, 60},
+		},
+		{
+			name:     "default-allow dns+nft preserves TTLs",
+			policy:   `{"defaultAction":"allow"}`,
+			withNFT:  true,
+			wantTTLs: []uint32{3600, 3600, 1800, 60},
+		},
+		{
+			name:     "default-deny dns-only preserves TTLs",
+			policy:   `{"defaultAction":"deny","egress":[{"action":"allow","target":"example.com"}]}`,
+			withNFT:  false,
+			wantTTLs: []uint32{3600, 3600, 1800, 60},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &Proxy{
+				upstreams:               []string{upstreamConn.LocalAddr().String()},
+				upstreamExchangeTimeout: time.Second,
+			}
+			pol, err := policy.ParsePolicy(tc.policy)
+			require.NoError(t, err)
+			p.UpdatePolicy(pol)
+			var notified []nftables.ResolvedIP
+			if tc.withNFT {
+				p.SetOnResolved(func(_ string, ips []nftables.ResolvedIP) error {
+					notified = ips
+					return nil
+				})
+			}
+
+			conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			srv := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(p.serveDNS)}
+			started := make(chan struct{})
+			srv.NotifyStartedFunc = func() { close(started) }
+			go func() { _ = srv.ActivateAndServe() }()
+			t.Cleanup(func() { _ = srv.Shutdown() })
+			<-started
+
+			q := new(dns.Msg)
+			q.SetQuestion("example.com.", dns.TypeA)
+			reply, err := dns.Exchange(q, conn.LocalAddr().String())
+			require.NoError(t, err)
+			require.Equal(t, dns.RcodeSuccess, reply.Rcode)
+			require.Len(t, reply.Answer, len(tc.wantTTLs))
+			for i, want := range tc.wantTTLs {
+				require.Equal(t, want, reply.Answer[i].Header().Ttl)
+			}
+			if tc.withNFT {
+				require.Len(t, notified, 3)
+				require.Equal(t, 3600*time.Second, notified[0].TTL, "nft callback still sees original upstream TTL")
+			}
+		})
+	}
+}
+
+func TestServeDNSPolicyInstallationBeforeReply(t *testing.T) {
+	for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
+		t.Run(dns.Type(qtype).String(), func(t *testing.T) {
+			for _, failInstall := range []bool{false, true} {
+				name := "success"
+				if failInstall {
+					name = "failure"
+				}
+				t.Run(name, func(t *testing.T) {
+					proxy := selectorProxy(t)
+					allow, err := policy.ParsePolicy(`{"defaultAction":"allow"}`)
+					require.NoError(t, err)
+					proxy.UpdatePolicy(allow)
+					entered := make(chan []nftables.ResolvedIP, 1)
+					release := make(chan struct{})
+					released := false
+					defer func() {
+						if !released {
+							close(release)
+						}
+					}()
+					proxy.SetOnResolved(func(domain string, ips []nftables.ResolvedIP) error {
+						entered <- ips
+						<-release
+						if failInstall {
+							return errors.New("policy installation failed")
+						}
+						return nil
+					})
+
+					conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+					require.NoError(t, err)
+					server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(proxy.serveDNS)}
+					started := make(chan struct{})
+					server.NotifyStartedFunc = func() { close(started) }
+					go func() { _ = server.ActivateAndServe() }()
+					t.Cleanup(func() { _ = server.Shutdown() })
+					<-started
+
+					type result struct {
+						msg *dns.Msg
+						err error
+					}
+					replies := make(chan result, 1)
+					go func() {
+						query := new(dns.Msg)
+						query.SetQuestion("example.com.", qtype)
+						client := &dns.Client{Net: "udp", Timeout: 2 * time.Second}
+						reply, _, exchangeErr := client.Exchange(query, conn.LocalAddr().String())
+						replies <- result{msg: reply, err: exchangeErr}
+					}()
+
+					wantIP := "1.2.3.4"
+					if qtype == dns.TypeAAAA {
+						wantIP = "2001:db8::1234"
+					}
+					select {
+					case ips := <-entered:
+						require.Len(t, ips, 1)
+						require.Equal(t, wantIP, ips[0].Addr.String())
+					case <-time.After(2 * time.Second):
+						t.Fatal("policy installer did not receive the upstream answer")
+					}
+					select {
+					case got := <-replies:
+						t.Fatalf("client received a reply before installation completed: %v (%v)", got.msg, got.err)
+					case <-time.After(50 * time.Millisecond):
+					}
+					close(release)
+					released = true
+					select {
+					case got := <-replies:
+						require.NoError(t, got.err)
+						require.NotNil(t, got.msg)
+						if failInstall {
+							require.Equal(t, dns.RcodeServerFailure, got.msg.Rcode)
+							require.Empty(t, got.msg.Answer, "failed grants must not expose usable addresses")
+							require.Empty(t, got.msg.Ns)
+							require.Empty(t, got.msg.Extra)
+						} else {
+							require.Equal(t, dns.RcodeSuccess, got.msg.Rcode)
+							require.Len(t, got.msg.Answer, 1)
+							switch rr := got.msg.Answer[0].(type) {
+							case *dns.A:
+								require.Equal(t, wantIP, rr.A.String())
+							case *dns.AAAA:
+								require.Equal(t, wantIP, rr.AAAA.String())
+							default:
+								t.Fatalf("unexpected address answer: %T", rr)
+							}
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("client did not receive a reply after installation completed")
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -444,4 +650,153 @@ func TestProxyShouldSkipOutboundLog_ClearedByEmptyList(t *testing.T) {
 	p.SetLogSkip(nil)
 	require.False(t, p.shouldSkipOutboundLog("metadata.internal"),
 		"clearing the list must re-enable logging for all hosts")
+}
+
+// forward advertises a 4096-byte EDNS0 buffer upstream; a UDP client that sent
+// no OPT must still get a reply that fits in 512 bytes, with TC set, and no OPT.
+func TestServeDNSFitsReplyForNonEDNSUDPClient(t *testing.T) {
+	t.Cleanup(func() { resetNameserverExemptCache(t) })
+	const records = 15 // about 900 bytes: under the upstream's 4096, over 512
+	upstream := startLargeAnswerUpstream(t, records)
+	allow, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"big.example.com"}]}`)
+	require.NoError(t, err)
+	proxy := &Proxy{
+		upstreams:               []string{upstream},
+		activeUpstreams:         []string{upstream},
+		upstreamExchangeTimeout: time.Second,
+		effectivePolicy:         allow,
+		userPolicy:              allow,
+	}
+	query := new(dns.Msg)
+	query.SetQuestion("big.example.com.", dns.TypeTXT)
+	require.Nil(t, query.IsEdns0())
+
+	udpClient := &fakeRespWriter{remote: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 5353}}
+	proxy.serveDNS(udpClient, query)
+	require.Len(t, udpClient.msgs, 1)
+	reply := udpClient.msgs[0]
+	packed, err := reply.Pack()
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(packed), dns.MinMsgSize, "a non-EDNS UDP client only accepts 512 bytes")
+	require.True(t, reply.Truncated, "dropped records must set TC so the client retries over TCP")
+	require.Nil(t, reply.IsEdns0(), "no OPT record in a reply to a query that had none")
+
+	edns := query.Copy()
+	edns.SetEdns0(4096, false)
+	ednsClient := &fakeRespWriter{remote: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 5353}}
+	proxy.serveDNS(ednsClient, edns)
+	require.Len(t, ednsClient.msgs, 1)
+	require.False(t, ednsClient.msgs[0].Truncated, "an EDNS0 client keeps the full answer")
+	require.Len(t, ednsClient.msgs[0].Answer, records)
+}
+
+// startLargeAnswerUpstream serves the same answer set over UDP and TCP on one
+// port. Over UDP it truncates to the client's EDNS0 size, as resolvers do.
+func startLargeAnswerUpstream(t *testing.T, records int) string {
+	t.Helper()
+	t.Setenv(constants.EnvNameserverExempt, "127.0.0.1")
+	resetNameserverExemptCache(t)
+
+	handler := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(r)
+		for i := range records {
+			resp.Answer = append(resp.Answer, &dns.TXT{
+				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeTXT, Class: dns.ClassINET, Ttl: 60},
+				Txt: []string{fmt.Sprintf("record-%03d-%s", i, strings.Repeat("x", 40))},
+			})
+		}
+		if _, udp := w.RemoteAddr().(*net.UDPAddr); udp {
+			size := uint16(dns.MinMsgSize)
+			if opt := r.IsEdns0(); opt != nil {
+				size = opt.UDPSize()
+			}
+			resp.Truncate(int(size))
+		}
+		_ = w.WriteMsg(resp)
+	})
+
+	packetConn, listener := listenUDPAndTCPOnOnePort(t)
+	for _, server := range []*dns.Server{
+		{PacketConn: packetConn, Handler: handler},
+		{Listener: listener, Handler: handler},
+	} {
+		started := make(chan struct{})
+		server.NotifyStartedFunc = func() { close(started) }
+		go func() { _ = server.ActivateAndServe() }()
+		t.Cleanup(func() { _ = server.Shutdown() })
+		<-started
+	}
+	return packetConn.LocalAddr().String()
+}
+
+// listenUDPAndTCPOnOnePort binds UDP and TCP on the same free port, retrying
+// when the TCP side of the port the UDP socket got is already taken.
+func listenUDPAndTCPOnOnePort(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	for range 10 {
+		packetConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		listener, err := net.Listen("tcp", packetConn.LocalAddr().String())
+		if err == nil {
+			return packetConn, listener
+		}
+		_ = packetConn.Close()
+	}
+	t.Fatal("no port free for both UDP and TCP")
+	return nil, nil
+}
+
+// A client retries over TCP after a truncated UDP answer; that retry must
+// reach the upstream over TCP too, or the answer stays truncated.
+func TestServeDNSForwardsTCPQueriesOverTCP(t *testing.T) {
+	t.Cleanup(func() { resetNameserverExemptCache(t) })
+	const records = 100
+	upstream := startLargeAnswerUpstream(t, records)
+	allow, err := policy.ParsePolicy(`{"defaultAction":"deny","egress":[{"action":"allow","target":"big.example.com"}]}`)
+	require.NoError(t, err)
+	proxy := &Proxy{
+		upstreams:               []string{upstream},
+		activeUpstreams:         []string{upstream},
+		upstreamExchangeTimeout: time.Second,
+		effectivePolicy:         allow,
+		userPolicy:              allow,
+	}
+	query := new(dns.Msg)
+	query.SetQuestion("big.example.com.", dns.TypeTXT)
+
+	udpClient := &fakeRespWriter{remote: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 5353}}
+	proxy.serveDNS(udpClient, query)
+	require.Len(t, udpClient.msgs, 1)
+	require.True(t, udpClient.msgs[0].Truncated, "a UDP client gets the truncated answer and retries over TCP")
+
+	tcpClient := &fakeRespWriter{remote: &net.TCPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 5353}}
+	proxy.serveDNS(tcpClient, query)
+	require.Len(t, tcpClient.msgs, 1)
+	require.False(t, tcpClient.msgs[0].Truncated)
+	require.Len(t, tcpClient.msgs[0].Answer, records)
+}
+
+func TestServeDNSEnforcesUnicodePolicyAndInfraDomainsOnPunycodeWire(t *testing.T) {
+	pol, err := policy.ParsePolicy(`{
+		"defaultAction":"allow",
+		"egress":[
+			{"action":"deny","target":"BÜCHER.example"}
+		]
+	}`)
+	require.NoError(t, err)
+	p := &Proxy{effectivePolicy: pol, userPolicy: pol}
+	p.SetInfraDomain("GATEWAY.例子.测试.", nil)
+	p.SetLogSkip([]string{"*.例子.测试"})
+
+	// Denied Unicode domain blocks wire Punycode A-label query with NXDOMAIN.
+	w := &fakeRespWriter{remote: &net.UDPAddr{IP: net.IPv4(10, 0, 0, 5), Port: 5353}}
+	q := new(dns.Msg).SetQuestion("xn--bcher-kva.example.", dns.TypeA)
+	p.serveDNS(w, q)
+	require.Len(t, w.msgs, 1)
+	require.Equal(t, dns.RcodeNameError, w.msgs[0].Rcode)
+
+	// Infra domain and log-skip registered in Unicode match wire Punycode A-label.
+	require.NotNil(t, p.infraCallback("gateway.xn--fsqu00a.xn--0zwm56d"))
+	require.True(t, p.shouldSkipOutboundLog("gateway.xn--fsqu00a.xn--0zwm56d"))
 }

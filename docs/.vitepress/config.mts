@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { defineConfig } from "vitepress";
+import { withMermaid } from "vitepress-plugin-mermaid";
 
 const sdkSidebar = [
   {
@@ -45,13 +46,15 @@ const sdkSidebar = [
   },
 ];
 
-export default defineConfig({
+export default withMermaid(defineConfig({
   title: "OpenSandbox",
   description: "Universal Sandbox Infrastructure for AI Applications",
   cleanUrls: true,
   lastUpdated: true,
   base: process.env.DOCS_BASE || "/",
-  ignoreDeadLinks: [/^https?:\/\/localhost/],
+  // Archived benchmark chart bundles (/benchmarks/release-*) are rendered
+  // into dist/ after `vitepress build` by `opensandbox-bench plot`.
+  ignoreDeadLinks: [/^https?:\/\/localhost/, /^\/benchmarks\/release-/],
   // Release notes (docs/releases/*) are GitHub Release bodies referenced
   // verbatim by the umbrella release workflow — not docs-site pages.
   srcExclude: ["README.md", "releases/**"],
@@ -86,7 +89,8 @@ export default defineConfig({
           { text: "API Specs", link: "/api/" },
           { text: "CLI", link: "/cli/" },
           { text: "Deployment", link: "/deployment/" },
-          { text: "Migration Guides", link: "/reference/execd-path-migration" },
+          { text: "Benchmarks", link: "/benchmarks/" },
+          { text: "Migration Guides", link: "/reference/helm-chart-restructure-migration" },
         ],
       },
       { text: "Examples", link: "/examples/" },
@@ -147,8 +151,8 @@ export default defineConfig({
             { text: "Ingress", link: "/architecture/network/ingress" },
             { text: "Egress", link: "/architecture/network/egress" },
             {
-              text: "Experimental HTTP/2",
-              link: "/architecture/network/osep-0023-h2-integration",
+              text: "Kernel Drop Telemetry",
+              link: "/architecture/network/egress-drop-telemetry",
             },
             {
               text: "Single-Host Network (Docker)",
@@ -180,10 +184,6 @@ export default defineConfig({
               text: "Firecracker",
               link: "/architecture/fast-sandbox/firecracker",
             },
-            {
-              text: "Performance",
-              link: "/architecture/fast-sandbox/performance",
-            },
           ],
         },
       ],
@@ -204,53 +204,121 @@ export default defineConfig({
         },
       ],
 
-      // Specific guide routes must precede /guides/ for VitePress prefix matching.
-      "/guides/client-pool": sdkSidebar,
       "/guides/": [
         {
           text: "Guides",
+          items: [{ text: "Overview", link: "/guides/" }],
+        },
+        {
+          text: "Lifecycle, Templates & Snapshots",
+          collapsed: false,
           items: [
-            { text: "Overview", link: "/guides/" },
-            { text: "Credential Vault", link: "/guides/credential-vault" },
-            {
-              text: "Chained Upstream Proxy",
-              link: "/guides/egress-upstream-proxy",
-            },
-            { text: "Secure Access", link: "/guides/secure-access" },
-            { text: "Secure Container", link: "/guides/secure-container" },
-            {
-              text: "Network Isolation on Kubernetes",
-              link: "/guides/network-isolation",
-            },
-            { text: "Multi-Tenancy", link: "/guides/multi-tenancy" },
-            { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
             { text: "Pause & Resume", link: "/guides/pause-resume" },
             {
               text: "Auto-Pause & Wake-on-Access",
               link: "/guides/auto-pause-wake",
             },
+            { text: "Renew-on-Access", link: "/guides/renew-on-access" },
             {
-              text: "Kubernetes Resume Benchmark",
-              link: "/guides/kubernetes-resume-benchmark",
+              text: "Rootfs-Only Snapshots",
+              link: "/guides/rootfs-only-snapshots",
             },
-            { text: "Pod Provision Failure Recovery", link: "/guides/pod-recovery" },
             {
               text: "QEMU VMState Snapshots",
               link: "/guides/qemu-vmstate-snapshots",
             },
+            { text: "OCI Templates", link: "/guides/oci-templates" },
             {
-              text: "Egress SSE Truncation",
-              link: "/guides/egress-sse-truncation",
+              text: "Fast Sandbox Volumes",
+              link: "/guides/fast-sandbox-volumes",
             },
             { text: "Lifecycle Hooks", link: "/guides/lifecycle-hooks" },
+            { text: "Client Pool", link: "/guides/client-pool" },
+            { text: "Sandbox Extensions", link: "/guides/sandbox-extensions" },
+          ],
+        },
+        {
+          text: "Workload Isolation & Runtimes",
+          collapsed: false,
+          items: [
+            { text: "Isolation Sessions", link: "/guides/isolation-sessions" },
+            { text: "Filesystem Watch", link: "/guides/filesystem-watch" },
+            {
+              text: "In-Sandbox Privilege Reduction",
+              link: "/guides/privilege-reduction",
+            },
+            { text: "Secure Container", link: "/guides/secure-container" },
             { text: "Windows Sandbox", link: "/guides/windows-sandbox" },
+          ],
+        },
+        {
+          text: "Access Control & Outbound Credentials",
+          collapsed: false,
+          items: [
+            { text: "Secure Access", link: "/guides/secure-access" },
+            { text: "Credential Vault", link: "/guides/credential-vault" },
+            {
+              text: "Egress Forward Mode",
+              link: "/guides/egress-forward-mode",
+            },
+          ],
+        },
+        {
+          text: "Platform Administration & Cluster Security",
+          collapsed: false,
+          items: [
+            { text: "Developer Console", link: "/guides/developer-console" },
+            { text: "Multi-Tenancy", link: "/guides/multi-tenancy" },
+            {
+              text: "Fast Sandbox System Authentication",
+              link: "/guides/fast-sandbox-system-auth",
+            },
+            {
+              text: "Fast Sandbox Volume Store",
+              link: "/guides/fast-sandbox-volume-setup",
+            },
+            {
+              text: "Sandbox Network Security",
+              link: "/guides/network-security",
+            },
+            {
+              text: "Chained Upstream Proxy",
+              link: "/guides/egress-upstream-proxy",
+            },
+            {
+              text: "Scan Detection and Quarantine",
+              link: "/guides/scan-detection",
+            },
+            {
+              text: "Resource-Aware Scheduling",
+              link: "/guides/resource-aware-scheduling",
+            },
+            {
+              text: "Soft Memory Reclamation",
+              link: "/guides/soft-memory-reclamation",
+            },
+            {
+              text: "Pod Provision Failure Recovery",
+              link: "/guides/pod-recovery",
+            },
+            {
+              text: "Ingress HTTP Connection Pool",
+              link: "/guides/ingress-connection-pool",
+            },
+          ],
+        },
+        {
+          text: "Observability & Auditing",
+          collapsed: false,
+          items: [
+            { text: "Telemetry", link: "/guides/telemetry" },
             {
               text: "Node Agent Configuration",
               link: "/guides/node-agent",
             },
             {
-              text: "Telemetry",
-              link: "/guides/telemetry",
+              text: "Kernel Drop Telemetry",
+              link: "/guides/egress-drop-telemetry",
             },
           ],
         },
@@ -270,6 +338,15 @@ export default defineConfig({
 
       "/cli/": sdkSidebar,
 
+      "/benchmarks/": [
+        {
+          text: "Benchmarks",
+          items: [
+            { text: "Overview & Baselines", link: "/benchmarks/" },
+          ],
+        },
+      ],
+
       "/examples/": [
         {
           text: "Examples",
@@ -282,12 +359,21 @@ export default defineConfig({
             { text: "Claude Code", link: "/examples/claude-code" },
             { text: "Gemini CLI", link: "/examples/gemini-cli" },
             { text: "Codex CLI", link: "/examples/codex-cli" },
+            {
+              text: "GitHub Copilot CLI",
+              link: "/examples/github-copilot-cli-sandbox",
+            },
             { text: "Apply Model Patches", link: "/examples/apply-patch" },
             { text: "OpenCode", link: "/examples/opencode" },
             { text: "Qwen Code", link: "/examples/qwen-code" },
             { text: "Kimi CLI", link: "/examples/kimi-cli" },
             { text: "LangGraph", link: "/examples/langgraph" },
+            { text: "Deep Agents", link: "/examples/deep-agents" },
             { text: "Google ADK", link: "/examples/google-adk" },
+            {
+              text: "Microsoft Agent Framework",
+              link: "/examples/microsoft-agent-framework",
+            },
             { text: "OpenClaw", link: "/examples/openclaw" },
             { text: "DeerFlow", link: "/examples/deer-flow" },
           ],
@@ -310,8 +396,10 @@ export default defineConfig({
             { text: "Scheduled Client Pool", link: "/examples/client-pool-schedule" },
             { text: "AIO Sandbox", link: "/examples/aio-sandbox" },
             { text: "Agent Sandbox", link: "/examples/agent-sandbox" },
+            { text: "Agentgateway Egress", link: "/examples/agentgateway-egress" },
             { text: "Windows", link: "/examples/windows" },
             { text: "AKS Kata", link: "/examples/aks-kata" },
+            { text: "ACK PeerPods", link: "/examples/ack-peerpods" },
             { text: "Harbor Evaluation", link: "/examples/harbor-evaluation" },
           ],
         },
@@ -349,10 +437,6 @@ export default defineConfig({
           items: [
             { text: "Contributing", link: "/community/contributing" },
             { text: "Code of Conduct", link: "/community/code-of-conduct" },
-            {
-              text: "Enhancement Proposals",
-              link: "/community/oseps",
-            },
           ],
         },
         {
@@ -378,6 +462,10 @@ export default defineConfig({
         {
           text: "Reference",
           items: [
+            {
+              text: "Helm Chart Restructure Migration",
+              link: "/reference/helm-chart-restructure-migration",
+            },
             {
               text: "Execd Path Migration",
               link: "/reference/execd-path-migration",
@@ -409,8 +497,10 @@ export default defineConfig({
     ],
 
     footer: {
-      message: "Released under the Apache 2.0 License.",
-      copyright: "Copyright © 2024-present OpenSandbox Contributors",
+      // VitePress renders message first, followed by copyright.
+      message: "Copyright © OpenSandbox a Series of LF Projects, LLC",
+      copyright:
+        'For web site terms of use, trademark policy and other project policies please see <a href="https://lfprojects.org/" target="_blank" rel="noopener noreferrer">https://lfprojects.org/</a>.',
     },
 
     search: {
@@ -421,4 +511,4 @@ export default defineConfig({
       level: [2, 3],
     },
   },
-});
+}));

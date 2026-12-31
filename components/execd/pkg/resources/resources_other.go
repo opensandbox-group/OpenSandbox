@@ -16,8 +16,7 @@
 
 package resources
 
-// newBackend: cgroups are a Linux concept; other platforms always read the
-// host view through gopsutil.
+// Other platforms read host usage through gopsutil and have no cgroup throttling counters.
 func newBackend() backend {
 	return hostBackend{}
 }

@@ -21,13 +21,17 @@ import json
 import logging
 import os
 import time
+import weakref
 from collections.abc import Iterator
 from io import IOBase, TextIOBase
 from typing import TypedDict
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
@@ -35,10 +39,16 @@ from opensandbox.adapters.converter.filesystem_model_converter import (
     FilesystemModelConverter,
 )
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     extract_request_id,
     handle_api_error,
 )
+from opensandbox.adapters.download_response import (
+    create_read_bytes_response,
+    iter_response_bytes,
+)
 from opensandbox.adapters.filesystem_identity import filesystem_identity_path
+from opensandbox.adapters.filesystem_watch import WATCH_PATH, create_watch, watch_params
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
 from opensandbox.models.filesystem import (
@@ -46,13 +56,17 @@ from opensandbox.models.filesystem import (
     ContentReplaceResult,
     DirectoryListEntry,
     EntryInfo,
+    FilesystemWatch,
     MoveEntry,
+    ReadBytesResponse,
+    ReadBytesStream,
     SearchEntry,
     SetPermissionEntry,
     WriteEntry,
 )
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.services.filesystem import FilesystemSync
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +114,7 @@ class FilesystemAdapterSync(FilesystemSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
         self._client = Client(
@@ -109,14 +123,45 @@ class FilesystemAdapterSync(FilesystemSync):
             follow_redirects=self.connection_config.follow_redirects,
         )
         self._client.set_httpx_client(self._httpx_client)
+        # Watch streams last as long as the caller reads them; the read timeout
+        # only bounds the gap between events, which execd's pings keep short.
+        self._sse_client = httpx.Client(
+            headers={**headers, "Accept": "text/event-stream", "Cache-Control": "no-cache"},
+            timeout=sse_timeout(timeout_seconds),
+            transport=non_closing_sync_transport(
+                streaming_transport(self.connection_config.transport)
+            ),
+            **build_redirect_client_options(self.connection_config, base_url),
+        )
+        self._derived_adapters: weakref.WeakSet[FilesystemAdapterSync] = (
+            weakref.WeakSet()
+        )
 
     def with_identity(self, uid: int, gid: int) -> "FilesystemAdapterSync":
         """Create an independent filesystem client with explicit Linux credentials."""
-        return FilesystemAdapterSync(
+        adapter = FilesystemAdapterSync(
             self.connection_config,
             self.execd_endpoint,
             _identity_prefix=filesystem_identity_path(uid, gid),
         )
+        self._derived_adapters.add(adapter)
+        return adapter
+
+    def close(self) -> None:
+        """Close adapter-owned HTTP clients and any derived identity clients."""
+        try:
+            try:
+                self._httpx_client.close()
+            finally:
+                self._sse_client.close()
+        finally:
+            for adapter in list(self._derived_adapters):
+                try:
+                    adapter.close()
+                except Exception:
+                    logger.debug(
+                        "Error closing derived filesystem adapter", exc_info=True
+                    )
 
     def _get_execd_base_url(self) -> str:
         return (
@@ -170,6 +215,18 @@ class FilesystemAdapterSync(FilesystemSync):
         offset: int | None = None,
         limit: int | None = None,
     ) -> bytes:
+        return self.read_bytes_detailed(
+            path, range_header=range_header, offset=offset, limit=limit
+        ).body
+
+    def read_bytes_detailed(
+        self,
+        path: str,
+        *,
+        range_header: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> ReadBytesResponse[bytes]:
         logger.debug(f"Reading file as bytes: {path}")
         try:
             request_data = self._build_download_request(
@@ -181,9 +238,13 @@ class FilesystemAdapterSync(FilesystemSync):
                 params=request_data["params"],
             )
             response.raise_for_status()
-            return response.content
+            return create_read_bytes_response(
+                response,
+                response.content,
+                line_based=offset is not None or limit is not None,
+            )
         except Exception as e:
-            logger.error(f"Failed to read file {path}", exc_info=e)
+            logger.debug(f"Failed to read file {path}", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def read_bytes_stream(
@@ -195,40 +256,61 @@ class FilesystemAdapterSync(FilesystemSync):
         offset: int | None = None,
         limit: int | None = None,
     ) -> Iterator[bytes]:
+        return self.read_bytes_stream_detailed(
+            path,
+            chunk_size=chunk_size,
+            range_header=range_header,
+            offset=offset,
+            limit=limit,
+        ).body
+
+    def read_bytes_stream_detailed(
+        self,
+        path: str,
+        *,
+        chunk_size: int = 64 * 1024,
+        range_header: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> ReadBytesResponse[ReadBytesStream]:
         logger.debug(f"Streaming file as bytes: {path} (chunk_size={chunk_size})")
-        request_data = self._build_download_request(
-            path, range_header, offset=offset, limit=limit
-        )
-        url = request_data["url"]
-        params = request_data["params"]
-        headers = request_data["headers"]
-
-        request = self._httpx_client.build_request(
-            "GET",
-            url,
-            headers=headers,
-            params=params,
-        )
-        response = self._httpx_client.send(request, stream=True)
-
-        if response.status_code >= 300:
-            try:
-                response.read()
-            finally:
-                response.close()
-            raise SandboxApiException(
-                f"Failed to stream file {path}: {response.status_code}",
-                status_code=response.status_code,
-                request_id=extract_request_id(response.headers),
+        try:
+            request_data = self._build_download_request(
+                path, range_header, offset=offset, limit=limit
             )
+            url = request_data["url"]
+            params = request_data["params"]
+            headers = request_data["headers"]
 
-        def _iter() -> Iterator[bytes]:
+            request = self._httpx_client.build_request(
+                "GET",
+                url,
+                headers=headers,
+                params=params,
+            )
+            response = self._httpx_client.send(request, stream=True)
+
+            if response.status_code >= 300:
+                try:
+                    response.read()
+                finally:
+                    response.close()
+                raise build_api_exception_from_httpx(
+                    response, f"Stream file {path}"
+                )
+
             try:
-                yield from response.iter_bytes(chunk_size=chunk_size)
-            finally:
+                return create_read_bytes_response(
+                    response,
+                    iter_response_bytes(response, chunk_size),
+                    line_based=offset is not None or limit is not None,
+                )
+            except BaseException:
                 response.close()
-
-        return _iter()
+                raise
+        except Exception as e:
+            logger.debug(f"Failed to stream file {path}", exc_info=e)
+            raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def write_files(self, entries: list[WriteEntry]) -> None:
         """Write multiple files in a single operation using multipart upload.
@@ -250,7 +332,7 @@ class FilesystemAdapterSync(FilesystemSync):
 
             response.raise_for_status()
         except Exception as e:
-            logger.error(f"Failed to write {len(entries)} files", exc_info=e)
+            logger.debug(f"Failed to write {len(entries)} files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def _write_files_with_content_length(
@@ -295,6 +377,7 @@ class FilesystemAdapterSync(FilesystemSync):
                         "File stream must be binary (opened with 'rb'). Text streams are not supported."
                     )
                 content = entry.data
+                _rewind_seekable_stream(content)
                 content_type = "application/octet-stream"
             else:
                 raise InvalidArgumentException(
@@ -420,7 +503,7 @@ class FilesystemAdapterSync(FilesystemSync):
             )
             handle_api_error(response_obj, "Create directories")
         except Exception as e:
-            logger.error("Failed to create directories", exc_info=e)
+            logger.debug("Failed to create directories", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def delete_files(self, paths: list[str]) -> None:
@@ -430,7 +513,7 @@ class FilesystemAdapterSync(FilesystemSync):
             response_obj = remove_files.sync_detailed(client=self._client, path=paths)
             handle_api_error(response_obj, "Delete files")
         except Exception as e:
-            logger.error(f"Failed to delete {len(paths)} files", exc_info=e)
+            logger.debug(f"Failed to delete {len(paths)} files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def delete_directories(self, paths: list[str]) -> None:
@@ -440,7 +523,7 @@ class FilesystemAdapterSync(FilesystemSync):
             response_obj = remove_dirs.sync_detailed(client=self._client, path=paths)
             handle_api_error(response_obj, "Delete directories")
         except Exception as e:
-            logger.error(f"Failed to delete {len(paths)} directories", exc_info=e)
+            logger.debug(f"Failed to delete {len(paths)} directories", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def move_files(self, entries: list[MoveEntry]) -> None:
@@ -453,7 +536,7 @@ class FilesystemAdapterSync(FilesystemSync):
             )
             handle_api_error(response_obj, "Move files")
         except Exception as e:
-            logger.error("Failed to move files", exc_info=e)
+            logger.debug("Failed to move files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def set_permissions(self, entries: list[SetPermissionEntry]) -> None:
@@ -466,7 +549,7 @@ class FilesystemAdapterSync(FilesystemSync):
             )
             handle_api_error(response_obj, "Set permissions")
         except Exception as e:
-            logger.error("Failed to set permissions", exc_info=e)
+            logger.debug("Failed to set permissions", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def replace_contents(self, entries: list[ContentReplaceEntry]) -> None:
@@ -479,7 +562,7 @@ class FilesystemAdapterSync(FilesystemSync):
             )
             handle_api_error(response_obj, "Replace contents")
         except Exception as e:
-            logger.error("Failed to replace contents", exc_info=e)
+            logger.debug("Failed to replace contents", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def replace_contents_detailed(
@@ -498,7 +581,7 @@ class FilesystemAdapterSync(FilesystemSync):
 
             return FilesystemModelConverter.to_replace_results(response_obj.parsed)
         except Exception as e:
-            logger.error("Failed to replace contents", exc_info=e)
+            logger.debug("Failed to replace contents", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def search(self, entry: SearchEntry) -> list[EntryInfo]:
@@ -524,7 +607,7 @@ class FilesystemAdapterSync(FilesystemSync):
                 request_id=extract_request_id(getattr(response_obj, "headers", None)),
             )
         except Exception as e:
-            logger.error("Failed to search files", exc_info=e)
+            logger.debug("Failed to search files", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def list_directory(self, entry: DirectoryListEntry) -> list[EntryInfo]:
@@ -551,8 +634,22 @@ class FilesystemAdapterSync(FilesystemSync):
                 request_id=extract_request_id(getattr(response_obj, "headers", None)),
             )
         except Exception as e:
-            logger.error("Failed to list directory", exc_info=e)
+            logger.debug("Failed to list directory", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> FilesystemWatch:
+        """Watch a directory; see :class:`opensandbox.sync.services.WatchFilesystemSync`."""
+        return create_watch(
+            self._sse_client,
+            self._get_execd_url(WATCH_PATH),
+            watch_params(path, recursive, events),
+        )
 
     def get_file_info(self, paths: list[str]) -> dict[str, EntryInfo]:
         try:
@@ -564,5 +661,5 @@ class FilesystemAdapterSync(FilesystemSync):
                 return {}
             return FilesystemModelConverter.to_entry_info_map(response_obj.parsed)
         except Exception as e:
-            logger.error(f"Failed to get file info for {len(paths)} paths", exc_info=e)
+            logger.debug(f"Failed to get file info for {len(paths)} paths", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e

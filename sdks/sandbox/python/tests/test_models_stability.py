@@ -59,6 +59,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageAuth,
     SandboxImageSpec,
     SandboxInfo,
+    SandboxState,
     SandboxStatus,
     SnapshotFilter,
     Volume,
@@ -217,6 +218,11 @@ def test_sandbox_image_auth_rejects_blank_username_and_password() -> None:
         SandboxImageAuth(username="u", password=" ")
 
 
+def test_sandbox_states_include_resuming() -> None:
+    assert SandboxState.RESUMING == "Resuming"
+    assert "Resuming" in SandboxState.values()
+
+
 @pytest.mark.parametrize("filter_type", [SandboxFilter, SnapshotFilter, TemplateFilter])
 @pytest.mark.parametrize("kwargs", [{"page": 0}, {"page": -1}, {"page_size": 0}, {"page_size": 201}])
 def test_list_filters_reject_out_of_range_pagination(filter_type, kwargs) -> None:
@@ -312,9 +318,6 @@ def test_filesystem_models_aliases_and_validation() -> None:
         WriteEntry(path="  ", data="x")
 
 
-# ============================================================================
-# Volume Model Tests
-# ============================================================================
 
 
 def test_host_backend_requires_absolute_path() -> None:
@@ -325,57 +328,47 @@ def test_host_backend_requires_absolute_path() -> None:
         Host(path="relative/path")
 
 def test_host_backend_accepts_unix_root_path() -> None:
-    """Unix root path '/' must be accepted."""
     assert Host(path="/").path == "/"
 
 
 def test_host_backend_accepts_unix_nested_path() -> None:
-    """Unix nested absolute path must be accepted."""
     assert Host(path="/mnt/host/project").path == "/mnt/host/project"
 
 
 def test_host_backend_accepts_windows_backslash_path() -> None:
-    """Windows drive path with backslashes must be accepted."""
     backend = Host(path="D:\\sandbox-mnt\\ReMe")
     assert backend.path == "D:\\sandbox-mnt\\ReMe"
 
 
 def test_host_backend_accepts_windows_forward_slash_path() -> None:
-    """Windows drive path with forward slashes must be accepted."""
     backend = Host(path="D:/sandbox-mnt/ReMe")
     assert backend.path == "D:/sandbox-mnt/ReMe"
 
 
 def test_host_backend_accepts_windows_drive_root() -> None:
-    """Windows drive root (e.g. 'Z:\\') must be accepted."""
     assert Host(path="Z:\\").path == "Z:\\"
 
 
 def test_host_backend_accepts_windows_lowercase_drive() -> None:
-    """Lowercase drive letter must be accepted."""
     assert Host(path="a:/lower").path == "a:/lower"
 
 
 def test_host_backend_rejects_relative_path() -> None:
-    """Relative path without leading separator must be rejected."""
     with pytest.raises(ValueError, match="absolute path"):
         Host(path="relative/path")
 
 
 def test_host_backend_rejects_dot_relative_path() -> None:
-    """Dot-relative paths must be rejected."""
     with pytest.raises(ValueError, match="absolute path"):
         Host(path="./local")
 
 
 def test_host_backend_rejects_parent_traversal_path() -> None:
-    """Parent-traversal paths must be rejected."""
     with pytest.raises(ValueError, match="absolute path"):
         Host(path="../parent")
 
 
 def test_host_backend_rejects_empty_path() -> None:
-    """Empty string must be rejected."""
     with pytest.raises(ValueError, match="absolute path"):
         Host(path="")
 
@@ -464,7 +457,6 @@ def test_volume_serialization_uses_aliases() -> None:
 
 
 def test_volume_rejects_no_backend() -> None:
-    """Volume must have exactly one backend specified."""
     with pytest.raises(ValueError, match="none was provided"):
         Volume(
             name="test",
@@ -473,7 +465,6 @@ def test_volume_rejects_no_backend() -> None:
 
 
 def test_volume_rejects_multiple_backends() -> None:
-    """Volume must have exactly one backend, not multiple."""
     with pytest.raises(ValueError, match="multiple were provided"):
         Volume(
             name="test",
@@ -483,9 +474,6 @@ def test_volume_rejects_multiple_backends() -> None:
         )
 
 
-# ============================================================================
-# Execution __str__ and .text Tests
-# ============================================================================
 
 
 def _make_output(text: str, *, is_error: bool = False) -> OutputMessage:
@@ -539,6 +527,38 @@ def test_execution_text_property() -> None:
     assert ex.text == "line1\nline2"
 
 
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        (['{"id":"a', 'b"}\n'], '{"id":"ab"}'),
+        (["1234567", "é"], "1234567é"),
+        (["ééé", "€\n"], "ééé€"),
+        (["12345", "\U0001f600"], "12345\U0001f600"),
+        (["12345678", "", "éééé", "end"], "12345678ééééend"),
+        (["12345678", "\r", "\n", "next"], "12345678\nnext"),
+        # Older servers sent individual lines without terminators.
+        (["1234567", "x"], "1234567\nx"),
+        (["ééé", "é"], "ééé\né"),
+        # A manually constructed message need not be a single UTF-8 line.
+        (["abc\ndefg", "next"], "abc\ndefg\nnext"),
+        (["12345678", "\udcff"], "12345678\n\udcff"),
+    ],
+)
+def test_execution_command_line_fragments(
+    monkeypatch: pytest.MonkeyPatch, parts: list[str], expected: str
+) -> None:
+    monkeypatch.setattr("opensandbox.models.execd._MAX_COMMAND_LINE_BYTES", 8)
+    ex = Execution(
+        logs=ExecutionLogs(
+            stdout=[_make_output(part) for part in parts],
+            stderr=[_make_output(part, is_error=True) for part in parts],
+        ),
+    )
+    ex._command_output = "command"
+    assert ex.text == expected
+    assert str(ex) == f"{expected}\n[stderr]\n{expected}"
+
+
 def test_execution_text_includes_results() -> None:
     """code-interpreter stores return values in result, not stdout."""
     ex = Execution(
@@ -581,7 +601,6 @@ def test_execution_text_preserves_blank_lines_from_split_crlf_events() -> None:
 
 
 def test_isolated_binds_serialize_to_wire_format() -> None:
-    """binds and uid_mode serialize to the execd wire format."""
     from opensandbox.models import (
         BindMount,
         CreateIsolatedSessionRequest,
@@ -606,7 +625,6 @@ def test_isolated_binds_serialize_to_wire_format() -> None:
 
 
 def test_isolated_binds_omitted_when_unset() -> None:
-    """binds and uid_mode are omitted when unset (backward compatible)."""
     from opensandbox.models import (
         CreateIsolatedSessionRequest,
         IsolatedWorkspaceSpec,
@@ -621,7 +639,6 @@ def test_isolated_binds_omitted_when_unset() -> None:
 
 
 def test_isolated_overlays_serialize_to_wire_format() -> None:
-    """overlays serialize to the execd wire format, with workspace sugar."""
     from opensandbox.models import (
         CreateIsolatedSessionRequest,
         IsolatedOverlaySpec,
@@ -649,7 +666,6 @@ def test_isolated_overlays_serialize_to_wire_format() -> None:
 
 
 def test_isolated_overlays_only_request_is_serializable() -> None:
-    """A request with only overlays (no legacy workspace) is valid."""
     from opensandbox.models import (
         CreateIsolatedSessionRequest,
         IsolatedOverlaySpec,
@@ -665,7 +681,6 @@ def test_isolated_overlays_only_request_is_serializable() -> None:
 
 
 def test_isolated_capabilities_parse_mode_availability() -> None:
-    """Per-mode isolation capability flags are exposed to SDK callers."""
     from opensandbox.models import IsolatedCapabilities
 
     capabilities = IsolatedCapabilities.model_validate(
@@ -673,10 +688,58 @@ def test_isolated_capabilities_parse_mode_availability() -> None:
             "available": True,
             "setpriv_available": False,
             "userns_available": True,
-            "commit_supported": False,
-            "diff_supported": False,
+            "setpriv_net_available": False,
+            "userns_net_available": True,
         }
     )
 
     assert capabilities.setpriv_available is False
     assert capabilities.userns_available is True
+    assert capabilities.setpriv_net_available is False
+    assert capabilities.userns_net_available is True
+    assert not hasattr(capabilities, "commit_supported")
+    assert not hasattr(capabilities, "diff_supported")
+
+
+def test_isolated_capabilities_matches_generated_model_fields() -> None:
+    import attrs
+
+    from opensandbox.api.execd.models.capabilities_response import CapabilitiesResponse
+    from opensandbox.models import IsolatedCapabilities
+
+    generated = {
+        field.name for field in attrs.fields(CapabilitiesResponse)
+    } - {"additional_properties"}
+
+    assert set(IsolatedCapabilities.model_fields) == generated
+
+
+def test_secret_fields_and_vault_mutation_dicts_redact_repr() -> None:
+    from opensandbox.config import ConnectionConfig
+    from opensandbox.models import CredentialVaultPatchRequest
+
+    auth = SandboxImageAuth(username="u", password="registry-secret-value")
+    assert "registry-secret-value" not in repr(auth)
+
+    ossfs = OSSFS(
+        bucket="b",
+        endpoint="oss-cn-hangzhou.aliyuncs.com",
+        accessKeyId="ak",
+        accessKeySecret="oss-secret-value",
+    )
+    assert "oss-secret-value" not in repr(ossfs)
+
+    patch = CredentialVaultPatchRequest(
+        credentials={
+            "add": [
+                {
+                    "name": "api",
+                    "source": {"type": "inline", "value": "vault-inline-secret"},
+                }
+            ]
+        }
+    )
+    assert "vault-inline-secret" not in repr(patch)
+
+    cfg = ConnectionConfig(transport=None)
+    assert cfg.owns_transport is True

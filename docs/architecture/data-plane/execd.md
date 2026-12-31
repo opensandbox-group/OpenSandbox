@@ -1,152 +1,82 @@
 ---
 title: Execd
-description: The reference daemon for OpenSandbox's in-sandbox execution API — commands, code execution, terminals, files, and metrics, with layered isolation built in.
+description: High-level architecture of execd — the in-sandbox execution daemon powering commands, Jupyter code contexts, interactive PTYs, file APIs, and layered process isolation.
 ---
 
 # Execd
 
-Execd is the reference daemon for OpenSandbox's in-sandbox execution API. Sandbox SDK command and file operations use this API; sandbox creation and lifecycle management use the separate lifecycle server. Clients can also access workload-specific services through resolved sandbox endpoints, using those services' own protocols and clients.
-
-For example, the [AIO Sandbox example](/examples/aio-sandbox) resolves port `8080` and uses `AioSandboxClient` for the image's shell, file, and browser API. Those requests are not execd command or file operations, even when an execd reverse proxy carries the traffic. See [Implementation compatibility](/api/implementation-compatibility) for the published contracts, current SDK endpoint assumptions, and backend-dependent features.
+`execd` is OpenSandbox's in-sandbox data-plane daemon (`components/execd/`, default port `44772`). While the lifecycle server manages containers and microVMs from the outside, `execd` runs inside each sandbox to serve command execution, stateful shells, Jupyter code contexts, interactive WebSocket terminals, filesystem operations, process metrics, and local port proxying.
 
 ![execd overview](../../public/images/execd-overview.svg)
 
-The reference platform provisions execd next to your entrypoint — as a staged binary in Docker, an init container in Kubernetes, or a baked-in part of a Fast Sandbox template image. Execd serves an HTTP API (default port `44772`); when access-token protection is enabled, clients forward the token supplied by endpoint resolution. The published [execd API spec](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/execd-api.yaml) describes the execution contract; some reference-implementation extensions, including PTY routes, are not yet covered by it.
+The runtime injects `execd` alongside the user's workload — staged onto the container in Docker, copied via an init container in Kubernetes pods, or baked directly into [Fast Sandbox](/architecture/fast-sandbox/templates) golden images. All endpoints (except `/ping` and `/ready`) enforce `X-EXECD-ACCESS-TOKEN` authentication when configured by the platform.
 
-Execd also fronts a small reverse proxy (`/proxy/{port}`), so one exposed host port can reach every port inside the sandbox — see [Single-Host Network (Docker)](/architecture/network/single-host-network).
-
-## Capabilities at a glance
-
-| Capability | What you get |
-|---|---|
-| Command execution | Run any command with live streamed output; foreground or background with status polling and log retrieval |
-| Code execution | Jupyter-backed code contexts and kernels — the foundation of the Code Interpreter SDKs |
-| Interactive terminals | A real terminal (PTY) over WebSocket, shareable with read-only viewers |
-| Files and directories | Upload, download, list, search, move, chmod, remove, in-place content replace — the sandbox filesystem is fully scriptable |
-| Isolated sessions | Run a shell inside a private namespace for untrusted or exploratory work |
-| Metrics | Sandbox CPU and memory as point-in-time snapshots or a live stream |
-
-## API surface
-
-Everything execd exposes lives under one API. When the platform configures an access token, every endpoint below requires it in the `X-EXECD-ACCESS-TOKEN` header — only liveness and readiness are always open. The contract lives in [specs/execd-api.yaml](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/execd-api.yaml).
+## Core Capabilities
 
 ![execd request pipeline](../../public/images/execd-request-pipeline.svg)
 
-| Area | Endpoints | Notes |
+| Area | Primary Routes | Purpose |
 |---|---|---|
-| Health | `GET /ping`, `GET /ready` | Liveness and readiness; no token required |
-| Commands | `/command` | Run foreground or background, interrupt, poll status, fetch logs |
-| Shell sessions | `/session` | Persistent stateful shell across calls |
-| Code | `/code`, `/code/contexts` | Contexts and Jupyter-backed execution |
-| Terminals | `/pty` | PTY sessions with a WebSocket attach point |
-| Files | `/files`, `/directories` | The whole filesystem surface |
-| Isolated sessions | `/v1/isolated/*` | Private-namespace shells with their own file operations |
-| Metrics | `/metrics`, `/metrics/watch` | Snapshot and live stream |
-| Reverse proxy | `/proxy/{port}` | Reach any sandbox port through execd |
+| **Health** | `GET /ping`, `GET /ready` | Unauthenticated liveness and allocation-readiness probes |
+| **Commands & Sessions** | `/command`, `/session` | Foreground SSE-streamed execution, background commands with paged log polling, and stateful Bash/POSIX shell sessions |
+| **Code Execution** | `/code`, `/code/contexts` | Persistent Jupyter kernel contexts powering the Code Interpreter SDKs |
+| **Interactive Terminals** | `/pty` | Full PTY sessions over WebSocket with single-writer / multi-viewer sharing |
+| **Files & Directories** | `/files`, `/directories`, `/files/watch`, `/v1/filesystem/{uid}/{gid}/*` | Upload, download, search, permissions, atomic staged replacement, change streams, and optional Linux UID/GID-scoped file execution |
+| **Isolated Sessions** | `/v1/isolated/*` | Per-session `bubblewrap` mount/user namespaces with explicit write allowlists |
+| **Metrics & Proxy** | `/metrics`, `/metrics/watch`, `/proxy/{port}` | Live sandbox CPU/memory sampling and single-port HTTP/WebSocket reverse proxying |
 
-## Command execution
+## Execution Design
 
-Commands can be submitted in two forms:
+### Command execution
 
-- **Shell syntax** — pipelines, redirection, environment expansion; what you would type at a prompt.
-- **Direct argv** — a program plus literal arguments, no shell parsing. Safer when parts of the command come from untrusted input, and it preserves empty strings and special characters exactly.
+Commands can be submitted either as shell strings (supporting pipelines and expansions) or direct `argv` arrays (avoiding shell parsing for untrusted arguments). Foreground executions stream real-time `stdout`, `stderr`, and terminal exit/timeout events over Server-Sent Events (SSE), while background executions run detached and retain paged output buffers for status and log polling. Persistent `/session` endpoints maintain working directory and environment state across sequential commands.
 
-Execution modes:
+### Code execution and interactive terminals
 
-- **Foreground** returns the output as a live Server-Sent-Events stream while the command runs.
-- **Background** returns immediately; you poll status and retrieve incremental logs. Completed background output stays retrievable for 24 hours, and running commands are never cleaned up.
+For notebook-style agent loops, `execd` manages local Jupyter kernels (such as Python, Node.js, Java, and Go in the official [code-interpreter image](https://github.com/opensandbox-group/sandbox-images)) and translates kernel messages into OpenSandbox SSE streams.
 
-Foreground `stdout` and `stderr` event text preserves the command's line endings (`\n`, `\r`, or `\r\n`). Concatenate event text for each stream to reconstruct its output; the last event may be an unterminated fragment.
-
-Sessions use Bash when the image provides it and fall back to POSIX `sh` on minimal images — commands sent to a fallback session must be `sh`-compatible. Windows sandboxes are supported (environment names are case-insensitive; batch files require shell syntax).
-
-## Code execution
-
-Code contexts are persistent Jupyter kernels managed by execd. You execute code in a context and receive streamed results — standard output, execution results, and errors — across multiple calls that share state, exactly like a notebook.
-
-The official [code-interpreter image](https://github.com/opensandbox-group/sandbox-images) ships Python, Java, Node.js, and Go runtimes with matching Jupyter kernels — see the [Code Interpreter example](/examples/code-interpreter). Code execution is available through the plain sandbox SDKs and the raw API.
-
-## Interactive terminals
-
-Each terminal session is a real PTY served over WebSocket — not a wrapped command, so interactive programs (editors, REPLs, agent CLIs) behave normally.
+For interactive CLIs, REPLs, and browser shells, `/pty` allocates real pseudo-terminals over WebSocket:
 
 ![execd PTY model](../../public/images/execd-pty.svg)
 
-The sharing model is deliberate: exactly one **holder** owns the keyboard, and any number of **viewers** can watch. Viewers first replay what has already been printed, then follow live output — useful for supervision, debugging assistants, or letting a second person watch an agent work without giving it input.
+Each PTY session enforces a **one-holder, many-viewers** model: one interactive client owns keyboard input while read-only viewers replay recent terminal history and follow live output (browsers authenticate handshakes via a bearer WebSocket subprotocol when custom headers cannot be set).
 
-## Files and directories
+### Filesystem operations
 
-One API covers the whole filesystem tree: stream files in and out, list and search directories, inspect and change permissions, replace file contents, move and remove paths. The file APIs in every sandbox SDK are a thin wrapper over these endpoints.
+The filesystem API provides streaming uploads and downloads, glob search, batch renames, and permission management. Writes stage to a temporary sibling file and atomically rename into place whenever directory permissions allow (falling back to in-place writes otherwise) so interrupted uploads do not corrupt existing files. On Linux, trusted backends can also execute file operations under an explicit `/v1/filesystem/{uid}/{gid}` worker identity when sharing a sandbox across distinct local users.
 
-### Filesystem execution identity
+Directory listing is not a snapshot: an entry removed while the directory is listed, a subdirectory below `path` included, is left out instead of failing the listing, and a subdirectory replaced by a file before it is read is listed without contents. Any other error reading an entry or a subdirectory still fails it.
 
-On Linux, a trusted backend can select the identity performing ordinary file
-operations by prefixing the file API path with `/v1/filesystem/{uid}/{gid}`.
-Both IDs are required decimal integers between 0 and 4294967294. For example,
-`GET /v1/filesystem/1001/1001/files/download?path=/workspace/session-b/result.txt`
-reads the file as UID 1001 with primary GID 1001. The same prefix supports all
-ordinary file and directory operations, including uploads, metadata, search,
-replacement, rename, deletion, and permission changes.
+On Linux, `GET /files/watch` streams the changes under a directory. It sits on `pkg/watch`, which uses inotify directly so that renames can be paired by cookie and new subdirectories watched before their events are reported. Inotify watches come from a kernel budget the workload shares, so every stream is bounded, and execd caps the streams and the directories watched across all of them. A stream ends when execd shuts down or when `POST /internal/init` changes the sandbox's allocation or access token, so it never outlives the authorization it was opened under. Under `/v1/filesystem/{uid}/{gid}/files/watch` the watch runs in a worker with the caller's credentials, so it only sees directories that identity can read. The worker cannot see the limits shared across streams, so execd holds the stream's slot and reserves the worker's whole directory limit for as long as it runs.
 
-Each request runs in a separate worker process with the selected credentials.
-Supplementary groups come from the selected user's system account; an unknown
-numeric UID has no supplementary groups. Account or group lookup failures other
-than an unknown UID fail the request. The worker never inherits Execd's
-supplementary groups as a fallback. Execd must have permission to establish the
-requested credentials; failure does not retry the operation as Execd.
-Relative paths resolve from `/`, and `~` uses the selected account's home
-directory (or `/` for an unknown UID). Workers do not inherit Execd's environment.
+## Init Supervision and Pre-Warmed Allocation Binding
 
-Linux checks path traversal, parent directory access, file access, and metadata
-changes under that identity. Upload `owner`, `group`, and `mode` remain target
-metadata and cannot grant the worker additional privileges. Requests with
-different identities can run concurrently without changing Execd's credentials.
+When `execd` runs as PID 1 (or subreaper in microVMs), it supervises the workload entrypoint, reaps orphaned child processes, forwards termination signals, and propagates the entrypoint's true exit code so `Terminated` vs. `Failed` sandbox states remain accurate.
 
-To share a sandbox between conversations, provision a separate user and workspace
-for each conversation, allow the desired read access, and reserve directory write
-access for the owner. Deletion and rename permissions depend on the parent
-directory, so read-only file modes alone are insufficient. Keep sandbox API
-credentials in the trusted backend that selects these identities. This feature
-does not provide a separate mount namespace or a tenant isolation boundary.
-
-The existing `/files` and `/directories` routes retain their default identity.
-The identity-prefixed routes require Linux and a supporting Execd version. Older
-servers return an unsupported route instead of silently ignoring identity
-options; clients must not fall back to the unprefixed routes.
-
-## Isolated sessions
-
-An isolated session runs a shell inside a per-execution [bubblewrap](https://github.com/containers/bubblewrap) namespace — a private view of mounts and identity, created fresh for each session:
-
-- Explicit bind mounts bring host paths in, read-only or read-write.
-- Writes are confined to an allowlist, enforced against fully resolved paths, so a symlink cannot redirect a bind outside it.
-- Session creation reports what the current environment supports, so callers can adapt instead of guessing.
-
-See the [Isolation Sessions guide](/guides/isolation-sessions) for the full workflow.
-
-## Layered security
-
-Execd applies defense in depth to everything a sandbox runs:
-
-![execd security layers](../../public/images/execd-security-layers.svg)
-
-- **Sandbox boundary** — resource limits, identity, and the isolation runtime (runc container, gVisor, Kata, Firecracker microVM) are chosen at create time (see the [Secure Container guide](/guides/secure-container)).
-- **Hardening floor** — when the operator enables it, every user process is launched through a native launcher that drops capabilities, sets `no_new_privs`, installs a syscall denylist, and confines filesystem writes with Landlock.
-- **Isolated sessions** — the per-execution namespace above, for work that needs its own boundary.
-- **Optional eBPF audit** — records process exec, network connect, and privilege changes, scoped to the sandbox's own cgroup. Ships as a separate `execd-ebpf` build variant, not in the default image.
-
-Each layer reports its state — active, degraded, or unsupported — so clients can verify what is actually enforced rather than assume. One boundary to keep in mind: execd's lifecycle hooks (setup commands the platform configures) run as trusted code inside the sandbox; they are convenience, not a security control.
-
-## Supervision and exit codes
-
-Execd can act as the sandbox's init process. It reaps orphaned children, forwards signals to your entrypoint, and propagates its exit code to the runtime — so sandbox states like `Terminated` and `Failed` reflect what your process actually did, and long-running sessions do not accumulate zombie processes.
-
-## A fresh identity per allocation
-
-Sandboxes can be pre-warmed in pools and reused across allocations. Execd makes this safe: the platform delivers a per-allocation binding — sandbox ID, environment, access token, lifecycle hooks — at assignment time, and execd applies it atomically before the API opens. While a warm sandbox waits for its binding (and until startup completes), every business endpoint answers `503`; only `GET /ping` and `GET /ready` respond. Environment variables, tokens, and telemetry attribution never leak between the sandbox that came before and yours.
+To support pre-warmed pools safely, `execd` separates process startup from sandbox identity binding:
 
 ![execd allocation binding flow](../../public/images/execd-binding-flow.svg)
 
+While a warm pod sits idle in a pool, `execd` rejects business endpoints with `503`. At allocation time, the platform delivers the sandbox ID, access token, environment variables, and [Lifecycle Hooks](/guides/lifecycle-hooks) atomically before opening `/ready` and serving client traffic — ensuring zero state or credential bleed across allocations.
+
+## Layered In-Sandbox Security
+
+Inside the outer container or microVM boundary, `execd` supports defense-in-depth process controls:
+
+![execd security layers](../../public/images/execd-security-layers.svg)
+
+- **Hardening floor & Process QoS**: An optional native launcher drops Linux capabilities, sets `no_new_privs`, installs a seccomp syscall denylist, restricts filesystem writes via Landlock, and applies best-effort CPU/OOM scheduling preferences (see [In-Sandbox Privilege Reduction](/guides/privilege-reduction)).
+- **Isolated sessions**: Per-session `bubblewrap` namespaces (`bwrap`) isolate untrusted sub-tasks to an explicit read/write path allowlist (see [Isolation Sessions](/guides/isolation-sessions)).
+- **Optional eBPF auditing**: An `execd-ebpf` build variant traces cgroup-scoped process executions, network connections, and privilege transitions.
+
+Each layer reports its active, degraded, or unsupported status so callers can verify effective enforcement at runtime.
+
 ## Observability
 
-Execd exposes local CPU and memory metrics as a snapshot and as a live stream, and exports OpenTelemetry metrics when the platform configures an endpoint — attributed to your sandbox ID and allocation. See [telemetry](/guides/telemetry#execd) for the metric list and how export is configured.
+A single background sampler collects sandbox CPU and memory utilization for `GET /metrics`, the `/metrics/watch` SSE stream, and optional OpenTelemetry export attributed to the active sandbox ID. Callers can also pass `X-Request-Id` on command execution to propagate `SANDBOX_REQUEST_ID` into child processes for end-to-end audit correlation. For exported OTLP metrics and configuration, see [Telemetry — Execd](/guides/telemetry#execd).
+
+## Related
+
+- [OpenAPI Specs](/api/) — Public `specs/execd-api.yaml` contract
+- [Isolation Sessions](/guides/isolation-sessions) and [In-Sandbox Privilege Reduction](/guides/privilege-reduction) — Configuring in-sandbox isolation
+- [Single-Host Network (Docker)](/architecture/network/single-host-network) — How Docker uses `/proxy/{port}` to multiplex sandbox ports

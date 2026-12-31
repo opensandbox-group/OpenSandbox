@@ -15,9 +15,23 @@
 package resources
 
 import (
+	"reflect"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
+
+func TestParsePressureAvg10(t *testing.T) {
+	data := []byte("\nsome avg60=88.00 total=9 avg10=0.00 avg300=4.00\nfull avg100=9 avg10=13.42\n")
+	require.Equal(t, new(0.0), parsePressureAvg10(data, "some"))
+	require.Equal(t, new(13.42), parsePressureAvg10(data, "full"))
+	require.Nil(t, parsePressureAvg10(data, "missing"))
+	require.Equal(t, new(100.0), parsePressureAvg10([]byte("full avg10=100"), "full"))
+	for _, bad := range []string{"avg100=4", "avg10=", "avg10=NaN", "avg10=+Inf", "avg10=-Inf", "avg10=-0.01", "avg10=100.01"} {
+		require.Nil(t, parsePressureAvg10([]byte("full "+bad), "full"), bad)
+	}
+}
 
 func TestParseMemoryStatField(t *testing.T) {
 	data := []byte("anon 1000\nfile 2000\ninactive_file 1500\ntotal_inactive_file 3000\n")
@@ -35,14 +49,38 @@ func TestParseMemoryStatField(t *testing.T) {
 	}
 }
 
-func TestParseCPUStatUsageUSec(t *testing.T) {
+func TestParseCPUStatThrottling(t *testing.T) {
+	for _, tc := range []struct {
+		name, data string
+		want       cpuStatThrottling
+	}{
+		{"both counters", "nr_throttled 4\nthrottled_usec 1234\n", cpuStatThrottling{new(uint64(4)), new(uint64(1234))}},
+		{"zero and missing", "throttled_usec 0\n", cpuStatThrottling{nil, new(uint64(0))}},
+		{"negative time", "nr_throttled 0\nthrottled_usec -1\n", cpuStatThrottling{new(uint64(0)), nil}},
+		{"overflow and malformed", "nr_throttled 9223372036854775808\nthrottled_usec unknown\n", cpuStatThrottling{}},
+		{"v1 key on v2", "nr_throttled 5\nthrottled_time 1234\n", cpuStatThrottling{new(uint64(5)), nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var counters cpuStatThrottling
+			usage, ok := parseCPUStat([]byte("usage_usec 10\n"+tc.data), &counters, false)
+			if !ok || usage != 10 {
+				t.Fatalf("CPU usage = (%d, %v), want (10, true)", usage, ok)
+			}
+			if !reflect.DeepEqual(tc.want, counters) {
+				t.Fatalf("parsed counters = %#v, want %#v", counters, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseCPUStatUsage(t *testing.T) {
 	data := []byte("usage_usec 123456\nuser_usec 1000\nsystem_usec 2000\nnr_periods 0\n")
-	if got, ok := parseCPUStatUsageUSec(data); !ok || got != 123456 {
-		t.Fatalf("parseCPUStatUsageUSec = (%d, %v), want (123456, true)", got, ok)
+	if got, ok := parseCPUStat(data, nil, false); !ok || got != 123456 {
+		t.Fatalf("parseCPUStat usage = (%d, %v), want (123456, true)", got, ok)
 	}
 	for _, data := range []string{"", "user_usec 1\n", "usage_usec abc\n", "usage_usec\n"} {
-		if _, ok := parseCPUStatUsageUSec([]byte(data)); ok {
-			t.Fatalf("parseCPUStatUsageUSec(%q) should fail", data)
+		if _, ok := parseCPUStat([]byte(data), nil, false); ok {
+			t.Fatalf("parseCPUStat(%q) should fail", data)
 		}
 	}
 }

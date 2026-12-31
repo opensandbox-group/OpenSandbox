@@ -3,7 +3,7 @@ title: Multi-Tenancy Support for Kubernetes Runtime
 authors:
   - "@Pangjiping"
 creation-date: 2026-04-29
-last-updated: 2026-07-27
+last-updated: 2026-12-03
 status: implemented
 ---
 
@@ -21,6 +21,7 @@ status: implemented
 - [Design Details](#design-details)
   - [TenantProvider Abstraction](#tenantprovider-abstraction)
   - [Config Model & Loading Flow (FileTenantProvider)](#config-model--loading-flow-filetenantprovider)
+  - [ConfigMap Tenant Provider](#configmap-tenant-provider)
   - [Auth Middleware Flow](#auth-middleware-flow)
   - [Sandbox Service — Namespace Resolution](#sandbox-service--namespace-resolution)
   - [Startup Guards](#startup-guards)
@@ -164,10 +165,10 @@ TenantProvider (Protocol):
 - `ready()` returns `True` after initial file parse succeeds
 - `on_reload` triggers on fsnotify events; auth middleware picks up new key→tenant mappings without restart
 
-**Future providers (not in this OSEP, but the interface accommodates):**
-- `HTTPTenantProvider` — polls or streams from an internal IAM API; tenant metadata, key rotation, enable/disable all managed in the external system
-- `K8sConfigMapProvider` — watches a ConfigMap or Secret across namespaces
-- Composite/chained providers for fallback (e.g., file + external API merge)
+**Additional providers:**
+- `HTTPTenantProvider` — resolves each key against an internal IAM API with a per-key TTL cache; tenant metadata, key rotation, enable/disable all managed in the external system
+- `ConfigMapTenantProvider` — discovers labeled ConfigMaps holding key hashes across namespaces (see [ConfigMap Tenant Provider](#configmap-tenant-provider))
+- Composite/chained providers for fallback (e.g., file + external API merge) — not implemented
 
 **Startup wiring (pseudocode):**
 ```
@@ -220,6 +221,86 @@ FileTenantProvider(path):
   - new key added → live immediately on next lookup
 ```
 Watcher monitors parent directory for ConfigMap atomic symlink swap.
+
+---
+
+### ConfigMap Tenant Provider
+
+**Motivation.** With the file provider every tenant onboarding or rotation edits one shared `tenants.toml`, so whatever provisions tenants needs read-modify-write access to a file that holds every tenant's plaintext key. With the HTTP provider the operator must build and run a resolver service. Many platforms already provision each tenant namespace through a deploy pipeline; letting that pipeline drop one object into the tenant namespace removes both the shared file and the extra service.
+
+**Config:**
+```toml
+[tenants]
+provider = "configmap"
+max_stale_seconds = 300.0   # shared with the HTTP provider; must be >= 2 here
+```
+
+**Tenant objects (the namespace label, plus one or more ConfigMaps per tenant namespace):**
+```yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-alpha
+  labels:
+    opensandbox.io/tenant-keys: "true"   # cluster-admin opt-in
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opensandbox-tenant
+  namespace: sandbox-alpha             # tenant namespace = this namespace
+  labels:
+    opensandbox.io/tenant-keys: "true"
+data:
+  key-2026-12: "<sha256 hex of API key>"   # any data key name; multiple values allowed for rotation
+```
+
+**Key format:** `<namespace>.<secret>`, where `secret` carries at least 128 random bits. The digest covers the whole key. Namespace names cannot contain `.`, so the prefix is everything before the first `.`.
+
+**Resolution (pseudocode):**
+```
+start():
+  LIST — failure → raise, server exits (same as missing tenants.toml)
+  start watch thread
+
+state: dict[(namespace, name) → ConfigMap data], enabled namespaces, watch cursor (resourceVersion)
+
+LIST:   # at start, after a watch error, and every 300s as a safety resync
+  list Namespaces with label opensandbox.io/tenant-keys=true → enabled namespaces
+  list ConfigMaps in all namespaces with label opensandbox.io/tenant-keys=true
+  replace state, cursor = list resourceVersion, rebuild
+
+WATCH:  # same label selector, from cursor, server-side timeout ≤ min(60s, max_stale_seconds / 2)
+  before each stream: re-list labeled Namespaces; rebuild if the set changed
+  ADDED / MODIFIED in a namespace not yet enabled → re-list labeled Namespaces first
+  ADDED / MODIFIED → state[(ns, name)] = data;  DELETED → remove;  cursor = object resourceVersion; rebuild
+  410 Gone → LIST immediately;  other errors → LIST after exponential backoff (1s → 10s)
+
+rebuild:
+  skip ConfigMaps outside enabled namespaces
+  for each value: must match ^[0-9a-f]{64}$, else warn and skip
+  tenant name = namespace = ConfigMap namespace
+  swap dict[(namespace, hash) → TenantEntry] under lock; on_reload callbacks if tenant entries changed
+
+lookup(api_key):
+  if now - last_confirmed > max_stale_seconds → raise TenantProviderUnavailable (503)
+  namespace = api_key before first "."; no prefix → None
+  return dict.get((namespace, sha256(api_key)))
+```
+
+`last_confirmed` is the last time the API server confirmed the in-memory view: a successful LIST, a received WATCH event, or a WATCH stream that ended at its server-side timeout. Because each stream ends within half of `max_stale_seconds`, a healthy but quiet watch keeps the view fresh, while a hung or failing connection makes lookups fail closed.
+
+**Properties:**
+- Only SHA-256 hashes are stored, so read access to ConfigMaps never reveals a usable key. Lookup compares digests, so key comparison timing does not depend on attacker-controlled prefixes.
+- **Digests are scoped to their namespace.** A lookup only consults digests from the namespace named in the key prefix. Digests are visible to anyone with cluster-wide ConfigMap read (often monitoring tools), and copying one into another namespace neither revokes the owner's key nor routes it elsewhere. Without the prefix, a duplicate digest would have to be either rejected (letting any namespace owner revoke another tenant's key) or resolved by precedence (letting it hijack the key).
+- Digests are unsalted, so secrets must be high-entropy (≥128 random bits); low-entropy secrets could be recovered offline from a visible digest.
+- `supports_enumeration = True`: startup namespace validation still runs.
+- **One tenant per namespace.** The tenant name is the namespace, so several tenants cannot share one namespace (the `opensandbox.io/tenant` label-based sharing) through this provider. Deployments that need shared namespaces keep using the file or HTTP provider.
+- Additions and revocations apply as soon as the WATCH event arrives (no polling interval or per-key TTL).
+- **API load:** one LIST at start and every 300s, plus a long-lived WATCH filtered by label, plus one labeled Namespace LIST per watch stream (at most once a minute). Steady-state load is proportional to changes of labeled ConfigMaps, not to the number of tenants or requests.
+- **RBAC:** cluster-wide `list` and `watch` on `configmaps` and `list` on `namespaces`, already granted by the default server ClusterRole. No access to Secrets is needed.
+
+**Trust model.** A tenant key reaches more than the tenant's namespace: routes such as `/pools` act on shared resources. Self-registration from inside a namespace must therefore not be enough to obtain a key. Namespaces are cluster-scoped, so only a principal allowed to label Namespaces (normally a cluster administrator) can opt a namespace in. After namespace X is labeled, any principal that can create a labeled ConfigMap in X can register keys for tenant X, and only keys prefixed `X.`. Operators who need stricter control restrict creation of labeled ConfigMaps with an admission policy. Removing the namespace label revokes the tenant's keys at the next watch stream.
 
 ---
 

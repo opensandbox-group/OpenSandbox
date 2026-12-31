@@ -15,12 +15,16 @@
 import { ConnectionConfig, type ConnectionConfigOptions } from "./config/connection.js";
 import { createDefaultAdapterFactory } from "./factory/defaultAdapterFactory.js";
 import type { AdapterFactory } from "./factory/adapterFactory.js";
+import type { Diagnostics } from "./services/diagnostics.js";
+import type { DiagnosticContext, DiagnosticContent } from "./models/diagnostics.js";
+import { requireDiagnostics } from "./adapters/diagnosticsAdapter.js";
 
 import type {
   CreateSnapshotRequest,
   ListSandboxesResponse,
   ListSnapshotsParams,
   ListSnapshotsResponse,
+  RenewSandboxExpirationResponse,
   SandboxId,
   SandboxInfo,
   SandboxMetadataPatch,
@@ -70,6 +74,7 @@ export interface SandboxFilter {
  * For interacting *inside* a sandbox, use {@link Sandbox}.
  */
 export class SandboxManager {
+  private readonly diagnostics?: Diagnostics;
   private readonly sandboxes: Sandboxes;
   private readonly connectionConfig: ConnectionConfig;
   /** True when this manager allocated (and may close) the transport. */
@@ -77,10 +82,12 @@ export class SandboxManager {
 
   private constructor(opts: {
     sandboxes: Sandboxes;
+    diagnostics?: Diagnostics;
     connectionConfig: ConnectionConfig;
     ownsTransport: boolean;
   }) {
     this.sandboxes = opts.sandboxes;
+    this.diagnostics = opts.diagnostics;
     this.connectionConfig = opts.connectionConfig;
     this.ownsTransport = opts.ownsTransport;
   }
@@ -95,18 +102,19 @@ export class SandboxManager {
     const lifecycleBaseUrl = connectionConfig.getBaseUrl();
     const adapterFactory = opts.adapterFactory ?? createDefaultAdapterFactory();
     let sandboxes: Sandboxes;
+    let diagnostics: Diagnostics | undefined;
     try {
-      sandboxes = adapterFactory.createLifecycleStack({
+      ({ sandboxes, diagnostics } = adapterFactory.createLifecycleStack({
         connectionConfig,
         lifecycleBaseUrl,
-      }).sandboxes;
+      }));
     } catch (err) {
       if (ownsTransport) {
         void connectionConfig.closeTransport().catch(() => undefined);
       }
       throw err;
     }
-    return new SandboxManager({ sandboxes, connectionConfig, ownsTransport });
+    return new SandboxManager({ sandboxes, diagnostics, connectionConfig, ownsTransport });
   }
 
   listSandboxInfos(filter: SandboxFilter = {}): Promise<ListSandboxesResponse> {
@@ -120,6 +128,18 @@ export class SandboxManager {
 
   getSandboxInfo(sandboxId: SandboxId): Promise<SandboxInfo> {
     return this.sandboxes.getSandbox(sandboxId);
+  }
+
+  getDiagnosticContext(sandboxId: SandboxId): Promise<DiagnosticContext> {
+    return requireDiagnostics(this.diagnostics).getContext(sandboxId);
+  }
+
+  getDiagnosticLogs(sandboxId: SandboxId, scope: string): Promise<DiagnosticContent> {
+    return requireDiagnostics(this.diagnostics).getLogs(sandboxId, scope);
+  }
+
+  getDiagnosticEvents(sandboxId: SandboxId, scope: string): Promise<DiagnosticContent> {
+    return requireDiagnostics(this.diagnostics).getEvents(sandboxId, scope);
   }
 
   patchSandboxMetadata(
@@ -141,16 +161,21 @@ export class SandboxManager {
     return this.sandboxes.pauseSandbox(sandboxId);
   }
 
-  resumeSandbox(sandboxId: SandboxId): Promise<void> {
-    return this.sandboxes.resumeSandbox(sandboxId);
+  resumeSandbox(sandboxId: SandboxId, timeoutSeconds?: number): Promise<void> {
+    return timeoutSeconds === undefined
+      ? this.sandboxes.resumeSandbox(sandboxId)
+      : this.sandboxes.resumeSandbox(sandboxId, undefined, timeoutSeconds);
   }
 
   /**
    * Renew expiration by setting expiresAt to now + timeoutSeconds.
    */
-  async renewSandbox(sandboxId: SandboxId, timeoutSeconds: number): Promise<void> {
+  async renewSandbox(
+    sandboxId: SandboxId,
+    timeoutSeconds: number,
+  ): Promise<RenewSandboxExpirationResponse> {
     const expiresAt = new Date(Date.now() + timeoutSeconds * 1000).toISOString();
-    await this.sandboxes.renewSandboxExpiration(sandboxId, { expiresAt });
+    return await this.sandboxes.renewSandboxExpiration(sandboxId, { expiresAt });
   }
 
   createSnapshot(sandboxId: SandboxId, req?: CreateSnapshotRequest): Promise<SnapshotInfo> {

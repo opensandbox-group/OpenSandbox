@@ -15,17 +15,27 @@
 #
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 
 import pytest
 from httpx import HTTPStatusError, Request, Response
+from pydantic import ValidationError
 
+from opensandbox.adapters.converter.command_execution import (
+    build_run_in_session_request_body,
+    resolve_run_in_session_timeout,
+)
+from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
     parse_sandbox_error,
 )
 from opensandbox.adapters.converter.execution_converter import (
     ExecutionConverter,
+)
+from opensandbox.adapters.converter.execution_event_dispatcher import (
+    ExecutionEventDispatcher,
 )
 from opensandbox.adapters.converter.filesystem_model_converter import (
     FilesystemModelConverter,
@@ -47,7 +57,13 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxRateLimitException,
 )
-from opensandbox.models.execd import RunCommandOpts
+from opensandbox.models.execd import (
+    Execution,
+    ExecutionHandlers,
+    ExecutionResult,
+    RunCommandOpts,
+)
+from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import (
     CredentialProxyConfig,
     LifecycleHook,
@@ -57,6 +73,9 @@ from opensandbox.models.sandboxes import (
     PlatformSpec,
     SandboxImageSpec,
     SandboxLifecycle,
+)
+from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
+    ExecutionEventDispatcherSync,
 )
 
 
@@ -242,6 +261,29 @@ def test_handle_api_error_prefers_parsed_message_over_raw_body() -> None:
     assert "unparsed raw body" not in str(ei.value)
     # But the raw body is still attached for callers that want it.
     assert ei.value.response_body == b"{unparsed raw body}"
+
+
+def test_handle_api_error_parses_structured_json_when_unparsed() -> None:
+    body = (
+        b'{"code":"VOLUME::PVC_NOT_FOUND",'
+        b'"message":"VolumeNotFound: volume not found: ns/claim"}'
+    )
+
+    class Resp:
+        status_code = 404
+        parsed = None
+        headers: dict[str, str] = {"X-Request-ID": "req-404"}
+        content = body
+
+    with pytest.raises(SandboxApiException) as ei:
+        handle_api_error(Resp(), "Create sandbox")
+    assert ei.value.status_code == 404
+    assert ei.value.request_id == "req-404"
+    assert ei.value.error is not None
+    assert ei.value.error.code == "VOLUME::PVC_NOT_FOUND"
+    assert ei.value.error.message == "VolumeNotFound: volume not found: ns/claim"
+    assert ei.value.response_body == body
+    assert "VolumeNotFound: volume not found: ns/claim" in str(ei.value)
 
 
 def test_build_api_exception_from_httpx_maps_429_to_rate_limit() -> None:
@@ -478,6 +520,17 @@ def test_execution_converter_to_api_run_command_request() -> None:
     # background defaults to False in domain opts; when False we omit it from the API request.
     assert d2.get("background", UNSET) is UNSET
 
+    cancel_on_disconnect = ExecutionConverter.to_api_run_command_request(
+        "sleep 10", RunCommandOpts(cancel_on_disconnect=True)
+    ).to_dict()
+    assert cancel_on_disconnect["cancel_on_disconnect"] is True
+    assert (
+        "cancel_on_disconnect"
+        not in ExecutionConverter.to_api_run_command_request(
+            "x", RunCommandOpts()
+        ).to_dict()
+    )
+
     from datetime import timedelta
 
     api3 = ExecutionConverter.to_api_run_command_request(
@@ -528,6 +581,82 @@ def test_execution_converter_to_api_run_command_request() -> None:
     assert literal_request == {"argv": literal_argv}
 
 
+@pytest.mark.parametrize(
+    ("microseconds", "expected"),
+    [
+        (None, None),
+        (0, 0),
+        (1, 1),
+        (500, 1),
+        (900, 1),
+        (999, 1),
+        (1000, 1),
+        (1001, 2),
+        (1200, 2),
+        (1_001_000, 1001),
+        (2_007_000, 2007),
+        (60_000_000, 60_000),
+    ],
+)
+def test_execution_converter_rounds_timeout_up_to_milliseconds(
+    microseconds: int | None, expected: int | None
+) -> None:
+    timeout = timedelta(microseconds=microseconds) if microseconds is not None else None
+    request = ExecutionConverter.to_api_run_command_request(
+        "sleep 10", RunCommandOpts(timeout=timeout)
+    ).to_dict()
+
+    if expected is None:
+        assert "timeout" not in request
+    else:
+        assert request["timeout"] == expected
+
+
+@pytest.mark.parametrize(
+    ("microseconds", "expected"),
+    [
+        (None, None),
+        (0, 0),
+        (1, 1),
+        (500, 1),
+        (900, 1),
+        (999, 1),
+        (1000, 1),
+        (1001, 2),
+        (1200, 2),
+        (1_001_000, 1001),
+        (2_007_000, 2007),
+        (60_000_000, 60_000),
+    ],
+)
+def test_run_in_session_converter_rounds_timeout_up_to_milliseconds(
+    microseconds: int | None, expected: int | None
+) -> None:
+    timeout = timedelta(microseconds=microseconds) if microseconds is not None else None
+    timeout_ms = resolve_run_in_session_timeout(timeout)
+    assert timeout_ms == expected
+    request = build_run_in_session_request_body("sleep 10", None, timeout_ms).to_dict()
+
+    if expected is None:
+        assert "timeout" not in request
+    else:
+        assert request["timeout"] == expected
+
+
+@pytest.mark.parametrize("microseconds", [-1, -999, -1000])
+def test_execution_converter_rejects_negative_timeout(microseconds: int) -> None:
+    with pytest.raises(InvalidArgumentException, match="^timeout must be positive"):
+        ExecutionConverter.to_api_run_command_request(
+            "sleep 10", RunCommandOpts(timeout=timedelta(microseconds=microseconds))
+        )
+
+
+@pytest.mark.parametrize("microseconds", [-1, -999, -1000])
+def test_run_in_session_converter_rejects_negative_timeout(microseconds: int) -> None:
+    with pytest.raises(InvalidArgumentException, match="^timeout must not be negative"):
+        resolve_run_in_session_timeout(timedelta(microseconds=microseconds))
+
+
 def test_run_command_opts_validates_gid_requires_uid() -> None:
     with pytest.raises(ValueError, match="uid is required when gid is provided"):
         RunCommandOpts(gid=1000)
@@ -559,6 +688,64 @@ def test_filesystem_and_metrics_converters() -> None:
     )
     m = MetricsModelConverter.to_sandbox_metrics(api_metrics)
     assert m.cpu_used_percentage == 2.0
+
+
+@pytest.mark.parametrize(
+    "counters",
+    [
+        {},
+        {"cpu_nr_throttled": 0, "cpu_throttled_usec": 0, "workload_cpu_nr_throttled": 0, "workload_cpu_throttled_usec": 0},
+        {
+            "cpu_nr_throttled": 7,
+            "cpu_throttled_usec": 900,
+            "workload_cpu_nr_throttled": 11,
+            "workload_cpu_throttled_usec": 2800,
+        },
+    ],
+)
+def test_metrics_converter_preserves_optional_throttling_counters(counters: dict[str, int]) -> None:
+    from opensandbox.api.execd.models import Metrics
+
+    raw = {
+        "cpu_count": 1.0,
+        "cpu_used_pct": 2.0,
+        "mem_total_mib": 3.0,
+        "mem_used_mib": 4.0,
+        "timestamp": 5,
+        **counters,
+    }
+    api_metrics = Metrics.from_dict(raw)
+    assert api_metrics.to_dict() == raw
+    metric = MetricsModelConverter.to_sandbox_metrics(api_metrics)
+    assert metric.cpu_used_percentage == 2.0
+    assert {
+        "cpu_nr_throttled": metric.cpu_nr_throttled,
+        "cpu_throttled_usec": metric.cpu_throttled_usec,
+        "workload_cpu_nr_throttled": metric.workload_cpu_nr_throttled,
+        "workload_cpu_throttled_usec": metric.workload_cpu_throttled_usec,
+    } == {
+        field: counters.get(field)
+        for field in ("cpu_nr_throttled", "cpu_throttled_usec", "workload_cpu_nr_throttled", "workload_cpu_throttled_usec")
+    }
+
+
+@pytest.mark.parametrize(
+    "pressure",
+    [
+        {},
+        {"cpu_some_pressure_avg10": 0.0, "io_full_pressure_avg10": 7.25},
+        {"cpu_some_pressure_avg10": 21.5, "mem_full_pressure_avg10": 3.125, "io_full_pressure_avg10": 7.25},
+    ],
+)
+def test_metrics_converter_preserves_optional_pressure(pressure: dict[str, float]) -> None:
+    from opensandbox.api.execd.models import Metrics
+
+    raw = {"cpu_count": 1.0, "cpu_used_pct": 2.0, "mem_total_mib": 3.0, "mem_used_mib": 4.0, "timestamp": 5, **pressure}
+    api_metrics = Metrics.from_dict(raw)
+    assert api_metrics.to_dict() == raw
+    metric = MetricsModelConverter.to_sandbox_metrics(api_metrics)
+    fields = ("cpu_some_pressure_avg10", "mem_full_pressure_avg10", "io_full_pressure_avg10")
+    assert {key: value for key, value in metric.model_dump(exclude_none=True).items() if key in fields} == pressure
 
 
 def test_sandbox_model_converter_to_api_create_request_and_renew_tz() -> None:
@@ -619,6 +806,85 @@ def test_sandbox_model_converter_to_api_create_request_and_renew_tz() -> None:
 
     renew = SandboxModelConverter.to_api_renew_request(datetime(2025, 1, 1))
     assert renew.expires_at.tzinfo is timezone.utc
+
+
+def test_sandbox_model_converter_serializes_port_scoped_rules() -> None:
+    """A domain-only rule, an IP+ports rule, and a target-less port-only rule
+    must all round-trip to the wire shape the egress sidecar expects: the
+    port-only rule's `target` key must be entirely absent (not null), since
+    the generated client uses its own UNSET sentinel to mean "omit this key".
+    """
+    req = SandboxModelConverter.to_api_create_sandbox_request(
+        spec=SandboxImageSpec("python:3.11"),
+        entrypoint=["/bin/sh"],
+        env={},
+        metadata={},
+        timeout=None,
+        resource={},
+        platform=None,
+        network_policy=NetworkPolicy(
+            defaultAction="deny",
+            egress=[
+                NetworkRule(action="allow", target="pypi.org"),
+                NetworkRule(action="allow", target="10.0.0.5", ports=[22, 80]),
+                NetworkRule(action="deny", ports=[25]),
+            ],
+        ),
+        extensions={},
+        volumes=None,
+    )
+    d = req.to_dict()
+    assert d["networkPolicy"]["egress"] == [
+        {"action": "allow", "target": "pypi.org"},
+        {"action": "allow", "target": "10.0.0.5", "ports": [22, 80]},
+        {"action": "deny", "ports": [25]},
+    ]
+
+    # Round-trip back through the reverse converter (as done for GET /policy
+    # responses) must reconstruct the same domain rules, target=None for the
+    # port-only rule instead of the generated client's UNSET sentinel.
+    from opensandbox.api.lifecycle.models.network_policy import (
+        NetworkPolicy as ApiNetworkPolicy,
+    )
+
+    api_policy = ApiNetworkPolicy.from_dict(d["networkPolicy"])
+    roundtripped = SandboxModelConverter.to_sandbox_network_policy(api_policy)
+    assert roundtripped.egress[2].target is None
+    assert roundtripped.egress[2].ports == [25]
+
+
+def test_network_rule_requires_target_or_ports() -> None:
+    with pytest.raises(ValidationError):
+        NetworkRule(action="allow")
+
+
+def test_network_rule_read_back_tolerates_sidecar_blank_target() -> None:
+    """The sidecar marshals target without omitempty, so a port-only rule
+    reads back as {"target": "", "ports": [25]}; the domain model must parse
+    it (blank => omitted) instead of raising a blank-target error."""
+    rule = NetworkRule.model_validate({"action": "deny", "target": "", "ports": [25]})
+    assert rule.target is None
+    assert rule.ports == [25]
+
+
+def test_network_rule_rejects_more_than_256_ports() -> None:
+    with pytest.raises(ValidationError):
+        NetworkRule(action="allow", ports=list(range(1, 258)))
+
+
+def test_network_rule_rejects_invalid_ports() -> None:
+    for bad_ports in ([0], [65536], [443, 443], []):
+        with pytest.raises(ValidationError):
+            NetworkRule(action="allow", target="10.0.0.5", ports=bad_ports)
+
+
+def test_network_rule_rejects_domain_target_with_ports() -> None:
+    """The sidecar rejects domain+ports (DNS-layer rules have no port
+    dimension); surfacing that as a local ValidationError beats a 4xx after
+    the sandbox create request is already in flight."""
+    for target in ("example.com", "*.example.com", "10.0.0.0/255.0.0.0"):
+        with pytest.raises(ValidationError):
+            NetworkRule(action="allow", target=target, ports=[443])
 
 
 def test_sandbox_model_converter_omits_empty_lifecycle() -> None:
@@ -701,6 +967,48 @@ def test_sandbox_model_converter_snapshot_restore_request() -> None:
     assert dumped["snapshotId"] == "snap-123"
     assert "image" not in dumped
     assert "entrypoint" not in dumped
+
+
+def test_create_snapshot_request_mode_mapping() -> None:
+    from opensandbox.models.sandboxes import CreateSnapshotRequest
+
+    full = SandboxModelConverter.to_api_create_snapshot_request(
+        CreateSnapshotRequest(name="full-snap")
+    )
+    rootfs_only = SandboxModelConverter.to_api_create_snapshot_request(
+        CreateSnapshotRequest(name="workspace-state", mode="rootfsOnly")
+    )
+
+    assert "mode" not in full.to_dict()
+    assert rootfs_only.to_dict()["mode"] == "rootfsOnly"
+
+
+def test_snapshot_info_mode_reads_unset_as_full() -> None:
+    from datetime import datetime, timezone
+
+    from opensandbox.api.lifecycle.models.snapshot import Snapshot
+    from opensandbox.api.lifecycle.models.snapshot_status import SnapshotStatus
+    from opensandbox.api.lifecycle.types import UNSET
+
+    def _api_snapshot(mode):
+        return Snapshot(
+            id="snap-1",
+            sandbox_id="sbx-1",
+            name="workspace-state",
+            status=SnapshotStatus(state="Ready"),
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            mode=mode,
+        )
+
+    legacy = SandboxModelConverter.to_snapshot_info(_api_snapshot(UNSET))
+    rootfs_only = SandboxModelConverter.to_snapshot_info(
+        _api_snapshot("rootfsOnly")
+    )
+
+    assert legacy.mode == "full"
+    assert rootfs_only.mode == "rootfsOnly"
+    assert isinstance(rootfs_only.mode, str)
+
 
 def test_sandbox_model_converter_to_api_volume_skips_unset_fields() -> None:
     from opensandbox.api.lifecycle.types import UNSET
@@ -897,3 +1205,95 @@ def test_sandbox_model_converter_supports_windows_platform_request() -> None:
     )
     dumped = req.to_dict()
     assert dumped["platform"] == {"os": "windows", "arch": "amd64"}
+
+
+def test_network_rule_trims_target_before_classification() -> None:
+    """The sidecar trims before classifying; " 10.0.0.5" with ports must be
+    an IP locally too, not a misleading domain+ports rejection."""
+    rule = NetworkRule(action="allow", target="  10.0.0.5  ", ports=[22])
+    assert rule.target == "10.0.0.5"
+    with pytest.raises(ValidationError):
+        NetworkRule(action="allow", target="  example.com  ", ports=[443])
+
+
+def test_network_rule_scoped_ipv6_prefix_with_ports_rejected() -> None:
+    """netip.ParsePrefix rejects scoped prefixes while Python's ipaddress
+    accepts them; the SDK must mirror the sidecar or a valid-looking rule
+    dies remotely as a domain+ports 400."""
+    with pytest.raises(ValidationError):
+        NetworkRule(action="allow", target="fe80::1%eth0/64", ports=[22])
+    rule = NetworkRule(action="allow", target="fe80::1%eth0", ports=[22])
+    assert rule.target == "fe80::1%eth0"
+
+
+def _mime_result_events() -> list[EventNode]:
+    return [
+        EventNode.model_validate(
+            {
+                "type": "result",
+                "timestamp": 1,
+                "results": {
+                    "text": "weekly",
+                    "text/plain": "alternate",
+                    "text/html": "<b>weekly</b>",
+                    "image/png": "iVBORw0KGgo=",
+                    "application/json": {"totals": [2, 5]},
+                },
+            }
+        ),
+        EventNode.model_validate(
+            {
+                "type": "result",
+                "timestamp": 2,
+                "results": {"image/png": "AAAA"},
+            }
+        ),
+        EventNode.model_validate({"type": "result", "timestamp": 3}),
+    ]
+
+
+def _assert_mime_results(execution: Execution, seen: list[ExecutionResult]) -> None:
+    assert len(execution.result) == 3
+    assert seen == execution.result
+    for expected, actual in zip(execution.result, seen, strict=True):
+        assert actual is expected
+
+    rich, image_only, empty = execution.result
+    assert rich.text == "weekly"
+    assert rich.extra_properties["text/plain"] == "alternate"
+    assert rich.extra_properties["text/html"] == "<b>weekly</b>"
+    assert rich.extra_properties["image/png"] == "iVBORw0KGgo="
+    assert json.loads(rich.extra_properties["application/json"]) == {"totals": [2, 5]}
+
+    assert image_only.text == ""
+    assert image_only.extra_properties == {"image/png": "AAAA"}
+
+    assert empty.text == ""
+    assert empty.extra_properties == {}
+
+
+@pytest.mark.asyncio
+async def test_execution_event_dispatcher_preserves_mime_properties() -> None:
+    seen: list[ExecutionResult] = []
+
+    async def on_result(value: ExecutionResult) -> None:
+        seen.append(value)
+
+    execution = Execution()
+    dispatcher = ExecutionEventDispatcher(execution, ExecutionHandlers(on_result=on_result))
+    for node in _mime_result_events():
+        await dispatcher.dispatch(node)
+
+    _assert_mime_results(execution, seen)
+
+
+def test_execution_event_dispatcher_sync_preserves_mime_properties() -> None:
+    seen: list[ExecutionResult] = []
+    execution = Execution()
+    dispatcher = ExecutionEventDispatcherSync(
+        execution, ExecutionHandlersSync(on_result=seen.append)
+    )
+    for node in _mime_result_events():
+        dispatcher.dispatch(node)
+
+    _assert_mime_results(execution, seen)

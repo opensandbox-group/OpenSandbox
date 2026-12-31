@@ -18,10 +18,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -55,12 +55,10 @@ func (c *Controller) runSQL(ctx context.Context, request *ExecuteCodeRequest) er
 		return err
 	}
 
-	switch c.getQueryType(request.Code) {
-	case "SELECT":
+	if returnsRows(request.Code) {
 		return c.executeSelectSQLQuery(ctx, request)
-	default:
-		return c.executeUpdateSQLQuery(ctx, request)
 	}
+	return c.executeUpdateSQLQuery(ctx, request)
 }
 
 func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *ExecuteCodeRequest) error {
@@ -96,10 +94,20 @@ func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *Execute
 		}
 		row := make([]any, len(columns))
 		for i, v := range values {
-			if v == nil {
+			switch x := v.(type) {
+			case nil:
 				row[i] = nil
-			} else {
-				row[i] = fmt.Sprintf("%v", v)
+			case []byte:
+				// MySQL's text protocol returns non-numeric columns as raw bytes.
+				// Keep non-UTF-8 payloads lossless: json.Marshal would otherwise
+				// silently replace invalid bytes with U+FFFD.
+				if utf8.Valid(x) {
+					row[i] = string(x)
+				} else {
+					row[i] = fmt.Sprintf("%v", x)
+				}
+			default:
+				row[i] = fmt.Sprintf("%v", x)
 			}
 		}
 		result = append(result, row)
@@ -128,7 +136,7 @@ func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *Execute
 	return nil
 }
 
-// executeUpdateSQLQuery handles non-SELECT statements.
+// executeUpdateSQLQuery handles statements that do not return rows.
 func (c *Controller) executeUpdateSQLQuery(ctx context.Context, request *ExecuteCodeRequest) error {
 	startAt := time.Now()
 
@@ -160,52 +168,107 @@ func (c *Controller) executeUpdateSQLQuery(ctx context.Context, request *Execute
 	return nil
 }
 
-// getQueryType extracts the first token to decide which executor to use.
-func (c *Controller) getQueryType(query string) string {
-	fields := strings.Fields(query)
-	if len(fields) == 0 {
-		return ""
-	}
-	return strings.ToUpper(fields[0])
+// rowReturningStatements are the MySQL statements that answer with a result
+// set rather than an affected-row count.
+var rowReturningStatements = map[string]bool{
+	"SELECT":   true,
+	"SHOW":     true,
+	"DESCRIBE": true,
+	"DESC":     true,
+	"EXPLAIN":  true,
+	"WITH":     true,
+	"TABLE":    true,
+	"VALUES":   true,
 }
 
+// returnsRows reports whether query's first keyword starts a statement that
+// returns rows, so its result set is read instead of discarded.
+func returnsRows(query string) bool {
+	// Preserve the routing of WITH statements whether or not they contain
+	// comments; distinguishing CTE queries from CTE updates is separate.
+	return rowReturningStatements[firstSQLKeyword(query)]
+}
+
+const sqlWhitespace = " \t\n\r\v\f"
+
+func firstSQLKeyword(query string) string {
+	for {
+		query = strings.TrimLeft(query, sqlWhitespace)
+		switch {
+		case strings.HasPrefix(query, "#"), startsSQLDashComment(query):
+			end := strings.IndexByte(query, '\n')
+			if end < 0 {
+				return ""
+			}
+			query = query[end+1:]
+		case strings.HasPrefix(query, "/*"):
+			// Executable comments may depend on the server version. A leading
+			// optimizer hint, on the other hand, is an ordinary comment.
+			if strings.HasPrefix(query, "/*!") {
+				return ""
+			}
+			end := strings.Index(query[2:], "*/")
+			if end < 0 {
+				return ""
+			}
+			query = query[end+4:]
+		case strings.HasPrefix(query, "("):
+			// Only a query can be wrapped in parentheses.
+			query = query[1:]
+		default:
+			end := 0
+			for end < len(query) && isSQLIdentifierByte(query[end]) {
+				end++
+			}
+			return strings.ToUpper(query[:end])
+		}
+	}
+}
+
+// isSQLIdentifierByte reports whether b can be part of an unquoted MySQL
+// identifier, which includes every non-ASCII character. Any other byte ends a
+// keyword, with or without a space.
+func isSQLIdentifierByte(b byte) bool {
+	return b == '_' || b == '$' || b >= 0x80 ||
+		'0' <= b && b <= '9' || 'a' <= b && b <= 'z' || 'A' <= b && b <= 'Z'
+}
+
+// MySQL recognizes -- as a line comment only when followed by whitespace or a control character.
+func startsSQLDashComment(query string) bool {
+	return strings.HasPrefix(query, "--") && len(query) > 2 &&
+		(query[2] <= ' ' || query[2] == 0x7f)
+}
+
+// sandboxMySQLDSN is the local sandbox database. Tests point it at a closed
+// port; production keeps the historical default.
+var sandboxMySQLDSN = "root:@tcp(127.0.0.1:3306)/"
+
 // initDB lazily opens the local sandbox database.
+// A failed attempt closes the pool and leaves c.db nil, so a later call can
+// try again. sync.Once made the first dial error permanent.
 func (c *Controller) initDB() error {
-	var initErr error
-	c.dbOnce.Do(func() {
-		dsn := "root:@tcp(127.0.0.1:3306)/"
-		db, err := sql.Open("mysql", dsn)
-		if err != nil {
-			initErr = err
-			return
-		}
-
-		err = db.Ping()
-		if err != nil {
-			initErr = err
-			return
-		}
-
-		_, err = db.Exec("CREATE DATABASE IF NOT EXISTS sandbox")
-		if err != nil {
-			initErr = err
-			return
-		}
-
-		_, err = db.Exec("USE sandbox")
-		if err != nil {
-			initErr = err
-			return
-		}
-
-		c.db = db
-	})
-
-	if initErr != nil {
-		return initErr
+	c.dbMu.Lock()
+	defer c.dbMu.Unlock()
+	if c.db != nil {
+		return nil
 	}
-	if c.db == nil {
-		return errors.New("db is not initialized")
+
+	db, err := sql.Open("mysql", sandboxMySQLDSN)
+	if err != nil {
+		return err
 	}
+	if err = db.Ping(); err != nil {
+		_ = db.Close()
+		return err
+	}
+	if _, err = db.Exec("CREATE DATABASE IF NOT EXISTS sandbox"); err != nil {
+		_ = db.Close()
+		return err
+	}
+	if _, err = db.Exec("USE sandbox"); err != nil {
+		_ = db.Close()
+		return err
+	}
+	c.db = db
 	return nil
 }

@@ -20,12 +20,14 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
 
@@ -52,6 +54,8 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
+	} else if errors.Is(err, errDestinationExists) {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -62,18 +66,18 @@ func (c *FilesystemController) handleFileError(err error) {
 }
 
 func (c *FilesystemController) GetFilesInfo() {
-	rec := beginFilesystemMetric("info")
-	defer rec.Finish(c.basicController)
-
 	paths := c.ctx.QueryArray("path")
 	if len(paths) == 0 {
-		rec.MarkSuccess()
 		c.RespondSuccess(make(map[string]model.FileInfo))
 		return
 	}
 
 	resp := make(map[string]model.FileInfo)
 	for _, filePath := range paths {
+		if err := rejectStagingPath(filePath); err != nil {
+			c.handleFileError(err)
+			return
+		}
 		fileInfo, err := GetFileInfo(filePath)
 		if err != nil {
 			c.handleFileError(err)
@@ -82,17 +86,25 @@ func (c *FilesystemController) GetFilesInfo() {
 		resp[filePath] = fileInfo
 	}
 
-	rec.MarkSuccess()
 	c.RespondSuccess(resp)
 }
 
 func (c *FilesystemController) RemoveFiles() {
-	rec := beginFilesystemMetric("delete")
-	defer rec.Finish(c.basicController)
-
 	paths := c.ctx.QueryArray("path")
 	for _, filePath := range paths {
+		if err := rejectStagingPath(filePath); err != nil {
+			c.handleFileError(err)
+			return
+		}
 		if err := DeleteFile(filePath); err != nil {
+			if errors.Is(err, errPathIsDirectory) {
+				c.RespondError(
+					http.StatusBadRequest,
+					model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("%v; use DELETE /directories to remove a directory", err),
+				)
+				return
+			}
 			c.RespondError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
@@ -102,14 +114,10 @@ func (c *FilesystemController) RemoveFiles() {
 		}
 	}
 
-	rec.MarkSuccess()
 	c.RespondSuccess(nil)
 }
 
 func (c *FilesystemController) ChmodFiles() {
-	rec := beginFilesystemMetric("chmod")
-	defer rec.Finish(c.basicController)
-
 	var request map[string]model.Permission
 	if err := c.bindJSON(&request); err != nil {
 		c.RespondError(
@@ -121,6 +129,10 @@ func (c *FilesystemController) ChmodFiles() {
 	}
 
 	for file, item := range request {
+		if err := rejectStagingPath(file); err != nil {
+			c.handleFileError(err)
+			return
+		}
 		err := ChmodFile(file, item)
 		if err != nil {
 			c.RespondError(
@@ -132,14 +144,10 @@ func (c *FilesystemController) ChmodFiles() {
 		}
 	}
 
-	rec.MarkSuccess()
 	c.RespondSuccess(nil)
 }
 
 func (c *FilesystemController) RenameFiles() {
-	rec := beginFilesystemMetric("rename")
-	defer rec.Finish(c.basicController)
-
 	var request []model.RenameFileItem
 	if err := c.bindJSON(&request); err != nil {
 		c.RespondError(
@@ -150,46 +158,30 @@ func (c *FilesystemController) RenameFiles() {
 		return
 	}
 
+	if err := validateExpandedRenameFiles(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
+		return
+	}
+
 	for _, renameItem := range request {
+		if err := rejectStagingPath(renameItem.Src); err != nil {
+			c.handleFileError(err)
+			return
+		}
+		if err := rejectStagingPath(renameItem.Dest); err != nil {
+			c.handleFileError(err)
+			return
+		}
 		if err := RenameFile(renameItem); err != nil {
 			c.handleFileError(err)
 			return
 		}
 	}
 
-	rec.MarkSuccess()
-	c.RespondSuccess(nil)
-}
-
-func (c *FilesystemController) MakeDirs() {
-	rec := beginFilesystemMetric("mkdir")
-	defer rec.Finish(c.basicController)
-
-	var request map[string]model.Permission
-	if err := c.bindJSON(&request); err != nil {
-		c.RespondError(
-			http.StatusBadRequest,
-			model.ErrorCodeInvalidRequest,
-			fmt.Sprintf("error parsing request, MAYBE invalid body format. %v", err),
-		)
-		return
-	}
-
-	for dir, perm := range request {
-		if err := MakeDir(dir, perm); err != nil {
-			c.handleFileError(err)
-			return
-		}
-	}
-
-	rec.MarkSuccess()
 	c.RespondSuccess(nil)
 }
 
 func (c *FilesystemController) RemoveDirs() {
-	rec := beginFilesystemMetric("rmdir")
-	defer rec.Finish(c.basicController)
-
 	paths := c.ctx.QueryArray("path")
 	for _, dir := range paths {
 		resolvedDir, err := pathutil.ExpandPath(dir)
@@ -198,6 +190,20 @@ func (c *FilesystemController) RemoveDirs() {
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
 				fmt.Sprintf("error resolving directory %s. %v", dir, err),
+			)
+			return
+		}
+		if err := rejectStagingPath(resolvedDir); err != nil {
+			c.handleFileError(err)
+			return
+		}
+		// Stat follows a symbolic link, so a link to a directory is still
+		// accepted; RemoveAll then removes only the link.
+		if info, err := os.Stat(resolvedDir); err == nil && !info.IsDir() {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("path is not a directory: %s; use DELETE /files to remove a file", dir),
 			)
 			return
 		}
@@ -211,14 +217,10 @@ func (c *FilesystemController) RemoveDirs() {
 		}
 	}
 
-	rec.MarkSuccess()
 	c.RespondSuccess(nil)
 }
 
 func (c *FilesystemController) ListDirectory() {
-	rec := beginFilesystemMetric("listdir")
-	defer rec.Finish(c.basicController)
-
 	path := c.ctx.Query("path")
 	if path == "" {
 		c.RespondError(
@@ -279,7 +281,7 @@ func (c *FilesystemController) ListDirectory() {
 		return
 	}
 
-	entries, err := listDirectoryEntries(path, depth)
+	entries, err := listDirectoryEntries(path, depth, os.ReadDir)
 	if err != nil {
 		c.RespondError(
 			http.StatusInternalServerError,
@@ -289,11 +291,15 @@ func (c *FilesystemController) ListDirectory() {
 		return
 	}
 
-	rec.MarkSuccess()
 	c.RespondSuccess(entries)
 }
 
-func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
+// listDirectoryEntries lists root and, to maxDepth levels, its subdirectories,
+// reading each directory with readDir. The listing is not a snapshot: an entry
+// removed while it is listed, a subdirectory included, is left out, as search
+// leaves out a matched entry that disappeared, and so is a subdirectory
+// replaced by a file before it is read. Any other error fails it.
+func listDirectoryEntries(root string, maxDepth int, readDir func(string) ([]os.DirEntry, error)) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {
 		return entries, nil
@@ -301,14 +307,25 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
-		dirEntries, err := os.ReadDir(dir)
+		dirEntries, err := readDir(dir)
+		// A subdirectory removed, or replaced by a file, since its parent
+		// was read is left out.
+		if currentDepth > 0 && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 
 		for _, entry := range dirEntries {
+			if isAnyStagingName(entry.Name()) {
+				continue
+			}
 			entryPath := filepath.Join(dir, entry.Name())
 			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
@@ -332,9 +349,6 @@ func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
 }
 
 func (c *FilesystemController) SearchFiles() {
-	rec := beginFilesystemMetric("search")
-	defer rec.Finish(c.basicController)
-
 	path := c.ctx.Query("path")
 	if path == "" {
 		c.RespondError(
@@ -365,9 +379,40 @@ func (c *FilesystemController) SearchFiles() {
 	if pattern == "" {
 		pattern = "**"
 	}
+	if !glob.ValidPattern(pattern) {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("invalid pattern %s", pattern),
+		)
+		return
+	}
 
 	files := make([]model.FileInfo, 0, 16)
-	err = filepath.Walk(path, func(filePath string, info os.FileInfo, err error) error {
+	err = filepath.WalkDir(path, func(filePath string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("error accessing path %s: %w", filePath, err)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if isAnyStagingName(entry.Name()) {
+			return nil
+		}
+
+		match, err := glob.PathMatch(pattern, entry.Name())
+		if err != nil {
+			return fmt.Errorf("invalid pattern %s: %w", pattern, err)
+		}
+		if !match {
+			return nil
+		}
+
+		// Unmatched entries need no metadata; matched entries may have disappeared.
+		info, err := os.Lstat(filePath)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
@@ -377,19 +422,11 @@ func (c *FilesystemController) SearchFiles() {
 		if info.IsDir() {
 			return nil
 		}
-
-		match, err := glob.PathMatch(pattern, info.Name())
+		fileInfo, err := buildFileInfo(filePath, info)
 		if err != nil {
-			return fmt.Errorf("invalid pattern %s: %w", pattern, err)
+			return err
 		}
-
-		if match {
-			fileInfo, err := buildFileInfo(filePath, info)
-			if err != nil {
-				return err
-			}
-			files = append(files, fileInfo)
-		}
+		files = append(files, fileInfo)
 
 		return nil
 	})
@@ -403,14 +440,10 @@ func (c *FilesystemController) SearchFiles() {
 		return
 	}
 
-	rec.MarkSuccess()
 	c.RespondSuccess(files)
 }
 
 func (c *FilesystemController) ReplaceContent() {
-	rec := beginFilesystemMetric("replace")
-	defer rec.Finish(c.basicController)
-
 	verbose := c.ctx.Query("verbose") == "true"
 
 	var request map[string]model.ReplaceFileContentItem
@@ -420,6 +453,11 @@ func (c *FilesystemController) ReplaceContent() {
 			model.ErrorCodeInvalidRequest,
 			fmt.Sprintf("error parsing request, MAYBE invalid body format. %v", err),
 		)
+		return
+	}
+
+	if err := validateReplaceItems(request); err != nil {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 		return
 	}
 
@@ -435,35 +473,38 @@ func (c *FilesystemController) ReplaceContent() {
 			c.handleFileError(err)
 			return
 		}
-
-		if _, err = os.Stat(file); err != nil {
+		if err := rejectStagingPath(file); err != nil {
 			c.handleFileError(err)
 			return
 		}
 
-		content, err := os.ReadFile(file)
+		handle, _, err := openRegularFileNonBlocking(file, os.O_RDWR, 0)
 		if err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("path is not a regular file: %s", file))
+				return
+			}
 			c.handleFileError(err)
 			return
 		}
 
-		fileInfo, err := os.Stat(file)
+		content, err := io.ReadAll(handle)
 		if err != nil {
+			_ = handle.Close()
 			c.handleFileError(err)
-			return
-		}
-		mode := fileInfo.Mode()
-
-		if item.Old == "" {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
 			return
 		}
 
 		contentStr := string(content)
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
 
-		err = os.WriteFile(file, []byte(newContent), mode)
-		if err != nil {
+		if err := overwriteOpenFile(handle, []byte(newContent)); err != nil {
+			_ = handle.Close()
+			c.handleFileError(err)
+			return
+		}
+		if err := handle.Close(); err != nil {
 			c.handleFileError(err)
 			return
 		}
@@ -475,7 +516,6 @@ func (c *FilesystemController) ReplaceContent() {
 		}
 	}
 
-	rec.MarkSuccess()
 	if verbose {
 		c.RespondSuccess(results)
 	} else {

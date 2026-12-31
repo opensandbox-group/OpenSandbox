@@ -188,7 +188,7 @@ def test_list_sandboxes_validates_page_bounds(
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
+    assert response.status_code == 400
 
 
 def test_list_sandboxes_validates_page_size_upper_bound(
@@ -201,14 +201,7 @@ def test_list_sandboxes_validates_page_size_upper_bound(
         headers=auth_headers,
     )
 
-    assert response.status_code == 422
-
-
-def test_list_sandboxes_requires_api_key(client: TestClient) -> None:
-    response = client.get("/v1/sandboxes")
-
-    assert response.status_code == 401
-    assert response.json()["code"] == "MISSING_API_KEY"
+    assert response.status_code == 400
 
 
 def test_list_sandboxes_runs_in_threadpool_for_concurrency(

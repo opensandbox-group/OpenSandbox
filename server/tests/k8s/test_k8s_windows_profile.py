@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for K8s windows_profile module."""
-
 import shutil
 import subprocess
 
@@ -28,8 +26,6 @@ from opensandbox_server.services.k8s.windows_profile import (
 
 
 class TestMemoryWithQemuOverhead:
-    """Tests for _memory_with_qemu_overhead helper."""
-
     @pytest.mark.parametrize(
         ("input_value", "expected"),
         [
@@ -75,10 +71,22 @@ class TestMemoryWithQemuOverhead:
     def test_whitespace_tolerance(self):
         assert _memory_with_qemu_overhead(" 8 G ") == "10Gi"
 
+    @pytest.mark.parametrize(
+        ("input_value", "expected"),
+        [
+            ("4.5Gi", "7Gi"),      # guest RAM_SIZE=5G (rounded up), + 2 = 7
+            ("6.1G", "9Gi"),
+            ("4608.5Mi", "7Gi"),   # ceil(4608.5/1024) = 5, + 2 = 7
+            ("0.5Ti", "514Gi"),    # 512 + 2
+        ],
+    )
+    def test_decimal_amounts(self, input_value, expected):
+        # windows_common accepts decimal quantities and sizes the guest with the
+        # rounded-up value, so the pod limit must add the overhead on top of it.
+        assert _memory_with_qemu_overhead(input_value) == expected
+
 
 class TestBuildWindowsProfileEnv:
-    """Tests for build_windows_profile_env."""
-
     def test_does_not_inject_kvm_n_by_default(self):
         result = build_windows_profile_env(
             env={"VERSION": "11"},
@@ -109,8 +117,6 @@ class TestBuildWindowsProfileEnv:
 
 
 class TestApplyWindowsProfileOverrides:
-    """Tests for apply_windows_profile_overrides entrypoint and resource handling."""
-
     def _make_pod_spec(self):
         return {
             "initContainers": [

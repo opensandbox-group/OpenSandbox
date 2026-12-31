@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM --platform=$BUILDPLATFORM golang:1.25.9-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.11-bookworm AS builder
 
 WORKDIR /workspace
 ARG VERSION=dev
@@ -20,6 +20,10 @@ ARG GIT_COMMIT=unknown
 ARG BUILD_TIME=unknown
 ARG GOFLAGS=
 ARG LDFLAGS=
+# Optional module proxy for restricted build networks; empty keeps Go's
+# environment (proxy.golang.org) untouched.
+ARG GOPROXY=
+ENV GOPROXY=${GOPROXY}
 
 COPY components/internal/go.mod components/internal/go.sum ./components/internal/
 COPY components/nodeagent/go.mod components/nodeagent/go.sum ./components/nodeagent/
@@ -45,7 +49,23 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build ${GOFLAGS} -tri
     -o /out/nodeagent-oss-cleanup ./cmd/oss-cleanup
 
 FROM debian:bookworm-slim
-COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+
+ARG APT_MIRROR=
+
+# debian-slim ships no CA bundle; the static Go binary needs it.
+RUN if [ -n "${APT_MIRROR}" ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
+            /etc/apt/sources.list.d/debian.sources; \
+    fi \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        procps \
+        iproute2 \
+        strace \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=builder /out/nodeagent /usr/local/bin/nodeagent
 COPY --from=builder /out/nodeagent-oss-cleanup /usr/local/bin/nodeagent-oss-cleanup
 ENTRYPOINT ["/usr/local/bin/nodeagent"]

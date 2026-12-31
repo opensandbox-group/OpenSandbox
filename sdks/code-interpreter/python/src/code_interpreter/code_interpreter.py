@@ -26,6 +26,7 @@ import contextlib
 import logging
 import time
 from datetime import timedelta
+from typing import Any
 
 from opensandbox.exceptions import (
     InvalidArgumentException,
@@ -33,7 +34,12 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
+from opensandbox.internal.readiness import (
+    is_readiness_auth_error,
+    validate_polling_interval,
+)
 from opensandbox.sandbox import Sandbox
+from opensandbox.services import Commands, Filesystem, Metrics
 
 from code_interpreter.adapters.factory import AdapterFactory
 from code_interpreter.services.code import Codes
@@ -42,6 +48,13 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_READY_TIMEOUT = timedelta(seconds=30)
 DEFAULT_HEALTH_CHECK_POLLING_INTERVAL = timedelta(milliseconds=200)
+_cancelled_probes: set[asyncio.Future[Any]] = set()
+
+
+def _observe_cancelled_probe(task: asyncio.Future[Any]) -> None:
+    _cancelled_probes.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 # Strict health check script: verifies the code interpreter runtime (Jupyter
 # kernel gateway) is actually serving inside the sandbox. execd starts serving
@@ -58,18 +71,7 @@ RUNTIME_PROCESS_CHECK_COMMAND = (
 
 class CodeInterpreter:
     """
-    Code Interpreter SDK providing secure, isolated code execution capabilities.
-
-    This class extends the basic Sandbox functionality with specialized code execution features,
-    including multi-language support, session management, and variable persistence.
-
-    Key Features:
-
-    - Multi-language Code Execution: Python, JavaScript, TypeScript, Go, Bash
-    - Session Management: Persistent execution contexts with variable state
-    - Sandbox Integration: Full access to underlying sandbox file system and command execution
-    - Streaming Execution: Real-time code execution with output streaming
-    - Variable Inspection: Access to execution variables and state
+    Multi-language code execution with persistent contexts on an existing sandbox.
 
     Usage Example:
 
@@ -114,60 +116,25 @@ class CodeInterpreter:
     """
 
     def __init__(self, sandbox: Sandbox, code_service: Codes) -> None:
-        """
-        Initialize CodeInterpreter with sandbox and code service.
-
-        Note: This constructor is for internal use. Use CodeInterpreter.create() instead.
-
-        Args:
-            sandbox: Underlying sandbox instance
-            code_service: Code execution implementation
-        """
+        """Internal constructor; use CodeInterpreter.create()."""
         self._sandbox = sandbox
         self._code_service = code_service
 
     @property
     def sandbox(self) -> Sandbox:
-        """
-        Provides access to the underlying sandbox instance.
-
-        Returns:
-            The underlying sandbox instance
-        """
         return self._sandbox
 
     @property
     def id(self) -> str:
-        """
-        Gets the unique identifier of this code interpreter (same as underlying sandbox ID).
-
-        Returns:
-            ID of the code interpreter/sandbox
-        """
+        """The underlying sandbox ID."""
         return self._sandbox.id
 
     @property
-    def files(self):
-        """
-        Provides access to file system operations within the sandbox.
-
-        Allows writing, reading, listing, and deleting files and directories.
-
-        Returns:
-            Service for filesystem manipulation
-        """
+    def files(self) -> Filesystem:
         return self._sandbox.files
 
     @property
-    def commands(self):
-        """
-        Provides access to command execution operations.
-
-        Allows running shell commands, capturing output, and managing processes.
-
-        Returns:
-            Service for command execution
-        """
+    def commands(self) -> Commands:
         return self._sandbox.commands
 
     async def aclose(self) -> None:
@@ -189,40 +156,27 @@ class CodeInterpreter:
         await self.aclose()
 
     @property
-    def metrics(self):
-        """
-        Provides access to sandbox metrics and monitoring.
-
-        Allows retrieving resource usage statistics (CPU, memory) and other performance metrics.
-
-        Returns:
-            Service for metrics retrieval
-        """
+    def metrics(self) -> Metrics:
         return self._sandbox.metrics
 
     @property
     def codes(self) -> Codes:
-        """
-        Provides access to code execution operations.
-
-        This service enables:
-        - Multi-language code execution (Python, JavaScript, Bash, etc.)
-        - Execution context management with persistent variables
-        - Real-time output streaming and interruption capabilities
-
-        Returns:
-            Service for advanced code execution with session support
-        """
         return self._code_service
 
     async def ping(self) -> bool:
         """
-        Check if the code execution service (execd) is responsive.
+        Probe execd, not the Jupyter runtime.
 
         Returns:
-            True if the code execution service is responsive, False otherwise
+            True if the code execution service is responsive, False otherwise.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         return await self._code_service.ping()
+
+    async def _probe_health(self) -> bool:
+        return await self.ping() and await self._is_runtime_process_alive()
 
     async def is_healthy(self) -> bool:
         """
@@ -241,7 +195,7 @@ class CodeInterpreter:
             True if healthy, False otherwise
         """
         try:
-            return await self.ping() and await self._is_runtime_process_alive()
+            return await self._probe_health()
         except Exception:
             return False
 
@@ -249,16 +203,18 @@ class CodeInterpreter:
         """
         Check if the code interpreter runtime (Jupyter) is serving.
 
-        Probes the runtime listen port through the sandbox command service and
-        treats a failed command (non-zero exit surfaced as an execution error)
-        as an unhealthy runtime.
+        Probes the runtime listen port through the sandbox command service.
+        Only a confirmed exit code 0 counts as serving: a stream that ends
+        without an error or completion event does not prove the port is open.
         """
         try:
             execution = await self._sandbox.commands.run(
                 RUNTIME_PROCESS_CHECK_COMMAND
             )
-            return execution.error is None
-        except Exception:
+            return execution.error is None and execution.exit_code == 0
+        except Exception as error:
+            if is_readiness_auth_error(error):
+                raise
             return False
 
     async def check_ready(
@@ -270,6 +226,7 @@ class CodeInterpreter:
         Wait for the code interpreter to pass the strict health check with polling.
 
         Raises:
+            SandboxApiException: If the built-in execd ping or runtime check receives HTTP 401 or 403.
             SandboxReadyTimeoutException: if the health check doesn't pass within timeout
         """
         logger.info(
@@ -282,7 +239,31 @@ class CodeInterpreter:
 
         while time.monotonic() < deadline:
             attempt += 1
-            if await self.is_healthy():
+            # Bound each probe by the remaining budget: ping and the runtime
+            # check carry their own request timeouts, which would otherwise
+            # let one stalled probe run well past ready_timeout. Like
+            # ReadinessBudget.run, cancel an unfinished probe (late, or the
+            # caller was cancelled) without waiting for it, so one that
+            # suppresses the cancellation cannot hold the caller.
+            probe = asyncio.ensure_future(self._probe_health())
+            try:
+                done, _ = await asyncio.wait(
+                    {probe}, timeout=max(deadline - time.monotonic(), 0)
+                )
+            finally:
+                if not probe.done():
+                    probe.cancel()
+                    _cancelled_probes.add(probe)
+                    probe.add_done_callback(_observe_cancelled_probe)
+            if not done:
+                break
+            try:
+                healthy = probe.result()
+            except Exception as error:
+                if is_readiness_auth_error(error):
+                    raise
+                healthy = False
+            if healthy:
                 logger.info(
                     f"Code interpreter {self.id} passed health check "
                     f"after {attempt} attempts"
@@ -313,20 +294,12 @@ class CodeInterpreter:
         """
         Creates a CodeInterpreter from an existing Sandbox instance.
 
-        This factory method handles the creation and initialization of CodeInterpreter
-        services, including the code execution service and language configuration.
-
         By default a strict health check runs before the interpreter is returned:
         the code execution service (execd) must answer ``GET /ping`` AND the
         code interpreter runtime (Jupyter kernel gateway) must be serving,
         both within ``ready_timeout``. execd starts serving before the runtime
         launches, so the daemon ping alone is not enough. Set
         ``skip_health_check=True`` to opt out.
-
-        CodeInterpreter must be created by wrapping an existing Sandbox instance with
-        code execution capabilities. This design ensures clear separation of concerns:
-        - Sandbox handles infrastructure (containers, resources, networking)
-        - CodeInterpreter adds code execution capabilities on top
 
         Args:
             sandbox: Existing sandbox instance to wrap with code execution capabilities
@@ -340,6 +313,7 @@ class CodeInterpreter:
 
         Raises:
             InvalidArgumentException: If sandbox is not provided
+            SandboxApiException: If the built-in readiness check receives HTTP 401 or 403.
             SandboxException: If creation fails
             SandboxReadyTimeoutException: If the code execution service health check
                 times out and ``skip_health_check`` is False
@@ -347,6 +321,8 @@ class CodeInterpreter:
         """
         if sandbox is None:
             raise InvalidArgumentException("Sandbox instance must be provided")
+        if not skip_health_check:
+            validate_polling_interval(health_check_polling_interval)
 
         logger.info(f"Creating code interpreter from sandbox: {sandbox.id}")
 
@@ -367,8 +343,8 @@ class CodeInterpreter:
                     await interpreter.check_ready(
                         ready_timeout, health_check_polling_interval
                     )
-            except Exception:
-                # Don't leak the service's clients on a failed creation.
+            except BaseException:
+                # Cancellation is a BaseException and must also release clients.
                 with contextlib.suppress(Exception):
                     await interpreter.aclose()
                 raise

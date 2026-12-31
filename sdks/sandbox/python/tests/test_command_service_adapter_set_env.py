@@ -13,14 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Tests for CommandsAdapter.set_env (runtime env variable injection)."""
-
 from __future__ import annotations
 
 import json
 import os
 import subprocess
 import tempfile
+from pathlib import Path
 
 import httpx
 import pytest
@@ -46,6 +45,11 @@ _GOLDEN_SIMPLE_COMMAND = (
     "'EXECD_ENVS is not set; cannot persist environment variable MY_TOKEN' "
     ">&2; exit 1; fi\n"
     'mkdir -p "$(dirname "$EXECD_ENVS")"\n'
+    'if [ -s "$EXECD_ENVS" ]; then\n'
+    '  if ! last=$(tail -c 1 2>/dev/null < "$EXECD_ENVS") || [ -n "$last" ]; then\n'
+    "    printf '\\n' >> \"$EXECD_ENVS\" || exit 1\n"
+    "  fi\n"
+    "fi\n"
     "printf '%s\\n' 'MY_TOKEN='\\''value'\\''' >> \"$EXECD_ENVS\""
 )
 
@@ -119,6 +123,42 @@ async def test_set_env_snippet_appends_well_formed_line(
         )
         with open(env_file, encoding="utf-8") as fh:
             assert fh.read() == expected_line + "\n"
+
+
+@pytest.mark.parametrize(
+    "existing,separator",
+    [
+        (b"", b""),
+        (b"BASE=left\n", b""),
+        (b"BASE=left\r\n", b""),
+        (b"BASE=left", b"\n"),
+        (b"BASE='left'", b"\n"),
+        (b"# defaults", b"\n"),
+    ],
+)
+def test_set_env_preserves_existing_lines(
+    tmp_path: Path, existing: bytes, separator: bytes
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(existing)
+    subprocess.run(
+        ["/bin/sh", "-c", build_set_env_command("TASK_MODE", "build")],
+        check=True,
+        env={"PATH": os.environ.get("PATH", ""), "EXECD_ENVS": str(env_file)},
+    )
+    assert env_file.read_bytes() == existing + separator + b"TASK_MODE='build'\n"
+
+
+def test_set_env_preserves_existing_line_without_tail(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(b"BASE=left")
+    command = "tail() { return 127; }\n" + build_set_env_command("TASK_MODE", "build")
+    subprocess.run(
+        ["/bin/sh", "-c", command],
+        check=True,
+        env={"PATH": os.environ.get("PATH", ""), "EXECD_ENVS": str(env_file)},
+    )
+    assert env_file.read_bytes() == b"BASE=left\nTASK_MODE='build'\n"
 
 
 @pytest.mark.asyncio

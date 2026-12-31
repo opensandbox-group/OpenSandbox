@@ -104,7 +104,9 @@ install-golint:
 
 .PHONY: golint
 golint: fmt install-golint
-	"$(GOLANGCI_LINT)" run -v ./...
+	# execd targets Linux; lint with GOOS=linux so platform-tagged files
+	# (e.g. *_linux.go consumers) resolve the same way as CI.
+	GOOS=linux "$(GOLANGCI_LINT)" run -v ./...
 
 ##@ Native helpers
 
@@ -220,6 +222,10 @@ generate-ebpf:
 		-go-package ebpf -output-dir pkg/ebpf \
 		audit pkg/ebpf/prog/audit.bpf.c
 	@echo "regenerated pkg/ebpf/audit_bpf_$(ARCH).{go,o}"
+
+.PHONY: cgroup-qos-smoke
+cgroup-qos-smoke: ## Run Docker cgroup v2 QoS integration smoke test
+	bash tests/cgroup_qos_smoke.sh
 
 .PHONY: multi-build
 multi-build: vet ## Cross-compile execd only; use Docker for complete Linux runtimes.

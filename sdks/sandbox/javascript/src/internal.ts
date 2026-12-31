@@ -15,20 +15,30 @@
 /**
  * INTERNAL / ADVANCED ENTRYPOINT
  *
- * This subpath exposes low-level OpenAPI clients and adapters for advanced integrations.
+ * This subpath exposes low-level OpenAPI clients and adapters for advanced integrations
+ * and companion packages in this monorepo (`@alibaba-group/opensandbox-code-interpreter`).
  * It is intentionally NOT exported from the root entrypoint (`@alibaba-group/opensandbox`),
  * because generated OpenAPI types are not considered stable public API.
+ * Companion packages depend on `@alibaba-group/opensandbox` with a tilde range (`workspace:~`)
+ * and MUST be version-bumped and published in lockstep whenever `./internal` exports change.
  *
  * Import path:
  * - `@alibaba-group/opensandbox/internal`
  */
 
 export { createLifecycleClient } from "./openapi/lifecycleClient.js";
+export { createDiagnosticClient } from "./openapi/diagnosticClient.js";
 export type { LifecycleClient } from "./openapi/lifecycleClient.js";
 export { createExecdClient } from "./openapi/execdClient.js";
 export type { ExecdClient } from "./openapi/execdClient.js";
 export { createEgressClient } from "./openapi/egressClient.js";
 export type { EgressClient } from "./openapi/egressClient.js";
+
+// Data-plane header policy, shared with companion SDKs such as the code interpreter.
+export { createDataPlaneHeaders } from "./factory/defaultAdapterFactory.js";
+// Exit-code inference for foreground runs, shared so the code interpreter
+// reports the same exitCode as commands.run().
+export { inferExecutionExitCode } from "./models/execution.js";
 
 // OpenAPI schema types (NOT stable public API; internal-only).
 export type { paths as LifecyclePaths } from "./api/lifecycle.js";
@@ -44,7 +54,24 @@ export { MetricsAdapter } from "./adapters/metricsAdapter.js";
 export { FilesystemAdapter } from "./adapters/filesystemAdapter.js";
 export { CommandsAdapter } from "./adapters/commandsAdapter.js";
 export { IsolatedSessionsAdapter } from "./adapters/isolatedSessionsAdapter.js";
+export { IsolatedFilesystemAdapter } from "./adapters/isolatedFilesystemAdapter.js";
 export { EndpointCache } from "./core/endpointCache.js";
+export { cloneConnectionConfig } from "./config/connection.js";
+export { throwOnOpenApiFetchError } from "./adapters/openapiError.js";
+export { parseJsonEventStream } from "./adapters/sse.js";
+
+// Cross-origin redirect protection helpers (advanced/testing).
+export {
+  createRedirectSafeFetch,
+  hasProtectedHeaders,
+  stripProtectedHeaders,
+  stripCredentialHeaders,
+  isSameOrigin,
+  PROTECTED_HEADER_PREFIXES,
+  PROTECTED_HEADER_NAMES,
+  CROSS_ORIGIN_CREDENTIAL_HEADERS,
+} from "./config/redirectFetch.js";
+export type { RedirectSafeFetchOptions } from "./config/redirectFetch.js";
 
 // Client-IP detection helpers (advanced/testing).
 export {
@@ -70,3 +97,4 @@ export {
   RETRY_AFTER_CAP_MS,
 } from "./config/wakeRetry.js";
 export { validateIdlePolicy } from "./internal/idlePolicy.js";
+export { validateRenewalPolicy } from "./internal/renewalPolicy.js";

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Any, Dict, List, Optional
+from decimal import Decimal
+from typing import Any, Dict, List, Mapping, Optional
 
 from opensandbox_server.api.schema import PlatformSpec
 from opensandbox_server.services.k8s.egress_helper import prep_execd_init_for_egress
@@ -33,7 +34,8 @@ WINDOWS_TUN_VOLUME_NAME = "opensandbox-win-tun"
 WINDOWS_STORAGE_VOLUME_NAME = "opensandbox-win-storage"
 WINDOWS_PROFILE_DEFAULT_USER_PORTS = ["44772", "8080", "3389/tcp", "3389/udp", "8006/tcp"]
 WINDOWS_QEMU_MEMORY_OVERHEAD_GI = 2
-_SIZE_PATTERN = re.compile(r"^\s*(\d+)\s*([a-zA-Z]*)\s*$")
+# Same amount grammar as windows_common (decimal amounts such as ``4.5Gi``).
+_SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)\s*([a-zA-Z]*)\s*$")
 
 
 def is_windows_profile(platform: Optional[PlatformSpec]) -> bool:
@@ -45,10 +47,10 @@ def validate_windows_profile_resource_limits(resource_limits: dict[str, str]) ->
 
 
 def build_windows_profile_env(
-    env: dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: dict[str, str],
 ) -> list[dict[str, str]]:
-    env_items = [f"{key}={value}" for key, value in env.items()]
+    env_items = [f"{key}={value}" for key, value in env.items() if value is not None]
     env_items = inject_windows_resource_limits_env(env_items, resource_limits or {})
     env_items = inject_windows_user_ports(env_items, WINDOWS_PROFILE_DEFAULT_USER_PORTS)
 
@@ -64,7 +66,7 @@ def build_windows_profile_env(
 def apply_windows_profile_overrides(
     pod_spec: Dict[str, Any],
     entrypoint: List[str],
-    env: Dict[str, str],
+    env: Mapping[str, Optional[str]],
     resource_limits: Dict[str, str],
     disable_ipv6_for_egress: bool = False,
     resource_requests: Optional[Dict[str, str]] = None,
@@ -244,14 +246,16 @@ def _memory_with_qemu_overhead(memory_value: str) -> str:
     match = _SIZE_PATTERN.match(memory_value)
     if not match:
         return memory_value
-    amount = int(match.group(1))
+    amount = Decimal(match.group(1))
     unit = (match.group(2) or "").lower()
+    # Round up like the guest RAM_SIZE env (windows_common) so the pod limit
+    # always covers the guest memory plus the QEMU overhead.
     if unit in {"g", "gi", "gb"}:
-        total_gi = amount + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
+        total_gi = math.ceil(amount) + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
     elif unit in {"m", "mi", "mb"}:
         total_gi = math.ceil(amount / 1024) + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
     elif unit in {"t", "ti", "tb"}:
-        total_gi = amount * 1024 + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
+        total_gi = math.ceil(amount * 1024) + WINDOWS_QEMU_MEMORY_OVERHEAD_GI
     else:
         return memory_value
     return f"{total_gi}Gi"

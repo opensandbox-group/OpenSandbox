@@ -25,6 +25,7 @@ import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.api.execd.CodeInterpretingApi
 import com.alibaba.opensandbox.sandbox.api.execd.HealthApi
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.ExecutionEventDispatcher
@@ -46,18 +47,17 @@ class CodesAdapter(
 ) : Codes {
     companion object {
         private const val RUN_CODE_PATH = "/code"
+        private val jsonParser =
+            Json {
+                ignoreUnknownKeys = true
+                isLenient = true
+                encodeDefaults = true
+                coerceInputValues = true
+            }
     }
 
-    private val jsonParser =
-        Json {
-            ignoreUnknownKeys = true
-            isLenient = true
-            encodeDefaults = true
-            coerceInputValues = true
-        }
-
     private val logger = LoggerFactory.getLogger(CodesAdapter::class.java)
-    private val baseUrl = "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val baseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
     private val apiClient =
         httpClientProvider.httpClient.newBuilder()
             .addInterceptor { chain ->
@@ -146,17 +146,13 @@ class CodesAdapter(
 
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, request.handlers)
-                    reader.lineSequence()
-                        .forEach { line ->
+                    ExecdEventSupport.eventPayloads(reader)
+                        .forEach { payload ->
                             val eventNode =
-                                ExecdEventSupport.decodeEventLine(line) { failingLine, error ->
-                                    logger.error("Failed to parse SSE line: {}", failingLine, error)
+                                ExecdEventSupport.decodeEvent(payload) { failingPayload, error ->
+                                    logger.error("Failed to parse SSE event: {}", failingPayload, error)
                                 } ?: return@forEach
-                            try {
-                                dispatcher.dispatch(eventNode)
-                            } catch (e: Exception) {
-                                logger.error("Failed to dispatch SSE event: {}", eventNode, e)
-                            }
+                            dispatcher.dispatch(eventNode)
                         }
                 }
             }
@@ -183,7 +179,12 @@ class CodesAdapter(
         return try {
             healthApi.ping()
             true
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw e
         } catch (e: Exception) {
+            val error = e.toSandboxException()
+            if (error is SandboxApiException && (error.statusCode == 401 || error.statusCode == 403)) throw error
             logger.debug("Code interpreter ping failed: {}", e.message)
             false
         }

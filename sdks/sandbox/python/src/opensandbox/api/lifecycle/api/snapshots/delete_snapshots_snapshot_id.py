@@ -45,27 +45,42 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
         return response_204
 
     if response.status_code == 401:
-        response_401 = ErrorResponse.from_dict(response.json())
+        try:
+            response_401 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_401
 
     if response.status_code == 403:
-        response_403 = ErrorResponse.from_dict(response.json())
+        try:
+            response_403 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_403
 
     if response.status_code == 404:
-        response_404 = ErrorResponse.from_dict(response.json())
+        try:
+            response_404 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_404
 
     if response.status_code == 409:
-        response_409 = ErrorResponse.from_dict(response.json())
+        try:
+            response_409 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_409
 
     if response.status_code == 500:
-        response_500 = ErrorResponse.from_dict(response.json())
+        try:
+            response_500 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_500
 
@@ -92,12 +107,16 @@ def sync_detailed(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):
@@ -129,12 +148,16 @@ def sync(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):
@@ -161,12 +184,16 @@ async def asyncio_detailed(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):
@@ -196,12 +223,16 @@ async def asyncio(
     """Delete a snapshot
 
      Delete a persistent sandbox snapshot by id. Snapshots that are still
-    being created cannot be deleted.
+    being created, still publishing remote artifacts in the background, or
+    still referenced by active sandboxes or child snapshots cannot be
+    deleted (`409 Conflict`).
 
-    For Kubernetes-backed snapshots, deletion removes OpenSandbox metadata
-    and Kubernetes coordination resources, but does not guarantee removal
-    of pushed OCI images from the configured registry. Use registry
-    retention or garbage collection policies for image lifecycle cleanup.
+    For Fast Sandbox OCI snapshots, deletion synchronously removes the
+    published OCI manifest pair once no active consumers remain. For
+    pod-based Kubernetes snapshots and native artifact stores, deletion
+    removes OpenSandbox metadata and Kubernetes coordination resources
+    while external registry or object-store retention policies govern
+    underlying layer cleanup.
 
     Args:
         snapshot_id (str):

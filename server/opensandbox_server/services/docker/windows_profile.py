@@ -25,6 +25,7 @@ import logging
 import os
 import tarfile
 import time
+from contextlib import AbstractContextManager
 from threading import Lock
 from typing import Callable, Optional, TYPE_CHECKING
 from uuid import uuid4
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
 WINDOWS_REQUIRED_DEVICES = ("/dev/kvm", "/dev/net/tun")
 WINDOWS_REQUIRED_CAP_ADD = ("NET_ADMIN", "NET_RAW")
 WINDOWS_OEM_VOLUME_PREFIX = "opensandbox-win-oem"
+WINDOWS_OEM_MOUNT_PATH = "/oem"
 
 
 def resolve_docker_platform(platform: Optional["PlatformSpec"]) -> Optional[str]:
@@ -94,7 +96,7 @@ def apply_windows_runtime_host_config_defaults(
     """Apply runtime defaults required by Windows profile."""
     updated = dict(host_config_kwargs)
 
-    default_binds = [f"{WINDOWS_OEM_VOLUME_PREFIX}-{sandbox_id}:/oem:rw"]
+    default_binds = [f"{WINDOWS_OEM_VOLUME_PREFIX}-{sandbox_id}:{WINDOWS_OEM_MOUNT_PATH}:rw"]
     existing_binds = list(updated.get("binds") or [])
     updated["binds"] = existing_binds + default_binds
 
@@ -122,8 +124,9 @@ def fetch_execd_install_bat(
     execd_image: str,
     cache: dict[str, bytes],
     cache_lock: Lock,
-    docker_operation: Callable[[str, Optional[str]], object],
+    docker_operation: Callable[[str, Optional[str]], AbstractContextManager[object]],
     logger: logging.Logger,
+    ensure_image: Optional[Callable[[], None]] = None,
 ) -> bytes:
     """Fetch install.bat from execd image and memoize in caller-provided cache."""
     cached = cache.get("install_bat")
@@ -137,6 +140,8 @@ def fetch_execd_install_bat(
 
         container = None
         try:
+            if ensure_image is not None:
+                ensure_image()
             with docker_operation("execd install.bat cache create container", "execd-cache"):
                 container = docker_client.containers.create(
                     image=execd_image,
@@ -201,8 +206,9 @@ def fetch_execd_windows_binary(
     execd_image: str,
     cache: dict[str, bytes],
     cache_lock: Lock,
-    docker_operation: Callable[[str, Optional[str]], object],
+    docker_operation: Callable[[str, Optional[str]], AbstractContextManager[object]],
     logger: logging.Logger,
+    ensure_image: Optional[Callable[[], None]] = None,
 ) -> bytes:
     """Fetch execd.exe from execd image and memoize in caller-provided cache."""
     cached = cache.get("windows_execd_bin")
@@ -216,6 +222,8 @@ def fetch_execd_windows_binary(
 
         container = None
         try:
+            if ensure_image is not None:
+                ensure_image()
             with docker_operation("execd windows bin cache create container", "execd-cache"):
                 container = docker_client.containers.create(
                     image=execd_image,
@@ -283,10 +291,12 @@ def install_windows_oem_scripts(
     install_bat_bytes: bytes,
     execd_windows_bin_bytes: bytes,
     ensure_directory: Callable[[object, str, Optional[str]], None],
-    docker_operation: Callable[[str, Optional[str]], object],
+    docker_operation: Callable[[str, Optional[str]], AbstractContextManager[object]],
 ) -> None:
-    """Install OEM script for dockur/windows:
-    - C:\\OEM\\install.bat from execd image
+    """Install OEM scripts for dockur/windows from the execd image:
+
+    - C:\\OEM\\install.bat (execd bootstrap)
+    - C:\\OEM\\execd.exe (Windows execd binary)
     """
     ensure_directory(container, "/oem", sandbox_id)
 

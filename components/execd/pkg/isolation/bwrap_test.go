@@ -25,6 +25,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func buildArgv(opts WrapOptions, seccompFd string) ([]string, error) {
+	return buildArgvFull(opts, seccompFd, nil, nil)
+}
+
+func buildArgvWithLifecycle(
+	opts WrapOptions,
+	seccompFd string,
+	lifecycle *bwrapLifecycleArgv,
+) ([]string, error) {
+	return buildArgvFull(opts, seccompFd, lifecycle, nil)
+}
+
 func TestBuildArgv_NamespaceFlags(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -82,6 +94,51 @@ func TestBuildArgv_TmpSegment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBuildArgv_TmpDir(t *testing.T) {
+	t.Run("host_backed_bind_replaces_profile_segment", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Profile = ProfileStrict
+		opts.TmpDir = "/var/lib/execd/isolation/abc/tmp"
+		argv, err := buildArgv(opts, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		s := strings.Join(argv, " ")
+		if !strings.Contains(s, "--bind /var/lib/execd/isolation/abc/tmp /tmp") {
+			t.Errorf("missing host-backed /tmp bind:\n  %s", s)
+		}
+		if strings.Contains(s, "--tmpfs /tmp") {
+			t.Errorf("profile tmpfs segment must be replaced:\n  %s", s)
+		}
+	})
+
+	t.Run("overlay_on_tmp_skips_host_bind", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Profile = ProfileStrict
+		opts.TmpDir = "/var/lib/execd/isolation/abc/tmp"
+		opts.Overlays = append(opts.Overlays, OverlaySpec{Path: "/tmp", Mode: WorkspaceRW})
+		argv, err := buildArgv(opts, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		s := strings.Join(argv, " ")
+		if strings.Contains(s, "/var/lib/execd/isolation/abc/tmp") {
+			t.Errorf("host-backed /tmp bind must be skipped when an overlay covers /tmp:\n  %s", s)
+		}
+		if !strings.Contains(s, "--bind /tmp /tmp") {
+			t.Errorf("overlay segment missing:\n  %s", s)
+		}
+	})
+
+	t.Run("relative_tmp_dir_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.TmpDir = "relative/tmp"
+		if _, err := buildArgv(opts, ""); err == nil {
+			t.Error("expected error for relative tmp dir")
+		}
+	})
 }
 
 func TestBuildArgv_WorkspaceSegment(t *testing.T) {
@@ -164,11 +221,11 @@ func TestOverlaysCoverPath(t *testing.T) {
 		{Path: "/data", Mode: WorkspaceOverlay},
 	}
 
-	assert.True(t, overlaysCoverPath(overlays, "/tmp"),
+	assert.True(t, OverlaysCoverPath(overlays, "/tmp"),
 		"a / overlay is an ancestor of /tmp and covers it")
-	assert.True(t, overlaysCoverPath(overlays, "/data/sub"),
+	assert.True(t, OverlaysCoverPath(overlays, "/data/sub"),
 		"an exact overlay path covers its own subtree")
-	assert.False(t, overlaysCoverPath(overlays[1:], "/tmp"),
+	assert.False(t, OverlaysCoverPath(overlays[1:], "/tmp"),
 		"a sibling overlay must not cover /tmp")
 }
 
@@ -902,4 +959,205 @@ func indexOf(items []string, s string) int {
 		}
 	}
 	return -1
+}
+
+func TestBuildArgv_TmpDirHiding(t *testing.T) {
+	t.Run("pairless_session_hides_derived_upper_root", func(t *testing.T) {
+		// Pair-less sessions host /tmp without overlay uppers; the derived
+		// root must still be hidden or ro-bind / leaks other sessions' dirs.
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/workspace", Mode: WorkspaceRW}}
+		opts.TmpDir = "/var/lib/execd/isolation/abc/tmp"
+		argv, err := buildArgv(opts, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		s := strings.Join(argv, " ")
+		if !strings.Contains(s, "--tmpfs /var/lib/execd/isolation") {
+			t.Errorf("missing upper-root hiding tmpfs for the /tmp backing dir:\n  %s", s)
+		}
+	})
+
+	t.Run("overlay_derived_and_tmp_derived_roots_dedupe", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{
+			Path:     "/workspace",
+			Mode:     WorkspaceOverlay,
+			UpperDir: "/var/lib/execd/isolation/abc/upper",
+		}}
+		opts.TmpDir = "/var/lib/execd/isolation/abc/tmp"
+		argv, err := buildArgv(opts, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got := strings.Count(strings.Join(argv, " "), "--tmpfs /var/lib/execd/isolation"); got != 1 {
+			t.Errorf("hiding tmpfs count = %d, want 1 (deduped)", got)
+		}
+	})
+
+	t.Run("shallow_tmp_dir_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.TmpDir = "/x/tmp"
+		_, err := buildArgv(opts, "")
+		if err == nil || !strings.Contains(err.Error(), "upper root") {
+			t.Fatalf("error = %v, want shallow upper-root rejection", err)
+		}
+	})
+}
+
+func TestBuildArgv_BindDestRootRejected(t *testing.T) {
+	opts := basicWrapOpts()
+	opts.Binds = []BindMount{{Source: "/data", Dest: "/"}}
+	_, err := buildArgv(opts, "")
+	if err == nil || !strings.Contains(err.Error(), "shadow the namespace root") {
+		t.Fatalf("error = %v, want namespace-root shadow rejection", err)
+	}
+}
+
+func TestBuildArgv_ExtraWritableStackValidation(t *testing.T) {
+	t.Run("root_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.ExtraWritable = []string{"/"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "shadow the namespace root")
+	})
+
+	t.Run("equal_ro_overlay_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/workspace", Mode: WorkspaceRO}}
+		opts.ExtraWritable = []string{"/workspace"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "overrides")
+	})
+
+	t.Run("ancestor_overlay_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/workspace/secrets", Mode: WorkspaceRO}}
+		opts.ExtraWritable = []string{"/workspace"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "shadows overlay")
+	})
+
+	t.Run("upper_root_conflict_rejected", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{
+			Path:     "/workspace",
+			Mode:     WorkspaceOverlay,
+			UpperDir: "/var/lib/execd/isolation/abc/upper",
+		}}
+		opts.ExtraWritable = []string{"/var/lib/execd/isolation/other"}
+		_, err := buildArgv(opts, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "upper-root tmpfs")
+	})
+
+	t.Run("rw_equal_and_root_child_allowed", func(t *testing.T) {
+		opts := basicWrapOpts()
+		opts.Overlays = []OverlaySpec{{Path: "/", Mode: WorkspaceOverlay}}
+		opts.ExtraWritable = []string{"/data"}
+		_, err := buildArgv(opts, "")
+		require.NoError(t, err)
+	})
+}
+
+func TestBuildArgv_AccountSynthesisOrderAndEnv(t *testing.T) {
+	u, g := uint32(100000), uint32(100001)
+	opts := basicWrapOpts()
+	opts.Overlays = []OverlaySpec{{Path: "/etc", Mode: WorkspaceOverlay}}
+	opts.ExtraWritable = []string{"/data"}
+	opts.Binds = []BindMount{{Source: "/workspace/file", Dest: "/mnt/file", ReadOnly: true}}
+	opts.EnvPassthrough = EnvSpec{Mode: EnvModeAllow, Keys: []string{"PATH"}}
+	opts.Uid = &u
+	opts.Gid = &g
+
+	argv, err := buildArgvFull(opts, "3", nil, &bwrapAccountArgv{
+		passwdFD: "4",
+		groupFD:  "5",
+		spec: accountSpec{
+			createRunHome:  true,
+			setIdentityEnv: true,
+			username:       "session_100000",
+			homeDir:        DefaultRuntimeHomeMount,
+		},
+	})
+	require.NoError(t, err)
+
+	overlayIdx := indexArgvSequence(argv, "--overlay-src", "/etc", "--tmp-overlay", "/etc")
+	extraIdx := indexArgvSequence(argv, "--bind", "/data", "/data")
+	passwdIdx := indexArgvSequence(argv, "--perms", "0444", "--ro-bind-data", "4", "/etc/passwd")
+	groupIdx := indexArgvSequence(argv, "--perms", "0444", "--ro-bind-data", "5", "/etc/group")
+	callerBindIdx := indexArgvSequence(argv, "--ro-bind", "/workspace/file", "/mnt/file")
+	runTmpfsIdx := indexArgvSequence(argv, "--tmpfs", "/run")
+	homeDirIdx := indexArgvSequence(argv, "--perms", "0777", "--dir", DefaultRuntimeHomeMount)
+	clearEnvIdx := indexOf(argv, "--clearenv")
+	homeEnvIdx := indexArgvSequence(argv, "--setenv", "HOME", DefaultRuntimeHomeMount)
+	userEnvIdx := indexArgvSequence(argv, "--setenv", "USER", "session_100000")
+	lognameEnvIdx := indexArgvSequence(argv, "--setenv", "LOGNAME", "session_100000")
+
+	require.GreaterOrEqual(t, overlayIdx, 0)
+	require.Greater(t, extraIdx, overlayIdx)
+	require.Greater(t, passwdIdx, extraIdx)
+	require.Greater(t, groupIdx, passwdIdx)
+	require.Greater(t, callerBindIdx, groupIdx)
+	require.Greater(t, runTmpfsIdx, callerBindIdx)
+	require.Greater(t, homeDirIdx, runTmpfsIdx)
+	require.Greater(t, clearEnvIdx, homeDirIdx)
+	require.Greater(t, homeEnvIdx, clearEnvIdx)
+	require.Greater(t, userEnvIdx, homeEnvIdx)
+	require.Greater(t, lognameEnvIdx, userEnvIdx)
+
+	t.Run("explicit_deny_key_is_not_reinjected", func(t *testing.T) {
+		denyOpts := basicWrapOpts()
+		denyOpts.EnvPassthrough = EnvSpec{Mode: EnvModeDeny, Keys: []string{"HOME"}}
+		denyArgv, err := buildArgvFull(denyOpts, "", nil, &bwrapAccountArgv{
+			spec: accountSpec{
+				setIdentityEnv: true,
+				username:       "session_100000",
+				homeDir:        DefaultRuntimeHomeMount,
+			},
+		})
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, indexArgvSequence(denyArgv, "--unsetenv", "HOME"), 0)
+		assert.Equal(t, -1, indexArgvSequence(denyArgv, "--setenv", "HOME", DefaultRuntimeHomeMount))
+		assert.GreaterOrEqual(t, indexArgvSequence(denyArgv, "--setenv", "USER", "session_100000"), 0)
+	})
+
+	t.Run("unmapped_bound_passwd_unsets_inherited_user_env", func(t *testing.T) {
+		unsetOpts := basicWrapOpts()
+		unsetArgv, err := buildArgvFull(unsetOpts, "", nil, &bwrapAccountArgv{
+			spec: accountSpec{
+				setIdentityEnv: true,
+				unsetUserEnv:   true,
+				homeDir:        DefaultRuntimeHomeMount,
+			},
+		})
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, indexArgvSequence(unsetArgv, "--setenv", "HOME", DefaultRuntimeHomeMount), 0)
+		assert.GreaterOrEqual(t, indexArgvSequence(unsetArgv, "--unsetenv", "USER", "--unsetenv", "LOGNAME"), 0)
+	})
+}
+
+func TestAppendAccountFiles_MemfdPayloads(t *testing.T) {
+	cmd := exec.Command("true")
+	defer closeExtraFilesFrom(cmd, 0)
+
+	passwdPayload := []byte("session_100000:x:100000:100000::/tmp/home:/bin/sh\n")
+	groupPayload := []byte("session_100000:x:100000:session_100000\n")
+	accountArgv, err := appendAccountFiles(cmd, accountSpec{
+		passwdData: passwdPayload,
+		groupData:  groupPayload,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, accountArgv)
+	assert.Equal(t, "3", accountArgv.passwdFD)
+	assert.Equal(t, "4", accountArgv.groupFD)
+	require.Len(t, cmd.ExtraFiles, 2)
+
+	got := make([]byte, len(passwdPayload))
+	n, err := cmd.ExtraFiles[0].Read(got)
+	require.NoError(t, err)
+	assert.Equal(t, passwdPayload, got[:n])
 }

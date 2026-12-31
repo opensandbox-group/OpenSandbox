@@ -15,6 +15,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
 
 function exportedDeclarationNames(declarations) {
   const names = new Set(
@@ -33,11 +35,46 @@ function exportedDeclarationNames(declarations) {
   return names;
 }
 
-test("public type declarations export credential substitution models", async () => {
+test("public type declarations export stable models", async () => {
   const declarations = await readFile(new URL("../dist/index.d.ts", import.meta.url), "utf8");
 
   assert.match(declarations, /\bCredentialSubstitution\b/);
   assert.match(declarations, /\bCredentialSubstitutionSurface\b/);
+});
+
+test("legacy filesystem adapters remain assignable to the public filesystem interface", () => {
+  const filename = fileURLToPath(new URL("./filesystem-compatibility.mts", import.meta.url));
+  const source = `
+    import type { ByteRange, ReadBytesResponse, ReadBytesStream, Sandbox, SandboxFiles } from "../dist/index.js";
+    type LegacyFiles = Omit<SandboxFiles, "readBytesDetailed" | "readBytesStreamDetailed">;
+    function configure(files: LegacyFiles): Sandbox["files"] { return files; }
+    async function download(files: SandboxFiles) {
+      if (files.readBytesDetailed && files.readBytesStreamDetailed) {
+        await files.readBytesDetailed("/data.bin");
+        const response: ReadBytesResponse<ReadBytesStream> = await files.readBytesStreamDetailed("/data.bin");
+        const range: ByteRange | undefined = response.contentRange;
+        await response.body.close();
+      }
+    }
+  `;
+  const options = {
+    strict: true,
+    noEmit: true,
+    skipLibCheck: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext,
+    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  };
+  const host = ts.createCompilerHost(options);
+  const getSourceFile = host.getSourceFile;
+  host.getSourceFile = (path, ...args) => path === filename
+    ? ts.createSourceFile(path, source, options.target, true)
+    : getSourceFile(path, ...args);
+  const program = ts.createProgram([filename], options, host);
+  const errors = ts.getPreEmitDiagnostics(program).map(
+    (diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"),
+  );
+  assert.deepEqual(errors, []);
 });
 
 test("public type declarations export lifecycle models", async () => {
@@ -48,6 +85,7 @@ test("public type declarations export lifecycle models", async () => {
   assert.equal(exportedNames.has("LifecycleHook"), true);
   assert.equal(exportedNames.has("PeriodicLifecycleHook"), true);
   assert.equal(exportedNames.has("SandboxLifecycle"), true);
+  assert.equal(exportedNames.has("SnapshotMode"), true);
 });
 
 test("public package exports client-side pool APIs", async () => {
@@ -72,4 +110,21 @@ test("public package exports client-side pool APIs", async () => {
   assert.equal(exportedNames.has("PoolStateStore"), true);
   assert.equal(exportedNames.has("PoolSnapshot"), true);
   assert.equal(exportedNames.has("PoolSandboxPreparer"), true);
+});
+
+test("public package and resolver-auth subpath export ES512 caller auth APIs", async () => {
+  const sdk = await import("../dist/index.js");
+  const subpath = await import("../dist/resolverAuth.js");
+  const declarations = await readFile(new URL("../dist/resolverAuth.d.ts", import.meta.url), "utf8");
+  const exportedNames = exportedDeclarationNames(declarations);
+
+  assert.equal(typeof sdk.CredentialVaultCallerAuth, "function");
+  assert.equal(typeof subpath.CredentialVaultCallerAuth, "function");
+  assert.equal(typeof subpath.JWKSClient, "function");
+  assert.equal(typeof subpath.verifyCredential, "function");
+  assert.equal(typeof subpath.canonicalResolverAudience, "function");
+  assert.equal(subpath.CREDENTIAL_HEADER, "OpenSandbox-Egress-Credential");
+  assert.equal(exportedNames.has("CredentialVaultCallerAuth"), true);
+  assert.equal(exportedNames.has("VerifyError"), true);
+  assert.equal(exportedNames.has("VerifierConfig"), true);
 });

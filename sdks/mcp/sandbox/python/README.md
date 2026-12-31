@@ -2,9 +2,9 @@
 
 ## 1. Overview
 
-OpenSandbox MCP Server exposes the OpenSandbox Python SDK as MCP tools for
-Claude Code, Cursor, and other MCP-capable clients. It provides focused
-sandbox lifecycle management, command execution, and text file operations.
+OpenSandbox MCP Server exposes the OpenSandbox Python SDK as MCP tools for Claude Code, Cursor, and other MCP-capable clients. It provides focused sandbox lifecycle management, command execution, and text file operations.
+
+<!-- mcp-name: io.github.opensandbox-group/opensandbox-mcp -->
 
 ## 2. Installation & Startup
 
@@ -53,10 +53,7 @@ opensandbox-mcp \
   --port 8000
 ```
 
-The HTTP transport defaults to `127.0.0.1:8000`. Set `--host 0.0.0.0` when
-the MCP server must be reached from another container, and use `--port` to
-select a different listening port. Keep the default loopback host unless the
-container network or an upstream gateway protects the exposed endpoint.
+The HTTP transport defaults to `127.0.0.1:8000`. Set `--host 0.0.0.0` when the MCP server must be reached from another container, and use `--port` to select a different listening port. Keep the default loopback host unless the container network or an upstream gateway protects the exposed endpoint.
 
 ## 3. Integrations
 
@@ -107,17 +104,20 @@ claude mcp add opensandbox-sandbox --transport http http://localhost:8000/mcp
 
 Notes:
 
-- All tools operate on a `sandbox_id` returned by `sandbox_create` or `sandbox_connect`.
-- `file_read`/`file_write` are text-only; use `encoding` and `range_header` for large files.
+- All tools operate on a `sandbox_id` returned by `sandbox_create`, `sandbox_connect`, or `sandbox_resume`.
+- `file_read` and `file_write` accept text encodings such as `utf-8` and `latin-1`. Both reject unknown or non-text codecs such as `hex` before connecting.
+- Use `range_header` on `file_read` to read part of a large file.
 
 ### Sandbox
 
-- `sandbox_create`: create a new sandbox and register it locally
+- `sandbox_create`: create and register a sandbox from exactly one of `image`, `template_id`, or `snapshot_id`
 - `sandbox_connect`: attach to an existing sandbox and register it locally
+- `sandbox_pause`: pause a running sandbox by ID and forget its local handle
+- `sandbox_resume`: resume a paused sandbox by ID and register it locally
 - `sandbox_kill`: terminate a sandbox by ID
 - `sandbox_get_info`: fetch sandbox info by ID
 - `sandbox_list`: list sandboxes with optional `filter` object
-- `sandbox_renew`: extend sandbox expiration
+- `sandbox_renew`: set sandbox expiration to now + `timeout_seconds` (replaces, does not add to, the current expiration)
 - `sandbox_healthcheck`: check if sandbox is healthy
 - `sandbox_get_metrics`: get resource metrics
 - `sandbox_get_endpoint`: get network endpoint for a port
@@ -125,6 +125,8 @@ Notes:
 ### Command Execution
 
 - `command_run`: run a command inside a sandbox
+- `command_get_status`: get a command's running state, exit code, and error
+- `command_get_logs`: read combined stdout/stderr of a background command, with an optional `cursor` for incremental reads
 - `command_interrupt`: interrupt a running command
 
 ### Filesystem
@@ -146,6 +148,16 @@ Notes:
 4. `sandbox_get_endpoint` if you expose a port.
 5. `sandbox_kill` when finished.
 
+### Background Commands
+
+1. `command_run` with `background=true` -> keep the execution `id`.
+2. `command_get_status` until `running` is `false`; check `exit_code` and `error`.
+3. Between status checks, `command_get_logs` with the `cursor` from the previous call to read only new output.
+4. After `running` is `false`, keep calling `command_get_logs` with the last cursor until `content` is empty and the cursor stops advancing; each read returns at most 16 MiB, so a long log needs several reads.
+5. `command_interrupt` to stop a command early.
+
+The `cursor` is a server-side position: pass back the returned value instead of computing it from the content length. Empty `content` does not mean the command finished.
+
 ## 6. Usage Examples
 
 Here are some examples of what you can ask an LLM to do:
@@ -153,6 +165,7 @@ Here are some examples of what you can ask an LLM to do:
 - "Create a Python sandbox and run a quick health command."
 - "Write a Python script into the sandbox and run it."
 - "Download a GitHub repo, install dependencies, and run its tests."
+- "Run the test suite in the background, report progress, and tell me whether it passed."
 - "Generate a CSV file with fake sales data and run a simple summary script."
 - "Start a tiny web server on port 8000 and return the public URL."
 - "Build a minimal REST API (hello + health) and expose it on port 8000."

@@ -30,12 +30,14 @@ import (
 	_ "github.com/alibaba/opensandbox/internal/safego"
 	_ "go.uber.org/automaxprocs/maxprocs"
 
+	"github.com/alibaba/opensandbox/execd/pkg/cabundle"
 	"github.com/alibaba/opensandbox/execd/pkg/clone3compat"
 	"github.com/alibaba/opensandbox/execd/pkg/ebpf"
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
 	"github.com/alibaba/opensandbox/execd/pkg/lifecycle"
 	"github.com/alibaba/opensandbox/execd/pkg/log"
+	"github.com/alibaba/opensandbox/execd/pkg/resources"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/telemetry"
 	"github.com/alibaba/opensandbox/execd/pkg/web"
@@ -47,6 +49,8 @@ const (
 	// synchronous and may already consume its own bounded wait.
 	isolatedRunnerCloseRetryTimeout  = 5 * time.Second
 	isolatedRunnerCloseRetryInterval = 100 * time.Millisecond
+	resourceSnapshotStartupTimeout   = 250 * time.Millisecond
+	resourceSamplerShutdownTimeout   = 250 * time.Millisecond
 )
 
 var errStartupShutdown = errors.New("startup interrupted by shutdown")
@@ -56,16 +60,36 @@ type isolatedRunnerCloser interface {
 }
 
 func main() {
-	os.Exit(run())
+	os.Exit(run(resources.StartSampler))
 }
 
-func run() int {
-	if len(os.Args) > 1 && os.Args[1] == web.FilesystemWorkerArg {
+func runInternalSubcommand(args []string) (int, bool) {
+	if len(args) < 2 {
+		return 0, false
+	}
+	switch args[1] {
+	case web.FilesystemWorkerArg:
 		if err := web.RunFilesystemWorker(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
-			return 1
+			return 1, true
 		}
-		return 0
+		return 0, true
+	case runtime.CgroupProbeArg:
+		return 0, true
+	case runtime.CgroupWaitArg:
+		if err := runtime.RunCgroupWaitHelper(args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1, true
+		}
+		return 0, true
+	default:
+		return 0, false
+	}
+}
+
+func run(startSampler func(context.Context) <-chan struct{}) int {
+	if code, handled := runInternalSubcommand(os.Args); handled {
+		return code
 	}
 
 	clone3Compat := clone3compat.MaybeApply()
@@ -74,6 +98,11 @@ func run() int {
 
 	flag.InitFlags()
 	log.Init(flag.ServerLogLevel)
+
+	if err := runtime.CheckProcessWaitSupport(flag.InitMode); err != nil {
+		log.Error("startup: %v", err)
+		return 1
+	}
 
 	isoCfg, err := isolation.LoadConfig(flag.IsolationConfigPath)
 	if err != nil {
@@ -87,6 +116,29 @@ func run() int {
 	if err := runtime.InitHardening(isoCfg); err != nil {
 		log.Error("hardening: %v", err)
 		return 1
+	}
+
+	if err := runtime.InitQoS(isoCfg); err != nil {
+		log.Error("qos: %v", err)
+		return 1
+	}
+	if err := runtime.InitCgroupQoS(isoCfg, flag.InitMode, clone3Compat); err != nil {
+		log.Error("qos.cgroup: %v", err)
+		return 1
+	}
+	sampleCtx, stopSampling := context.WithCancel(context.Background())
+	samplingDone := startSampler(sampleCtx)
+	stopAndWaitForSampling := func() {
+		stopSampling()
+		select {
+		case <-samplingDone:
+		case <-time.After(resourceSamplerShutdownTimeout):
+			log.Warn("resources: sampler did not stop before shutdown deadline")
+		}
+	}
+	defer stopAndWaitForSampling()
+	if (isoCfg.QoS.Enabled || isoCfg.QoS.Cgroup.Enabled) && !flag.InitMode {
+		log.Warn("qos: init mode is off (EXECD_INIT unset); the bootstrap ENTRYPOINT is outside QoS coverage")
 	}
 
 	// Materialize the internal environment transport before the HTTP server
@@ -123,11 +175,15 @@ func run() int {
 		initStartupCtx, stopInitStartupSignals = signal.NotifyContext(
 			context.Background(), os.Interrupt, syscall.SIGTERM,
 		)
-		startInitEntrypoint = runtime.PrepareInitMode()
+		startInitEntrypoint = runtime.PrepareInitMode(func(code int) {
+			stopAndWaitForSampling()
+			os.Exit(code)
+		})
 		defer stopInitStartupSignals()
 	}
 
 	ctrl := controller.InitCodeRunner()
+	controller.InitFileWatches()
 	commandJanitorCtx, stopCommandJanitor := context.WithCancel(context.Background())
 	defer stopCommandJanitor()
 	if err := ctrl.StartCommandOutputJanitor(commandJanitorCtx); err != nil {
@@ -187,12 +243,22 @@ func run() int {
 	oomWatchStop := telemetry.StartOOMWatch(context.Background())
 	defer oomWatchStop()
 
+	waitForResourceSnapshot := func() {
+		ctx, cancel := context.WithTimeout(sampleCtx, resourceSnapshotStartupTimeout)
+		defer cancel()
+		if err := resources.WaitForSnapshot(ctx); errors.Is(err, context.DeadlineExceeded) {
+			log.Warn("resources: initial snapshot unavailable at startup: %v", err)
+		}
+	}
 	initManager := controller.InitRuntimeInitManager(&controller.RuntimeInitConfig{
-		Ctrl:              ctrl,
-		IsolatedResetter:  isolatedRunner,
-		LaunchEntrypoint:  entryLauncher(startInitEntrypoint),
-		EntrypointArgs:    flag.Args(),
-		TemplateLifecycle: lifecycleConfig,
+		Ctrl:                    ctrl,
+		IsolatedResetter:        isolatedRunner,
+		LaunchEntrypoint:        entryLauncher(startInitEntrypoint),
+		EntrypointArgs:          flag.Args(),
+		TemplateLifecycle:       lifecycleConfig,
+		CABundleManager:         cabundle.NewManager(cabundle.DefaultConfig()),
+		InitialSandboxID:        os.Getenv("OPENSANDBOX_ID"),
+		TriggerResourceSnapshot: resources.TriggerSample,
 		AppendStartupStatus: func(status string) error {
 			return appendLifecycleStartupStatus(flag.LifecycleStartupStatusFile, status)
 		},
@@ -200,6 +266,10 @@ func run() int {
 	defer initManager.StopPeriodic()
 
 	engine := web.NewRouter(flag.ServerAccessToken)
+	if !flag.RuntimeInit {
+		// The default SDK starts issuing business requests after /ping succeeds.
+		waitForResourceSnapshot()
+	}
 	if err := runHTTPServer(
 		engine,
 		startInitEntrypoint,
@@ -253,6 +323,9 @@ func runHTTPServer(
 		ctxSignals...,
 	)
 	defer stopSignals()
+	// Watch streams never end on their own, so end them when shutdown starts.
+	stopWatchesOnShutdown := context.AfterFunc(serverCtx, controller.StopFileWatches)
+	defer stopWatchesOnShutdown()
 	startup := func() error {
 		if flag.RuntimeInit {
 			// Runtime-init mode: preStart and the entrypoint are applied by
@@ -272,6 +345,7 @@ func runHTTPServer(
 			preStartCtx,
 			lifecycleConfig,
 			flag.LifecycleStartupStatusFile,
+			initManager.Startup(),
 		)
 		if startErr != nil {
 			return startErr
@@ -293,6 +367,7 @@ func startLifecycle(
 	ctx context.Context,
 	cfg *lifecycle.Config,
 	statusFile string,
+	startup *lifecycle.Startup,
 ) (*lifecycle.PeriodicManager, error) {
 	if cfg != nil && cfg.PreStart != nil {
 		if err := appendLifecycleStartupStatus(
@@ -301,19 +376,19 @@ func startLifecycle(
 		); err != nil {
 			return nil, err
 		}
-		if err := lifecycle.RunPreStart(ctx, cfg); err != nil {
-			reportErr := appendLifecycleStartupStatus(statusFile, "done 1")
-			if ctxErr := ctx.Err(); reportErr == nil && ctxErr != nil && errors.Is(err, ctxErr) {
-				return nil, errors.Join(
-					errStartupShutdown,
-					fmt.Errorf("lifecycle preStart: %w", err),
-				)
-			}
+	}
+	if err := startup.RunPreStart(ctx, cfg); err != nil {
+		reportErr := appendLifecycleStartupStatus(statusFile, "done 1")
+		if ctxErr := ctx.Err(); reportErr == nil && ctxErr != nil && errors.Is(err, ctxErr) {
 			return nil, errors.Join(
+				errStartupShutdown,
 				fmt.Errorf("lifecycle preStart: %w", err),
-				reportErr,
 			)
 		}
+		return nil, errors.Join(
+			fmt.Errorf("lifecycle preStart: %w", err),
+			reportErr,
+		)
 	}
 
 	periodicManager, err := lifecycle.StartPeriodic(cfg)

@@ -13,9 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""
-Comprehensive E2E tests for Sandbox functionality.
-"""
 
 import asyncio
 import logging
@@ -23,7 +20,6 @@ import time
 from datetime import timedelta
 from io import BytesIO
 
-import httpx
 import pytest
 from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
@@ -50,9 +46,13 @@ from opensandbox.models.sandboxes import (
     Host,
     NetworkPolicy,
     NetworkRule,
+    RenewalPolicy,
     SandboxImageSpec,
+    SandboxLifecycle,
     Volume,
 )
+from opensandbox.services import WatchFilesystem
+from pydantic import ValidationError
 
 from tests.base_e2e_test import (
     TEST_API_KEY,
@@ -67,11 +67,9 @@ from tests.base_e2e_test import (
     is_kubernetes_runtime,
     is_secure_access_verifiable,
 )
+from tests.support.secure_access_assertions import assert_secure_access_async
 
 logger = logging.getLogger(__name__)
-
-# Keep in sync with server ``opensandbox_server/extensions/keys.py``
-ACCESS_RENEW_EXTEND_SECONDS_KEY = "access.renew.extend.seconds"
 
 
 def _now_ms() -> int:
@@ -133,7 +131,6 @@ class TestSandboxE2E:
 
     @classmethod
     async def _ensure_sandbox_created(cls):
-        """Ensure sandbox is created before running tests."""
         if cls._setup_done:
             return
 
@@ -171,7 +168,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01_sandbox_lifecycle_and_health(self):
-        """Test sandbox lifecycle and health monitoring."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -275,50 +271,16 @@ class TestSandboxE2E:
         assert sandbox.connection_config is not None
         logger.info("✓ All sandbox service components are accessible")
 
-        logger.info("Step 6b: Get signed sandbox endpoint and verify execd reachable via gateway")
+        logger.info("Step 6b: Verify secureAccess static token, execd token, and signed endpoint via gateway")
         if is_secure_access_verifiable():
-            unsigned_ep = await sandbox.get_endpoint(44772)
-            assert unsigned_ep is not None
-            assert unsigned_ep.endpoint is not None
-
-            future_ts = int(time.time()) + 3600
-            signed_ep = await sandbox.get_signed_endpoint(44772, future_ts)
-            assert signed_ep is not None
-            assert signed_ep.endpoint is not None
-            # Signed response carries proof of route token in headers (header mode) or URL (URI mode).
-            # At minimum, the signed response must differ from the unsigned baseline.
-            assert signed_ep.headers != unsigned_ep.headers or signed_ep.endpoint != unsigned_ep.endpoint, (
-                "Signed endpoint should differ from unsigned endpoint in headers or URL"
+            await assert_secure_access_async(
+                sandbox,
+                protocol=TEST_PROTOCOL,
+                expect_execd_token=True,
             )
-            logger.info(f"✓ Signed endpoint obtained: {signed_ep.endpoint}")
-            if signed_ep.headers:
-                for k, v in signed_ep.headers.items():
-                    logger.info(f"  Header: {k}: {v}")
-            else:
-                logger.info("  (no headers in signed response)")
-
-            # Use the signed endpoint to make an actual request to execd /ping
-            # through the ingress gateway, verifying the route token is accepted.
-            # The endpoint returned by the API has no scheme — prepend protocol.
-            ping_url = f"{TEST_PROTOCOL}://{signed_ep.endpoint.rstrip('/')}/ping"
-            ping_headers = {**signed_ep.headers} if signed_ep.headers else {}
-            logger.info(f"Signed /ping via gateway: {ping_url}")
-            async with httpx.AsyncClient() as client:
-                ping_resp = await client.get(ping_url, headers=ping_headers, timeout=30)
-                assert ping_resp.status_code == 200, (
-                    f"Signed endpoint /ping failed: HTTP {ping_resp.status_code} {ping_resp.text[:200]}"
-                )
-            logger.info("✓ Execd /ping succeeded through gateway with signed endpoint")
-
-            # Expired timestamp should be rejected by the server.
-            expired_ts = int(time.time()) - 3600
-            try:
-                await sandbox.get_signed_endpoint(44772, expired_ts)
-                logger.warning("Expired timestamp was accepted (server may not validate server-side)")
-            except SandboxApiException:
-                logger.info("✓ Expired timestamp correctly rejected")
+            logger.info("✓ Secure access and signed endpoint checks passed")
         else:
-            logger.info("Secure access not verifiable, skipping signed endpoint tests")
+            logger.info("Secure access not verifiable, skipping secure access checks")
 
         logger.info("Step 7: Connect to existing sandbox by ID")
         sandbox2 = await Sandbox.connect(
@@ -360,7 +322,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01_extensions_round_trip(self):
-        """Verify extensions are returned in create response, get_info, and list."""
         cfg = create_connection_config()
         ext_sandbox = await Sandbox.create(
             image=SandboxImageSpec(get_sandbox_image()),
@@ -448,19 +409,16 @@ class TestSandboxE2E:
         try:
             await asyncio.sleep(5)
 
-            # Verify get egress policy right after create.
             policy = await sandbox.get_egress_policy()
             assert policy.default_action == "deny"
             assert policy.egress is not None
             assert any(rule.target == "pypi.org" and rule.action == "allow" for rule in policy.egress)
 
-            # Baseline behavior: github blocked, pypi allowed.
             blocked = await sandbox.commands.run("curl -I https://www.github.com")
             assert blocked.error is not None
             allowed = await sandbox.commands.run("curl -I https://pypi.org")
             assert allowed.error is None
 
-            # Patch policy: allow github, deny pypi.
             await sandbox.patch_egress_rules(
                 [
                     NetworkRule(action="allow", target="www.github.com"),
@@ -480,11 +438,100 @@ class TestSandboxE2E:
                 for rule in patched_policy.egress
             )
 
-            # Behavior after patch should be flipped.
             github_allowed = await sandbox.commands.run("curl -I https://www.github.com")
             assert github_allowed.error is None
             pypi_denied = await sandbox.commands.run("curl -I https://pypi.org")
             assert pypi_denied.error is not None
+        finally:
+            try:
+                await sandbox.kill()
+            except Exception:
+                pass
+            await sandbox.close()
+
+    @pytest.mark.timeout(180)
+    @pytest.mark.order(1)
+    async def test_01ab_network_policy_port_scoped_rules(self):
+        """A rule may scope by TCP destination ports alone or pair ports with
+        an IP target. Structural behavior (policy round-trip, PATCH merge
+        keys, domain+ports rejection) is asserted on every runtime; packet
+        level enforcement additionally on the Kubernetes runtime, whose e2e
+        server config runs the egress sidecar in dns+nft mode."""
+        logger.info("=" * 80)
+        logger.info("TEST 1ab: networkPolicy port-scoped rules (async)")
+        logger.info("=" * 80)
+
+        cfg = create_connection_config()
+        sandbox = await Sandbox.create(
+            image=SandboxImageSpec(get_sandbox_image()),
+            resource=get_e2e_sandbox_resource(),
+            connection_config=cfg,
+            timeout=timedelta(minutes=5),
+            ready_timeout=timedelta(seconds=30),
+            network_policy=NetworkPolicy(
+                defaultAction="deny",
+                egress=[
+                    NetworkRule(action="allow", target="1.1.1.1", ports=[443]),
+                    NetworkRule(action="allow", target="pypi.org"),
+                ],
+            ),
+        )
+        try:
+            policy = await sandbox.get_egress_policy()
+            assert policy.egress is not None
+            ip_rule = next(rule for rule in policy.egress if rule.target == "1.1.1.1")
+            assert ip_rule.ports == [443], "IP+ports rule must round-trip with its port scope"
+
+            # PATCH merge keys: distinct port-scoped rules must coexist with
+            # each other and with the rules already installed. A merge key
+            # that folds target-less rules together would evict the first
+            # port-only rule here.
+            await sandbox.patch_egress_rules(
+                [
+                    NetworkRule(action="deny", ports=[25]),
+                    NetworkRule(action="allow", ports=[53]),
+                ],
+            )
+            await asyncio.sleep(2)
+            patched = await sandbox.get_egress_policy()
+            assert patched.egress is not None
+            scopes = {(rule.target, tuple(rule.ports or ())) for rule in patched.egress}
+            assert (None, (25,)) in scopes, "port-only deny rule missing after PATCH"
+            assert (None, (53,)) in scopes, "port-only allow rule missing after PATCH"
+            assert ("1.1.1.1", (443,)) in scopes, "IP+ports rule must survive the PATCH"
+            assert ("pypi.org", ()) in scopes, "domain rule must survive the PATCH"
+
+            # Domain + ports is rejected at validation time (the DNS layer
+            # has no port dimension): the SDK's own model validation raises
+            # locally before any request, mirroring the server's 400.
+            with pytest.raises((ValidationError, SandboxApiException)):
+                await Sandbox.create(
+                    image=SandboxImageSpec(get_sandbox_image()),
+                    resource=get_e2e_sandbox_resource(),
+                    connection_config=cfg,
+                    timeout=timedelta(minutes=5),
+                    ready_timeout=timedelta(seconds=30),
+                    network_policy=NetworkPolicy(
+                        defaultAction="deny",
+                        egress=[NetworkRule(action="allow", target="example.com", ports=[443])],
+                    ),
+                )
+
+            if is_kubernetes_runtime():
+                # The Kubernetes e2e server runs [egress] mode = "dns+nft", so
+                # the port scope is packet-enforced: 443 connects, 80 does not.
+                async def _tcp_connects(port: int) -> bool:
+                    probe = await sandbox.commands.run(
+                        f"timeout 5 bash -c 'echo > /dev/tcp/1.1.1.1/{port}' 2>/dev/null"
+                    )
+                    return probe.error is None and probe.exit_code == 0
+
+                await asyncio.sleep(5)
+                assert await _tcp_connects(443), "TCP/443 to 1.1.1.1 must be allowed by the IP+ports rule"
+                assert not await _tcp_connects(80), "TCP/80 to 1.1.1.1 must be blocked by the port scope"
+                logger.info("packet-level port enforcement verified (dns+nft)")
+            else:
+                logger.info("dns-mode runtime: structural port-scoped assertions only")
         finally:
             try:
                 await sandbox.kill()
@@ -520,7 +567,6 @@ class TestSandboxE2E:
         try:
             await asyncio.sleep(5)
 
-            # Baseline: both targets reachable under deny-default policy.
             initial_policy = await sandbox.get_egress_policy()
             assert initial_policy.egress is not None
             assert any(r.target == "pypi.org" and r.action == "allow" for r in initial_policy.egress)
@@ -547,13 +593,11 @@ class TestSandboxE2E:
             ), "pypi.org rule should remain (other targets untouched)"
             assert deleted_policy.default_action == "deny", "defaultAction must be preserved"
 
-            # github now falls under default-deny; pypi still allowed.
             github_blocked = await sandbox.commands.run("curl -I https://www.github.com")
             assert github_blocked.error is not None
             pypi_still_ok = await sandbox.commands.run("curl -I https://pypi.org")
             assert pypi_still_ok.error is None
 
-            # Second delete of the same target is a no-op.
             await sandbox.delete_egress_rules(["www.github.com"])
             await asyncio.sleep(1)
             unchanged_policy = await sandbox.get_egress_policy()
@@ -588,7 +632,9 @@ class TestSandboxE2E:
             connection_config=cfg,
             timeout=sandbox_ttl,
             ready_timeout=timedelta(seconds=90),
-            extensions={ACCESS_RENEW_EXTEND_SECONDS_KEY: "300"},
+            lifecycle=SandboxLifecycle(
+                renewal_policy=RenewalPolicy(extend_seconds=300)
+            ),
             network_policy=NetworkPolicy(
                 defaultAction="deny",
                 egress=[NetworkRule(action="allow", target="pypi.org")],
@@ -664,7 +710,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01b_host_volume_mount(self):
-        """Test creating a sandbox with a host volume mount."""
         if is_kubernetes_runtime():
             pytest.skip("Host path volume E2E is only covered in the Docker runtime suite")
 
@@ -694,7 +739,6 @@ class TestSandboxE2E:
         try:
             logger.info(f"✓ Sandbox with volume created: {sandbox.id}")
 
-            # Step 1: Verify the host marker file is visible inside the sandbox
             # Retry: bind mount propagation can sometimes lag on first access
             logger.info("Step 1: Verify host marker file is readable inside the sandbox")
             for _attempt in range(5):
@@ -707,14 +751,12 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "opensandbox-e2e-marker\n"
             logger.info("✓ Host marker file read successfully inside sandbox")
 
-            # Step 2: Write a file from inside the sandbox to the mounted path (read-write)
             logger.info("Step 2: Write a file from inside the sandbox to the mount path")
             result = await sandbox.commands.run(
                 f"echo 'written-from-sandbox' > {container_mount_path}/sandbox-output.txt"
             )
             assert result.error is None, f"Failed to write file: {result.error}"
 
-            # Step 3: Verify the written file is readable
             # Retry: written data may not be immediately visible through bind mount
             for _attempt in range(5):
                 result = await sandbox.commands.run(f"cat {container_mount_path}/sandbox-output.txt")
@@ -726,7 +768,6 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "written-from-sandbox\n"
             logger.info("✓ File written and verified inside sandbox")
 
-            # Step 4: Verify the mount path is a proper directory
             logger.info("Step 3: Verify mount path is a directory")
             result = await sandbox.commands.run(f"test -d {container_mount_path} && echo OK")
             assert result.error is None
@@ -746,7 +787,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01c_host_volume_mount_readonly(self):
-        """Test creating a sandbox with a read-only host volume mount."""
         if is_kubernetes_runtime():
             pytest.skip("Host path volume E2E is only covered in the Docker runtime suite")
 
@@ -776,7 +816,6 @@ class TestSandboxE2E:
         try:
             logger.info(f"✓ Sandbox with read-only volume created: {sandbox.id}")
 
-            # Step 1: Verify the host marker file is readable
             # Retry: bind mount propagation can sometimes lag on first access
             for _attempt in range(5):
                 result = await sandbox.commands.run(f"cat {container_mount_path}/marker.txt")
@@ -788,7 +827,6 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "opensandbox-e2e-marker\n"
             logger.info("✓ Host marker file read successfully in read-only mount")
 
-            # Step 2: Verify writing is denied on read-only mount
             result = await sandbox.commands.run(
                 f"touch {container_mount_path}/should-fail.txt"
             )
@@ -807,7 +845,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01d_pvc_named_volume_mount(self):
-        """Test creating a sandbox with a PVC (Docker named volume) mount."""
         logger.info("=" * 80)
         logger.info("TEST 1d: Creating sandbox with PVC named volume mount (async)")
         logger.info("=" * 80)
@@ -834,7 +871,6 @@ class TestSandboxE2E:
         try:
             logger.info(f"✓ Sandbox with PVC volume created: {sandbox.id}")
 
-            # Step 1: Verify the marker file seeded into the named volume is readable
             logger.info("Step 1: Verify PVC marker file is readable inside the sandbox")
             # Retry: bind mount propagation can sometimes lag on first access
             for _attempt in range(5):
@@ -847,14 +883,12 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "pvc-marker-data\n"
             logger.info("✓ PVC marker file read successfully inside sandbox")
 
-            # Step 2: Write a file from inside the sandbox to the named volume
             logger.info("Step 2: Write a file from inside the sandbox to the PVC mount")
             result = await sandbox.commands.run(
                 f"echo 'written-to-pvc' > {container_mount_path}/pvc-output.txt"
             )
             assert result.error is None, f"Failed to write file: {result.error}"
 
-            # Step 3: Verify the written file is readable
             # Retry: bind mount propagation can sometimes lag on first access
             for _attempt in range(5):
                 result = await sandbox.commands.run(f"cat {container_mount_path}/pvc-output.txt")
@@ -866,7 +900,6 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "written-to-pvc\n"
             logger.info("✓ File written and verified inside sandbox via PVC mount")
 
-            # Step 4: Verify the mount path is a proper directory
             result = await sandbox.commands.run(f"test -d {container_mount_path} && echo OK")
             assert result.error is None
             assert len(result.logs.stdout) == 1
@@ -885,7 +918,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01e_pvc_named_volume_mount_readonly(self):
-        """Test creating a sandbox with a read-only PVC (Docker named volume) mount."""
         logger.info("=" * 80)
         logger.info("TEST 1e: Creating sandbox with read-only PVC named volume mount (async)")
         logger.info("=" * 80)
@@ -912,7 +944,6 @@ class TestSandboxE2E:
         try:
             logger.info(f"✓ Sandbox with read-only PVC volume created: {sandbox.id}")
 
-            # Step 1: Verify the marker file is readable on read-only mount
             # Retry: bind mount propagation can sometimes lag on first access
             for _attempt in range(5):
                 result = await sandbox.commands.run(f"cat {container_mount_path}/marker.txt")
@@ -924,7 +955,6 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "pvc-marker-data\n"
             logger.info("✓ PVC marker file read successfully in read-only mount")
 
-            # Step 2: Verify writing is denied on read-only mount
             result = await sandbox.commands.run(
                 f"touch {container_mount_path}/should-fail.txt"
             )
@@ -943,7 +973,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     async def test_01f_pvc_named_volume_subpath_mount(self):
-        """Test creating a sandbox with a PVC named volume mount using subPath."""
         logger.info("=" * 80)
         logger.info("TEST 1f: Creating sandbox with PVC named volume subPath mount (async)")
         logger.info("=" * 80)
@@ -971,7 +1000,6 @@ class TestSandboxE2E:
         try:
             logger.info(f"✓ Sandbox with PVC subPath volume created: {sandbox.id}")
 
-            # Step 1: Verify the subpath marker file is readable
             logger.info("Step 1: Verify subPath marker file is readable")
             # Retry: bind mount propagation can sometimes lag on first access
             for _attempt in range(5):
@@ -984,17 +1012,15 @@ class TestSandboxE2E:
             assert result.logs.stdout[0].text == "pvc-subpath-marker\n"
             logger.info("✓ SubPath marker file read successfully")
 
-            # Step 2: Verify we only see the subpath contents (not the full volume)
             logger.info("Step 2: Verify only subPath contents are visible")
             result = await sandbox.commands.run(f"ls {container_mount_path}/")
             assert result.error is None
-            # Should contain marker.txt but NOT 'datasets' directory (we are inside it)
             stdout_text = "\n".join(msg.text for msg in result.logs.stdout)
             assert "marker.txt" in stdout_text
             assert "datasets" not in stdout_text
             logger.info("✓ Only subPath contents are visible inside the sandbox")
 
-            # Step 3: Write a file and verify (retry read-back for transient SSE drops)
+            # Retry read-back for transient SSE drops.
             logger.info("Step 3: Write and verify a file inside subPath mount")
             result = await sandbox.commands.run(
                 f"echo 'subpath-write-test' > {container_mount_path}/output.txt"
@@ -1022,7 +1048,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(2)
     async def test_02_basic_command_execution(self):
-        """Test basic command execution."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1076,7 +1101,6 @@ class TestSandboxE2E:
             handlers=handlers,
         )
 
-        # Verify result
         assert echo_result is not None
         assert echo_result.id is not None and echo_result.id.strip()
         assert echo_result.error is None
@@ -1090,7 +1114,6 @@ class TestSandboxE2E:
         assert echo_result.complete.execution_time_in_millis >= 0
         _assert_recent_timestamp_ms(echo_result.complete.timestamp)
 
-        # Verify handlers captured events
         assert len(init_events) == 1, "Execution should have exactly one init event"
         assert len(completed_events) == 1, "Execution should have exactly one completion event"
         assert init_events[0].id == echo_result.id
@@ -1146,7 +1169,6 @@ class TestSandboxE2E:
         logger.info(f"✓ Background command returned in {execution_time:.2f} ms")
 
         logger.info("Step 4: Test failing command")
-        # Clear event lists for fail test
         stdout_messages.clear()
         stderr_messages.clear()
         errors.clear()
@@ -1158,7 +1180,6 @@ class TestSandboxE2E:
             handlers=handlers,
         )
 
-        # Verify error result
         assert fail_result is not None
         assert fail_result.id is not None and fail_result.id.strip()
         assert fail_result.error is not None
@@ -1172,7 +1193,6 @@ class TestSandboxE2E:
         assert fail_result.complete is None
         assert fail_result.exit_code == int(fail_result.error.value)
 
-        # Verify handlers captured error events
         assert len(init_events) == 1, "Execution should have exactly one init event"
         assert init_events[0].id == fail_result.id
         _assert_recent_timestamp_ms(init_events[0].timestamp)
@@ -1259,6 +1279,14 @@ class TestSandboxE2E:
         assert fail.complete is None
         logger.info("✓ run_in_session failure propagated exit_code=7")
 
+        logger.info("Step 3d: Session stdout events preserve line endings (incl. blank lines)")
+        out_lines = await sandbox.commands.run_in_session(sid, "printf 'a\\n\\nb\\n'")
+        assert out_lines.error is None
+        assert out_lines.exit_code == 0
+        joined = "".join(m.text for m in out_lines.logs.stdout)
+        assert joined == "a\n\nb\n", f"session stdout should reconstruct exactly, got: {joined!r}"
+        logger.info("✓ session stdout line endings preserved: %r", joined)
+
         logger.info("Step 4: New session with working_directory=/var — verify create_session working directory again")
         sid2 = await sandbox.commands.create_session(working_directory="/var")
         assert sid2 is not None
@@ -1279,7 +1307,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(3)
     async def test_02a_command_status_and_logs(self):
-        """Test command status + background logs."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1310,7 +1337,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(3)
     async def test_02b_run_command_with_envs(self):
-        """Test run_command env injection via RunCommandOpts.envs."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1321,13 +1347,11 @@ class TestSandboxE2E:
             f"else echo \"${{{env_key}}}\"; fi'"
         )
 
-        # Baseline: variable should be empty when not injected.
         baseline = await sandbox.commands.run(probe_command)
         assert baseline.error is None
         baseline_output = "\n".join(msg.text for msg in baseline.logs.stdout).strip()
         assert baseline_output == "__EMPTY__"
 
-        # Inject environment variables for this command only.
         injected = await sandbox.commands.run(
             probe_command,
             opts=RunCommandOpts(
@@ -1344,7 +1368,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(4)
     async def test_03_basic_filesystem_operations(self):
-        """Test basic filesystem operations."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1596,7 +1619,6 @@ class TestSandboxE2E:
         with pytest.raises(Exception):
             await sandbox.files.read_file(test_file2, encoding="utf-8")
 
-        # After move+delete, search should reflect the updated view.
         files_after = await sandbox.files.search(SearchEntry(path=test_dir1, pattern="*"))
         assert {e.path for e in files_after} == {test_file1}
 
@@ -1628,7 +1650,6 @@ class TestSandboxE2E:
     @pytest.mark.timeout(60)
     @pytest.mark.order(4)
     async def test_03a_line_based_file_reading(self):
-        """Test line-based file reading with offset and limit."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1637,24 +1658,46 @@ class TestSandboxE2E:
         sandbox_files = sandbox.files
         await sandbox_files.write_files([WriteEntry(path=test_path, data=content)])
 
-        # offset=2, limit=2 → lines 2-3
         result = await sandbox_files.read_file(test_path, offset=2, limit=2)
         assert result == "line2\nline3"
 
-        # offset=4, no limit → lines 4-5
         result = await sandbox_files.read_file(test_path, offset=4)
         assert result == "line4\nline5"
 
-        # limit=2, no offset → lines 1-2
         result = await sandbox_files.read_file(test_path, limit=2)
         assert result == "line1\nline2"
 
         await sandbox.files.delete_files([test_path])
 
     @pytest.mark.timeout(120)
+    @pytest.mark.order(4)
+    async def test_03b_watch_files(self):
+        await self._ensure_sandbox_created()
+        sandbox = TestSandboxE2E.sandbox
+        files = sandbox.files
+        assert isinstance(files, WatchFilesystem)
+
+        directory = "/tmp/watch-e2e"
+        path = f"{directory}/written.txt"
+        await files.create_directories([WriteEntry(path=directory, mode=755)])
+
+        seen = []
+        async with files.watch(directory) as events:
+            async for event in events:
+                seen.append(event)
+                if event.type == "init":
+                    # The watch is live: write the file it should report.
+                    await files.write_files([WriteEntry(path=path, data="watched")])
+                elif event.type == "create" and event.path == path:
+                    break
+
+        assert seen[0].type == "init" and seen[0].path == directory
+        assert seen[-1].is_dir is False
+        await files.delete_directories([directory])
+
+    @pytest.mark.timeout(120)
     @pytest.mark.order(5)
     async def test_04_interrupt_command(self):
-        """Test interrupting a long-running command."""
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
 
@@ -1831,8 +1874,6 @@ class TestSandboxE2E:
             await asyncio.sleep(1)
         assert healthy is True, "Sandbox should be healthy after resume"
 
-        # Minimal smoke check: after resume, the existing Sandbox instance should still be usable.
-        # This helps validate that SDK re-bound its execd adapters (endpoint may change across resume).
         echo = await sandbox.commands.run("echo resume-ok")
         assert echo.error is None
         assert len(echo.logs.stdout) == 1

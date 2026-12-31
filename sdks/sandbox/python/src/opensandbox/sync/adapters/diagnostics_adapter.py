@@ -19,7 +19,10 @@ import logging
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.diagnostic_model_converter import (
     DiagnosticModelConverter,
 )
@@ -29,7 +32,7 @@ from opensandbox.adapters.converter.response_handler import (
     require_parsed,
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.models.diagnostics import DiagnosticContent
+from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.sync.services.diagnostics import DiagnosticsSync
 
 logger = logging.getLogger(__name__)
@@ -66,7 +69,7 @@ class DiagnosticsAdapterSync(DiagnosticsSync):
             base_url=self.connection_config.get_base_url(),
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(
                 self.connection_config,
                 self.connection_config.get_base_url(),
@@ -74,8 +77,35 @@ class DiagnosticsAdapterSync(DiagnosticsSync):
         )
         self._client.set_httpx_client(self._httpx_client)
 
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
+
     def _get_client(self):
         return self._client
+
+    def get_context(self, sandbox_id: str) -> DiagnosticContext:
+        try:
+            from opensandbox.api.diagnostic.api.diagnostics import (
+                get_sandboxes_sandbox_id_diagnostics_context,
+            )
+            from opensandbox.api.diagnostic.models import DiagnosticContextResponse
+
+            response = get_sandboxes_sandbox_id_diagnostics_context.sync_detailed(
+                sandbox_id=sandbox_id,
+                client=self._get_client(),
+            )
+            operation = f"Get diagnostic context for sandbox {sandbox_id}"
+            handle_api_error(response, operation)
+            parsed = require_parsed(response, DiagnosticContextResponse, operation)
+            return DiagnosticContext.model_validate(parsed.to_dict())
+        except Exception as e:
+            logger.debug(
+                "Failed to get diagnostic context for sandbox %s",
+                sandbox_id,
+                exc_info=e,
+            )
+            raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def get_logs(
         self,
@@ -103,7 +133,7 @@ class DiagnosticsAdapterSync(DiagnosticsSync):
             )
             return DiagnosticModelConverter.to_diagnostic_content(parsed)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get diagnostic logs for sandbox {sandbox_id}", exc_info=e
             )
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -134,7 +164,7 @@ class DiagnosticsAdapterSync(DiagnosticsSync):
             )
             return DiagnosticModelConverter.to_diagnostic_content(parsed)
         except Exception as e:
-            logger.error(
+            logger.debug(
                 f"Failed to get diagnostic events for sandbox {sandbox_id}", exc_info=e
             )
             raise ExceptionConverter.to_sandbox_exception(e) from e

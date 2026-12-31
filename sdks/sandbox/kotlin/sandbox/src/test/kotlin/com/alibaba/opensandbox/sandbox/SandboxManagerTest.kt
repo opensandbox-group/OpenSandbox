@@ -20,6 +20,7 @@ import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentExceptio
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SnapshotFailedException
 import com.alibaba.opensandbox.sandbox.domain.models.diagnostics.DiagnosticContent
+import com.alibaba.opensandbox.sandbox.domain.models.diagnostics.DiagnosticContext
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CreateTemplateRequest
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PagedSandboxInfos
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PagedTemplateInfos
@@ -31,6 +32,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxRenewRespo
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxState
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxStatus
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotInfo
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotMode
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotState
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotStatus
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.TemplateFilter
@@ -72,6 +74,15 @@ class SandboxManagerTest {
     @BeforeEach
     fun setUp() {
         sandboxManager = SandboxManager(sandboxService, httpClientProvider, diagnosticsService)
+    }
+
+    @Test
+    fun `diagnostic context uses diagnostics service`() {
+        val id = "sandbox-id"
+        val expected = mockk<DiagnosticContext>()
+        every { diagnosticsService.getContext(id) } returns expected
+        assertSame(expected, sandboxManager.getDiagnosticContext(id))
+        verify { diagnosticsService.getContext(id) }
     }
 
     @Test
@@ -306,6 +317,32 @@ class SandboxManagerTest {
         assertThrows(SandboxReadyTimeoutException::class.java) {
             sandboxManager.waitForSnapshotReady("snapshot-id", Duration.ofMillis(100), Duration.ofMillis(10))
         }
+    }
+
+    @Test
+    fun `createSnapshot should delegate name and mode to service`() {
+        val expected =
+            SnapshotInfo(
+                id = "snapshot-id",
+                sandboxId = "sandbox-id",
+                name = "workspace-state",
+                status =
+                    SnapshotStatus(
+                        state = SnapshotState.CREATING,
+                        reason = null,
+                        message = null,
+                        lastTransitionAt = null,
+                    ),
+                createdAt = OffsetDateTime.now(),
+                mode = SnapshotMode.ROOTFS_ONLY,
+            )
+
+        every { sandboxService.createSnapshot("sandbox-id", "workspace-state", SnapshotMode.ROOTFS_ONLY) } returns expected
+
+        val result = sandboxManager.createSnapshot("sandbox-id", "workspace-state", SnapshotMode.ROOTFS_ONLY)
+
+        assertEquals(expected, result)
+        verify { sandboxService.createSnapshot("sandbox-id", "workspace-state", SnapshotMode.ROOTFS_ONLY) }
     }
 
     @Test

@@ -20,6 +20,7 @@ catalog, projects each row onto a SandboxTemplate CRD, and reports the
 asynchronous build status. Available on the kubernetes runtime.
 """
 
+import threading
 from typing import Optional
 
 from fastapi import APIRouter, Query, status
@@ -31,15 +32,15 @@ from opensandbox_server.api.schema import (
     ErrorResponse,
     FsbTemplate,
     ListFsbTemplatesResponse,
-    PaginationInfo,
 )
 from opensandbox_server.config import get_config
 from opensandbox_server.services.constants import SandboxErrorCodes
+from opensandbox_server.services.helpers import build_pagination_info
 from opensandbox_server.services.templates.template_service import (
     FastSandboxTemplateService,
     template_to_response,
-    total_pages,
 )
+from opensandbox_server.services.validators import parse_metadata_query
 
 router = APIRouter(tags=["Templates"])
 
@@ -49,14 +50,14 @@ _TEMPLATE_NOT_K8S_DETAIL = {
 }
 
 _service: Optional[FastSandboxTemplateService] = None
+_service_lock = threading.Lock()
 
 
 def _get_template_service() -> FastSandboxTemplateService:
-    """Lazily create the service, raising 501 for non-Kubernetes runtimes.
+    """Lazily resolve the template service, raising 501 for non-Kubernetes runtimes.
 
-    Templates project onto fast-sandbox CRDs through the Kubernetes client,
-    available on the kubernetes runtime (fsb sandboxes coexist with the
-    container-sandbox workload provider).
+    Reuses the FastSandboxService template service when active so routes and
+    template-based sandbox creation share one K8s informer set and DB pool.
     """
     global _service
     if _service is not None:
@@ -67,18 +68,36 @@ def _get_template_service() -> FastSandboxTemplateService:
             status_code=status.HTTP_501_NOT_IMPLEMENTED,
             detail=_TEMPLATE_NOT_K8S_DETAIL,
         )
-    _service = FastSandboxTemplateService(config)
-    # Watch-driven convergence: DB rows track the CRD build phase even when
-    # nobody polls the read API.
-    _service.start_background_sync()
-    return _service
+
+    from opensandbox_server.api import lifecycle as lifecycle_api
+    from opensandbox_server.services.composite_service import CompositeSandboxService
+    from opensandbox_server.services.fast_sandbox.service import FastSandboxService
+
+    active_sandbox_service = getattr(lifecycle_api, "sandbox_service", None)
+    fsb_service: Optional[FastSandboxService] = None
+    if isinstance(active_sandbox_service, CompositeSandboxService):
+        fsb_service = active_sandbox_service.fsb_service
+    elif isinstance(active_sandbox_service, FastSandboxService):
+        fsb_service = active_sandbox_service
+    if fsb_service is not None and getattr(fsb_service, "_app_config", None) is config:
+        return fsb_service.resolve_template_service()
+
+    with _service_lock:
+        if _service is None:
+            svc = FastSandboxTemplateService(config)
+            # The watch is the only CR->DB phase path; reads trust the DB.
+            svc.start_background_sync()
+            _service = svc
+        return _service
 
 
 def close_template_service() -> None:
     global _service
-    if _service is not None:
-        _service.close()
+    with _service_lock:
+        svc = _service
         _service = None
+    if svc is not None:
+        svc.close()
 
 
 @router.post(
@@ -100,11 +119,10 @@ def create_template(request: CreateFsbTemplateRequest) -> FsbTemplate:
     Create a fsb template (golden-image build).
 
     The build runs asynchronously in fast-sandbox: the response carries
-    ``phase: Pending`` and a ``Location`` header; poll
-    ``GET /templates/{templateId}`` until ``Succeeded`` (or ``Failed``).
-    Only ``Succeeded`` templates can be used for template-based sandbox
-    creation. Kernel, execd and guest init are server-side build inputs
-    supplied from the ``[kubernetes]`` configuration.
+    ``status.phase: Pending``; poll ``GET /templates/{templateId}`` until
+    ``Succeeded`` (or ``Failed``). Only ``Succeeded`` templates can be used
+    for template-based sandbox creation. Kernel, execd and guest init are
+    server-side build inputs supplied from the ``[kubernetes]`` configuration.
     """
     record = _get_template_service().create_template(request)
     return template_to_response(record)
@@ -135,9 +153,7 @@ def list_templates(
     Results are scoped to the tenant's fast-sandbox namespace; other
     tenants' templates are never returned.
     """
-    from urllib.parse import parse_qsl
-
-    metadata_filter = dict(parse_qsl(metadata)) if metadata else None
+    metadata_filter = parse_metadata_query(metadata, keep_empty=True)
     items, total_items = _get_template_service().list_templates(
         metadata=metadata_filter,
         page=page,
@@ -145,13 +161,7 @@ def list_templates(
     )
     return ListFsbTemplatesResponse(
         items=[template_to_response(record) for record in items],
-        pagination=PaginationInfo(
-            page=page,
-            pageSize=page_size,
-            totalItems=total_items,
-            totalPages=total_pages(total_items, page_size),
-            hasNextPage=page < total_pages(total_items, page_size),
-        ),
+        pagination=build_pagination_info(page, page_size, total_items),
     )
 
 
@@ -167,12 +177,7 @@ def list_templates(
     },
 )
 def get_template(template_id: str) -> FsbTemplate:
-    """
-    Get one template.
-
-    The build status is lazily synced from the SandboxTemplate CRD, so the
-    response reflects the latest fast-sandbox build phase.
-    """
+    """Return the catalog's watcher-synchronized template state."""
     record = _get_template_service().get_template(template_id)
     return template_to_response(record)
 

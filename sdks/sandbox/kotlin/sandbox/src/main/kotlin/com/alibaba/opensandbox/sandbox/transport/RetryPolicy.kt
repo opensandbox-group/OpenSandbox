@@ -146,7 +146,9 @@ class RetryPolicy
             require(maxRetries >= 0) { "maxRetries must be >= 0, got $maxRetries" }
             require(!initialBackoff.isNegative) { "initialBackoff must be >= 0, got $initialBackoff" }
             require(!maxBackoff.isNegative) { "maxBackoff must be >= 0, got $maxBackoff" }
-            require(backoffMultiplier >= 1.0) { "backoffMultiplier must be >= 1.0, got $backoffMultiplier" }
+            require(backoffMultiplier.isFinite() && backoffMultiplier >= 1.0) {
+                "backoffMultiplier must be finite and >= 1.0, got $backoffMultiplier"
+            }
             require(perAttemptTimeout == null || (!perAttemptTimeout.isNegative && !perAttemptTimeout.isZero)) {
                 "perAttemptTimeout must be > 0 when set, got $perAttemptTimeout"
             }
@@ -183,6 +185,21 @@ class RetryPolicy
             } else {
                 retryableStatusCodesNonIdempotent
             }
+
+        /**
+         * Derives the streaming (SSE) policy: disables generic status/transport retries
+         * and attempt/total deadline overrides while preserving OSEP-0024 wake retry.
+         */
+        internal fun forStreaming(): RetryPolicy =
+            RetryPolicy(
+                maxRetries = 0,
+                overallDeadline = null,
+                perAttemptTimeout = null,
+                onRetry = if (wakeRetryEnabled) onRetry else null,
+                wakeRetryEnabled = wakeRetryEnabled,
+                wakeMaxAttempts = wakeMaxAttempts,
+                wakeOverallDeadline = wakeOverallDeadline,
+            )
 
         companion object {
             const val DEFAULT_MAX_RETRIES = 3

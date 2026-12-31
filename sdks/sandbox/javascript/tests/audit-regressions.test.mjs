@@ -214,7 +214,7 @@ test("stale in-flight completion does not delete a newer fetch entry", async () 
   }
 
   const first = cache.getOrFetch("sbx", 44772, false, fetcher);
-  // invalidate() drops the first in-flight entry and bumps the generation.
+  // invalidate() drops the first in-flight entry.
   cache.invalidate("sbx");
   const second = cache.getOrFetch("sbx", 44772, false, fetcher);
 
@@ -232,4 +232,57 @@ test("stale in-flight completion does not delete a newer fetch entry", async () 
   await cache.getOrFetch("sbx", 44772, false, fetcher);
   assert.equal(fetchCount.value, before);
   assert.equal(before, 2, "expected exactly two fetches");
+});
+
+test("Sandbox.create retries transient POD_IP_NOT_AVAILABLE during endpoint resolution", async () => {
+  let execdEndpointAttempts = 0;
+  const adapterFactory = {
+    createLifecycleStack: () => ({
+      sandboxes: {
+        async createSandbox() {
+          return { id: "sbx-pod-ip" };
+        },
+        async getSandboxEndpoint(_id, port) {
+          if (port === 44772 && ++execdEndpointAttempts < 3) {
+            const { SandboxApiException, SandboxError } = await import("../dist/index.js");
+            throw new SandboxApiException({
+              message: "pod ip not ready",
+              statusCode: 404,
+              error: new SandboxError("KUBERNETES::POD_IP_NOT_AVAILABLE", "pod ip not ready"),
+            });
+          }
+          return { endpoint: `127.0.0.1:${port}`, headers: {} };
+        },
+        async deleteSandbox() {},
+      },
+    }),
+    createExecdStack: () => ({
+      commands: {},
+      files: {},
+      health: { async ping() { return true; } },
+      metrics: {},
+    }),
+    createEgressStack: () => ({
+      egress: {},
+      credentialVault: {},
+    }),
+  };
+
+  const sbx = await Sandbox.create({
+    image: "python:3.12",
+    connectionConfig: new ConnectionConfig({ domain: "http://127.0.0.1:8080", disableMetrics: true }),
+    adapterFactory,
+    readyTimeoutSeconds: 2,
+    healthCheckPollingInterval: 10,
+  });
+  await sbx.close();
+  assert.equal(execdEndpointAttempts, 3);
+});
+
+test("cloneConnectionConfig updates synthesized OPEN-SANDBOX-API-KEY when apiKey is overridden", async () => {
+  const { cloneConnectionConfig } = await import("../dist/internal.js");
+  const base = new ConnectionConfig({ domain: "http://127.0.0.1:8080", apiKey: "old-key" });
+  assert.equal(base.headers["OPEN-SANDBOX-API-KEY"], "old-key");
+  const updated = cloneConnectionConfig(base, { apiKey: "new-key" });
+  assert.equal(updated.headers["OPEN-SANDBOX-API-KEY"], "new-key");
 });

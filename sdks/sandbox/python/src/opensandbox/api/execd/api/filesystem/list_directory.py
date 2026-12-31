@@ -62,17 +62,26 @@ def _parse_response(
         return response_200
 
     if response.status_code == 400:
-        response_400 = ErrorResponse.from_dict(response.json())
+        try:
+            response_400 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_400
 
     if response.status_code == 404:
-        response_404 = ErrorResponse.from_dict(response.json())
+        try:
+            response_404 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_404
 
     if response.status_code == 500:
-        response_500 = ErrorResponse.from_dict(response.json())
+        try:
+            response_500 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_500
 
@@ -116,6 +125,10 @@ def sync_detailed(
     directory. Descendants reported via `depth>1` follow their parent in
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
+
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
 
     Args:
         path (str):
@@ -165,6 +178,10 @@ def sync(
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
 
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
+
     Args:
         path (str):
         depth (int | Unset):  Default: 1.
@@ -207,6 +224,10 @@ async def asyncio_detailed(
     directory. Descendants reported via `depth>1` follow their parent in
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
+
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
 
     Args:
         path (str):
@@ -253,6 +274,10 @@ async def asyncio(
     directory. Descendants reported via `depth>1` follow their parent in
     the same lexical order, so a depth-2 listing yields stable, predictable
     output for file-browser style clients.
+
+    The listing is not a snapshot: an entry removed while the directory is
+    listed, a subdirectory included, is left out instead of failing the
+    request.
 
     Args:
         path (str):

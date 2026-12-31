@@ -20,8 +20,6 @@ var sanitizePatterns = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	// === URL / header / connection-string patterns ===
-
 	// URL credentials: scheme://user:password@host
 	{
 		regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s:@]+@`),
@@ -38,8 +36,6 @@ var sanitizePatterns = []struct {
 		`${1}****`,
 	},
 
-	// === Long-flag sensitive options: --flag value or --flag=value ===
-	// Flag names listed longest-first so RE2 picks the right match.
 	// Requiring [\s=] after the flag name prevents --password from matching
 	// --password-stdin (the trailing - isn't whitespace or =).
 
@@ -57,12 +53,11 @@ var sanitizePatterns = []struct {
 		`${1}${2}****`,
 	},
 
-	// === Environment variable assignments with sensitive names ===
-
 	{
 		regexp.MustCompile(
 			`\b(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|AUTH_TOKEN|ACCESS_TOKEN|` +
 				`PRIVATE_KEY|CLIENT_SECRET|REFRESH_TOKEN|CREDENTIAL|AUTH_KEY|SECRET_KEY|SECRET_ID|` +
+				`(?i:PGPASSWORD|MYSQL_PWD)|` +
 				// Cloud-provider specific
 				`ACCESS_KEY_ID|ACCESS_KEY_SECRET|SECRET_ACCESS_KEY|` +
 				`AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|` +
@@ -81,7 +76,18 @@ var sanitizePatterns = []struct {
 		`${1}=****`,
 	},
 
-	// === Bare cloud access key matching (prefix-specific, low false-positive) ===
+	// The same names behind a prefix, e.g. OPENAI_API_KEY or MYSQL_ROOT_PASSWORD:
+	// '_' is a word character, so \b never matches in front of them. This runs
+	// after the exact names because \S+ can swallow a later assignment's name.
+	{
+		regexp.MustCompile(
+			`\b(\w*_(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIALS?|` +
+				`AUTH_KEY|SECRET_KEY|SECRET_ID|ACCESS_KEY_ID|SECRET_ACCESS_KEY|` +
+				`ACCOUNT_KEY|SHARED_ACCESS_KEY|AZURE_STORAGE_KEY` +
+				`))\s*=\s*(?:"[^"]*"|'[^']*'|\S+)`,
+		),
+		`${1}=****`,
+	},
 
 	// Alibaba Cloud AccessKey ID: LTAI + 16~32 alphanumeric
 	{
@@ -100,8 +106,7 @@ var sanitizePatterns = []struct {
 	},
 }
 
-// SanitizeCommand masks sensitive values (passwords, tokens, keys, credentials)
-// in a shell command string so it is safe to log.
+// SanitizeCommand masks recognized credential patterns, not arbitrary secret values.
 func SanitizeCommand(cmd string) string {
 	for _, p := range sanitizePatterns {
 		cmd = p.re.ReplaceAllString(cmd, p.repl)

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Opt-in standalone rootfs resume benchmark; see docs/guides/kubernetes-resume-benchmark.md."""
+"""Opt-in standalone rootfs resume benchmark."""
 
 import argparse
 import asyncio

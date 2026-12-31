@@ -13,7 +13,7 @@
 // limitations under the License.
 import { defineConfig } from "tsup";
 
-const entries = ["src/index.ts", "src/internal.ts", "src/poolRedis.ts"];
+const entries = ["src/index.ts", "src/internal.ts", "src/poolRedis.ts", "src/resolverAuth.ts"];
 
 export default defineConfig([
   {
@@ -28,6 +28,8 @@ export default defineConfig([
   {
     entry: entries,
     format: ["cjs"],
+    dts: true,
+    splitting: true,
     outDir: "dist/cjs",
     clean: false,
     sourcemap: true,

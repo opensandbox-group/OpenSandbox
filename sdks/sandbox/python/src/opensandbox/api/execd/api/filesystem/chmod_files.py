@@ -51,12 +51,18 @@ def _parse_response(*, client: AuthenticatedClient | Client, response: httpx.Res
         return response_200
 
     if response.status_code == 400:
-        response_400 = ErrorResponse.from_dict(response.json())
+        try:
+            response_400 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_400
 
     if response.status_code == 500:
-        response_500 = ErrorResponse.from_dict(response.json())
+        try:
+            response_500 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_500
 
@@ -84,7 +90,7 @@ def sync_detailed(
 
      Changes permissions (mode), owner, and group for one or multiple files.
     Accepts a map of file paths to permission settings including octal mode,
-    owner username, and group name.
+    owner and group names, or decimal UID/GID strings on Unix.
 
     Args:
         body (ChmodFilesBody):
@@ -117,7 +123,7 @@ def sync(
 
      Changes permissions (mode), owner, and group for one or multiple files.
     Accepts a map of file paths to permission settings including octal mode,
-    owner username, and group name.
+    owner and group names, or decimal UID/GID strings on Unix.
 
     Args:
         body (ChmodFilesBody):
@@ -145,7 +151,7 @@ async def asyncio_detailed(
 
      Changes permissions (mode), owner, and group for one or multiple files.
     Accepts a map of file paths to permission settings including octal mode,
-    owner username, and group name.
+    owner and group names, or decimal UID/GID strings on Unix.
 
     Args:
         body (ChmodFilesBody):
@@ -176,7 +182,7 @@ async def asyncio(
 
      Changes permissions (mode), owner, and group for one or multiple files.
     Accepts a map of file paths to permission settings including octal mode,
-    owner username, and group name.
+    owner and group names, or decimal UID/GID strings on Unix.
 
     Args:
         body (ChmodFilesBody):

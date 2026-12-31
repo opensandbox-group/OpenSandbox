@@ -44,7 +44,10 @@ def _parse_response(
         return response_200
 
     if response.status_code == 500:
-        response_500 = ErrorResponse.from_dict(response.json())
+        try:
+            response_500 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_500
 
@@ -71,9 +74,9 @@ def sync_detailed(
 ) -> Response[ErrorResponse | Metrics]:
     """Get system metrics
 
-     Retrieves current system resource metrics including CPU usage percentage,
-    CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-    of system resource utilization at the time of request.
+     Returns the latest collected snapshot of system resource metrics, including
+    CPU usage percentage, CPU core count, total memory, and used memory. The
+    timestamp records when the snapshot was collected.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -98,9 +101,9 @@ def sync(
 ) -> ErrorResponse | Metrics | None:
     """Get system metrics
 
-     Retrieves current system resource metrics including CPU usage percentage,
-    CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-    of system resource utilization at the time of request.
+     Returns the latest collected snapshot of system resource metrics, including
+    CPU usage percentage, CPU core count, total memory, and used memory. The
+    timestamp records when the snapshot was collected.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -121,9 +124,9 @@ async def asyncio_detailed(
 ) -> Response[ErrorResponse | Metrics]:
     """Get system metrics
 
-     Retrieves current system resource metrics including CPU usage percentage,
-    CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-    of system resource utilization at the time of request.
+     Returns the latest collected snapshot of system resource metrics, including
+    CPU usage percentage, CPU core count, total memory, and used memory. The
+    timestamp records when the snapshot was collected.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -146,9 +149,9 @@ async def asyncio(
 ) -> ErrorResponse | Metrics | None:
     """Get system metrics
 
-     Retrieves current system resource metrics including CPU usage percentage,
-    CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-    of system resource utilization at the time of request.
+     Returns the latest collected snapshot of system resource metrics, including
+    CPU usage percentage, CPU core count, total memory, and used memory. The
+    timestamp records when the snapshot was collected.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

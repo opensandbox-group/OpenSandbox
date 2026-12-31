@@ -44,6 +44,10 @@ from httpx import (
     WriteTimeout,
 )
 
+from opensandbox.api.diagnostic.errors import (
+    UnexpectedStatus as DiagnosticUnexpectedStatus,
+)
+from opensandbox.api.egress.errors import UnexpectedStatus as EgressUnexpectedStatus
 from opensandbox.api.execd.errors import UnexpectedStatus as ExecdUnexpectedStatus
 from opensandbox.api.lifecycle.errors import (
     UnexpectedStatus as LifecycleUnexpectedStatus,
@@ -62,7 +66,12 @@ from opensandbox.transport._decision import parse_retry_after
 
 logger = logging.getLogger(__name__)
 
-UNEXPECTED_STATUS_TYPES = (LifecycleUnexpectedStatus, ExecdUnexpectedStatus)
+UNEXPECTED_STATUS_TYPES = (
+    LifecycleUnexpectedStatus,
+    ExecdUnexpectedStatus,
+    EgressUnexpectedStatus,
+    DiagnosticUnexpectedStatus,
+)
 
 
 class ExceptionConverter:
@@ -294,22 +303,11 @@ def _convert_httpx_error_to_api_exception(e: Exception) -> SandboxApiException:
 
 
 def _parse_error_body(body: Any) -> SandboxError | None:
-    """
-    Parse error body to extract SandboxError information.
-
-    Similar to Kotlin SDK's parseSandboxError function.
-
-    Args:
-        body: The error response body (bytes, str, or dict)
-
-    Returns:
-        SandboxError if parsing succeeds, None otherwise
-    """
+    """Parse bytes, text, or a mapping; return None if no error can be extracted."""
     if body is None:
         return None
 
     try:
-        # Convert bytes to string
         if isinstance(body, bytes):
             if not body:
                 return None
@@ -318,7 +316,6 @@ def _parse_error_body(body: Any) -> SandboxError | None:
         if isinstance(body, str) and not body:
             return None
 
-        # Parse JSON string
         if isinstance(body, str):
             try:
                 body = json.loads(body)

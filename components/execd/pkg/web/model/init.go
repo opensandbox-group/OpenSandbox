@@ -47,7 +47,9 @@ type RuntimeInitRequest struct {
 
 	// AccessTokenHash is "sha256:<hex>" of the raw execd API token. The raw
 	// token never reaches execd; after apply, API auth verifies request
-	// tokens against this hash.
+	// tokens against this hash. Subsequent authenticated /internal/init calls
+	// may rotate this hash; omitting it preserves the active hash only when
+	// sandboxId is unchanged (never across a sandbox rebind).
 	AccessTokenHash string `json:"accessTokenHash,omitempty"`
 
 	// Envs are the sandbox-level user envs, applied with replace semantics:
@@ -63,6 +65,12 @@ type RuntimeInitRequest struct {
 	// Telemetry carries dynamic observability attributes (tenant, plan...)
 	// attached to metrics alongside sandbox_id/generation.
 	Telemetry *RuntimeInitTelemetry `json:"telemetry,omitempty"`
+
+	// CABundle delivers one or more PEM-encoded CA certificates to install
+	// into the sandbox trust store and expose to language runtimes via default
+	// CA environment variables. Omitted (nil) preserves the currently installed
+	// bundle; an explicit empty string clears previously managed certificates.
+	CABundle *string `json:"caBundle,omitempty"`
 
 	// PreserveRuntimeState skips the destructive runtime reset and only
 	// replaces the sandbox-scoped binding. Control planes restoring a runtime
@@ -96,13 +104,18 @@ type RuntimeInitResponse struct {
 
 // RuntimeReadyResponse reports runtime-init readiness on GET /ready.
 type RuntimeReadyResponse struct {
-	Initialized bool   `json:"initialized"`
-	SandboxID   string `json:"sandboxId,omitempty"`
-	Generation  uint64 `json:"generation,omitempty"`
+	Initialized    bool     `json:"initialized"`
+	SandboxID      string   `json:"sandboxId,omitempty"`
+	Generation     uint64   `json:"generation,omitempty"`
+	CAFingerprints []string `json:"caFingerprints,omitempty"`
 }
 
-// RuntimeInitStatus advertises the runtime-init protocol version on the
-// capabilities endpoint so control planes can detect support.
+// RuntimeInitStatus advertises the internal runtime-init protocol version and
+// optional feature bits on GET /v1/isolated/capabilities so control planes can
+// detect support during rolling upgrades. Like /internal/init and /ready, it is
+// an internal control-plane extension and is intentionally omitted from the
+// public SDK OpenAPI contract (specs/execd-api.yaml).
 type RuntimeInitStatus struct {
-	Version int `json:"version"`
+	Version  int  `json:"version"`
+	CABundle bool `json:"caBundle,omitempty"`
 }

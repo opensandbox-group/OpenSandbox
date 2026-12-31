@@ -4,10 +4,9 @@
 
 ### Prerequisites
 
-- **Go 1.25+** — match `go.mod`
+- **Go 1.26+** — match `go.mod`
 - **Make** — build automation
-- **C compiler and static libc (Linux only)** — build the fail-closed
-  isolated-session workload gate
+- **C compiler and static libc (Linux only)** — build the fail-closed isolated-session workload gate
 - **Docker/Podman** — containerized testing (optional)
 - **Jupyter Server** — required for integration tests
 
@@ -19,9 +18,7 @@ go mod download
 make build        # → bin/execd (+ bin/opensandbox-session-gate on Linux)
 ```
 
-The published execd container already installs the isolated-session gate. For
-a Linux source build that will serve isolated-session APIs, install the gate
-at its fixed trusted runtime path before starting execd:
+The published execd container already installs the isolated-session gate. For a Linux source build that will serve isolated-session APIs, install the gate at its fixed trusted runtime path before starting execd:
 
 ```bash
 make build-session-gate
@@ -31,12 +28,7 @@ sudo make install-session-gate
 #   /opt/opensandbox/opensandbox-session-gate    (execd runtime)
 ```
 
-The build and install are deliberately separate so compilation never runs
-under `sudo`; the install target only copies the previously built helper.
-The `/opt/opensandbox` directory and gate must remain root-owned and must not
-be group- or world-writable. Plain execd APIs can run without the gate, but
-`/v1/isolated/capabilities` reports `available: false` and isolated-session
-creation fails closed when the gate is absent or untrusted.
+The build and install are deliberately separate so compilation never runs under `sudo`; the install target only copies the previously built helper. The `/opt/opensandbox` directory and gate must remain root-owned and must not be group- or world-writable. Plain execd APIs can run without the gate, but `/v1/isolated/capabilities` reports `available: false` and isolated-session creation fails closed when the gate is absent or untrusted.
 
 ## Project Structure
 
@@ -67,7 +59,7 @@ execd/
 │   │   └── hardening_*.go  # Pre-exec hardening floor (OSEP-0018)
 │   ├── jupyter/            # Jupyter HTTP/WebSocket client
 │   ├── isolation/          # bwrap isolator, capability probe, upper-dir GC
-│   ├── lifecycle/          # preStart and periodic hooks
+│   ├── lifecycle/          # preStart and periodic hooks, and their status
 │   ├── sessionresource/    # Session namespace pin management
 │   ├── vfs/                # Virtual FS interface for file handlers
 │   ├── ebpf/               # eBPF observation layer (execd-ebpf variant)
@@ -91,6 +83,17 @@ execd/
 go test ./pkg/...
 go test -v -cover ./pkg/...
 ```
+
+### Process QoS tests (Linux)
+
+The core QoS tests compile the native launcher and a small Linux process probe with `cc`. They exercise the real scheduling, resource-limit and procfs operations, including unsupported operations injected with seccomp, ENTRYPOINT tiers, and command/session routing:
+
+```bash
+go test -count=1 ./pkg/isolation -run 'TestLoadConfigQoS'
+go test -count=1 ./pkg/runtime -run 'TestQoS|TestHardening'
+```
+
+Run the runtime tests both unprivileged and as root in a disposable Linux environment: root exercises launcher-side UID/GID changes, while unprivileged execution verifies that no extra capabilities are required. The isolated-session routing fixture does not replace real bwrap integration tests. QoS tests assert initial settings, not OOM victim selection or latency guarantees; performance claims require separate controlled contention/quota measurements. Build and distribute execd and `opensandbox-launcher` together because their binary policy version must match.
 
 ### Integration Tests
 
@@ -157,6 +160,4 @@ make build-session-gate
 sudo make install-session-gate  # Linux isolated-session runtime prerequisite
 ```
 
-`make multi-build` produces execd binaries for compile checks only. Use the
-multi-architecture Docker build for a complete Linux runtime containing the
-matching statically linked session gate.
+`make multi-build` produces execd binaries for compile checks only. Use the multi-architecture Docker build for a complete Linux runtime containing the matching statically linked session gate.

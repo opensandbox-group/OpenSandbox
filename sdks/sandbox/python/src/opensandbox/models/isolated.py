@@ -403,6 +403,9 @@ class HardeningStatus(BaseModel):
     ebpf: HardeningLayerState | None = Field(
         default=None, description="eBPF exec/connect/privilege observation"
     )
+    cgroup_qos: HardeningLayerState | None = Field(
+        default=None, description="Cgroup v2 system/workload QoS isolation"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -433,11 +436,19 @@ class IsolatedCapabilities(BaseModel):
     userns_available: bool = Field(
         default=False, description="Whether userns uid mode is available"
     )
-    commit_supported: bool = Field(
-        default=False, description="Whether commit is supported"
+    setpriv_net_available: bool = Field(
+        default=False,
+        description=(
+            "Whether sessions using uid_mode setpriv can also create the private "
+            "network namespace required by share_net=false."
+        ),
     )
-    diff_supported: bool = Field(
-        default=False, description="Whether diff is supported"
+    userns_net_available: bool = Field(
+        default=False,
+        description=(
+            "Whether sessions using uid_mode userns can also create the private "
+            "network namespace required by share_net=false."
+        ),
     )
     hardening: HardeningStatus | None = Field(
         default=None,

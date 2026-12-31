@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Tests for CommandsAdapterSync.set_env (runtime env variable injection)."""
-
 from __future__ import annotations
 
 import json
@@ -41,6 +39,11 @@ _GOLDEN_SIMPLE_COMMAND = (
     "'EXECD_ENVS is not set; cannot persist environment variable MY_TOKEN' "
     ">&2; exit 1; fi\n"
     'mkdir -p "$(dirname "$EXECD_ENVS")"\n'
+    'if [ -s "$EXECD_ENVS" ]; then\n'
+    '  if ! last=$(tail -c 1 2>/dev/null < "$EXECD_ENVS") || [ -n "$last" ]; then\n'
+    "    printf '\\n' >> \"$EXECD_ENVS\" || exit 1\n"
+    "  fi\n"
+    "fi\n"
     "printf '%s\\n' 'MY_TOKEN='\\''value'\\''' >> \"$EXECD_ENVS\""
 )
 

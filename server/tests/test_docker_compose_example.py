@@ -57,3 +57,26 @@ def test_compose_example_pins_a_released_server_image() -> None:
     )
     assert release["metadata"]["channel"] == "stable"
     assert release["images"]["server"]["tag"] == tag
+
+
+def test_compose_example_persists_server_state_across_recreation() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    compose = yaml.safe_load(
+        (repo_root / "server/docker-compose.example.yaml").read_text(encoding="utf-8")
+    )
+    server = compose["services"]["opensandbox-server"]
+    mounts = [str(mount) for mount in server.get("volumes", [])]
+
+    state_mounts = [mount for mount in mounts if mount.split(":")[1:2] == ["/root/.opensandbox"]]
+    assert len(state_mounts) == 1, (
+        "opensandbox-server must mount a persistent volume at /root/.opensandbox; "
+        "otherwise renew-expiration and metadata overrides stored there are lost "
+        "when the container is recreated"
+    )
+
+    source, target, *options = state_mounts[0].split(":")
+    assert target == "/root/.opensandbox"
+    assert source in compose.get("volumes", {}), (
+        f"{source!r} must be a named Compose volume so it survives --force-recreate"
+    )
+    assert not any(option == "ro" for option in options), "the state volume must be writable"

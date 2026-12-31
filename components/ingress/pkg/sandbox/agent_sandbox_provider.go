@@ -54,16 +54,76 @@ type AgentSandboxProvider struct {
 	gvr             schema.GroupVersionResource
 }
 
-func NewAgentSandboxProvider(config *rest.Config, resyncPeriod time.Duration) *AgentSandboxProvider {
+func NewAgentSandboxProvider(config *rest.Config, resyncPeriod time.Duration) (*AgentSandboxProvider, error) {
+	if config == nil {
+		return nil, errors.New("kubernetes rest config is required")
+	}
 	dyn, err := dynamic.NewForConfig(config)
 	if err != nil {
-		panic(fmt.Sprintf("failed to create dynamic client: %v", err))
+		return nil, fmt.Errorf("create dynamic client: %w", err)
 	}
 
 	return newAgentSandboxProviderWithClient(dyn, resyncPeriod)
 }
 
-func newAgentSandboxProviderWithClient(dyn dynamic.Interface, resyncPeriod time.Duration) *AgentSandboxProvider {
+// slimAgentSandbox replaces *unstructured.Unstructured in the dynamic informer cache
+// to avoid retaining nested map[string]any, spec.podTemplate, and managedFields.
+// Embedding metav1.ObjectMeta satisfies client-go's DeletionHandlingMetaNamespaceKeyFunc.
+type slimAgentSandbox struct {
+	metav1.ObjectMeta
+	hasStatus   bool
+	ready       bool
+	readyReason string
+	readyMsg    string
+	serviceFQDN string
+}
+
+func toSlimAgentSandbox(u *unstructured.Unstructured) *slimAgentSandbox {
+	slim := &slimAgentSandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            u.GetName(),
+			Namespace:       u.GetNamespace(),
+			UID:             u.GetUID(),
+			ResourceVersion: u.GetResourceVersion(),
+			Annotations: pickNonEmptyAnnotations(
+				u.GetAnnotations(),
+				AnnotationSecureAccess,
+				AnnotationAccessToken,
+			),
+		},
+	}
+
+	if status, ok := u.Object["status"].(map[string]any); ok {
+		slim.hasStatus = true
+		slim.ready, slim.readyReason, slim.readyMsg = checkSandboxReadyCondition(status)
+		slim.serviceFQDN, _ = status["serviceFQDN"].(string)
+	}
+	return slim
+}
+
+func trimAgentSandboxForIngress(obj any) (any, error) {
+	switch s := obj.(type) {
+	case cache.DeletedFinalStateUnknown, *slimAgentSandbox:
+		return s, nil
+	case *unstructured.Unstructured:
+		return toSlimAgentSandbox(s), nil
+	default:
+		return obj, nil
+	}
+}
+
+func agentSandboxNameIndexFunc(obj any) ([]string, error) {
+	switch s := obj.(type) {
+	case *slimAgentSandbox:
+		return []string{s.GetName()}, nil
+	case *unstructured.Unstructured:
+		return []string{s.GetName()}, nil
+	default:
+		return []string{}, nil
+	}
+}
+
+func newAgentSandboxProviderWithClient(dyn dynamic.Interface, resyncPeriod time.Duration) (*AgentSandboxProvider, error) {
 	gvr := schema.GroupVersionResource{
 		Group:    agentSandboxGroup,
 		Version:  agentSandboxVersion,
@@ -78,23 +138,20 @@ func newAgentSandboxProviderWithClient(dyn dynamic.Interface, resyncPeriod time.
 	)
 
 	informer := factory.ForResource(gvr).Informer()
+	if err := informer.SetTransform(trimAgentSandboxForIngress); err != nil {
+		return nil, fmt.Errorf("set AgentSandbox transform: %w", err)
+	}
 	if err := informer.AddIndexers(cache.Indexers{
-		sandboxNameIndex: func(obj any) ([]string, error) {
-			u, ok := obj.(*unstructured.Unstructured)
-			if !ok {
-				return []string{}, nil
-			}
-			return []string{u.GetName()}, nil
-		},
+		sandboxNameIndex: agentSandboxNameIndexFunc,
 	}); err != nil {
-		panic(fmt.Sprintf("failed to add AgentSandbox indexer: %v", err))
+		return nil, fmt.Errorf("add AgentSandbox indexer: %w", err)
 	}
 
 	return &AgentSandboxProvider{
 		informerFactory: factory,
 		informer:        informer,
 		gvr:             gvr,
-	}
+	}, nil
 }
 
 func agentSandboxResourceName(sandboxId string) string {
@@ -107,16 +164,19 @@ func toDNS1035Label(value, prefix string) string {
 	normalized = dns1035DuplicateHyphens.ReplaceAllString(normalized, "-")
 	normalized = strings.Trim(normalized, "-")
 
-	hash := sha256.Sum256([]byte(value))
-	suffix := hex.EncodeToString(hash[:])[:8]
+	hashSuffix := func() string {
+		hash := sha256.Sum256([]byte(value))
+		return hex.EncodeToString(hash[:])[:8]
+	}
 
 	if normalized == "" {
-		normalized = prefix + "-" + suffix
+		normalized = prefix + "-" + hashSuffix()
 	} else if !startsWithLetter(normalized) {
 		normalized = prefix + "-" + normalized
 	}
 
 	if len(normalized) > validation.DNS1035LabelMaxLength {
+		suffix := hashSuffix()
 		maxBase := validation.DNS1035LabelMaxLength - len(suffix) - 1
 		base := normalized
 		if len(base) > maxBase {
@@ -162,7 +222,7 @@ func resourceNameCandidates(sandboxId string) []string {
 	return candidates
 }
 
-func (a *AgentSandboxProvider) lookupAgentSandbox(sandboxId string) (*unstructured.Unstructured, error) {
+func (a *AgentSandboxProvider) lookupAgentSandbox(sandboxId string) (*slimAgentSandbox, error) {
 	candidates := resourceNameCandidates(sandboxId)
 	for _, name := range candidates {
 		indexed, err := a.informer.GetIndexer().ByIndex(sandboxNameIndex, name)
@@ -170,15 +230,20 @@ func (a *AgentSandboxProvider) lookupAgentSandbox(sandboxId string) (*unstructur
 			return nil, fmt.Errorf("failed to query AgentSandbox index for %q: %w", name, err)
 		}
 		matches := make([]string, 0, len(indexed))
-		var matchObj *unstructured.Unstructured
+		var matchObj *slimAgentSandbox
 		for _, item := range indexed {
-			u, ok := item.(*unstructured.Unstructured)
-			if !ok {
+			var s *slimAgentSandbox
+			switch v := item.(type) {
+			case *slimAgentSandbox:
+				s = v
+			case *unstructured.Unstructured:
+				s = toSlimAgentSandbox(v)
+			default:
 				continue
 			}
-			matches = append(matches, fmt.Sprintf("%s/%s", u.GetNamespace(), u.GetName()))
+			matches = append(matches, fmt.Sprintf("%s/%s", s.GetNamespace(), s.GetName()))
 			if matchObj == nil {
-				matchObj = u
+				matchObj = s
 			}
 		}
 		if len(matches) > 1 {
@@ -191,17 +256,43 @@ func (a *AgentSandboxProvider) lookupAgentSandbox(sandboxId string) (*unstructur
 	return nil, fmt.Errorf("%w: %s", ErrSandboxNotFound, sandboxId)
 }
 
-func (a *AgentSandboxProvider) GetEndpoint(sandboxId string) (*EndpointInfo, error) {
-	u, err := a.lookupAgentSandbox(sandboxId)
+func (a *AgentSandboxProvider) getEndpoint(sandboxId string) (*EndpointInfo, error) {
+	s, err := a.lookupAgentSandbox(sandboxId)
 	if err != nil {
 		return nil, err
 	}
-	endpoint, err := a.resolveEndpointFromSandbox(sandboxId, u)
+	ann := s.GetAnnotations()
+	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(ann)
+	if parseErr != nil {
+		return nil, fmt.Errorf("%w: %s/%s: %w", ErrResolutionUnavailable, s.GetNamespace(), s.GetName(), parseErr)
+	}
+	endpoint, err := a.resolveEndpointFromSandbox(sandboxId, s)
 	if err != nil {
 		return nil, err
+	}
+	if secureRequired {
+		ns := strings.TrimSpace(s.GetNamespace())
+		name := strings.TrimSpace(s.GetName())
+		uid := strings.TrimSpace(string(s.GetUID()))
+		if ns == "" || name == "" || uid == "" {
+			return nil, fmt.Errorf(
+				"%w: %s/%s: incomplete sandbox identity for %s",
+				ErrResolutionUnavailable,
+				s.GetNamespace(),
+				s.GetName(),
+				AnnotationSecureAccess,
+			)
+		}
+		return &EndpointInfo{
+			Endpoint:             endpoint,
+			SecureAccessRequired: true,
+			SecureAccessKeyID:    secureKeyID,
+			SandboxNamespace:     ns,
+			SandboxName:          name,
+			SandboxUID:           uid,
+		}, nil
 	}
 	accessToken := ""
-	ann := u.GetAnnotations()
 	if ann != nil {
 		accessToken = strings.TrimSpace(ann[AnnotationAccessToken])
 	}
@@ -212,26 +303,24 @@ func (a *AgentSandboxProvider) GetEndpoint(sandboxId string) (*EndpointInfo, err
 }
 
 func (a *AgentSandboxProvider) ResolveEndpoint(_ context.Context, target EndpointTarget) (*EndpointInfo, error) {
-	return a.GetEndpoint(target.SandboxID)
+	return a.getEndpoint(target.SandboxID)
 }
 
-func (a *AgentSandboxProvider) resolveEndpointFromSandbox(sandboxId string, u *unstructured.Unstructured) (string, error) {
-	status, ok := u.Object["status"].(map[string]any)
-	if !ok {
+func (a *AgentSandboxProvider) resolveEndpointFromSandbox(sandboxId string, s *slimAgentSandbox) (string, error) {
+	if !s.hasStatus {
 		return "", fmt.Errorf("%w: sandbox %s missing status", ErrSandboxNotReady, sandboxId)
 	}
 
 	// Check ready condition first; must be Ready=True to proceed.
-	if ready, reason, message := a.checkSandboxReadyCondition(status); !ready {
-		return "", fmt.Errorf("%w: sandbox %s not ready (%s: %s)", ErrSandboxNotReady, sandboxId, reason, message)
+	if !s.ready {
+		return "", fmt.Errorf("%w: sandbox %s not ready (%s: %s)", ErrSandboxNotReady, sandboxId, s.readyReason, s.readyMsg)
 	}
 
-	serviceFQDN, _ := status["serviceFQDN"].(string)
-	if serviceFQDN == "" {
+	if s.serviceFQDN == "" {
 		return "", fmt.Errorf("%w: sandbox %s has no serviceFQDN", ErrSandboxNotReady, sandboxId)
 	}
 
-	return serviceFQDN, nil
+	return s.serviceFQDN, nil
 }
 
 func (a *AgentSandboxProvider) Start(ctx context.Context) error {
@@ -248,7 +337,7 @@ func (a *AgentSandboxProvider) Start(ctx context.Context) error {
 // Returns (isReady, reason, message).
 //
 // https://github.com/kubernetes-sigs/agent-sandbox/blob/main/controllers/sandbox_controller.go#L195
-func (a *AgentSandboxProvider) checkSandboxReadyCondition(status map[string]any) (bool, string, string) {
+func checkSandboxReadyCondition(status map[string]any) (bool, string, string) {
 	conds, ok := status["conditions"].([]any)
 	if !ok {
 		return false, "NoConditions", "no sandbox conditions reported"

@@ -155,6 +155,9 @@ type SourceStream struct {
 	LatePending          bool               `json:"late_pending,omitempty"`
 	Ended                bool               `json:"ended,omitempty"`
 	RepairDeadline       *time.Time         `json:"repair_deadline,omitempty"`
+	// UnadoptedDeadline is when a terminated stream whose log directory never
+	// appeared may be forgotten. It is unset once the stream is adopted.
+	UnadoptedDeadline *time.Time `json:"unadopted_deadline,omitempty"`
 }
 
 // OutcomeSnapshot is the persisted decoupled form of api.SourceOutcome. It is
@@ -177,6 +180,7 @@ type SinkStream struct {
 	Device               uint64                `json:"device,omitempty"`
 	Inode                uint64                `json:"inode,omitempty"`
 	CRC64State           []byte                `json:"crc64_state,omitempty"`
+	OSSChecksum          *OSSChecksumState     `json:"oss_checksum,omitempty"`
 	ObjectKey            string                `json:"object_key"`
 	AppendIntent         *AppendIntent         `json:"append_intent,omitempty"`
 	GenerationTransition *GenerationTransition `json:"generation_transition,omitempty"`
@@ -186,6 +190,15 @@ type SinkStream struct {
 	FinalizedRevision    uint64                `json:"finalized_revision,omitempty"`
 	CleanupPhase         string                `json:"cleanup_phase,omitempty"`
 	CleanupPath          string                `json:"cleanup_path,omitempty"`
+}
+
+// OSSChecksumState binds the cumulative CRC to its object and byte position.
+// Older agents ignore this field and reserve CRC64State for the file sink.
+type OSSChecksumState struct {
+	Generation    uint64  `json:"generation"`
+	Position      int64   `json:"position"`
+	CRC64         uint64  `json:"crc64"`
+	ExpectedCRC64 *uint64 `json:"expected_crc64,omitempty"` // CRC after the pending append
 }
 
 // AppendIntent records an append that may or may not have reached storage
@@ -312,7 +325,6 @@ func (d *DB) initialize() error {
 	})
 }
 
-// Close releases the database file.
 func (d *DB) Close() error { return d.db.Close() }
 
 // WriterID returns the stable per-database writer identity used in object
@@ -445,7 +457,6 @@ func (d *DB) ListFileCheckpoints(streamRef string) ([]FileCheckpoint, error) {
 	return out, err
 }
 
-// GetSourceStream returns a stream's Source recovery record.
 func (d *DB) GetSourceStream(streamRef string) (SourceStream, bool, error) {
 	var out SourceStream
 	found, err := d.get(bucketSource, stateKey("stream", streamRef), &out)

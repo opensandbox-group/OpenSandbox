@@ -574,6 +574,7 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 		id:            "watcher-join",
 		opts:          &IsolatedSessionOptions{},
 		cmd:           &exec.Cmd{Process: &os.Process{Pid: 424242}},
+		identity:      isolation.WorkloadIdentity{PID: 424244},
 		stdin:         stdin,
 		stdout:        stdoutReader,
 		processWaited: make(chan struct{}),
@@ -599,7 +600,6 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
 	runDone := make(chan error, 1)
 	go func() {
 		runDone <- runner.RunInIsolatedSession(
@@ -611,8 +611,10 @@ func TestRunWaitsForCancellationWatcherBeforeUnlock(t *testing.T) {
 		)
 	}()
 
-	<-signalEntered
+	// Cancel once the script is written, so the run is underway.
 	<-scriptReceived
+	cancel()
+	<-signalEntered
 	close(allowResponse)
 	select {
 	case err := <-runDone:

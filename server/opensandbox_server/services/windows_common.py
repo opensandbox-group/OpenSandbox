@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import re
+from decimal import Decimal
 from typing import Optional, TYPE_CHECKING
 
 from fastapi import HTTPException, status
@@ -34,7 +35,8 @@ WINDOWS_USER_PORTS_ENV = "USER_PORTS"
 WINDOWS_RAM_SIZE_ENV = "RAM_SIZE"
 WINDOWS_CPU_CORES_ENV = "CPU_CORES"
 WINDOWS_DISK_SIZE_ENV = "DISK_SIZE"
-_WINDOWS_SIZE_PATTERN = re.compile(r"^\s*(\d+)\s*([a-zA-Z]*)\s*$")
+# Decimal amounts (``4.5Gi``) are accepted, as in Kubernetes quantities and parse_memory_limit.
+_WINDOWS_SIZE_PATTERN = re.compile(r"^\s*(\d+(?:\.\d+)?|\.\d+)\s*([a-zA-Z]*)\s*$")
 WINDOWS_MIN_CPU_NANO_CPUS = 2_000_000_000
 WINDOWS_MIN_MEMORY_GB = 4
 WINDOWS_MIN_DISK_GB = 64
@@ -91,17 +93,37 @@ def _normalize_windows_size_env(limit_value: Optional[str]) -> Optional[str]:
     if not match:
         return None
 
-    amount = int(match.group(1))
+    amount = Decimal(match.group(1))
     unit = (match.group(2) or "").lower()
     if amount <= 0:
         return None
     if unit in {"g", "gi", "gb"}:
-        return f"{amount}G"
+        return f"{math.ceil(amount)}G"
     if unit in {"m", "mi", "mb"}:
         return f"{max(1, math.ceil(amount / 1024))}G"
     if unit in {"t", "ti", "tb"}:
-        return f"{amount * 1024}G"
+        return f"{math.ceil(amount * 1024)}G"
     return None
+
+
+def _windows_size_meets_minimum(limit_value: Optional[str], minimum_gb: int) -> bool:
+    """Compare the requested size, not the ceil'd dockur gigabyte env value."""
+    if not limit_value:
+        return False
+    match = _WINDOWS_SIZE_PATTERN.match(limit_value)
+    if not match:
+        return False
+    amount = Decimal(match.group(1))
+    unit = (match.group(2) or "").lower()
+    if amount <= 0:
+        return False
+    if unit in {"g", "gi", "gb"}:
+        return amount >= minimum_gb
+    if unit in {"m", "mi", "mb"}:
+        return amount >= minimum_gb * 1024
+    if unit in {"t", "ti", "tb"}:
+        return amount * 1024 >= minimum_gb
+    return False
 
 
 def inject_windows_resource_limits_env(
@@ -172,8 +194,7 @@ def validate_windows_resource_limits(resource_limits: Optional[dict[str, str]]) 
 
     memory_limit = resource_limits.get("memory")
     if memory_limit is not None:
-        normalized_memory = _normalize_windows_size_env(memory_limit)
-        if normalized_memory is None or int(normalized_memory[:-1]) < WINDOWS_MIN_MEMORY_GB:
+        if not _windows_size_meets_minimum(memory_limit, WINDOWS_MIN_MEMORY_GB):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={
@@ -191,8 +212,7 @@ def validate_windows_resource_limits(resource_limits: Optional[dict[str, str]]) 
         or resource_limits.get("ephemeral-storage")
     )
     if disk_limit is not None:
-        normalized_disk = _normalize_windows_size_env(disk_limit)
-        if normalized_disk is None or int(normalized_disk[:-1]) < WINDOWS_MIN_DISK_GB:
+        if not _windows_size_meets_minimum(disk_limit, WINDOWS_MIN_DISK_GB):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={

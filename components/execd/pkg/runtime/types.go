@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"time"
@@ -24,13 +25,16 @@ import (
 
 // ExecuteResultHook groups execution callbacks.
 type ExecuteResultHook struct {
-	OnExecuteInit     func(context string)
-	OnExecuteResult   func(result map[string]any, count int)
-	OnExecuteStatus   func(status string)
-	OnExecuteStdout   func(stdout string) //nolint:predeclared
-	OnExecuteStderr   func(stderr string) //nolint:predeclared
-	OnExecuteError    func(err *execute.ErrorOutput)
-	OnExecuteComplete func(executionTime time.Duration)
+	// OnCommandAllocated runs once before every other command callback or goroutine.
+	// It binds internal correlation without emitting init or committing headers.
+	OnCommandAllocated func(commandID string)
+	OnExecuteInit      func(context string)
+	OnExecuteResult    func(result map[string]any, count int)
+	OnExecuteStatus    func(status string)
+	OnExecuteStdout    func(stdout string) //nolint:predeclared
+	OnExecuteStderr    func(stderr string) //nolint:predeclared
+	OnExecuteError     func(err *execute.ErrorOutput)
+	OnExecuteComplete  func(executionTime time.Duration)
 }
 
 // ExecuteCodeRequest represents a code execution request with context and hooks.
@@ -44,7 +48,18 @@ type ExecuteCodeRequest struct {
 	Envs     map[string]string `json:"envs"`
 	Uid      *uint32           `json:"uid,omitempty"`
 	Gid      *uint32           `json:"gid,omitempty"`
-	Hooks    ExecuteResultHook
+	// RequestID is the ingress request id (X-Request-Id header). It is wrapped
+	// into the launched shell argv so runtime audit events (Tetragon
+	// process_exec) can be correlated to the ingress request.
+	RequestID string `json:"request_id,omitempty"`
+	// CancelOnDisconnect binds a foreground execution to RequestContext so a
+	// client disconnect cancels it. The default leaves execution detached.
+	CancelOnDisconnect bool `json:"cancel_on_disconnect,omitempty"`
+	// RequestContext is the caller's HTTP request context. It is only used
+	// when CancelOnDisconnect is true and the execution is foreground; it is
+	// not part of the wire schema.
+	RequestContext context.Context `json:"-"`
+	Hooks          ExecuteResultHook
 }
 
 // SetDefaultHooks installs stdout logging fallbacks for unset hooks.
@@ -100,7 +115,13 @@ type bashSession struct {
 	env     map[string]string
 	cwd     string
 
-	// currentProcessPid is the pid of the active run's process group leader (bash).
-	// Set after cmd.Start(), cleared when run() returns. Used by close() to kill the process group.
-	currentProcessPid int
+	// activeRuns holds a termination callback for each active run. Runs may
+	// overlap, so each run adds its callback after cmd.Start() and removes it
+	// once the process is reaped. interrupt() and close() snapshot and invoke
+	// the callbacks after releasing mu.
+	activeRuns map[uint64]func()
+	nextRunID  uint64
+	// interrupts counts interrupt() calls. A run that sees it change before its
+	// process is tracked was interrupted while starting.
+	interrupts uint64
 }

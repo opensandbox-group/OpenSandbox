@@ -40,14 +40,10 @@ osb config show -o json
 
 Treat these as distinct categories:
 
-- sandbox-only content operations
-  `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
-- host-to-sandbox transfer
-  `upload`
-- sandbox-to-host transfer
-  `download`
-- discovery before modification
-  `search`, then `info`
+- sandbox-only content operations `cat`, `write`, `replace`, `mv`, `mkdir`, `rm`, `rmdir`, `info`, `chmod`
+- host-to-sandbox transfer `upload`
+- sandbox-to-host transfer `download`
+- discovery before modification `search`, then `info`
 
 If the path is uncertain, search first. If the file boundary crosses between host and sandbox, use `upload` or `download` instead of `write` or `cat`.
 
@@ -75,6 +71,12 @@ osb file info <sandbox-id> /workspace/main.py -o json
 ```
 
 ## Sandbox-Only File Edits
+
+For large text files, request only the lines you need. `--offset` starts at line 1 by default and `--limit` caps the number of lines returned.
+
+```bash
+osb file cat <sandbox-id> /workspace/app.log --offset 101 --limit 20 -o raw
+```
 
 Read and write:
 
@@ -143,8 +145,10 @@ Set permissions:
 
 ```bash
 osb file chmod <sandbox-id> /path/to/script --mode 755 -o json
-osb file chmod <sandbox-id> /path/to/file --mode 644 --owner root --group root -o json
+osb file chmod <sandbox-id> /path/to/file --mode 0644 --owner root --group root -o json
 ```
+
+Use octal digits from `0` through `7777` for `--mode` on `write`, `mkdir`, and `chmod`. Leading zeros are optional.
 
 Use `info` after `chmod` when the user needs to confirm mode, ownership, or timestamps changed as expected.
 

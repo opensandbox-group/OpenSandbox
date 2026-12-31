@@ -19,14 +19,30 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import httpx
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.sync.manager import SandboxManagerSync
 from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.transport._deadline_sync import DEADLINE_EXTENSION
 
 from opensandbox_cli.output import OutputFormatter
+
+
+class _WaitTransport(httpx.BaseTransport):
+    def __init__(self, inner: httpx.BaseTransport, deadline: float) -> None:
+        self.inner = inner
+        self.deadline = deadline
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        # The SDK enforces this absolute deadline across retries and socket reads.
+        request.extensions[DEADLINE_EXTENSION] = min(
+            self.deadline,
+            request.extensions.get(DEADLINE_EXTENSION, self.deadline),
+        )
+        return self.inner.handle_request(request)
 
 
 @dataclass
@@ -40,15 +56,14 @@ class ClientContext:
     _connection_config: ConnectionConfigSync | None = field(
         default=None, init=False, repr=False
     )
-    _manager: SandboxManagerSync | None = field(
+    _owned_transport: httpx.BaseTransport | None = field(
         default=None, init=False, repr=False
     )
-    _devops_client: httpx.Client | None = field(
+    _manager: SandboxManagerSync | None = field(
         default=None, init=False, repr=False
     )
 
     def __post_init__(self) -> None:
-        """Initialize a default human-readable formatter for the command context."""
         self.output = OutputFormatter(
             "table",
             color=self.resolved_config.get("color", True),
@@ -58,31 +73,20 @@ class ClientContext:
     def connection_config(self) -> ConnectionConfigSync:
         if self._connection_config is None:
             cfg = self.resolved_config
+            # Passing `transport` marks ConnectionConfigSync.owns_transport False so
+            # individual Sandbox/Manager close() calls do not tear down the shared
+            # pool mid-command; ClientContext.close() closes it at CLI exit.
+            transport = ConnectionConfigSync().new_owned_transport()
+            self._owned_transport = transport
             self._connection_config = ConnectionConfigSync(
                 api_key=cfg.get("api_key"),
                 domain=cfg.get("domain"),
                 protocol=cfg.get("protocol", "http"),
                 request_timeout=timedelta(seconds=cfg.get("request_timeout", 30)),
                 use_server_proxy=cfg.get("use_server_proxy", False),
+                transport=transport,
             )
         return self._connection_config
-
-    def get_devops_client(self) -> httpx.Client:
-        """Return a cached HTTP client for experimental diagnostics endpoints."""
-        if self._devops_client is None:
-            config = self.connection_config
-            headers = dict(config.headers)
-            headers.setdefault("Accept", "text/plain")
-            headers.setdefault("User-Agent", config.user_agent)
-            if config.api_key:
-                headers["OPEN-SANDBOX-API-KEY"] = config.api_key
-
-            self._devops_client = httpx.Client(
-                base_url=config.get_base_url(),
-                headers=headers,
-                timeout=config.request_timeout.total_seconds(),
-            )
-        return self._devops_client
 
     def get_manager(self) -> SandboxManagerSync:
         """Return a lazily-created ``SandboxManagerSync``."""
@@ -91,12 +95,27 @@ class ClientContext:
         return self._manager
 
     def connect_sandbox(
-        self, sandbox_id: str, *, skip_health_check: bool = True
+        self,
+        sandbox_id: str,
+        *,
+        skip_health_check: bool = True,
+        deadline: float | None = None,
     ) -> SandboxSync:
-        """Connect to an existing sandbox by ID."""
+        config = self.connection_config
+        if deadline is not None:
+            assert config.transport is not None
+            transport = _WaitTransport(config.transport, deadline)
+            return SandboxSync.connect(
+                sandbox_id,
+                connection_config=config.model_copy(update={"transport": transport}),
+                skip_health_check=skip_health_check,
+                connect_timeout=timedelta(
+                    seconds=min(30, max(0, deadline - monotonic()))
+                ),
+            )
         return SandboxSync.connect(
             sandbox_id,
-            connection_config=self.connection_config,
+            connection_config=config,
             skip_health_check=skip_health_check,
         )
 
@@ -110,13 +129,13 @@ class ClientContext:
         return formatter
 
     def close(self) -> None:
-        """Release resources."""
         if self._manager is not None:
             self._manager.close()
             self._manager = None
-        if self._devops_client is not None:
-            self._devops_client.close()
-            self._devops_client = None
-        if self._connection_config is not None:
-            self._connection_config.close_transport_if_owned()
-            self._connection_config = None
+        if self._owned_transport is not None:
+            try:
+                self._owned_transport.close()
+            except Exception:
+                pass
+            self._owned_transport = None
+        self._connection_config = None

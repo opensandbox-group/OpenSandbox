@@ -14,6 +14,7 @@
 
 import { DEFAULT_USER_AGENT } from "../core/constants.js";
 import type { ConnectionConfig } from "../config/connection.js";
+import { createRedirectSafeFetch } from "../config/redirectFetch.js";
 
 const DISABLE_METRICS_ENV = "OPENSANDBOX_DISABLE_METRICS";
 
@@ -53,18 +54,11 @@ export function reportSandboxCreateMetric(
     createDurationMs: number;
     success: boolean;
   }
-): void {
+): Promise<void> {
   if (metricsDisabled(connectionConfig)) {
-    return;
+    return Promise.resolve();
   }
 
-  // Telemetry is best-effort and MUST NOT surface any exception to the
-  // caller. This function is also invoked from Sandbox.create's failure
-  // path; any exception thrown here — payload/URL/headers construction, a
-  // custom `fetch` that throws synchronously on an invalid URL, or
-  // `JSON.stringify` failing on an unserializable value — would otherwise
-  // replace the original create failure. Guard the whole body so every
-  // telemetry failure is swallowed.
   try {
     const payload: SandboxCreateMetricsPayload = {
       eventType: "sandbox.create",
@@ -78,14 +72,15 @@ export function reportSandboxCreateMetric(
       payload.image = opts.image;
     }
 
-    const url = `${connectionConfig.getBaseUrl().replace(/\/$/, "")}/metrics/events`;
+    const baseUrl = connectionConfig.getBaseUrl();
+    const url = `${baseUrl.replace(/\/$/, "")}/metrics/events`;
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       ...(connectionConfig.headers ?? {}),
     };
     if (
       connectionConfig.apiKey &&
-      !headers["OPEN-SANDBOX-API-KEY"]
+      !Object.keys(headers).some((name) => name.toLowerCase() === "open-sandbox-api-key")
     ) {
       headers["OPEN-SANDBOX-API-KEY"] = connectionConfig.apiKey;
     }
@@ -97,12 +92,20 @@ export function reportSandboxCreateMetric(
         connectionConfig.userAgent || DEFAULT_USER_AGENT;
     }
 
-    void connectionConfig
-      .fetch(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(payload),
-      })
+    // Report through the redirect-safe transport so the API key is never
+    // replayed if the lifecycle endpoint redirects cross-origin.
+    const timeoutMs =
+      connectionConfig.requestTimeoutSeconds > 0
+        ? Math.min(5_000, connectionConfig.requestTimeoutSeconds * 1000)
+        : 5_000;
+    const fetchImpl = createRedirectSafeFetch(baseUrl, connectionConfig.fetch, {
+      overallTimeoutMs: timeoutMs,
+    });
+    return fetchImpl(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    })
       .then(async (res) => {
         // Drain body to allow connection reuse; ignore status.
         try {
@@ -115,7 +118,7 @@ export function reportSandboxCreateMetric(
         // Metrics must never affect create UX.
       });
   } catch {
-    // Metrics must never affect create UX, including construction failures
-    // such as an invalid base URL or a custom `fetch` that throws synchronously.
+    // Construction failures must not mask the original sandbox creation error.
+    return Promise.resolve();
   }
 }

@@ -26,12 +26,31 @@ func atomicPolicyPlatformError() error {
 }
 
 func NewAtomicPolicyFile(string) (*AtomicPolicyFile, error) { return nil, atomicPolicyPlatformError() }
+func NewAtomicBundleFile(string) (*AtomicPolicyFile, error) { return nil, atomicPolicyPlatformError() }
+func DeleteAtomicBundleIfPresent(string) (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
 func (*AtomicPolicyFile) Snapshot() (*PolicyFileSnapshot, error) {
 	return nil, atomicPolicyPlatformError()
 }
 func (*AtomicPolicyFile) Save(*NetworkPolicy) (FileMutationState, error) {
 	return FileUnchanged, atomicPolicyPlatformError()
 }
+func (*AtomicPolicyFile) SaveRaw([]byte) (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
+func (*AtomicPolicyFile) SaveRawWithSnapshot([]byte, *PolicyFileSnapshot) (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
+func (*AtomicPolicyFile) SaveRawNonDurable([]byte) (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
 func (*AtomicPolicyFile) Restore(*PolicyFileSnapshot) (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
+func (*AtomicPolicyFile) Delete() (FileMutationState, error) {
+	return FileUnchanged, atomicPolicyPlatformError()
+}
+func (*AtomicPolicyFile) DeleteNonDurable() (FileMutationState, error) {
 	return FileUnchanged, atomicPolicyPlatformError()
 }

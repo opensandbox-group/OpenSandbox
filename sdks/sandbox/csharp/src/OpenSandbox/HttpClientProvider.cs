@@ -26,42 +26,44 @@ public sealed class HttpClientProvider : IDisposable
 {
     private bool _disposed;
     private readonly ILogger _logger;
+    private readonly Lazy<HttpClient> _sseHttpClient;
+    private readonly Lazy<HttpClient> _transferHttpClient;
 
     internal HttpClientProvider(ConnectionConfig connectionConfig, ILoggerFactory loggerFactory)
     {
         _logger = (loggerFactory ?? NullLoggerFactory.Instance).CreateLogger("OpenSandbox.HttpClientProvider");
         _logger.LogDebug("Creating HTTP clients for SDK instance");
         HttpClient = connectionConfig.CreateHttpClient();
-        SseHttpClient = connectionConfig.CreateSseHttpClient();
-        TransferHttpClient = connectionConfig.CreateTransferHttpClient();
-
         // These clients are shared by lifecycle and data-plane adapters. Keep
         // tenant credentials request-scoped so direct execd/egress calls cannot
         // inherit them through DefaultRequestHeaders.
         HttpClient.DefaultRequestHeaders.Remove(Constants.ApiKeyHeader);
-        SseHttpClient.DefaultRequestHeaders.Remove(Constants.ApiKeyHeader);
-        TransferHttpClient.DefaultRequestHeaders.Remove(Constants.ApiKeyHeader);
+
+        _sseHttpClient = new Lazy<HttpClient>(() =>
+        {
+            var client = connectionConfig.CreateSseHttpClient();
+            client.DefaultRequestHeaders.Remove(Constants.ApiKeyHeader);
+            return client;
+        }, LazyThreadSafetyMode.ExecutionAndPublication);
+
+        _transferHttpClient = new Lazy<HttpClient>(() =>
+        {
+            var client = connectionConfig.CreateTransferHttpClient();
+            client.DefaultRequestHeaders.Remove(Constants.ApiKeyHeader);
+            return client;
+        }, LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
-    /// <summary>
-    /// Gets the HTTP client used for non-streaming requests.
-    /// </summary>
     public HttpClient HttpClient { get; }
 
-    /// <summary>
-    /// Gets the HTTP client used for streaming requests.
-    /// </summary>
-    public HttpClient SseHttpClient { get; }
+    public HttpClient SseHttpClient => _sseHttpClient.Value;
 
     /// <summary>
     /// Gets the HTTP client used for file uploads and downloads. Unlike <see cref="HttpClient"/>
     /// it has no whole-call timeout, so a transfer that keeps making progress is not aborted.
     /// </summary>
-    public HttpClient TransferHttpClient { get; }
+    public HttpClient TransferHttpClient => _transferHttpClient.Value;
 
-    /// <summary>
-    /// Releases HTTP client resources.
-    /// </summary>
     public void Dispose()
     {
         if (_disposed)
@@ -72,7 +74,13 @@ public sealed class HttpClientProvider : IDisposable
         _disposed = true;
         _logger.LogDebug("Disposing HTTP clients for SDK instance");
         HttpClient.Dispose();
-        SseHttpClient.Dispose();
-        TransferHttpClient.Dispose();
+        if (_sseHttpClient.IsValueCreated)
+        {
+            _sseHttpClient.Value.Dispose();
+        }
+        if (_transferHttpClient.IsValueCreated)
+        {
+            _transferHttpClient.Value.Dispose();
+        }
     }
 }

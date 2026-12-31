@@ -20,7 +20,7 @@
  */
 
 import type { ExecdClient } from "../openapi/execdClient.js";
-import { throwOnOpenApiFetchError } from "./openapiError.js";
+import { throwOnFailedResponse, throwOnOpenApiFetchError } from "./openapiError.js";
 import type { SandboxFiles } from "../services/filesystem.js";
 import type { paths as ExecdPaths } from "../api/execd.js";
 import type {
@@ -33,14 +33,17 @@ import type {
   MoveEntry,
   Permission,
   RenameFileItem,
-  ReplaceFileContentItem,
+  ReadBytesResponse,
+  ReadBytesStream,
   SearchEntry,
   SearchFilesResponse,
   SetPermissionEntry,
   WriteEntry,
 } from "../models/filesystem.js";
-import { SandboxApiException, SandboxError } from "../core/exceptions.js";
-import { iterateBodyStream } from "../core/streams.js";
+import { replaceItemsByPath } from "./replaceItems.js";
+import { toUploadBytes } from "./uploadChunk.js";
+import { throwOnUploadFailure } from "./uploadFailure.js";
+import { createReadBytesResponse, readResponseBody } from "./downloadResponse.js";
 
 function joinUrl(baseUrl: string, pathname: string): string {
   const base = baseUrl.endsWith("/") ? baseUrl.slice(0, -1) : baseUrl;
@@ -71,17 +74,31 @@ async function collectBytes(
   let total = 0;
   if (isReadableStream(source)) {
     const reader = source.getReader();
+    let completed = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
-        if (value) { chunks.push(value); total += value.length; }
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (value) {
+          const buf = toUploadBytes(value);
+          chunks.push(buf);
+          total += buf.length;
+        }
       }
-    } finally { reader.releaseLock(); }
+    } finally {
+      if (!completed) {
+        await reader.cancel().catch(() => undefined);
+      }
+      reader.releaseLock();
+    }
   } else {
     for await (const chunk of source) {
-      chunks.push(chunk);
-      total += chunk.length;
+      const buf = toUploadBytes(chunk);
+      chunks.push(buf);
+      total += buf.length;
     }
   }
   const out = new Uint8Array(total);
@@ -132,6 +149,8 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/files/info"]["get"]["responses"][200]["content"]["application/json"],
     ListDirectoryOk:
       null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/directories/list"]["get"]["responses"][200]["content"]["application/json"],
+    ReplaceContentsOk:
+      null as unknown as ExecdPaths["/v1/isolated/session/{sessionId}/files/replace"]["post"]["responses"][200]["content"]["application/json"],
   };
 
   constructor(
@@ -268,38 +287,53 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
   }
 
   async replaceContents(entries: ContentReplaceEntry[]): Promise<void> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const { error, response } = await this.client.POST(
       "/v1/isolated/session/{sessionId}/files/replace",
       {
         params: { path: { sessionId: this.sessionId } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Replace contents failed");
   }
 
   async replaceContentsDetailed(entries: ContentReplaceEntry[]): Promise<ContentReplaceResult[]> {
-    const req: Record<string, ReplaceFileContentItem> = {};
-    for (const e of entries) {
-      req[e.path] = { old: e.oldContent, new: e.newContent };
-    }
+    const req = replaceItemsByPath(entries);
     const { data, error, response } = await this.client.POST(
       "/v1/isolated/session/{sessionId}/files/replace",
       {
-        params: { path: { sessionId: this.sessionId } },
+        params: { path: { sessionId: this.sessionId }, query: { verbose: true } },
         body: req as any,
+        parseAs: "text",
       },
     );
     throwOnOpenApiFetchError({ error, response }, "Replace contents failed");
-    if (!data) return [];
-    return Object.entries(data as Record<string, any>).map(([path, result]) => ({
-      path,
-      replacedCount: result.replacedCount,
-    }));
+
+    const text = data?.trim() ?? "";
+    if (!text) return [];
+
+    let ok: typeof IsolatedFilesystemAdapter.Api.ReplaceContentsOk | undefined;
+    try {
+      ok = JSON.parse(text) as typeof IsolatedFilesystemAdapter.Api.ReplaceContentsOk;
+    } catch (e) {
+      throw new Error(
+        `Replace contents failed: unexpected response shape (${e instanceof Error ? e.message : String(e)})`,
+      );
+    }
+    if (typeof ok !== "object" || ok === null || Array.isArray(ok)) {
+      throw new Error("Replace contents failed: unexpected response shape (expected object)");
+    }
+    return Object.entries(ok).map(([path, result]) => {
+      const replacedCount = (result as { replacedCount?: unknown } | null)?.replacedCount;
+      if (typeof replacedCount !== "number") {
+        throw new Error(
+          `Replace contents failed: unexpected response shape (invalid entry for ${path})`,
+        );
+      }
+      return { path, replacedCount };
+    });
   }
 
   async search(entry: SearchEntry): Promise<SearchFilesResponse> {
@@ -346,56 +380,39 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       form.append("file", fileBlob, fileName);
     }
 
+    const headers = new Headers(this.opts.headers);
+    headers.delete("content-type");
     const res = await this.uploadFetch(url, {
       method: "POST",
-      headers: { ...(this.opts.headers ?? {}) },
+      headers,
       body: form,
+      // Uploads never follow redirects: the multipart body cannot always be
+      // replayed, and a redirect could otherwise replay credentials. A 3xx is
+      // surfaced below as a SandboxApiException with the original status.
+      redirect: "manual",
     });
 
-    if (!res.ok) {
-      const requestId = res.headers.get("x-request-id") ?? undefined;
-      const rawBody = await res.text().catch(() => undefined);
-      throw new SandboxApiException({
-        message: `Upload failed (status=${res.status})`,
-        statusCode: res.status,
-        requestId,
-        error: new SandboxError(SandboxError.UNEXPECTED_RESPONSE, "Upload failed"),
-        rawBody,
-      });
-    }
+    await throwOnUploadFailure(res);
   }
 
   async readBytes(
     path: string,
     opts?: { range?: string; offset?: number; limit?: number },
   ): Promise<Uint8Array> {
-    let url =
-      joinUrl(
-        this.opts.baseUrl,
-        `/v1/isolated/session/${encodeURIComponent(this.sessionId)}/files/download`,
-      ) + `?path=${encodeURIComponent(path)}`;
-    if (opts?.offset != null) url += `&offset=${opts.offset}`;
-    if (opts?.limit != null) url += `&limit=${opts.limit}`;
-    const res = await this.fetch(url, {
-      method: "GET",
-      headers: {
-        ...(this.opts.headers ?? {}),
-        ...(opts?.range ? { Range: opts.range } : {}),
-      },
-    });
-    if (!res.ok) {
-      const requestId = res.headers.get("x-request-id") ?? undefined;
-      const rawBody = await res.text().catch(() => undefined);
-      throw new SandboxApiException({
-        message: "Download failed",
-        statusCode: res.status,
-        requestId,
-        error: new SandboxError(SandboxError.UNEXPECTED_RESPONSE, "Download failed"),
-        rawBody,
-      });
-    }
+    return (await this.readBytesDetailed(path, opts)).body;
+  }
+
+  async readBytesDetailed(
+    path: string,
+    opts?: { range?: string; offset?: number; limit?: number },
+  ): Promise<ReadBytesResponse<Uint8Array>> {
+    const res = await this.fetchDownload(path, opts, "Download failed");
     const ab = await res.arrayBuffer();
-    return new Uint8Array(ab);
+    return createReadBytesResponse(
+      res,
+      new Uint8Array(ab),
+      opts?.offset != null || opts?.limit != null,
+    );
   }
 
   readBytesStream(
@@ -405,10 +422,23 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
     return this.downloadStream(path, opts);
   }
 
-  private async *downloadStream(
+  async readBytesStreamDetailed(
     path: string,
     opts?: { range?: string; offset?: number; limit?: number },
-  ): AsyncIterable<Uint8Array> {
+  ): Promise<ReadBytesResponse<ReadBytesStream>> {
+    const res = await this.fetchDownload(path, opts, "Download stream failed");
+    return createReadBytesResponse(
+      res,
+      readResponseBody(res),
+      opts?.offset != null || opts?.limit != null,
+    );
+  }
+
+  private async fetchDownload(
+    path: string,
+    opts: { range?: string; offset?: number; limit?: number } | undefined,
+    errorMessage: string,
+  ): Promise<Response> {
     let url =
       joinUrl(
         this.opts.baseUrl,
@@ -416,27 +446,24 @@ export class IsolatedFilesystemAdapter implements SandboxFiles {
       ) + `?path=${encodeURIComponent(path)}`;
     if (opts?.offset != null) url += `&offset=${opts.offset}`;
     if (opts?.limit != null) url += `&limit=${opts.limit}`;
+    const headers = new Headers(this.opts.headers);
+    if (opts?.range) headers.set("Range", opts.range);
     const res = await this.fetch(url, {
       method: "GET",
-      headers: {
-        ...(this.opts.headers ?? {}),
-        ...(opts?.range ? { Range: opts.range } : {}),
-      },
+      headers,
     });
     if (!res.ok) {
-      const requestId = res.headers.get("x-request-id") ?? undefined;
-      const rawBody = await res.text().catch(() => undefined);
-      throw new SandboxApiException({
-        message: "Download stream failed",
-        statusCode: res.status,
-        requestId,
-        error: new SandboxError(SandboxError.UNEXPECTED_RESPONSE, "Download stream failed"),
-        rawBody,
-      });
+      await throwOnFailedResponse(res, errorMessage);
     }
-    const body = res.body as ReadableStream<Uint8Array> | null;
-    if (!body) return;
-    yield* iterateBodyStream(body);
+    return res;
+  }
+
+  private async *downloadStream(
+    path: string,
+    opts?: { range?: string; offset?: number; limit?: number },
+  ): AsyncIterable<Uint8Array> {
+    const response = await this.readBytesStreamDetailed(path, opts);
+    yield* response.body;
   }
 
   async readFile(

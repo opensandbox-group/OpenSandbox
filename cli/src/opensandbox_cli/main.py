@@ -27,7 +27,6 @@ from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.command import command_group
 from opensandbox_cli.commands.config_cmd import config_group
 from opensandbox_cli.commands.credential_vault import credential_vault_group
-from opensandbox_cli.commands.devops import devops_group
 from opensandbox_cli.commands.diagnostics import diagnostics_group
 from opensandbox_cli.commands.egress import egress_group
 from opensandbox_cli.commands.file import file_group
@@ -35,7 +34,13 @@ from opensandbox_cli.commands.sandbox import sandbox_group
 from opensandbox_cli.commands.skills import skills_group
 from opensandbox_cli.commands.snapshot import snapshot_group
 from opensandbox_cli.commands.template import template_group
-from opensandbox_cli.config import resolve_config
+from opensandbox_cli.commands.terminal import terminal
+from opensandbox_cli.config import (
+    _default_config_path,
+    _request_timeout_seconds,
+    resolve_config,
+)
+from opensandbox_cli.plugins import load_plugin_commands
 
 BANNER = r"""[bold cyan]
    ____                   _____                 _ _
@@ -49,23 +54,17 @@ BANNER = r"""[bold cyan]
 """
 
 
-# A representative icon: any encoding that cannot render it would raise on output.
+# A representative icon: encodings that cannot render it raise on output.
 _OUTPUT_PROBE = "\u2705"
 
 
 def _configure_output_streams() -> None:
-    """Keep CLI output writable when the active encoding cannot represent it.
+    """Escape unencodable output instead of raising UnicodeEncodeError.
 
-    Click and Rich print emoji and box-drawing characters. On a legacy Windows
-    code page (cp936, cp1252, ...) or a POSIX ``C`` locale writing them raises
-    ``UnicodeEncodeError``, which aborts the command - even after the work is
-    done - so streams whose encoding cannot represent that output escape the
-    characters instead of raising.
-
-    Escaping (``backslashreplace``) keeps payload writes - raw command and
-    file data, machine-readable output - recoverable; ``errors="replace"``
-    would silently corrupt them into ``?``. CPython uses the same handler for
-    Windows stderr.
+    Click and Rich print emoji and box-drawing characters that legacy code
+    pages (cp936, cp1252, ...) and POSIX ``C`` locales cannot represent.
+    ``backslashreplace`` keeps payload and machine-readable output recoverable;
+    ``errors="replace"`` would silently corrupt them into ``?``.
     """
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -96,14 +95,17 @@ class BannerGroup(click.Group):
 
 
 @click.group(cls=BannerGroup, context_settings={"help_option_names": ["-h", "--help"]})
-@click.option("--api-key", envvar="OPEN_SANDBOX_API_KEY", default=None, help="API key for authentication.")
-@click.option("--domain", envvar="OPEN_SANDBOX_DOMAIN", default=None, help="API server domain (e.g. localhost:8080).")
+@click.option("--api-key", default=None, help="API key for authentication.")
+@click.option("--domain", default=None, help="API server domain (e.g. localhost:8080).")
 @click.option("--protocol", type=click.Choice(["http", "https"]), default=None, help="Protocol (http/https).")
 @click.option("--request-timeout", type=int, default=None, help="Request timeout in seconds.")
 @click.option(
     "--use-server-proxy/--no-use-server-proxy",
     default=None,
-    help="Route execd and endpoint traffic through the sandbox server proxy.",
+    help=(
+        "DEPRECATED: the server proxy is in maintenance mode (security/bugfix only); "
+        "route data-plane traffic through the ingress gateway instead."
+    ),
 )
 @click.option("--config", "config_path", type=click.Path(exists=False, path_type=Path), default=None, help="Config file path.")
 @click.option("-v", "--verbose", is_flag=True, default=False, help="Enable verbose/debug output.")
@@ -133,6 +135,7 @@ def cli(
         "protocol": protocol,
         "request_timeout": request_timeout,
         "use_server_proxy": use_server_proxy,
+        "no_color": no_color,
     }
 
     if ctx.invoked_subcommand == "config":
@@ -140,7 +143,7 @@ def cli(
             "api_key": api_key,
             "domain": domain,
             "protocol": protocol or "http",
-            "request_timeout": request_timeout or 30,
+            "request_timeout": _request_timeout_seconds(request_timeout),
             "use_server_proxy": use_server_proxy if use_server_proxy is not None else False,
             "color": True,
             "default_image": None,
@@ -157,23 +160,35 @@ def cli(
         )
     resolved["color"] = not no_color and resolved.get("color", True)
 
-    effective_config_path = config_path or Path.home() / ".opensandbox" / "config.toml"
-    ctx.obj = ClientContext(
+    if ctx.invoked_subcommand != "config" and resolved.get("use_server_proxy"):
+        click.echo(
+            "Warning: connection.use_server_proxy is deprecated: the server proxy "
+            "data path is in maintenance mode (security and bug fixes only); route "
+            "data-plane traffic through the ingress gateway instead.",
+            err=True,
+        )
+
+    effective_config_path = config_path or _default_config_path()
+    client_ctx = ClientContext(
         resolved_config=resolved,
         config_path=effective_config_path,
         cli_overrides=cli_overrides,
     )
-    ctx.call_on_close(lambda: ctx.obj.close())
+    ctx.obj = client_ctx
+    ctx.call_on_close(client_ctx.close)
 
 
 cli.add_command(sandbox_group)
 cli.add_command(template_group)
 cli.add_command(snapshot_group)
 cli.add_command(command_group)
+cli.add_command(terminal)
 cli.add_command(file_group)
 cli.add_command(egress_group)
 cli.add_command(credential_vault_group)
 cli.add_command(config_group)
 cli.add_command(diagnostics_group)
-cli.add_command(devops_group)
 cli.add_command(skills_group)
+
+# Load third-party commands last so built-in command names always win.
+load_plugin_commands(cli)

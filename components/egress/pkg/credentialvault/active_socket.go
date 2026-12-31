@@ -22,6 +22,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"time"
 )
 
 func StartActiveSocketServer(
@@ -32,25 +34,29 @@ func StartActiveSocketServer(
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, socketPath, socketGID)
+	return startActiveSocketServer(func(w http.ResponseWriter, _ *http.Request) { activeHandler(w) }, nil, socketPath, socketGID)
 }
 
 // StartActiveSocketServerRequestAware passes the request to active-vault
 // handlers. Sidecar handlers inspect conditional snapshot headers; fast-sandbox
 // handlers additionally dispatch clientIp (source IP -> subject -> snapshot).
+// resolveHandler serves POST /credential-vault/_resolve; nil mounts the route
+// forbidden.
 func StartActiveSocketServerRequestAware(
 	activeHandler func(http.ResponseWriter, *http.Request),
+	resolveHandler http.Handler,
 	socketPath string,
 	socketGID int,
 ) (*http.Server, func(context.Context) error, error) {
 	if activeHandler == nil {
 		return nil, nil, fmt.Errorf("active credential vault handler is required")
 	}
-	return startActiveSocketServer(activeHandler, socketPath, socketGID)
+	return startActiveSocketServer(activeHandler, resolveHandler, socketPath, socketGID)
 }
 
 func startActiveSocketServer(
 	activeHandler func(http.ResponseWriter, *http.Request),
+	resolveHandler http.Handler,
 	socketPath string,
 	socketGID int,
 ) (*http.Server, func(context.Context) error, error) {
@@ -106,8 +112,35 @@ func startActiveSocketServer(
 		}
 		activeHandler(w, r)
 	})
+	mux.HandleFunc("/credential-vault/_resolve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", "POST")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if resolveHandler == nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		resolveHandler.ServeHTTP(w, r)
+	})
 
-	srv := &http.Server{Handler: mux}
+	ownerUID := os.Geteuid()
+	authorizedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, _ := r.Context().Value(activePeerKey{}).(activeSocketPeer)
+		if !authorizeActiveSocketPeer(peer, socketGID, ownerUID, runtime.GOOS == "linux") {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+	srv := &http.Server{
+		Handler:           authorizedHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return context.WithValue(ctx, activePeerKey{}, readActiveSocketPeer(conn))
+		},
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -133,4 +166,16 @@ func startActiveSocketServer(
 		return nil
 	}
 	return srv, cleanup, nil
+}
+
+type activePeerKey struct{}
+
+func authorizeActiveSocketPeer(peer activeSocketPeer, socketGID, ownerUID int, isLinux bool) bool {
+	if !isLinux || socketGID < 0 {
+		return true
+	}
+	if !peer.known || peer.pid <= 0 {
+		return false
+	}
+	return int(peer.uid) == ownerUID || int(peer.gid) == socketGID
 }

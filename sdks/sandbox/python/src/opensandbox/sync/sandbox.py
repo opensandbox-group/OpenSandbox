@@ -21,8 +21,9 @@ import logging
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
+from opensandbox._httpx import close_services
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
@@ -34,8 +35,9 @@ from opensandbox.internal.lifecycle_metrics import report_sandbox_create_metric
 from opensandbox.internal.readiness import (
     ReadinessBudget,
     validate_polling_interval,
+    validate_ready_timeout,
 )
-from opensandbox.models.diagnostics import DiagnosticContent
+from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     CredentialProxyConfig,
@@ -189,11 +191,6 @@ class SandboxSync:
 
     @property
     def files(self) -> FilesystemSync:
-        """
-        Provides access to file system operations within the sandbox.
-
-        Allows writing, reading, listing, and deleting files and directories.
-        """
         return self._filesystem_service
 
     def files_with_identity(self, uid: int, gid: int) -> FilesystemSync:
@@ -211,20 +208,10 @@ class SandboxSync:
 
     @property
     def commands(self) -> CommandsSync:
-        """
-        Provides access to command execution operations.
-
-        Supports both one-shot command execution and SSE streaming output.
-        """
         return self._command_service
 
     @property
     def metrics(self) -> MetricsSync:
-        """
-        Provides access to sandbox metrics and monitoring.
-
-        Allows retrieving resource usage statistics (CPU, memory) and other performance metrics.
-        """
         return self._metrics_service
 
     @property
@@ -232,22 +219,17 @@ class SandboxSync:
         """
         Provides access to sandbox-scoped Credential Vault operations.
 
-        Raises:
-            SandboxException: for template-backed sandboxes (they have no
-                sandbox-side egress sidecar).
+        Sidecar-backed sandboxes write straight to the egress sidecar.
+        Template-backed sandboxes route through the lifecycle server, which
+        relays vault revisions to the egress-held vault (OSEP-0022): the ack
+        is synchronous and values never appear on any read. A ``412`` patch
+        failure means another writer won the revision — re-read and retry
+        with the fresh ``expected_revision``.
         """
-        if self._origin == SandboxOrigin.TEMPLATE:
-            raise SandboxException(
-                "Credential Vault is not available for template-backed "
-                "sandboxes: they have no sandbox-side egress sidecar."
-            )
         return self._egress_service
 
     @property
     def diagnostics(self) -> DiagnosticsSync:
-        """
-        Provides access to sandbox diagnostic log and event descriptors.
-        """
         return self._diagnostics_service
 
     @property
@@ -314,6 +296,10 @@ class SandboxSync:
         """
         return self._metrics_service.get_metrics(self.id)
 
+    def get_diagnostic_context(self) -> DiagnosticContext:
+        """Get the sandbox's runtime backend and diagnostic identifiers."""
+        return self._diagnostics_service.get_context(self.id)
+
     def get_diagnostic_logs(self, scope: str) -> DiagnosticContent:
         """
         Get diagnostic log content for this sandbox.
@@ -364,10 +350,18 @@ class SandboxSync:
         """
         return self._sandbox_service.patch_sandbox_metadata(self.id, patch)
 
-    def create_snapshot(self, name: str | None = None) -> SnapshotInfo:
-        """Create a persistent snapshot from this sandbox (blocking)."""
+    def create_snapshot(
+        self,
+        name: str | None = None,
+        mode: Literal["full", "rootfsOnly"] | None = None,
+    ) -> SnapshotInfo:
+        """Create a persistent snapshot from this sandbox (blocking).
+
+        ``mode`` selects what the snapshot persists; see the async
+        :meth:`Sandbox.create_snapshot` for details.
+        """
         return self._sandbox_service.create_snapshot(
-            self.id, CreateSnapshotRequest(name=name)
+            self.id, CreateSnapshotRequest(name=name, mode=mode)
         )
 
     def get_egress_policy(self) -> NetworkPolicy:
@@ -377,27 +371,11 @@ class SandboxSync:
         return self._egress_service.get_policy()
 
     def patch_egress_rules(self, rules: list[NetworkRule]) -> None:
-        """
-        Patch egress rules for this sandbox using sidecar merge semantics.
-
-        Rules in this patch payload take priority over existing rules with the
-        same target. Existing rules for other targets remain unchanged. Within a
-        single patch payload, the first rule for a target wins.
-
-        This operation does not replace the entire policy and does not change
-        the current defaultAction.
-        """
+        """Replace matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays."""
         self._egress_service.patch_rules(rules)
 
     def delete_egress_rules(self, targets: list[str]) -> None:
-        """
-        Delete egress rules for this sandbox by target.
-
-        Each entry is a FQDN or wildcard domain. Matching rules are removed
-        from the currently enforced policy. Targets not present in the policy
-        are silently ignored (idempotent). The current defaultAction is
-        preserved.
-        """
+        """Delete by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses/defaultAction stay unchanged."""
         self._egress_service.delete_rules(targets)
 
     def pause(self) -> None:
@@ -411,6 +389,7 @@ class SandboxSync:
             SandboxException: if pause operation fails
         """
         logger.info(f"Pausing sandbox: {self.id}")
+        # Clear old routes now. On success the adapter invalidates overlapping lookups.
         self._sandbox_service.invalidate_endpoint_cache(self.id)
         self._sandbox_service.pause_sandbox(self.id)
 
@@ -426,6 +405,7 @@ class SandboxSync:
             SandboxException: if termination fails
         """
         logger.info(f"Killing sandbox: {self.id}")
+        # Clear old routes now. On success the adapter invalidates overlapping lookups.
         self._sandbox_service.invalidate_endpoint_cache(self.id)
         self._sandbox_service.kill_sandbox(self.id)
 
@@ -441,12 +421,28 @@ class SandboxSync:
         issues in context manager cleanup.
         """
         try:
-            self._connection_config.close_transport_if_owned()
-            logger.debug(f"Closed resources for sandbox {self.id}")
-        except Exception as e:
-            logger.warning(
-                f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+            close_services(
+                (
+                    self._sandbox_service,
+                    self._filesystem_service,
+                    self._command_service,
+                    self._health_service,
+                    self._metrics_service,
+                    self._egress_service,
+                    self._diagnostics_service,
+                    self._isolated_service,
+                ),
+                log=logger,
+                context=f"sandbox {self.id}",
             )
+        finally:
+            try:
+                self._connection_config.close_transport_if_owned()
+                logger.debug(f"Closed resources for sandbox {self.id}")
+            except Exception as e:
+                logger.warning(
+                    f"Error closing resources for sandbox {self.id}: {e}", exc_info=True
+                )
 
     def destroy(self) -> None:
         """
@@ -522,6 +518,7 @@ class SandboxSync:
         env: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         resource: dict[str, str] | None = None,
+        inherit_snapshot_resources: bool = False,
         resource_requests: dict[str, str] | None = None,
         platform: PlatformSpec | None = None,
         network_policy: NetworkPolicy | None = None,
@@ -542,7 +539,7 @@ class SandboxSync:
         Args:
             image: Container image specification including image reference and optional auth
             timeout: Maximum sandbox lifetime. Pass None to require explicit cleanup.
-            ready_timeout: Total budget for endpoint publication and health checks.
+            ready_timeout: Positive budget for endpoint publication and health checks after creation.
             env: Environment variables for the sandbox
             metadata: Custom metadata for the sandbox
             resource: Resource limits (CPU, memory, etc.)
@@ -563,23 +560,33 @@ class SandboxSync:
             Fully configured and ready SandboxSync instance
 
         Raises:
+            InvalidArgumentException: if ready_timeout is not positive
             SandboxException: if sandbox creation or initialization fails
         """
-        if (image is None) == (snapshot_id is None):
+        extensions = extensions or {}
+        if extensions.get("poolRef", "").strip():
+            if (snapshot_id or "").strip():
+                raise InvalidArgumentException("snapshot_id cannot be used together with extensions.poolRef")
+            snapshot_id = None
+        elif (image is None) == (snapshot_id is None):
             raise InvalidArgumentException(
-                "Exactly one of image or snapshot_id must be specified"
+                "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
+        validate_ready_timeout(ready_timeout)
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
+        if inherit_snapshot_resources and not snapshot_id:
+            raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
 
         config = (
             connection_config or ConnectionConfigSync()
         ).with_transport_if_missing()
-        entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
         env = env or {}
         metadata = metadata or {}
-        resource = resource or {"cpu": "1", "memory": "2Gi"}
-        extensions = extensions or {}
+        if image is not None:
+            entrypoint = entrypoint or ["tail", "-f", "/dev/null"]
+        if (image is not None or snapshot_id is not None) and not inherit_snapshot_resources:
+            resource = resource or {"cpu": "1", "memory": "2Gi"}
 
         if isinstance(image, str):
             image = SandboxImageSpec(image=image)
@@ -626,10 +633,13 @@ class SandboxSync:
         *,
         timeout: timedelta,
         ready_timeout: timedelta = timedelta(seconds=30),
+        env: dict[str, str] | None = None,
         metadata: dict[str, str] | None = None,
         network_policy: NetworkPolicy | None = None,
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
+        volumes: list[Volume] | None = None,
+        secure_access: bool = False,
         connection_config: ConnectionConfigSync | None = None,
         health_check: Callable[["SandboxSync"], bool] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -639,22 +649,33 @@ class SandboxSync:
         Create a new sandbox from a ``Succeeded`` fsb template (blocking).
 
         Template mode fixes the workload shape on the server: the entrypoint,
-        env, resources, volumes, platform and lifecycle hooks of the sandbox come
-        from the template's golden image and cannot be overridden here. Only
-        metadata, network policy, extensions and the control-plane
-        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``) may accompany the
-        template id, and the timeout is required.
+        resources, platform and lifecycle hooks of the sandbox come from the
+        template's golden image and cannot be overridden here. Only env,
+        metadata, network policy, extensions, the control-plane
+        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``), and optional
+        ``Volume.pvc`` ``volumes`` (experimental, on volume-enabled VirtIO-PCI
+        Firecracker pools) may accompany the template id, and the timeout is
+        required. Without ``env`` or
+        ``extensions["bootstrap.execd.runtime-init"] = "enable"``, template
+        creates remain compatible with legacy pools. Passing ``env`` requires
+        that opt-in extension on a runtime-init-capable pool.
 
         Args:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManagerSync.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
-            ready_timeout: Total budget for endpoint publication and health checks.
+            ready_timeout: Positive budget for endpoint publication and health checks after creation.
+            env: Runtime environment overrides for new standard commands and
+                bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
+                does not restart the entrypoint.
             metadata: Custom metadata for the sandbox
             network_policy: Optional outbound network policy (egress).
             extensions: Opaque extension parameters passed through to the server as-is.
                 Prefer namespaced keys (e.g. ``storage.id``).
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
+            volumes: Optional persistent ``Volume.pvc`` mounts (experimental,
+                requires a volume-enabled Firecracker pool and VirtIO-PCI template).
+            secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom sync health check function
             health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
@@ -664,11 +685,12 @@ class SandboxSync:
             Fully configured and ready SandboxSync instance
 
         Raises:
-            InvalidArgumentException: if template_id is blank
+            InvalidArgumentException: if template_id is blank or ready_timeout is not positive
             SandboxException: if sandbox creation or initialization fails
         """
         if not template_id or not template_id.strip():
             raise InvalidArgumentException("Template ID must be specified")
+        validate_ready_timeout(ready_timeout)
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
 
@@ -695,9 +717,60 @@ class SandboxSync:
                 network_policy=network_policy,
                 extensions=extensions,
                 idle_policy=idle_policy,
+                env=env,
+                volumes=volumes,
+                secure_access=secure_access,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )
+
+    @classmethod
+    def _assemble(
+        cls,
+        *,
+        sandbox_id: str,
+        factory: AdapterFactorySync,
+        sandbox_service: SandboxesSync,
+        execd_endpoint: SandboxEndpoint,
+        egress_service: EgressSync,
+        connection_config: ConnectionConfigSync,
+        custom_health_check: Callable[["SandboxSync"], bool] | None,
+        origin: str,
+        created_services: list[object],
+    ) -> "SandboxSync":
+        def track(service: Any) -> Any:
+            created_services.append(service)
+            return service
+
+        return cls(
+            sandbox_id=sandbox_id,
+            sandbox_service=sandbox_service,
+            filesystem_service=track(factory.create_filesystem_service(execd_endpoint)),
+            command_service=track(factory.create_command_service(execd_endpoint)),
+            health_service=track(factory.create_health_service(execd_endpoint)),
+            metrics_service=track(factory.create_metrics_service(execd_endpoint)),
+            egress_service=egress_service,
+            diagnostics_service=track(factory.create_diagnostics_service()),
+            isolated_service=track(
+                factory.create_isolated_session_service(execd_endpoint)
+            ),
+            connection_config=connection_config,
+            custom_health_check=custom_health_check,
+            origin=origin,
+        )
+
+    @staticmethod
+    def _cleanup_failed_init(
+        sandbox: "SandboxSync | None",
+        services: list[object],
+        config: ConnectionConfigSync,
+        context: str,
+    ) -> None:
+        if sandbox is not None:
+            sandbox.close()
+        else:
+            close_services(services, log=logger, context=context)
+            config.close_transport_if_owned()
 
     @classmethod
     def _launch(
@@ -717,13 +790,21 @@ class SandboxSync:
         factory = AdapterFactorySync(config)
         sandbox_id: str | None = None
         sandbox_service: SandboxesSync | None = None
+        sandbox: SandboxSync | None = None
+        created_services: list[object] = []
         create_started = time.monotonic()
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             response = create_call(sandbox_service)
             sandbox_id = response.id
-            budget = ReadinessBudget(ready_timeout, health_check_polling_interval)
+            budget_interval = (
+                timedelta(milliseconds=200)
+                if skip_health_check and health_check_polling_interval < timedelta(0)
+                else health_check_polling_interval
+            )
+            budget = ReadinessBudget(ready_timeout, budget_interval)
             if origin == SandboxOrigin.TEMPLATE:
                 # Template-backed (fsb) sandboxes have no sandbox-side egress
                 # sidecar: policy operations go through the lifecycle control
@@ -734,23 +815,18 @@ class SandboxSync:
                     )
                 )
                 egress_service = factory.create_network_policy_service(response.id)
+                created_services.append(egress_service)
             else:
                 execd_endpoint = budget.endpoint_sync(
                     lambda: sandbox_service.get_sandbox_endpoint(
                         response.id, DEFAULT_EXECD_PORT, config.use_server_proxy
                     )
                 )
-                egress_endpoint = budget.endpoint_sync(
-                    lambda: sandbox_service.get_sandbox_endpoint(
-                        response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
-                    )
-                )
                 # The server is authoritative about the runtime backing: for
                 # fsb- prefixed sandboxes it reports `template` even when the
                 # create used a snapshotId (a restore boots the template's
                 # published artifact set). Such sandboxes have no sidecar,
-                # so the egress service is swapped for the control-plane
-                # adapter and the fetched sidecar endpoint goes unused.
+                # so avoid fetching the egress sidecar port.
                 origin = execd_endpoint.origin or origin
                 if origin == SandboxOrigin.TEMPLATE:
                     logger.info(
@@ -760,23 +836,24 @@ class SandboxSync:
                     )
                     egress_service = factory.create_network_policy_service(response.id)
                 else:
+                    egress_endpoint = budget.endpoint_sync(
+                        lambda: sandbox_service.get_sandbox_endpoint(
+                            response.id, DEFAULT_EGRESS_PORT, config.use_server_proxy
+                        )
+                    )
                     egress_service = factory.create_egress_service(egress_endpoint)
+                created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=response.id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -815,7 +892,12 @@ class SandboxSync:
                         f"Failed to clean up sandbox {sandbox_id} after creation failure",
                         exc_info=cleanup_ex,
                     )
-            config.close_transport_if_owned()
+            cls._cleanup_failed_init(
+                sandbox,
+                created_services,
+                config,
+                f"sandbox {sandbox_id or 'uninitialized'}",
+            )
             if not isinstance(e, Exception):
                 raise
             if isinstance(e, SandboxException):
@@ -852,7 +934,7 @@ class SandboxSync:
             InvalidArgumentException: if required configuration is missing
             SandboxException: if sandbox connection fails
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
         sandbox_id = str(sandbox_id)
 
@@ -861,9 +943,12 @@ class SandboxSync:
         ).with_transport_if_missing()
         logger.info(f"Connecting to sandbox: {sandbox_id}")
         factory = AdapterFactorySync(config)
+        sandbox: SandboxSync | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
             budget = ReadinessBudget(connect_timeout, health_check_polling_interval)
             execd_endpoint = budget.endpoint_sync(
                 lambda: sandbox_service.get_sandbox_endpoint(
@@ -883,22 +968,18 @@ class SandboxSync:
                     )
                 )
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -911,7 +992,9 @@ class SandboxSync:
             logger.info(f"Connected to sandbox {sandbox_id}")
             return sandbox
         except BaseException as e:
-            config.close_transport_if_owned()
+            cls._cleanup_failed_init(
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
             raise SandboxInternalException(f"Failed to connect to sandbox: {e}") from e
@@ -925,6 +1008,8 @@ class SandboxSync:
         resume_timeout: timedelta = timedelta(seconds=30),
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
         skip_health_check: bool = False,
+        *,
+        timeout: timedelta | None = None,
     ) -> "SandboxSync":
         """
         Resume a paused sandbox by ID and return a new, usable SandboxSync instance.
@@ -937,12 +1022,13 @@ class SandboxSync:
             sandbox_id: ID of the paused sandbox to resume.
             connection_config: Connection configuration (shared transport, headers, timeouts).
             health_check: Optional custom sync health check function (falls back to ping).
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
             resume_timeout: Total endpoint/health-check budget after the resume request
                 completes; see class timeout notes.
             health_check_polling_interval: Polling interval used while waiting for readiness/health.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
         """
-        if not sandbox_id:
+        if not sandbox_id or not str(sandbox_id).strip():
             raise InvalidArgumentException("Sandbox ID must be specified")
 
         sandbox_id = str(sandbox_id)
@@ -954,10 +1040,16 @@ class SandboxSync:
 
         logger.info(f"Resuming sandbox: {sandbox_id}")
         factory = AdapterFactorySync(config)
+        sandbox: SandboxSync | None = None
+        created_services: list[object] = []
 
         try:
             sandbox_service = factory.create_sandbox_service()
-            sandbox_service.resume_sandbox(sandbox_id)
+            created_services.append(sandbox_service)
+            if timeout is None:
+                sandbox_service.resume_sandbox(sandbox_id)
+            else:
+                sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
             budget = ReadinessBudget(resume_timeout, health_check_polling_interval)
             execd_endpoint = budget.endpoint_sync(
@@ -978,22 +1070,18 @@ class SandboxSync:
                     )
                 )
                 egress_service = factory.create_egress_service(egress_endpoint)
+            created_services.append(egress_service)
 
-            sandbox = cls(
+            sandbox = cls._assemble(
                 sandbox_id=sandbox_id,
+                factory=factory,
                 sandbox_service=sandbox_service,
-                filesystem_service=factory.create_filesystem_service(execd_endpoint),
-                command_service=factory.create_command_service(execd_endpoint),
-                health_service=factory.create_health_service(execd_endpoint),
-                metrics_service=factory.create_metrics_service(execd_endpoint),
+                execd_endpoint=execd_endpoint,
                 egress_service=egress_service,
-                diagnostics_service=factory.create_diagnostics_service(),
-                isolated_service=factory.create_isolated_session_service(
-                    execd_endpoint
-                ),
                 connection_config=config,
                 custom_health_check=health_check,
                 origin=origin,
+                created_services=created_services,
             )
 
             if not skip_health_check:
@@ -1005,7 +1093,9 @@ class SandboxSync:
 
             return sandbox
         except BaseException as e:
-            config.close_transport_if_owned()
+            cls._cleanup_failed_init(
+                sandbox, created_services, config, f"sandbox {sandbox_id}"
+            )
             if not isinstance(e, Exception) or isinstance(e, SandboxException):
                 raise
             raise SandboxInternalException(f"Failed to resume sandbox: {e}") from e

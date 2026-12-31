@@ -82,9 +82,9 @@ public class CreateExecdStackOptions
 /// </summary>
 public class LifecycleStack
 {
-    /// <summary>
-    /// Gets the sandboxes service.
-    /// </summary>
+    /// <summary>Gets optional diagnostics support for custom factories.</summary>
+    public IDiagnostics? Diagnostics { get; init; }
+
     public required ISandboxes Sandboxes { get; init; }
 }
 
@@ -93,24 +93,12 @@ public class LifecycleStack
 /// </summary>
 public class ExecdStack
 {
-    /// <summary>
-    /// Gets the commands service.
-    /// </summary>
     public required IExecdCommands Commands { get; init; }
 
-    /// <summary>
-    /// Gets the files service.
-    /// </summary>
     public required ISandboxFiles Files { get; init; }
 
-    /// <summary>
-    /// Gets the health service.
-    /// </summary>
     public required IExecdHealth Health { get; init; }
 
-    /// <summary>
-    /// Gets the metrics service.
-    /// </summary>
     public required IExecdMetrics Metrics { get; init; }
 
     public required IIsolatedSessions Isolation { get; init; }
@@ -168,18 +156,22 @@ public class CreateNetworkPolicyStackOptions
 }
 
 /// <summary>
-/// Stack of lifecycle control-plane network policy services.
+/// Stack of lifecycle control-plane network policy and Credential Vault services.
 /// </summary>
 public class NetworkPolicyStack
 {
     /// <summary>
     /// Gets the egress policy service.
     /// </summary>
-    /// <remarks>
-    /// Credential Vault is not part of this stack: template-backed sandboxes
-    /// have no sandbox-side egress sidecar.
-    /// </remarks>
     public required IEgress Egress { get; init; }
+
+    /// <summary>
+    /// Gets the server-routed Credential Vault service (OSEP-0022), when the
+    /// factory provides one. Template-backed sandboxes relay vault revisions
+    /// through the lifecycle control plane instead of a sandbox-side egress
+    /// sidecar.
+    /// </summary>
+    public ICredentialVault? CredentialVault { get; init; }
 }
 
 /// <summary>

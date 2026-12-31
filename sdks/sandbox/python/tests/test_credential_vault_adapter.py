@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+from typing import Literal
 
 import httpx
 import pytest
@@ -24,16 +25,27 @@ from opensandbox.adapters.egress_adapter import EgressAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
-from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.models.sandboxes import CredentialAuth, SandboxEndpoint
 from opensandbox.sync.adapters.egress_adapter import EgressAdapterSync
 
 
 class _CredentialVaultAsyncTransport(httpx.AsyncBaseTransport):
-    def __init__(self) -> None:
+    def __init__(self, vault_state: dict | None = None) -> None:
         self.requests: list[httpx.Request] = []
+        self._vault_state = vault_state
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        if (
+            request.url.path == "/credential-vault"
+            and request.method in {"POST", "GET"}
+            and self._vault_state is not None
+        ):
+            return httpx.Response(
+                201 if request.method == "POST" else 200,
+                json=self._vault_state,
+                request=request,
+            )
         if request.method == "POST" and request.url.path == "/credential-vault":
             return httpx.Response(
                 201,
@@ -165,3 +177,78 @@ def test_sync_credential_vault_get_and_delete() -> None:
     with pytest.raises(SandboxApiException) as exc_info:
         adapter.get_credential("missing")
     assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_digest", [None, "sha256"], ids=["omitted", "sha256"])
+async def test_async_credential_vault_exchange_round_trip(
+    body_digest: Literal["sha256"] | None,
+) -> None:
+    expected_auth = {"credential": "spi-signer"}
+    if body_digest is not None:
+        expected_auth["bodyDigest"] = body_digest
+    transport = _CredentialVaultAsyncTransport(
+        vault_state={
+            "revision": 1,
+            "credentials": [
+                {"name": "spi-signer", "sourceType": "exchange", "revision": 1}
+            ],
+            "bindings": [
+                {
+                    "name": "internal-api",
+                    "revision": 1,
+                    "auth": expected_auth,
+                    "match": {"hosts": ["*.internal.example.com"]},
+                }
+            ],
+        }
+    )
+    adapter = EgressAdapter(
+        ConnectionConfig(transport=transport),
+        SandboxEndpoint(endpoint="sandbox.internal:18080"),
+    )
+
+    state = await adapter.create(
+        credentials=[
+            {
+                "name": "spi-signer",
+                "source": {"type": "exchange", "endpoint": "unix:///run/spi/spi.sock"},
+            }
+        ],
+        bindings=[
+            {
+                "name": "internal-api",
+                "match": {"hosts": ["*.internal.example.com"]},
+                "auth": expected_auth.copy(),
+            }
+        ],
+    )
+
+    post_body = json.loads(transport.requests[0].content)
+    assert post_body["credentials"][0] == {
+        "name": "spi-signer",
+        "source": {"type": "exchange", "endpoint": "unix:///run/spi/spi.sock"},
+    }
+    assert post_body["bindings"][0]["auth"] == expected_auth
+
+    assert state.credentials[0].source_type == "exchange"
+    read_state = await adapter.get()
+    assert [request.method for request in transport.requests] == ["POST", "GET"]
+    for result in (state, read_state):
+        typeless = result.bindings[0].auth
+        assert typeless is not None
+        assert typeless.body_digest == body_digest
+        assert typeless.model_dump(by_alias=True, exclude_none=True) == expected_auth
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"credential": "spi-signer", "bodyDigest": "sha512"},
+        {"type": "bearer", "credential": "token", "bodyDigest": "sha256"},
+    ],
+    ids=["unsupported-digest", "static-auth"],
+)
+def test_credential_auth_rejects_unsupported_body_digest(auth: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match=r"bodyDigest|body_digest"):
+        CredentialAuth.model_validate(auth)

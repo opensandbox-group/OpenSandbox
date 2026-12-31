@@ -26,6 +26,7 @@ from typing import Any
 
 from opensandbox.api.execd.models import FileInfo
 from opensandbox.api.execd.types import UNSET
+from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.models.filesystem import (
     ContentReplaceEntry,
     ContentReplaceResult,
@@ -124,15 +125,7 @@ class FilesystemModelConverter:
         """Convert content replacement entries to ReplaceContentBody."""
         from opensandbox.api.execd.models.replace_content_body import ReplaceContentBody
 
-        replace_data = {
-            entry.path: {
-                # Execd API expects keys "old" and "new" (see execd-api.yaml ReplaceFileContentItem).
-                "old": entry.old_content,
-                "new": entry.new_content,
-            }
-            for entry in entries
-        }
-        return ReplaceContentBody.from_dict(replace_data)
+        return ReplaceContentBody.from_dict(_replace_items_by_path(entries))
 
     @staticmethod
     def to_replace_results(api_response: Any) -> list[ContentReplaceResult]:
@@ -206,11 +199,22 @@ class FilesystemModelConverter:
             IsolatedReplaceContentBody,
         )
 
-        replace_data = {
-            entry.path: {
-                "old": entry.old_content,
-                "new": entry.new_content,
-            }
-            for entry in entries
-        }
-        return IsolatedReplaceContentBody.from_dict(replace_data)
+        return IsolatedReplaceContentBody.from_dict(_replace_items_by_path(entries))
+
+
+def _replace_items_by_path(entries: list[ContentReplaceEntry]) -> dict[str, dict[str, str]]:
+    """Key replacement items by path, as the execd API expects.
+
+    The request body holds one item per path, so a second entry for the same
+    path would silently replace the first and that edit would never be applied.
+    """
+    items: dict[str, dict[str, str]] = {}
+    for entry in entries:
+        if entry.path in items:
+            raise InvalidArgumentException(
+                f"Duplicate replace entry for path {entry.path!r}: "
+                "only one replacement per file is supported in a single request"
+            )
+        # Execd API expects keys "old" and "new" (see execd-api.yaml ReplaceFileContentItem).
+        items[entry.path] = {"old": entry.old_content, "new": entry.new_content}
+    return items

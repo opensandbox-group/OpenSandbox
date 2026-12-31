@@ -58,32 +58,50 @@ def _parse_response(
         return response_200
 
     if response.status_code == 400:
-        response_400 = ErrorResponse.from_dict(response.json())
+        try:
+            response_400 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_400
 
     if response.status_code == 401:
-        response_401 = ErrorResponse.from_dict(response.json())
+        try:
+            response_401 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_401
 
     if response.status_code == 403:
-        response_403 = ErrorResponse.from_dict(response.json())
+        try:
+            response_403 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_403
 
     if response.status_code == 404:
-        response_404 = ErrorResponse.from_dict(response.json())
+        try:
+            response_404 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_404
 
     if response.status_code == 500:
-        response_500 = ErrorResponse.from_dict(response.json())
+        try:
+            response_500 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_500
 
     if response.status_code == 501:
-        response_501 = ErrorResponse.from_dict(response.json())
+        try:
+            response_501 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_501
 
@@ -114,7 +132,7 @@ def sync_detailed(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
@@ -160,7 +178,7 @@ def sync(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
@@ -201,7 +219,7 @@ async def asyncio_detailed(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.
@@ -245,7 +263,7 @@ async def asyncio(
 
      Retrieve a best-effort descriptor for sandbox diagnostic log text.
 
-    Logs are not limited to a structured observability model. Depending on the
+    Logs may go beyond a structured observability model. Depending on the
     selected `scope` and server configuration, log text may include sandbox
     container stdout/stderr, lifecycle diagnostic text, network diagnostic text,
     or other implementation-defined diagnostic material.

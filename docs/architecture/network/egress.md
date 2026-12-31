@@ -1,114 +1,68 @@
 ---
 title: Egress
-description: Per-sandbox outbound control — FQDN allowlists enforced at the DNS and network layers, transparent credential injection, and fail-closed startup.
+description: High-level architecture of OpenSandbox outbound network control — two-layer DNS and nftables filtering, platform security overlays, and L7 TLS credential injection.
 ---
 
 # Egress
 
-Egress is how a sandbox gets a network policy instead of open internet access. It runs as a sidecar sharing the sandbox's network namespace, so every outbound packet passes it — no application configuration, and no way around it from inside. Policy is declared at create time (`networkPolicy`) or by the platform, and enforced continuously.
+`egress` (`components/egress/`) enforces outbound network policy and zero-secret credential injection for sandboxes. Because it runs inside the sandbox's network boundary while the user workload drops `NET_ADMIN`, every outbound packet passes through it transparently without requiring proxy environment variables or application cooperation.
 
 ![Egress control flow](../../public/images/egress-control-flow.svg)
 
-## Capabilities at a glance
+## Deployment Topologies
 
-| Capability | What you get |
+| Runtime Backend | Deployment Model |
 |---|---|
-| FQDN rules | Allow or deny by domain, wildcard (`*.pypi.org`), IP, or CIDR |
-| DNS filtering (default) | Denied domains fail resolution; allowed ones resolve normally |
-| Network enforcement (`dns+nft`) | Strict default-deny at the packet layer, fed by DNS-resolved addresses with bounded leases |
-| Platform overlays | Operator-set `deny.always` / `allow.always` floors that user policy cannot override |
-| Credential Vault | Secrets stay in the sidecar; credentials are injected into matching outbound requests |
-| Transparent TLS interception (L7) | See, control, and authenticate outbound HTTPS — production-usable mechanism, experimental configuration surface |
-| Fail-closed startup | If enforcement cannot be installed, the sidecar exits — it never runs as a no-op |
+| **Docker (`bridge`)** | Dedicated sidecar container; the sandbox container joins the sidecar's network namespace |
+| **Kubernetes Containers** | Pod sidecar container holding the Pod's sole `NET_ADMIN` capability (for `Pool` workloads, define the sidecar in the Pool template) |
+| **Fast Sandbox MicroVMs** | One shared egress process per Fastlet Pod enforcing isolated per-subject policies across N microVMs by source IP ([Fast Sandbox Networking](/architecture/fast-sandbox/networking)) |
 
 ## How interception works
 
-- **Layer 1 — DNS.** All port-53 traffic is redirected into the sidecar's DNS proxy. Denied domains answer `NXDOMAIN`; allowed domains resolve through to the real upstream, and their resolved addresses are recorded.
-- **Layer 2 — Network (`dns+nft` mode).** nftables drops everything not explicitly allowed. Allowed traffic passes by static rule or via DNS-learned address sets: a resolved IP receives a bounded lease (with a grace window for active TCP connections), so "allowed" never silently becomes "allowed forever". UDP and QUIC flows rely on DNS lease timing alone.
-- **Precedence.** First matching rule wins: platform `deny.always`, then platform `allow.always`, then your policy — the platform's deny always beats your allow. Overlays live inside the sidecar image and hot-reload every minute; a reload publishes only after nftables accepts the corresponding static policy. Parse or apply failures keep the last accepted in-memory rules and stay eligible for retry.
-- **Runtime mutation.** Your policy is set per sandbox and can be mutated at runtime (add, replace, remove by target) through the API the SDKs expose.
+Outbound control operates across up to three layers, depending on the configured `[egress].mode`:
 
-## Design decisions
+1. **Layer 1 — DNS Filtering (`dns` and `dns+nft`)**: Port-53 traffic is redirected to an in-process DNS proxy. Denied domains return `NXDOMAIN`; allowed domains resolve via upstream DNS, and in `dns+nft` mode their resolved IPs are atomically installed into kernel allow sets before the DNS answer is returned.
+2. **Layer 2 — Packet Enforcement (`dns+nft`)**: `nftables` enforces strict default-deny at Layer 3/4. Static IP, CIDR, and TCP destination-port rules combine with bounded-lease DNS-learned IP grants (refreshed while authorized TCP connections remain active). Encrypted DNS escape hatches — DNS-over-TLS (`853`) and optionally known DoH endpoints — are blocked so workloads cannot bypass Layer 1.
+3. **Layer 3 — Transparent L7 TLS Proxy or Forward Tunnel**:
+   - **Transparent MITM (`dns+nft` + Credential Vault / L7 addons)**: Intercepted HTTP/HTTPS ports (`80`/`443` by default) redirect into an embedded `mitmproxy` instance for header-level secret injection, custom L7 addons, or [Chained Upstream Proxy](/guides/egress-upstream-proxy) `CONNECT` routing.
+   - **Forward Mode (`forward`)**: Disables local policy/TLS inspection and tunnels all allowed TCP connections byte-for-byte via HTTP `CONNECT` (with sandbox and tenant identity headers) to an external corporate egress gateway (see [Egress Forward Mode](/guides/egress-forward-mode)).
 
-| Decision | Rationale |
-|---|---|
-| Enforcement lives in the data path | The sidecar installs redirect rules in the shared namespace; the workload holds no `NET_ADMIN`, so there is nothing to bypass and no application cooperation required. |
-| Two layers, two costs | DNS filtering alone is cheap and universal but only gates names. `dns+nft` adds packet-level default-deny with DNS-learned, leased exceptions. |
-| Encrypted DNS is an escape hatch | DoT (853) is always dropped, and blocking DoH over 443 is a one-switch option. |
-| Fail-closed over best-effort | If redirect rules cannot be installed, the sidecar exits instead of running as silent pass-through; a supervisor restarts it with backoff and a crash-loop breaker. |
-| Portable by fallback, honest about limits | Redirects install via iptables where available and fall back to native nftables (Firecracker-style guest kernels). gVisor's netstack cannot support this — Kata is the supported secure runtime — and transparent mesh sidecars conflict by construction. |
+### Rule Precedence and Platform Overlays
 
-## Transparent TLS interception (L7)
+<span id="precedence"></span>Rules evaluate in strict fail-closed order so tenant or request-level `networkPolicy` can never override cluster guardrails:
 
-Layers 1 and 2 decide *whether* a connection may happen; the transparent MITM layer adds control and visibility over *what goes through it*. When enabled, outbound HTTP and HTTPS is redirected into a mitmproxy listener inside the sidecar, which recovers the true destination from connection state and terminates TLS on the sandbox's behalf.
+```text
+1. Reachable TCP port cap (reachable.ports.cap complement → always deny)
+2. Platform deny floor (deny.always — e.g., internal VPC/metadata CIDRs)
+3. Platform allow floor (allow.always)
+4. Per-sandbox networkPolicy (deny rules beat allow rules; live-mutable via API)
+5. Sandbox defaultAction (deny or allow)
+```
 
-**Status: experimental but production-usable.** Interception, credential injection, and CA delivery are complete and run in production settings; the configuration surface — extra ports and diagnostic switches — may still change between releases.
+Platform overlay files hot-reload automatically without restarting sandboxes, publishing only after kernel `nftables` transactions succeed. See [Sandbox Network Security](/guides/network-security) for cluster configuration.
 
-::: warning Internal OSEP-0023 revision runtime
-`OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME=true` is a development-only sidecar gate (default off) for the OSEP-0023 revision protocol. It adds no public configuration surface or supported `interceptionMode`, and does not enable Fast Sandbox.
+## Design Principles
 
-The internal sidecar experiment covers bound HTTPS/443 HTTP/1.1 traffic and
-experimental HTTP/2 admission and bounded-drain wiring on the fixed-dependency
-direct/lazy path. Configured chained upstream proxies remain rejected for live
-HTTP/2. Long-held responses can still cause Go retries to time out; full client
-migration and Linux acceptance remain follow-up work. Key properties:
+- **Fail-closed startup and updates**: If redirect rules, CA trust stores, or upstream proxy containment cannot be established, the process refuses readiness or exits rather than degrading into open pass-through. On Kubernetes `forward` mode, an `egress-init` container installs a bootstrap default-deny fence before any workload container starts.
+- **Port-scoped L4 control**: IP, CIDR, or targetless rules can restrict TCP destination ports (for example blocking port `25` globally), while domain rules remain DNS-scoped without port lists. Policy updates can optionally tear down established keep-alive connections (`?dropEstablished=true`) to newly revoked destinations.
+- **Trust delivered, not disabled**: When transparent TLS interception is active, bootstrap scripts install the MITM public CA into system, OpenSSL, NSS, and JVM trust stores (and watch for CA rotation) while keeping the CA private key strictly isolated inside egress storage. Workloads keep standard TLS certificate verification enabled.
 
-- Admission is per connection and per request, from an immutable snapshot installed over an authenticated channel; unknown or mismatched state denies — the mode never falls back to decrypt-all.
-- Any uncertain outcome (unconfirmed mutation, session cleanup failure, unexpected child exit) latches a sticky recovery-required state: readiness drops, nft writes quiesce, and an independent quarantine table is installed for the process lifetime. Restarting the sidecar is not a verified recovery — destroy and recreate the sandbox instead.
-- Updates are not one atomic visibility boundary: nft rules can affect traffic before receiver acknowledgement, and a committed update is not rolled back if the API response is lost. Retired connections drain within a bounded window (default 30 seconds).
+## Transparent TLS Interception (L7)
 
-Full contract, including the egress-owned policy-file storage requirements when `OPENSANDBOX_EGRESS_POLICY_FILE` is set: [credential vault guide](/guides/credential-vault#experimental-live-credential-bound-admission-osep-0023), [OSEP-0023](https://github.com/opensandbox-group/OpenSandbox/blob/main/oseps/0023-credential-bound-tls-interception.md), and the [HTTP/2 integration boundary](/architecture/network/osep-0023-h2-integration).
-:::
+<span id="experimental-runtime-fault-containment"></span>Transparent TLS interception underpins [Credential Vault](/guides/credential-vault): secrets live exclusively in egress memory (or fenced pod-local egress storage on Fast Sandbox), and authentication headers (Bearer, Basic, API keys, or external token-exchange headers) are injected as outbound HTTPS requests stream through the proxy.
 
-**Trust is delivered, not disabled.** The sidecar exports its CA, and sandbox bootstrap installs it into the system, NSS, and JDK trust stores on a best-effort basis — clients keep certificate verification on (`curl` without `-k`). Chromium-family images should ship the native `certutil` package so the per-user NSS store can be updated.
+To balance L7 visibility against resource overhead and blast radius, OpenSandbox supports two TLS interception strategies:
 
-What it enables:
-
-- **Credential Vault** — injection happens when request headers are read, so it applies regardless of body size, including fully streamed uploads.
-- **TLS-level observability** — optional request-level outcome metrics (decrypt / passthrough) for targeted diagnostic windows.
-
-**Extendable at L7.** The bundled system addon always loads first, then any comma-separated mitmproxy addons in `OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT`, in order. Addons are standard mitmproxy scripts with the full L7 hook surface (hostname, method, URI path, headers, bodies), so operators can add hostname/method/header filtering, header injection, or request rewriting as ordinary Python addons — on top of, never ahead of, the built-in behavior.
-
-**Chained upstream proxy.** Set `OPENSANDBOX_EGRESS_UPSTREAM_PROXY` to `http(s)://host[:port]` — optionally with `OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH` (a complete `Proxy-Authorization` value) — to chain all mitmproxy-handled egress through that proxy via `CONNECT`:
-
-- The endpoint accepts only `host[:port]` or a single `/` path, and the host must be a literal IP or dotted domain (a dotless name resolves differently through the pod resolver's search list, so containment sets could miss the dialed address). Credentials, query, fragment, and other paths are rejected.
-- Fail-closed: flows that cannot be chained (no SNI, `ignore_hosts`/`tcp_hosts`/`udp_hosts` matches, UDP) are refused rather than sent direct. Chaining requires transparent MITM, plus `dns+nft` outside the fast-sandbox profile; invalid combinations fail startup.
-- Under `dns+nft`, the proxy endpoint is reachable only from the mitmproxy process (UID-, IP-, and port-scoped nft rules), never through the sandbox allow sets. Literal proxy IPs are permanently seeded in those sets; DNS-learned ones use bounded TTLs.
-- Fast-sandbox profile: the endpoint is dropped profile-wide ahead of per-subject rules, and its hostname is registered as an infrastructure domain. The shared mitmproxy queries the pod resolver and its forward upstreams concurrently and seeds permanent drop sets with the union; startup fails (previous kernel table intact) unless both succeed with a nonempty union.
-- Configuration: the server's `[egress.upstream_proxy]` section on Docker and Kubernetes — see [server configuration](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md#egress) and [Chained Upstream Proxy Operations](/guides/egress-upstream-proxy). The same section can deliver an extra CA bundle (a Docker host PEM path or a Kubernetes Secret mounted read-only into the egress sidecar only) that mitmproxy trusts in addition to — never instead of — the system roots.
-
-**Scope notes:**
-
-- Ports 80 and 443 are always intercepted; a bounded list of extra ports can be added. Vault binding matching currently fires on 80/443 only — extra ports are decrypted and logged but not credentialed.
-- IPv6 destinations are intercepted alongside IPv4 (listeners and redirect rules cover both address families).
-- A not-yet-initialized proxy is visible in health: the sidecar answers `503 mitmproxy not ready` rather than passing traffic unexamined.
-- An SSE body larger than ~1 MB can be truncated when the origin closes the connection with a TCP RST mid-body — standard TCP semantics, not an interception bug. See [Egress SSE Truncation](/guides/egress-sse-truncation).
-
-## Credentials without secrets in the sandbox
-
-With transparent TLS interception enabled, the sidecar can inject credentials into outbound requests that match a vault binding — bearer tokens, basic auth, API keys, or custom headers. The vault lives in the sidecar's memory only: the sandbox workload sees authenticated traffic but never holds the secret itself. See [Credential Vault](/guides/credential-vault).
-
-## Where it runs
-
-| Deployment | Shape |
-|---|---|
-| Docker | A separate sidecar container; the sandbox joins the sidecar's network namespace |
-| Kubernetes | The sidecar is appended to the sandbox pod and holds the pod's only `NET_ADMIN` |
-| Pooled sandboxes | Pre-warmed pods cannot gain a sidecar per request — put required controls in the Pool template (per-request `networkPolicy` + pool references are rejected) |
-| Fast Sandbox | A shared egress process per Fastlet pod, one subject per sandbox — see [Fast Sandbox: Networking](/architecture/fast-sandbox/networking) |
+- **Intercept-all (`all`)**: Decrypts all permitted HTTPS traffic on intercepted ports, providing full L7 visibility for custom `mitmproxy` addons and request auditing alongside Credential Vault injection.
+- **Credential-bound (`credential-bound`)**: Default on Fast Sandbox (and available experimentally on container sidecars via OSEP-0023). Only TLS handshakes whose SNI matches an active Credential Vault binding are decrypted (bounded by per-sandbox and per-process connection budgets); unbound permitted HTTPS flows pass through opaquely without TLS termination, and uncertain runtime state triggers fail-closed transport fencing. See [Credential Vault](/guides/credential-vault) for operational trade-offs and HTTP/1.1 boundaries.
 
 ## Service Mesh Compatibility
 
-::: warning Not supported with transparent mesh sidecars
-Egress is designed to be the only transparent outbound interception layer in the sandbox's network namespace. Deployments that inject a service-mesh sidecar (Istio/Envoy and similar) into the same pod are not currently supported for egress features.
+::: warning Incompatible with Transparent Mesh Sidecars and gVisor
+Egress assumes sole ownership of transparent `iptables`/`nftables` traffic redirection inside the sandbox network namespace. Injecting a transparent service-mesh sidecar (such as Istio/Envoy) into sandbox Pods conflicts with egress packet redirection — exclude sandbox namespaces/pods from mesh sidecar injection. Similarly, gVisor's user-space network stack lacks required `nftables` hooks; use **Kata Containers** or **Firecracker** when pairing egress enforcement with strong VM isolation ([Secure Container compatibility](/guides/secure-container#compatibility-matrix)).
 :::
-
-Both layers rewrite outbound traffic in the same namespace, so per-sandbox policy, transparent MITM, and Credential Vault cannot be relied on alongside mesh injection. Prefer excluding sandbox pods from mesh injection, or enforce outbound policy with a CNI-level mechanism. The same constraint applies to gVisor — use Kata, which provides comparable isolation and full egress support (see the [compatibility matrix](/guides/secure-container#compatibility-matrix)).
-
-## Shutdown
-
-On shutdown, the sidecar keeps DNS and network rules working while in-flight deliveries finish (a bounded window), then removes its network rules and flushes telemetry in the legacy path; the experimental containment owner retains ordinary rules instead. Delivery is best effort — forced termination can drop events. Docker gives the sidecar a 9-second stop budget on deletion. A supervisor restarts crashes with exponential backoff, a crash-loop breaker, and stale-redirect cleanup before a fresh start.
 
 ## Observability (OpenTelemetry)
 
-When the platform configures an OTLP endpoint, the sidecar exports per-sandbox metrics: denied request counts, DNS query outcomes (denied-by-policy and resolver-failure are deliberately separate counters — alerting on the wrong one inverts the diagnosis), nftables update failures, and process resource usage. Cardinality is bounded: no queried domain or destination ever becomes a label. See [telemetry](/guides/telemetry#egress-sidecar) for the metric list and export configuration.
+- **OTLP Metrics**: Exports bounded-cardinality counters for denied packets, DNS policy denials vs. upstream resolver errors, `nftables` apply errors, and TLS admission outcomes — never attaching queried domain names or destination IPs as metric labels ([Telemetry — Egress](/guides/telemetry#egress-sidecar)).
+- **Kernel Drop Telemetry & Scan Containment**: Opt-in [Kernel Drop Telemetry](/architecture/network/egress-drop-telemetry) instruments drop verdicts with named counters and rate-limited NFLOG packet-header sampling, feeding optional [Scan Detection and Quarantine](/guides/scan-detection) to automatically fence sandboxes exhibiting horizontal or vertical port-scanning behavior.

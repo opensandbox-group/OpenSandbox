@@ -35,6 +35,7 @@ import (
 	. "github.com/onsi/gomega"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+	poolassign "github.com/alibaba/OpenSandbox/sandbox-k8s/internal/controller/poolassign"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/expectations"
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/utils/fieldindex"
 	// +kubebuilder:scaffold:imports
@@ -100,12 +101,13 @@ var _ = BeforeSuite(func() {
 		Scheme:              k8sManager.GetScheme(),
 		Recorder:            k8sManager.GetEventRecorderFor("test-batch-sandbox-controller"),
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
+		ProfileStore:        poolassign.NewProfileStore(),
 	}).SetupWithManager(k8sManager, 32)).Should(Succeed())
 	Expect((&PoolReconciler{
 		Client:     k8sManager.GetClient(),
 		Scheme:     k8sManager.GetScheme(),
 		Recorder:   k8sManager.GetEventRecorderFor("test-pool-controller"),
-		Allocator:  NewDefaultAllocator(k8sManager.GetClient()),
+		Allocator:  NewDefaultAllocator(k8sManager.GetClient(), k8sManager.GetAPIReader()),
 		RestConfig: cfg,
 	}).SetupWithManager(k8sManager, 128)).Should(Succeed())
 

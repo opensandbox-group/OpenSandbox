@@ -73,8 +73,6 @@ export class RedisPoolStateStore implements PoolStateStore {
   async putIdle(poolName: string, sandboxId: string): Promise<void> {
     if (!sandboxId.trim()) throw new Error("sandboxId must not be blank");
     await this.execute("putIdle", poolName, async () => {
-      const ttlRaw = await this.client.sendCommand(["GET", this.key(poolName, "idleTtlMillis")]);
-      const ttlMillis = parseInteger(ttlRaw) ?? DEFAULT_IDLE_TTL_MILLIS;
       await this.evalFencedWrite(
         "putIdle",
         poolName,
@@ -83,16 +81,20 @@ export class RedisPoolStateStore implements PoolStateStore {
           this.key(poolName, "idle:list"),
           this.key(poolName, "idle:expires"),
           this.key(poolName, "destroy:state"),
+          this.key(poolName, "idleTtlMillis"),
         ],
-        [sandboxId, String(Math.max(1, ttlMillis))],
+        [sandboxId, String(DEFAULT_IDLE_TTL_MILLIS)],
       );
     });
   }
 
   async removeIdle(poolName: string, sandboxId: string): Promise<void> {
     await this.execute("removeIdle", poolName, async () => {
-      await this.client.sendCommand(["HDEL", this.key(poolName, "idle:expires"), sandboxId]);
-      await this.client.sendCommand(["LREM", this.key(poolName, "idle:list"), "0", sandboxId]);
+      await this.eval(
+        REMOVE_IDLE_SCRIPT,
+        [this.key(poolName, "idle:list"), this.key(poolName, "idle:expires")],
+        [sandboxId],
+      );
     });
   }
 
@@ -243,15 +245,15 @@ export class RedisPoolStateStore implements PoolStateStore {
     if (!ownerId.trim()) throw new Error("ownerId must not be blank");
     if (tombstoneTtlSeconds != null) requirePositive(tombstoneTtlSeconds, "tombstoneTtlSeconds");
     await this.execute("markDestroyed", poolName, async () => {
-      const stateCommand = ["SET", this.key(poolName, "destroy:state"), PoolDestroyState.DESTROYED];
-      const ownerCommand = ["SET", this.key(poolName, "destroy:owner"), ownerId];
-      if (tombstoneTtlSeconds != null) {
-        const ttlMillis = String(Math.max(1, Math.floor(tombstoneTtlSeconds * 1000)));
-        stateCommand.push("PX", ttlMillis);
-        ownerCommand.push("PX", ttlMillis);
-      }
-      await this.client.sendCommand(stateCommand);
-      await this.client.sendCommand(ownerCommand);
+      const ttlMillis =
+        tombstoneTtlSeconds != null
+          ? String(Math.max(1, Math.floor(tombstoneTtlSeconds * 1000)))
+          : "0";
+      await this.eval(
+        MARK_DESTROYED_SCRIPT,
+        [this.key(poolName, "destroy:state"), this.key(poolName, "destroy:owner")],
+        [PoolDestroyState.DESTROYED, ownerId, ttlMillis],
+      );
     });
   }
 
@@ -268,7 +270,11 @@ export class RedisPoolStateStore implements PoolStateStore {
   ): Promise<void> {
     const result = await this.eval(script, keys, args);
     if (parseInteger(result) === FENCED_WRITE_REJECTED) {
-      throw new PoolDestroyedException(poolName, await this.getDestroyState(poolName));
+      const observed = await this.getDestroyState(poolName);
+      throw new PoolDestroyedException(
+        poolName,
+        observed === PoolDestroyState.ACTIVE ? PoolDestroyState.DESTROYED : observed,
+      );
     }
     void operation;
   }
@@ -361,13 +367,37 @@ end`;
 
 const PUT_IDLE_SCRIPT = `
 if redis.call('GET', KEYS[3]) then return -1 end
+local raw_ttl = redis.call('GET', KEYS[4])
+local ttl_ms = raw_ttl and tonumber(raw_ttl)
+if not ttl_ms then
+  ttl_ms = tonumber(ARGV[2])
+elseif ttl_ms < 1 then
+  ttl_ms = 1
+end
 local redis_time = redis.call('TIME')
 local now_ms = tonumber(redis_time[1]) * 1000 + math.floor(tonumber(redis_time[2]) / 1000)
-local expires_at = now_ms + tonumber(ARGV[2])
+local expires_at = now_ms + ttl_ms
 local current_expires_at = redis.call('HGET', KEYS[2], ARGV[1])
 if current_expires_at and tonumber(current_expires_at) > now_ms then return 0 end
-if not current_expires_at then redis.call('RPUSH', KEYS[1], ARGV[1]) end
+if current_expires_at then redis.call('LREM', KEYS[1], 0, ARGV[1]) end
+redis.call('RPUSH', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], ARGV[1], expires_at)
+return 1`;
+
+const REMOVE_IDLE_SCRIPT = `
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('LREM', KEYS[1], 0, ARGV[1])
+return 1`;
+
+const MARK_DESTROYED_SCRIPT = `
+local ttl_ms = tonumber(ARGV[3])
+if ttl_ms and ttl_ms > 0 then
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl_ms)
+  redis.call('SET', KEYS[2], ARGV[2], 'PX', ttl_ms)
+else
+  redis.call('SET', KEYS[1], ARGV[1])
+  redis.call('SET', KEYS[2], ARGV[2])
+end
 return 1`;
 
 const ACQUIRE_LOCK_SCRIPT = `

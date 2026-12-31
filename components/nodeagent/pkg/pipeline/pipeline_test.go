@@ -18,16 +18,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/alibaba/opensandbox/internal/logger"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
 	sourcepkg "github.com/alibaba/opensandbox/nodeagent/pkg/source"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"golang.org/x/time/rate"
 )
 
@@ -118,6 +124,7 @@ type fakeSink struct {
 	finalizeWait time.Duration
 	consumeCalls int
 	consumeStart chan struct{}
+	consumeHook  func(context.Context, api.Batch) error
 }
 
 type multiKindSink struct {
@@ -192,7 +199,10 @@ func (*fakeSink) Capabilities() api.Capabilities {
 	return api.Capabilities{RecordKinds: []api.RecordKind{api.RecordKindContainerLog}}
 }
 func (*fakeSink) Guarantee() api.DeliveryGuarantee { return api.GuaranteeDurable }
-func (s *fakeSink) Consume(_ context.Context, batch api.Batch) error {
+func (s *fakeSink) Consume(ctx context.Context, batch api.Batch) error {
+	if s.consumeHook != nil {
+		return s.consumeHook(ctx, batch)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.consumeCalls++
@@ -1536,9 +1546,65 @@ func TestEventBytesIncludesStreamMetadata(t *testing.T) {
 	delivery := &api.Delivery{Metadata: api.StreamMetadata{"format-key": "format-value"}}
 	withoutMetadata := *delivery
 	withoutMetadata.Metadata = nil
-	if got, want := eventBytes(delivery)-eventBytes(&withoutMetadata), int64(len("format-key")+len("format-value")); got != want {
+	if got, want := eventBytes(delivery)-eventBytes(&withoutMetadata), int64(64+len("format-key")+len("format-value")); got != want {
 		t.Fatalf("metadata bytes = %d, want %d", got, want)
 	}
+}
+
+type discardingSink struct{ fakeSink }
+
+func (*discardingSink) Consume(context.Context, api.Batch) error { return nil }
+
+func TestPipelineReleasesIdleBatchPayloadsAfterAcknowledgement(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	source := &fakeSource{acked: make(chan []api.AckResult, 1)}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	cfg := testConfig()
+	cfg.BatchMaxItems = 2
+	cfg.PerSandboxQueueBytes = 2 << 20
+	cfg.MemoryBudgetBytes = 4 << 20
+	p, err := New(cfg, source, &discardingSink{}, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	events := make(chan api.SourceEvent)
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx, events) }()
+	defer func() {
+		cancel()
+		<-done
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+		defer closeCancel()
+		if err := p.Close(closeCtx); err != nil {
+			t.Error(err)
+		}
+	}()
+	enqueue := func(id string) weak.Pointer[byte] {
+		body := make([]byte, 64<<10)
+		ref := testStreamRef()
+		events <- api.SourceEvent{Delivery: &api.Delivery{StreamRef: ref, RecordID: id, AckToken: api.AckToken{ID: id, Source: "fake", StreamRef: ref}, Record: api.Record{Kind: ref.Kind, Body: body, Resource: api.Resource{SandboxID: "sb"}}}}
+		return weak.Make(&body[0])
+	}
+	first, second := enqueue("first"), enqueue("second")
+	select {
+	case <-source.acked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("acknowledgement timed out")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if first.Value() == nil && second.Value() == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("idle worker retained acknowledged batch payloads")
 }
 
 func TestPipelineKeepsLimiterWhileSandboxHasAnotherWorker(t *testing.T) {
@@ -1595,6 +1661,399 @@ func TestValidateSourceEventChecksStreamKindAndToken(t *testing.T) {
 	}
 }
 
+func newMetricsTestPipeline(t *testing.T) (*Pipeline, *fakeSource, *fakeSink, *sdkmetric.ManualReader) {
+	t.Helper()
+	previous := otel.GetMeterProvider()
+	reader := sdkmetric.NewManualReader()
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	otel.SetMeterProvider(provider)
+	t.Cleanup(func() {
+		otel.SetMeterProvider(previous)
+		if err := provider.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 8)}
+	sink := &fakeSink{}
+	log, err := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig()
+	cfg.RetryMaxInterval = time.Millisecond
+	p, err := New(cfg, source, sink, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	return p, source, sink, reader
+}
+
+func collectPipelineMetrics(t *testing.T, reader *sdkmetric.ManualReader) map[string]metricdata.Metrics {
+	t.Helper()
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &data); err != nil {
+		t.Fatal(err)
+	}
+	metrics := make(map[string]metricdata.Metrics)
+	for _, scope := range data.ScopeMetrics {
+		if scope.Scope.Name != "github.com/alibaba/opensandbox/nodeagent/pipeline" {
+			continue
+		}
+		for _, metric := range scope.Metrics {
+			metrics[strings.TrimPrefix(metric.Name, "opensandbox.nodeagent.")] = metric
+		}
+	}
+	return metrics
+}
+
+func assertPipelineSum(t *testing.T, metrics map[string]metricdata.Metrics, name string, want int64, attrs ...attribute.KeyValue) {
+	t.Helper()
+	metric, found := metrics[name]
+	if !found && want == 0 {
+		return
+	}
+	sum, ok := metric.Data.(metricdata.Sum[int64])
+	if !ok {
+		t.Fatalf("%s aggregation = %T, want int64 Sum", name, metric.Data)
+	}
+	set := attribute.NewSet(attrs...)
+	var got int64
+	for _, point := range sum.DataPoints {
+		if point.Attributes.Equals(&set) {
+			got += point.Value
+		}
+	}
+	if got != want {
+		t.Errorf("%s %v = %d, want %d", name, attrs, got, want)
+	}
+}
+
+func metricTestDelivery(id string) *api.Delivery {
+	ref := testStreamRef()
+	return &api.Delivery{
+		StreamRef: ref, AckToken: api.AckToken{ID: id, Source: "fake", StreamRef: ref}, RecordID: id,
+		Record: api.Record{Kind: ref.Kind, Body: []byte("record"), Resource: api.Resource{SandboxID: "sb"}},
+	}
+}
+
+func admitMetricTestRecord(t *testing.T, p *Pipeline, w *worker, id string) admittedEvent {
+	t.Helper()
+	admitted, err := p.admit(context.Background(), w, api.SourceEvent{Delivery: metricTestDelivery(id)})
+	if err != nil || admitted == nil {
+		t.Fatalf("admit(%q) = %v, %v", id, admitted, err)
+	}
+	return *admitted
+}
+
+func TestPipelineMetricFamiliesAndDelivery(t *testing.T) {
+	p, source, sink, reader := newMetricsTestPipeline(t)
+	p.cfg.BatchMaxItems = 2
+	w := &worker{streamRef: testStreamRef(), input: make(chan admittedEvent, 2)}
+	var queued int64
+	for _, id := range []string{"first", "second"} {
+		admitted := admitMetricTestRecord(t, p, w, id)
+		queued += admitted.bytes
+		w.input <- admitted
+	}
+	metrics := collectPipelineMetrics(t, reader)
+	assertPipelineSum(t, metrics, "records", 2)
+	assertPipelineSum(t, metrics, "queue.bytes", queued)
+	assertPipelineSum(t, metrics, "delivered.records", 0)
+
+	sink.consumeErrs = []error{errors.New("consume retry")}
+	source.ackErrs = []error{errors.New("ack retry")}
+	close(w.input)
+	started := time.Now()
+	if err := p.runWorker(context.Background(), w); err != nil {
+		t.Fatal(err)
+	}
+	elapsedMillis := float64(time.Since(started)) / float64(time.Millisecond)
+	if sink.consumeCalls != 2 || source.ackCalls != 2 {
+		t.Fatalf("consume calls=%d ack calls=%d, want 2 each", sink.consumeCalls, source.ackCalls)
+	}
+	metrics = collectPipelineMetrics(t, reader)
+	assertPipelineSum(t, metrics, "delivered.records", 2)
+	assertPipelineSum(t, metrics, "queue.bytes", 0)
+	histogram, ok := metrics["sink.consume.duration"].Data.(metricdata.Histogram[float64])
+	if !ok || len(histogram.DataPoints) != 1 {
+		t.Fatalf("consume histogram = %+v", metrics["sink.consume.duration"])
+	}
+	if point := histogram.DataPoints[0]; point.Count != 2 || point.Sum >= elapsedMillis/2 {
+		t.Fatalf("consume histogram count=%d sum=%fms, total=%fms; must exclude ACK and retry backoff", point.Count, point.Sum, elapsedMillis)
+	}
+
+	p.cfg.DropPolicy = "drop"
+	p.cfg.PerSandboxQueueBytes = 1
+	if admitted, err := p.admit(context.Background(), w, api.SourceEvent{Delivery: metricTestDelivery("drop")}); err != nil || admitted != nil {
+		t.Fatalf("drop admission = %v, %v", admitted, err)
+	}
+	ref := testStreamRef()
+	if err := p.finalize(context.Background(), w, &api.StreamEnd{
+		StreamRef: ref, EndToken: api.EndToken{ID: "end", Source: "fake", StreamRef: ref},
+		Revision: 1, CoverageStartedAt: pipelineTestCoverageStartedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	metrics = collectPipelineMetrics(t, reader)
+	assertPipelineSum(t, metrics, "records", 2)
+	assertPipelineSum(t, metrics, "delivered.records", 2)
+	assertPipelineSum(t, metrics, "drops", 1, attribute.String("reason", "pipeline-record-too-large"))
+	for _, operation := range []string{"sink.consume", "source.acknowledge"} {
+		assertPipelineSum(t, metrics, "operation.errors", 1, attribute.String("operation", operation), attribute.String("error_type", "retryable"))
+	}
+	units := map[string]string{"records": "", "delivered.records": "", "drops": "", "queue.bytes": "By", "sink.consume.duration": "ms", "operation.errors": ""}
+	if len(metrics) != len(units) {
+		t.Fatalf("metric families = %v, want exactly six (no bytes or retries)", metrics)
+	}
+	for name, unit := range units {
+		metric, found := metrics[name]
+		if !found || metric.Unit != unit {
+			t.Errorf("%s found=%t unit=%q, want %q", name, found, metric.Unit, unit)
+		}
+		var sets []attribute.Set
+		if name == "sink.consume.duration" {
+			hist, ok := metric.Data.(metricdata.Histogram[float64])
+			if !ok {
+				t.Fatalf("%s aggregation = %T", name, metric.Data)
+			}
+			for _, point := range hist.DataPoints {
+				sets = append(sets, point.Attributes)
+			}
+		} else {
+			sum, ok := metric.Data.(metricdata.Sum[int64])
+			if !ok || sum.IsMonotonic != (name != "queue.bytes") {
+				t.Fatalf("%s aggregation = %+v", name, metric.Data)
+			}
+			for _, point := range sum.DataPoints {
+				sets = append(sets, point.Attributes)
+			}
+		}
+		for _, set := range sets {
+			switch name {
+			case "drops":
+				value, found := set.Value("reason")
+				if set.Len() != 1 || !found || value.AsString() != "pipeline-record-too-large" {
+					t.Errorf("drop attributes = %v", set)
+				}
+			case "operation.errors":
+				operation, _ := set.Value("operation")
+				errorType, _ := set.Value("error_type")
+				if set.Len() != 2 || (operation.AsString() != "sink.consume" && operation.AsString() != "source.acknowledge") || errorType.AsString() != "retryable" {
+					t.Errorf("operation error attributes = %v", set)
+				}
+			default:
+				if set.Len() != 0 {
+					t.Errorf("%s unexpected attributes = %v", name, set)
+				}
+			}
+		}
+	}
+}
+
+func TestPipelineMetricsFailedBatchCleanup(t *testing.T) {
+	for _, operation := range []string{"sink.consume", "source.acknowledge"} {
+		t.Run(operation, func(t *testing.T) {
+			p, source, sink, reader := newMetricsTestPipeline(t)
+			p.cfg.BatchMaxItems = 2
+			if operation == "sink.consume" {
+				sink.consumeErr = nonRetryableTestError{}
+			} else {
+				source.ackErrs = []error{nonRetryableAckError{}}
+			}
+			w := &worker{streamRef: testStreamRef(), input: make(chan admittedEvent, 3)}
+			for _, id := range []string{"first", "second", "queued"} {
+				w.input <- admitMetricTestRecord(t, p, w, id)
+			}
+			close(w.input)
+			if err := p.runWorker(context.Background(), w); err == nil {
+				t.Fatal("failed batch unexpectedly succeeded")
+			}
+			metrics := collectPipelineMetrics(t, reader)
+			assertPipelineSum(t, metrics, "records", 3)
+			assertPipelineSum(t, metrics, "queue.bytes", 0)
+			assertPipelineSum(t, metrics, "delivered.records", 0)
+			assertPipelineSum(t, metrics, "operation.errors", 1, attribute.String("operation", operation), attribute.String("error_type", "non_retryable"))
+			if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+				t.Fatalf("queue budget leaked: %d, %v", p.globalBytes, p.sandboxBytes)
+			}
+		})
+	}
+}
+
+func TestPipelineMetricsDrops(t *testing.T) {
+	for _, reason := range []string{"pipeline-record-too-large", "pipeline-rate-limit", "pipeline-queue-limit"} {
+		for _, ackFails := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ackFails=%t", reason, ackFails), func(t *testing.T) {
+				p, source, sink, reader := newMetricsTestPipeline(t)
+				p.cfg.DropPolicy = "drop"
+				w := &worker{streamRef: testStreamRef()}
+				delivery := metricTestDelivery("drop")
+				var held *admittedEvent
+				switch reason {
+				case "pipeline-record-too-large":
+					p.cfg.PerSandboxQueueBytes = eventBytes(delivery) - 1
+				case "pipeline-rate-limit":
+					p.cfg.PerSandboxRateLimit = 0.000001
+					if !p.limiter("sb").Allow() {
+						t.Fatal("initial rate limit budget missing")
+					}
+				case "pipeline-queue-limit":
+					p.cfg.PerSandboxQueueBytes = eventBytes(delivery)
+					admitted := admitMetricTestRecord(t, p, w, "held")
+					held = &admitted
+				}
+				if ackFails {
+					source.ackErrs = []error{nonRetryableAckError{}}
+				} else {
+					source.ackErrs = []error{errors.New("retry drop acknowledgement")}
+				}
+				admitted, err := p.admit(context.Background(), w, api.SourceEvent{Delivery: delivery})
+				if admitted != nil || (err != nil) != ackFails {
+					t.Fatalf("drop admission = %v, %v", admitted, err)
+				}
+				var records int64
+				if held != nil {
+					records = 1
+					p.release(held.bytes, held.sandboxID)
+				}
+				metrics := collectPipelineMetrics(t, reader)
+				assertPipelineSum(t, metrics, "records", records)
+				assertPipelineSum(t, metrics, "queue.bytes", 0)
+				assertPipelineSum(t, metrics, "delivered.records", 0)
+				var drops int64
+				if !ackFails {
+					drops = 1
+					results := <-source.acked
+					if len(results) != 1 || results[0].Disposition != api.AckIntentionalDrop || results[0].Reason != reason {
+						t.Fatalf("drop acknowledgement = %+v", results)
+					}
+				}
+				assertPipelineSum(t, metrics, "drops", drops, attribute.String("reason", reason))
+				if sink.consumeCalls != 0 {
+					t.Fatalf("drop consumed %d batches", sink.consumeCalls)
+				}
+			})
+		}
+	}
+}
+
+func TestPipelineMetricsOperationErrors(t *testing.T) {
+	for _, operation := range []string{"sink.consume", "source.acknowledge", "sink.finalize", "source.acknowledge_end"} {
+		for _, outcome := range []string{"success", "retryable", "non_retryable"} {
+			t.Run(operation+"/"+outcome, func(t *testing.T) {
+				p, source, sink, reader := newMetricsTestPipeline(t)
+				var failures []error
+				switch outcome {
+				case "retryable":
+					failures = []error{errors.New("first"), fmt.Errorf("wrapped: %w", errors.New("second"))}
+				case "non_retryable":
+					failures = []error{fmt.Errorf("wrapped: %w", nonRetryableTestError{})}
+				}
+				var err error
+				switch operation {
+				case "sink.consume":
+					sink.consumeErrs = failures
+					err = p.consumeWithRetry(context.Background(), testStreamRef(), nil, []pending{{}})
+				case "source.acknowledge":
+					source.ackErrs = failures
+					err = p.acknowledgeWithRetry(context.Background(), nil, nil)
+				case "sink.finalize":
+					sink.finalizeErrs = failures
+					err = p.finalizeSinkWithRetry(context.Background(), api.FinalizeRequest{})
+				case "source.acknowledge_end":
+					source.endErrs = failures
+					err = p.acknowledgeEndWithRetry(context.Background(), api.EndToken{})
+				}
+				if (err != nil) != (outcome == "non_retryable") {
+					t.Fatalf("operation error = %v", err)
+				}
+				metrics := collectPipelineMetrics(t, reader)
+				for _, name := range []string{"sink.consume", "source.acknowledge", "sink.finalize", "source.acknowledge_end"} {
+					for _, errorType := range []string{"retryable", "non_retryable"} {
+						var want int64
+						if name == operation && errorType == outcome {
+							want = int64(len(failures))
+						}
+						assertPipelineSum(t, metrics, "operation.errors", want, attribute.String("operation", name), attribute.String("error_type", errorType))
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestPipelineMetricsParentContextErrors(t *testing.T) {
+	for _, operation := range []string{"sink.consume", "source.acknowledge", "sink.finalize", "source.acknowledge_end"} {
+		for _, deadline := range []bool{false, true} {
+			for _, matching := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/deadline=%t/matching=%t", operation, deadline, matching), func(t *testing.T) {
+					p, _, _, reader := newMetricsTestPipeline(t)
+					var ctx context.Context
+					var cancel context.CancelFunc
+					if deadline {
+						ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+					} else {
+						ctx, cancel = context.WithCancel(context.Background())
+						cancel()
+					}
+					defer cancel()
+					calls := 0
+					err := p.retry(ctx, retryOperation{name: operation, call: func(context.Context) error {
+						calls++
+						if matching {
+							return fmt.Errorf("operation canceled: %w", ctx.Err())
+						}
+						return errors.New("independent operation failure")
+					}})
+					if !errors.Is(err, ctx.Err()) || calls != 1 {
+						t.Fatalf("retry error=%v calls=%d", err, calls)
+					}
+					var want int64
+					if !matching {
+						want = 1
+					}
+					assertPipelineSum(t, collectPipelineMetrics(t, reader), "operation.errors", want, attribute.String("operation", operation), attribute.String("error_type", "retryable"))
+				})
+			}
+		}
+	}
+}
+
+func TestPipelineMetricsConsumeAttemptTimeout(t *testing.T) {
+	p, _, sink, reader := newMetricsTestPipeline(t)
+	p.cfg.SinkTimeout = time.Millisecond
+	calls := 0
+	sink.consumeHook = func(ctx context.Context, _ api.Batch) error {
+		calls++
+		if calls == 1 {
+			<-ctx.Done()
+			return fmt.Errorf("attempt timeout: %w", ctx.Err())
+		}
+		return nil
+	}
+	ctx := context.Background()
+	if err := p.consumeWithRetry(ctx, testStreamRef(), nil, []pending{{}, {}}); err != nil {
+		t.Fatal(err)
+	}
+	metrics := collectPipelineMetrics(t, reader)
+	assertPipelineSum(t, metrics, "operation.errors", 1, attribute.String("operation", "sink.consume"), attribute.String("error_type", "retryable"))
+	assertPipelineSum(t, metrics, "delivered.records", 2)
+	histogram, ok := metrics["sink.consume.duration"].Data.(metricdata.Histogram[float64])
+	if !ok || len(histogram.DataPoints) != 1 || histogram.DataPoints[0].Count != 2 || calls != 2 {
+		t.Fatalf("consume attempts=%d histogram=%+v", calls, histogram)
+	}
+}
+
 func testConfig() Config {
 	return Config{BatchMaxItems: 1, FlushInterval: time.Second, SinkTimeout: time.Second, RetryMaxInterval: time.Second, MemoryBudgetBytes: 1 << 20, PerSandboxQueueBytes: 1 << 19, DropPolicy: "block"}
 }
@@ -1606,4 +2065,786 @@ func containsReason(reasons []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func makeSizedTestDelivery(streamID, sandboxID, id string, bodySize int) *api.Delivery {
+	ref := api.StreamRef{ID: streamID, Kind: api.RecordKindContainerLog}
+	return &api.Delivery{
+		StreamRef: ref,
+		RecordID:  id,
+		AckToken:  api.AckToken{ID: id, Source: "fake", StreamRef: ref},
+		Record: api.Record{
+			Kind:     ref.Kind,
+			Body:     make([]byte, bodySize),
+			Resource: api.Resource{SandboxID: sandboxID},
+		},
+	}
+}
+
+func waitForAckedCount(t *testing.T, ch <-chan []api.AckResult, want int, timeout time.Duration) []string {
+	t.Helper()
+	deadline := time.After(timeout)
+	var ids []string
+	for len(ids) < want {
+		select {
+		case results := <-ch:
+			for _, r := range results {
+				ids = append(ids, r.Token.ID)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for %d acked records, got %d (%v)", want, len(ids), ids)
+		}
+	}
+	return ids
+}
+
+func TestPipelineFlushesBeforeTimerWhenPerSandboxBudgetFills(t *testing.T) {
+	t.Run("uniform large records", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		sample := makeSizedTestDelivery("stream", "sb", "r0", 64<<10)
+		cost := eventBytes(sample)
+
+		source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.PerSandboxQueueBytes = 2*cost + cost/2
+		cfg.MemoryBudgetBytes = 8 * cfg.PerSandboxQueueBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		for i := range 4 {
+			events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", fmt.Sprintf("r%d", i), 64<<10)}
+		}
+
+		ids := waitForAckedCount(t, source.acked, 4, 2*time.Second)
+		for i, want := range []string{"r0", "r1", "r2", "r3"} {
+			if ids[i] != want {
+				t.Fatalf("ack order=%v, want [r0 r1 r2 r3]", ids)
+			}
+		}
+
+		sink.mu.Lock()
+		batches := append([]api.Batch(nil), sink.batches...)
+		sink.mu.Unlock()
+		if len(batches) != 2 || len(batches[0].Items) != 2 || len(batches[1].Items) != 2 {
+			t.Fatalf("got %d batches, want 2 batches of 2 items", len(batches))
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p.budgetMu.Lock()
+		defer p.budgetMu.Unlock()
+		if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+			t.Fatalf("budget leaked: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+		}
+	})
+
+	t.Run("mixed small then large record", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		smallCost := eventBytes(makeSizedTestDelivery("stream", "sb", "small", 1<<10))
+		largeCost := eventBytes(makeSizedTestDelivery("stream", "sb", "large", 128<<10))
+
+		source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.PerSandboxQueueBytes = largeCost + smallCost/2
+		cfg.MemoryBudgetBytes = 8 * cfg.PerSandboxQueueBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r0", 1<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r1", 128<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r2", 128<<10)}
+
+		ids := waitForAckedCount(t, source.acked, 3, 2*time.Second)
+		for i, want := range []string{"r0", "r1", "r2"} {
+			if ids[i] != want {
+				t.Fatalf("ack order=%v, want [r0 r1 r2]", ids)
+			}
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPipelineRespectsBudgetDuringBlockedSinkAndAckRetryAndCancelsCleanly(t *testing.T) {
+	t.Run("blocked sink respects budget and cancels cleanly", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		cost := eventBytes(makeSizedTestDelivery("stream", "sb", "r0", 64<<10))
+		inConsume := make(chan struct{}, 1)
+		releaseConsume := make(chan struct{})
+
+		source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+		sink := &fakeSink{
+			consumeHook: func(ctx context.Context, _ api.Batch) error {
+				select {
+				case inConsume <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseConsume:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.PerSandboxQueueBytes = 2*cost + cost/2
+		cfg.MemoryBudgetBytes = 4 * cfg.PerSandboxQueueBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r0", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r1", 64<<10)}
+
+		select {
+		case <-inConsume:
+		case <-time.After(2 * time.Second):
+			t.Fatal("batch 1 did not enter sink.Consume")
+		}
+
+		thirdSent := make(chan struct{})
+		go func() {
+			select {
+			case events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r2", 64<<10)}:
+				close(thirdSent)
+			case <-ctx.Done():
+			}
+		}()
+
+		select {
+		case <-thirdSent:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pipeline.Run did not read third event to block in admit")
+		}
+
+		time.Sleep(30 * time.Millisecond)
+		p.budgetMu.Lock()
+		sb := p.sandboxBytes["sb"]
+		gl := p.globalBytes
+		p.budgetMu.Unlock()
+		if sb != 2*cost || gl != 2*cost || sb > cfg.PerSandboxQueueBytes || gl > cfg.MemoryBudgetBytes {
+			t.Fatalf("budget exceeded or wrong while sink blocked: sb=%d gl=%d maxSB=%d", sb, gl, cfg.PerSandboxQueueBytes)
+		}
+
+		cancel()
+		close(releaseConsume)
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run() error=%v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Run() did not exit after cancel")
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p.budgetMu.Lock()
+		defer p.budgetMu.Unlock()
+		if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+			t.Fatalf("budget leaked after cancel: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+		}
+	})
+
+	t.Run("ack retry keeps budget held without reconsuming", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		cost := eventBytes(makeSizedTestDelivery("stream", "sb", "r0", 64<<10))
+		ackStarted := make(chan struct{})
+		releaseAck := make(chan struct{})
+		var ackOnce sync.Once
+
+		source := &ackGateSource{
+			fakeSource: fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)},
+			onAck: func() error {
+				first := false
+				ackOnce.Do(func() { first = true })
+				if first {
+					close(ackStarted)
+					<-releaseAck
+					return errors.New("temporary ack error")
+				}
+				return nil
+			},
+		}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.RetryMaxInterval = 10 * time.Millisecond
+		cfg.PerSandboxQueueBytes = 2*cost + cost/2
+		cfg.MemoryBudgetBytes = 4 * cfg.PerSandboxQueueBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r0", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r1", 64<<10)}
+
+		select {
+		case <-ackStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("acknowledge did not start")
+		}
+
+		// Send r2 which will block in admit until ACK succeeds and budget is released.
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r2", 64<<10)}
+		r3Admitted := make(chan struct{})
+		go func() {
+			events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", "r3", 64<<10)}
+			close(r3Admitted)
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+		p.budgetMu.Lock()
+		sb := p.sandboxBytes["sb"]
+		p.budgetMu.Unlock()
+		if sb != 2*cost {
+			t.Fatalf("budget released prematurely during ACK retry: sb=%d want=%d", sb, 2*cost)
+		}
+		sink.mu.Lock()
+		consumeCalls := sink.consumeCalls
+		sink.mu.Unlock()
+		if consumeCalls != 1 {
+			t.Fatalf("consumeCalls=%d, want 1", consumeCalls)
+		}
+
+		close(releaseAck)
+		select {
+		case <-r3Admitted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("r3 was not admitted after ACK recovery")
+		}
+		waitForAckedCount(t, source.acked, 4, 2*time.Second)
+
+		sink.mu.Lock()
+		consumeCalls = sink.consumeCalls
+		sink.mu.Unlock()
+		if consumeCalls != 2 {
+			t.Fatalf("consumeCalls=%d after recovery, want 2 (no re-consume on ACK retry)", consumeCalls)
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+type ackGateSource struct {
+	fakeSource
+	onAck func() error
+}
+
+func (s *ackGateSource) Acknowledge(_ context.Context, results []api.AckResult) error {
+	s.ackMu.Lock()
+	s.ackCalls++
+	s.ackMu.Unlock()
+	if err := s.onAck(); err != nil {
+		return err
+	}
+	s.acked <- results
+	return nil
+}
+
+func TestPipelineFlushesOtherStreamOnSameSandboxAndGlobalBudgetPressure(t *testing.T) {
+	t.Run("same sandbox multi-stream", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		cost := eventBytes(makeSizedTestDelivery("stream-a", "sb", "a0", 64<<10))
+		source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.PerSandboxQueueBytes = 3*cost + cost/2
+		cfg.MemoryBudgetBytes = 4 * cfg.PerSandboxQueueBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		// Stream A holds 2 records (below single-stream threshold), Stream B sends 2 records -> 4th exceeds 3.5*cost.
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-a", "sb", "a0", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-a", "sb", "a1", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-b", "sb", "b0", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-b", "sb", "b1", 64<<10)}
+
+		// Wait for at least the woken records (stream-a's 2 records) to be ACKed before timer.
+		ids := waitForAckedCount(t, source.acked, 2, 2*time.Second)
+		if len(ids) < 2 {
+			t.Fatalf("expected idle stream on same sandbox to flush, got %v", ids)
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("global budget selective wake", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		smallCost := eventBytes(makeSizedTestDelivery("stream-small", "sb-small", "s0", 1<<10))
+		largeCost := eventBytes(makeSizedTestDelivery("stream-large", "sb-large", "l0", 64<<10))
+
+		source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.MemoryBudgetBytes = 2*largeCost + smallCost + largeCost/2
+		cfg.PerSandboxQueueBytes = cfg.MemoryBudgetBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-small", "sb-small", "s0", 1<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-large", "sb-large", "l0", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-large", "sb-large", "l1", 64<<10)}
+		// Give workers a brief moment to move events from input channel into worker items.
+		time.Sleep(20 * time.Millisecond)
+
+		// This pushes globalBytes over MemoryBudgetBytes; should wake sb-large, NOT sb-small.
+		newAdmitted := make(chan struct{})
+		go func() {
+			events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-new", "sb-new", "n0", 64<<10)}
+			close(newAdmitted)
+		}()
+
+		select {
+		case <-newAdmitted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("sb-new admission timed out waiting for global budget")
+		}
+
+		ids := waitForAckedCount(t, source.acked, 2, 2*time.Second)
+		for _, id := range ids {
+			if id == "s0" {
+				t.Fatalf("sb-small was unnecessarily flushed when sb-large covered the deficit: %v", ids)
+			}
+		}
+
+		p.budgetMu.Lock()
+		smallBytes := p.sandboxBytes["sb-small"]
+		p.budgetMu.Unlock()
+		if smallBytes != smallCost {
+			t.Fatalf("sb-small bytes=%d, want %d (unflushed)", smallBytes, smallCost)
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestPipelineDeficitWakeupSkipsPredecessorBlockedWorker(t *testing.T) {
+	t.Run("skips predecessor-blocked worker and wakes runnable stream", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		blockedCost := eventBytes(makeSizedTestDelivery("stream-a", "sb-a", "a-rev2", 64<<10))
+		runnableCost := eventBytes(makeSizedTestDelivery("stream-b", "sb-b", "b0", 32<<10))
+		newCost := eventBytes(makeSizedTestDelivery("stream-c", "sb-c", "c0", 32<<10))
+		if blockedCost <= runnableCost {
+			t.Fatalf("expected blockedCost (%d) > runnableCost (%d)", blockedCost, runnableCost)
+		}
+
+		endGate := make(chan struct{})
+		var closeEndOnce sync.Once
+		releaseEnd := func() { closeEndOnce.Do(func() { close(endGate) }) }
+		defer releaseEnd()
+
+		source := &fakeSource{
+			acked:         make(chan []api.AckResult, 8),
+			ended:         make(chan api.EndToken, 2),
+			endGate:       endGate,
+			endAckStarted: make(chan api.EndToken, 2),
+		}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.MemoryBudgetBytes = blockedCost + runnableCost + newCost/2
+		cfg.PerSandboxQueueBytes = cfg.MemoryBudgetBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		streamA := api.StreamRef{ID: "stream-a", Kind: api.RecordKindContainerLog}
+		events <- api.SourceEvent{End: &api.StreamEnd{
+			StreamRef:         streamA,
+			EndToken:          api.EndToken{ID: "end-1", Source: "fake", StreamRef: streamA},
+			Revision:          1,
+			CoverageStartedAt: pipelineTestCoverageStartedAt,
+			Resource:          api.Resource{SandboxID: "sb-a"},
+		}}
+		select {
+		case <-source.endAckStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("predecessor end acknowledgement did not start")
+		}
+
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-a", "sb-a", "a-rev2", 64<<10)}
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-b", "sb-b", "b0", 32<<10)}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			p.budgetMu.Lock()
+			gotA := p.sandboxBytes["sb-a"]
+			gotB := p.sandboxBytes["sb-b"]
+			p.budgetMu.Unlock()
+			if gotA == blockedCost && gotB == runnableCost {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for queued bytes: sb-a=%d (want %d), sb-b=%d (want %d)", gotA, blockedCost, gotB, runnableCost)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		go func() {
+			events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-c", "sb-c", "c0", 32<<10)}
+		}()
+
+		ids := waitForAckedCount(t, source.acked, 1, 2*time.Second)
+		if ids[0] != "b0" {
+			t.Fatalf("acked=%v, want [b0] (runnable stream should flush first)", ids)
+		}
+
+		deadline = time.Now().Add(2 * time.Second)
+		for {
+			p.budgetMu.Lock()
+			gotC := p.sandboxBytes["sb-c"]
+			p.budgetMu.Unlock()
+			if gotC == newCost {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("sb-c admission timed out: got=%d want=%d", gotC, newCost)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		p.budgetMu.Lock()
+		gotA := p.sandboxBytes["sb-a"]
+		gotB := p.sandboxBytes["sb-b"]
+		p.budgetMu.Unlock()
+		if gotA != blockedCost || gotB != 0 {
+			t.Fatalf("while endGate open: sb-a=%d (want %d), sb-b=%d (want 0)", gotA, blockedCost, gotB)
+		}
+
+		releaseEnd()
+		select {
+		case <-source.ended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("predecessor end acknowledgement did not complete")
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p.budgetMu.Lock()
+		defer p.budgetMu.Unlock()
+		if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+			t.Fatalf("budget leaked: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+		}
+	})
+
+	t.Run("wakes successor once predecessor finalization completes", func(t *testing.T) {
+		db, err := state.Open(t.TempDir(), "target", 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+
+		blockedCost := eventBytes(makeSizedTestDelivery("stream-a", "sb-a", "a-rev2", 40<<10))
+		newCost := eventBytes(makeSizedTestDelivery("stream-c", "sb-c", "c0", 64<<10))
+
+		endGate := make(chan struct{})
+		var closeEndOnce sync.Once
+		releaseEnd := func() { closeEndOnce.Do(func() { close(endGate) }) }
+		defer releaseEnd()
+
+		source := &fakeSource{
+			acked:         make(chan []api.AckResult, 8),
+			ended:         make(chan api.EndToken, 2),
+			endGate:       endGate,
+			endAckStarted: make(chan api.EndToken, 2),
+		}
+		sink := &fakeSink{}
+		log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+		cfg := testConfig()
+		cfg.BatchMaxItems = 256
+		cfg.FlushInterval = 10 * time.Second
+		cfg.MemoryBudgetBytes = blockedCost + 3*newCost/4
+		cfg.PerSandboxQueueBytes = cfg.MemoryBudgetBytes
+
+		p, err := New(cfg, source, sink, db, "target", log, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		events := make(chan api.SourceEvent)
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, events) }()
+
+		streamA := api.StreamRef{ID: "stream-a", Kind: api.RecordKindContainerLog}
+		events <- api.SourceEvent{End: &api.StreamEnd{
+			StreamRef:         streamA,
+			EndToken:          api.EndToken{ID: "end-1", Source: "fake", StreamRef: streamA},
+			Revision:          1,
+			CoverageStartedAt: pipelineTestCoverageStartedAt,
+			Resource:          api.Resource{SandboxID: "sb-a"},
+		}}
+		select {
+		case <-source.endAckStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("predecessor end acknowledgement did not start")
+		}
+
+		events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-a", "sb-a", "a-rev2", 40<<10)}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			p.budgetMu.Lock()
+			gotA := p.sandboxBytes["sb-a"]
+			p.budgetMu.Unlock()
+			if gotA == blockedCost {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for sb-a queued bytes: got=%d want=%d", gotA, blockedCost)
+			}
+			time.Sleep(time.Millisecond)
+		}
+
+		sentC := make(chan struct{})
+		go func() {
+			events <- api.SourceEvent{Delivery: makeSizedTestDelivery("stream-c", "sb-c", "c0", 64<<10)}
+			close(sentC)
+		}()
+		select {
+		case <-sentC:
+		case <-time.After(2 * time.Second):
+			t.Fatal("pipeline Run did not receive sb-c event")
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		p.budgetMu.Lock()
+		gotC := p.sandboxBytes["sb-c"]
+		p.budgetMu.Unlock()
+		if gotC != 0 {
+			t.Fatalf("sb-c admitted while predecessor still finalizing: got=%d want=0", gotC)
+		}
+
+		releaseEnd()
+		select {
+		case <-source.ended:
+		case <-time.After(2 * time.Second):
+			t.Fatal("predecessor end acknowledgement did not complete")
+		}
+
+		ids := waitForAckedCount(t, source.acked, 2, 2*time.Second)
+		if ids[0] != "a-rev2" || ids[1] != "c0" {
+			t.Fatalf("acked=%v, want [a-rev2 c0]", ids)
+		}
+
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+		if err := p.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p.budgetMu.Lock()
+		defer p.budgetMu.Unlock()
+		if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+			t.Fatalf("budget leaked: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+		}
+	})
+}
+
+func TestPipelineInputFlushRequestDrainsBufferedInput(t *testing.T) {
+	db, err := state.Open(t.TempDir(), "target", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	cost := eventBytes(makeSizedTestDelivery("stream", "sb", "r0", 64<<10))
+	source := &fakeSource{acked: make(chan []api.AckResult, 8), ended: make(chan api.EndToken, 1)}
+	sink := &fakeSink{}
+	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
+	cfg := testConfig()
+	cfg.BatchMaxItems = 256
+	cfg.FlushInterval = 10 * time.Second
+	cfg.PerSandboxQueueBytes = 2*cost + cost/2
+	cfg.MemoryBudgetBytes = 4 * cfg.PerSandboxQueueBytes
+
+	p, err := New(cfg, source, sink, db, "target", log, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	ref := api.StreamRef{ID: "stream", Kind: api.RecordKindContainerLog}
+	w := &worker{streamRef: ref, input: make(chan admittedEvent, 2), flushSignal: make(chan struct{}, 1), done: make(chan struct{})}
+	for _, id := range []string{"r0", "r1"} {
+		admitted, err := p.admit(context.Background(), w, api.SourceEvent{Delivery: makeSizedTestDelivery("stream", "sb", id, 64<<10)})
+		if err != nil || admitted == nil {
+			t.Fatalf("admit(%q) = %v, %v", id, admitted, err)
+		}
+		w.input <- *admitted
+	}
+	// Simulate admit setting flushRequested without waking flushSignal while r1
+	// is already buffered behind r0.
+	w.flushRequested.Store(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	workerDone := make(chan error, 1)
+	go func() { workerDone <- p.runWorker(ctx, w) }()
+
+	select {
+	case results := <-source.acked:
+		if len(results) != 2 || results[0].Token.ID != "r0" || results[1].Token.ID != "r1" {
+			t.Fatalf("first ack batch = %+v, want [r0 r1]", results)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for drained flush batch")
+	}
+
+	sink.mu.Lock()
+	if len(sink.batches) != 1 || len(sink.batches[0].Items) != 2 {
+		sink.mu.Unlock()
+		t.Fatalf("got %d batches, want 1 batch of 2 items", len(sink.batches))
+	}
+	sink.mu.Unlock()
+
+	cancel()
+	if err := <-workerDone; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	p.budgetMu.Lock()
+	defer p.budgetMu.Unlock()
+	if p.globalBytes != 0 || len(p.sandboxBytes) != 0 {
+		t.Fatalf("budget leaked: global=%d sandboxes=%v", p.globalBytes, p.sandboxBytes)
+	}
 }

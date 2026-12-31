@@ -13,32 +13,53 @@
 # limitations under the License.
 
 import asyncio
+import copy
+import json
+import logging
+import threading
+import time
+import anyio
 import pytest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 from typing import cast
 from unittest.mock import MagicMock, patch
 from fastapi import HTTPException
+from kubernetes.client import ApiException
 from pydantic import SecretStr
 
+from opensandbox_server.services.k8s import kubernetes_service as kubernetes_service_module
 from opensandbox_server.services.k8s.kubernetes_service import KubernetesSandboxService
+from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
+from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+from opensandbox_server.services.k8s.client import K8sClient
+from opensandbox_server.services.k8s.informer import WorkloadInformer
+from opensandbox_server.api import lifecycle
 from opensandbox_server.services.constants import (
+    EXECD_ACCESS_TOKEN_ENV,
     OPEN_SANDBOX_EGRESS_AUTH_HEADER,
+    OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER,
     OPEN_SANDBOX_SECURE_ACCESS_HEADER,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
     SANDBOX_ID_LABEL,
+    SANDBOX_MANAGED_PVCS_ANNOTATION,
     SANDBOX_MANAGED_VOLUMES_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SandboxErrorCodes,
 )
+from opensandbox_server.services.k8s.pvc_inventory import ManagedPvc
 from opensandbox_server.api.schema import (
     CredentialProxyConfig,
     IdlePolicy,
     ImageAuth,
     ListSandboxesRequest,
     NetworkPolicy,
+    PaginationRequest,
     PlatformSpec,
+    SandboxFilter,
     SandboxLifecycle,
 )
 from opensandbox_server.config import (
@@ -49,6 +70,7 @@ from opensandbox_server.config import (
     GatewayConfig,
     GatewayRouteModeConfig,
     IngressConfig,
+    RuntimeConfig,
     SecureAccessConfig,
     SecureAccessKey,
 )
@@ -135,6 +157,97 @@ class TestKubernetesSandboxServiceCreate:
         assert response.id is not None
         assert response.status.state == "Running"
         k8s_service.workload_provider.create_workload.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_create_sandbox_rejects_isolation_conflict_before_creating_pvc(
+        self, k8s_service, create_sandbox_request, tmp_path
+    ):
+        template = tmp_path / "template.yaml"
+        template.write_text(
+            """
+spec:
+  template:
+    spec:
+      containers:
+        - name: sandbox
+          securityContext:
+            capabilities:
+              drop: [SYS_ADMIN]
+"""
+        )
+        config = k8s_service.app_config
+        config.kubernetes.batchsandbox_template_file = str(template)
+        client = k8s_service.k8s_client
+        client.get_pvc.return_value = None
+        provider = BatchSandboxProvider(client, config)
+        mock_provider = k8s_service.workload_provider
+        mock_provider.validate_create_request.side_effect = provider.validate_create_request
+        mock_provider.create_workload.side_effect = provider.create_workload
+        request = type(create_sandbox_request).model_validate({
+            **create_sandbox_request.model_dump(by_alias=True),
+            "extensions": {"bootstrap.execd.isolation": "enable"},
+            "volumes": [{
+                "name": "data",
+                "mountPath": "/data",
+                "pvc": {"claimName": "new-data", "createIfNotExists": True},
+            }],
+        })
+
+        with pytest.raises(HTTPException) as error:
+            await k8s_service.create_sandbox(request)
+
+        assert error.value.status_code == 400
+        assert error.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+        assert "execd isolation requires SYS_ADMIN" in error.value.detail["message"]
+        client.create_pvc.assert_not_called()
+        client.create_custom_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["batch", "pool", "agent"])
+    @pytest.mark.parametrize("configured_path", ["/etc/opensandbox/operator.toml", None], ids=["operator", "creator"])
+    async def test_create_sandbox_applies_execd_isolation_config(
+        self, k8s_service, create_sandbox_request, mock_workload, mode, configured_path
+    ):
+        config = k8s_service.app_config
+        config.runtime = RuntimeConfig.model_validate(
+            {**config.runtime.model_dump(), "execd_isolation_config": configured_path}
+        )
+        request_path = "/etc/opensandbox/creator.toml"
+        env = {"EXECD_ISOLATION_CONFIG": request_path, "LOG_LEVEL": "info"}
+        if mode == "pool":
+            request = create_sandbox_request.model_copy(
+                update={"env": env, "extensions": {"poolRef": "test-pool"}, "image": None}
+            )
+        else:
+            request = create_sandbox_request.model_copy(update={"env": env})
+
+        provider_type = AgentSandboxProvider if mode == "agent" else BatchSandboxProvider
+        provider = provider_type(k8s_service.k8s_client, config)
+        k8s_service.k8s_client.create_custom_object.return_value = mock_workload
+        mock_provider = k8s_service.workload_provider
+        mock_provider.validate_create_request.side_effect = provider.validate_create_request
+        mock_provider.create_workload.side_effect = provider.create_workload
+        mock_provider.get_workload.return_value = mock_workload
+        mock_provider.get_status.return_value = {
+            "state": "Running",
+            "reason": "",
+            "message": "Pod is running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        await k8s_service.create_sandbox(request)
+
+        spec = k8s_service.k8s_client.create_custom_object.call_args.kwargs["body"]["spec"]
+        if mode == "pool":
+            workload_env = spec["taskTemplate"]["spec"]["process"]["env"]
+        else:
+            template_key = "podTemplate" if mode == "agent" else "template"
+            workload_env = spec[template_key]["spec"]["containers"][0]["env"]
+        assert [item["value"] for item in workload_env if item["name"] == "EXECD_ISOLATION_CONFIG"] == [
+            configured_path or request_path
+        ]
+        assert {"name": "LOG_LEVEL", "value": "info"} in workload_env
+        assert request.env == {"EXECD_ISOLATION_CONFIG": request_path, "LOG_LEVEL": "info"}
 
     @pytest.mark.asyncio
     async def test_create_sandbox_response_restores_extensions_from_workload(
@@ -292,6 +405,28 @@ class TestKubernetesSandboxServiceCreate:
         k8s_service.workload_provider.delete_workload.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_create_sandbox_fails_fast_when_deleted_before_first_read(
+        self, k8s_service, create_sandbox_request
+    ):
+        # DELETE or TTL removal lands between create_workload returning and
+        # the wait loop's first GET: every read is a 404.
+        k8s_service.workload_provider.create_workload.return_value = {
+            "name": "test-sandbox-123",
+            "uid": "abc-123",
+        }
+        k8s_service.workload_provider.get_workload.return_value = None
+        k8s_service.app_config.kubernetes.sandbox_create_timeout_seconds = 600
+        k8s_service.app_config.kubernetes.sandbox_create_poll_interval_seconds = 1
+
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 409
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert "deleted before it was ready" in detail["message"]
+        assert k8s_service.workload_provider.get_workload.call_count == 1
+
+    @pytest.mark.asyncio
     async def test_create_sandbox_rejects_image_auth_when_provider_not_supported(
         self, k8s_service, create_sandbox_request
     ):
@@ -333,7 +468,6 @@ class TestKubernetesSandboxServiceCreate:
     async def test_create_sandbox_with_no_timeout_calls_provider_with_expires_at_none_and_manual_cleanup_label(
         self, k8s_service, create_sandbox_request
     ):
-        """When timeout is None (manual cleanup), provider receives expires_at=None and manual-cleanup label."""
         create_sandbox_request.timeout = None
         k8s_service.workload_provider.create_workload.return_value = {
             "name": "test-id", "uid": "uid-1"
@@ -529,6 +663,10 @@ class TestKubernetesSandboxServiceCreate:
                 address="gateway.example.com",
                 route=GatewayRouteModeConfig(mode="header"),
             ),
+            secure_access=SecureAccessConfig(
+                active_key="a",
+                keys=[SecureAccessKey(key_id="a", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0")],
+            ),
         )
         k8s_service.ingress_config = k8s_service.app_config.ingress
         k8s_service.workload_provider.create_workload.return_value = {
@@ -541,13 +679,57 @@ class TestKubernetesSandboxServiceCreate:
         }
 
         with patch(
-            "opensandbox_server.services.k8s.kubernetes_service.generate_secure_access_token",
-            return_value="secure-token",
+            "opensandbox_server.services.k8s.kubernetes_service.generate_execd_access_token",
+            return_value="execd-fallback-token",
         ):
             await k8s_service.create_sandbox(create_sandbox_request)
 
         _, kwargs = k8s_service.workload_provider.create_workload.call_args
-        assert kwargs["annotations"][SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY] == "secure-token"
+        assert kwargs["annotations"][SANDBOX_SECURE_ACCESS_ANNOTATION_KEY] == "v1:a"
+        assert SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY not in kwargs["annotations"]
+        # When [execd].auth_signing_key_file is unset, execd still receives a
+        # per-sandbox fallback token so direct pod-IP access stays protected.
+        assert kwargs["env"][EXECD_ACCESS_TOKEN_ENV] == "execd-fallback-token"
+
+    @pytest.mark.asyncio
+    async def test_create_sandbox_rejects_secure_access_without_signing_keys(
+        self, k8s_service, create_sandbox_request
+    ):
+        create_sandbox_request.secure_access = True
+        k8s_service.app_config.ingress = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="gateway.example.com",
+                route=GatewayRouteModeConfig(mode="header"),
+            ),
+        )
+        k8s_service.ingress_config = k8s_service.app_config.ingress
+
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_PARAMETER
+        assert "ingress.secure_access" in exc_info.value.detail["message"]
+        k8s_service.workload_provider.create_workload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_sandbox_without_secure_access_does_not_inject_execd_token(
+        self, k8s_service, create_sandbox_request
+    ):
+        k8s_service.workload_provider.create_workload.return_value = {
+            "name": "test-id", "uid": "uid-1"
+        }
+        k8s_service.workload_provider.get_workload.return_value = MagicMock()
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running", "reason": "", "message": "",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        await k8s_service.create_sandbox(create_sandbox_request)
+
+        _, kwargs = k8s_service.workload_provider.create_workload.call_args
+        assert EXECD_ACCESS_TOKEN_ENV not in kwargs["env"]
 
     @pytest.mark.asyncio
     async def test_create_sandbox_rejects_secure_access_without_gateway_ingress(
@@ -823,6 +1005,9 @@ class TestKubernetesSandboxServiceCreate:
             "OpenSandbox-Ingress-To": "sbx-123-44772",
             OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token",
         }
+        # The execd header is derived from EXECD_ACCESS_TOKEN in the workload env,
+        # not from the secureAccess annotation.
+        assert OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER not in endpoint.headers
 
     def test_get_user_endpoint_also_merges_secure_access_header(
         self, k8s_service
@@ -845,6 +1030,181 @@ class TestKubernetesSandboxServiceCreate:
             "OpenSandbox-Ingress-To": "sbx-123-8080",
             OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token",
         }
+        assert OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER not in endpoint.headers
+
+    def test_get_endpoint_derives_stateless_secure_access_token_cross_lang_vector(
+        self, k8s_service
+    ):
+        # Cross-language vector shared with components/ingress/pkg/signature/signature_test.go.
+        k8s_service.ingress_config = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="gateway.example.com",
+                route=GatewayRouteModeConfig(mode="header"),
+            ),
+            secure_access=SecureAccessConfig(
+                active_key="a",
+                keys=[
+                    SecureAccessKey(key_id="a", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0"),
+                ],
+            ),
+        )
+        # Also covers AgentSandbox normalized CR metadata.name != sandbox_id and
+        # verifies opensandbox.io/secure-access takes precedence over legacy token.
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {
+                "namespace": "tenant-a",
+                "name": "sandbox-12345",
+                "uid": "550e8400-e29b-41d4-a716-446655440000",
+                "annotations": {
+                    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "stale-legacy-token",
+                },
+            }
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="gateway.example.com",
+            headers={"OpenSandbox-Ingress-To": "12345-8080"},
+        )
+
+        endpoint = k8s_service.get_endpoint("12345", 8080)
+
+        assert endpoint.headers == {
+            "OpenSandbox-Ingress-To": "12345-8080",
+            OPEN_SANDBOX_SECURE_ACCESS_HEADER: "6I-872xcL0eg4MB5lcXuHRwyOWrBt_-W",
+        }
+
+    @pytest.mark.parametrize(
+        "annotation_value,metadata_override,with_keys",
+        [
+            ("bad-format", {}, True),
+            ("v2:a", {}, True),
+            ("v1:z", {}, True),
+            ("v1:a", {"uid": ""}, True),
+            ("v1:a", {"namespace": ""}, True),
+            ("v1:a", {"name": ""}, True),
+            ("v1:a", {}, False),
+        ],
+    )
+    def test_get_endpoint_stateless_secure_access_fails_closed_with_503(
+        self, k8s_service, annotation_value, metadata_override, with_keys
+    ):
+        k8s_service.ingress_config = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="gateway.example.com",
+                route=GatewayRouteModeConfig(mode="header"),
+            ),
+            secure_access=(
+                SecureAccessConfig(
+                    active_key="a",
+                    keys=[
+                        SecureAccessKey(key_id="a", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0"),
+                    ],
+                )
+                if with_keys
+                else None
+            ),
+        )
+        metadata = {
+            "namespace": "tenant-a",
+            "name": "sandbox-12345",
+            "uid": "550e8400-e29b-41d4-a716-446655440000",
+            "annotations": {
+                SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: annotation_value,
+                # Legacy token must never weaken or bypass a malformed/unresolvable v1 annotation.
+                SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "legacy-should-not-win",
+            },
+        }
+        metadata.update(metadata_override)
+        k8s_service.workload_provider.get_workload.return_value = {"metadata": metadata}
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="gateway.example.com",
+            headers={"OpenSandbox-Ingress-To": "sandbox-12345-8080"},
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.get_endpoint("sandbox-12345", 8080)
+
+        assert exc_info.value.status_code == 503
+
+    def test_get_endpoint_signed_url_succeeds_when_static_key_retired(
+        self, k8s_service
+    ):
+        # Rotating active_key to "b" and retiring "a" breaks static header derivation
+        # (503) for older sandboxes pinned to v1:a, while newly minted signed URLs
+        # under active_key "b" continue to succeed.
+        k8s_service.ingress_config = IngressConfig(
+            mode="gateway",
+            gateway=GatewayConfig(
+                address="*.sandbox.example.com",
+                route=GatewayRouteModeConfig(mode="wildcard"),
+            ),
+            secure_access=SecureAccessConfig(
+                active_key="b",
+                keys=[
+                    SecureAccessKey(key_id="b", key="Y3Jvc3MtbGFuZy1rOHMtc2VjcmV0"),
+                ],
+            ),
+        )
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {
+                "namespace": "tenant-a",
+                "name": "sandbox-12345",
+                "uid": "550e8400-e29b-41d4-a716-446655440000",
+                "annotations": {
+                    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY: "v1:a",
+                },
+            }
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="sandbox-12345-8080.sandbox.example.com",
+        )
+
+        signed = k8s_service.get_endpoint("sandbox-12345", 8080, expires=2000000000)
+        assert signed.endpoint.endswith(".sandbox.example.com")
+        assert not signed.headers or OPEN_SANDBOX_SECURE_ACCESS_HEADER not in signed.headers
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.get_endpoint("sandbox-12345", 8080)
+        assert exc_info.value.status_code == 503
+
+    def test_get_execd_endpoint_publishes_plaintext_env_token(self, k8s_service):
+        # Plaintext EXECD_ACCESS_TOKEN in the workload env (what create_helpers injects
+        # for secureAccess sandboxes) is published as the execd endpoint header.
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {
+                "annotations": {
+                    SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY: "secure-token",
+                }
+            },
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "sandbox",
+                                "env": [
+                                    {"name": EXECD_ACCESS_TOKEN_ENV, "value": "secure-token"},
+                                ],
+                            }
+                        ]
+                    }
+                }
+            },
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = Endpoint(
+            endpoint="gateway.example.com",
+            headers={"OpenSandbox-Ingress-To": "sbx-123-44772"},
+        )
+
+        endpoint = k8s_service.get_endpoint("sbx-123", 44772)
+
+        assert endpoint.headers == {
+            "OpenSandbox-Ingress-To": "sbx-123-44772",
+            OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token",
+            OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER: "secure-token",
+        }
 
     @pytest.mark.asyncio
     async def test_create_sandbox_rejects_timeout_above_configured_maximum(
@@ -866,6 +1226,11 @@ class TestKubernetesSandboxServiceCreate:
         self, k8s_service
     ):
         from opensandbox_server.api.schema import CreateSandboxRequest
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+        provider = BatchSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        provider.create_workload = MagicMock()
+        k8s_service.workload_provider = provider
 
         pool_request = CreateSandboxRequest(
             extensions={"poolRef": "my-pool"},
@@ -881,13 +1246,18 @@ class TestKubernetesSandboxServiceCreate:
             exc_info.value.detail["message"]
         )
         k8s_service.k8s_client.get_custom_object.assert_not_called()
-        k8s_service.workload_provider.create_workload.assert_not_called()
+        provider.create_workload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_sandbox_pool_mode_rejects_credential_proxy_with_400(
         self, k8s_service
     ):
         from opensandbox_server.api.schema import CreateSandboxRequest
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+        provider = BatchSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        provider.create_workload = MagicMock()
+        k8s_service.workload_provider = provider
 
         pool_request = CreateSandboxRequest(
             extensions={"poolRef": "my-pool"},
@@ -903,14 +1273,19 @@ class TestKubernetesSandboxServiceCreate:
             exc_info.value.detail["message"]
         )
         k8s_service.k8s_client.get_custom_object.assert_not_called()
-        k8s_service.workload_provider.create_workload.assert_not_called()
+        provider.create_workload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_sandbox_pool_mode_missing_pool_fails_fast(
         self, k8s_service
     ):
-        """Pool mode validates poolRef before creating the BatchSandbox."""
         from opensandbox_server.api.schema import CreateSandboxRequest
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+        provider = BatchSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        provider.create_workload = MagicMock()
+        provider.delete_workload = MagicMock()
+        k8s_service.workload_provider = provider
 
         pool_request = CreateSandboxRequest(
             extensions={"poolRef": "does-not-exist-pool"},
@@ -932,8 +1307,114 @@ class TestKubernetesSandboxServiceCreate:
             plural="pools",
             name="does-not-exist-pool",
         )
-        k8s_service.workload_provider.create_workload.assert_not_called()
-        k8s_service.workload_provider.delete_workload.assert_not_called()
+        provider.create_workload.assert_not_called()
+        provider.delete_workload.assert_not_called()
+
+    def test_create_sandbox_custom_provider_pool_ref_skips_opensandbox_pool_crd(
+        self, k8s_service, mock_workload, client, auth_headers, monkeypatch
+    ):
+        """A custom WorkloadProvider (e.g. SandboxSet-backed) validates its own pool CRD without querying OpenSandbox Pool."""
+        from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
+
+        class _SandboxSetProvider(WorkloadProvider):
+            def __init__(self, k8s_client):
+                self.k8s_client = k8s_client
+                self.validated_pools = []
+
+            def validate_create_request(self, request, namespace):
+                pool_ref = (request.extensions or {}).get("poolRef", "").strip()
+                if pool_ref:
+                    self.validated_pools.append((namespace, pool_ref))
+                    obj = self.k8s_client.get_custom_object(
+                        group="agents.kruise.io",
+                        version="v1alpha1",
+                        namespace=namespace,
+                        plural="sandboxsets",
+                        name=pool_ref,
+                    )
+                    if obj is None:
+                        raise HTTPException(
+                            status_code=404,
+                            detail={
+                                "code": SandboxErrorCodes.K8S_POOL_NOT_FOUND,
+                                "message": f"SandboxSet '{pool_ref}' not found.",
+                            },
+                        )
+
+            def create_workload(self, **kwargs):
+                return {"name": kwargs["sandbox_id"], "uid": "uid-sandboxset"}
+
+            def get_workload(self, sandbox_id, namespace):
+                return mock_workload
+
+            def delete_workload(self, sandbox_id, namespace):
+                return None
+
+            def list_workloads(self, namespace, label_selector):
+                return []
+
+            def update_expiration(self, sandbox_id, namespace, expires_at):
+                return None
+
+            def get_expiration(self, workload):
+                return datetime.now(timezone.utc) + timedelta(hours=1)
+
+            def get_status(self, workload):
+                return {
+                    "state": "Running",
+                    "reason": "",
+                    "message": "Pod is running",
+                    "last_transition_at": datetime.now(timezone.utc),
+                }
+
+            def get_endpoint_info(self, workload, port, sandbox_id):
+                return Endpoint(endpoint=f"10.244.0.9:{port}")
+
+        provider = _SandboxSetProvider(k8s_service.k8s_client)
+        k8s_service.workload_provider = provider
+        k8s_service.k8s_client.get_custom_object.return_value = {
+            "metadata": {"name": "kruise-set-1"}
+        }
+
+        monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+        response = client.post(
+            "/v1/sandboxes", json={"extensions": {"poolRef": "kruise-set-1"}}, headers=auth_headers
+        )
+
+        assert response.status_code == 202, response.text
+        body = response.json()
+        assert body["id"]
+        assert body["status"]["state"] == "Running"
+        assert body["entrypoint"] == []
+        assert provider.validated_pools == [(k8s_service.namespace, "kruise-set-1")]
+        k8s_service.k8s_client.get_custom_object.assert_called_once_with(
+            group="agents.kruise.io",
+            version="v1alpha1",
+            namespace=k8s_service.namespace,
+            plural="sandboxsets",
+            name="kruise-set-1",
+        )
+
+    @pytest.mark.asyncio
+    async def test_create_sandbox_agent_sandbox_provider_rejects_pool_ref_with_400(
+        self, k8s_service
+    ):
+        from opensandbox_server.api.schema import CreateSandboxRequest
+        from opensandbox_server.services.k8s.agent_sandbox_provider import AgentSandboxProvider
+
+        provider = AgentSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        provider.create_workload = MagicMock()
+        k8s_service.workload_provider = provider
+
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(
+                CreateSandboxRequest(extensions={"poolRef": "any-pool"})
+            )
+
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.UNSUPPORTED_POOL_REF
+        k8s_service.k8s_client.get_custom_object.assert_not_called()
+        provider.create_workload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_sandbox_pool_mode_auto_assign_skips_pool_lookup(
@@ -971,7 +1452,6 @@ class TestKubernetesSandboxServiceCreate:
     async def test_create_sandbox_pool_mode_skips_image_and_entrypoint_validation(
         self, k8s_service, mock_workload
     ):
-        """Pool mode: poolRef only, no image/entrypoint/resourceLimits — should succeed."""
         from opensandbox_server.api.schema import CreateSandboxRequest
 
         pool_request = CreateSandboxRequest(
@@ -1048,8 +1528,76 @@ class TestWaitForSandboxReady:
         assert result == mock_workload
     
     @pytest.mark.asyncio
+    async def test_wait_fails_fast_when_pending_sandbox_is_unschedulable(
+        self, k8s_service, mock_workload, monkeypatch
+    ):
+        """The status read and the probe may list pods, a blocking Kubernetes
+        API call that must not run on the event loop."""
+        monkeypatch.setattr(kubernetes_service_module, "_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS", 0)
+        loop_thread = threading.get_ident()
+        status_threads: list[int] = []
+        probe_threads: list[int] = []
+
+        def get_status(_workload):
+            status_threads.append(threading.get_ident())
+            return {
+                "state": "Pending",
+                "reason": "BATCHSANDBOX_PENDING",
+                "message": "BatchSandbox is pending allocation",
+                "last_transition_at": datetime.now(timezone.utc),
+            }
+
+        def get_unschedulable_status(_workload):
+            probe_threads.append(threading.get_ident())
+            return {
+                "state": "Failed",
+                "reason": "POD_PLATFORM_UNSCHEDULABLE",
+                "message": "0/1 nodes are available: 1 node(s) didn't match Pod's node affinity.",
+                "last_transition_at": datetime.now(timezone.utc),
+            }
+
+        k8s_service.workload_provider.get_workload.return_value = mock_workload
+        k8s_service.workload_provider.get_status.side_effect = get_status
+        k8s_service.workload_provider.get_unschedulable_status.side_effect = (
+            get_unschedulable_status
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready("test-sandbox-id", timeout_seconds=10)
+
+        assert exc_info.value.status_code == 400
+        assert "didn't match Pod's node affinity" in exc_info.value.detail["message"]
+        assert status_threads and probe_threads
+        assert loop_thread not in status_threads + probe_threads
+
+    @pytest.mark.asyncio
+    async def test_wait_probes_unschedulable_at_a_limited_rate(
+        self, k8s_service, mock_workload, monkeypatch
+    ):
+        """The first probe also waits one probe interval, so 0.5s of polling with a
+        probe interval of 0.3s probes once."""
+        monkeypatch.setattr(kubernetes_service_module, "_UNSCHEDULABLE_PROBE_INTERVAL_SECONDS", 0.3)
+        k8s_service.workload_provider.get_workload.return_value = mock_workload
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Pending",
+            "reason": "BATCHSANDBOX_PENDING",
+            "message": "BatchSandbox is pending allocation",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-id", timeout_seconds=0.5, poll_interval_seconds=0.01
+            )
+
+        assert exc_info.value.status_code == 504
+        assert k8s_service.workload_provider.get_status.call_count > 10
+        k8s_service.workload_provider.get_unschedulable_status.assert_called_once_with(
+            mock_workload
+        )
+
+    @pytest.mark.asyncio
     async def test_wait_for_pending_then_running_succeeds(self, k8s_service, mock_workload):
-        # Mock state transition: Pending -> Allocated -> Running
         status_sequence = [
             {"state": "Pending", "reason": "", "message": "Pending", "last_transition_at": datetime.now(timezone.utc)},
             {"state": "Allocated", "reason": "IP_ASSIGNED", "message": "IP assigned", "last_transition_at": datetime.now(timezone.utc)},
@@ -1119,7 +1667,112 @@ class TestWaitForSandboxReady:
         assert detail["code"] == SandboxErrorCodes.K8S_POD_FAILED
         assert "InitContainerFailed" in detail["message"]
         assert k8s_service.workload_provider.get_status.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_wait_stops_when_sandbox_is_already_expired(self, k8s_service, mock_workload):
+        k8s_service.workload_provider.get_workload.return_value = mock_workload
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Terminated",
+            "reason": "SANDBOX_EXPIRED",
+            "message": "Sandbox expired",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-id",
+                timeout_seconds=600,
+                poll_interval_seconds=1,
+            )
+
+        assert exc_info.value.status_code == 409
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert "SANDBOX_EXPIRED" in detail["message"]
+        assert k8s_service.workload_provider.get_status.call_count == 1
     
+    @pytest.mark.asyncio
+    async def test_wait_stops_when_sandbox_is_being_deleted(self, k8s_service, mock_workload):
+        k8s_service.workload_provider.get_workload.return_value = mock_workload
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Stopping",
+            "reason": "DELETING",
+            "message": "Sandbox is being deleted",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-id",
+                timeout_seconds=600,
+                poll_interval_seconds=1,
+            )
+
+        assert exc_info.value.status_code == 409
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert "deleted before it was ready" in detail["message"]
+        assert k8s_service.workload_provider.get_status.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_wait_stops_when_seen_workload_disappears(self, k8s_service, mock_workload):
+        reads = [mock_workload]
+        k8s_service.workload_provider.get_workload.side_effect = (
+            lambda **_: reads.pop(0) if reads else None
+        )
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Pending",
+            "reason": "",
+            "message": "Still pending",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-id",
+                timeout_seconds=600,
+                poll_interval_seconds=1,
+            )
+
+        assert exc_info.value.status_code == 409
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert "deleted before it was ready" in detail["message"]
+        assert k8s_service.workload_provider.get_workload.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_wait_stops_when_created_workload_is_never_found(self, k8s_service):
+        k8s_service.workload_provider.get_workload.return_value = None
+
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-id",
+                timeout_seconds=600,
+                poll_interval_seconds=1,
+                workload_created=True,
+            )
+
+        assert exc_info.value.status_code == 409
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert "deleted before it was ready" in detail["message"]
+        assert k8s_service.workload_provider.get_workload.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_wait_keeps_polling_until_workload_first_appears(self, k8s_service, mock_workload):
+        k8s_service.workload_provider.get_workload.side_effect = [None, None, mock_workload]
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running",
+            "reason": "",
+            "message": "",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+        with _fake_wait_clock(k8s_service):
+            workload = await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-id",
+                timeout_seconds=600,
+                poll_interval_seconds=1,
+            )
+
+        assert workload is mock_workload
+
     @pytest.mark.asyncio
     async def test_wait_timeout_raises_exception(self, k8s_service, mock_workload):
         k8s_service.workload_provider.get_workload.return_value = mock_workload
@@ -1130,10 +1783,10 @@ class TestWaitForSandboxReady:
             "last_transition_at": datetime.now(timezone.utc),
         }
         
-        with pytest.raises(HTTPException) as exc_info:
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
             await k8s_service._wait_for_sandbox_ready("test-sandbox-id", timeout_seconds=1, poll_interval_seconds=0.5)
-        
-        assert exc_info.value.status_code == 504  # Gateway Timeout
+
+        assert exc_info.value.status_code == 504
         assert "timeout" in exc_info.value.detail["message"].lower()
 
     @pytest.mark.asyncio
@@ -1204,14 +1857,13 @@ class TestWaitForSandboxReady:
             "last_transition_at": datetime.now(timezone.utc),
         }
 
-        with pytest.raises(HTTPException) as exc_info:
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
             await k8s_service._wait_for_sandbox_ready(
                 "test-sandbox-id",
                 timeout_seconds=2.0,
                 poll_interval_seconds=0.05,
                 pool_acquisition_timeout_seconds=0.2,
             )
-
         assert exc_info.value.status_code == 429
         assert (
             exc_info.value.detail["code"]
@@ -1321,6 +1973,100 @@ class TestWaitForSandboxReady:
         assert result == mock_workload
 
     @pytest.mark.asyncio
+    async def test_create_invalid_configuration_rolls_back_without_waiting(
+        self, k8s_service, create_sandbox_request, mock_workload
+    ):
+        provider = AgentSandboxProvider(k8s_service.k8s_client)
+        k8s_service.workload_provider = provider
+        mock_workload["metadata"]["generation"] = 1
+        mock_workload["status"] = {
+            "conditions": [{
+                "type": "Ready",
+                "status": "False",
+                "observedGeneration": 1,
+                "reason": "InvalidConfiguration",
+                "message": "spec.activeDeadlineSeconds: Invalid value: 0",
+            }],
+        }
+        with (
+            patch.object(provider, "create_workload", return_value=mock_workload["metadata"]),
+            patch.object(provider, "get_workload", return_value=mock_workload),
+            patch.object(provider, "subscribe_workload"),
+            patch.object(provider, "delete_workload") as delete_workload,
+            _fake_wait_clock(k8s_service) as clock,
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 500
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert detail["code"] == "KUBERNETES::INVALID_CONFIGURATION"
+        assert "template" in detail["message"]
+        assert "activeDeadlineSeconds" not in detail["message"]
+        assert clock.now == 0
+        delete_workload.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_uid", [True, False])
+    async def test_create_does_not_roll_back_a_newer_agent_sandbox_generation(
+        self, k8s_service, mock_workload, same_uid
+    ):
+        provider = AgentSandboxProvider(k8s_service.k8s_client)
+        k8s_service.workload_provider = provider
+        current = {**mock_workload["metadata"], "generation": 2}
+        older = {**current, "generation": 1}
+        if not same_uid:
+            older["uid"] = "replacement"
+
+        def snapshot(metadata, status, reason):
+            condition = {
+                "type": "Ready",
+                "status": status,
+                "reason": reason,
+                "observedGeneration": metadata["generation"],
+            }
+            return {"metadata": metadata, "status": {"conditions": [condition]}}
+
+        # A delayed informer LIST can publish an older, internally consistent
+        # snapshot after a direct GET has already seen the corrected spec.
+        pending = snapshot(current, "False", "DependenciesNotReady")
+        rejected = snapshot(older, "False", "InvalidConfiguration")
+        ready = snapshot(current, "True", "SandboxReady")
+        with (
+            patch.object(provider, "get_workload", side_effect=[pending, rejected, ready]),
+            patch.object(provider, "subscribe_workload"),
+            _fake_wait_clock(k8s_service),
+        ):
+            if same_uid:
+                assert await k8s_service._wait_for_sandbox_ready("example") is ready
+            else:
+                with pytest.raises(HTTPException) as exc_info:
+                    await k8s_service._wait_for_sandbox_ready("example")
+                detail = cast(dict[str, str], exc_info.value.detail)
+                assert detail["code"] == SandboxErrorCodes.K8S_INVALID_CONFIGURATION
+
+    @pytest.mark.asyncio
+    async def test_batchsandbox_invalid_configuration_reason_keeps_pod_error(
+        self, k8s_service, mock_workload
+    ):
+        provider = BatchSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        k8s_service.workload_provider = provider
+        mock_workload["status"] = {
+            "phase": "Failed",
+            "conditions": [{"type": "PodFailed", "status": "True", "reason": "InvalidConfiguration"}],
+        }
+        with (
+            patch.object(provider, "get_workload", return_value=mock_workload),
+            patch.object(provider, "subscribe_workload", return_value=None),
+            pytest.raises(HTTPException) as exc_info,
+        ):
+            await k8s_service._wait_for_sandbox_ready("test-sandbox-id", timeout_seconds=1)
+
+        assert exc_info.value.status_code == 500
+        detail = cast(dict[str, str], exc_info.value.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_POD_FAILED
+
+    @pytest.mark.asyncio
     async def test_wait_fails_fast_when_quota_admission_rejects_pod(self, k8s_service, mock_workload):
         """ResourceQuota admission rejection surfaces as 403 QUOTA_EXCEEDED instead of blind-waiting to timeout."""
         k8s_service.workload_provider.get_workload.return_value = mock_workload
@@ -1398,6 +2144,246 @@ class TestWaitForSandboxReady:
         assert "exceeded quota" in exc_info.value.detail["message"]
         k8s_service.workload_provider.delete_workload.assert_called_once()
 
+@contextmanager
+def _fake_wait_clock(k8s_service):
+    """Drive _wait_for_sandbox_ready with a virtual clock instead of real sleeps.
+
+    Switches the provider to the polling path (no watch subscription) so the
+    loop's delays go through asyncio.sleep, then makes that sleep advance a
+    virtual monotonic clock. Timeout and deadline logic is exercised
+    instantly and deterministically.
+
+    The mocked monotonic clock is anchored to the real timeline: the event
+    loop's scheduler derives its timer deadlines from time.monotonic too, so
+    a constant mock would freeze loop timers (asyncio.wait_for would never
+    fire). Anchoring keeps both clocks consistent on one advancing timeline.
+    """
+    k8s_service.workload_provider.subscribe_workload.return_value = None
+    clock = SimpleNamespace(now=0.0)
+    anchor = time.monotonic()
+
+    async def advance_clock(seconds: float) -> None:
+        clock.now += seconds
+
+    with (
+        patch(
+            "opensandbox_server.services.k8s.kubernetes_service.time.monotonic",
+            side_effect=lambda: anchor + clock.now,
+        ),
+        patch(
+            "opensandbox_server.services.k8s.kubernetes_service.asyncio.sleep",
+            new=advance_clock,
+        ),
+    ):
+        yield clock
+
+
+def _pending_status():
+    return {
+        "state": "Pending",
+        "reason": "",
+        "message": "Still pending",
+        "last_transition_at": datetime.now(timezone.utc),
+    }
+
+
+def _waiting_pod(name="sbx-pod-0", namespace="test-namespace"):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, namespace=namespace),
+        status=SimpleNamespace(
+            conditions=[
+                SimpleNamespace(
+                    type="PodScheduled",
+                    status="False",
+                    reason="Unschedulable",
+                    message="0/3 nodes are available: 3 Insufficient cpu.",
+                )
+            ],
+            init_container_statuses=[
+                SimpleNamespace(
+                    name="execd-installer",
+                    state=SimpleNamespace(
+                        waiting=None,
+                        terminated=SimpleNamespace(exit_code=0, reason="Completed", message=None),
+                    ),
+                )
+            ],
+            container_statuses=[
+                SimpleNamespace(
+                    name="sandbox",
+                    state=SimpleNamespace(
+                        waiting=SimpleNamespace(
+                            reason="ImagePullBackOff",
+                            message='Back-off pulling image "registry.invalid/app:v1"',
+                        ),
+                        terminated=None,
+                    ),
+                )
+            ],
+        ),
+    )
+
+
+def _warning_event(reason, message, ts):
+    return SimpleNamespace(
+        reason=reason,
+        message=message,
+        last_timestamp=ts,
+        event_time=None,
+        first_timestamp=None,
+    )
+
+
+class TestCreateTimeoutStartupDetails:
+    """Pod failure reasons are captured before the timed-out workload is deleted (#2417)."""
+
+    async def _wait_timeout(self, k8s_service, mock_workload) -> HTTPException:
+        k8s_service.workload_provider.get_workload.return_value = mock_workload
+        k8s_service.workload_provider.get_status.return_value = _pending_status()
+        # A tiny real timeout: these tests assert on the timeout error's
+        # detail-collection behavior, which runs on real asyncio.wait_for
+        # timers that a fake monotonic clock would freeze.
+        with pytest.raises(HTTPException) as exc_info:
+            await k8s_service._wait_for_sandbox_ready(
+                "test-sandbox-123", timeout_seconds=0.05, poll_interval_seconds=0.01
+            )
+        return exc_info.value
+
+    @pytest.mark.asyncio
+    async def test_timeout_reports_pod_failure_reasons(self, k8s_service, mock_workload):
+        k8s_service.k8s_client.list_pods.return_value = [_waiting_pod()]
+        core_v1 = k8s_service.k8s_client.get_core_v1_api.return_value
+        core_v1.list_namespaced_event.return_value = SimpleNamespace(
+            items=[
+                _warning_event("Failed", "Failed to pull image: not found", "2026-10-27T01:00:00Z"),
+                _warning_event("FailedScheduling", "0/3 nodes are available", "2026-10-27T01:00:05Z"),
+                _warning_event("Failed", "Failed to pull image: not found", "2026-10-27T00:59:00Z"),
+            ]
+        )
+
+        exc = await self._wait_timeout(k8s_service, mock_workload)
+
+        assert exc.status_code == 504
+        detail = cast(dict[str, str], exc.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_POD_READY_TIMEOUT
+        message = detail["message"]
+        assert message.startswith("Timeout waiting for sandbox test-sandbox-123 to be Running with IP.")
+        assert "Pod startup details: pod sbx-pod-0:" in message
+        assert "not scheduled: Unschedulable (0/3 nodes are available: 3 Insufficient cpu.)" in message
+        assert 'container sandbox waiting: ImagePullBackOff (Back-off pulling image "registry.invalid/app:v1")' in message
+        # A completed init container is not a failure reason.
+        assert "execd-installer" not in message
+        # Newest event first; duplicates folded.
+        assert message.index("event FailedScheduling") < message.index("event Failed (")
+        assert message.count("Failed to pull image") == 1
+        k8s_service.k8s_client.list_pods.assert_called_once_with(
+            namespace="test-namespace",
+            label_selector="opensandbox.io/id=test-sandbox-123",
+        )
+        _, kwargs = core_v1.list_namespaced_event.call_args
+        assert kwargs["field_selector"] == "involvedObject.name=sbx-pod-0,type=Warning"
+
+    @pytest.mark.asyncio
+    async def test_timeout_reports_missing_pod_with_workload_events(
+        self, k8s_service, mock_workload
+    ):
+        k8s_service.k8s_client.list_pods.return_value = []
+        core_v1 = k8s_service.k8s_client.get_core_v1_api.return_value
+        core_v1.list_namespaced_event.return_value = SimpleNamespace(
+            items=[
+                _warning_event(
+                    "FailedCreate",
+                    'pods "sbx-pod-0" is forbidden: exceeded quota',
+                    "2026-10-27T01:00:00Z",
+                )
+            ]
+        )
+
+        exc = await self._wait_timeout(k8s_service, mock_workload)
+
+        assert exc.status_code == 504
+        message = cast(dict[str, str], exc.detail)["message"]
+        assert "Pod startup details: no pod found for sandbox" in message
+        assert (
+            'workload test-sandbox-123: event FailedCreate (pods "sbx-pod-0" is forbidden: exceeded quota)'
+            in message
+        )
+        k8s_service.k8s_client.read_pod.assert_not_called()
+        _, kwargs = core_v1.list_namespaced_event.call_args
+        assert kwargs["field_selector"] == "involvedObject.name=test-sandbox-123,type=Warning"
+
+    @pytest.mark.asyncio
+    async def test_timeout_message_unchanged_when_detail_lookup_fails(
+        self, k8s_service, mock_workload
+    ):
+        k8s_service.k8s_client.list_pods.side_effect = ApiException(status=403, reason="Forbidden")
+
+        exc = await self._wait_timeout(k8s_service, mock_workload)
+
+        assert exc.status_code == 504
+        detail = cast(dict[str, str], exc.detail)
+        assert detail["code"] == SandboxErrorCodes.K8S_POD_READY_TIMEOUT
+        assert "Pod startup details" not in detail["message"]
+        assert detail["message"].startswith("Timeout waiting for sandbox test-sandbox-123")
+
+    @pytest.mark.asyncio
+    async def test_slow_detail_lookup_is_bounded(self, k8s_service, mock_workload):
+        release = threading.Event()
+
+        def _slow_list_pods(**kwargs):
+            release.wait(1.0)
+            return [_waiting_pod()]
+
+        k8s_service.k8s_client.list_pods.side_effect = _slow_list_pods
+
+        try:
+            with patch(
+                "opensandbox_server.services.k8s.kubernetes_service._STARTUP_DETAILS_TIMEOUT_SECONDS",
+                0.05,
+            ):
+                started = time.monotonic()
+                exc = await self._wait_timeout(k8s_service, mock_workload)
+                elapsed = time.monotonic() - started
+        finally:
+            # Release the abandoned to_thread worker promptly so it does not
+            # stall executor shutdown at session teardown.
+            release.set()
+
+        assert exc.status_code == 504
+        assert "Pod startup details" not in cast(dict[str, str], exc.detail)["message"]
+        assert elapsed < 0.9
+
+    @pytest.mark.asyncio
+    async def test_create_collects_details_before_deleting_workload(
+        self, k8s_service, create_sandbox_request, mock_workload
+    ):
+        calls: list[str] = []
+        k8s_service.workload_provider.create_workload.return_value = {
+            "name": "test-sandbox-123",
+            "uid": "abc-123",
+        }
+        k8s_service.workload_provider.get_workload.return_value = mock_workload
+        k8s_service.workload_provider.get_status.return_value = _pending_status()
+        k8s_service.app_config.kubernetes.sandbox_create_timeout_seconds = 1
+        k8s_service.app_config.kubernetes.sandbox_create_poll_interval_seconds = 0.1
+
+        def _list_pods(**kwargs):
+            calls.append("list_pods")
+            return [_waiting_pod()]
+
+        k8s_service.k8s_client.list_pods.side_effect = _list_pods
+        k8s_service.workload_provider.delete_workload.side_effect = (
+            lambda *args, **kwargs: calls.append("delete_workload")
+        )
+
+        with _fake_wait_clock(k8s_service), pytest.raises(HTTPException) as exc_info:
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert exc_info.value.status_code == 504
+        assert "ImagePullBackOff" in cast(dict[str, str], exc_info.value.detail)["message"]
+        assert calls == ["list_pods", "delete_workload"]
+
+
 class TestKubernetesSandboxServiceRenew:
     def test_renew_expiration_rejects_manual_cleanup_sandbox(self, k8s_service):
         k8s_service.workload_provider.get_workload.return_value = MagicMock()
@@ -1415,6 +2401,48 @@ class TestKubernetesSandboxServiceRenew:
         )
 
 class TestGetSandbox:
+
+    @pytest.mark.parametrize(
+        ("pod_condition_status", "pod_reason", "expected_reason"),
+        [
+            ("True", "PodDisrupted", "PodDisrupted"),
+            ("True", "ContainerFailed", "ContainerFailed"),
+            ("True", None, "FAILED"),
+            ("False", "PodDisrupted", "FAILED"),
+        ],
+    )
+    def test_lifecycle_reports_pod_failure_reason(
+        self, client, auth_headers, monkeypatch, k8s_service, mock_workload,
+        pod_condition_status, pod_reason, expected_reason,
+    ):
+        pod_message = "Pod sandbox-0 container main exited with code 137 (Error); pod reason=Evicted"
+        if pod_reason == "PodDisrupted":
+            pod_message += "; disruption=TerminationByKubelet"
+        pod_condition = {"type": "PodFailed", "status": pod_condition_status, "message": pod_message}
+        if pod_reason is not None:
+            pod_condition["reason"] = pod_reason
+        mock_workload["status"] = {
+            "phase": "Failed",
+            "conditions": [
+                {"type": "ResumeFailed", "status": "True", "reason": "PodStartFailed", "message": "Resume failed"},
+                pod_condition,
+            ],
+        }
+        k8s_service.workload_provider = BatchSandboxProvider(k8s_service.k8s_client)
+        k8s_service.k8s_client.get_custom_object.return_value = mock_workload
+        k8s_service.k8s_client.list_custom_objects.return_value = [mock_workload]
+        monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+
+        response = client.get("/v1/sandboxes/test-sandbox-123", headers=auth_headers)
+        assert response.status_code == 200
+        sandbox_status = response.json()["status"]
+        assert sandbox_status["state"] == "Failed"
+        assert sandbox_status["reason"] == expected_reason
+        assert sandbox_status["message"] == (pod_message if pod_condition_status == "True" else "Resume failed")
+
+        response = client.get("/v1/sandboxes", headers=auth_headers)
+        assert response.status_code == 200
+        assert response.json()["items"][0]["status"] == sandbox_status
     
     def test_get_existing_sandbox_succeeds(self, k8s_service, mock_workload):
         mock_workload["spec"] = {
@@ -1627,6 +2655,7 @@ class TestDeleteSandbox:
         k8s_service.k8s_client.delete_pvc.assert_called_once_with(
             k8s_service.namespace,
             "auto-data",
+            uid=None,
         )
 
     def test_delete_sandbox_skips_pvc_cleanup_on_transient_error(self, k8s_service):
@@ -1661,6 +2690,22 @@ class TestDeleteSandbox:
         k8s_service.k8s_client.delete_pvc.assert_called_once_with(
             k8s_service.namespace,
             "orphan-pvc",
+            uid=None,
+        )
+
+    def test_delete_sandbox_retries_transient_pvc_list_error(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        k8s_service.workload_provider.delete_workload.side_effect = Exception("Sandbox not found")
+        k8s_service.k8s_client.list_pvcs.side_effect = [
+            ApiException(status=503),
+            [_managed_pvc("orphan-pvc", "uid-orphan")],
+        ]
+
+        with pytest.raises(HTTPException):
+            k8s_service.delete_sandbox("ghost-id")
+
+        k8s_service.k8s_client.delete_pvc.assert_called_once_with(
+            k8s_service.namespace, "orphan-pvc", uid="uid-orphan"
         )
 
     def test_delete_sandbox_pvc_cleanup_is_best_effort(self, k8s_service, mock_workload):
@@ -1669,9 +2714,168 @@ class TestDeleteSandbox:
         k8s_service.workload_provider.delete_workload.return_value = None
         k8s_service.k8s_client.list_pvcs.side_effect = Exception("forbidden")
 
-        # Should not raise — workload deletion already succeeded.
         k8s_service.delete_sandbox("test-sandbox-id")
         k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+
+def _workload_with_pvc_inventory(value):
+    return {"metadata": {"name": "sbx", "annotations": {SANDBOX_MANAGED_PVCS_ANNOTATION: value}}}
+
+
+def _managed_pvc(name, uid, sandbox_id="sbx", *, managed_by="server", deleting=False):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=name,
+            uid=uid,
+            labels={SANDBOX_MANAGED_VOLUMES_LABEL: managed_by, SANDBOX_ID_LABEL: sandbox_id},
+            deletion_timestamp="2026-01-01T00:00:00Z" if deleting else None,
+        )
+    )
+
+
+class TestDeleteSandboxPvcInventory:
+    """delete_sandbox uses the inventory recorded on the workload instead of a PVC LIST."""
+
+    def _delete(self, k8s_service, inventory, sandbox_id="sbx"):
+        k8s_service.workload_provider.delete_workload.return_value = _workload_with_pvc_inventory(
+            inventory
+        )
+        k8s_service.delete_sandbox(sandbox_id)
+
+    def test_empty_inventory_sends_no_pvc_requests(self, k8s_service):
+        self._delete(k8s_service, "[]")
+
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        k8s_service.k8s_client.get_pvc.assert_not_called()
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    def test_known_claims_are_read_by_name_and_deleted_with_uid(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.side_effect = lambda ns, name: _managed_pvc(name, f"uid-{name}")
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
+
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        assert [c.args for c in k8s_service.k8s_client.get_pvc.call_args_list] == [
+            (k8s_service.namespace, "a"),
+            (k8s_service.namespace, "b"),
+        ]
+        assert [c for c in k8s_service.k8s_client.delete_pvc.call_args_list] == [
+            ((k8s_service.namespace, "a"), {"uid": "uid-a"}),
+            ((k8s_service.namespace, "b"), {"uid": "uid-b"}),
+        ]
+
+    @pytest.mark.parametrize(
+        "pvc",
+        [
+            None,
+            _managed_pvc("a", "uid-replaced"),
+            _managed_pvc("a", "uid-a", sandbox_id="other"),
+            _managed_pvc("a", "uid-a", managed_by="user"),
+            _managed_pvc("a", "uid-a", deleting=True),
+        ],
+        ids=["gone", "uid-mismatch", "other-sandbox", "unlabeled", "terminating"],
+    )
+    def test_claim_that_is_gone_or_not_ours_is_not_deleted(self, k8s_service, pvc):
+        k8s_service.k8s_client.get_pvc.return_value = pvc
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    def test_claim_gone_before_delete_is_not_logged_as_deleted(self, k8s_service):
+        # The app logger does not propagate, so attach a handler directly.
+        k8s_service.k8s_client.get_pvc.return_value = _managed_pvc("a", "uid-a")
+        k8s_service.k8s_client.delete_pvc.return_value = False
+        records: list = []
+        handler = logging.Handler(level=logging.INFO)
+        handler.emit = records.append
+        kubernetes_service_module.logger.addHandler(handler)
+        try:
+            self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+        finally:
+            kubernetes_service_module.logger.removeHandler(handler)
+
+        messages = [r.getMessage() for r in records]
+        assert not any("deleted managed PVC" in m for m in messages)
+        assert any("already gone" in m for m in messages)
+
+    def test_precondition_conflict_continues_with_next_claim(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.side_effect = lambda ns, name: _managed_pvc(name, f"uid-{name}")
+        k8s_service.k8s_client.delete_pvc.side_effect = [ApiException(status=409), None]
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
+
+        assert k8s_service.k8s_client.delete_pvc.call_count == 2
+
+    @pytest.mark.parametrize(
+        ("status", "waits"),
+        [(408, [0.5, 1.0]), (429, [0.5, 1.0]), (500, [0.5, 1.0]), (400, [])],
+    )
+    def test_only_transient_errors_are_retried(self, k8s_service, monkeypatch, status, waits):
+        slept = []
+        monkeypatch.setattr(kubernetes_service_module.time, "sleep", slept.append)
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=status)
+
+        with patch.object(kubernetes_service_module.logger, "info") as log_info:
+            self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        assert slept == waits
+        messages = [call.args[0] for call in log_info.call_args_list]
+        assert [message for message in messages if "retrying" in message] == [
+            f"Failed to read managed PVC 'a' (HTTP {status}), retrying in {wait}s" for wait in waits
+        ]
+
+    def test_persistent_read_errors_stop_after_bounded_retries(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=503)
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"}]')
+
+        assert k8s_service.k8s_client.get_pvc.call_count == 3
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    def test_read_forbidden_stops_cleanup_without_list(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.side_effect = ApiException(status=403)
+
+        self._delete(k8s_service, '[{"name":"a","uid":"uid-a"},{"name":"b","uid":"uid-b"}]')
+
+        assert k8s_service.k8s_client.get_pvc.call_count == 1
+        k8s_service.k8s_client.list_pvcs.assert_not_called()
+        k8s_service.k8s_client.delete_pvc.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "workload",
+        [
+            None,
+            {"metadata": {"name": "sbx"}},
+            {"metadata": {"name": "sbx", "annotations": {"opensandbox.io/extensions.foo": "bar"}}},
+            _workload_with_pvc_inventory("garbage"),
+        ],
+        ids=["provider-returned-nothing", "pre-upgrade-no-annotations", "pre-upgrade-other-annotations", "malformed"],
+    )
+    def test_unknown_inventory_falls_back_to_label_discovery(self, k8s_service, workload):
+        k8s_service.workload_provider.delete_workload.return_value = workload
+        k8s_service.k8s_client.list_pvcs.return_value = [_managed_pvc("orphan", "uid-o")]
+
+        k8s_service.delete_sandbox("sbx")
+
+        k8s_service.k8s_client.list_pvcs.assert_called_once()
+        k8s_service.k8s_client.delete_pvc.assert_called_once_with(
+            k8s_service.namespace, "orphan", uid="uid-o"
+        )
+
+    def test_retry_after_workload_gone_falls_back_to_label_discovery(self, k8s_service):
+        # The inventory left with the workload; an empty-inventory sandbox
+        # still needs discovery here because the record no longer exists.
+        k8s_service.workload_provider.delete_workload.side_effect = Exception("Sandbox not found")
+        k8s_service.k8s_client.list_pvcs.return_value = []
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.delete_sandbox("sbx")
+
+        assert exc_info.value.status_code == 404
+        k8s_service.k8s_client.list_pvcs.assert_called_once()
 
 
 class TestEnsurePvcVolumes:
@@ -1817,7 +3021,6 @@ class TestEnsurePvcVolumes:
         k8s_service.k8s_client.create_pvc.assert_not_called()
 
     def test_pvc_create_server_error_returns_internal_error(self, k8s_service):
-        """Unexpected PVC create errors must stay structured HTTP failures."""
         from kubernetes.client import ApiException
 
         k8s_service.k8s_client.get_pvc.return_value = None
@@ -1981,6 +3184,141 @@ class TestEnsurePvcVolumes:
 class TestCreateSandboxPvcFailureCleanup:
     """Auto-created PVCs are swept when sandbox creation fails before returning."""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio"])
+    @pytest.mark.parametrize(
+        ("blocked_write", "delete_status"),
+        [
+            ("pvc", None),
+            ("workload", None),
+            ("workload", 404),
+            ("workload", 503),
+            ("owner_reference", None),
+            ("owner_reference", 404),
+        ],
+    )
+    async def test_cancellation_settles_in_flight_write_before_rollback(
+        self, k8s_service, blocked_write, delete_status, cancellation_mode
+    ):
+        request = self._request_with_pvc().model_copy(update={"timeout": None})
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        writes = []
+
+        def record_write(stage):
+            if stage == blocked_write:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(timeout=5):
+                    raise TimeoutError(f"test did not release {stage}")
+            writes.append(stage)
+
+        def create_pvc(*args):
+            record_write("pvc")
+            return [ManagedPvc("auto-data", "uid-auto")]
+
+        def create_workload(**kwargs):
+            record_write("workload")
+            return {"name": kwargs["sandbox_id"], "uid": "test-uid"}
+
+        def delete_workload(sandbox_id, namespace):
+            writes.append("delete")
+            if delete_status is not None:
+                raise ApiException(status=delete_status)
+
+        k8s_service.workload_provider.create_workload.side_effect = create_workload
+        k8s_service.workload_provider.delete_workload.side_effect = delete_workload
+        with (
+            patch.object(k8s_service, "_ensure_pvc_volumes", side_effect=create_pvc),
+            patch.object(k8s_service, "_attach_pvc_owner_references", side_effect=lambda *_: record_write("owner_reference")),
+            patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=lambda *_: writes.append("sweep")),
+        ):
+            if cancellation_mode == "anyio":
+                try:
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(k8s_service.create_sandbox, request)
+                        await asyncio.wait_for(entered.wait(), timeout=5)
+                        group.cancel_scope.cancel()
+                        with anyio.CancelScope(shield=True):
+                            await asyncio.sleep(0)
+                            release.set()
+                finally:
+                    release.set()
+            else:
+                test_tasks = asyncio.all_tasks()
+                creation = asyncio.create_task(k8s_service.create_sandbox(request))
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    creation.cancel()
+                    await asyncio.sleep(0)
+                    # Event-loop shutdown cancels the request and any tasks it spawned.
+                    for task in asyncio.all_tasks() - test_tasks:
+                        task.cancel()
+                    await asyncio.sleep(0)
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(creation, timeout=5)
+                finally:
+                    release.set()
+                    if not creation.done():
+                        creation.cancel()
+                        await asyncio.gather(creation, return_exceptions=True)
+
+        stages = ["pvc", "workload", "owner_reference"]
+        expected = stages[: stages.index(blocked_write) + 1]
+        if blocked_write != "pvc":
+            expected.append("delete")
+        if delete_status != 503:
+            expected.append("sweep")
+        assert writes == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancellation_mode", ["asyncio", "anyio"])
+    @pytest.mark.parametrize("delete_status", [None, 404, 503])
+    async def test_cancellation_during_wait_for_ready_rolls_back_and_sweeps_pvcs(
+        self, k8s_service, cancellation_mode, delete_status
+    ):
+        request = self._request_with_pvc().model_copy(update={"timeout": None})
+        waiting = asyncio.Event()
+        writes: list[str] = []
+
+        def delete_workload(sandbox_id, namespace):
+            writes.append("delete")
+            if delete_status is not None:
+                raise ApiException(status=delete_status)
+
+        async def blocked_wait(**kwargs):
+            writes.append("wait_ready")
+            waiting.set()
+            await asyncio.Future()
+
+        k8s_service.workload_provider.create_workload.side_effect = (
+            lambda **kw: (writes.append("workload"), {"name": kw["sandbox_id"], "uid": "u"})[1]
+        )
+        k8s_service.workload_provider.delete_workload.side_effect = delete_workload
+        with (
+            patch.object(k8s_service, "_ensure_pvc_volumes", side_effect=lambda *_: (writes.append("pvc"), [ManagedPvc("p", "uid-p")])[1]),
+            patch.object(k8s_service, "_attach_pvc_owner_references", side_effect=lambda *_: writes.append("owner_ref")),
+            patch.object(k8s_service, "_wait_for_sandbox_ready", side_effect=blocked_wait),
+            patch.object(k8s_service, "_cleanup_managed_pvcs", side_effect=lambda *_: writes.append("sweep")),
+        ):
+            if cancellation_mode == "anyio":
+                async with anyio.create_task_group() as group:
+                    group.start_soon(k8s_service.create_sandbox, request)
+                    await asyncio.wait_for(waiting.wait(), timeout=5)
+                    group.cancel_scope.cancel()
+            else:
+                creation = asyncio.create_task(k8s_service.create_sandbox(request))
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                creation.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(creation, timeout=5)
+
+        expected = ["pvc", "workload", "owner_ref", "wait_ready", "delete"]
+        if delete_status != 503:
+            expected.append("sweep")
+        assert writes == expected
+
     def _request_with_pvc(self):
         from opensandbox_server.api.schema import (
             CreateSandboxRequest,
@@ -2074,11 +3412,8 @@ class TestCreateSandboxPvcFailureCleanup:
     async def test_pool_ref_with_volumes_rejected_before_pvc_creation(
         self, k8s_service
     ):
-        # poolRef + volumes is invalid. The provider also rejects this but
-        # raises after _ensure_pvc_volumes has already auto-created and
-        # labeled PVCs — combined with the pessimistic workload_left_alive
-        # flag, the finally would skip cleanup and leak storage. The outer
-        # service must validate up-front, before any side effects.
+        # BatchSandbox poolRef + volumes is invalid. validate_create_request
+        # must run before _ensure_pvc_volumes so no auto-created PVCs leak.
         from opensandbox_server.api.schema import (
             CreateSandboxRequest,
             ImageSpec,
@@ -2086,6 +3421,11 @@ class TestCreateSandboxPvcFailureCleanup:
             ResourceLimits,
             Volume,
         )
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+        provider = BatchSandboxProvider(k8s_service.k8s_client, k8s_service.app_config)
+        provider.create_workload = MagicMock()
+        k8s_service.workload_provider = provider
 
         request = CreateSandboxRequest(
             image=ImageSpec(uri="python:3.11"),
@@ -2110,9 +3450,9 @@ class TestCreateSandboxPvcFailureCleanup:
             await k8s_service.create_sandbox(request)
 
         assert exc_info.value.status_code == 400
-        # No PVC was created, no workload was attempted, no cleanup needed.
+        k8s_service.k8s_client.get_custom_object.assert_not_called()
         k8s_service.k8s_client.create_pvc.assert_not_called()
-        k8s_service.workload_provider.create_workload.assert_not_called()
+        provider.create_workload.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_pvc_cleanup_runs_when_wait_for_ready_rollback_reports_not_found(
@@ -2227,7 +3567,6 @@ class TestCreateSandboxPvcFailureCleanup:
             with pytest.raises(HTTPException):
                 await k8s_service.create_sandbox(self._request_with_pvc())
 
-        # Rollback ran, then PVCs were swept.
         k8s_service.workload_provider.delete_workload.assert_called_once()
         mock_cleanup.assert_called_once()
 
@@ -2331,12 +3670,110 @@ class TestCreateSandboxPvcFailureCleanup:
         mock_cleanup.assert_not_called()
 
 
+class TestCreateSandboxPvcInventory:
+    """create_sandbox records the managed-PVC inventory on the workload."""
+
+    def _stub_success(self, k8s_service):
+        k8s_service.workload_provider.create_workload.return_value = {"name": "test-id", "uid": "abc"}
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running",
+            "reason": "",
+            "message": "Running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+    def _recorded_annotations(self, k8s_service):
+        return k8s_service.workload_provider.create_workload.call_args.kwargs["annotations"] or {}
+
+    @pytest.mark.asyncio
+    async def test_sandbox_without_volumes_records_empty_inventory(
+        self, k8s_service, create_sandbox_request, mock_workload
+    ):
+        self._stub_success(k8s_service)
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+            await k8s_service.create_sandbox(create_sandbox_request)
+
+        assert self._recorded_annotations(k8s_service)[SANDBOX_MANAGED_PVCS_ANNOTATION] == "[]"
+        k8s_service.k8s_client.get_pvc.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_created_managed_pvc_is_recorded_with_uid(self, k8s_service, mock_workload):
+        self._stub_success(k8s_service)
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(uid="uid-auto")
+        )
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert json.loads(self._recorded_annotations(k8s_service)[SANDBOX_MANAGED_PVCS_ANNOTATION]) == [
+            {"name": "auto-data", "uid": "uid-auto"}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_created_pvc_without_uid_leaves_inventory_unknown(self, k8s_service, mock_workload):
+        self._stub_success(k8s_service)
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = None
+        with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert SANDBOX_MANAGED_PVCS_ANNOTATION not in self._recorded_annotations(k8s_service)
+
+    @pytest.mark.asyncio
+    async def test_rollback_after_provisioning_uses_known_inventory(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(uid="uid-auto")
+        )
+        k8s_service.workload_provider.create_workload.side_effect = ValueError("preflight")
+
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+            with pytest.raises(HTTPException):
+                await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert mock_cleanup.call_args.args[1] == [ManagedPvc("auto-data", "uid-auto")]
+
+    @pytest.mark.asyncio
+    async def test_rollback_retries_transient_pvc_errors(self, k8s_service, monkeypatch):
+        monkeypatch.setattr(kubernetes_service_module, "_PVC_CLEANUP_RETRY_DELAYS_SECONDS", (0, 0))
+        client = k8s_service.k8s_client
+
+        def create_pvc(_namespace, body):
+            pvc = _managed_pvc("auto-data", "uid-auto", body.metadata.labels[SANDBOX_ID_LABEL])
+            client.get_pvc.side_effect = [ApiException(status=503), ApiException(status=429), pvc]
+            return pvc
+
+        client.create_pvc.side_effect = create_pvc
+        client.get_pvc.side_effect = [None]
+        client.delete_pvc.side_effect = [ApiException(status=503), True]
+        k8s_service.workload_provider.create_workload.side_effect = ValueError("preflight")
+
+        with pytest.raises(HTTPException):
+            await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert client.delete_pvc.call_count == 2
+        client.delete_pvc.assert_called_with(k8s_service.namespace, "auto-data", uid="uid-auto")
+
+    @pytest.mark.asyncio
+    async def test_partial_provisioning_failure_uses_label_discovery(self, k8s_service):
+        k8s_service.k8s_client.get_pvc.return_value = None
+        k8s_service.k8s_client.create_pvc.side_effect = ApiException(status=500, reason="boom")
+
+        with patch.object(k8s_service, "_cleanup_managed_pvcs") as mock_cleanup:
+            with pytest.raises(HTTPException):
+                await k8s_service.create_sandbox(TestCreateSandboxPvcFailureCleanup()._request_with_pvc())
+
+        assert mock_cleanup.call_args.args[1] is None
+        k8s_service.workload_provider.create_workload.assert_not_called()
+
+
 class TestAttachPvcOwnerReferences:
     """OwnerReferences let K8s GC sweep PVCs on controller-driven CR deletion (TTL)."""
 
     def test_patches_each_managed_pvc_with_owner_ref(self, k8s_service):
         k8s_service._attach_pvc_owner_references(
-            ["pvc-a", "pvc-b"],
+            [ManagedPvc("pvc-a", "uid-a"), ManagedPvc("pvc-b", "uid-b")],
             {
                 "name": "sandbox-1",
                 "uid": "owner-uid",
@@ -2356,6 +3793,17 @@ class TestAttachPvcOwnerReferences:
             assert owner_ref["apiVersion"] == "sandbox.opensandbox.io/v1alpha1"
             # blockOwnerDeletion=False so PVC delete failures don't stall CR delete.
             assert owner_ref["blockOwnerDeletion"] is False
+            # The immutable UID rejects the patch if the claim was replaced.
+            assert body["metadata"]["uid"] == f"uid-{name[-1]}"
+
+    def test_patch_without_known_uid_omits_uid_guard(self, k8s_service):
+        k8s_service._attach_pvc_owner_references(
+            [ManagedPvc("pvc-a", None)],
+            {"name": "s", "uid": "u", "apiVersion": "g/v", "kind": "K"},
+        )
+
+        _ns, _name, body = k8s_service.k8s_client.patch_pvc.call_args.args
+        assert "uid" not in body["metadata"]
 
     def test_no_patch_when_no_managed_pvcs(self, k8s_service):
         k8s_service._attach_pvc_owner_references([], {"name": "s", "uid": "u", "apiVersion": "g/v", "kind": "K"})
@@ -2366,7 +3814,7 @@ class TestAttachPvcOwnerReferences:
         k8s_service.k8s_client.patch_pvc.side_effect = Exception("forbidden")
 
         k8s_service._attach_pvc_owner_references(
-            ["pvc-a"],
+            [ManagedPvc("pvc-a", "uid-a")],
             {"name": "s", "uid": "u", "apiVersion": "g/v", "kind": "K"},
         )
 
@@ -2374,7 +3822,7 @@ class TestAttachPvcOwnerReferences:
         # If the workload provider didn't return full owner info, we must not
         # produce a malformed ownerReference. Label-based cleanup remains.
         k8s_service._attach_pvc_owner_references(
-            ["pvc-a"],
+            [ManagedPvc("pvc-a", "uid-a")],
             {"name": "s", "uid": "u"},  # missing apiVersion/kind
         )
         k8s_service.k8s_client.patch_pvc.assert_not_called()
@@ -2428,6 +3876,87 @@ class TestListSandboxes:
         assert len(response.items) == 1
         assert response.items[0].id == "test-sandbox-123"
         assert response.pagination.total_items == 1
+
+    def test_list_sandboxes_appends_metadata_filters_to_label_selector(
+        self, k8s_service, mock_workload
+    ):
+        mock_workload["metadata"]["labels"] = {
+            "opensandbox.io/id": "test-sandbox-123",
+            "team": "infra",
+            "env": "prod",
+        }
+        k8s_service.workload_provider.list_workloads.return_value = [mock_workload]
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running",
+            "reason": "",
+            "message": "Running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = "10.0.0.1:8080"
+        k8s_service.workload_provider.get_expiration.return_value = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        request = ListSandboxesRequest(
+            filter=SandboxFilter(metadata={"team": "infra", "env": "prod"}),
+            pagination=PaginationRequest(page=1, page_size=20),
+        )
+        response = k8s_service.list_sandboxes(request)
+
+        assert len(response.items) == 1
+        k8s_service.workload_provider.list_workloads.assert_called_with(
+            namespace="test-namespace",
+            label_selector="opensandbox.io/id,env=prod,team=infra",
+        )
+
+    def test_list_sandboxes_omits_unexpressible_metadata_filters_from_selector_but_filters_in_python(
+        self, k8s_service, mock_workload
+    ):
+        import copy
+
+        matching_workload = copy.deepcopy(mock_workload)
+        matching_workload["metadata"]["name"] = "sbx-match"
+        matching_workload["metadata"]["labels"] = {
+            "opensandbox.io/id": "sbx-match",
+            "team": "infra",
+            "desc": "has spaces in value",
+        }
+
+        non_matching_workload = copy.deepcopy(mock_workload)
+        non_matching_workload["metadata"]["name"] = "sbx-nomatch"
+        non_matching_workload["metadata"]["labels"] = {
+            "opensandbox.io/id": "sbx-nomatch",
+            "team": "infra",
+            "desc": "different desc",
+        }
+
+        k8s_service.workload_provider.list_workloads.return_value = [
+            matching_workload,
+            non_matching_workload,
+        ]
+        k8s_service.workload_provider.get_status.return_value = {
+            "state": "Running",
+            "reason": "",
+            "message": "Running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+        k8s_service.workload_provider.get_endpoint_info.return_value = "10.0.0.1:8080"
+        k8s_service.workload_provider.get_expiration.return_value = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        request = ListSandboxesRequest(
+            filter=SandboxFilter(metadata={"team": "infra", "desc": "has spaces in value"}),
+            pagination=PaginationRequest(page=1, page_size=20),
+        )
+        response = k8s_service.list_sandboxes(request)
+
+        k8s_service.workload_provider.list_workloads.assert_called_with(
+            namespace="test-namespace",
+            label_selector="opensandbox.io/id,team=infra",
+        )
+        assert len(response.items) == 1
+        assert response.items[0].id == "sbx-match"
     
     def test_list_sandboxes_with_pagination(self, k8s_service, mock_workload):
         workloads = []
@@ -2471,7 +4000,6 @@ class TestListSandboxes:
         base_time = datetime.now(timezone.utc)
         workloads = []
         
-        # We'll create them in random order to verify sorting works
         creation_times = [
             base_time - timedelta(hours=5),  # Oldest
             base_time - timedelta(hours=2),
@@ -2559,6 +4087,79 @@ class TestListSandboxes:
 class TestRenewExpiration:
 
     @pytest.mark.parametrize(
+        "provider,field",
+        [(BatchSandboxProvider, "expireTime"), (AgentSandboxProvider, "shutdownTime")],
+    )
+    @pytest.mark.parametrize(
+        "cached_minutes,manual_minutes,patch_versions",
+        [(1, 2, ["1", "2"]), (1, 60, ["1"]), (60, 2, ["2"]), (60, 45, [])],
+    )
+    def test_access_renewal_rechecks_expiration_before_skipping_or_retrying(
+        self, k8s_service, provider, field, cached_minutes, manual_minutes, patch_versions
+    ):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+
+        client = k8s_service.k8s_client
+        k8s_service.workload_provider = provider(client)
+        now = datetime.now(timezone.utc)
+        cached = now + timedelta(minutes=cached_minutes)
+        candidate = now + timedelta(minutes=5)
+        manual = now + timedelta(minutes=manual_minutes)
+
+        def get_workload(*, use_cache=True, **kwargs):
+            version, deadline = ("1", cached) if use_cache else ("2", manual)
+            return {
+                "metadata": {"name": "sandbox-1", "resourceVersion": version},
+                "spec": {field: deadline.isoformat()},
+            }
+
+        client.get_custom_object.side_effect = get_workload
+        if cached < candidate:
+            client.patch_custom_object.side_effect = [ApiException(status=409), {}]
+
+        response = k8s_service.renew_expiration(
+            "sandbox-1", RenewSandboxExpirationRequest(expires_at=candidate), extend_only=True
+        )
+
+        assert response.expires_at == max(candidate, manual)
+        assert client.get_custom_object.call_args.kwargs["use_cache"] is False
+        patches = [call.kwargs["body"] for call in client.patch_custom_object.call_args_list]
+        assert patches == [
+            {"metadata": {"resourceVersion": version}, "spec": {field: candidate.isoformat()}}
+            for version in patch_versions
+        ]
+
+    def test_access_renewal_rejects_custom_provider_without_atomic_extension(self, k8s_service):
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+        from opensandbox_server.services.k8s.workload_provider import WorkloadProvider
+
+        now = datetime.now(timezone.utc)
+        manual = now + timedelta(minutes=60)
+        candidate = now + timedelta(minutes=5)
+        update = MagicMock()
+
+        class CustomProvider(WorkloadProvider):
+            create_workload = delete_workload = list_workloads = MagicMock()
+            get_status = get_endpoint_info = MagicMock()
+            get_workload = MagicMock(return_value=SimpleNamespace())
+            get_expiration = MagicMock(return_value=now + timedelta(minutes=2))
+            update_expiration = update
+
+        k8s_service.workload_provider = CustomProvider()
+        k8s_service.renew_expiration("sandbox-1", RenewSandboxExpirationRequest(expires_at=manual))
+
+        # The cached snapshot still shows two minutes after the manual renewal.
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.renew_expiration(
+                "sandbox-1", RenewSandboxExpirationRequest(expires_at=candidate), extend_only=True
+            )
+
+        assert exc_info.value.status_code == 501
+        update.assert_called_once_with(
+            sandbox_id="sandbox-1", namespace=k8s_service.namespace, expires_at=manual
+        )
+
+    @pytest.mark.parametrize(
         "delta_seconds",
         [-600, 0, 600, 7200],
         ids=["shorten", "unchanged", "extend", "above-create-limit"],
@@ -2585,25 +4186,6 @@ class TestRenewExpiration:
             expires_at=new_expiration,
         )
     
-    def test_renew_expiration_succeeds(self, k8s_service, mock_workload):
-        new_expiration = datetime.now(timezone.utc) + timedelta(hours=2)
-        
-        k8s_service.workload_provider.get_workload.return_value = mock_workload
-        k8s_service.workload_provider.update_expiration.return_value = None
-        k8s_service.workload_provider.get_expiration.return_value = new_expiration
-        
-        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
-        request = RenewSandboxExpirationRequest(expires_at=new_expiration)
-        
-        response = k8s_service.renew_expiration("test-sandbox-id", request)
-        
-        assert response.expires_at == new_expiration
-        k8s_service.workload_provider.update_expiration.assert_called_once_with(
-            sandbox_id="test-sandbox-id",
-            namespace=k8s_service.namespace,
-            expires_at=new_expiration
-        )
-    
     def test_renew_with_past_time_raises_error(self, k8s_service, mock_workload):
         past_time = datetime.now(timezone.utc) - timedelta(hours=1)
         
@@ -2618,7 +4200,6 @@ class TestRenewExpiration:
         assert exc_info.value.status_code == 400
 
     def test_renew_returns_409_when_sandbox_has_no_expiration(self, k8s_service):
-        """Renew is rejected with 409 when sandbox has no TTL (manual cleanup)."""
         k8s_service.workload_provider.get_workload.return_value = MagicMock()
         k8s_service.workload_provider.get_expiration.return_value = None
         from opensandbox_server.api.schema import RenewSandboxExpirationRequest
@@ -2634,8 +4215,26 @@ class TestRenewExpiration:
         k8s_service.workload_provider.update_expiration.assert_not_called()
 
 
+    def test_renew_returns_409_when_sandbox_is_being_deleted(self, k8s_service):
+        # GET reports Stopping; extending the expiry of an object on its way out
+        # would tell the caller the sandbox lives on.
+        k8s_service.workload_provider.get_workload.return_value = {
+            "metadata": {"name": "sbx", "deletionTimestamp": "2026-12-10T10:33:47Z"},
+            "spec": {"expireTime": "2026-12-10T11:00:00Z"},
+        }
+        from opensandbox_server.api.schema import RenewSandboxExpirationRequest
+        request = RenewSandboxExpirationRequest(
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1)
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            k8s_service.renew_expiration("sbx", request)
+
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.INVALID_STATE
+        k8s_service.workload_provider.update_expiration.assert_not_called()
+
 class TestSignedEndpoint:
-    """Test signed route token generation in get_endpoint."""
 
     BASE64_SECRET = "bXktdGVzdC1zZWNyZXQ="  # "my-test-secret"
 
@@ -2671,7 +4270,6 @@ class TestSignedEndpoint:
         assert len(parts) == 4  # sandbox_id-port-b36-signature
 
     def test_signed_endpoint_omits_secure_access_header(self, k8s_service):
-        """Signed endpoint must NOT include the static SecureAccessToken header."""
         self._setup_gateway_with_secure_access(k8s_service)
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {
@@ -2689,7 +4287,6 @@ class TestSignedEndpoint:
             )
 
     def test_unsigned_endpoint_attaches_secure_access_header(self, k8s_service):
-        """Unsigned endpoint must include the static SecureAccessToken header."""
         self._setup_gateway_with_secure_access(k8s_service)
         k8s_service.workload_provider.get_workload.return_value = {
             "metadata": {
@@ -2821,6 +4418,7 @@ class TestPatchSandboxMetadata:
         return {
             "metadata": {
                 "name": "sandbox-sbx-001",
+                "resourceVersion": "7",
                 "labels": dict(labels),
                 "creationTimestamp": datetime(2026, 1, 1, tzinfo=timezone.utc),
             },
@@ -2869,6 +4467,272 @@ class TestPatchSandboxMetadata:
         assert sandbox.metadata == {"env": "stage"}
         # Pre-patch read only; no second get_workload after patch_labels.
         assert k8s_service.workload_provider.get_workload.call_count == 1
+
+
+class TestMetadataPodLabelSync:
+    @pytest.fixture
+    def metadata_runtime(self, k8s_service):
+        from kubernetes.client import ApiClient, CoreV1Api
+        from opensandbox_server.config import AppConfig
+        from opensandbox_server.services.k8s.client import K8sClient
+        from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+        # Exercise config parsing and real provider/client adapters up to the API boundary.
+        config = AppConfig.model_validate(
+            {
+                "runtime": {"type": "kubernetes", "execd_image": "execd:test"},
+                "kubernetes": {
+                    "namespace": "test-namespace",
+                    "metadata_sync_pods": True,
+                },
+            }
+        )
+        with patch("kubernetes.config.load_incluster_config"):
+            client = K8sClient(config.kubernetes)
+        api_client = ApiClient()
+        client._core_v1_api = CoreV1Api(api_client)
+        client._custom_objects_api = MagicMock()
+        workload = TestPatchSandboxMetadata._workload(
+            {
+                "opensandbox.io/id": "sbx-001",
+                "example.com/phase": "setup",
+                "network.example.com/old": "yes",
+                "unrelated": "keep",
+            }
+        )
+        workload["spec"]["template"] = {"metadata": {"labels": {"example.com/phase": "setup"}}}
+        workload["metadata"]["uid"] = "sandbox-uid"
+        owner = SimpleNamespace(controller=True, uid=workload["metadata"]["uid"])
+        pod = SimpleNamespace(metadata=SimpleNamespace(name="sandbox-sbx-001-0", owner_references=[owner]))
+        client._custom_objects_api.get_namespaced_custom_object.return_value = workload
+        client._custom_objects_api.patch_namespaced_custom_object.return_value = workload
+        k8s_service.workload_provider = BatchSandboxProvider(client, config)
+        k8s_service.k8s_client = client
+        with (
+            patch.object(client._core_v1_api, "list_namespaced_pod", return_value=SimpleNamespace(items=[pod])),
+            patch.object(api_client, "call_api") as pod_request,
+        ):
+            yield k8s_service, client._custom_objects_api, pod_request, workload
+        api_client.close()
+
+    def test_metadata_patch_syncs_all_pod_labels(
+        self, metadata_runtime, client, auth_headers, monkeypatch
+    ):
+        from opensandbox_server.api import lifecycle
+        from opensandbox_server.services.k8s.batchsandbox_provider import POD_LABEL_OVERRIDES_ANNOTATION
+
+        service, custom_api, pod_request, _ = metadata_runtime
+        monkeypatch.setattr(lifecycle, "sandbox_service", service)
+        response = client.patch(
+            "/v1/sandboxes/sbx-001/metadata",
+            json={
+                "example.com/phase": "run",
+                "network.example.com/new": "yes",
+                "network.example.com/old": None,
+                "unrelated": "changed",
+            },
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        pod_request.assert_called_once()
+        args, kwargs = pod_request.call_args
+        assert args == ("/api/v1/namespaces/{namespace}/pods/{name}", "PATCH")
+        assert kwargs["path_params"] == {
+            "namespace": "test-namespace",
+            "name": "sandbox-sbx-001-0",
+        }
+        assert kwargs["header_params"]["Content-Type"] == "application/merge-patch+json"
+        selected = {
+            "example.com/phase": "run",
+            "network.example.com/new": "yes",
+            "network.example.com/old": None,
+            "unrelated": "changed",
+        }
+        assert kwargs["body"] == {"metadata": {"labels": selected}}
+        # Recreated Pods inherit this metadata-only overlay (without a spec
+        # generation bump that could restart a failed pause).
+        assert custom_api.patch_namespaced_custom_object.call_count == 2
+        assert custom_api.patch_namespaced_custom_object.call_args.kwargs["body"] == {
+            "metadata": {
+                "resourceVersion": "7",
+                "annotations": {
+                    POD_LABEL_OVERRIDES_ANNOTATION: json.dumps(selected, sort_keys=True),
+                },
+            },
+        }
+
+    def test_metadata_patch_after_failed_pause_never_mutates_spec(self, metadata_runtime):
+        service, custom_api, pod_request, workload = metadata_runtime
+        workload["metadata"]["generation"] = 9
+        workload["spec"]["pause"] = True
+        workload["status"] = {"phase": "Succeed", "pauseObservedGeneration": 9}
+
+        service.patch_sandbox_metadata("sbx-001", {"example.com/phase": "run"})
+
+        assert custom_api.patch_namespaced_custom_object.call_count == 2
+        for call in custom_api.patch_namespaced_custom_object.call_args_list:
+            assert "spec" not in call.kwargs["body"]
+        assert workload["metadata"]["generation"] == 9
+        pod_request.assert_called_once()
+
+    def test_metadata_patch_merges_existing_recreation_overrides(self, metadata_runtime):
+        from opensandbox_server.services.k8s.batchsandbox_provider import POD_LABEL_OVERRIDES_ANNOTATION
+
+        service, custom_api, _, workload = metadata_runtime
+        workload["metadata"]["annotations"] = {
+            POD_LABEL_OVERRIDES_ANNOTATION: json.dumps({
+                "example.com/phase": "setup",
+                "network.example.com/old": "yes",
+            }),
+        }
+
+        service.patch_sandbox_metadata("sbx-001", {
+            "example.com/phase": "run", "network.example.com/old": None,
+        })
+
+        body = custom_api.patch_namespaced_custom_object.call_args.kwargs["body"]
+        assert json.loads(body["metadata"]["annotations"][POD_LABEL_OVERRIDES_ANNOTATION]) == {
+            "example.com/phase": "run",
+            "network.example.com/old": None,
+        }
+
+    def test_metadata_patch_rereads_recreation_overrides_on_conflict(self, metadata_runtime):
+        from opensandbox_server.services.k8s.batchsandbox_provider import POD_LABEL_OVERRIDES_ANNOTATION
+
+        service, custom_api, pod_request, workload = metadata_runtime
+        # Another PATCH stored its override after this one read the annotation.
+        current = copy.deepcopy(workload)
+        current["metadata"]["resourceVersion"] = "8"
+        current["metadata"]["annotations"] = {
+            POD_LABEL_OVERRIDES_ANNOTATION: json.dumps({"unrelated": "changed"}),
+        }
+        custom_api.patch_namespaced_custom_object.side_effect = [
+            workload,
+            ApiException(status=409, reason="Conflict"),
+            current,
+        ]
+        custom_api.get_namespaced_custom_object.side_effect = [workload, current]
+
+        with patch.object(
+            service.k8s_client, "get_custom_object", wraps=service.k8s_client.get_custom_object
+        ) as get_object:
+            service.patch_sandbox_metadata("sbx-001", {"example.com/phase": "run"})
+
+        stale, fresh = custom_api.patch_namespaced_custom_object.call_args_list[1:]
+        assert stale.kwargs["body"]["metadata"]["resourceVersion"] == "7"
+        body = fresh.kwargs["body"]
+        assert body["metadata"]["resourceVersion"] == "8"
+        assert json.loads(body["metadata"]["annotations"][POD_LABEL_OVERRIDES_ANNOTATION]) == {
+            "example.com/phase": "run", "unrelated": "changed",
+        }
+        # The informer may not have seen the write that caused the conflict.
+        assert get_object.call_args.kwargs["use_cache"] is False
+        pod_request.assert_called_once()
+
+    def test_metadata_patch_stops_after_repeated_override_conflicts(self, metadata_runtime):
+        from opensandbox_server.services.k8s.batchsandbox_provider import (
+            POD_LABEL_OVERRIDES_WRITE_ATTEMPTS,
+        )
+
+        service, custom_api, pod_request, workload = metadata_runtime
+        custom_api.patch_namespaced_custom_object.side_effect = [workload] + [
+            ApiException(status=409, reason="Conflict")
+        ] * POD_LABEL_OVERRIDES_WRITE_ATTEMPTS
+
+        with pytest.raises(HTTPException) as exc:
+            service.patch_sandbox_metadata("sbx-001", {"example.com/phase": "run"})
+
+        assert exc.value.status_code == 500
+        assert custom_api.patch_namespaced_custom_object.call_count == (
+            1 + POD_LABEL_OVERRIDES_WRITE_ATTEMPTS
+        )
+        pod_request.assert_not_called()
+
+    def test_metadata_patch_stops_when_sandbox_disappears_during_conflict(self, metadata_runtime):
+        service, custom_api, pod_request, workload = metadata_runtime
+        custom_api.patch_namespaced_custom_object.side_effect = [
+            workload,
+            ApiException(status=409, reason="Conflict"),
+        ]
+        custom_api.get_namespaced_custom_object.side_effect = [
+            workload,
+            ApiException(status=404, reason="Not Found"),
+        ]
+
+        with pytest.raises(HTTPException) as exc:
+            service.patch_sandbox_metadata("sbx-001", {"example.com/phase": "run"})
+
+        assert exc.value.status_code == 500
+        assert custom_api.patch_namespaced_custom_object.call_count == 2
+        pod_request.assert_not_called()
+
+    @pytest.mark.parametrize("mode", ["disabled", "empty", "pool"])
+    def test_metadata_patch_skips_pod_sync(self, metadata_runtime, mode):
+        service, custom_api, pod_request, workload = metadata_runtime
+        if mode == "disabled":
+            from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig
+            from opensandbox_server.services.k8s.batchsandbox_provider import BatchSandboxProvider
+
+            config = AppConfig(
+                runtime=service.app_config.runtime, kubernetes=KubernetesRuntimeConfig()
+            )
+            service.workload_provider = BatchSandboxProvider(service.k8s_client, config)
+        if mode == "pool":
+            workload["spec"]["poolRef"] = "shared-pool"
+        patch_body = {} if mode == "empty" else {"example.com/phase": "run"}
+        service.patch_sandbox_metadata("sbx-001", patch_body)
+        pod_request.assert_not_called()
+        assert custom_api.patch_namespaced_custom_object.call_count == 1
+
+    def test_metadata_patch_surfaces_pod_write_failure(self, metadata_runtime):
+        service, _, pod_request, _ = metadata_runtime
+        pod_request.side_effect = ApiException(status=403, reason="Forbidden")
+        with pytest.raises(HTTPException) as exc:
+            service.patch_sandbox_metadata("sbx-001", {"example.com/phase": "run"})
+        assert exc.value.status_code == 500
+        assert exc.value.detail["code"] == SandboxErrorCodes.K8S_API_ERROR
+
+    def test_metadata_patch_tolerates_pod_not_found(self, metadata_runtime):
+        from opensandbox_server.services.k8s.batchsandbox_provider import POD_LABEL_OVERRIDES_ANNOTATION
+
+        service, custom_api, pod_request, _ = metadata_runtime
+        pod_request.side_effect = ApiException(status=404, reason="Not Found")
+
+        result = service.patch_sandbox_metadata(
+            "sbx-001", {"example.com/phase": "run", "unrelated": "changed"}
+        )
+
+        assert result.id == "sbx-001"
+        assert custom_api.patch_namespaced_custom_object.call_count == 2
+        body = custom_api.patch_namespaced_custom_object.call_args.kwargs["body"]
+        assert json.loads(body["metadata"]["annotations"][POD_LABEL_OVERRIDES_ANNOTATION]) == {
+            "example.com/phase": "run", "unrelated": "changed",
+        }
+        pod_request.assert_called_once()
+
+    def test_metadata_patch_stops_on_override_annotation_write_failure(self, metadata_runtime):
+        service, custom_api, pod_request, workload = metadata_runtime
+        custom_api.patch_namespaced_custom_object.side_effect = [
+            workload,
+            ApiException(status=403, reason="Forbidden"),
+        ]
+        with pytest.raises(HTTPException):
+            service.patch_sandbox_metadata("sbx-001", {"example.com/phase": "run"})
+        pod_request.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "reserved_key", ["opensandbox.io/id", "batch-sandbox.sandbox.opensandbox.io/name"]
+    )
+    @pytest.mark.parametrize("value", ["other", None])
+    def test_metadata_patch_rejects_reserved_labels_before_any_write(
+        self, metadata_runtime, reserved_key, value
+    ):
+        service, custom_api, pod_request, _ = metadata_runtime
+        with pytest.raises(HTTPException) as exc:
+            service.patch_sandbox_metadata("sbx-001", {reserved_key: value})
+        assert exc.value.status_code == 400
+        custom_api.patch_namespaced_custom_object.assert_not_called()
+        pod_request.assert_not_called()
 
 
 class TestSharedNamespaceTenantIsolation:
@@ -3014,6 +4878,37 @@ class TestSharedNamespaceTenantIsolation:
             self._clear_tenant(previous)
 
 
+@pytest.mark.parametrize("reason,expected_status", [("ContainerFailed", 409), ("PodDisrupted", 409), ("ErrImagePull", 202)])
+def test_resume_failed_batchsandbox_http_response(
+    k8s_service, client, auth_headers, monkeypatch, reason, expected_status
+):
+    k8s_client = MagicMock()
+    k8s_client.get_custom_object.return_value = {
+        "metadata": {"name": "sbx-001"},
+        "status": {
+            "phase": "Failed",
+            "conditions": [
+                {"type": "ResumeFailed", "status": "True", "reason": reason},
+                {"type": "PodFailed", "status": "True", "reason": reason},
+            ],
+        },
+    }
+    k8s_service.workload_provider = BatchSandboxProvider(k8s_client)
+    monkeypatch.setattr(lifecycle, "sandbox_service", k8s_service)
+
+    response = client.post("/v1/sandboxes/sbx-001/resume", headers=auth_headers)
+
+    assert response.status_code == expected_status
+    if expected_status == 409:
+        assert response.json()["code"] == SandboxErrorCodes.INVALID_STATE
+        k8s_client.patch_custom_object.assert_not_called()
+    else:
+        assert [call.kwargs["body"] for call in k8s_client.patch_custom_object.call_args_list] == [
+            {"spec": {"pause": None}},
+            {"spec": {"pause": False}},
+        ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("notification", [
     "MODIFIED", "ADDED", "SYNC", "during_read", "DELETED", "replaced",
@@ -3093,6 +4988,53 @@ async def test_create_wait_uses_event_object(k8s_service, notification):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("provider_cls", [BatchSandboxProvider, AgentSandboxProvider])
+@pytest.mark.parametrize("delete_at", ["before_event", "after_event", None])
+async def test_create_wait_rechecks_queued_ready_event(k8s_service, k8s_runtime_config, provider_cls, delete_at):
+    with patch.object(K8sClient, "_load_config"):
+        client = K8sClient(k8s_runtime_config)
+    provider = provider_cls(client)
+    k8s_service.workload_provider = provider
+    namespace = k8s_service.namespace
+    name = "test-sandbox"
+    metadata = {"name": name, "uid": "uid-1"}
+    pending = {"metadata": {**metadata, "resourceVersion": "one"}}
+    ready = {"metadata": {**metadata, "resourceVersion": "two"}}
+    informer = WorkloadInformer(lambda: {"metadata": {"resourceVersion": "one"}, "items": [pending]})
+    assert informer._full_resync()
+    client._informers[provider.group, provider.version, provider.plural, namespace] = informer
+
+    def status(workload):
+        if workload is pending:
+            # Keep the waiter in its first status check while WATCH queues a
+            # ready event. Its matching DELETED has not been delivered yet.
+            if delete_at == "before_event":
+                informer.track_delete(name, {"details": metadata})
+            informer._handle_event({"type": "MODIFIED", "object": ready})
+            if delete_at == "after_event":
+                informer.track_delete(name, {"details": metadata})
+            return {"state": "Pending", "reason": "", "message": ""}
+        assert workload is ready
+        return {"state": "Running", "reason": "", "message": ""}
+
+    with (
+        patch.object(provider, "get_status", side_effect=status) as get_status,
+        patch.object(client.get_custom_objects_api(), "get_namespaced_custom_object",
+                     side_effect=ApiException(status=404)) as live_get,
+    ):
+        wait = k8s_service._wait_for_sandbox_ready(name, poll_interval_seconds=30)
+        if delete_at is None:
+            assert await asyncio.wait_for(wait, timeout=2) is ready
+            live_get.assert_not_called()
+        else:
+            with pytest.raises(HTTPException) as exc:
+                await asyncio.wait_for(wait, timeout=2)
+            assert exc.value.status_code == 409
+            live_get.assert_called()
+            get_status.assert_called_once_with(pending)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("subscription", ["supported", "unsupported", "failed"])
 async def test_create_wait_falls_back_without_notifications(k8s_service, mock_workload, subscription):
     provider = k8s_service.workload_provider
@@ -3132,7 +5074,7 @@ async def test_create_wait_cleans_up_and_honors_deadlines(k8s_service, mock_work
 
     provider.get_status.side_effect = status
     task = asyncio.create_task(k8s_service._wait_for_sandbox_ready(
-        "test-sandbox-id", timeout_seconds=1 if outcome == "timeout" else 60,
+        "test-sandbox-id", timeout_seconds=0.1 if outcome == "timeout" else 60,
         poll_interval_seconds=30, pool_acquisition_timeout_seconds=0.02,
     ))
     try:
@@ -3153,3 +5095,140 @@ async def test_create_wait_cleans_up_and_honors_deadlines(k8s_service, mock_work
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_agent_sandbox_deduplicates_and_offloads_status_lookup(
+    create_sandbox_request,
+):
+    """create_sandbox must reuse the status resolved by _wait_for_sandbox_ready
+    instead of repeating a synchronous K8s list_pods call on the event-loop thread."""
+    from opensandbox_server.config import (
+        AgentSandboxRuntimeConfig,
+        AppConfig,
+        KubernetesRuntimeConfig,
+        RuntimeConfig,
+        ServerConfig,
+    )
+
+    loop_thread_id = threading.get_ident()
+    observed_threads: list[int] = []
+    poll_attempt = 0
+
+    k8s_cfg = KubernetesRuntimeConfig(
+        kubeconfig_path="/tmp/fake-kubeconfig",
+        namespace="test-namespace",
+        workload_provider="agent-sandbox",
+        sandbox_create_timeout_seconds=10,
+        sandbox_create_poll_interval_seconds=0.01,
+    )
+    app_cfg = AppConfig(
+        server=ServerConfig(host="127.0.0.1", port=8080, api_key="test-key"),
+        runtime=RuntimeConfig(type="kubernetes", execd_image="ghcr.io/opensandbox/execd:test"),
+        kubernetes=k8s_cfg,
+        agent_sandbox=AgentSandboxRuntimeConfig(
+            template_file=None,
+            shutdown_policy="Delete",
+            ingress_enabled=True,
+        ),
+    )
+
+    def _list_pods(namespace: str, label_selector: str = ""):
+        nonlocal poll_attempt
+        assert threading.get_ident() != loop_thread_id
+        observed_threads.append(threading.get_ident())
+        poll_attempt += 1
+        if poll_attempt == 1:
+            return [
+                {
+                    "metadata": {"name": "pod-1", "namespace": namespace},
+                    "status": {"phase": "Pending"},
+                }
+            ]
+        return [
+            {
+                "metadata": {"name": "pod-1", "namespace": namespace},
+                "status": {"phase": "Running", "podIP": "10.244.0.42"},
+            }
+        ]
+
+    with patch("opensandbox_server.services.k8s.kubernetes_service.K8sClient") as mock_client_cls:
+        mock_client = MagicMock()
+        mock_client.subscribe_custom_objects.return_value = None
+        mock_client.create_custom_object.side_effect = lambda **kw: {
+            "apiVersion": "agents.x-k8s.io/v1alpha1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": kw["body"]["metadata"]["name"],
+                "namespace": kw["namespace"],
+                "uid": "uid-agent-1",
+                "resourceVersion": "1",
+                "creationTimestamp": "2026-12-05T00:00:00Z",
+                "annotations": kw["body"]["metadata"].get("annotations") or {},
+            },
+            "spec": kw["body"].get("spec") or {},
+        }
+        mock_client.get_custom_object.side_effect = lambda **kw: {
+            "apiVersion": "agents.x-k8s.io/v1alpha1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": kw["name"],
+                "namespace": kw["namespace"],
+                "uid": "uid-agent-1",
+                "resourceVersion": "2",
+                "creationTimestamp": "2026-12-05T00:00:00Z",
+                "annotations": {},
+            },
+            "spec": {"operatingMode": "Running"},
+            "status": {
+                "conditions": [],
+                "selector": f"opensandbox.io/id={kw['name']}",
+                "podIPs": ["10.244.0.42"],
+            },
+        }
+        mock_client.list_pods.side_effect = _list_pods
+        mock_client_cls.return_value = mock_client
+
+        service = KubernetesSandboxService(app_cfg)
+        resp = await service.create_sandbox(create_sandbox_request)
+
+    assert resp.status.state == "Running"
+    assert resp.status.reason == "POD_READY"
+    # 1 Pending poll + 1 Running poll = 2 list_pods calls total (no 3rd post-wait duplicate).
+    assert mock_client.list_pods.call_count == 2
+    assert len(observed_threads) == 2
+    assert all(tid != loop_thread_id for tid in observed_threads)
+
+
+@pytest.mark.asyncio
+async def test_create_sandbox_fallback_status_lookup_offloaded_off_event_loop(
+    k8s_service, create_sandbox_request, mock_workload
+):
+    """When _wait_for_sandbox_ready is overridden/patched to return a bare workload dict,
+    create_sandbox still offloads get_status() via asyncio.to_thread instead of calling it
+    on the asyncio event-loop thread."""
+    loop_thread_id = threading.get_ident()
+    status_threads: list[int] = []
+
+    k8s_service.workload_provider.create_workload.return_value = {
+        "name": "test-sandbox-123",
+        "uid": "abc-123",
+    }
+
+    def _blocking_get_status(workload):
+        status_threads.append(threading.get_ident())
+        return {
+            "state": "Running",
+            "reason": "POD_READY",
+            "message": "Pod is running",
+            "last_transition_at": datetime.now(timezone.utc),
+        }
+
+    k8s_service.workload_provider.get_status.side_effect = _blocking_get_status
+
+    with patch.object(k8s_service, "_wait_for_sandbox_ready", return_value=mock_workload):
+        resp = await k8s_service.create_sandbox(create_sandbox_request)
+
+    assert resp.status.state == "Running"
+    assert len(status_threads) == 1
+    assert status_threads[0] != loop_thread_id

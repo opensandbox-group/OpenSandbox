@@ -215,8 +215,6 @@ func TestCapabilities(t *testing.T) {
 	caps := r.Capabilities()
 	assert.True(t, caps.Available)
 	assert.Equal(t, "bwrap", caps.Isolator)
-	assert.False(t, caps.CommitSupported)
-	assert.False(t, caps.DiffSupported)
 	// Version may be empty on older bwrap or different output formats.
 	if caps.Version != "" {
 		t.Logf("bwrap version: %s", caps.Version)

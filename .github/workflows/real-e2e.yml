@@ -51,9 +51,12 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
+          docker rm -f opensandbox-e2e-egress-mitm-target || true
+          docker ps -aq --filter "label=opensandbox.e2e=egress-mitm" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-redis || true
           # Remove root-owned files from previous sandbox runs by mounting parent dir
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
@@ -92,6 +95,7 @@ jobs:
           [runtime]
           type = "docker"
           execd_image = "opensandbox/execd:local"
+          execd_run_as_init = true
           [egress]
           image = "opensandbox/egress:local"
           mode = "dns+nft"
@@ -121,87 +125,14 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
-          docker rm -f opensandbox-e2e-redis || true
-          docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
-
-  python-execd-init-e2e:
-    name: Python Execd-Init E2E (docker bridge)
-    needs: changes
-    if: needs.changes.outputs.relevant == 'true'
-    runs-on: self-hosted
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Clean Docker runner cache
-        run: bash scripts/ci-docker-cleanup.sh
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Verify uv
-        run: |
-          uv --version
-          uv run python --version
-
-      - name: Clean up previous E2E resources
-        run: |
-          docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
-          docker rm -f opensandbox-e2e-redis || true
-          docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
-          docker image prune -f || true
-
-      - name: Build local egress image
-        run: docker build -t opensandbox/egress:local -f components/egress/Dockerfile .
-
-      - name: Run execd-init E2E
-        run: |
-          set -e
-
-          cat <<EOF > ~/.sandbox.toml
-          [server]
-          host = "127.0.0.1"
-          port = 8080
-          api_key = ""
-          [log]
-          level = "INFO"
-          [runtime]
-          type = "docker"
-          execd_image = "opensandbox/execd:local"
-          execd_run_as_init = true
-          [egress]
-          image = "opensandbox/egress:local"
-          mode = "dns+nft"
-          [docker]
-          network_mode = "bridge"
-          [storage]
-          allowed_host_paths = ["/tmp/opensandbox-e2e"]
-          [renew_intent]
-          enabled = true
-          min_interval_seconds = 60
-          EOF
-
-          bash scripts/python-execd-init-e2e.sh
-
-      - name: Eval server logs
-        if: ${{ always() }}
-        run: cat server/server.log
-
-      - name: Upload execd logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: execd-log-for-execd-init-e2e
-          path: /tmp/opensandbox-e2e/logs/
-          retention-days: 5
-
-      - name: Clean up after E2E
-        if: always()
-        run: |
-          docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
+          docker rm -f opensandbox-e2e-egress-mitm-target || true
+          docker ps -aq --filter "label=opensandbox.e2e=egress-mitm" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
 
@@ -227,6 +158,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
@@ -255,6 +187,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-redis || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
@@ -295,6 +230,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -339,6 +275,7 @@ jobs:
           [runtime]
           type = "docker"
           execd_image = "opensandbox/execd:local"
+          execd_run_as_init = true
           [egress]
           image = "opensandbox/egress:local"
           mode = "dns+nft"
@@ -373,6 +310,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -408,6 +348,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -448,6 +389,7 @@ jobs:
           [runtime]
           type = "docker"
           execd_image = "opensandbox/execd:local"
+          execd_run_as_init = true
           [egress]
           image = "opensandbox/egress:local"
           mode = "dns+nft"
@@ -482,6 +424,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -520,6 +465,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -543,6 +489,7 @@ jobs:
           [runtime]
           type = "docker"
           execd_image = "opensandbox/execd:local"
+          execd_run_as_init = true
           [egress]
           image = "opensandbox/egress:local"
           mode = "dns+nft"
@@ -577,6 +524,9 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -617,6 +567,7 @@ jobs:
 
       - name: Clean up previous E2E resources
         run: |
+          bash scripts/common/docker-e2e-server.sh cleanup
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
@@ -640,6 +591,7 @@ jobs:
           [runtime]
           type = "docker"
           execd_image = "opensandbox/execd:local"
+          execd_run_as_init = true
           [egress]
           image = "opensandbox/egress:local"
           mode = "dns+nft"
@@ -674,15 +626,58 @@ jobs:
       - name: Clean up after E2E
         if: always()
         run: |
+          if [ -f scripts/common/docker-e2e-server.sh ]; then
+            bash scripts/common/docker-e2e-server.sh cleanup
+          fi
           docker ps -aq --filter "label=opensandbox" | xargs -r docker rm -f || true
           docker rm -f opensandbox-e2e-credential-vault-target || true
           docker ps -aq --filter "label=opensandbox.e2e=credential-vault" | xargs -r docker rm -f || true
           docker run --rm -v /tmp:/host_tmp alpine rm -rf /host_tmp/opensandbox-e2e || true
 
+  resolver-auth-e2e:
+    name: Resolver Caller-Auth E2E (Go egress + HTTPS server + Python SDK)
+    needs: changes
+    if: needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+          cache-dependency-path: components/egress/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Sync server environment
+        working-directory: server
+        run: uv sync
+
+      - name: Sync Python E2E environment
+        working-directory: tests/python
+        run: uv sync --group dev
+
+      - name: Run 3-party resolver caller-auth E2E
+        working-directory: tests/python
+        env:
+          OPENSANDBOX_REQUIRE_RESOLVER_AUTH_E2E: "1"
+        run: |
+          uv run pytest tests/test_resolver_auth_e2e.py -v
+          uv run ruff check tests/test_resolver_auth_e2e.py tests/support/jwks_https_server.py
+
   required:
     name: Real E2E CI
     if: ${{ always() && github.event_name == 'pull_request' }}
-    needs: [changes, python-e2e, java-e2e, javascript-e2e, csharp-e2e, go-e2e]
+    needs: [changes, python-e2e, java-e2e, javascript-e2e, csharp-e2e, go-e2e, resolver-auth-e2e]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
@@ -694,13 +689,14 @@ jobs:
           JAVASCRIPT_RESULT: ${{ needs.javascript-e2e.result }}
           CSHARP_RESULT: ${{ needs.csharp-e2e.result }}
           GO_RESULT: ${{ needs.go-e2e.result }}
+          RESOLVER_AUTH_RESULT: ${{ needs.resolver-auth-e2e.result }}
         run: |
           if [[ "$CHANGES_RESULT" != "success" ]]; then
             echo "Change detection failed: $CHANGES_RESULT"
             exit 1
           fi
           if [[ "$RELEVANT" == "true" ]]; then
-            [[ "$PYTHON_RESULT" == "success" && "$JAVA_RESULT" == "success" && "$JAVASCRIPT_RESULT" == "success" && "$CSHARP_RESULT" == "success" && "$GO_RESULT" == "success" ]]
+            [[ "$PYTHON_RESULT" == "success" && "$JAVA_RESULT" == "success" && "$JAVASCRIPT_RESULT" == "success" && "$CSHARP_RESULT" == "success" && "$GO_RESULT" == "success" && "$RESOLVER_AUTH_RESULT" == "success" ]]
           else
-            [[ "$RELEVANT" == "false" && "$PYTHON_RESULT" == "skipped" && "$JAVA_RESULT" == "skipped" && "$JAVASCRIPT_RESULT" == "skipped" && "$CSHARP_RESULT" == "skipped" && "$GO_RESULT" == "skipped" ]]
+            [[ "$RELEVANT" == "false" && "$PYTHON_RESULT" == "skipped" && "$JAVA_RESULT" == "skipped" && "$JAVASCRIPT_RESULT" == "skipped" && "$CSHARP_RESULT" == "skipped" && "$GO_RESULT" == "skipped" && "$RESOLVER_AUTH_RESULT" == "skipped" ]]
           fi

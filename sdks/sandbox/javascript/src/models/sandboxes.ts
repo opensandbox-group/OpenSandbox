@@ -24,9 +24,14 @@
 
 export type SandboxId = string;
 
+/**
+ * Registry authentication accepts only username and password on the lifecycle API.
+ * Additional properties are forwarded as supplied and rejected with HTTP 400.
+ */
 export interface ImageAuth extends Record<string, unknown> {
   username?: string;
   password?: string;
+  /** @deprecated Use password for registry tokens; the lifecycle API rejects this key. */
   token?: string;
 }
 
@@ -50,17 +55,23 @@ export type ResourceLimits = Record<string, string>;
 
 export type NetworkRuleAction = "allow" | "deny";
 
-export interface NetworkRule extends Record<string, unknown> {
-  /**
-   * Whether to allow or deny matching targets.
-   */
-  action: NetworkRuleAction;
-  /**
-   * FQDN or wildcard domain (e.g., "example.com", "*.example.com").
-   * IP/CIDR is not supported in the egress MVP.
-   */
-  target: string;
-}
+/**
+ * An egress rule: `target`, `ports`, or both. The union encodes that
+ * invariant at compile time (`target` used to be required).
+ *
+ * - `target`: FQDN, wildcard domain ("*.example.com"), IP, or CIDR.
+ * - `ports`: TCP destination ports (each 1-65535, at least one, at most 256
+ *   per rule — enforced server-side). Without a target the rule applies
+ *   across all IPv4/IPv6 destinations, but under `defaultAction: deny` the
+ *   DNS proxy only matches domain rules, so hostname lookups still fail —
+ *   this shape serves direct-IP clients.
+ * - A domain `target` combined with `ports` is rejected (domain rules have
+ *   no port dimension).
+ */
+export type NetworkRule = (
+  | { action: NetworkRuleAction; target: string; ports?: number[] }
+  | { action: NetworkRuleAction; target?: string; ports: number[] }
+) & Record<string, unknown>;
 
 export interface NetworkPolicy extends Record<string, unknown> {
   /**
@@ -73,9 +84,6 @@ export interface NetworkPolicy extends Record<string, unknown> {
   egress?: NetworkRule[];
 }
 
-// ============================================================================
-// Credential Vault Models
-// ============================================================================
 
 export interface CredentialProxyConfig extends Record<string, unknown> {
   /**
@@ -94,6 +102,16 @@ export interface InlineCredentialSource extends Record<string, unknown> {
    * requests and is never present in Credential Vault state responses.
    */
   value: string;
+  endpoint?: never;
+}
+
+export interface ExchangeCredentialSource extends Record<string, unknown> {
+  type: "exchange";
+  /**
+   * Header-resolver endpoint (`unix:///path` or `https://host[:port]`).
+   */
+  endpoint: string;
+  value?: never;
 }
 
 export interface Credential extends Record<string, unknown> {
@@ -102,9 +120,9 @@ export interface Credential extends Record<string, unknown> {
    */
   name: string;
   /**
-   * Write-only credential source.
+   * Write-only credential source (inline material or exchange endpoint).
    */
-  source: InlineCredentialSource;
+  source: InlineCredentialSource | ExchangeCredentialSource;
 }
 
 export type CredentialMatchScheme = "https" | "http";
@@ -162,6 +180,7 @@ export interface CustomHeaderEntry extends Record<string, unknown> {
 
 interface CredentialAuthSubstitutions {
   substitutions?: CredentialSubstitution[];
+  bodyDigest?: never;
 }
 
 export type CredentialAuth =
@@ -187,7 +206,18 @@ export type CredentialAuth =
     } & CredentialAuthSubstitutions)
   | ({
       type: "passthrough";
-    } & CredentialAuthSubstitutions);
+    } & CredentialAuthSubstitutions)
+  /**
+   * Typeless exchange form: a credential reference and an optional body digest.
+   * Static-only fields are `never` so they stay compile errors here.
+   */
+  | ({ credential: string } & {
+      bodyDigest?: "sha256";
+      type?: never;
+      name?: never;
+      headers?: never;
+      substitutions?: never;
+    });
 
 export interface CredentialBinding extends Record<string, unknown> {
   /**
@@ -207,18 +237,26 @@ export interface CredentialBinding extends Record<string, unknown> {
 export interface CredentialMetadata {
   name: string;
   /**
-   * Source type only; plaintext source material is not returned.
+   * Source type only (`inline` or `exchange`); never source material.
    */
   sourceType: string;
   revision: number;
 }
 
 export interface CredentialAuthMetadata {
-  type: string;
+  /**
+   * Static auth kind; omitted for the typeless exchange form.
+   */
+  type?: string;
   /**
    * Public auth parameter name, such as an API key header name.
    */
   name?: string;
+  /**
+   * Exchange-sourced credential reference, typeless form only.
+   */
+  credential?: string;
+  bodyDigest?: "sha256";
 }
 
 export interface CredentialBindingMetadata {
@@ -273,9 +311,6 @@ export interface CredentialVaultPatchRequest extends Record<string, unknown> {
   bindings?: CredentialBindingMutationSet;
 }
 
-// ============================================================================
-// Volume Models
-// ============================================================================
 
 /**
  * Host path bind mount backend.
@@ -410,15 +445,19 @@ export interface Volume extends Record<string, unknown> {
 }
 
 export type SandboxState =
+  | "Pending"
   | "Creating"
   | "Running"
   | "Pausing"
   | "Paused"
   | "Resuming"
+  | "Stopping"
+  | "Terminated"
+  | "Failed"
   | "Deleting"
   | "Deleted"
   | "Error"
-  | string;
+  | (string & {});
 
 export interface SandboxStatus extends Record<string, unknown> {
   state: SandboxState;
@@ -532,6 +571,18 @@ export interface IdlePolicy extends Record<string, unknown> {
   activeProbe?: ActivityProbe;
 }
 
+/**
+ * Renew-on-access behavior (OSEP-0009): observed access moves the expiration
+ * to `max(now + extendSeconds, current)`. Control-plane policy; supersedes the
+ * deprecated `extensions["access.renew.extend.seconds"]` key.
+ */
+export interface RenewalPolicy extends Record<string, unknown> {
+  /**
+   * Extension window X in seconds (300-86400) for each access-driven renewal.
+   */
+  extendSeconds: number;
+}
+
 /** Extensible container for sandbox lifecycle configuration. */
 export interface SandboxLifecycle extends Record<string, unknown> {
   /**
@@ -550,6 +601,11 @@ export interface SandboxLifecycle extends Record<string, unknown> {
    * policy: it never reaches the guest.
    */
   idlePolicy?: IdlePolicy;
+  /**
+   * Renew-on-access behavior (OSEP-0009). Control-plane policy; supersedes
+   * the deprecated `extensions["access.renew.extend.seconds"]` key.
+   */
+  renewalPolicy?: RenewalPolicy;
 }
 
 export interface CreateSandboxRequest extends Record<string, unknown> {
@@ -565,7 +621,7 @@ export interface CreateSandboxRequest extends Record<string, unknown> {
    * Timeout in seconds (server semantics).
    */
   timeout?: number | null;
-  resourceLimits: ResourceLimits;
+  resourceLimits?: ResourceLimits;
   resourceRequests?: ResourceLimits;
   env?: Record<string, string>;
   metadata?: Record<string, string>;
@@ -589,15 +645,20 @@ export interface CreateSandboxFromTemplateRequest extends Record<string, unknown
   /**
    * Succeeded fsb template to create the sandbox from.
    *
-   * Template mode fixes the workload shape on the server: only metadata,
-   * network policy, extensions and the idle policy may accompany the template
-   * id, and the timeout is required.
+   * Template mode fixes the workload shape on the server: env overrides,
+   * metadata, network policy, extensions and the idle policy may accompany
+   * the template id, and the timeout is required. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool.
    */
   templateId: string;
   /**
    * Sandbox timeout in seconds (server semantics). Required in template mode.
    */
   timeout: number;
+  /** Env applies only to new commands/sessions without restarting the entrypoint. */
+  env?: Record<string, string>;
   metadata?: Record<string, string>;
   /**
    * Optional outbound network policy for the sandbox.
@@ -608,6 +669,10 @@ export interface CreateSandboxFromTemplateRequest extends Record<string, unknown
    * state, not workload shape, so template mode accepts it.
    */
   idlePolicy?: IdlePolicy;
+  /**
+   * Whether to require secure access headers for sandbox endpoint access.
+   */
+  secureAccess?: boolean;
   /**
    * Opaque extension parameters passed through to the server as-is.
    */
@@ -633,6 +698,13 @@ export interface CreateSandboxResponse extends Record<string, unknown> {
 
 export type SnapshotState = "Creating" | "Deleting" | "Ready" | "Failed" | string;
 
+/**
+ * Artifact class of a snapshot: `full` is the runtime's most complete capture
+ * (memory and process state on the fast-sandbox backend; filesystem-only on
+ * Docker and Kubernetes), `rootfsOnly` preserves only the writable filesystem.
+ */
+export type SnapshotMode = "full" | "rootfsOnly";
+
 export interface SnapshotStatus extends Record<string, unknown> {
   state: SnapshotState;
   reason?: string;
@@ -644,12 +716,23 @@ export interface SnapshotInfo extends Record<string, unknown> {
   id: string;
   sandboxId: SandboxId;
   name?: string;
+  /**
+   * Artifact class of the snapshot. Built-in HTTP responses always populate
+   * it (absent fields are normalized to `full`), but it stays optional so
+   * custom `Sandboxes` adapters and existing fixtures keep type-checking.
+   */
+  mode?: SnapshotMode;
   status: SnapshotStatus;
   createdAt: Date;
 }
 
 export interface CreateSnapshotRequest extends Record<string, unknown> {
   name?: string;
+  /**
+   * What the snapshot persists. Omit to let the server apply its default
+   * (`full`) — the field stays off the wire for servers that predate it.
+   */
+  mode?: SnapshotMode;
 }
 
 export interface ListSnapshotsResponse extends Record<string, unknown> {
@@ -712,7 +795,8 @@ export interface Endpoint extends Record<string, unknown> {
 export enum SandboxOrigin {
   /**
    * Runs on a fsb golden-image template (no sandbox-side egress sidecar;
-   * egress policy goes through the lifecycle control plane).
+   * egress policy and the Credential Vault go through the lifecycle
+   * control plane).
    */
   TEMPLATE = "template",
   /**

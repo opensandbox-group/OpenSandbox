@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Unit tests for the pure retry decision function and backoff helpers."""
-
 from __future__ import annotations
 
 import random
@@ -23,7 +21,7 @@ from http import HTTPStatus
 
 import pytest
 
-from opensandbox.transport import JitterMode, RetryPolicy
+from opensandbox.transport import JitterMode, RetryCause, RetryPolicy
 from opensandbox.transport._decision import (
     Outcome,
     apply_retry_after_cap,
@@ -207,6 +205,37 @@ class TestDecisionNonReplayableBody:
         post_send = Outcome(is_transport_error=True, is_pre_send=False)
         assert not should_retry("POST", post_send, 0, p, timedelta(0))
 
+    @pytest.mark.parametrize("method", ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"])
+    @pytest.mark.parametrize(
+        "outcome",
+        [
+            Outcome(is_transport_error=True, cause=RetryCause.READ_TIMEOUT),
+            Outcome(is_transport_error=True, cause=RetryCause.WRITE_TIMEOUT),
+            Outcome(is_transport_error=True, cause=RetryCause.UNEXPECTED_EOF),
+            Outcome(
+                is_transport_error=True,
+                is_opaque_transport=True,
+                cause=RetryCause.OPAQUE_TRANSPORT,
+            ),
+        ],
+    )
+    def test_post_send_and_opaque_transport_suppressed_for_non_replayable_body(
+        self, method: str, outcome: Outcome
+    ) -> None:
+        p = RetryPolicy()
+        assert not should_retry(
+            method, outcome, 0, p, timedelta(0), body_replayable=False
+        )
+        assert should_retry(
+            method, outcome, 0, p, timedelta(0), body_replayable=True
+        )
+
+    def test_idempotent_status_retry_suppressed_for_non_replayable_body(self) -> None:
+        p = RetryPolicy()
+        out = _status_outcome(503)
+        assert should_retry("PUT", out, 0, p, timedelta(0), body_replayable=True)
+        assert not should_retry("PUT", out, 0, p, timedelta(0), body_replayable=False)
+
 
 class TestBackoff:
     def test_none_jitter_deterministic_exponential(self) -> None:
@@ -276,6 +305,68 @@ class TestBackoff:
         )
         r = random.Random(0)
         assert compute_backoff(0, p, timedelta(0), r) == timedelta(0)
+
+
+@pytest.mark.parametrize("jitter", list(JitterMode))
+@pytest.mark.parametrize("retry_index,multiplier", [(1024, 2.0), (2, 1e200)])
+@pytest.mark.parametrize(
+    "cap", [timedelta(0), timedelta(milliseconds=1), timedelta(milliseconds=10)]
+)
+def test_large_retry_index_respects_cap(
+    jitter: JitterMode, retry_index: int, multiplier: float, cap: timedelta
+) -> None:
+    policy = RetryPolicy(
+        max_retries=retry_index + 1,
+        initial_backoff=timedelta(milliseconds=1),
+        max_backoff=cap,
+        jitter=jitter,
+        backoff_multiplier=multiplier,
+    )
+    delay = compute_backoff(retry_index, policy, cap, random.Random(0))
+    assert timedelta(0) <= delay <= cap
+    if jitter is JitterMode.NONE:
+        assert delay == cap
+    elif jitter is JitterMode.FULL:
+        assert delay == timedelta(
+            seconds=random.Random(0).uniform(0, cap.total_seconds())
+        )
+    else:
+        base = policy.initial_backoff
+        if cap < base:
+            assert delay == cap
+        else:
+            assert delay == timedelta(
+                seconds=random.Random(0).uniform(
+                    base.total_seconds(), cap.total_seconds()
+                )
+            )
+
+
+@pytest.mark.parametrize(
+    "cap", [timedelta.max, timedelta.max - timedelta(microseconds=1)]
+)
+@pytest.mark.parametrize("jitter", list(JitterMode))
+def test_maximum_timedelta_cap_is_returned_exactly(
+    cap: timedelta, jitter: JitterMode
+) -> None:
+    class UpperEndpointRandom(random.Random):
+        def __init__(self) -> None:
+            super().__init__(0)
+            self.calls = 0
+
+        def uniform(self, a: float, b: float) -> float:
+            self.calls += 1
+            return b
+
+    rng = UpperEndpointRandom()
+    policy = RetryPolicy(
+        initial_backoff=timedelta(milliseconds=1),
+        max_backoff=cap,
+        backoff_multiplier=1e200,
+        jitter=jitter,
+    )
+    assert compute_backoff(2, policy, cap, rng) == cap
+    assert rng.calls == (0 if jitter is JitterMode.NONE else 1)
 
 
 class TestRetryAfter:

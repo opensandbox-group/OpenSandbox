@@ -29,7 +29,13 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
+from opensandbox.internal.readiness import (
+    ReadinessBudget,
+    is_readiness_auth_error,
+    validate_polling_interval,
+)
 from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.sync.services import CommandsSync, FilesystemSync, MetricsSync
 
 from code_interpreter.sync.adapters.factory import AdapterFactorySync
 from code_interpreter.sync.services.code import CodesSync
@@ -92,56 +98,25 @@ class CodeInterpreterSync:
     """
 
     def __init__(self, sandbox: SandboxSync, code_service: CodesSync) -> None:
-        """
-        Initialize CodeInterpreterSync with sandbox and code service.
-
-        Note: This constructor is for internal use. Use :meth:`create` instead.
-
-        Args:
-            sandbox: Underlying sandbox instance
-            code_service: Code execution service implementation (sync)
-        """
+        """Internal constructor; use create()."""
         self._sandbox = sandbox
         self._code_service = code_service
 
     @property
     def sandbox(self) -> SandboxSync:
-        """
-        Provides access to the underlying sandbox instance.
-
-        Returns:
-            The underlying sandbox instance
-        """
         return self._sandbox
 
     @property
     def id(self) -> str:
-        """
-        Gets the unique identifier of this code interpreter (same as underlying sandbox ID).
-
-        Returns:
-            ID of the code interpreter/sandbox
-        """
+        """The underlying sandbox ID."""
         return self._sandbox.id
 
     @property
-    def files(self):
-        """
-        Provides access to file system operations within the sandbox.
-
-        Returns:
-            Service for filesystem manipulation
-        """
+    def files(self) -> FilesystemSync:
         return self._sandbox.files
 
     @property
-    def commands(self):
-        """
-        Provides access to command execution operations.
-
-        Returns:
-            Service for command execution
-        """
+    def commands(self) -> CommandsSync:
         return self._sandbox.commands
 
     def close(self) -> None:
@@ -163,28 +138,11 @@ class CodeInterpreterSync:
         self.close()
 
     @property
-    def metrics(self):
-        """
-        Provides access to sandbox metrics and monitoring.
-
-        Returns:
-            Service for metrics retrieval
-        """
+    def metrics(self) -> MetricsSync:
         return self._sandbox.metrics
 
     @property
     def codes(self) -> CodesSync:
-        """
-        Provides access to code execution operations (sync).
-
-        This service enables:
-        - Multi-language code execution (Python, JavaScript, Bash, etc.)
-        - Execution context management with persistent variables
-        - Real-time output streaming and interruption capabilities
-
-        Returns:
-            Service for advanced code execution with session support
-        """
         return self._code_service
 
     def ping(self) -> bool:
@@ -193,8 +151,14 @@ class CodeInterpreterSync:
 
         Returns:
             True if the code execution service is responsive, False otherwise
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         return self._code_service.ping()
+
+    def _probe_health(self) -> bool:
+        return self.ping() and self._is_runtime_process_alive()
 
     def is_healthy(self) -> bool:
         """
@@ -213,7 +177,7 @@ class CodeInterpreterSync:
             True if healthy, False otherwise
         """
         try:
-            return self.ping() and self._is_runtime_process_alive()
+            return self._probe_health()
         except Exception:
             return False
 
@@ -223,8 +187,11 @@ class CodeInterpreterSync:
         """
         try:
             execution = self._sandbox.commands.run(RUNTIME_PROCESS_CHECK_COMMAND)
-            return execution.error is None
-        except Exception:
+            # Only a confirmed exit code 0 counts; a dropped stream is unknown.
+            return execution.error is None and execution.exit_code == 0
+        except Exception as error:
+            if is_readiness_auth_error(error):
+                raise
             return False
 
     def check_ready(
@@ -236,6 +203,7 @@ class CodeInterpreterSync:
         Wait for the code interpreter to pass the strict health check with polling (blocking).
 
         Raises:
+            SandboxApiException: If the built-in execd ping or runtime check receives HTTP 401 or 403.
             SandboxReadyTimeoutException: if the health check doesn't pass within timeout
         """
         logger.info(
@@ -243,22 +211,37 @@ class CodeInterpreterSync:
             f"(timeout: {timeout.total_seconds()}s)"
         )
 
-        deadline = time.monotonic() + timeout.total_seconds()
+        budget = ReadinessBudget(timeout, polling_interval)
         attempt = 0
 
-        while time.monotonic() < deadline:
+        while time.monotonic() < budget.deadline:
             attempt += 1
-            if self.is_healthy():
+            try:
+                # Both the execd ping and the runtime command share this deadline.
+                probe = (
+                    self._probe_health
+                    if "is_healthy" not in self.__dict__
+                    and type(self).is_healthy is CodeInterpreterSync.is_healthy
+                    else self.is_healthy
+                )
+                healthy = budget.run_sync(probe)
+            except SandboxReadyTimeoutException:
+                break
+            except Exception as error:
+                if is_readiness_auth_error(error):
+                    raise
+                healthy = False
+            if healthy:
                 logger.info(
                     f"Code interpreter {self.id} passed health check "
                     f"after {attempt} attempts"
                 )
                 return
 
-            remaining = deadline - time.monotonic()
+            remaining = budget.deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(polling_interval.total_seconds(), remaining))
+            time.sleep(min(budget.interval, remaining))
 
         raise SandboxReadyTimeoutException(
             f"Code interpreter {self.id} health check timed out after "
@@ -297,6 +280,7 @@ class CodeInterpreterSync:
 
         Raises:
             InvalidArgumentException: If sandbox is not provided
+            SandboxApiException: If the built-in readiness check receives HTTP 401 or 403.
             SandboxException: If creation fails
             SandboxReadyTimeoutException: If the code execution service health check
                 times out and ``skip_health_check`` is False
@@ -304,6 +288,8 @@ class CodeInterpreterSync:
         """
         if sandbox is None:
             raise InvalidArgumentException("Sandbox instance must be provided")
+        if not skip_health_check:
+            validate_polling_interval(health_check_polling_interval)
 
         logger.info(f"Creating code interpreter from sandbox: {sandbox.id}")
         factory = AdapterFactorySync(sandbox.connection_config)
@@ -315,7 +301,7 @@ class CodeInterpreterSync:
             try:
                 if not skip_health_check:
                     interpreter.check_ready(ready_timeout, health_check_polling_interval)
-            except Exception:
+            except BaseException:
                 # Don't leak the service's clients on a failed creation.
                 with contextlib.suppress(Exception):
                     interpreter.close()

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using OpenSandbox.Adapters;
 using OpenSandbox.Config;
 using OpenSandbox.Core;
 using OpenSandbox.Factory;
@@ -36,24 +37,12 @@ public sealed class Sandbox : IAsyncDisposable
 {
     private static readonly Regex HostPathPattern = new("^(/|[A-Za-z]:[\\\\/])", RegexOptions.Compiled);
 
-    /// <summary>
-    /// Gets the sandbox ID.
-    /// </summary>
     public string Id { get; }
 
-    /// <summary>
-    /// Gets the connection configuration.
-    /// </summary>
     public ConnectionConfig ConnectionConfig { get; }
 
-    /// <summary>
-    /// Gets the command execution service.
-    /// </summary>
     public IExecdCommands Commands { get; }
 
-    /// <summary>
-    /// Gets the filesystem service.
-    /// </summary>
     public ISandboxFiles Files { get; }
 
     /// <summary>
@@ -67,14 +56,8 @@ public sealed class Sandbox : IAsyncDisposable
         return adapter.WithIdentity(uid, gid);
     }
 
-    /// <summary>
-    /// Gets the health check service.
-    /// </summary>
     public IExecdHealth Health { get; }
 
-    /// <summary>
-    /// Gets the metrics service.
-    /// </summary>
     public IExecdMetrics Metrics { get; }
 
     public IIsolatedSessions Isolation { get; }
@@ -82,15 +65,28 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Gets the sandbox-scoped Credential Vault service.
     /// </summary>
-    /// <exception cref="SandboxException">Thrown for template-backed sandboxes: they have no sandbox-side egress sidecar.</exception>
+    /// <remarks>
+    /// Direct sidecar sandboxes write straight to the sandbox egress sidecar.
+    /// Template-backed sandboxes route through the lifecycle control plane
+    /// (OSEP-0022): the server relays vault revisions to the egress-held vault
+    /// over the FastPath handler relay, so the ack is synchronous and values
+    /// never appear on any read. A 412 patch failure means another writer won
+    /// the revision — re-read and retry with the fresh <c>ExpectedRevision</c>.
+    /// </remarks>
+    /// <exception cref="SandboxException">
+    /// Thrown for a template-backed sandbox whose adapter factory did not
+    /// provide a Credential Vault service. For direct sidecar sandboxes the
+    /// unavailable marker is returned instead and each operation throws
+    /// <see cref="InvalidArgumentException"/> when invoked.
+    /// </exception>
     public ICredentialVault CredentialVault
     {
         get
         {
-            if (Origin == SandboxOrigin.Template)
+            if (Origin == SandboxOrigin.Template && _credentialVault is UnavailableCredentialVault)
             {
                 throw new SandboxException(
-                    "Credential Vault is not available for template-backed sandboxes: they have no sandbox-side egress sidecar.");
+                    "Credential Vault is not available: the adapter factory did not provide a Credential Vault service. Provide NetworkPolicyStack.CredentialVault (the server-routed vault for template-backed sandboxes) or EgressStack.CredentialVault in the adapter factory.");
             }
 
             return _credentialVault;
@@ -116,6 +112,10 @@ public sealed class Sandbox : IAsyncDisposable
     private readonly IEgress _egress;
 
     private readonly ISandboxes _sandboxes;
+    private readonly IDiagnostics? _diagnostics;
+
+    private IDiagnostics Diagnostics => _diagnostics
+        ?? throw new NotSupportedException("The adapter factory does not provide diagnostics.");
     private readonly IAdapterFactory _adapterFactory;
     private readonly string _lifecycleBaseUrl;
     private readonly string _execdBaseUrl;
@@ -143,7 +143,8 @@ public sealed class Sandbox : IAsyncDisposable
         IIsolatedSessions isolated,
         IEgress egress,
         ICredentialVault? credentialVault,
-        string? origin = null)
+        string? origin = null,
+        IDiagnostics? diagnostics = null)
     {
         Id = id;
         ConnectionConfig = connectionConfig;
@@ -154,6 +155,7 @@ public sealed class Sandbox : IAsyncDisposable
         _httpClientProvider = httpClientProvider;
         _logger = _loggerFactory.CreateLogger("OpenSandbox.Sandbox");
         _sandboxes = sandboxes;
+        _diagnostics = diagnostics;
         Commands = commands;
         Files = files;
         Health = health;
@@ -169,8 +171,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Creates a new sandbox.
     /// </summary>
-    /// <param name="options">The creation options.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The created sandbox.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when request options are invalid.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
@@ -181,33 +181,60 @@ public sealed class Sandbox : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
-        if (string.IsNullOrWhiteSpace(options.Image) == string.IsNullOrWhiteSpace(options.SnapshotId))
+        var hasImage = !string.IsNullOrWhiteSpace(options.Image);
+        var hasSnapshotId = !string.IsNullOrWhiteSpace(options.SnapshotId);
+        var hasPoolRef = options.Extensions != null
+            && options.Extensions.TryGetValue("poolRef", out var poolRef)
+            && !string.IsNullOrWhiteSpace(poolRef);
+        string? snapshotId = options.SnapshotId;
+        if (hasPoolRef)
         {
-            throw new InvalidArgumentException("Exactly one of Image or SnapshotId must be specified.");
+            if (hasSnapshotId)
+            {
+                throw new InvalidArgumentException("SnapshotId cannot be used together with extensions.poolRef.");
+            }
+
+            snapshotId = null;
         }
-        if (!string.IsNullOrWhiteSpace(options.SnapshotId) && options.Entrypoint is not null)
+        else if (hasImage == hasSnapshotId)
+        {
+            throw new InvalidArgumentException(
+                "Specify exactly one of Image or SnapshotId, or use extensions.poolRef for a pool allocation.");
+        }
+        if (options.InheritSnapshotResources && string.IsNullOrWhiteSpace(snapshotId))
+        {
+            throw new InvalidArgumentException("InheritSnapshotResources requires a snapshot ID.");
+        }
+        if (!string.IsNullOrWhiteSpace(snapshotId) && options.Entrypoint is not null)
         {
             throw new InvalidArgumentException("Entrypoint must be omitted when SnapshotId is provided.");
         }
         options.Lifecycle?.IdlePolicy?.Validate();
+        options.Lifecycle?.RenewalPolicy?.Validate();
         ValidateHostPaths(options.Volumes);
-        var startupSource = options.Image ?? options.SnapshotId;
+        var hasWorkloadSource = hasImage || !string.IsNullOrWhiteSpace(snapshotId);
+        var startupSource = hasImage ? options.Image : snapshotId;
+
+        if (options.NetworkPolicy?.Egress is { Count: > 0 })
+        {
+            NetworkPolicyCodec.ValidateRules(options.NetworkPolicy.Egress, nameof(options.NetworkPolicy.Egress));
+        }
 
         var request = new CreateSandboxRequest
         {
-            Image = string.IsNullOrWhiteSpace(options.Image)
-                ? null
-                : new ImageSpec
+            Image = hasImage
+                ? new ImageSpec
                 {
                     Uri = options.Image!,
                     Auth = options.ImageAuth
-                },
-            SnapshotId = options.SnapshotId,
-            Entrypoint = string.IsNullOrWhiteSpace(options.SnapshotId)
-                ? options.Entrypoint ?? Constants.DefaultEntrypoint
+                }
                 : null,
+            SnapshotId = snapshotId,
+            Entrypoint = hasImage
+                ? options.Entrypoint ?? Constants.DefaultEntrypoint
+                : options.Entrypoint,
             Timeout = options.ManualCleanup ? null : options.TimeoutSeconds ?? Constants.DefaultTimeoutSeconds,
-            ResourceLimits = options.Resource ?? Constants.DefaultResourceLimits,
+            ResourceLimits = options.Resource ?? (hasWorkloadSource && !options.InheritSnapshotResources ? Constants.DefaultResourceLimits : null),
             ResourceRequests = options.ResourceRequests,
             Env = options.Env,
             SecureAccess = options.SecureAccess,
@@ -245,15 +272,18 @@ public sealed class Sandbox : IAsyncDisposable
     /// </summary>
     /// <remarks>
     /// Template mode fixes the workload shape on the server: the entrypoint,
-    /// env, resources, volumes, platform and lifecycle hooks of the sandbox
+    /// resources, volumes, platform and lifecycle hooks of the sandbox
     /// come from the template's golden image and cannot be overridden here.
-    /// Only metadata, network policy, extensions and the OSEP-0024 idle policy
+    /// Metadata, network policy, extensions, env and the OSEP-0024 idle policy
     /// (control-plane state, not workload shape) may accompany the template
-    /// id, and the timeout is required. The created sandbox routes egress
-    /// policy operations through the lifecycle control plane.
+    /// id, and the timeout is required. Without env or
+    /// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c>, template creates
+    /// remain compatible with legacy pools. Passing env requires
+    /// <c>extensions["bootstrap.execd.runtime-init"] = "enable"</c> on a
+    /// runtime-init-capable pool; env applies only to new standard commands and
+    /// bash/PTY sessions and does not restart the entrypoint. The created sandbox
+    /// routes egress policy operations through the lifecycle control plane.
     /// </remarks>
-    /// <param name="options">The template creation options.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The created sandbox.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when request options are invalid.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
@@ -270,10 +300,17 @@ public sealed class Sandbox : IAsyncDisposable
         options.IdlePolicy?.Validate();
 
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
+        if (options.NetworkPolicy?.Egress is { Count: > 0 })
+        {
+            NetworkPolicyCodec.ValidateRules(options.NetworkPolicy.Egress, nameof(options.NetworkPolicy.Egress));
+        }
+
         var request = new CreateSandboxRequest
         {
             TemplateId = options.TemplateId,
             Timeout = options.TimeoutSeconds,
+            Env = options.Env,
+            SecureAccess = options.SecureAccess,
             Metadata = options.Metadata,
             NetworkPolicy = options.NetworkPolicy != null
                 ? new NetworkPolicy
@@ -328,6 +365,7 @@ public sealed class Sandbox : IAsyncDisposable
         var httpClientProvider = new HttpClientProvider(connectionConfig, loggerFactory);
 
         ISandboxes sandboxes;
+        IDiagnostics? diagnosticService;
         logger.LogInformation(
             "Creating sandbox (startupSource={StartupSource}, useServerProxy={UseServerProxy})",
             startupSource,
@@ -342,6 +380,7 @@ public sealed class Sandbox : IAsyncDisposable
                 LoggerFactory = loggerFactory
             });
             sandboxes = lifecycleStack.Sandboxes;
+            diagnosticService = lifecycleStack.Diagnostics;
         }
         catch
         {
@@ -378,7 +417,7 @@ public sealed class Sandbox : IAsyncDisposable
                 connectionConfig.UseServerProxy,
                 token), interval).ConfigureAwait(false);
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
-            var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
+            var execdHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, endpoint.Headers);
 
             var execdStack = factory.CreateExecdStack(new CreateExecdStackOptions
             {
@@ -403,14 +442,16 @@ public sealed class Sandbox : IAsyncDisposable
                 logger.LogInformation(
                     "Sandbox {SandboxId} is template-backed; routing egress policy through the lifecycle control plane",
                     sandboxId);
-                egress = factory.CreateNetworkPolicyStack(new CreateNetworkPolicyStackOptions
+                var policyStack = factory.CreateNetworkPolicyStack(new CreateNetworkPolicyStackOptions
                 {
                     ConnectionConfig = connectionConfig,
                     LifecycleBaseUrl = lifecycleBaseUrl,
                     SandboxId = sandboxId,
                     HttpClientProvider = httpClientProvider,
                     LoggerFactory = loggerFactory
-                }).Egress;
+                });
+                egress = policyStack.Egress;
+                credentialVault = policyStack.CredentialVault;
             }
             else
             {
@@ -420,7 +461,7 @@ public sealed class Sandbox : IAsyncDisposable
                     connectionConfig.UseServerProxy,
                     token), interval).ConfigureAwait(false);
                 var egressBaseUrl = $"{protocol}://{egressEndpoint.EndpointAddress}";
-                var egressHeaders = MergeHeaders(connectionConfig.Headers, egressEndpoint.Headers);
+                var egressHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, egressEndpoint.Headers);
 
                 var egressStack = factory.CreateEgressStack(new CreateEgressStackOptions
                 {
@@ -450,7 +491,8 @@ public sealed class Sandbox : IAsyncDisposable
                 execdStack.Isolation,
                 egress,
                 credentialVault,
-                effectiveOrigin);
+                effectiveOrigin,
+                diagnosticService);
 
             if (!skipHealthCheck)
             {
@@ -504,8 +546,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Connects to an existing sandbox.
     /// </summary>
-    /// <param name="options">The connection options.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The connected sandbox.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when request options are invalid.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
@@ -515,6 +555,10 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxConnectOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null || string.IsNullOrWhiteSpace(options.SandboxId))
+        {
+            throw new InvalidArgumentException("SandboxId must be specified.");
+        }
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -524,6 +568,7 @@ public sealed class Sandbox : IAsyncDisposable
         logger.LogInformation("Connecting to sandbox: {SandboxId}", options.SandboxId);
 
         ISandboxes sandboxes;
+        IDiagnostics? diagnostics;
         try
         {
             var lifecycleStack = adapterFactory.CreateLifecycleStack(new CreateLifecycleStackOptions
@@ -534,6 +579,7 @@ public sealed class Sandbox : IAsyncDisposable
                 LoggerFactory = loggerFactory
             });
             sandboxes = lifecycleStack.Sandboxes;
+            diagnostics = lifecycleStack.Diagnostics;
         }
         catch (Exception ex)
         {
@@ -553,7 +599,7 @@ public sealed class Sandbox : IAsyncDisposable
                 token), interval).ConfigureAwait(false);
             var protocol = connectionConfig.Protocol == ConnectionProtocol.Https ? "https" : "http";
             var execdBaseUrl = $"{protocol}://{endpoint.EndpointAddress}";
-            var execdHeaders = MergeHeaders(connectionConfig.Headers, endpoint.Headers);
+            var execdHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, endpoint.Headers);
 
             var execdStack = adapterFactory.CreateExecdStack(new CreateExecdStackOptions
             {
@@ -575,15 +621,16 @@ public sealed class Sandbox : IAsyncDisposable
                 logger.LogInformation(
                     "Sandbox {SandboxId} is template-backed; routing egress policy through the lifecycle control plane",
                     options.SandboxId);
-                egress = adapterFactory.CreateNetworkPolicyStack(new CreateNetworkPolicyStackOptions
+                var policyStack = adapterFactory.CreateNetworkPolicyStack(new CreateNetworkPolicyStackOptions
                 {
                     ConnectionConfig = connectionConfig,
                     LifecycleBaseUrl = lifecycleBaseUrl,
                     SandboxId = options.SandboxId,
                     HttpClientProvider = httpClientProvider,
                     LoggerFactory = loggerFactory
-                }).Egress;
-                credentialVault = null;
+                });
+                egress = policyStack.Egress;
+                credentialVault = policyStack.CredentialVault;
             }
             else
             {
@@ -593,7 +640,7 @@ public sealed class Sandbox : IAsyncDisposable
                     connectionConfig.UseServerProxy,
                     token), interval).ConfigureAwait(false);
                 var egressBaseUrl = $"{protocol}://{egressEndpoint.EndpointAddress}";
-                var egressHeaders = MergeHeaders(connectionConfig.Headers, egressEndpoint.Headers);
+                var egressHeaders = DefaultAdapterFactory.BuildDataPlaneHeaders(connectionConfig, egressEndpoint.Headers);
 
                 var egressStack = adapterFactory.CreateEgressStack(new CreateEgressStackOptions
                 {
@@ -623,7 +670,8 @@ public sealed class Sandbox : IAsyncDisposable
                 execdStack.Isolation,
                 egress,
                 credentialVault,
-                origin);
+                origin,
+                diagnostics);
 
             if (!options.SkipHealthCheck)
             {
@@ -640,11 +688,17 @@ public sealed class Sandbox : IAsyncDisposable
         }
     }
 
+    private static void ValidateResumeReadinessTimeout(int? readyTimeoutSeconds)
+    {
+        if (readyTimeoutSeconds is <= 0)
+        {
+            throw new InvalidArgumentException($"ReadyTimeoutSeconds must be positive when resuming a sandbox, got: {readyTimeoutSeconds}.");
+        }
+    }
+
     /// <summary>
     /// Resumes a paused sandbox by ID.
     /// </summary>
-    /// <param name="options">The connection options.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The resumed sandbox.</returns>
     /// <exception cref="InvalidArgumentException">Thrown when request options are invalid.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
@@ -654,6 +708,12 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxConnectOptions options,
         CancellationToken cancellationToken = default)
     {
+        if (options == null || string.IsNullOrWhiteSpace(options.SandboxId))
+        {
+            throw new InvalidArgumentException("SandboxId must be specified.");
+        }
+        ValidateResumeReadinessTimeout(options.ReadyTimeoutSeconds);
+
         var connectionConfig = options.ConnectionConfig ?? new ConnectionConfig();
         var loggerFactory = options.Diagnostics?.LoggerFactory ?? NullLoggerFactory.Instance;
         var logger = loggerFactory.CreateLogger("OpenSandbox.Sandbox");
@@ -672,7 +732,7 @@ public sealed class Sandbox : IAsyncDisposable
                 LoggerFactory = loggerFactory
             });
 
-            await lifecycleStack.Sandboxes.ResumeSandboxAsync(options.SandboxId, cancellationToken).ConfigureAwait(false);
+            await lifecycleStack.Sandboxes.ResumeWithLifetimeAsync(options.SandboxId, options.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
             return await ConnectAsync(options, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -684,13 +744,24 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Gets information about this sandbox.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The sandbox information.</returns>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     public Task<SandboxInfo> GetInfoAsync(CancellationToken cancellationToken = default)
     {
         return _sandboxes.GetSandboxAsync(Id, cancellationToken);
     }
+
+    /// <summary>Gets this sandbox's backend routing context.</summary>
+    public Task<DiagnosticContext> GetDiagnosticContextAsync(CancellationToken cancellationToken = default) =>
+        Diagnostics.GetContextAsync(Id, cancellationToken);
+
+    /// <summary>Gets this sandbox's scoped diagnostic log descriptor.</summary>
+    public Task<DiagnosticContent> GetDiagnosticLogsAsync(string scope, CancellationToken cancellationToken = default) =>
+        Diagnostics.GetLogsAsync(Id, scope, cancellationToken);
+
+    /// <summary>Gets this sandbox's scoped diagnostic event descriptor.</summary>
+    public Task<DiagnosticContent> GetDiagnosticEventsAsync(string scope, CancellationToken cancellationToken = default) =>
+        Diagnostics.GetEventsAsync(Id, scope, cancellationToken);
 
     /// <summary>
     /// Patches metadata for this sandbox.
@@ -709,7 +780,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Checks if the sandbox is healthy.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>True if healthy, false otherwise.</returns>
     public async Task<bool> IsHealthyAsync(CancellationToken cancellationToken = default)
     {
@@ -727,7 +797,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Gets the current resource metrics.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The sandbox metrics.</returns>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     public Task<SandboxMetrics> GetMetricsAsync(CancellationToken cancellationToken = default)
@@ -738,7 +807,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Pauses the sandbox.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     public Task PauseAsync(CancellationToken cancellationToken = default)
     {
@@ -752,6 +820,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <param name="options">Optional resume options.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A new sandbox instance with refreshed connections.</returns>
+    /// <exception cref="InvalidArgumentException">Thrown when the readiness timeout is not positive.</exception>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="SandboxException">Thrown when sandbox resume fails.</exception>
@@ -759,7 +828,8 @@ public sealed class Sandbox : IAsyncDisposable
         SandboxResumeOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await _sandboxes.ResumeSandboxAsync(Id, cancellationToken).ConfigureAwait(false);
+        ValidateResumeReadinessTimeout(options?.ReadyTimeoutSeconds);
+        await _sandboxes.ResumeWithLifetimeAsync(Id, options?.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
 
         return await ConnectAsync(new SandboxConnectOptions
         {
@@ -780,7 +850,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// Requests irreversible sandbox termination.
     /// Completes when deletion is accepted; runtime cleanup may continue afterward.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     public Task KillAsync(CancellationToken cancellationToken = default)
     {
@@ -811,6 +880,8 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Creates a persistent snapshot from this sandbox.
     /// </summary>
+    /// <param name="name">Optional snapshot name.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
     public Task<SnapshotInfo> CreateSnapshotAsync(
         string? name = null,
         CancellationToken cancellationToken = default)
@@ -822,9 +893,35 @@ public sealed class Sandbox : IAsyncDisposable
     }
 
     /// <summary>
+    /// Creates a snapshot with an explicit mode.
+    /// </summary>
+    /// <param name="name">Optional snapshot name.</param>
+    /// <param name="mode">
+    /// What the snapshot persists: see <see cref="SnapshotModes"/>. Null lets the server apply its
+    /// default ("full"). <see cref="SnapshotModes.RootfsOnly"/> requires the fast-sandbox backend;
+    /// restoring it cold-boots a fresh sandbox.
+    /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <remarks>
+    /// Deliberately a distinct method (not an overload of <see cref="CreateSnapshotAsync"/>):
+    /// a mode parameter inserted next to the published <c>string?</c>/<c>CancellationToken</c>
+    /// signatures makes positional calls such as <c>CreateSnapshotAsync(null)</c> or
+    /// <c>CreateSnapshotAsync(name, default)</c> ambiguous on recompilation.
+    /// </remarks>
+    public Task<SnapshotInfo> CreateSnapshotWithModeAsync(
+        string? name,
+        string? mode,
+        CancellationToken cancellationToken = default)
+    {
+        return _sandboxes.CreateSnapshotAsync(
+            Id,
+            new CreateSnapshotRequest { Name = name, Mode = mode },
+            cancellationToken);
+    }
+
+    /// <summary>
     /// Gets current egress policy for this sandbox.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The current egress policy.</returns>
     public async Task<NetworkPolicy> GetEgressPolicyAsync(CancellationToken cancellationToken = default)
     {
@@ -832,11 +929,7 @@ public sealed class Sandbox : IAsyncDisposable
     }
 
     /// <summary>
-    /// Patches egress rules for this sandbox using sidecar merge semantics.
-    ///
-    /// Incoming rules take priority over existing rules with the same target.
-    /// Existing rules for other targets remain unchanged. Within one patch payload,
-    /// the first rule for a target wins. The current defaultAction is preserved.
+    /// Replaces matching (case-insensitive target, sorted ports) scopes; first patch rule wins, defaultAction stays.
     /// </summary>
     /// <param name="rules">Patch egress rules payload.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
@@ -848,15 +941,8 @@ public sealed class Sandbox : IAsyncDisposable
     }
 
     /// <summary>
-    /// Deletes egress rules for this sandbox by target.
-    ///
-    /// Each entry is a FQDN or wildcard domain. Matching rules are removed
-    /// from the currently enforced policy. Targets not present in the policy
-    /// are silently ignored (idempotent). The current defaultAction is
-    /// preserved.
+    /// Deletes rules by target (domain, wildcard, IP, CIDR, or empty for port-only rules); misses and defaultAction are unchanged.
     /// </summary>
-    /// <param name="targets">Target FQDNs or wildcard domains to remove.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     public async Task DeleteEgressRulesAsync(
         IReadOnlyList<string> targets,
         CancellationToken cancellationToken = default)
@@ -882,7 +968,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Gets sanitized Credential Vault state.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Sanitized Credential Vault state.</returns>
     public async Task<CredentialVaultState> GetCredentialVaultAsync(CancellationToken cancellationToken = default)
     {
@@ -905,7 +990,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Deletes the sandbox-local Credential Vault.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     public async Task DeleteCredentialVaultAsync(CancellationToken cancellationToken = default)
     {
         await CredentialVault.DeleteAsync(cancellationToken).ConfigureAwait(false);
@@ -914,7 +998,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Lists sanitized credential metadata.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Sanitized credential metadata.</returns>
     public async Task<IReadOnlyList<CredentialMetadata>> ListCredentialVaultCredentialsAsync(
         CancellationToken cancellationToken = default)
@@ -938,7 +1021,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Lists sanitized binding metadata.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Sanitized binding metadata.</returns>
     public async Task<IReadOnlyList<CredentialBindingMetadata>> ListCredentialVaultBindingsAsync(
         CancellationToken cancellationToken = default)
@@ -962,8 +1044,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Gets the endpoint for a port.
     /// </summary>
-    /// <param name="port">The port number.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The endpoint information.</returns>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     public Task<Endpoint> GetEndpointAsync(int port, CancellationToken cancellationToken = default)
@@ -987,8 +1067,6 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Gets the endpoint URL for a port.
     /// </summary>
-    /// <param name="port">The port number.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The endpoint URL.</returns>
     /// <exception cref="SandboxApiException">Thrown when the sandbox API returns an error.</exception>
     public async Task<string> GetEndpointUrlAsync(int port, CancellationToken cancellationToken = default)
@@ -1001,8 +1079,7 @@ public sealed class Sandbox : IAsyncDisposable
     /// <summary>
     /// Waits until the sandbox is ready.
     /// </summary>
-    /// <param name="options">The wait options.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <exception cref="SandboxApiException">Thrown when the built-in health probe receives an HTTP 401 or 403 response.</exception>
     /// <exception cref="SandboxReadyTimeoutException">Thrown when readiness checks exceed timeout.</exception>
     /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is canceled.</exception>
     public async Task WaitUntilReadyAsync(
@@ -1028,6 +1105,11 @@ public sealed class Sandbox : IAsyncDisposable
             }
             catch (Exception error)
             {
+                // Custom checks retry until the deadline because application auth may still be starting up.
+                if (healthCheck == null && ReadinessBudget.IsReadinessAuthError(error))
+                {
+                    throw;
+                }
                 budget.Remaining();
                 budget.Record(error);
             }

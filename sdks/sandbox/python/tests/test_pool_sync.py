@@ -32,7 +32,11 @@ from opensandbox.exceptions import (
     PoolEmptyException,
     PoolNotRunningException,
 )
-from opensandbox.models.sandboxes import PlatformSpec
+from opensandbox.models.sandboxes import (
+    CredentialProxyConfig,
+    NetworkPolicy,
+    PlatformSpec,
+)
 from opensandbox.pool import (
     AcquirePolicy,
     InMemoryPoolStateStore,
@@ -205,6 +209,54 @@ def test_release_all_idle_parallel_rejects_nonpositive_workers() -> None:
         pool.release_all_idle_parallel(0)
 
 
+@pytest.mark.parametrize("policy", list(AcquirePolicy))
+@pytest.mark.parametrize("failure", ["remove_idle", "get_destroy_state"])
+def test_acquire_store_outage_after_stale_connect(
+    policy: AcquirePolicy, failure: str
+) -> None:
+    from opensandbox.exceptions import PoolStateStoreUnavailableException
+    from opensandbox.pool_types import PoolDestroyState
+
+    class OutageStore(InMemoryPoolStateStore):
+        offline = False
+
+        def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
+            self.offline = True
+            if failure == "remove_idle":
+                raise PoolStateStoreUnavailableException(failure, OSError())
+            super().remove_idle(pool_name, sandbox_id)
+
+        def get_destroy_state(self, pool_name: str) -> PoolDestroyState:
+            if self.offline:
+                raise PoolStateStoreUnavailableException("get_destroy_state", OSError())
+            return super().get_destroy_state(pool_name)
+
+    FakeSandbox.reset()
+    store = OutageStore()
+    store.set_idle_entry_ttl("pool", timedelta(seconds=30))
+    store.put_idle("pool", "near")
+    store.set_idle_entry_ttl("pool", timedelta(hours=1))
+    store.put_idle("pool", "stale-1")
+    manager = FakeManager()
+    pool = _create_pool(max_idle=0, store=store, manager=manager)
+    pool.start()
+    try:
+        if policy in (
+            AcquirePolicy.DIRECT_CREATE,
+            AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+        ):
+            sandbox = pool.acquire(policy=policy)
+            assert sandbox.id == "created-1"
+        else:
+            with pytest.raises(PoolStateStoreUnavailableException):
+                pool.acquire(policy=policy)
+            assert FakeSandbox.created_count == 0
+
+        _eventually(lambda: sorted(manager.killed) == ["near", "stale-1"])
+    finally:
+        pool.shutdown(False)
+
+
 def test_acquire_fail_fast_stale_idle_raises_and_kills_candidate() -> None:
     store = InMemoryPoolStateStore()
     store.put_idle("pool", "stale-1")
@@ -359,6 +411,98 @@ def test_acquire_direct_create_forwards_pool_creation_platform() -> None:
         pool.acquire()
 
         assert captured_kwargs["platform"] == PlatformSpec(os="linux", arch="arm64")
+    finally:
+        pool.shutdown(False)
+
+
+@pytest.mark.parametrize("warmup", [False, True], ids=["direct", "warmup"])
+@pytest.mark.parametrize(
+    "credential_proxy",
+    [None, CredentialProxyConfig(enabled=False), CredentialProxyConfig(enabled=True)],
+    ids=["omitted", "disabled", "enabled"],
+)
+def test_pool_creation_forwards_credential_proxy(
+    warmup: bool, credential_proxy: CredentialProxyConfig | None
+) -> None:
+    captured_kwargs: dict[str, Any] = {}
+
+    class CapturingSandbox(FakeSandbox):
+        @classmethod
+        def create(cls, *args: Any, **kwargs: Any) -> CapturingSandbox:
+            captured_kwargs.update(kwargs)
+            return cls("created-with-credential-proxy")
+
+    network_policy = NetworkPolicy(defaultAction="deny")
+    spec_kwargs = {"credential_proxy": credential_proxy} if credential_proxy else {}
+    pool = SandboxPoolSync(
+        pool_name="pool",
+        max_idle=1 if warmup else 0,
+        state_store=InMemoryPoolStateStore(),
+        connection_config=ConnectionConfigSync(),
+        creation_spec=PoolCreationSpec(
+            image="ubuntu:22.04", network_policy=network_policy, **spec_kwargs
+        ),
+        sandbox_manager_factory=lambda config: FakeManager(),  # type: ignore[arg-type,return-value]
+        sandbox_factory=CapturingSandbox,  # type: ignore[arg-type]
+    )
+    pool.start()
+    try:
+        if warmup:
+            _eventually(lambda: pool.snapshot().idle_count == 1)
+        else:
+            pool.acquire()
+
+        if credential_proxy is None:
+            assert "credential_proxy" not in captured_kwargs
+        else:
+            assert captured_kwargs["credential_proxy"] is credential_proxy
+        assert captured_kwargs["network_policy"] is network_policy
+    finally:
+        pool.shutdown(False)
+
+
+@pytest.mark.parametrize("warmup", [False, True], ids=["direct", "warmup"])
+def test_pool_creation_supports_legacy_factory(warmup: bool) -> None:
+    class LegacySandbox(FakeSandbox):
+        @classmethod
+        def create(
+            cls,
+            image: Any,
+            *,
+            timeout: Any,
+            ready_timeout: Any,
+            env: Any,
+            metadata: Any,
+            resource: Any,
+            network_policy: Any,
+            platform: Any,
+            extensions: Any,
+            secure_access: Any,
+            entrypoint: Any,
+            volumes: Any,
+            connection_config: Any,
+            health_check: Any,
+            health_check_polling_interval: Any,
+            skip_health_check: Any,
+        ) -> LegacySandbox:
+            return cls("legacy-factory-sandbox")
+
+    pool = SandboxPoolSync(
+        pool_name="pool",
+        max_idle=1 if warmup else 0,
+        state_store=InMemoryPoolStateStore(),
+        connection_config=ConnectionConfigSync(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        sandbox_manager_factory=lambda config: FakeManager(),  # type: ignore[arg-type,return-value]
+        sandbox_factory=LegacySandbox,  # type: ignore[arg-type]
+    )
+    pool.start()
+    try:
+        if warmup:
+            _eventually(lambda: pool.snapshot().idle_count == 1)
+        else:
+            sandbox = pool.acquire()
+            assert sandbox.id == "legacy-factory-sandbox"
     finally:
         pool.shutdown(False)
 

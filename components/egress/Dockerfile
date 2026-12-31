@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-FROM golang:1.25.9-bookworm AS builder
+FROM golang:1.26.11-bookworm AS builder
 
 WORKDIR /workspace
 
@@ -78,6 +78,13 @@ RUN cd /workspace/components/internal && \
               -X 'github.com/alibaba/opensandbox/internal/version.GitCommit=${GIT_COMMIT}'" \
     -o /out/opensandbox-supervisor ./cmd/supervisor
 
+# egress-trace: read-only admission viewer (policy API + nft sets/leases +
+# /proc sockets) for demos and troubleshooting; stdlib-only, same module.
+# Run inside the container via docker exec.
+RUN go build ${GOFLAGS} -trimpath -buildvcs=false \
+    -ldflags "-s -w -buildid= -B none" \
+    -o /out/egress-trace ./tools/egress-trace
+
 FROM debian:bookworm-slim
 
 # Optional Debian mirror host for restricted build networks (e.g.
@@ -102,33 +109,27 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
         iproute2 \
         nftables \
         ca-certificates \
-        sudo \
         curl \
-        wget \
-        net-tools \
         dnsutils \
-        netcat-openbsd \
-        iputils-ping \
-        traceroute \
-        telnet \
-        tcpdump \
-        nmap \
-        htop \
         procps \
-        strace \
-        lsof \
         python3 \
-        python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
 # Python mitmproxy (transparent mode): mitmdump runs as user mitmproxy; iptables skips this uid.
 # /var/lib/mitmproxy is mitm's home, used as the confdir (CA + config.yaml live under .mitmproxy/).
+# Optional PyPI index for restricted build networks (e.g.
+# https://mirrors.aliyun.com/pypi/simple/); empty keeps the default index.
+ARG PIP_INDEX_URL=
 COPY components/egress/requirements-mitmproxy.txt /tmp/requirements-mitmproxy.txt
 RUN useradd -r -u 10042 -d /var/lib/mitmproxy -s /usr/sbin/nologin mitmproxy \
     && mkdir -p /var/lib/mitmproxy/.mitmproxy \
     && chown -R mitmproxy:mitmproxy /var/lib/mitmproxy \
-    && pip3 install --no-cache-dir --break-system-packages \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pip \
+    && PIP_INDEX_URL="${PIP_INDEX_URL}" pip3 install --no-cache-dir --break-system-packages \
         -r /tmp/requirements-mitmproxy.txt \
+    && DEBIAN_FRONTEND=noninteractive apt-get purge -y --auto-remove python3-pip \
+    && rm -rf /var/lib/apt/lists/* /tmp/requirements-mitmproxy.txt \
     && (command -v mitmdump && mitmdump --version) \
     && mkdir -p /var/egress/mitmscripts
 
@@ -142,7 +143,9 @@ RUN chown mitmproxy:mitmproxy /var/lib/mitmproxy/.mitmproxy/config.yaml \
 
 # All egress runtime artifacts live under one directory to keep paths grouped.
 COPY --from=builder /out/egress /opt/opensandbox-egress/egress
+COPY components/egress/third_party /opt/opensandbox-egress/licenses
 COPY --from=builder /out/opensandbox-supervisor /opt/opensandbox-egress/supervisor
+COPY --from=builder /out/egress-trace /opt/opensandbox-egress/egress-trace
 # Pre-start hook: reap any mitmdump left over from a previous crashed
 # egress, and remove stale DNS-redirect iptables rules + opensandbox_dns_redirect
 # nft tables left pointing at a dead proxy. The `inet opensandbox` policy table
@@ -152,7 +155,9 @@ COPY components/egress/scripts/cleanup.sh /opt/opensandbox-egress/cleanup.sh
 RUN chmod 0755 /opt/opensandbox-egress/cleanup.sh \
             /opt/opensandbox-egress/egress \
             /opt/opensandbox-egress/supervisor \
-    && ln -s /opt/opensandbox-egress/egress /egress
+            /opt/opensandbox-egress/egress-trace \
+    && ln -s /opt/opensandbox-egress/egress /egress \
+    && ln -s /opt/opensandbox-egress/egress-trace /usr/local/bin/egress-trace
 
 COPY components/egress/mitmscripts /var/egress/mitmscripts
 # The mitmdump addon is loaded by the mitmproxy user (uid 10042): normalize
@@ -174,5 +179,7 @@ ENTRYPOINT ["/opt/opensandbox-egress/supervisor", \
             "--pre-start=/opt/opensandbox-egress/cleanup.sh", \
             "--name=egress", \
             "--grace-period=20s", \
+            "--no-retry-exit-codes=78", \
+            "--failure-marker=/opt/opensandbox/state/egress.failed", \
             "--", \
             "/opt/opensandbox-egress/egress"]

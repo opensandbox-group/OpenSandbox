@@ -19,48 +19,42 @@ Synchronous adapter for code execution service (including SSE streaming).
 
 import json
 import logging
-import time
 
 import httpx
+from opensandbox._httpx import build_redirect_client_options
+from opensandbox.adapters.converter.command_execution import (
+    infer_foreground_exit_code,
+    require_command_terminal,
+)
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
     ExceptionConverter,
 )
 from opensandbox.adapters.converter.response_handler import (
-    extract_request_id,
+    build_api_exception_from_httpx,
     handle_api_error,
     require_parsed,
 )
+from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
+from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import (
+    constrain_readiness_request,
+    is_readiness_auth_error,
+)
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
-from opensandbox.transport import unwrap_retry_transport
+from opensandbox.transport import sse_timeout, streaming_transport
 
+from code_interpreter.adapters.code_adapter import _normalize_sse_event
 from code_interpreter.models.code_sync import CodeContextSync, SupportedLanguageSync
 from code_interpreter.sync.services.code import CodesSync
 
 logger = logging.getLogger(__name__)
-
-
-def _normalize_sse_event(event_dict: dict) -> dict:
-    if "type" in event_dict and "timestamp" in event_dict:
-        return event_dict
-    if "code" in event_dict and "message" in event_dict:
-        return {
-            "type": "error",
-            "timestamp": int(time.time() * 1000),
-            "error": {
-                "ename": str(event_dict["code"]),
-                "evalue": str(event_dict["message"]),
-                "traceback": [],
-            },
-        }
-    return event_dict
 
 
 class CodesAdapterSync(CodesSync):
@@ -80,7 +74,6 @@ class CodesAdapterSync(CodesSync):
     """
 
     RUN_CODE_PATH = "/code"
-    CREATE_CONTEXT_PATH = "/code/context"
 
     def __init__(
         self, execd_endpoint: SandboxEndpoint, connection_config: ConnectionConfigSync
@@ -109,12 +102,21 @@ class CodesAdapterSync(CodesSync):
             main_transport = self.connection_config.new_owned_transport()
         else:
             main_transport = self.connection_config.transport
-        self._client = Client(base_url=base_url, timeout=timeout)
+        self._client = Client(
+            base_url=base_url,
+            timeout=timeout,
+            follow_redirects=self.connection_config.follow_redirects,
+        )
         self._httpx_client = httpx.Client(
             base_url=base_url,
             headers=headers,
             timeout=timeout,
             transport=main_transport,
+            **build_redirect_client_options(
+                self.connection_config,
+                base_url,
+                additional_request_hooks=(constrain_readiness_request,),
+            ),
         )
         self._client.set_httpx_client(self._httpx_client)
 
@@ -123,9 +125,8 @@ class CodesAdapterSync(CodesSync):
             "Accept": "text/event-stream",
             "Cache-Control": "no-cache",
         }
-        # SSE bootstraps bypass the retry wrapper: request bodies are
-        # not replayable and a non-idempotent status opt-in would cause
-        # duplicate execution on a resent SSE POST.
+        # SSE bootstraps keep only the wake-timeout retry: a non-idempotent
+        # status opt-in would cause duplicate execution on a resent SSE POST.
         sse_transport = (
             self.connection_config.new_owned_transport()
             if self._owns_clients
@@ -133,10 +134,9 @@ class CodesAdapterSync(CodesSync):
         )
         self._sse_client = httpx.Client(
             headers=sse_headers,
-            timeout=httpx.Timeout(
-                connect=timeout_seconds, read=None, write=timeout_seconds, pool=None
-            ),
-            transport=unwrap_retry_transport(sse_transport),
+            timeout=sse_timeout(timeout_seconds),
+            transport=streaming_transport(sse_transport),
+            **build_redirect_client_options(self.connection_config, base_url),
         )
 
     def _get_execd_url(self, path: str) -> str:
@@ -264,6 +264,7 @@ class CodesAdapterSync(CodesSync):
         language: str | None = None,
         context: CodeContextSync | None = None,
         handlers: ExecutionHandlersSync | None = None,
+        cancel_on_disconnect: bool = False,
     ) -> Execution:
         """
         Execute code within the specified context using SSE streaming (sync).
@@ -306,39 +307,38 @@ class CodesAdapterSync(CodesSync):
                     "language": context.language,
                     **({"id": context.id} if context.id else {}),
                 },
+                **({"cancel_on_disconnect": True} if cancel_on_disconnect else {}),
             }
 
             url = self._get_execd_url(self.RUN_CODE_PATH)
             execution = Execution(id=None, execution_count=None, result=[], error=None)
+            execution._is_code_execution = True
             dispatcher = ExecutionEventDispatcherSync(execution, handlers)
 
             with self._sse_client.stream("POST", url, json=api_request) as response:
                 if response.status_code != 200:
                     response.read()
-                    error_body = response.text
-                    raise SandboxApiException(
-                        message=f"Failed to run code. Status code: {response.status_code}, Body: {error_body}",
-                        status_code=response.status_code,
-                        request_id=extract_request_id(response.headers),
-                    )
+                    raise build_api_exception_from_httpx(response, "Run code")
 
-                for line in response.iter_lines():
-                    if not line or not line.strip():
+                for event in iter_sse_events(response):
+                    data = event.data
+                    if not data or not data.strip():
                         continue
-                    data = line
-                    if data.startswith("data:"):
-                        data = data[5:].strip()
                     try:
                         event_dict = _normalize_sse_event(json.loads(data))
                         event_node = EventNode(**event_dict)
-                        dispatcher.dispatch(event_node)
                     except json.JSONDecodeError:
-                        logger.debug(f"Failed to parse SSE line: {line}")
+                        logger.debug(f"Failed to parse SSE event: {data}")
                         continue
                     except Exception as e:
-                        logger.error(f"Error processing event: {data}", exc_info=e)
+                        logger.error(f"Failed to decode SSE event: {data}", exc_info=e)
                         continue
+                    dispatcher.dispatch(event_node)
 
+            require_command_terminal(execution)
+            # Same inference as commands.run and the other SDKs' code interpreters:
+            # 0 on completion, otherwise the error's exit code when it has one.
+            execution.exit_code = infer_foreground_exit_code(execution)
             return execution
         except Exception as e:
             logger.error(f"Failed to run code (length: {len(code)})", exc_info=e)
@@ -368,6 +368,9 @@ class CodesAdapterSync(CodesSync):
 
         Uses the shared generated API client so the ping exercises the same
         HTTP client and endpoint that serve code execution requests.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         try:
             from opensandbox.api.execd.api.health import ping as ping_api
@@ -376,5 +379,7 @@ class CodesAdapterSync(CodesSync):
             handle_api_error(response_obj, "Ping code interpreter")
             return True
         except Exception as e:
+            if is_readiness_auth_error(e):
+                raise
             logger.debug(f"Code interpreter ping failed: {e}")
             return False

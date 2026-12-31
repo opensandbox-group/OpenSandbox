@@ -14,13 +14,33 @@
 
 package runtime
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var ErrContextNotFound = errors.New("context not found")
+
+// ErrCommandNotFound indicates that no command is tracked under the given ID.
+var ErrCommandNotFound = errors.New("command not found")
 
 // ErrUidModeUnavailable indicates that the requested isolation uid mode did
 // not pass the startup capability probe in the current environment.
 var ErrUidModeUnavailable = errors.New("requested uid mode is unavailable")
+
+// ErrSessionPrivateNetUnavailable indicates that a share_net=false request
+// could not be served because the requested uid mode cannot create the
+// private network namespace (bwrap --unshare-net, whose loopback setup needs
+// CAP_NET_ADMIN in the execd container). Create rejects such requests before
+// starting bwrap so callers get a named error instead of an opaque workload
+// gate failure.
+var ErrSessionPrivateNetUnavailable = errors.New("requested private network namespace is unavailable")
+
+// ErrInvalidIsolatedSessionOptions indicates that an isolated session create
+// request names mounts the runner cannot honour: overlapping or shadowed bind
+// destinations, sources outside the allowlist, or a workspace path that can
+// never be a directory. Retrying the same request cannot succeed.
+var ErrInvalidIsolatedSessionOptions = errors.New("invalid isolated session options")
 
 // ErrSessionTeardownTimeout indicates that a session workload could not be
 // reaped within the bounded teardown window. The caller must retain ownership
@@ -49,3 +69,22 @@ var ErrIsolatedRunnerClosed = errors.New("isolated session runner is closed")
 // accepts run or filesystem operations. Cleanup may still be retried through
 // Delete while the controller retains ownership of the session resources.
 var ErrSessionNotActive = errors.New("isolated session is not active")
+
+// ErrUnsupportedLanguage indicates that execd cannot run the requested
+// language: it is not one execd knows, or the language runtime is reachable
+// but offers no kernel for it. Retrying cannot succeed.
+var ErrUnsupportedLanguage = errors.New("unsupported language")
+
+// ErrInvalidContextCwd indicates that the working directory of a code context
+// or a bash session cannot be resolved or created, so retrying cannot help.
+var ErrInvalidContextCwd = errors.New("invalid cwd")
+
+// ExitCodeError reports that code run in an isolated session finished with a
+// non-zero exit status.
+type ExitCodeError struct {
+	Code int
+}
+
+func (e *ExitCodeError) Error() string {
+	return fmt.Sprintf("command exited with code %d", e.Code)
+}

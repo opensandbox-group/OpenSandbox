@@ -27,6 +27,9 @@ import type { SandboxFiles } from "./services/filesystem.js";
 import type { CredentialVault, Egress } from "./services/egress.js";
 import { createDefaultAdapterFactory } from "./factory/defaultAdapterFactory.js";
 import type { AdapterFactory } from "./factory/adapterFactory.js";
+import type { Diagnostics } from "./services/diagnostics.js";
+import type { DiagnosticContext, DiagnosticContent } from "./models/diagnostics.js";
+import { requireDiagnostics } from "./adapters/diagnosticsAdapter.js";
 
 import type { Sandboxes } from "./services/sandboxes.js";
 import type { ExecdCommands } from "./services/execdCommands.js";
@@ -52,13 +55,14 @@ import type {
   Volume,
 } from "./models/sandboxes.js";
 import { SandboxOrigin } from "./models/sandboxes.js";
-import { ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
+import { isReadinessAuthError, ReadinessBudget, validatePollingInterval } from "./internal/readiness.js";
 import { validateIdlePolicy } from "./internal/idlePolicy.js";
+import { validateRenewalPolicy } from "./internal/renewalPolicy.js";
 
 const HOST_PATH_PATTERN = /^([/]|[A-Za-z]:[\\/])/;
 
 const TEMPLATE_CREDENTIAL_VAULT_UNAVAILABLE =
-  "Credential Vault is not available for template-backed sandboxes: they have no sandbox-side egress sidecar.";
+  "Credential Vault is not available: the adapter factory's network policy stack does not provide credentialVault for template-backed sandboxes.";
 
 const unavailableIsolation: IsolationService = {
   create(): Promise<IsolationSession> {
@@ -72,8 +76,6 @@ const unavailableIsolation: IsolationService = {
       available: false,
       setpriv_available: false,
       userns_available: false,
-      commit_supported: false,
-      diff_supported: false,
     });
   },
   list(): Promise<IsolatedSessionSummary[]> {
@@ -136,19 +138,20 @@ export interface SandboxCreateOptions {
   adapterFactory?: AdapterFactory;
 
   /**
-   * Container image uri, e.g. `python:3.11`
+   * Container image uri, e.g. `python:3.11`. Optional for snapshot restore or pool-only allocation.
    */
   image?:
     | string
     | { uri: string; auth?: { username: string; password: string } };
   /**
    * Snapshot identifier to restore from.
-   * Mutually exclusive with `image`.
+   * Mutually exclusive with `image` and `extensions.poolRef`.
    */
   snapshotId?: string;
 
   /**
-   * Entrypoint command for the sandbox (defaults to tail -f /dev/null).
+   * Entrypoint command. Image creation defaults to `["tail", "-f", "/dev/null"]`;
+   * omitted for snapshot restore or pool-only allocation so the provider can supply it.
    */
   entrypoint?: string[];
   /**
@@ -194,10 +197,14 @@ export interface SandboxCreateOptions {
 
   /**
    * Resource limits applied to the sandbox container.
+   * Defaults to `{"cpu": "1", "memory": "2Gi"}` for image/snapshot creation;
+   * omitted for pool-only allocation so the provider can supply them.
    *
    * This is forwarded to the Lifecycle API as `resourceLimits`.
    */
   resource?: Record<string, string>;
+  /** Preserve omitted dimensions when restoring a RootfsOnly snapshot. */
+  inheritSnapshotResources?: boolean;
   /**
    * Resource requests (guaranteed minimums) for the sandbox container.
    * When set, enables Kubernetes Burstable QoS (requests < limits).
@@ -294,6 +301,8 @@ export interface SandboxCreateFromTemplateOptions {
    * Sandbox timeout in seconds (server semantics). Required in template mode.
    */
   timeoutSeconds: number;
+  /** Env applies only to new commands/sessions without restarting the entrypoint. */
+  env?: Record<string, string>;
   /**
    * Custom metadata tags (used for filtering/management).
    */
@@ -313,6 +322,10 @@ export interface SandboxCreateFromTemplateOptions {
    * state, not workload shape, so template mode accepts it.
    */
   idlePolicy?: IdlePolicy;
+  /**
+   * Whether to enable secured access for sandbox endpoints.
+   */
+  secureAccess?: boolean;
   /**
    * Optional signal used to cancel creation and readiness requests.
    */
@@ -383,7 +396,9 @@ async function resolveEgressStack(
     }
     return {
       egress: stack.egress,
-      credentialVault: unavailableCredentialVault(TEMPLATE_CREDENTIAL_VAULT_UNAVAILABLE),
+      credentialVault:
+        stack.credentialVault ??
+        unavailableCredentialVault(TEMPLATE_CREDENTIAL_VAULT_UNAVAILABLE),
       origin: SandboxOrigin.TEMPLATE,
     };
   }
@@ -460,6 +475,7 @@ export class Sandbox {
       execdBaseUrl: string;
       egress: Egress;
       ownsTransport: boolean;
+      diagnostics?: Diagnostics;
     }
   >();
 
@@ -482,6 +498,7 @@ export class Sandbox {
     lifecycleBaseUrl: string;
     execdBaseUrl: string;
     sandboxes: Sandboxes;
+    diagnostics?: Diagnostics;
     commands: ExecdCommands;
     files: SandboxFiles;
     health: ExecdHealth;
@@ -505,6 +522,7 @@ export class Sandbox {
       execdBaseUrl: opts.execdBaseUrl,
       egress: opts.egress,
       ownsTransport: opts.ownsTransport,
+      diagnostics: opts.diagnostics,
     });
 
     this.origin = opts.origin ?? SandboxOrigin.UNKNOWN;
@@ -518,14 +536,29 @@ export class Sandbox {
   }
 
   static async create(opts: SandboxCreateOptions): Promise<Sandbox> {
-    if ((opts.image == null) === (opts.snapshotId == null)) {
-      throw new Error("Exactly one of image or snapshotId must be provided");
+    const hasPoolRef = Boolean(opts.extensions?.poolRef?.trim());
+    const hasSnapshotId = Boolean(opts.snapshotId?.trim());
+    const snapshotId = hasPoolRef ? undefined : opts.snapshotId;
+    if (hasPoolRef) {
+      if (hasSnapshotId) {
+        throw new Error("snapshotId cannot be used together with extensions.poolRef");
+      }
+    } else if ((opts.image == null) === (opts.snapshotId == null)) {
+      throw new Error(
+        "Specify exactly one of image or snapshotId, or use extensions.poolRef for a pool allocation"
+      );
+    }
+    if (opts.inheritSnapshotResources && !snapshotId) {
+      throw new Error("inheritSnapshotResources requires a snapshot ID");
     }
     if (!(opts.skipHealthCheck ?? false) && opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
     if (opts.lifecycle?.idlePolicy) {
       validateIdlePolicy(opts.lifecycle.idlePolicy);
+    }
+    if (opts.lifecycle?.renewalPolicy) {
+      validateRenewalPolicy(opts.lifecycle.renewalPolicy);
     }
 
     // Validate volumes before allocating transport resources.
@@ -560,11 +593,12 @@ export class Sandbox {
     const adapterFactory = opts.adapterFactory ?? createDefaultAdapterFactory();
 
     let sandboxes: Sandboxes;
+    let diagnostics: Diagnostics | undefined;
     try {
-      sandboxes = adapterFactory.createLifecycleStack({
+      ({ sandboxes, diagnostics } = adapterFactory.createLifecycleStack({
         connectionConfig,
         lifecycleBaseUrl,
-      }).sandboxes;
+      }));
     } catch (err) {
       if (connectionConfig !== baseConnectionConfig) {
         await connectionConfig.closeTransport();
@@ -583,11 +617,20 @@ export class Sandbox {
       );
     }
 
+    const hasWorkloadSource = opts.image != null || snapshotId != null;
     const req: CreateSandboxRequest = {
-      image: opts.image == null ? undefined : toImageSpec(opts.image),
-      snapshotId: opts.snapshotId,
-      entrypoint: opts.entrypoint ?? DEFAULT_ENTRYPOINT,
-      resourceLimits: opts.resource ?? DEFAULT_RESOURCE_LIMITS,
+      ...(opts.image == null ? {} : { image: toImageSpec(opts.image) }),
+      ...(snapshotId == null ? {} : { snapshotId }),
+      ...(opts.entrypoint !== undefined
+        ? { entrypoint: opts.entrypoint }
+        : opts.image != null
+          ? { entrypoint: DEFAULT_ENTRYPOINT }
+          : {}),
+      ...(opts.resource !== undefined
+        ? { resourceLimits: opts.resource }
+        : hasWorkloadSource && !opts.inheritSnapshotResources
+          ? { resourceLimits: DEFAULT_RESOURCE_LIMITS }
+          : {}),
       resourceRequests: opts.resourceRequests,
       secureAccess: opts.secureAccess ?? false,
       env: opts.env ?? {},
@@ -612,17 +655,27 @@ export class Sandbox {
     const startupSource =
       typeof opts.image === "string"
         ? opts.image
-        : opts.image?.uri ?? opts.snapshotId;
+        : opts.image?.uri ?? snapshotId;
     const createStarted = Date.now();
+    const interval = opts.healthCheckPollingInterval ?? DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
+    const endpointPollingInterval = interval > 0 ? interval : DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
     try {
       const created = await sandboxes.createSandbox(req, opts.signal);
       sandboxId = created.id as SandboxId;
 
-      const endpoint = await sandboxes.getSandboxEndpoint(
-        sandboxId,
-        DEFAULT_EXECD_PORT,
-        connectionConfig.useServerProxy,
+      const budget = new ReadinessBudget(
+        opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
         opts.signal,
+      );
+      const endpoint = await budget.endpoint(
+        (signal) =>
+          sandboxes.getSandboxEndpoint(
+            sandboxId!,
+            DEFAULT_EXECD_PORT,
+            connectionConfig.useServerProxy,
+            signal,
+          ),
+        endpointPollingInterval,
       );
       const execdBaseUrl = `${connectionConfig.protocol}://${endpoint.endpoint}`;
 
@@ -637,8 +690,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         endpoint.origin,
-        undefined,
-        undefined,
+        budget,
+        endpointPollingInterval,
         opts.signal,
       );
 
@@ -659,6 +712,7 @@ export class Sandbox {
         lifecycleBaseUrl,
         execdBaseUrl,
         sandboxes,
+        diagnostics,
         commands,
         files,
         health,
@@ -670,18 +724,10 @@ export class Sandbox {
       });
 
       if (!(opts.skipHealthCheck ?? false)) {
-        await sbx.waitUntilReady({
-          readyTimeoutSeconds:
-            opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
-          pollingIntervalMillis:
-            opts.healthCheckPollingInterval ??
-            DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
-          healthCheck: opts.healthCheck,
-          signal: opts.signal,
-        });
+        await sbx.checkReadiness(budget, interval, opts.healthCheck);
       }
 
-      reportSandboxCreateMetric(connectionConfig, {
+      void reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -690,7 +736,7 @@ export class Sandbox {
 
       return sbx;
     } catch (err) {
-      reportSandboxCreateMetric(connectionConfig, {
+      const metricDone = reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -705,6 +751,7 @@ export class Sandbox {
           } catch {
             // Preserve the caller's abort error if sandbox cleanup fails.
           } finally {
+            await metricDone;
             if (connectionConfig !== baseConnectionConfig) {
               await connectionConfig.closeTransport().catch(() => undefined);
             }
@@ -720,7 +767,9 @@ export class Sandbox {
         }
       }
       if (connectionConfig !== baseConnectionConfig) {
-        await connectionConfig.closeTransport();
+        void metricDone.finally(() => {
+          void connectionConfig.closeTransport().catch(() => undefined);
+        });
       }
       throw err;
     }
@@ -730,15 +779,23 @@ export class Sandbox {
    * Create a new sandbox from a `Succeeded` fsb template.
    *
    * Template mode fixes the workload shape on the server: the entrypoint,
-   * env, resources, volumes, platform and lifecycle hooks of the sandbox
-   * come from the template's golden image and cannot be overridden here.
-   * Only metadata, network policy, extensions and the OSEP-0024 idle policy
-   * (control-plane state, not workload shape) may accompany the template id,
-   * and the timeout is required.
+   * resources, volumes, platform and lifecycle hooks of the sandbox come from
+   * the template's golden image and cannot be overridden here. Without `env` or
+   * `extensions["bootstrap.execd.runtime-init"] = "enable"`, template creates
+   * remain compatible with legacy pools. Passing `env` requires that opt-in
+   * extension on a runtime-init-capable pool. Env overrides apply only to new
+   * standard commands and bash/PTY sessions; they do not restart the restored
+   * entrypoint.
+   * Metadata, network policy, extensions and the OSEP-0024 idle policy
+   * (control-plane state, not workload shape) may also accompany the template
+   * id, and the timeout is required.
    *
-   * The returned sandbox routes egress policy operations through the
-   * lifecycle control plane and has no Credential Vault (template-backed
-   * sandboxes have no sandbox-side egress sidecar).
+   * The returned sandbox routes egress policy operations and the Credential
+   * Vault through the lifecycle control plane: the server relays vault
+   * revisions to the egress-held vault over the FastPath handler relay, so
+   * the ack is synchronous and credential values never appear on any read
+   * (OSEP-0022). A 412 patch failure means another writer won the revision —
+   * re-read and retry with the fresh `expectedRevision`.
    */
   static async createFromTemplate(opts: SandboxCreateFromTemplateOptions): Promise<Sandbox> {
     if (!opts.templateId?.trim()) {
@@ -766,11 +823,12 @@ export class Sandbox {
     const adapterFactory = opts.adapterFactory ?? createDefaultAdapterFactory();
 
     let sandboxes: Sandboxes;
+    let diagnostics: Diagnostics | undefined;
     try {
-      sandboxes = adapterFactory.createLifecycleStack({
+      ({ sandboxes, diagnostics } = adapterFactory.createLifecycleStack({
         connectionConfig,
         lifecycleBaseUrl,
-      }).sandboxes;
+      }));
     } catch (err) {
       if (connectionConfig !== baseConnectionConfig) {
         await connectionConfig.closeTransport();
@@ -781,6 +839,7 @@ export class Sandbox {
     const req: CreateSandboxFromTemplateRequest = {
       templateId: opts.templateId,
       timeout: Math.floor(opts.timeoutSeconds),
+      ...(opts.env === undefined ? {} : { env: opts.env }),
       metadata: opts.metadata ?? {},
       networkPolicy: opts.networkPolicy
         ? {
@@ -790,20 +849,31 @@ export class Sandbox {
         : undefined,
       extensions: opts.extensions ?? {},
       ...(opts.idlePolicy == null ? {} : { idlePolicy: opts.idlePolicy }),
+      ...(opts.secureAccess === undefined ? {} : { secureAccess: opts.secureAccess }),
     };
 
     let sandboxId: SandboxId | undefined;
     const startupSource = `template:${opts.templateId}`;
     const createStarted = Date.now();
+    const interval = opts.healthCheckPollingInterval ?? DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
+    const endpointPollingInterval = interval > 0 ? interval : DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS;
     try {
       const created = await sandboxes.createSandboxFromTemplate(req, opts.signal);
       sandboxId = created.id as SandboxId;
 
-      const endpoint = await sandboxes.getSandboxEndpoint(
-        sandboxId,
-        DEFAULT_EXECD_PORT,
-        connectionConfig.useServerProxy,
+      const budget = new ReadinessBudget(
+        opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
         opts.signal,
+      );
+      const endpoint = await budget.endpoint(
+        (signal) =>
+          sandboxes.getSandboxEndpoint(
+            sandboxId!,
+            DEFAULT_EXECD_PORT,
+            connectionConfig.useServerProxy,
+            signal,
+          ),
+        endpointPollingInterval,
       );
       const execdBaseUrl = `${connectionConfig.protocol}://${endpoint.endpoint}`;
 
@@ -816,8 +886,8 @@ export class Sandbox {
         lifecycleBaseUrl,
         sandboxId,
         SandboxOrigin.TEMPLATE,
-        undefined,
-        undefined,
+        budget,
+        endpointPollingInterval,
         opts.signal,
       );
 
@@ -838,6 +908,7 @@ export class Sandbox {
         lifecycleBaseUrl,
         execdBaseUrl,
         sandboxes,
+        diagnostics,
         commands,
         files,
         health,
@@ -849,18 +920,10 @@ export class Sandbox {
       });
 
       if (!(opts.skipHealthCheck ?? false)) {
-        await sbx.waitUntilReady({
-          readyTimeoutSeconds:
-            opts.readyTimeoutSeconds ?? DEFAULT_READY_TIMEOUT_SECONDS,
-          pollingIntervalMillis:
-            opts.healthCheckPollingInterval ??
-            DEFAULT_HEALTH_CHECK_POLLING_INTERVAL_MILLIS,
-          healthCheck: opts.healthCheck,
-          signal: opts.signal,
-        });
+        await sbx.checkReadiness(budget, interval, opts.healthCheck);
       }
 
-      reportSandboxCreateMetric(connectionConfig, {
+      void reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -869,7 +932,7 @@ export class Sandbox {
 
       return sbx;
     } catch (err) {
-      reportSandboxCreateMetric(connectionConfig, {
+      const metricDone = reportSandboxCreateMetric(connectionConfig, {
         sandboxId,
         image: startupSource,
         createDurationMs: Date.now() - createStarted,
@@ -884,6 +947,7 @@ export class Sandbox {
           } catch {
             // Preserve the caller's abort error if sandbox cleanup fails.
           } finally {
+            await metricDone;
             if (connectionConfig !== baseConnectionConfig) {
               await connectionConfig.closeTransport().catch(() => undefined);
             }
@@ -899,7 +963,9 @@ export class Sandbox {
         }
       }
       if (connectionConfig !== baseConnectionConfig) {
-        await connectionConfig.closeTransport();
+        void metricDone.finally(() => {
+          void connectionConfig.closeTransport().catch(() => undefined);
+        });
       }
       throw err;
     }
@@ -922,11 +988,12 @@ export class Sandbox {
     const lifecycleBaseUrl = connectionConfig.getBaseUrl();
 
     let sandboxes: Sandboxes;
+    let diagnostics: Diagnostics | undefined;
     try {
-      sandboxes = adapterFactory.createLifecycleStack({
+      ({ sandboxes, diagnostics } = adapterFactory.createLifecycleStack({
         connectionConfig,
         lifecycleBaseUrl,
-      }).sandboxes;
+      }));
     } catch (err) {
       if (ownsTransport) {
         await connectionConfig.closeTransport();
@@ -976,6 +1043,7 @@ export class Sandbox {
         lifecycleBaseUrl,
         execdBaseUrl,
         sandboxes,
+        diagnostics,
         commands,
         files,
         health,
@@ -1009,6 +1077,18 @@ export class Sandbox {
     return await this.sandboxes.getSandbox(this.id);
   }
 
+  getDiagnosticContext(): Promise<DiagnosticContext> {
+    return requireDiagnostics(Sandbox._priv.get(this)?.diagnostics).getContext(this.id);
+  }
+
+  getDiagnosticLogs(scope: string): Promise<DiagnosticContent> {
+    return requireDiagnostics(Sandbox._priv.get(this)?.diagnostics).getLogs(this.id, scope);
+  }
+
+  getDiagnosticEvents(scope: string): Promise<DiagnosticContent> {
+    return requireDiagnostics(Sandbox._priv.get(this)?.diagnostics).getEvents(this.id, scope);
+  }
+
   async isHealthy(): Promise<boolean> {
     try {
       return await this.health.ping();
@@ -1022,6 +1102,7 @@ export class Sandbox {
   }
 
   async pause(): Promise<void> {
+    // Clear old routes now; on success the adapter invalidates overlapping lookups.
     this.sandboxes.invalidateEndpointCache?.(this.id);
     await this.sandboxes.pauseSandbox(this.id);
   }
@@ -1034,6 +1115,8 @@ export class Sandbox {
    */
   async resume(
     opts: {
+      /** New Fast Sandbox lifetime, independent of the readiness wait. */
+      timeoutSeconds?: number;
       skipHealthCheck?: boolean;
       readyTimeoutSeconds?: number;
       healthCheckPollingInterval?: number;
@@ -1042,7 +1125,12 @@ export class Sandbox {
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
-    await this.sandboxes.resumeSandbox(this.id);
+    this.sandboxes.invalidateEndpointCache?.(this.id);
+    if (opts.timeoutSeconds === undefined) {
+      await this.sandboxes.resumeSandbox(this.id);
+    } else {
+      await this.sandboxes.resumeSandbox(this.id, undefined, opts.timeoutSeconds);
+    }
     const resumeConfig = this.connectionConfig.withFreshTransport();
     return await Sandbox.connect({
       sandboxId: this.id,
@@ -1060,7 +1148,8 @@ export class Sandbox {
   /**
    * Resume a paused sandbox by id, then connect to its execd endpoint.
    */
-  static async resume(opts: SandboxConnectOptions): Promise<Sandbox> {
+  static async resume(opts: SandboxConnectOptions & { timeoutSeconds?: number }): Promise<Sandbox> {
+    throwIfAborted(opts.signal);
     if (opts.healthCheckPollingInterval !== undefined) {
       validatePollingInterval(opts.healthCheckPollingInterval);
     }
@@ -1068,25 +1157,37 @@ export class Sandbox {
       opts.connectionConfig instanceof ConnectionConfig
         ? opts.connectionConfig
         : new ConnectionConfig(opts.connectionConfig);
+    const connectionConfig = baseConnectionConfig.withTransportIfMissing();
+    const ownsTransport =
+      opts.ownsTransport === true || connectionConfig !== baseConnectionConfig;
     const adapterFactory = opts.adapterFactory ?? createDefaultAdapterFactory();
-    // Resume through a dedicated transport released right after the call.
-    const resumeOnlyConfig = baseConnectionConfig.withFreshTransport();
-    const lifecycleBaseUrl = resumeOnlyConfig.getBaseUrl();
+    const lifecycleBaseUrl = connectionConfig.getBaseUrl();
 
-    let sandboxes: Sandboxes;
     try {
-      sandboxes = adapterFactory.createLifecycleStack({
-        connectionConfig: resumeOnlyConfig,
+      const { sandboxes } = adapterFactory.createLifecycleStack({
+        connectionConfig,
         lifecycleBaseUrl,
-      }).sandboxes;
-      await sandboxes.resumeSandbox(opts.sandboxId);
+      });
+      if (opts.timeoutSeconds !== undefined) {
+        await sandboxes.resumeSandbox(opts.sandboxId, opts.signal, opts.timeoutSeconds);
+      } else if (opts.signal !== undefined) {
+        await sandboxes.resumeSandbox(opts.sandboxId, opts.signal);
+      } else {
+        await sandboxes.resumeSandbox(opts.sandboxId);
+      }
     } catch (err) {
-      await resumeOnlyConfig.closeTransport();
+      if (ownsTransport) {
+        await connectionConfig.closeTransport();
+      }
       throw err;
     }
 
-    await resumeOnlyConfig.closeTransport();
-    return await Sandbox.connect({ ...opts, connectionConfig: baseConnectionConfig, adapterFactory });
+    return await Sandbox.connect({
+      ...opts,
+      connectionConfig,
+      ownsTransport,
+      adapterFactory,
+    });
   }
 
   /**
@@ -1094,6 +1195,7 @@ export class Sandbox {
    * runtime cleanup may continue afterward.
    */
   async kill(): Promise<void> {
+    // Clear old routes now; on success the adapter invalidates overlapping lookups.
     this.sandboxes.invalidateEndpointCache?.(this.id);
     await this.sandboxes.deleteSandbox(this.id);
   }
@@ -1179,6 +1281,8 @@ export class Sandbox {
         if (healthy) return;
         budget.record("Health check returned false continuously.");
       } catch (error) {
+        // Custom checks retry until the deadline because application auth may still be starting up.
+        if (!healthCheck && isReadinessAuthError(error)) throw error;
         budget.remaining();
         budget.record(error);
       }

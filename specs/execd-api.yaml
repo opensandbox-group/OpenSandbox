@@ -35,6 +35,8 @@ security:
 tags:
   - name: Health
     description: Server health check and status monitoring
+  - name: Lifecycle
+    description: Lifecycle hook status
   - name: CodeInterpreting
     description: Code execution and context management
   - name: Command
@@ -63,6 +65,28 @@ paths:
       responses:
         "200":
           description: Server is alive and healthy
+
+  /v1/lifecycle/status:
+    get:
+      summary: Get lifecycle hook status
+      description: |
+        Reports the lifecycle startup state and the results of the `preStart` and
+        `periodic` hooks. The status is kept in memory and covers the current execd
+        process only, so it starts over when the container restarts.
+
+        `/ping` can already succeed while startup is `pending` or `running`. This
+        endpoint is served during that time and while the runtime waits to be
+        initialized.
+      operationId: getLifecycleStatus
+      tags:
+        - Lifecycle
+      responses:
+        "200":
+          description: Current lifecycle status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LifecycleStatus"
 
   /code/contexts:
     get:
@@ -259,6 +283,8 @@ paths:
                 $ref: "#/components/schemas/ServerStreamEvent"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -333,6 +359,14 @@ paths:
         Executes a shell command in an existing bash session and streams the output in real-time via SSE
         (Server-Sent Events). The session must have been created by create_session. Supports
         optional working directory override and timeout (milliseconds).
+        If the session's working directory no longer exists, the run fails without
+        running the command; pass `cwd` to continue in another directory.
+        The run streams a single merged `stdout` event stream (session stderr is merged into it).
+        Stdout event text preserves the original line endings (`\n`, `\r`, or `\r\n`). Concatenate
+        text from the stdout events to recover the run's output; blank lines appear as events
+        containing only the line ending, and the final event may be an unterminated fragment.
+        A line longer than 16 MiB is split across several events, and only the last of them
+        ends with the line ending.
       operationId: runInSession
       tags:
         - Command
@@ -370,6 +404,8 @@ paths:
                 $ref: "#/components/schemas/ServerStreamEvent"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -410,12 +446,31 @@ paths:
         In foreground mode, stdout and stderr event text preserves the original line endings
         (`\n`, `\r`, or `\r\n`). Concatenate text from each stream's events to recover its output;
         the final event may contain an unterminated fragment.
+        A line longer than 16 MiB is split across several events, and only the last of them
+        ends with the line ending.
         Optionally specify `timeout` (milliseconds) to enforce a maximum runtime; the server will
         terminate the process when the timeout is reached. You can also pass `uid`/`gid` to run
         with specific user/group IDs, and `envs` to inject environment variables.
       operationId: runCommand
       tags:
         - Command
+      parameters:
+        - name: X-Request-Id
+          in: header
+          required: false
+          schema:
+            type: string
+            maxLength: 128
+            pattern: "^[A-Za-z0-9._-]+$"
+          description: |
+            Optional end-to-end request id. When present, execd exports it as the
+            `SANDBOX_REQUEST_ID` environment variable for the command and its descendant
+            processes; on POSIX shells (shell-mode commands) it is also included in the
+            launched shell's argv so process-level audit can correlate executions to the
+            calling request, while on Windows it propagates via the environment only.
+            Ids longer than 128 characters or containing characters outside
+            `[A-Za-z0-9._-]` are dropped (no propagation, no error); absent headers leave
+            the command byte-for-byte unchanged.
       requestBody:
         required: true
         content:
@@ -463,6 +518,8 @@ paths:
       description: |
         Interrupts the currently running command execution in the specified context.
         This sends a signal to terminate the execution process and releases associated resources.
+        For a shell session created with `POST /session`, only the running command is
+        stopped; the session stays open. Use `DELETE /session/{sessionId}` to end it.
       operationId: interruptCommand
       tags:
         - Command
@@ -522,10 +579,11 @@ paths:
         Returns stdout and stderr for a background (detached) command by command ID.
         Foreground commands should be consumed via SSE; this endpoint is intended for
         polling logs of background commands. Supports incremental reads similar to a file seek:
-        pass a starting line via query to fetch output after that line and receive the latest
-        tail cursor for the next poll. When no starting line is provided, the full logs are returned.
-        Response body is plain text so it can be rendered directly in browsers; the latest line index
-        is provided via response header `EXECD-COMMANDS-TAIL-CURSOR` for subsequent incremental requests.
+        pass a byte offset via the `cursor` query parameter to fetch output after that position
+        and receive the offset after the returned bytes via the `EXECD-COMMANDS-TAIL-CURSOR`
+        response header for the next poll. When no cursor is provided, the log is returned from the start.
+        At most 16 MiB are returned per request; use the returned cursor to fetch the remainder.
+        Response body is plain text so it can be rendered directly in browsers.
         Completed background command output is retained for at least 24 hours and then
         removed by an hourly cleanup. Running command output is never removed by retention cleanup.
       operationId: getBackgroundCommandLogs
@@ -543,10 +601,12 @@ paths:
           in: query
           required: false
           description: |
-            Optional 0-based line cursor (behaves like a file seek). When provided, only
-            stdout/stderr lines after this line are returned. The response includes the
-            latest line index (`cursor`) so the client can request incremental output
-            on subsequent calls. If omitted, the full log is returned.
+            Optional byte offset into the combined stdout/stderr output (behaves like a
+            file seek). When provided, only bytes after this offset are returned. The
+            response includes the offset after the returned bytes
+            (`EXECD-COMMANDS-TAIL-CURSOR`) so the client can request incremental output
+            on subsequent calls. At most 16 MiB are returned per request. If omitted,
+            the log is returned from the start.
           schema:
             type: integer
             format: int64
@@ -565,7 +625,7 @@ paths:
                 warn: something on stderr
           headers:
             EXECD-COMMANDS-TAIL-CURSOR:
-              description: Highest available 0-based line index after applying the request cursor (use as the next cursor for incremental reads)
+              description: Byte offset immediately after the bytes returned in this response; pass it as the next request's cursor to continue reading from there
               schema:
                 type: integer
                 format: int64
@@ -642,6 +702,8 @@ paths:
       responses:
         "200":
           description: Files deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -651,7 +713,7 @@ paths:
       description: |
         Changes permissions (mode), owner, and group for one or multiple files.
         Accepts a map of file paths to permission settings including octal mode,
-        owner username, and group name.
+        owner and group names, or decimal UID/GID strings on Unix.
       operationId: chmodFiles
       tags:
         - Filesystem
@@ -898,6 +960,9 @@ paths:
           schema:
             type: string
           example: "bytes=0-1023"
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "200":
           description: |
@@ -921,6 +986,10 @@ paths:
               schema:
                 type: integer
               description: File size in bytes (byte-range mode only)
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -969,6 +1038,10 @@ paths:
         directory. Descendants reported via `depth>1` follow their parent in
         the same lexical order, so a depth-2 listing yields stable, predictable
         output for file-browser style clients.
+
+        The listing is not a snapshot: an entry removed while the directory is
+        listed, a subdirectory included, is left out instead of failing the
+        request.
       operationId: listDirectory
       tags:
         - Filesystem
@@ -1063,6 +1136,7 @@ paths:
       description: |
         Recursively deletes one or multiple directories and all their contents.
         Similar to rm -rf. Use with caution as this operation cannot be undone.
+        Only removes directories, not files. Use RemoveFiles for file removal.
       operationId: removeDirs
       tags:
         - Filesystem
@@ -1081,8 +1155,93 @@ paths:
       responses:
         "200":
           description: Directories deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
+
+  /files/watch:
+    get:
+      summary: Watch a directory for changes
+      description: |
+        Streams the changes under a directory as they happen: entries created,
+        written, removed, renamed, or having their metadata changed. The path is
+        checked as `/directories/list` checks it, so a path that is missing, not
+        a directory, or a symbolic link fails with a JSON error before the
+        stream starts.
+
+        The first event is `init`, sent once the watch is live. Change events
+        follow, with a `ping` every 3 seconds. `overflow` means events were
+        lost; clients rescan what they care about. The stream ends after the
+        `remove` or `rename` of the watched directory itself, or with an
+        `error` event when the watch cannot go on: the directory became
+        unavailable or unreadable, a limit was reached, execd is shutting
+        down, or `POST /internal/init` moved the sandbox to another allocation
+        or rotated its access token.
+
+        A `write` can arrive while the writer is still writing, `chmod` covers
+        any metadata change, and the same `create` may be reported twice for an
+        entry found in a directory that was just created. Clients must ignore
+        event types and fields they do not know. Requires Linux.
+      operationId: watchFiles
+      tags:
+        - Filesystem
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Directory to watch
+          schema:
+            type: string
+          example: /workspace/project
+        - name: recursive
+          in: query
+          required: false
+          description: Also watch the directories below `path`. Symbolic links are not followed.
+          schema:
+            type: boolean
+            default: false
+        - name: events
+          in: query
+          required: false
+          description: |
+            Comma-separated kinds of change to deliver; all of them by default.
+            `init`, `ping`, `overflow`, `error` and the event that ends the
+            stream are always delivered.
+          schema:
+            type: string
+          example: create,write
+      responses:
+        "200":
+          description: Stream of filesystem watch events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/FilesystemWatchEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many watch streams are open.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: Filesystem watch is disabled or requires Linux.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: The limit on watched directories, or the kernel's, was reached.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
 
   /v1/filesystem/{uid}/{gid}/files/info:
     description: |
@@ -1201,7 +1360,7 @@ paths:
       description: |
         Changes permissions (mode), owner, and group for one or multiple files.
         Accepts a map of file paths to permission settings including octal mode,
-        owner username, and group name.
+        owner and group names, or decimal UID/GID strings on Unix.
       operationId: identityChmodFiles
       tags:
         - FilesystemIdentity
@@ -1518,6 +1677,9 @@ paths:
           schema:
             type: string
           example: "bytes=0-1023"
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "501":
           description: Filesystem execution identity requires Linux.
@@ -1545,6 +1707,10 @@ paths:
               schema:
                 type: integer
               description: File size in bytes (byte-range mode only)
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -1567,6 +1733,85 @@ paths:
           $ref: "#/components/responses/NotFound"
         "416":
           description: Requested range not satisfiable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /v1/filesystem/{uid}/{gid}/files/watch:
+    description: |
+      Runs this filesystem operation in a separate process as the selected UID/GID.
+      Supplementary groups are resolved from the selected system account; an unknown
+      UID receives no supplementary groups. Lookup and credential setup errors fail
+      closed. Target owner/group/mode metadata never changes the execution identity.
+      Keep API credentials in a trusted backend that selects identities. Unsupported
+      servers return an unknown route; callers must not retry an unprefixed route.
+    parameters:
+      - $ref: '#/components/parameters/FilesystemUid'
+      - $ref: '#/components/parameters/FilesystemGid'
+    get:
+      summary: Watch a directory for changes
+      description: |
+        Streams the changes under a directory as `GET /files/watch` does, with
+        the watch running as the selected UID/GID, so a directory that identity
+        cannot read cannot be watched. A watched directory whose permissions
+        change so that the identity can no longer read it is dropped with an
+        `overflow` event, or ends the stream with an `error` event if it is the
+        watched directory itself.
+
+        The stream counts against the same stream limit as `GET /files/watch`.
+        For the limit on watched directories across all streams, a recursive
+        watch counts as the whole per-stream directory limit and a watch of the
+        directory alone as one. The stream ends without an `error` event when
+        execd shuts down or `POST /internal/init` moves the sandbox to another
+        allocation or rotates its access token.
+      operationId: identityWatchFiles
+      tags:
+        - FilesystemIdentity
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Directory to watch
+          schema:
+            type: string
+          example: /workspace/project
+        - name: recursive
+          in: query
+          required: false
+          description: Also watch the directories below `path`. Symbolic links are not followed.
+          schema:
+            type: boolean
+            default: false
+        - name: events
+          in: query
+          required: false
+          description: |
+            Comma-separated kinds of change to deliver; all of them by default.
+            `init`, `ping`, `overflow`, `error` and the event that ends the
+            stream are always delivered.
+          schema:
+            type: string
+          example: create,write
+      responses:
+        "501":
+          description: Filesystem watch is disabled, or filesystem execution identity or filesystem watch requires Linux.
+        "503":
+          description: The limit on watched directories, or the kernel's, was reached; or the requested identity could not be established or the worker failed, with no fallback to Execd identity.
+        "200":
+          description: Stream of filesystem watch events
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/FilesystemWatchEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          description: Too many watch streams are open.
           content:
             application/json:
               schema:
@@ -1603,6 +1848,10 @@ paths:
         directory. Descendants reported via `depth>1` follow their parent in
         the same lexical order, so a depth-2 listing yields stable, predictable
         output for file-browser style clients.
+
+        The listing is not a snapshot: an entry removed while the directory is
+        listed, a subdirectory included, is left out instead of failing the
+        request.
       operationId: identityListDirectory
       tags:
         - FilesystemIdentity
@@ -1746,9 +1995,9 @@ paths:
     get:
       summary: Get system metrics
       description: |
-        Retrieves current system resource metrics including CPU usage percentage,
-        CPU core count, total memory, used memory, and timestamp. Provides a snapshot
-        of system resource utilization at the time of request.
+        Returns the latest collected snapshot of system resource metrics, including
+        CPU usage percentage, CPU core count, total memory, and used memory. The
+        timestamp records when the snapshot was collected.
       operationId: getMetrics
       tags:
         - Metric
@@ -1921,6 +2170,9 @@ paths:
         `.../runs/{runId}/logs`. `timeout_seconds` applies to foreground
         runs only; background runs are not time-limited (idle GC is suspended
         while one is active) and are bounded by the session lifetime.
+        Foreground streams emit periodic `ping` keepalive events so idle
+        gateway timeouts do not reap the connection while the command
+        produces no output; clients must ignore unrecognized event types.
       operationId: runInIsolatedSession
       tags:
         - IsolatedExecution
@@ -2005,7 +2257,7 @@ paths:
         Returns the combined stdout/stderr of a background run as plain text.
         Supports incremental reads similar to a file seek: pass a byte offset
         via the `cursor` query parameter to fetch output after that position
-        and receive the latest tail cursor via the
+        and receive the offset after the returned bytes via the
         `EXECD-ISOLATED-TAIL-CURSOR` response header for the next poll.
         When no cursor is provided, the log is returned from the start. At
         most 16 MiB are returned per request; use the returned cursor to
@@ -2037,8 +2289,9 @@ paths:
           description: |
             Optional byte offset (behaves like a file seek). When provided,
             only log bytes after this offset are returned. The response
-            includes the latest offset (`EXECD-ISOLATED-TAIL-CURSOR`) so the
-            client can request incremental output on subsequent calls.
+            includes the offset after the returned bytes
+            (`EXECD-ISOLATED-TAIL-CURSOR`) so the client can request
+            incremental output on subsequent calls.
             At most 16 MiB are returned per request.
             If omitted, the log is returned from the start.
           schema:
@@ -2059,7 +2312,7 @@ paths:
                 warn: something on stderr
           headers:
             EXECD-ISOLATED-TAIL-CURSOR:
-              description: Highest available byte offset after applying the request cursor (use as the next cursor for incremental reads)
+              description: Byte offset immediately after the bytes returned in this response; pass it as the next request's cursor to continue reading from there
               schema:
                 type: integer
                 format: int64
@@ -2067,40 +2320,6 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "404":
           $ref: "#/components/responses/NotFound"
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
-  /v1/isolated/session/{sessionId}/diff:
-    get:
-      summary: Download upper directory diff (stub)
-      operationId: isolatedSessionDiff
-      tags:
-        - IsolatedExecution
-      parameters:
-        - name: sessionId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
-        "503":
-          $ref: "#/components/responses/ServiceUnavailable"
-
-  /v1/isolated/session/{sessionId}/commit:
-    post:
-      summary: Commit upper changes to workspace (stub)
-      operationId: isolatedSessionCommit
-      tags:
-        - IsolatedExecution
-      parameters:
-        - name: sessionId
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2179,6 +2398,9 @@ paths:
           description: HTTP Range header for partial content requests. Mutually exclusive with offset/limit.
           schema:
             type: string
+        - $ref: "#/components/parameters/DownloadIfRange"
+        - $ref: "#/components/parameters/DownloadIfModifiedSince"
+        - $ref: "#/components/parameters/DownloadIfUnmodifiedSince"
       responses:
         "200":
           description: File content
@@ -2191,6 +2413,10 @@ paths:
               schema:
                 type: string
                 description: Line-based content returned when offset/limit parameters are used
+        "304":
+          description: File has not changed since the supplied conditional date.
+        "412":
+          description: Download precondition failed.
         "206":
           description: Partial file content (when Range header is provided)
           content:
@@ -2200,6 +2426,12 @@ paths:
                 format: binary
         "404":
           $ref: "#/components/responses/NotFound"
+        "416":
+          description: Requested range not satisfiable
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2233,6 +2465,8 @@ paths:
       responses:
         "200":
           description: File uploaded
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2355,6 +2589,8 @@ paths:
                 type: object
                 additionalProperties:
                   $ref: "#/components/schemas/ReplaceFileContentResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2395,6 +2631,8 @@ paths:
                   $ref: "#/components/schemas/FileInfo"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -2497,6 +2735,27 @@ paths:
 
 components:
   parameters:
+    DownloadIfRange:
+      name: If-Range
+      in: header
+      required: false
+      description: Return the full file if the supplied validator does not match; applies to byte downloads only.
+      schema:
+        type: string
+    DownloadIfModifiedSince:
+      name: If-Modified-Since
+      in: header
+      required: false
+      description: Return 304 when the file has not changed since this HTTP date; applies to byte downloads only.
+      schema:
+        type: string
+    DownloadIfUnmodifiedSince:
+      name: If-Unmodified-Since
+      in: header
+      required: false
+      description: Return 412 when the file changed since this HTTP date; applies to byte downloads only.
+      schema:
+        type: string
     FilesystemUid:
       name: uid
       in: path
@@ -2523,8 +2782,8 @@ components:
       in: header
       name: X-EXECD-ACCESS-TOKEN
       description: |
-        Access token for API authentication. All requests must include this header
-        with a valid token. The token is configured during server initialization.
+        Header-based API authentication. All requests must include this header
+        with a valid value. The value is configured during server initialization.
 
   schemas:
     CreateSessionRequest:
@@ -2607,6 +2866,11 @@ components:
             import numpy as np
             result = np.array([1, 2, 3])
             print(result)
+        cancel_on_disconnect:
+          type: boolean
+          default: false
+          description: "When true, cancel the foreground execution when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored for background-command execution. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open)."
+          example: false
 
     RunCommandRequest:
       type: object
@@ -2639,6 +2903,11 @@ components:
           type: boolean
           description: Whether to run command in detached mode
           default: false
+          example: false
+        cancel_on_disconnect:
+          type: boolean
+          default: false
+          description: "When true, cancel the foreground command when the HTTP/SSE client disconnects. Default false keeps foreground execution decoupled from client disconnects. Ignored when background is true. Only foreground `/command` and `/code` executions honor the flag: `/session/{sessionId}/run` and isolated `/v1/isolated/session/{sessionId}/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open)."
           example: false
         timeout:
           type: integer
@@ -2733,6 +3002,10 @@ components:
           type: integer
           description: Cell execution number in the session
           example: 1
+        exit_code:
+          type: integer
+          description: "Successful foreground POST /command process exit status (0), present only on its execution_complete event after the process has exited. Omitted for background startup acknowledgements, code execution, and other events. Absence does not imply success; older servers omit this field. Non-zero command exits use error.exit_code instead."
+          example: 0
         execution_time:
           type: integer
           format: int64
@@ -2755,11 +3028,11 @@ components:
           properties:
             ename:
               type: string
-              description: Error name/type
+              description: 'Error name/type. Foreground commands that fail after their execution deadline use `CommandTimeout`; other command failures use `CommandExecError`.'
               example: "NameError"
             evalue:
               type: string
-              description: Error value/message
+              description: "Error value/message. For `CommandExecError` and `CommandTimeout` this is the stringified exit status when the command ran and exited non-zero, and a free-form message when no exit status is available; use `exit_code` to tell the two apart."
               example: "name 'undefined_var' is not defined"
             traceback:
               type: array
@@ -2770,6 +3043,58 @@ components:
                 - "Traceback (most recent call last):"
                 - '  File "<stdin>", line 1, in <module>'
                 - "NameError: name 'undefined_var' is not defined"
+            exit_code:
+              type: integer
+              description: "Exit status of a command that ran and finished with a non-zero status (-1 when it was terminated by a signal). Present only on `CommandExecError` and `CommandTimeout` events emitted after the process ran; omitted when the process failed to start, no exit status was observed, or the error is not from a command."
+              example: 3
+
+    FilesystemWatchEvent:
+      type: object
+      description: One event of a filesystem watch stream
+      properties:
+        type:
+          type: string
+          enum:
+            - init
+            - create
+            - write
+            - remove
+            - rename
+            - chmod
+            - overflow
+            - error
+            - ping
+          description: |
+            `rename` with `new_path` is a move within the watched tree; without
+            it, a move out of the tree. A move into the tree is a `create`.
+            `ping` events have the fields of `ServerStreamEvent`.
+          example: create
+        path:
+          type: string
+          description: Absolute path of the entry, or of the watched directory on `init`
+          example: /workspace/project/out.txt
+        new_path:
+          type: string
+          description: Destination of a `rename` within the watched tree
+          example: /workspace/project/renamed.txt
+        is_dir:
+          type: boolean
+          description: Whether the entry is a directory, on change events
+          example: false
+        recursive:
+          type: boolean
+          description: Whether subdirectories are watched, on `init`
+          example: true
+        error:
+          type: string
+          description: Why the stream ended, on `error`
+          example: "watch: watched directory is no longer available"
+        timestamp:
+          type: integer
+          format: int64
+          description: When execd read the event (Unix milliseconds)
+          example: 1700000000000
+      required: [type, timestamp]
 
     FileInfo:
       type: object
@@ -2801,11 +3126,11 @@ components:
           example: 2025-11-16T14:30:45Z
         owner:
           type: string
-          description: File owner username
+          description: File owner name, or a decimal UID string if unmapped on Unix
           example: admin
         group:
           type: string
-          description: File group name
+          description: File group name, or a decimal GID string if unmapped on Unix
           example: admin
         mode:
           type: integer
@@ -2819,11 +3144,11 @@ components:
       properties:
         owner:
           type: string
-          description: Owner username
+          description: Owner name or decimal UID string on ordinary Unix filesystem routes
           example: root
         group:
           type: string
-          description: Group name
+          description: Group name or decimal GID string on ordinary Unix filesystem routes
           example: root
         mode:
           type: integer
@@ -2842,11 +3167,11 @@ components:
           example: /workspace/upload.txt
         owner:
           type: string
-          description: File owner
+          description: File owner name or decimal UID string on ordinary Unix filesystem routes
           example: admin
         group:
           type: string
-          description: File group
+          description: File group name or decimal GID string on ordinary Unix filesystem routes
           example: admin
         mode:
           type: integer
@@ -2855,14 +3180,20 @@ components:
 
     RenameFileItem:
       type: object
-      description: File rename/move operation
+      description: >-
+        File rename/move operation. Both src and dest must be non-empty.
+        On ordinary filesystem routes, including execution-identity routes, paths must also remain non-empty after environment-variable and home-directory expansion; isolated-session paths are literal.
+        Missing or empty paths, or empty expansions on ordinary routes, return 400 INVALID_REQUEST_BODY before any rename in the batch.
+        Other path-expansion and filesystem errors retain their existing handling and can leave earlier renames applied.
       properties:
         src:
           type: string
+          minLength: 1
           description: Source file path
           example: /workspace/old.txt
         dest:
           type: string
+          minLength: 1
           description: Destination file path
           example: /workspace/new.txt
       required: [src, dest]
@@ -2894,7 +3225,13 @@ components:
 
     Metrics:
       type: object
-      description: System resource usage metrics
+      x-kotlin-metrics-legacy-overloads: true
+      description: |
+        System resource usage metrics. Optional CPU throttling counters are relative to
+        the first valid reading for the current sandbox allocation. Unavailable counters
+        are omitted. Workload counters require a configured and active workload CPU quota.
+        Optional pressure values are kernel avg10 percentages from the dedicated sandbox
+        base cgroup (Linux cgroup v2 only, before runtime binding).
       properties:
         cpu_count:
           type: number
@@ -2906,6 +3243,40 @@ components:
           format: float
           description: CPU usage percentage
           example: 45.5
+        cpu_nr_throttled:
+          type: integer
+          format: int64
+          description: Number of periods throttled by the sandbox base CPU quota.
+        cpu_throttled_usec:
+          type: integer
+          format: int64
+          description: Time throttled by the sandbox base CPU quota, in microseconds.
+        workload_cpu_nr_throttled:
+          type: integer
+          format: int64
+          description: Number of periods throttled by the workload CPU quota (cgroup v2 only).
+        workload_cpu_throttled_usec:
+          type: integer
+          format: int64
+          description: Time throttled by the workload CPU quota, in microseconds (cgroup v2 only).
+        cpu_some_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox CPU some pressure avg10 percentage.
+        mem_full_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox memory full pressure avg10 percentage.
+        io_full_pressure_avg10:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+          description: Sandbox I/O full pressure avg10 percentage.
         mem_total_mib:
           type: number
           format: float
@@ -2945,11 +3316,24 @@ components:
         legacy `workspace` field is kept as sugar for a single-element
         `overlays` list: at least one of `workspace` or `overlays` must be
         provided, and when both are present `workspace` is prepended to
-        `overlays`.
+        `overlays`. The session files API serves exactly the overlay and
+        bind mounts: paths under each mount resolve as the namespace sees
+        them, and absolute paths outside every overlay or bind are
+        rejected instead of resolving against the workspace (unlike
+        binds, extra_writable paths are not served by the files API
+        unless an overlay covers them). The strict profile's private
+        `/tmp` is a session-owned bind under the upper root and is part
+        of that view; a caller bind or overlay on `/tmp` shadows it as
+        inside the namespace.
       properties:
         profile:
           type: string
           enum: ["strict", "balanced"]
+          description: >-
+            Isolation profile. `strict` (default) gives the session a private
+            `/tmp` backed by a host directory that the session files API also
+            serves; `balanced` shares the sandbox's own `/tmp`, which the
+            files API does not serve.
         workspace:
           $ref: "#/components/schemas/IsolatedWorkspaceSpec"
         overlays:
@@ -2978,7 +3362,14 @@ components:
             (which mounts source==destination read-write), each entry may map
             a distinct destination path and be mounted read-only. The source
             path of every entry must fall within the configured writable
-            allowlist.
+            allowlist. The session files API also serves paths under each
+            dest from the host source directory: reads and writes are live
+            in both directions, symlinked entries are followed like the
+            namespace view, and writes are rejected for readonly binds.
+            Destinations must be unique across entries and must not be a
+            strict ancestor of another mount destination (binds, overlays,
+            extra_writable) or fall under /run, /dev, or /proc; such
+            overlapping configurations are rejected at session creation.
           items:
             $ref: "#/components/schemas/BindMount"
         share_net:
@@ -3018,11 +3409,17 @@ components:
         One overlay mount inside the isolated namespace. `mode=overlay`
         mounts a copy-on-write view: with `persist=true` (default) writes
         land in a host upper directory tracked and usage-accounted by execd
-        (the substrate for the diff/commit endpoints); with
-        `persist=false` the upper is an ephemeral tmpfs whose writes are
-        discarded when the session ends. `rw` and `ro` bind the host path
+        (observable through the session files API and able to host
+        background-run logs); with `persist=false` the upper is an ephemeral
+        tmpfs whose writes are discarded when the session ends. `rw` and `ro` bind the host path
         directly; `persist` applies to overlay mode only and must be
-        omitted for them (execd rejects the request otherwise).
+        omitted for them (execd rejects the request otherwise). Overlay
+        mode is one-directional for the session files API: while the
+        session runs, files-API writes land in the host upper directory
+        and are not visible to runs inside the namespace (the kernel
+        caches overlayfs directory entries at mount time), while the
+        run-to-files direction works; use `rw` or `binds` for
+        bidirectional file exchange.
       required:
         - path
       properties:
@@ -3099,7 +3496,7 @@ components:
       properties:
         code:
           type: string
-          description: Shell code to execute inside the session
+          description: Shell code to execute inside the session. Its standard input is /dev/null; pass input through a file or a here-document.
           example: echo hello
         envs:
           type: object
@@ -3295,6 +3692,87 @@ components:
           items:
             $ref: "#/components/schemas/IsolatedSessionSummary"
 
+    LifecycleStatus:
+      type: object
+      required:
+        - startup
+      properties:
+        startup:
+          $ref: "#/components/schemas/LifecycleStartupStatus"
+        preStart:
+          $ref: "#/components/schemas/LifecycleHookStatus"
+        periodic:
+          type: array
+          description: Periodic hooks in their configured order; omitted when there are none
+          items:
+            $ref: "#/components/schemas/PeriodicLifecycleHookStatus"
+
+    LifecycleStartupStatus:
+      type: object
+      required:
+        - state
+      properties:
+        state:
+          type: string
+          enum: [pending, running, succeeded, failed]
+          description: |
+            `running` while the `preStart` hook runs, then `succeeded` or `failed`.
+            Without a `preStart` hook, startup goes from `pending` to `succeeded`.
+          example: succeeded
+
+    LifecycleHookStatus:
+      type: object
+      description: Most recent finished run of a hook; omitted for `preStart` until it has finished
+      required:
+        - consecutiveFailures
+      properties:
+        lastRunAt:
+          type: string
+          format: date-time
+          description: Start time of the most recent finished run; omitted before the first one finishes
+          example: "2026-12-22T09:08:05Z"
+        lastExitCode:
+          type: integer
+          description: |
+            Exit code of that run. Omitted when there is none because the command could
+            not be started or was killed, for example on timeout.
+          example: 0
+        consecutiveFailures:
+          type: integer
+          description: Number of failed runs since the last successful one
+          example: 0
+
+    PeriodicLifecycleHookStatus:
+      type: object
+      required:
+        - name
+        - consecutiveFailures
+      properties:
+        name:
+          type: string
+          description: Name of the periodic hook
+          example: checkpoint
+        lastRunAt:
+          type: string
+          format: date-time
+          description: Start time of the most recent finished run; omitted before the first one finishes
+          example: "2026-12-22T09:08:05Z"
+        lastExitCode:
+          type: integer
+          description: |
+            Exit code of that run. Omitted when there is none because the command could
+            not be started or was killed, for example on timeout.
+          example: 0
+        consecutiveFailures:
+          type: integer
+          description: Number of failed runs since the last successful one
+          example: 0
+        nextRunAt:
+          type: string
+          format: date-time
+          description: Next scheduled run; omitted once the hook has been disabled
+          example: "2026-12-22T09:13:05Z"
+
     CapabilitiesResponse:
       type: object
       properties:
@@ -3306,7 +3784,10 @@ components:
           type: string
         message:
           type: string
-          description: Diagnostic message when isolation is unavailable
+          description: >-
+            Diagnostic message when isolation is unavailable or degraded (for
+            example, share_net=true sessions work but no uid mode can create
+            the private network namespace required by share_net=false)
         setpriv_available:
           type: boolean
           description: >-
@@ -3317,10 +3798,19 @@ components:
         userns_available:
           type: boolean
           description: Whether sessions using uid_mode userns can be created
-        commit_supported:
+        setpriv_net_available:
           type: boolean
-        diff_supported:
+          description: >-
+            Whether sessions using uid_mode setpriv can also create the private
+            network namespace required by share_net=false (bwrap --unshare-net;
+            its loopback setup needs CAP_NET_ADMIN in the execd container).
+            Create rejects share_net=false requests with 503 NOT_SUPPORTED when
+            the requested mode's flag is false.
+        userns_net_available:
           type: boolean
+          description: >-
+            Whether sessions using uid_mode userns can also create the private
+            network namespace required by share_net=false.
         hardening:
           type: object
           description: >-
@@ -3354,6 +3844,10 @@ components:
             ebpf:
               $ref: "#/components/schemas/HardeningLayerState"
               description: eBPF exec/connect/privilege observation.
+            cgroup_qos:
+              $ref: "#/components/schemas/HardeningLayerState"
+              description: >-
+                Cgroup v2 system/workload QoS isolation (OSEP-0031 Phase 2).
 
     HardeningLayerState:
       type: object

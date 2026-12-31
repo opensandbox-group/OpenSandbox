@@ -72,17 +72,35 @@ func TestLoadInitialPolicy_ValidFileOverridesEnv(t *testing.T) {
 	require.Equal(t, ActionDeny, pol.Evaluate("from-env.example.com."))
 }
 
-func TestLoadInitialPolicy_InvalidFileFallsBackToEnv(t *testing.T) {
+// TestLoadInitialPolicy_UnreadablePolicyFileFailsClosed covers the artifacts a
+// torn in-place SavePolicyFile can leave (0 bytes, a JSON prefix) plus a file
+// that is simply not a policy. The file exists, so the recorded runtime policy
+// is unknown rather than absent: the bootstrap env policy must not be used,
+// because it predates every runtime revocation.
+func TestLoadInitialPolicy_UnreadablePolicyFileFailsClosed(t *testing.T) {
 	const envName = "TEST_EGRESS_POLICY_LOAD4"
-	t.Setenv(envName, `{"defaultAction":"deny","egress":[{"action":"allow","target":"fallback.example.com"}]}`)
+	t.Setenv(envName, `{"defaultAction":"deny","egress":[{"action":"allow","target":"bootstrap.example.com"}]}`)
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "bad.json")
-	require.NoError(t, os.WriteFile(path, []byte(`not-json`), 0o600))
+	cases := map[string]string{
+		"empty":       "",
+		"torn-prefix": `{"defaultAction":"deny","eg`,
+		"not-json":    `not-json`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.json")
+			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 
-	pol, err := LoadInitialPolicy(path, envName)
-	require.NoError(t, err)
-	require.Equal(t, ActionAllow, pol.Evaluate("fallback.example.com."))
+			pol, source, err := LoadInitialPolicyDetailed(path, envName)
+			require.NoError(t, err)
+			// Literal, not the constant, so this test compiles against the unpatched
+			// tree and fails on the behavior rather than a missing symbol.
+			require.Equal(t, PolicyInitialSource("invalid_policy_file"), source)
+			require.Equal(t, ActionDeny, pol.DefaultAction)
+			require.Equal(t, ActionDeny, pol.Evaluate("bootstrap.example.com."),
+				"a destination only the superseded bootstrap policy allows must stay denied")
+		})
+	}
 }
 
 func TestSavePolicyFile_RoundTrip(t *testing.T) {

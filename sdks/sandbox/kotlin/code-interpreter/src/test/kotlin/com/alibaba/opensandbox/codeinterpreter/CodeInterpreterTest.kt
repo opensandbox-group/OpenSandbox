@@ -20,6 +20,7 @@ import com.alibaba.opensandbox.codeinterpreter.domain.services.Codes
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
 import com.alibaba.opensandbox.sandbox.Sandbox
 import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxReadyTimeoutException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.DEFAULT_EXECD_PORT
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
@@ -60,7 +61,7 @@ class CodeInterpreterTest {
     fun setUp() {
         every { sandbox.id } returns sandboxId
         every { sandbox.commands() } returns commands
-        every { commands.run(any<String>()) } returns Execution()
+        every { commands.run(any<String>()) } returns Execution(exitCode = 0)
         codeInterpreter = CodeInterpreter(sandbox, codeService)
     }
 
@@ -122,6 +123,48 @@ class CodeInterpreterTest {
     }
 
     @Test
+    fun `isHealthy should treat auth rejection as unhealthy`() {
+        every { codeService.ping() } throws SandboxApiException("denied", statusCode = 401)
+
+        assertEquals(false, codeInterpreter.isHealthy())
+    }
+
+    @Test
+    fun `checkReady should rethrow auth rejection from ping without retrying`() {
+        for (status in listOf(401, 403)) {
+            val service = mockk<Codes>()
+            val error = SandboxApiException("denied", statusCode = status)
+            every { service.ping() } throws error
+            val interpreter = CodeInterpreter(sandbox, service)
+
+            val thrown =
+                assertThrows(SandboxApiException::class.java) {
+                    interpreter.checkReady(Duration.ofSeconds(5), Duration.ofMillis(10))
+                }
+
+            assertSame(error, thrown)
+            verify(exactly = 1) { service.ping() }
+            verify(exactly = 0) { commands.run(any<String>()) }
+        }
+    }
+
+    @Test
+    fun `checkReady should rethrow auth rejection from runtime check without retrying`() {
+        val error = SandboxApiException("denied", statusCode = 401)
+        every { codeService.ping() } returns true
+        every { commands.run(any<String>()) } throws error
+
+        val thrown =
+            assertThrows(SandboxApiException::class.java) {
+                codeInterpreter.checkReady(Duration.ofMillis(100), Duration.ofMillis(10))
+            }
+
+        assertSame(error, thrown)
+        verify(exactly = 1) { codeService.ping() }
+        verify(exactly = 1) { commands.run(CodeInterpreter.RUNTIME_CHECK_COMMAND) }
+    }
+
+    @Test
     fun `checkReady should return once code service answers ping`() {
         var attempts = 0
         every { codeService.ping() } answers {
@@ -162,6 +205,16 @@ class CodeInterpreterTest {
             }
 
         assertTrue(exception.message!!.contains("Jupyter"))
+    }
+
+    @Test
+    fun `isHealthy should not treat an unconfirmed runtime check as healthy`() {
+        // A stream that ends without an error or completion event leaves the
+        // exit code unknown; that does not prove the runtime port is open.
+        every { codeService.ping() } returns true
+        every { commands.run(any<String>()) } returns Execution()
+
+        assertEquals(false, codeInterpreter.isHealthy())
     }
 
     @Test

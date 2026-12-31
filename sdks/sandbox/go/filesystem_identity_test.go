@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -66,14 +67,21 @@ func TestFilesWithIdentityPreservesTransportAndDefaultClient(t *testing.T) {
 			t.Errorf("missing request for %s", path)
 		}
 	}
-	body, err := a.DownloadFile(context.Background(), "/file", "")
+	downloads, ok := a.(DownloadFilesystem)
+	if !ok {
+		t.Fatal("identity filesystem does not expose download metadata")
+	}
+	download, err := downloads.DownloadFileResponse(context.Background(), "/file", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = io.ReadAll(body)
-	_ = body.Close()
+	_, err = io.ReadAll(download.Body)
+	_ = download.Body.Close()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if download.StatusCode != http.StatusOK || download.ContentLength != 2 || download.TotalSize != 2 {
+		t.Fatalf("unexpected download metadata: %+v", download)
 	}
 	if path := <-paths; path != prefix+"/v1/filesystem/1001/2000/files/download" {
 		t.Errorf("download path = %s", path)
@@ -156,5 +164,38 @@ func TestIdentityCloneConcurrentWithStreamingInitialization(t *testing.T) {
 			}
 		}()
 		wg.Wait()
+	}
+}
+
+func TestFilesWithIdentityWatchesThroughIdentityRoute(t *testing.T) {
+	paths := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"init\",\"path\":\"/workspace\",\"timestamp\":1}\n\n"+
+			"data: {\"type\":\"remove\",\"path\":\"/workspace\",\"timestamp\":2}\n\n")
+	}))
+	defer server.Close()
+	files, err := NewExecdClient(server.URL, "").FilesWithIdentity(1001, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watcher, ok := files.(WatchFilesystem)
+	if !ok {
+		t.Fatal("identity filesystem does not expose watching")
+	}
+	var events []FilesystemEventType
+	err = watcher.WatchFiles(context.Background(), "/workspace", WatchOptions{}, func(event FilesystemEvent) error {
+		events = append(events, event.Type)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []FilesystemEventType{FilesystemEventInit, FilesystemEventRemove}; !reflect.DeepEqual(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
+	}
+	if path := <-paths; path != "/v1/filesystem/1001/2000/files/watch" {
+		t.Errorf("watch path = %s", path)
 	}
 }

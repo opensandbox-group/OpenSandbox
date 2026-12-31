@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Buffers;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -255,9 +256,8 @@ internal sealed class HttpClientWrapper
     {
         var url = BuildUrl(path, queryParams);
         // Buffered download: the request is trivially replayable, so it goes
-        // through the wake retry like the JSON reads (streaming downloads via
-        // ReadBytesStreamAsync stay single-shot) and each attempt is sent on the
-        // transfer path, so the download is not capped by the connection
+        // through the wake retry like the JSON reads and each attempt is sent on
+        // the transfer path, so the download is not capped by the connection
         // request timeout.
         using var response = await SendWithWakeRetryAsync(
             () =>
@@ -387,46 +387,40 @@ internal sealed class HttpClientWrapper
         }
     }
 
-    public async Task<Stream> GetStreamAsync(
-        string path,
-        Dictionary<string, string?>? queryParams = null,
-        Dictionary<string, string>? headers = null,
-        CancellationToken cancellationToken = default)
+    internal static async Task<byte[]> ReadContentBytesAsync(HttpContent content, CancellationToken cancellationToken)
     {
-        var url = BuildUrl(path, queryParams);
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        ApplyDefaultHeaders(request);
-
-        if (headers != null)
+        // Stream acquisition can buffer custom HttpContent before any cancellable read.
+        using var registration = cancellationToken.Register(content.Dispose);
+        try
         {
-            foreach (var header in headers)
+            using var source = await content.ReadAsStreamAsync().ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            // Preallocate from a declared Content-Length so a large download does not pay the
+            // doubling growth (and the transient copies it produces) of an unbounded MemoryStream;
+            // an unknown or out-of-range length keeps the default growth.
+            var declaredLength = content.Headers.ContentLength;
+            using var buffer = new MemoryStream(
+                declaredLength is > 0 and <= int.MaxValue ? (int)declaredLength.Value : 0);
+            var chunk = ArrayPool<byte>.Shared.Rent(81920);
+            try
             {
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                int read;
+                while ((read = await source.ReadAsync(chunk, 0, chunk.Length, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                }
             }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(chunk);
+            }
+
+            return buffer.ToArray();
         }
-
-        var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-        await EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
-        return await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-    }
-
-    private static async Task<byte[]> ReadContentBytesAsync(HttpContent content, CancellationToken cancellationToken)
-    {
-        using var source = await content.ReadAsStreamAsync().ConfigureAwait(false);
-        // Preallocate from a declared Content-Length so a large download does not pay the
-        // doubling growth (and the transient copies it produces) of an unbounded MemoryStream;
-        // an unknown or out-of-range length keeps the default growth.
-        var declaredLength = content.Headers.ContentLength;
-        using var buffer = new MemoryStream(
-            declaredLength is > 0 and <= int.MaxValue ? (int)declaredLength.Value : 0);
-        var chunk = new byte[81920];
-        int read;
-        while ((read = await source.ReadAsync(chunk, 0, chunk.Length, cancellationToken).ConfigureAwait(false)) > 0)
+        catch (Exception) when (cancellationToken.IsCancellationRequested)
         {
-            buffer.Write(chunk, 0, read);
+            throw new OperationCanceledException(cancellationToken);
         }
-
-        return buffer.ToArray();
     }
 
     /// <summary>
@@ -524,17 +518,20 @@ internal sealed class HttpClientWrapper
     /// <summary>
     /// Whether the response is the OSEP-0024 wake-timeout answer.
     /// <para>
-    /// Recognition is header-only on a 503: the gateway strips
+    /// Recognition is header-only on a 503 or 429: the gateway strips
     /// <c>OpenSandbox-Wake</c> from every upstream response, so a matching
     /// marker proves the gateway parked the request and never forwarded it.
-    /// The JSON <c>code</c> in the body is documentation for humans, not a
-    /// recognition signal — a forged body without the header follows the
-    /// SDK's existing (bare 503) rules untouched.
+    /// HTTP 429 is accepted alongside 503 for deployments behind L7 gateways
+    /// that intercept or rewrite upstream 503 responses. The JSON <c>code</c>
+    /// in the body is documentation for humans, not a recognition signal — a
+    /// forged body without the header follows the SDK's existing (bare
+    /// 503/429) rules untouched.
     /// </para>
     /// </summary>
     private static bool IsWakeTimeoutResponse(HttpResponseMessage response)
     {
-        return (int)response.StatusCode == 503 &&
+        var statusCode = (int)response.StatusCode;
+        return (statusCode == 503 || statusCode == 429) &&
                response.Headers.TryGetValues(Constants.WakeMarkerHeader, out var values) &&
                string.Equals(values.FirstOrDefault(), Constants.WakeMarkerExpired, StringComparison.Ordinal);
     }
@@ -593,13 +590,17 @@ internal sealed class HttpClientWrapper
     /// always safe), until the sandbox is <c>Running</c> or the policy budget is exhausted;
     /// exhaustion throws <see cref="SandboxWakeTimeoutException"/> while the
     /// server-side resume continues in the background. Every other response —
-    /// including a bare 503 — is returned untouched. <paramref name="sender"/>
+    /// including a bare 503 — is returned untouched. That also holds for a
+    /// marked answer received after a redirect, for every method including
+    /// GET and HEAD: the marker only covers the last hop, and an earlier one
+    /// may already have run the request.
+    /// <paramref name="sender"/>
     /// selects the transport per attempt: the shared client by default, or
     /// <see cref="SendTransferAsync"/> so downloads are not capped by the
     /// connection request timeout.
     /// </para>
     /// </summary>
-    private async Task<HttpResponseMessage> SendWithWakeRetryAsync(
+    internal async Task<HttpResponseMessage> SendWithWakeRetryAsync(
         Func<HttpRequestMessage> requestFactory,
         CancellationToken cancellationToken,
         Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? sender = null)
@@ -617,7 +618,10 @@ internal sealed class HttpClientWrapper
         {
             using var request = requestFactory();
             var response = await sender(request, cancellationToken).ConfigureAwait(false);
-            if (!IsWakeTimeoutResponse(response))
+            // ProtectedRedirectHandler follows a redirect by retargeting the same request and
+            // marks it. Comparing URIs would miss a redirect that ends on a URI equal to the
+            // one the request was built with.
+            if (!IsWakeTimeoutResponse(response) || ProtectedRedirectHandler.WasRedirected(request))
             {
                 return response;
             }
@@ -645,6 +649,7 @@ internal sealed class HttpClientWrapper
                     throw new SandboxWakeTimeoutException(
                         attempts,
                         elapsed,
+                        (int)response.StatusCode,
                         requestId: requestId,
                         rawBody: content);
                 }
@@ -657,7 +662,8 @@ internal sealed class HttpClientWrapper
             }
 
             _logger.LogInformation(
-                "Wake retry: marked 503 received; restore still in progress (attempt={Attempt}, retryAfter={RetryAfterMs}ms)",
+                "Wake retry: marked {StatusCode} received; restore still in progress (attempt={Attempt}, retryAfter={RetryAfterMs}ms)",
+                (int)response.StatusCode,
                 attempts,
                 retryAfter.TotalMilliseconds);
             response.Dispose();
@@ -665,7 +671,7 @@ internal sealed class HttpClientWrapper
         }
     }
 
-    private string BuildUrl(string path, Dictionary<string, string?>? queryParams = null)
+    internal string BuildUrl(string path, Dictionary<string, string?>? queryParams = null)
     {
         var url = path.StartsWith("/") ? $"{_baseUrl}{path}" : $"{_baseUrl}/{path}";
 
@@ -693,7 +699,7 @@ internal sealed class HttpClientWrapper
 
     private async Task<T> HandleResponseAsync<T>(HttpResponseMessage response, CancellationToken cancellationToken)
     {
-        var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+        var content = await ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -724,7 +730,7 @@ internal sealed class HttpClientWrapper
         }
     }
 
-    private async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    internal async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
     {
         if (!response.IsSuccessStatusCode)
         {
@@ -749,7 +755,10 @@ internal sealed class HttpClientWrapper
             requestId ?? string.Empty);
     }
 
-    private static void ThrowApiException(HttpResponseMessage response, string content)
+    private static void ThrowApiException(HttpResponseMessage response, string content) =>
+        throw CreateApiException(response, content);
+
+    internal static SandboxApiException CreateApiException(HttpResponseMessage response, string content)
     {
         var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
             ? values.FirstOrDefault()
@@ -767,16 +776,16 @@ internal sealed class HttpClientWrapper
                 if (parsed != null)
                 {
                     rawBody = parsed;
-                    if (parsed.TryGetValue("message", out var msg))
+                    if (parsed.TryGetValue("message", out var msg) && msg.ValueKind == JsonValueKind.String)
                         errorMessage = msg.GetString();
                     if (parsed.TryGetValue("error", out var err) && err.ValueKind == JsonValueKind.Object)
                     {
-                        if (err.TryGetProperty("message", out var errMsg))
+                        if (err.TryGetProperty("message", out var errMsg) && errMsg.ValueKind == JsonValueKind.String)
                             errorMessage = errorMessage ?? errMsg.GetString();
-                        if (err.TryGetProperty("code", out var errCode))
+                        if (err.TryGetProperty("code", out var errCode) && errCode.ValueKind == JsonValueKind.String)
                             errorCode = errCode.GetString();
                     }
-                    if (parsed.TryGetValue("code", out var code))
+                    if (parsed.TryGetValue("code", out var code) && code.ValueKind == JsonValueKind.String)
                         errorCode = errorCode ?? code.GetString();
                 }
             }
@@ -790,7 +799,7 @@ internal sealed class HttpClientWrapper
             (string.IsNullOrEmpty(content) ? string.Empty : $": {content}");
         var sandboxErrorCode = errorCode ?? SandboxErrorCodes.UnexpectedResponse;
 
-        throw new SandboxApiException(
+        return new SandboxApiException(
             message: message,
             statusCode: (int)response.StatusCode,
             requestId: requestId,

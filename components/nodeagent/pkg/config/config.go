@@ -32,6 +32,7 @@ import (
 
 	"github.com/alibaba/opensandbox/nodeagent/pkg/api"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/identity"
+	"github.com/alibaba/opensandbox/nodeagent/pkg/internal/recordcost"
 )
 
 // Sink names supported by the compiled-in registrations.
@@ -59,6 +60,7 @@ type Config struct {
 	Sources              []string
 	Sink                 string
 	LogRoot              string
+	VMConsoleRoot        string
 	SyscallCgroupRoot    string
 	StateDir             string
 	StateMaxBytes        int64
@@ -102,6 +104,7 @@ func Load() (Config, error) {
 		Sources:            parseSources(envDefault("NODEAGENT_SOURCES", api.SourceNameContainerLogs), &errs),
 		Sink:               envDefault("NODEAGENT_SINKS", SinkFile),
 		LogRoot:            envDefault("NODEAGENT_LOG_ROOT", "/var/log/pods"),
+		VMConsoleRoot:      envDefault("NODEAGENT_VM_CONSOLE_ROOT", "/var/lib/fast-sandbox/firecracker"),
 		SyscallCgroupRoot:  envDefault("NODEAGENT_SYSCALL_CGROUP_ROOT", "/host/sys/fs/cgroup"),
 		StateDir:           envDefault("NODEAGENT_STATE_DIR", "/var/lib/opensandbox/nodeagent"),
 		FilePath:           strings.TrimSpace(os.Getenv("NODEAGENT_FILE_PATH")),
@@ -163,6 +166,17 @@ func (c Config) validate() []error {
 		errs = append(errs, fmt.Errorf("NODEAGENT_STATE_DIR: %w", err))
 	}
 	containerLogsEnabled := c.HasSource(api.SourceNameContainerLogs)
+	if c.HasSource(api.SourceNameVMConsole) {
+		if c.PerSandboxQueueBytes < recordcost.MinVMConsoleQueueBytes {
+			errs = append(errs, fmt.Errorf("vm-console requires a per-sandbox queue of at least %d bytes", recordcost.MinVMConsoleQueueBytes))
+		}
+		if err := validateAbsolutePath(c.VMConsoleRoot); err != nil {
+			errs = append(errs, fmt.Errorf("NODEAGENT_VM_CONSOLE_ROOT: %w", err))
+		}
+		if pathsOverlap(c.StateDir, c.VMConsoleRoot) || c.FilePath != "" && pathsOverlap(c.FilePath, c.VMConsoleRoot) {
+			errs = append(errs, errors.New("VM console root must not overlap state or output paths"))
+		}
+	}
 	if containerLogsEnabled {
 		if err := validateAbsolutePath(c.LogRoot); err != nil {
 			errs = append(errs, fmt.Errorf("NODEAGENT_LOG_ROOT: %w", err))
@@ -206,7 +220,7 @@ func (c Config) validate() []error {
 	if containerLogsEnabled {
 		if c.MaxLineBytes > 1<<30 {
 			errs = append(errs, errors.New("NODEAGENT_MAX_LINE_BYTES must not exceed 1 GiB"))
-		} else if int64(c.MaxLineBytes)+512 > c.PerSandboxQueueBytes {
+		} else if recordcost.ContainerLogBytes(int64(c.MaxLineBytes), c.LogRoot, c.NodeName, c.ClusterID) > c.PerSandboxQueueBytes {
 			errs = append(errs, errors.New("NODEAGENT_MAX_LINE_BYTES plus record overhead must fit the per-sandbox queue budget"))
 		}
 	}
@@ -260,7 +274,6 @@ func parseSources(raw string, errs *[]error) []string {
 	return sources
 }
 
-// HasSource reports whether name is enabled in the configured Source set.
 func (c Config) HasSource(name string) bool {
 	for _, source := range c.Sources {
 		if source == name {

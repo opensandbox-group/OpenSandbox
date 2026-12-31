@@ -51,6 +51,20 @@ jobs:
           DOCS_BASE: ${{ hashFiles('docs/public/CNAME') != '' && '/' || steps.pages.outputs.base_path }}
         run: pnpm docs:build
 
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.26.11"
+          cache-dependency-path: benchmark/tools/go.sum
+
+      - name: Render archived benchmark reports
+        run: |
+          make -C benchmark/tools build
+          for report in benchmark/reports/*/report.json; do
+            run=$(basename "$(dirname "$report")")
+            benchmark/tools/bin/opensandbox-bench plot "$report" --output "docs/.vitepress/dist/benchmarks/$run/index.html"
+          done
+
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v4
         with:

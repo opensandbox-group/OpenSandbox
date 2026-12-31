@@ -22,14 +22,17 @@ This is the sync counterpart of :mod:`opensandbox.services.filesystem`.
 
 from collections.abc import Iterator
 from io import IOBase
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from opensandbox.models.filesystem import (
     ContentReplaceEntry,
     ContentReplaceResult,
     DirectoryListEntry,
     EntryInfo,
+    FilesystemWatch,
     MoveEntry,
+    ReadBytesResponse,
+    ReadBytesStream,
     SearchEntry,
     SetPermissionEntry,
     WriteEntry,
@@ -156,13 +159,15 @@ class FilesystemSync(Protocol):
         """
         Write content to a single file (convenience method).
 
+        Isolated-session writes use session ownership.
+
         Args:
             path: Destination file path.
             data: Content to write (str/bytes/file-like).
             encoding: Character encoding (when data is str).
             mode: Unix file permissions (implementation-defined).
-            owner: Owner username.
-            group: Group name.
+            owner: Owner name or decimal UID string on ordinary Unix routes.
+            group: Group name or decimal GID string on ordinary Unix routes.
 
         Raises:
             SandboxException: If the operation fails.
@@ -298,5 +303,64 @@ class FilesystemSync(Protocol):
 
         Raises:
             SandboxException: If the operation fails.
+        """
+        ...
+
+
+@runtime_checkable
+class DownloadFilesystemSync(FilesystemSync, Protocol):
+    """Optional filesystem capability for HTTP download response metadata."""
+
+    def read_bytes_detailed(
+        self,
+        path: str,
+        *,
+        range_header: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> ReadBytesResponse[bytes]: ...
+
+    def read_bytes_stream_detailed(
+        self,
+        path: str,
+        *,
+        chunk_size: int = 64 * 1024,
+        range_header: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> ReadBytesResponse[ReadBytesStream]: ...
+
+
+@runtime_checkable
+class WatchFilesystemSync(FilesystemSync, Protocol):
+    """Optional filesystem capability for watching a directory."""
+
+    def watch(
+        self,
+        path: str,
+        *,
+        recursive: bool = False,
+        events: list[str] | None = None,
+    ) -> FilesystemWatch:
+        """
+        Watch a directory for changes.
+
+        The request starts when the first event is read; the first event is
+        ``init``, once the watch is live. Leave its context (or ``close()``
+        it) from the thread that reads it. An ``error`` event is delivered,
+        and reading on raises SandboxException with code
+        FILESYSTEM_WATCH_FAILED. After the watched directory is removed or
+        moved, iteration ends. A stream that stops in any other way, such as
+        a lost connection, raises SandboxException with code
+        FILESYSTEM_WATCH_INTERRUPTED. The watch is never resumed: events in a
+        gap would be lost unseen, so rescan and watch again.
+
+        Args:
+            path: Directory to watch
+            recursive: Also watch subdirectories, including ones created later
+            events: Deliver only these change types (``create``, ``write``,
+                ``remove``, ``rename``, ``chmod``); None or empty for all. ``init``,
+                ``overflow``, ``error`` and the event that ends the stream are
+                always delivered.
         """
         ...

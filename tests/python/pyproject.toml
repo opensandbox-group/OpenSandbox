@@ -20,7 +20,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-    { name = "OpenSandbox Team", email = "ninan.nn@alibaba-inc.com" }
+    { name = "OpenSandbox Team" }
 ]
 dependencies = [
     "pytest>=9.0.3",
@@ -29,8 +29,9 @@ dependencies = [
     "pytest-timeout>=2.1.0",
     "pytest-order>=1.2.0",
     "pydantic>=2.0.0",
-    "opensandbox",
+    "opensandbox[resolver-auth]",
     "opensandbox-code-interpreter",
+    "opensandbox-cli",
     "redis>=5.0,<6.0",
 ]
 
@@ -44,12 +45,14 @@ dev = [
 # This is a test runner project (no importable package); don't try to build/install it.
 package = false
 constraint-dependencies = [
+    "cryptography>=43.0.0",
     "pyjwt>=2.14.0",
 ]
 
 [tool.uv.sources]
 opensandbox = { path = "../../sdks/sandbox/python", editable = true }
 opensandbox-code-interpreter = { path = "../../sdks/code-interpreter/python", editable = true }
+opensandbox-cli = { path = "../../cli", editable = true }
 
 [build-system]
 requires = ["hatchling"]

@@ -38,7 +38,7 @@ GIT_COMMIT=${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo "unknown")}
 BUILD_TIME=${BUILD_TIME:-$(default_build_time)}
 BUILD_METADATA_FILE=${BUILD_METADATA_FILE:-build/egress-image-metadata.json}
 BUILD_ARGS=()
-for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS; do
+for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS GOPROXY APT_MIRROR PIP_INDEX_URL; do
   build_arg_if_set "${name}"
 done
 REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || realpath "$(dirname "$0")/../..")
@@ -64,11 +64,11 @@ fi
 
 PUSH=${PUSH:-true}
 if [ "$PUSH" == "true" ]; then
-  PLATFORM="linux/amd64,linux/arm64"
+  PLATFORM=${PLATFORM:-linux/amd64,linux/arm64}
   EXPORTER=(--push)
 else
   # dry-run / local rehearsal: single-arch, load into the local docker
-  PLATFORM="linux/amd64"
+  PLATFORM=${PLATFORM:-linux/amd64}
   EXPORTER=(--load)
 fi
 

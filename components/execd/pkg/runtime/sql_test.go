@@ -25,6 +25,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInitDBRetriesAfterConnectionFailure(t *testing.T) {
+	orig := sandboxMySQLDSN
+	t.Cleanup(func() { sandboxMySQLDSN = orig })
+	sandboxMySQLDSN = "root:@tcp(127.0.0.1:1)/?timeout=200ms&readTimeout=200ms&writeTimeout=200ms"
+
+	c := NewController("", "")
+	err1 := c.initDB()
+	require.Error(t, err1)
+	require.NotContains(t, err1.Error(), "db is not initialized")
+
+	err2 := c.initDB()
+	require.Error(t, err2)
+	require.NotContains(t, err2.Error(), "db is not initialized")
+}
+
 func TestExecuteSelectSQLQuery_Success(t *testing.T) {
 	driver := &stubDriver{
 		columns: []string{"id", "name"},
@@ -75,6 +90,84 @@ func TestExecuteSelectSQLQuery_Success(t *testing.T) {
 	require.Equal(t, "bob", qr.Rows[1][1])
 }
 
+func TestExecuteSelectSQLQuery_RendersByteColumnsAsText(t *testing.T) {
+	driver := &stubDriver{
+		columns: []string{"id", "name", "note"},
+		rows: [][]driver.Value{
+			{int64(1), []byte("alice"), nil},
+		},
+	}
+	db := newStubDB(t, driver)
+
+	c := NewController("", "")
+	c.db = db
+
+	var (
+		gotResult map[string]any
+		gotError  *execute.ErrorOutput
+	)
+	req := &ExecuteCodeRequest{
+		Code: "SELECT * FROM users",
+		Hooks: ExecuteResultHook{
+			OnExecuteResult: func(result map[string]any, _ int) {
+				gotResult = result
+			},
+			OnExecuteError: func(err *execute.ErrorOutput) {
+				gotError = err
+			},
+			OnExecuteComplete: func(time.Duration) {},
+		},
+	}
+
+	require.NoError(t, c.executeSelectSQLQuery(context.Background(), req))
+	require.Nil(t, gotError, "unexpected error hook")
+
+	var qr QueryResult
+	require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
+	require.Len(t, qr.Rows, 1)
+	require.Equal(t, []any{"1", "alice", nil}, qr.Rows[0])
+}
+
+func TestExecuteSelectSQLQuery_PreservesNonUTF8ByteColumns(t *testing.T) {
+	driver := &stubDriver{
+		columns: []string{"id", "payload"},
+		rows: [][]driver.Value{
+			{int64(1), []byte{0xFF, 0xFE}},
+		},
+	}
+	db := newStubDB(t, driver)
+
+	c := NewController("", "")
+	c.db = db
+
+	var (
+		gotResult map[string]any
+		gotError  *execute.ErrorOutput
+	)
+	req := &ExecuteCodeRequest{
+		Code: "SELECT * FROM blobs",
+		Hooks: ExecuteResultHook{
+			OnExecuteResult: func(result map[string]any, _ int) {
+				gotResult = result
+			},
+			OnExecuteError: func(err *execute.ErrorOutput) {
+				gotError = err
+			},
+			OnExecuteComplete: func(time.Duration) {},
+		},
+	}
+
+	require.NoError(t, c.executeSelectSQLQuery(context.Background(), req))
+	require.Nil(t, gotError, "unexpected error hook")
+
+	var qr QueryResult
+	require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
+	require.Len(t, qr.Rows, 1)
+	// Non-UTF-8 bytes keep the lossless byte-list rendering; json.Marshal
+	// would otherwise silently replace them with U+FFFD.
+	require.Equal(t, []any{"1", "[255 254]"}, qr.Rows[0])
+}
+
 func TestExecuteUpdateSQLQuery_Success(t *testing.T) {
 	driver := &stubDriver{
 		execRowsAffected: 3,
@@ -119,4 +212,97 @@ func TestExecuteUpdateSQLQuery_Success(t *testing.T) {
 	require.Len(t, qr.Rows, 1, "unexpected rows length")
 	require.Len(t, qr.Rows[0], 1, "unexpected row entry length")
 	require.Equal(t, float64(3), qr.Rows[0][0])
+}
+
+func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
+	tests := []struct {
+		code        string
+		wantColumns []string
+	}{
+		{code: "SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "-- report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nSELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "/*+ report */ SELECT name FROM users", wantColumns: []string{"name"}},
+		{code: "# report\nWITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "WITH/* report */ u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "\v/* report */ \f-- daily\r\n# report\nshow tables", wantColumns: []string{"name"}},
+		{code: "SELECT/* report */ name FROM users", wantColumns: []string{"name"}},
+		{code: "SHOW/* report */ TABLES", wantColumns: []string{"name"}},
+		{code: "\vSELECT\f name FROM users", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "/* report */ WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH/* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "WITH /* report */ u AS (SELECT 1) UPDATE users SET name = 'bob'", wantColumns: []string{"name"}},
+		{code: "/* report */ UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "SELECT*FROM users", wantColumns: []string{"name"}},
+		{code: "SELECT(name)FROM users", wantColumns: []string{"name"}},
+		{code: "select`name` from users", wantColumns: []string{"name"}},
+		{code: "SELECT'alice'", wantColumns: []string{"name"}},
+		{code: "SELECT@@version", wantColumns: []string{"name"}},
+		{code: "SELECT-1", wantColumns: []string{"name"}},
+		{code: "/* report */SELECT*FROM users", wantColumns: []string{"name"}},
+		{code: "(SELECT name FROM users)", wantColumns: []string{"name"}},
+		{code: "( /* report */ (SELECT name FROM users) UNION (TABLE users))", wantColumns: []string{"name"}},
+		{code: "UPDATE`users` SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+		{code: "SHOW TABLES", wantColumns: []string{"name"}},
+		{code: "describe users", wantColumns: []string{"name"}},
+		{code: "DESC users", wantColumns: []string{"name"}},
+		{code: "EXPLAIN SELECT * FROM users", wantColumns: []string{"name"}},
+		{code: "WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
+		{code: "TABLE users", wantColumns: []string{"name"}},
+		{code: "VALUES ROW(1)", wantColumns: []string{"name"}},
+		{code: "UPDATE users SET name = 'bob'", wantColumns: []string{"affected_rows"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code, func(t *testing.T) {
+			c := NewController("", "")
+			c.db = newStubDB(t, &stubDriver{
+				columns:          []string{"name"},
+				rows:             [][]driver.Value{{"alice"}},
+				execRowsAffected: 1,
+			})
+
+			var gotResult map[string]any
+			req := &ExecuteCodeRequest{
+				Code: tt.code,
+				Hooks: ExecuteResultHook{
+					OnExecuteInit: func(string) {},
+					OnExecuteResult: func(result map[string]any, _ int) {
+						gotResult = result
+					},
+					OnExecuteError: func(err *execute.ErrorOutput) {
+						t.Fatalf("unexpected error: %+v", err)
+					},
+					OnExecuteComplete: func(time.Duration) {},
+				},
+			}
+
+			require.NoError(t, c.runSQL(context.Background(), req))
+
+			var qr QueryResult
+			require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
+			require.Equal(t, tt.wantColumns, qr.Columns)
+			if tt.wantColumns[0] == "name" {
+				require.Equal(t, [][]any{{"alice"}}, qr.Rows)
+			} else {
+				require.Equal(t, [][]any{{float64(1)}}, qr.Rows)
+			}
+		})
+	}
+}
+
+func TestReturnsRowsMySQLWhitespaceAndExecutableComments(t *testing.T) {
+	// The dispatcher does not evaluate version-dependent executable comments.
+	require.False(t, returnsRows("/*!40101 SELECT name FROM users */"))
+	require.False(t, returnsRows("\u00a0SELECT name FROM users"))
+	require.False(t, returnsRows("SELECT\u2028name FROM users"))
+}
+
+func TestReturnsRowsKeywordEndsWithTheIdentifier(t *testing.T) {
+	// These are identifiers that only start like a keyword.
+	for _, query := range []string{"SELECT1", "SELECT_name FROM users", "SELECT$x", "SELECTé", "SHOWS TABLES"} {
+		require.False(t, returnsRows(query), query)
+	}
 }

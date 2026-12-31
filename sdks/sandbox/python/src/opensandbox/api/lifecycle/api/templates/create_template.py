@@ -55,27 +55,42 @@ def _parse_response(
         return response_201
 
     if response.status_code == 400:
-        response_400 = ErrorResponse.from_dict(response.json())
+        try:
+            response_400 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_400
 
     if response.status_code == 401:
-        response_401 = ErrorResponse.from_dict(response.json())
+        try:
+            response_401 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_401
 
     if response.status_code == 409:
-        response_409 = ErrorResponse.from_dict(response.json())
+        try:
+            response_409 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_409
 
     if response.status_code == 501:
-        response_501 = ErrorResponse.from_dict(response.json())
+        try:
+            response_501 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_501
 
     if response.status_code == 503:
-        response_503 = ErrorResponse.from_dict(response.json())
+        try:
+            response_503 = ErrorResponse.from_dict(response.json())
+        except (ValueError, TypeError, KeyError):
+            return None
 
         return response_503
 
@@ -101,17 +116,17 @@ def sync_detailed(
     client: AuthenticatedClient | Client,
     body: CreateFsbTemplateRequest,
 ) -> Response[ErrorResponse | FsbTemplate]:
-    """Create a fsb template
+    r"""Create a fsb template
 
      Declares a golden-image build executed by fast-sandbox.
-    Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+    Available on the Kubernetes runtime (`runtime.type = \"kubernetes\"` with FastPath configured);
     501 otherwise (e.g. the Docker runtime).
 
     The build is asynchronous: the response carries `status.phase: Pending`;
     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
     `status.message`). Only `Succeeded` templates can back template-based
     sandbox creation. Kernel, execd and guest init are server-side build
-    inputs supplied from the `[fsb]` configuration, not client fields.
+    inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Templates are tenant-private: every template is scoped to the
     requester's fast-sandbox namespace.
@@ -122,7 +137,7 @@ def sync_detailed(
             The server persists the build intent, projects it onto a
             SandboxTemplate CRD, and reports the asynchronous build through the
             template status. Kernel, execd and guest init are server-side build
-            inputs supplied from the `[fsb]` configuration, not client fields.
+            inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -148,17 +163,17 @@ def sync(
     client: AuthenticatedClient | Client,
     body: CreateFsbTemplateRequest,
 ) -> ErrorResponse | FsbTemplate | None:
-    """Create a fsb template
+    r"""Create a fsb template
 
      Declares a golden-image build executed by fast-sandbox.
-    Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+    Available on the Kubernetes runtime (`runtime.type = \"kubernetes\"` with FastPath configured);
     501 otherwise (e.g. the Docker runtime).
 
     The build is asynchronous: the response carries `status.phase: Pending`;
     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
     `status.message`). Only `Succeeded` templates can back template-based
     sandbox creation. Kernel, execd and guest init are server-side build
-    inputs supplied from the `[fsb]` configuration, not client fields.
+    inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Templates are tenant-private: every template is scoped to the
     requester's fast-sandbox namespace.
@@ -169,7 +184,7 @@ def sync(
             The server persists the build intent, projects it onto a
             SandboxTemplate CRD, and reports the asynchronous build through the
             template status. Kernel, execd and guest init are server-side build
-            inputs supplied from the `[fsb]` configuration, not client fields.
+            inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -190,17 +205,17 @@ async def asyncio_detailed(
     client: AuthenticatedClient | Client,
     body: CreateFsbTemplateRequest,
 ) -> Response[ErrorResponse | FsbTemplate]:
-    """Create a fsb template
+    r"""Create a fsb template
 
      Declares a golden-image build executed by fast-sandbox.
-    Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+    Available on the Kubernetes runtime (`runtime.type = \"kubernetes\"` with FastPath configured);
     501 otherwise (e.g. the Docker runtime).
 
     The build is asynchronous: the response carries `status.phase: Pending`;
     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
     `status.message`). Only `Succeeded` templates can back template-based
     sandbox creation. Kernel, execd and guest init are server-side build
-    inputs supplied from the `[fsb]` configuration, not client fields.
+    inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Templates are tenant-private: every template is scoped to the
     requester's fast-sandbox namespace.
@@ -211,7 +226,7 @@ async def asyncio_detailed(
             The server persists the build intent, projects it onto a
             SandboxTemplate CRD, and reports the asynchronous build through the
             template status. Kernel, execd and guest init are server-side build
-            inputs supplied from the `[fsb]` configuration, not client fields.
+            inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -235,17 +250,17 @@ async def asyncio(
     client: AuthenticatedClient | Client,
     body: CreateFsbTemplateRequest,
 ) -> ErrorResponse | FsbTemplate | None:
-    """Create a fsb template
+    r"""Create a fsb template
 
      Declares a golden-image build executed by fast-sandbox.
-    Available on Kubernetes-backed runtimes (`kubernetes` and `fsb`);
+    Available on the Kubernetes runtime (`runtime.type = \"kubernetes\"` with FastPath configured);
     501 otherwise (e.g. the Docker runtime).
 
     The build is asynchronous: the response carries `status.phase: Pending`;
     poll `GET /templates/{templateId}` until `Succeeded` (or `Failed` with
     `status.message`). Only `Succeeded` templates can back template-based
     sandbox creation. Kernel, execd and guest init are server-side build
-    inputs supplied from the `[fsb]` configuration, not client fields.
+    inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Templates are tenant-private: every template is scoped to the
     requester's fast-sandbox namespace.
@@ -256,7 +271,7 @@ async def asyncio(
             The server persists the build intent, projects it onto a
             SandboxTemplate CRD, and reports the asynchronous build through the
             template status. Kernel, execd and guest init are server-side build
-            inputs supplied from the `[fsb]` configuration, not client fields.
+            inputs supplied from the `[kubernetes]` configuration, not client fields.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

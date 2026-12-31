@@ -30,7 +30,11 @@ from opensandbox.exceptions import (
     PoolEmptyException,
     PoolNotRunningException,
 )
-from opensandbox.models.sandboxes import PlatformSpec
+from opensandbox.models.sandboxes import (
+    CredentialProxyConfig,
+    NetworkPolicy,
+    PlatformSpec,
+)
 from opensandbox.pool import (
     AcquirePolicy,
     AsyncPoolConfig,
@@ -606,6 +610,58 @@ async def test_async_reconcile_returns_without_waiting_for_submitted_warmup() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("policy", list(AcquirePolicy))
+@pytest.mark.parametrize("failure", ["remove_idle", "get_destroy_state"])
+async def test_acquire_store_outage_after_stale_connect(
+    policy: AcquirePolicy, failure: str
+) -> None:
+    from opensandbox.exceptions import PoolStateStoreUnavailableException
+    from opensandbox.pool_types import PoolDestroyState
+
+    class OutageStore(InMemoryAsyncPoolStateStore):
+        offline = False
+
+        async def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
+            self.offline = True
+            if failure == "remove_idle":
+                raise PoolStateStoreUnavailableException(failure, OSError())
+            await super().remove_idle(pool_name, sandbox_id)
+
+        async def get_destroy_state(self, pool_name: str) -> PoolDestroyState:
+            if self.offline:
+                raise PoolStateStoreUnavailableException("get_destroy_state", OSError())
+            return await super().get_destroy_state(pool_name)
+
+    FakeAsyncSandbox.reset()
+    store = OutageStore()
+    await store.set_idle_entry_ttl("pool", timedelta(seconds=30))
+    await store.put_idle("pool", "near")
+    await store.set_idle_entry_ttl("pool", timedelta(hours=1))
+    await store.put_idle("pool", "stale-1")
+    manager = FakeAsyncManager()
+    pool = _create_pool(max_idle=0, store=store, manager=manager)
+    await pool.start()
+    try:
+        if policy in (
+            AcquirePolicy.DIRECT_CREATE,
+            AcquirePolicy.RETRY_NEXT_IDLE_THEN_CREATE,
+        ):
+            sandbox = await pool.acquire(policy=policy)
+            assert sandbox.id == "created-1"
+        else:
+            with pytest.raises(PoolStateStoreUnavailableException):
+                await pool.acquire(policy=policy)
+            assert FakeAsyncSandbox.created_count == 0
+
+        async def both_killed() -> bool:
+            return sorted(manager.killed) == ["near", "stale-1"]
+
+        await _eventually(both_killed)
+    finally:
+        await pool.shutdown(False)
+
+
+@pytest.mark.asyncio
 async def test_async_acquire_fail_fast_stale_idle_raises_and_kills_candidate() -> None:
     store = InMemoryAsyncPoolStateStore()
     await store.put_idle("pool", "stale-1")
@@ -777,6 +833,100 @@ async def test_async_acquire_direct_create_forwards_pool_creation_platform() -> 
         await pool.acquire()
 
         assert captured_kwargs["platform"] == PlatformSpec(os="linux", arch="arm64")
+    finally:
+        await pool.shutdown(False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warmup", [False, True], ids=["direct", "warmup"])
+@pytest.mark.parametrize(
+    "credential_proxy",
+    [None, CredentialProxyConfig(enabled=False), CredentialProxyConfig(enabled=True)],
+    ids=["omitted", "disabled", "enabled"],
+)
+async def test_async_pool_creation_forwards_credential_proxy(
+    warmup: bool, credential_proxy: CredentialProxyConfig | None
+) -> None:
+    captured_kwargs: dict[str, Any] = {}
+
+    class CapturingAsyncSandbox(FakeAsyncSandbox):
+        @classmethod
+        async def create(cls, *args: Any, **kwargs: Any) -> CapturingAsyncSandbox:
+            captured_kwargs.update(kwargs)
+            return cls("created-with-credential-proxy")
+
+    network_policy = NetworkPolicy(defaultAction="deny")
+    spec_kwargs = {"credential_proxy": credential_proxy} if credential_proxy else {}
+    pool = SandboxPoolAsync(
+        pool_name="pool",
+        max_idle=1 if warmup else 0,
+        state_store=InMemoryAsyncPoolStateStore(),
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(
+            image="ubuntu:22.04", network_policy=network_policy, **spec_kwargs
+        ),
+        sandbox_manager_factory=lambda config: _manager_factory(FakeAsyncManager()),  # type: ignore[arg-type]
+        sandbox_factory=CapturingAsyncSandbox,  # type: ignore[arg-type]
+    )
+    await pool.start()
+    try:
+        if warmup:
+            await _eventually(lambda: _idle_count_equals(pool, 1))
+        else:
+            await pool.acquire()
+
+        if credential_proxy is None:
+            assert "credential_proxy" not in captured_kwargs
+        else:
+            assert captured_kwargs["credential_proxy"] is credential_proxy
+        assert captured_kwargs["network_policy"] is network_policy
+    finally:
+        await pool.shutdown(False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warmup", [False, True], ids=["direct", "warmup"])
+async def test_async_pool_creation_supports_legacy_factory(warmup: bool) -> None:
+    class LegacySandbox(FakeAsyncSandbox):
+        @classmethod
+        async def create(
+            cls,
+            image: Any,
+            *,
+            timeout: Any,
+            ready_timeout: Any,
+            env: Any,
+            metadata: Any,
+            resource: Any,
+            network_policy: Any,
+            platform: Any,
+            extensions: Any,
+            secure_access: Any,
+            entrypoint: Any,
+            volumes: Any,
+            connection_config: Any,
+            health_check: Any,
+            health_check_polling_interval: Any,
+            skip_health_check: Any,
+        ) -> LegacySandbox:
+            return cls("legacy-factory-sandbox")
+
+    pool = SandboxPoolAsync(
+        pool_name="pool",
+        max_idle=1 if warmup else 0,
+        state_store=InMemoryAsyncPoolStateStore(),
+        connection_config=ConnectionConfig(),
+        creation_spec=PoolCreationSpec(image="ubuntu:22.04"),
+        sandbox_manager_factory=lambda config: _manager_factory(FakeAsyncManager()),  # type: ignore[arg-type]
+        sandbox_factory=LegacySandbox,  # type: ignore[arg-type]
+    )
+    await pool.start()
+    try:
+        if warmup:
+            await _eventually(lambda: _idle_count_equals(pool, 1))
+        else:
+            sandbox = await pool.acquire()
+            assert sandbox.id == "legacy-factory-sandbox"
     finally:
         await pool.shutdown(False)
 
@@ -1752,13 +1902,7 @@ async def test_async_acquire_retry_next_idle_raises_on_state_store_outage() -> N
 async def test_async_acquire_then_create_falls_through_when_full_state_store_outage_also_fails_namespace_check() -> (
     None
 ):
-    """Regression for Codex round-5 P2: previously, when the full state store was down
-    (Redis outage affecting *all* methods, not just try_take_idle), acquire aborted at
-    the pre-loop `_ensure_pool_namespace_active` call before the fallthrough branch
-    could run. RETRY_NEXT_IDLE_THEN_CREATE is documented to degrade to direct-create
-    during store outages (OSEP-0005); this test proves the namespace check no longer
-    breaks that guarantee.
-    """
+    """Namespace checks must not prevent direct-create fallback during a full store outage."""
     from opensandbox.exceptions import PoolStateStoreUnavailableException
 
     FakeAsyncSandbox.reset()

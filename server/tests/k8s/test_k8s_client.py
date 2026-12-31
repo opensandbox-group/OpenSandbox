@@ -46,7 +46,6 @@ class TestK8sClient:
             mock_load.assert_called_once()
 
     def test_insecure_skip_tls_verify_disables_certificate_validation(self):
-        """Verify optional TLS verification bypass is applied to the default config."""
         runtime_config = KubernetesRuntimeConfig(
             kubeconfig_path=None,
             insecure_skip_tls_verify=True,
@@ -106,7 +105,6 @@ class TestK8sClient:
             assert mock_api_class.call_count == 1
     
     def test_get_core_v1_api_creates_on_first_call(self, k8s_runtime_config):
-        """Verify API client is created on first call, not at init time."""
         with patch('kubernetes.config.load_kube_config'), \
              patch('kubernetes.client.CoreV1Api') as mock_api_class:
 
@@ -173,25 +171,28 @@ class TestK8sClient:
             group="g", version="v1", namespace="ns", plural="foos", body=body
         )
 
-    def test_create_custom_object_invalidates_informer(self, k8s_runtime_config):
-        """A successful create invalidates without writing its direct response."""
+    def test_create_custom_object_tracks_write_in_informer(self, k8s_runtime_config):
+        """A successful create hands its response to the informer, not the cache."""
         c = self._make_client(k8s_runtime_config)
         created = {"metadata": {"name": "foo-1", "resourceVersion": "11"}}
         c._custom_objects_api.create_namespaced_custom_object.return_value = created
         fake_informer = self._attach_informer(c, MagicMock())
+        fake_informer.write_sequence = 7
         result = c.create_custom_object("g", "v1", "ns", "foos", {"metadata": {"name": "foo-1"}})
         assert result == created
-        fake_informer.invalidate.assert_called_once_with()
+        fake_informer.track_write.assert_called_once_with(created, start_sequence=7)
+        fake_informer.invalidate.assert_not_called()
 
-    def test_patch_custom_object_invalidates_informer(self, k8s_runtime_config):
-        """A successful patch invalidates without writing its direct response."""
+    def test_patch_custom_object_tracks_write_in_informer(self, k8s_runtime_config):
+        """A successful patch hands its response to the informer, not the cache."""
         c = self._make_client(k8s_runtime_config)
         patched = {"metadata": {"name": "foo-1", "resourceVersion": "12"}}
         c._custom_objects_api.patch_namespaced_custom_object.return_value = patched
         fake_informer = self._attach_informer(c, MagicMock())
         result = c.patch_custom_object("g", "v1", "ns", "foos", "foo-1", {"spec": {"x": 1}})
         assert result == patched
-        fake_informer.invalidate.assert_called_once_with()
+        fake_informer.track_write.assert_called_once_with(patched)
+        fake_informer.invalidate.assert_not_called()
 
     @pytest.mark.parametrize(
         "response",
@@ -201,31 +202,29 @@ class TestK8sClient:
             None,
         ],
     )
-    def test_delete_custom_object_invalidates_for_any_response(
+    def test_delete_custom_object_tracks_delete_for_any_response(
         self, k8s_runtime_config, response
     ):
-        """Delete response shape never becomes cache state."""
+        """Every successful delete response is handed to the informer."""
         c = self._make_client(k8s_runtime_config)
         c._custom_objects_api.delete_namespaced_custom_object.return_value = response
         fake_informer = self._attach_informer(c, MagicMock())
         c.delete_custom_object("g", "v1", "ns", "foos", "foo-1")
-        fake_informer.invalidate.assert_called_once_with()
+        fake_informer.track_delete.assert_called_once_with("foo-1", response)
+        fake_informer.invalidate.assert_not_called()
 
     def test_write_paths_skip_cache_when_no_informer(self, k8s_runtime_config):
-        """Write paths must not crash when no informer has been started yet."""
         c = self._make_client(k8s_runtime_config)
         c._custom_objects_api.create_namespaced_custom_object.return_value = {"metadata": {"name": "x"}}
         c._custom_objects_api.patch_namespaced_custom_object.return_value = {"metadata": {"name": "x"}}
         c.config = MagicMock(read_qps=0.0, write_qps=0.0)
-        # No informers registered → _lookup_informer returns None
         c.create_custom_object("g", "v1", "ns", "foos", {"metadata": {"name": "x"}})
         c.patch_custom_object("g", "v1", "ns", "foos", "x", {})
         c.delete_custom_object("g", "v1", "ns", "foos", "x")
         assert c._informers == {}
 
     @pytest.mark.parametrize("operation", ["create", "patch", "delete"])
-    def test_failed_write_does_not_invalidate(self, k8s_runtime_config, operation):
-        """Only mutations confirmed successful invalidate the informer."""
+    def test_failed_write_does_not_touch_informer(self, k8s_runtime_config, operation):
         c = self._make_client(k8s_runtime_config)
         fake_informer = self._attach_informer(c, MagicMock())
         api_method = getattr(
@@ -247,6 +246,8 @@ class TestK8sClient:
                 c.delete_custom_object("g", "v1", "ns", "foos", "foo")
 
         fake_informer.invalidate.assert_not_called()
+        fake_informer.track_write.assert_not_called()
+        fake_informer.track_delete.assert_not_called()
 
     def test_get_custom_object_returns_none_on_404(self, k8s_runtime_config):
         c = self._make_client(k8s_runtime_config)
@@ -260,6 +261,19 @@ class TestK8sClient:
         c._custom_objects_api.get_namespaced_custom_object.return_value = obj
         result = c.get_custom_object("g", "v1", "ns", "foos", "foo-1")
         assert result == obj
+
+    def test_get_custom_object_without_cache_reads_api(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        self._attach_real_informer(
+            c, [{"metadata": {"name": "foo-1", "resourceVersion": "1"}}]
+        )
+        live = {"metadata": {"name": "foo-1", "resourceVersion": "2"}}
+        c._custom_objects_api.get_namespaced_custom_object.return_value = live
+
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo-1")["metadata"][
+            "resourceVersion"
+        ] == "1"
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo-1", use_cache=False) == live
 
     def test_late_patch_and_get_responses_cannot_revive_watch_deleted_object(
         self, k8s_runtime_config
@@ -292,34 +306,138 @@ class TestK8sClient:
         assert informer._resource_version == "rv:deleted"
         assert informer._invalidation_generation == generation
 
-    @pytest.mark.parametrize("operation", ["create", "foreground_delete"])
-    def test_mutation_forces_get_and_list_to_live_api(self, k8s_runtime_config, operation):
-        """Reads cannot serve the pre-mutation cache until LIST republishes it."""
+    @pytest.mark.parametrize("operation", ["create", "patch", "foreground_delete"])
+    def test_write_bypasses_cache_only_for_written_object_until_watch_confirms(
+        self, k8s_runtime_config, operation
+    ):
+        """Reads of the written object and lists go live until WATCH shows the write.
+
+        Untouched objects keep being served from the cache throughout.
+        """
         c = self._make_client(k8s_runtime_config)
         old = {"metadata": {"name": "foo", "resourceVersion": "old"}}
-        informer = self._attach_real_informer(c, [old])
-        live = {"metadata": {"name": "foo", "resourceVersion": "live"}}
+        other = {"metadata": {"name": "other", "resourceVersion": "other-1"}}
+        informer = self._attach_real_informer(c, [old, other])
+        name = "bar" if operation == "create" else "foo"
+        live = {"metadata": {"name": name, "resourceVersion": "live"}}
         if operation == "foreground_delete":
             live["metadata"].update(
                 deletionTimestamp="2026-10-09T07:00:00Z",
                 finalizers=["foregroundDeletion"],
             )
-            c._custom_objects_api.delete_namespaced_custom_object.return_value = live
-        c._custom_objects_api.get_namespaced_custom_object.return_value = live
-        c._custom_objects_api.list_namespaced_custom_object.return_value = {"items": [live]}
+        api = MagicMock()
+        c._custom_objects_api = api
+        api.create_namespaced_custom_object.return_value = live
+        api.patch_namespaced_custom_object.return_value = live
+        api.delete_namespaced_custom_object.return_value = live
+        api.get_namespaced_custom_object.return_value = live
+        api.list_namespaced_custom_object.return_value = {"items": [live, other]}
 
         if operation == "create":
             c.create_custom_object("g", "v1", "ns", "foos", {"metadata": {"name": "bar"}})
+        elif operation == "patch":
+            c.patch_custom_object("g", "v1", "ns", "foos", "foo", {"spec": {"x": 1}})
         else:
             c.delete_custom_object("g", "v1", "ns", "foos", "foo", propagation_policy="Foreground")
-        assert informer.get_if_synced("foo") is None
-        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is live
-        assert c.list_custom_objects("g", "v1", "ns", "foos") == [live]
-        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
-        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
-        assert informer._cache["foo"] is old
 
-    def test_delete_then_late_patch_response_only_invalidates(self, k8s_runtime_config):
+        assert c.get_custom_object("g", "v1", "ns", "foos", name) is live
+        assert c.list_custom_objects("g", "v1", "ns", "foos") == [live, other]
+        assert c.get_custom_object("g", "v1", "ns", "foos", "other") is other
+        api.get_namespaced_custom_object.assert_called_once()
+        api.list_namespaced_custom_object.assert_called_once()
+        assert informer._cache["foo"] is old
+        assert informer._invalidation_generation == 0
+
+        watched = {"metadata": dict(live["metadata"])}
+        informer._handle_event(
+            {"type": "ADDED" if operation == "create" else "MODIFIED", "object": watched}
+        )
+
+        assert c.get_custom_object("g", "v1", "ns", "foos", name) is watched
+        assert watched in c.list_custom_objects("g", "v1", "ns", "foos")
+        api.get_namespaced_custom_object.assert_called_once()
+        api.list_namespaced_custom_object.assert_called_once()
+
+    @pytest.mark.parametrize("with_uid", [True, False])
+    @pytest.mark.parametrize("delete_last", [True, False])
+    def test_repeated_recreation_waits_for_last_delete(
+        self, k8s_runtime_config, with_uid, delete_last
+    ):
+        c = self._make_client(k8s_runtime_config)
+        api = c._custom_objects_api
+        args = ("g", "v1", "ns", "foos")
+        versions = [
+            {"metadata": {"name": "foo", "uid": uid, "resourceVersion": f"create-{uid}"}}
+            for uid in ("first", "second", "third", "last")
+        ]
+        informer = self._attach_real_informer(c, [versions[0]])
+        for index, obj in enumerate(versions):
+            if index:
+                api.create_namespaced_custom_object.return_value = obj
+                c.create_custom_object(*args, {"metadata": {"name": "foo"}})
+            if delete_last or obj is not versions[-1]:
+                details = {"name": "foo"}
+                if with_uid:
+                    details["uid"] = obj["metadata"]["uid"]
+                api.delete_namespaced_custom_object.return_value = {
+                    "kind": "Status",
+                    "status": "Success",
+                    "details": details,
+                }
+                c.delete_custom_object(*args, "foo")
+
+        for old, new in zip(versions, versions[1:]):
+            deleted = {**old["metadata"], "resourceVersion": "delete-" + old["metadata"]["uid"]}
+            informer._handle_event({"type": "DELETED", "object": {"metadata": deleted}})
+            assert informer.list_if_synced() is None
+            informer._handle_event({"type": "ADDED", "object": new})
+            if delete_last or new is not versions[-1]:
+                assert informer.get_if_synced("foo") is None
+                assert informer.list_if_synced() is None
+        if delete_last:
+            deleted = {**versions[-1]["metadata"], "resourceVersion": "delete-last"}
+            informer._handle_event({"type": "DELETED", "object": {"metadata": deleted}})
+            assert c.list_custom_objects(*args) == []
+        else:
+            assert c.get_custom_object(*args, "foo") is versions[-1]
+            assert c.list_custom_objects(*args) == [versions[-1]]
+        api.get_namespaced_custom_object.assert_not_called()
+        api.list_namespaced_custom_object.assert_not_called()
+
+    @pytest.mark.parametrize("reply_after_event", [True, False])
+    def test_create_reply_after_anonymous_delete_cannot_publish_deleted_object(
+        self, k8s_runtime_config, reply_after_event
+    ):
+        c = self._make_client(k8s_runtime_config)
+        api = c._custom_objects_api
+        args = ("g", "v1", "ns", "foos")
+        old = {"metadata": {"name": "foo", "uid": "old", "resourceVersion": "a"}}
+        new = {"metadata": {"name": "foo", "uid": "new", "resourceVersion": "c"}}
+        informer = self._attach_real_informer(c, [old])
+        removed = {"type": "DELETED", "object": {"metadata": {**old["metadata"], "resourceVersion": "b"}}}
+        api.delete_namespaced_custom_object.return_value = {"kind": "Status", "status": "Success"}
+
+        def delayed_create(**kwargs):
+            # The server has persisted new. Its deletion completes before the
+            # create response reaches this client.
+            c.delete_custom_object(*args, "foo")
+            if reply_after_event:
+                informer._handle_event(removed)
+            return new
+
+        api.create_namespaced_custom_object.side_effect = delayed_create
+        c.create_custom_object(*args, {"metadata": {"name": "foo"}})
+        if not reply_after_event:
+            informer._handle_event(removed)
+        informer._handle_event({"type": "ADDED", "object": new})
+        api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+        api.list_namespaced_custom_object.return_value = {"items": []}
+        assert c.get_custom_object(*args, "foo") is None
+        assert c.list_custom_objects(*args) == []
+        api.get_namespaced_custom_object.assert_called_once()
+        api.list_namespaced_custom_object.assert_called_once()
+
+    def test_delete_then_late_patch_response_waits_for_watch(self, k8s_runtime_config):
         """A delayed patch response after delete cannot become cache state."""
         c = self._make_client(k8s_runtime_config)
         old = {"metadata": {"name": "foo", "resourceVersion": "rv:10"}}
@@ -355,11 +473,70 @@ class TestK8sClient:
         assert patch_result == [stale_patch]
         assert informer._cache["foo"] is old
         assert informer._resource_version == "cursor"
-        assert informer._invalidation_generation == 2
+        assert informer.get_if_synced("foo") is None
         assert informer.list_if_synced() is None
 
+        informer._handle_event({"type": "MODIFIED", "object": stale_patch})
+        assert informer.list_if_synced() is None
+        informer._handle_event(
+            {"type": "DELETED", "object": {"metadata": {"name": "foo", "resourceVersion": "rv:12"}}}
+        )
+        assert informer.list_if_synced() == []
+        assert informer._invalidation_generation == 0
+
+    def test_external_write_bypasses_only_target_and_live_get_promotes_to_watch_rv(
+        self, k8s_runtime_config
+    ):
+        c = self._make_client(k8s_runtime_config)
+        old = {"metadata": {"name": "foo", "resourceVersion": "rv:1"}}
+        other = {"metadata": {"name": "other", "resourceVersion": "rv:other"}}
+        informer = self._attach_real_informer(c, [old, other])
+        live = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        c._custom_objects_api.get_namespaced_custom_object.return_value = live
+
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "foo")
+
+        # Other objects remain cached; foo goes live and promotes the external write to rv:2.
+        assert c.get_custom_object("g", "v1", "ns", "foos", "other") is other
+        c._custom_objects_api.get_namespaced_custom_object.assert_not_called()
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is live
+        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
+        assert informer._cache["foo"] is old
+        assert informer._invalidation_generation == 0
+
+        # Once WATCH delivers rv:2, foo returns to cache hits.
+        watched = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        informer._handle_event({"type": "MODIFIED", "object": watched})
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is watched
+        c._custom_objects_api.get_namespaced_custom_object.assert_called_once()
+
+    def test_live_list_promotes_pending_external_writes(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        other = {"metadata": {"name": "other", "resourceVersion": "rv:other"}}
+        informer = self._attach_real_informer(c, [other])
+        added = {"metadata": {"name": "foo", "resourceVersion": "rv:2"}}
+        informer._handle_event({"type": "ADDED", "object": added})
+
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "foo")
+        c._custom_objects_api.list_namespaced_custom_object.return_value = {
+            "items": [added, other]
+        }
+
+        assert c.list_custom_objects("g", "v1", "ns", "foos") == [added, other]
+        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
+        # rv:2 was already observed by WATCH, so subsequent reads/lists hit cache.
+        assert c.get_custom_object("g", "v1", "ns", "foos", "foo") is added
+        assert len(c.list_custom_objects("g", "v1", "ns", "foos")) == 2
+        c._custom_objects_api.list_namespaced_custom_object.assert_called_once()
+
+    def test_track_custom_object_helpers_skip_when_no_informer(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        c.track_custom_object_write("g", "v1", "foos", "ns", {"metadata": {"name": "x", "resourceVersion": "1"}})
+        c.track_custom_object_delete("g", "v1", "foos", "ns", "x")
+        c.track_custom_object_external_write("g", "v1", "foos", "ns", "x")
+        assert c._informers == {}
+
     def test_stopped_informer_is_not_restarted_for_read(self, k8s_runtime_config):
-        """An existing stopped informer stays stopped and the read falls back live."""
         c = self._make_client(k8s_runtime_config)
         informer = WorkloadInformer(list_fn=MagicMock(), enable_watch=False)
         informer.stop()
@@ -390,7 +567,6 @@ class TestK8sClient:
     def test_get_custom_object_falls_back_to_api_without_synced_cache(
         self, k8s_runtime_config
     ):
-        """A lazily started (unsynced) informer never serves stale-free reads."""
         c = self._make_client(k8s_runtime_config)
         obj = {"metadata": {"name": "foo-1"}}
         c._custom_objects_api.get_namespaced_custom_object.return_value = obj
@@ -445,7 +621,6 @@ class TestK8sClient:
     def test_list_custom_objects_filters_cached_by_label_existence(
         self, k8s_runtime_config
     ):
-        """Bare-key selector filters cached items in memory without an API call."""
         c = self._make_client(k8s_runtime_config)
         items = [
             {"metadata": {"name": "with-id", "labels": {"opensandbox.io/id": "x"}}},
@@ -459,7 +634,6 @@ class TestK8sClient:
         c._custom_objects_api.list_namespaced_custom_object.assert_not_called()
 
     def test_list_custom_objects_filters_cached_by_equality(self, k8s_runtime_config):
-        """key=value selector filters cached items in memory without an API call."""
         c = self._make_client(k8s_runtime_config)
         items = [
             {"metadata": {"name": "alpha", "labels": {"team": "infra"}}},
@@ -524,6 +698,26 @@ class TestK8sClient:
             name="foo-1", body=body
         )
 
+    def test_delete_pvc_sends_uid_precondition(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        c.delete_pvc("ns", "pvc-a", uid="uid-1")
+        kwargs = c._core_v1_api.delete_namespaced_persistent_volume_claim.call_args.kwargs
+        assert kwargs["name"] == "pvc-a"
+        assert kwargs["body"].preconditions.uid == "uid-1"
+
+    def test_delete_pvc_reports_whether_claim_was_deleted(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        assert c.delete_pvc("ns", "pvc-a") is True
+        c._core_v1_api.delete_namespaced_persistent_volume_claim.side_effect = ApiException(status=404)
+        assert c.delete_pvc("ns", "pvc-a") is False
+
+    def test_delete_pvc_without_uid_sends_no_precondition(self, k8s_runtime_config):
+        c = self._make_client(k8s_runtime_config)
+        c.delete_pvc("ns", "pvc-a")
+        c._core_v1_api.delete_namespaced_persistent_volume_claim.assert_called_once_with(
+            name="pvc-a", namespace="ns"
+        )
+
     def test_patch_pvc_uses_supported_strategic_merge_request(
         self, k8s_runtime_config
     ):
@@ -574,7 +768,6 @@ class TestK8sClient:
         )
 
     def test_list_pods_reraises_exceptions(self, k8s_runtime_config):
-        """list_pods re-raises exceptions from the API."""
         c = self._make_client(k8s_runtime_config)
         c._core_v1_api.list_namespaced_pod.side_effect = Exception("network error")
         with pytest.raises(Exception, match="network error"):
@@ -713,3 +906,18 @@ def test_subscribe_returns_none_if_informer_cannot_start(k8s_runtime_config):
         client = K8sClient(k8s_runtime_config)
         assert client.subscribe_custom_objects("group", "v1", "ns", "items", ["name"], MagicMock()) is None
         assert client._informers == {}
+
+
+def test_informer_thread_name_includes_api_group(k8s_runtime_config):
+    """Same-plural resources in different API groups get distinguishable informers."""
+    with patch("kubernetes.config.load_kube_config"), patch(
+        "opensandbox_server.services.k8s.client.WorkloadInformer", WorkloadInformer
+    ), patch.object(WorkloadInformer, "start"):
+        client = K8sClient(k8s_runtime_config)
+        handler = MagicMock()
+        fsb = client.watch_custom_objects("sandbox.fast.io", "v1alpha1", "ns", "sandboxsnapshots", handler)
+        pod = client.watch_custom_objects("sandbox.opensandbox.io", "v1alpha1", "ns", "sandboxsnapshots", handler)
+
+    assert fsb is not None and pod is not None
+    assert fsb._thread_name == "workload-informer-sandboxsnapshots.sandbox.fast.io-ns"
+    assert pod._thread_name == "workload-informer-sandboxsnapshots.sandbox.opensandbox.io-ns"

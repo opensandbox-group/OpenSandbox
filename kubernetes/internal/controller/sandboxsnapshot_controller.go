@@ -34,10 +34,8 @@ import (
 )
 
 const (
-	// sandboxSnapshotFinalizer is the finalizer for SandboxSnapshot cleanup
 	sandboxSnapshotFinalizer = "sandboxsnapshot.sandbox.opensandbox.io/cleanup"
 
-	// defaultCommitJobTimeout is the default timeout for commit jobs
 	defaultCommitJobTimeout = 10 * time.Minute
 
 	// DefaultCommitJobBackoffLimit bounds commit/push retries so stable failures
@@ -47,28 +45,27 @@ const (
 
 	defaultTTLSecondsAfterFinished = 300
 
-	// commitJobContainerName is the container name in commit job
 	commitJobContainerName = "commit"
 
-	// ContainerdSocketPath is the default containerd socket path
 	ContainerdSocketPath = "/var/run/containerd/containerd.sock"
 
 	// containerdFIFODir is available to image-committer implementations that
 	// use containerd task exec with FIFO-backed process I/O.
 	containerdFIFODir = "/run/containerd/fifo"
 
-	// labelSandboxSnapshotName is the label key for sandbox snapshot name
 	labelSandboxSnapshotName = "sandbox.opensandbox.io/sandbox-snapshot-name"
 )
 
-// SandboxSnapshotReconciler reconciles a SandboxSnapshot object.
-// Pure atomic capability: reads BatchSandbox via spec.sandboxName, finds Pod,
-// creates commit Job to commit+push container images, reports status.
-// No business logic (no scaling, no pool, no resume).
+// Snapshot reconciliation owns image commit jobs, not sandbox scaling or resume orchestration.
 type SandboxSnapshotReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+
+	// APIReader reads straight from the API server, bypassing the informer
+	// cache. It is required when a cached read can be stale (for example the
+	// commit Pod status that lags behind the commit Job status).
+	APIReader client.Reader
 
 	// ImageCommitterImage is the image used for commit and unpause Jobs.
 	ImageCommitterImage string
@@ -76,10 +73,8 @@ type SandboxSnapshotReconciler struct {
 	// ContainerdSocketPath is the host containerd socket mounted into image-committer Jobs.
 	ContainerdSocketPath string
 
-	// CommitJobTimeout is the timeout for commit jobs (default: 10 minutes)
 	CommitJobTimeout time.Duration
 
-	// SnapshotRegistry is the OCI registry for snapshot images (from Controller Manager startup params)
 	SnapshotRegistry string
 
 	// SnapshotImageURITemplate overrides image naming; nil uses DefaultSnapshotImageURITemplate.
@@ -97,6 +92,9 @@ type SandboxSnapshotReconciler struct {
 
 	// SnapshotRegistryInsecure controls whether image-committer uses insecure registry mode.
 	SnapshotRegistryInsecure bool
+
+	// SnapshotExcludeContainers lists sidecar container names to skip during snapshot commits.
+	SnapshotExcludeContainers map[string]struct{}
 }
 
 // +kubebuilder:rbac:groups=sandbox.opensandbox.io,resources=sandboxsnapshots,verbs=get;list;watch;create;update;patch;delete
@@ -106,8 +104,7 @@ type SandboxSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=core,resources=events,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
 func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, retErr error) {
 	log := logf.FromContext(ctx)
@@ -124,12 +121,10 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, err
 	}
 
-	// Handle deletion
 	if !snapshot.DeletionTimestamp.IsZero() {
 		return r.handleDeletion(ctx, snapshot)
 	}
 
-	// Add finalizer if not present
 	if !controllerutil.ContainsFinalizer(snapshot, sandboxSnapshotFinalizer) {
 		if err := utils.UpdateFinalizer(r.Client, snapshot, utils.AddFinalizerOpType, sandboxSnapshotFinalizer); err != nil {
 			return ctrl.Result{}, err
@@ -169,6 +164,9 @@ func (r *SandboxSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *SandboxSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sandboxv1alpha1.SandboxSnapshot{}).
 		Owns(&batchv1.Job{}).

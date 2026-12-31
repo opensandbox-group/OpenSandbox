@@ -1,246 +1,115 @@
 ---
 title: API Specifications
-description: OpenAPI specification documents defining the complete API interfaces and data models for OpenSandbox.
+description: Reference overview of the OpenSandbox OpenAPI specifications — lifecycle control plane, diagnostics, in-sandbox execd, and egress/Credential Vault APIs.
 ---
 
-# OpenSandbox API Specifications
+# OpenAPI Specifications
 
-This section contains the OpenAPI specification documents for the OpenSandbox project, defining the complete API interfaces and data models. Use the server base URLs defined in each spec (for example, `http://localhost:8080/v1` for the lifecycle API, `http://localhost:44772` for execd, and `http://localhost:18080` for egress) when constructing requests.
+All public OpenSandbox wire protocols are defined as OpenAPI specifications under [`specs/`](https://github.com/opensandbox-group/OpenSandbox/tree/main/specs). Official [SDKs](/sdks/) pair generated protocol clients from these specs with handwritten ergonomic adapters.
 
-## Specification Files
+If you are building an independent runtime backend or integrating an image's custom HTTP service alongside OpenSandbox, read [Implementation Compatibility](/api/implementation-compatibility).
 
-Implementing an alternative backend or integrating a workload's own API? Read
-[Implementation compatibility](/api/implementation-compatibility) for the boundary
-between these contracts, the reference daemons, and current SDK expectations.
+## Authentication & Error Model
 
-### 1. sandbox-lifecycle.yml
+- **Lifecycle & Diagnostics APIs (`/v1/*`)**: Authenticate via the `OPEN-SANDBOX-API-KEY` header when server authentication is enabled. Schema or parameter validation failures return HTTP `400` with `{ "code": "SANDBOX::INVALID_PARAMETER", "message": "<location>: <reason>" }`.
+- **Data-Plane APIs (`execd` & `egress`)**: Never hardcode localhost ports or forward your lifecycle API key directly to sandbox services. Always call `GET /v1/sandboxes/{sandboxId}/endpoints/{port}` first and forward all headers returned in the endpoint descriptor (`OpenSandbox-Ingress-To`, `X-EXECD-ACCESS-TOKEN`, `OPENSANDBOX-EGRESS-AUTH`, or [Secure Access](/guides/secure-access) tokens).
 
-[OpenAPI source](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/sandbox-lifecycle.yml)
+---
 
-**Sandbox Lifecycle Management API**
+## 1. Sandbox Lifecycle API (`sandbox-lifecycle.yml`) {#_1-sandbox-lifecycle-yml}
 
-Defines the complete lifecycle interfaces for creating, managing, and destroying sandbox environments from container images or snapshots.
+- **Source**: [`specs/sandbox-lifecycle.yml`](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/sandbox-lifecycle.yml)
+- **Default base URL**: `http://localhost:8080/v1`
 
-**Core Features:**
-- **Sandbox Management**: Create, list, query, and delete sandbox instances with metadata filters and pagination
-- **State Control**: Pause and resume sandbox execution
-- **Lifecycle States**: Supports transitions across Pending -> Running -> Pausing -> Paused -> Stopping -> Terminated, and error handling with `Failed`
-- **Resource & Runtime Configuration**: Specify resource limits and optional Kubernetes `resourceRequests`, image startup `entrypoint`, `platform`, lifecycle hooks, optional `secureAccess`, volumes, environment variables, and opaque `extensions`
-- **Image Support**: Create sandboxes from public or private registries, including registry auth
-- **Timeout Management**: Optional `timeout` on creation (omit or set to `null` to disable automatic expiration) with explicit renewal via API
-- **Endpoint Access**: Retrieve public access endpoints for services running inside sandboxes, including required headers when secured access is enabled; endpoint lookups report the sandbox origin via the `OPEN-SANDBOX-ORIGIN` response header (`template` for fsb golden-image sandboxes)
-- **Template Management**: Create, list, inspect, and delete fsb golden-image templates; template builds are asynchronous (poll until `Succeeded`)
-- **Snapshot Management**: Create snapshots from sandboxes, list snapshots with source/name filters, and delete snapshots
+Manages sandboxes, snapshots, Fast Sandbox golden-image templates, port endpoint resolution, and control-plane policy/vault routing.
 
-**Main Endpoints (base path `/v1`):**
-- `POST /sandboxes` - Create a sandbox from an image, snapshot, or template with timeout and resource limits
-- `GET /sandboxes` - List sandboxes with state/metadata filters and pagination
-- `GET /sandboxes/{sandboxId}` - Get full sandbox details (including startup source and entrypoint)
-- `DELETE /sandboxes/{sandboxId}` - Delete a sandbox
-- `POST /sandboxes/{sandboxId}/snapshots` - Create a snapshot from a sandbox
-- `GET /snapshots` - List snapshots with optional source sandbox, exact name, and state filtering plus pagination
-- `GET /snapshots/{snapshotId}` - Get snapshot state and metadata
-- `DELETE /snapshots/{snapshotId}` - Delete a snapshot
-- `POST /sandboxes/{sandboxId}/pause` - Pause a sandbox (asynchronous); returns `409 Conflict` if it is already paused
-- `POST /sandboxes/{sandboxId}/resume` - Resume a paused sandbox
-- `POST /sandboxes/{sandboxId}/renew-expiration` - Set the absolute sandbox expiration time
-- `PATCH /sandboxes/{sandboxId}/metadata` - Patch sandbox metadata (JSON Merge Patch, RFC 7396)
-- `GET /sandboxes/{sandboxId}/endpoints/{port}` - Get an access endpoint and required headers; supports `use_server_proxy` and signed-endpoint `expires` parameters
-- `GET/PUT/PATCH/DELETE /sandboxes/{sandboxId}/networkpolicy` - Inspect and manage the sandbox egress network policy (Fsb persists intent on the Sandbox CR; other backends proxy the sandbox-side egress service)
-- `POST /templates` - Create a fsb template (asynchronous golden-image build)
-- `GET /templates` - List templates with metadata filters and pagination
-- `GET /templates/{templateId}` - Get template status and artifact references
-- `DELETE /templates/{templateId}` - Delete a template
+### Sandboxes & Endpoints
 
-**Expiration updates:**
-`renew-expiration` sets `expiresAt` to the supplied future timestamp, which may be
-earlier than, equal to, or later than the current expiration. The configured
-`server.max_sandbox_timeout_seconds` applies only to `timeout` on creation; it
-does not cap expiration updates. See [Sandbox expiration](/getting-started/configuration#sandbox-expiration).
+| Method & Route | Description |
+| --- | --- |
+| `POST /sandboxes` | Create a sandbox from `image`, `snapshotId`, or `templateId` with TTL, `resourceLimits`, `volumes`, `lifecycle` (`preStart`, `periodic`, `idlePolicy`, `renewalPolicy`), `networkPolicy`, `credentialProxy`, and `extensions` |
+| `GET /sandboxes` | List sandboxes with state/metadata filters and pagination |
+| `GET /sandboxes/{sandboxId}` | Inspect sandbox state (`Pending`, `Running`, `Pausing`, `Paused`, `Resuming`, `Stopping`, `Terminated`, `Failed`), reason/message, `expiresAt`, and optional `allocation` |
+| `DELETE /sandboxes/{sandboxId}` | Request asynchronous sandbox termination (`204 No Content`) |
+| `POST /sandboxes/{sandboxId}/pause` | Asynchronously checkpoint and pause a running sandbox (`202 Accepted`; `409` if invalid state) |
+| `POST /sandboxes/{sandboxId}/resume` | Resume a `Paused` sandbox or [retry a recoverable resume failure](/guides/pause-resume) on a Kubernetes BatchSandbox (`202 Accepted`) |
+| `POST /sandboxes/{sandboxId}/renew-expiration` | Set an absolute future `expiresAt` timestamp ([expiration semantics](/getting-started/configuration#sandbox-expiration)) |
+| `PATCH /sandboxes/{sandboxId}/metadata` | Update or remove (`null`) custom metadata labels (RFC 7396 JSON Merge Patch) |
+| `GET /sandboxes/{sandboxId}/endpoints/{port}` | Resolve routable address and required headers for a sandbox port (supports optional signed-route `expires`; sets `OPEN-SANDBOX-ORIGIN: template` for template sandboxes) |
 
-**Optional `Sandbox.allocation` response field:**
-- Returned only when the runtime confirms the sandbox's current concrete Pool allocation.
-- Omitted for unconfirmed allocations, non-Pool sandboxes, and allocations being released.
-- This field is not a request echo, allocation history, or readiness signal, and does not expose Pod names or other Kubernetes-internal fields.
+### Network Policy & Credential Vault (Control-Plane Routes)
 
-**Authentication:**
-- HTTP Header: `OPEN-SANDBOX-API-KEY: your-api-key`
-- Environment Variable: `OPEN_SANDBOX_API_KEY` (for SDK clients)
+| Method & Route | Description |
+| --- | --- |
+| `GET / PATCH / DELETE /sandboxes/{sandboxId}/networkpolicy` | Inspect, merge, or remove outbound egress rules (persists CR intent on Fast Sandbox; proxies sidecar `/policy` on container backends, supporting `?dropEstablished=true`) |
+| `POST / GET / PATCH / DELETE /sandboxes/{sandboxId}/credential-vault` | Manage sandbox [Credential Vault](/guides/credential-vault) state (plus sanitized `/credentials` and `/bindings` reads; secret values are write-only and never returned) |
 
-### 2. diagnostic-api.yml {#diagnostics}
+### Snapshots & Fast Sandbox Templates
 
-[OpenAPI source](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/diagnostic-api.yml)
+| Method & Route | Description |
+| --- | --- |
+| `POST /sandboxes/{sandboxId}/snapshots` | Capture a snapshot (`mode: "full"` or `"rootfsOnly"`) from a running sandbox |
+| `GET /snapshots` / `GET /snapshots/{snapshotId}` | List or inspect snapshot status (`Creating`, `Ready`, `Failed`) |
+| `DELETE /snapshots/{snapshotId}` | Delete a snapshot catalog record |
+| `POST /templates` | Start an asynchronous Fast Sandbox golden-image build (`native` S3 or `overlaybd` OCI) |
+| `GET /templates` / `GET /templates/{templateId}` | List or poll template build phase (`Pending`, `Building`, `Succeeded`, `Failed`) and manifest digests |
+| `DELETE /templates/{templateId}` | Delete a template record |
 
-**Sandbox Diagnostics API**
+---
 
-Defines best-effort troubleshooting descriptors for sandbox diagnostic logs and events. The descriptors either embed plain-text diagnostic content inline or return a download URL for the content. This spec does not define a structured audit or observability model.
+## 2. Sandbox Diagnostics API (`diagnostic-api.yml`) {#diagnostics}
 
-**Main Endpoints (base path `/v1`):**
-- `GET /sandboxes/{sandboxId}/diagnostics/logs` - Retrieve a diagnostic log content descriptor; `scope` is required
-- `GET /sandboxes/{sandboxId}/diagnostics/events` - Retrieve a diagnostic event content descriptor; `scope` is required
+- **Source**: [`specs/diagnostic-api.yml`](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/diagnostic-api.yml)
+- **Default base URL**: `http://localhost:8080/v1`
 
-**Authentication:**
-- HTTP Header: `OPEN-SANDBOX-API-KEY: your-api-key`
-- Environment Variable: `OPEN_SANDBOX_API_KEY` (for SDK clients)
+Provides control-plane troubleshooting context, container logs, and runtime events without requiring in-sandbox `execd` connectivity.
 
-`scope` is required. Docker and Kubernetes support `container`/`all` for logs and
-`runtime`/`all` for events. Fast Sandbox supports `runtime`/`all` events; log
-collection is not implemented there. Unsupported scopes return
-`DIAGNOSTICS_SCOPE_UNSUPPORTED`.
+| Method & Route | Query Parameters | Description |
+| --- | --- | --- |
+| `GET /sandboxes/{sandboxId}/diagnostics/context` | — | Returns backend type (`docker`, `kubernetes`, `fast-sandbox`), provider resource identifiers, and lifecycle state |
+| `GET /sandboxes/{sandboxId}/diagnostics/logs` | `scope` *(required: `container`, `all`)* | Returns log descriptor (`delivery: "inline"` with `content`, or `delivery: "url"` with `contentUrl`; not supported on Fast Sandbox — use [Node Agent](/guides/node-agent)) |
+| `GET /sandboxes/{sandboxId}/diagnostics/events` | `scope` *(required: `runtime`, `all`)* | Returns runtime/cluster event descriptor (`inline` or `url`, plus `truncated` and `warnings` metadata) |
 
-Responses use `delivery: inline` with `content`, or `delivery: url` with
-`contentUrl` and an optional expiry. The SDK does not download URL content;
-inspect `truncated` and `warnings` before treating results as complete.
-Python models and CLI JSON/YAML use snake_case fields such as `content_url`.
-CLI raw output prints the content or URL without following it.
+---
 
-See [SDK diagnostics](/sdks/#diagnostics) for language support and
-[CLI diagnostics](/cli/#collect-diagnostics) for command examples.
+## 3. In-Sandbox Execution API (`execd-api.yaml`)
 
-### 3. execd-api.yaml
+- **Source**: [`specs/execd-api.yaml`](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/execd-api.yaml)
+- **Default port inside sandbox**: `44772` (authenticated via `X-EXECD-ACCESS-TOKEN` when enabled)
 
-[OpenAPI source](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/execd-api.yaml)
+Served by [`execd`](/architecture/data-plane/execd) inside each sandbox. *(Note: Reference `execd` builds also expose WebSocket PTY routes under `/pty` and Linux UID/GID-prefixed file routes under `/v1/filesystem/{uid}/{gid}/*`.)*
 
-**Code Execution API Inside Sandbox**
+| Category | Endpoints | Purpose |
+| --- | --- | --- |
+| **Health** | `GET /ping`, `GET /ready` | Unauthenticated liveness and allocation-binding readiness |
+| **Lifecycle Hooks** | `GET /v1/lifecycle/status` | Startup state and `preStart` / `periodic` hook results of the current `execd` process ([Lifecycle Hooks](/guides/lifecycle-hooks#check-hook-status)) |
+| **Commands** | `POST /command`, `DELETE /command`, `GET /command/status/{id}`, `GET /command/{id}/logs` | Foreground SSE command execution (shell or `argv`), interrupt, and background status/paged-cursor log polling |
+| **Bash Sessions** | `POST /session`, `POST /session/{sessionId}/run`, `DELETE /session/{sessionId}` | Stateful shell sessions preserving working directory and environment across calls |
+| **Code Execution** | `POST /code/context`, `GET / DELETE /code/contexts`, `DELETE /code/contexts/{id}`, `POST / DELETE /code` | Persistent Jupyter kernel management and SSE-streamed notebook code execution |
+| **Files & Directories** | `POST /files/upload`, `GET /files/download`, `GET /files/info`, `GET /files/search`, `POST /files/mv`, `POST /files/replace`, `POST /files/permissions`, `DELETE /files`, `GET /directories/list`, `POST / DELETE /directories` | Multipart upload, single-range (`206 Partial Content`) download, glob search, atomic replacement, chmod/chown, and directory management |
+| **Isolated Sessions** | `GET /v1/isolated/capabilities`, `POST / GET /v1/isolated/session(s)`, `POST /v1/isolated/session/{id}/run`, `/runs/{runId}[/logs]`, `/files/*`, `/directories/*` | Per-session `bubblewrap` namespace execution and confined file APIs ([Isolation Sessions](/guides/isolation-sessions)) |
+| **System Metrics** | `GET /metrics`, `GET /metrics/watch` | Point-in-time and 1-second SSE-streamed sandbox CPU and memory snapshots |
 
-Defines interfaces for executing code, commands, and file operations within sandbox environments, providing complete code interpreter and filesystem management capabilities. Forward the headers returned by lifecycle endpoint resolution, including
-`X-EXECD-ACCESS-TOKEN` when required. Do not hard-code an execd address or assume
-the lifecycle API key alone authorizes direct sandbox access.
+For byte downloads, an `If-Range` validator that does not match causes the full file to be returned, while `If-Modified-Since` and `If-Unmodified-Since` can yield `304` and `412`, respectively. These conditions do not apply to line-based downloads. Multiple satisfiable byte ranges are ignored and served as a whole-file response.
 
-**Core Features:**
-- **Code Execution**: Stateful code execution supporting Python, JavaScript, and other languages with context lifecycle management
-- **Command Execution**: Shell command execution with foreground/background modes and polling endpoints for status/output
-- **File Operations**: Complete CRUD operations for files and directories
-- **Real-time Streaming**: Real-time output streaming via SSE (Server-Sent Events)
-- **System Monitoring**: Real-time monitoring of CPU and memory metrics
-- **Access Control**: Token-based API authentication via `X-EXECD-ACCESS-TOKEN`
+### SSE Streaming Events
 
-**Main Endpoint Categories:**
+Streaming execution endpoints (`POST /command`, `POST /session/{id}/run`, `POST /code`, `POST /v1/isolated/session/{id}/run`) emit Server-Sent Events with JSON payloads typed as `init`, `status`, `stdout`, `stderr`, `result`, `execution_count`, `execution_complete` (successful completion), or `error` (failure or timeout — connection EOF without a terminal event does not indicate success).
 
-**Health Check:**
-- `GET /ping` - Service health check
+---
 
-**Code Interpreter:**
-- `GET /code/contexts` - List active code execution contexts (filterable by language)
-- `DELETE /code/contexts` - Delete all contexts for a language
-- `DELETE /code/contexts/{context_id}` - Delete a specific context
-- `POST /code/context` - Create a code execution context
-- `POST /code` - Execute code in a context (streaming output)
-- `DELETE /code` - Interrupt code execution
+## 4. Egress Runtime API (`egress-api.yaml`)
 
-**Command Execution:**
-- `POST /command` - Execute shell command (streaming output)
-- `DELETE /command` - Interrupt command execution
-- `GET /command/status/{id}` - Get foreground/background command status
-- `GET /command/{id}/logs` - Fetch accumulated stdout/stderr for a background command
+- **Source**: [`specs/egress-api.yaml`](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/egress-api.yaml)
+- **Default sidecar port**: `18080`
 
-**Bash Session:**
-- `POST /session` - Create a bash session
-- `POST /session/{sessionId}/run` - Run command in a bash session (streaming output)
-- `DELETE /session/{sessionId}` - Delete a bash session
+Served directly by container [egress sidecars](/architecture/network/egress) (while Fast Sandbox microVMs expose equivalent control-plane routes on `sandbox-lifecycle.yml` above; SDKs dispatch between the two automatically).
 
-**Filesystem:**
-- `GET /files/info` - Get metadata for files
-- `DELETE /files` - Delete files (not directories)
-- `POST /files/permissions` - Change file permissions
-- `POST /files/mv` - Move/rename files
-- `GET /files/search` - Search files (supports glob patterns)
-- `POST /files/replace` - Batch replace file content
-- `POST /files/upload` - Upload files (multipart)
-- `GET /files/download` - Download files (supports range requests)
-
-**Directory Operations:**
-- `GET /directories/list` - List directory contents with optional depth control
-- `POST /directories` - Create directories with permissions (mkdir -p semantics)
-- `DELETE /directories` - Recursively delete directories
-
-**System Metrics:**
-- `GET /metrics` - Get system resource metrics
-- `GET /metrics/watch` - Watch system metrics in real-time (SSE stream)
-
-**Isolated Execution (base path `/v1/isolated`):**
-- `POST /session` - Create an isolated bash session
-- `GET /sessions` - List isolated sessions
-- `GET /capabilities` - Get isolator capabilities
-- `GET /session/{sessionId}` - Get isolated session state
-- `DELETE /session/{sessionId}` - Delete an isolated session
-- `POST /session/{sessionId}/run` - Run a command in an isolated session (foreground SSE or background execution)
-- `GET/DELETE /session/{sessionId}/runs/{runId}` - Get status or interrupt an isolated run
-- `GET /session/{sessionId}/runs/{runId}/logs` - Retrieve isolated run logs
-- `GET /session/{sessionId}/files/info` - Get file information
-- `GET /session/{sessionId}/files/download` - Download a file
-- `POST /session/{sessionId}/files/upload` - Upload a file
-- `DELETE /session/{sessionId}/files` - Remove files
-- `POST /session/{sessionId}/files/mv` - Rename or move files
-- `POST /session/{sessionId}/files/permissions` - Change file permissions
-- `POST /session/{sessionId}/files/replace` - Replace file content
-- `GET /session/{sessionId}/files/search` - Search files
-- `GET /session/{sessionId}/directories/list` - List directory contents
-- `POST /session/{sessionId}/directories` - Create directories
-- `DELETE /session/{sessionId}/directories` - Delete directories
-
-`GET /session/{sessionId}/diff` and `POST /session/{sessionId}/commit` appear
-in the contract but are not implemented in the current execd: both return
-`503` with a not-supported error, and capabilities report `diff_supported: false`
-and `commit_supported: false`. Check `/v1/isolated/capabilities` before using
-runtime-dependent isolation features.
-
-### 4. egress-api.yaml
-
-[OpenAPI source](https://github.com/opensandbox-group/OpenSandbox/blob/main/specs/egress-api.yaml)
-
-**Sandbox Egress Runtime API**
-
-Defines the runtime egress policy interface exposed directly by the [egress sidecar](/architecture/network/egress)
-inside a sandbox. Unlike lifecycle operations, this API is reached by first resolving
-the sandbox endpoint for the egress port and then calling the sidecar endpoint directly.
-
-**Core Features:**
-- **Policy Inspection**: Retrieve the currently enforced egress policy and derived runtime mode
-- **Policy Mutation**: Patch egress rules at runtime using sidecar merge semantics
-- **Direct Sidecar Access**: Access via sandbox endpoint resolution instead of server-side lifecycle forwarding
-- **Optional Sidecar Auth**: Supports endpoint-specific headers when the egress sidecar requires auth
-
-**Main Endpoints:**
-- `GET /policy` - Get the current egress policy
-- `PATCH /policy` - Merge new egress rules into the current policy
-- `DELETE /policy` - Remove specific egress rules from the current policy by target
-- `POST/GET/PATCH/DELETE /credential-vault` - Create, inspect, mutate, or delete vault state
-- `GET /credential-vault/credentials` and `GET /credential-vault/credentials/{credential_name}` - Read sanitized credential metadata
-- `GET /credential-vault/bindings` and `GET /credential-vault/bindings/{binding_name}` - Read binding metadata
-
-Credential values are write-only. Enable Credential Proxy and an egress policy
-before creating a vault. Template-backed sandboxes have no egress sidecar or
-Credential Vault; their policy operations use the lifecycle `networkpolicy`
-endpoints. See [Credential Vault](/guides/credential-vault).
-
-## Technical Features
-
-### Streaming Output (Server-Sent Events)
-
-Code execution and command execution interfaces use SSE for real-time streaming output, supporting the following event types:
-- `init` - Initialization event
-- `status` - Status update
-- `stdout` / `stderr` - Standard output/error streams
-- `result` - Execution result
-- `execution_complete` - Execution completed
-- `execution_count` - Execution count
-- `error` - Error information
-
-### Resource Limits
-
-Supports flexible resource configuration (similar to Kubernetes):
-```json
-{
-  "cpu": "500m",
-  "memory": "512Mi",
-  "gpu": "1"
-}
-```
-
-### File Permissions
-
-Supports Unix-style file permission management:
-- Owner
-- Group
-- Permission mode values such as 644 or 755
+| Method & Route | Description |
+| --- | --- |
+| `GET /policy` | Inspect active `defaultAction`, enforced egress mode (`dns` / `dns+nft`), and current rules |
+| `PATCH /policy` | Merge outbound rules by `target` (supports `?dropEstablished=true` to cut revoked active connections) |
+| `DELETE /policy` | Delete outbound rules matching specified targets |
+| `POST / GET / PATCH / DELETE /credential-vault` | Create, inspect (sanitized), revision-CAS patch, or delete sandbox Credential Vault state |
+| `GET /credential-vault/credentials[/{name}]` | List or inspect sanitized credential metadata (values are never returned) |
+| `GET /credential-vault/bindings[/{name}]` | List or inspect host/path authentication binding rules |

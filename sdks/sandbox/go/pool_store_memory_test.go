@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -85,14 +86,12 @@ func TestInMemoryStore_TryTakeIdle_SkipsExpired(t *testing.T) {
 	ctx := context.Background()
 	pool := "test-pool"
 
-	// Set a very short TTL so the first entry expires quickly.
 	if err := store.SetIdleEntryTTL(ctx, pool, 10*time.Millisecond); err != nil {
 		t.Fatalf("SetIdleEntryTTL error: %v", err)
 	}
 
 	mustPutIdle(t, store, pool, "sb-expire")
 
-	// Now set a long TTL and add another entry.
 	if err := store.SetIdleEntryTTL(ctx, pool, 24*time.Hour); err != nil {
 		t.Fatalf("SetIdleEntryTTL error: %v", err)
 	}
@@ -115,13 +114,11 @@ func TestInMemoryStore_TryTakeIdleWithMinTTL(t *testing.T) {
 	ctx := context.Background()
 	pool := "test-pool"
 
-	// Set TTL to 100ms; entries will have ~100ms remaining.
 	if err := store.SetIdleEntryTTL(ctx, pool, 100*time.Millisecond); err != nil {
 		t.Fatalf("SetIdleEntryTTL error: %v", err)
 	}
 	mustPutIdle(t, store, pool, "sb-near-expiry")
 
-	// Set a long TTL and add another entry.
 	if err := store.SetIdleEntryTTL(ctx, pool, 24*time.Hour); err != nil {
 		t.Fatalf("SetIdleEntryTTL error: %v", err)
 	}
@@ -156,7 +153,6 @@ func TestInMemoryStore_PutIdle_Idempotent(t *testing.T) {
 		t.Fatalf("expected idle count 1 after duplicate put, got %d", counters.IdleCount)
 	}
 
-	// Take should yield exactly one entry.
 	id, _ := store.TryTakeIdle(ctx, pool)
 	if id != "sb-1" {
 		t.Fatalf("expected sb-1, got %q", id)
@@ -172,7 +168,6 @@ func TestInMemoryStore_RemoveIdle_Idempotent(t *testing.T) {
 	ctx := context.Background()
 	pool := "test-pool"
 
-	// Remove from non-existent pool should not error.
 	if err := store.RemoveIdle(ctx, pool, "sb-nonexistent"); err != nil {
 		t.Fatalf("RemoveIdle on non-existent should not error: %v", err)
 	}
@@ -182,7 +177,6 @@ func TestInMemoryStore_RemoveIdle_Idempotent(t *testing.T) {
 	if err := store.RemoveIdle(ctx, pool, "sb-1"); err != nil {
 		t.Fatalf("RemoveIdle error: %v", err)
 	}
-	// Second remove should be no-op.
 	if err := store.RemoveIdle(ctx, pool, "sb-1"); err != nil {
 		t.Fatalf("RemoveIdle (second call) error: %v", err)
 	}
@@ -206,7 +200,6 @@ func TestInMemoryStore_Lock_AcquireAndRelease(t *testing.T) {
 		t.Fatal("expected to acquire lock")
 	}
 
-	// Another owner should fail.
 	acquired, err = store.TryAcquirePrimaryLock(ctx, pool, "owner-2", 5*time.Second)
 	if err != nil {
 		t.Fatalf("TryAcquirePrimaryLock error: %v", err)
@@ -215,12 +208,10 @@ func TestInMemoryStore_Lock_AcquireAndRelease(t *testing.T) {
 		t.Fatal("expected owner-2 to fail acquiring lock held by owner-1")
 	}
 
-	// Release by owner.
 	if err := store.ReleasePrimaryLock(ctx, pool, "owner-1"); err != nil {
 		t.Fatalf("ReleasePrimaryLock error: %v", err)
 	}
 
-	// Now owner-2 should succeed.
 	acquired, err = store.TryAcquirePrimaryLock(ctx, pool, "owner-2", 5*time.Second)
 	if err != nil {
 		t.Fatalf("TryAcquirePrimaryLock error: %v", err)
@@ -293,14 +284,12 @@ func TestInMemoryStore_ReapExpired(t *testing.T) {
 	ctx := context.Background()
 	pool := "test-pool"
 
-	// Set short TTL and add entries.
 	if err := store.SetIdleEntryTTL(ctx, pool, 50*time.Millisecond); err != nil {
 		t.Fatalf("SetIdleEntryTTL error: %v", err)
 	}
 	mustPutIdle(t, store, pool, "sb-1")
 	mustPutIdle(t, store, pool, "sb-2")
 
-	// Set long TTL and add another.
 	if err := store.SetIdleEntryTTL(ctx, pool, 24*time.Hour); err != nil {
 		t.Fatalf("SetIdleEntryTTL error: %v", err)
 	}
@@ -377,7 +366,6 @@ func TestInMemoryStore_SnapshotCounters(t *testing.T) {
 		t.Fatalf("expected idle count 3, got %d", counters.IdleCount)
 	}
 
-	// Remove one and verify.
 	_ = store.RemoveIdle(ctx, pool, "sb-2")
 	counters, err = store.SnapshotCounters(ctx, pool)
 	if err != nil {
@@ -444,16 +432,12 @@ func TestInMemoryStore_ConcurrentAccess(t *testing.T) {
 			defer wg.Done()
 			switch idx % 5 {
 			case 0:
-				// Put
 				_ = store.PutIdle(ctx, pool, idForIndex(100+idx))
 			case 1:
-				// Take
 				_, _ = store.TryTakeIdle(ctx, pool)
 			case 2:
-				// Remove
 				_ = store.RemoveIdle(ctx, pool, idForIndex(idx%10))
 			case 3:
-				// Snapshot
 				_, _ = store.SnapshotCounters(ctx, pool)
 			case 4:
 				// Lock operations
@@ -466,8 +450,6 @@ func TestInMemoryStore_ConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 
-	// If we got here without a race detector panic, concurrency is correct.
-	// Just verify the store is still functional.
 	counters, err := store.SnapshotCounters(ctx, pool)
 	if err != nil {
 		t.Fatalf("SnapshotCounters error after concurrent access: %v", err)
@@ -504,4 +486,70 @@ func intToStr(n int) string {
 		digits[i], digits[j] = digits[j], digits[i]
 	}
 	return string(digits)
+}
+
+func TestInMemoryStore_RemoveThenReinsertPreservesFIFO(t *testing.T) {
+	for _, withMinTTL := range []bool{false, true} {
+		t.Run(fmt.Sprintf("withMinTTL=%t", withMinTTL), func(t *testing.T) {
+			store := newTestStore(t)
+			ctx := context.Background()
+			pool := "reinsert-pool"
+			mustPutIdle(t, store, pool, "sb-1")
+			mustPutIdle(t, store, pool, "sb-2")
+			for i := 0; i < 2; i++ {
+				if err := store.RemoveIdle(ctx, pool, "sb-1"); err != nil {
+					t.Fatal(err)
+				}
+				mustPutIdle(t, store, pool, "sb-1")
+			}
+			entries, err := store.SnapshotIdleEntries(ctx, pool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 2 || entries[0].SandboxID != "sb-2" || entries[1].SandboxID != "sb-1" {
+				t.Errorf("snapshot must contain each live ID once in insertion order, got %+v", entries)
+			}
+			for _, want := range []string{"sb-2", "sb-1", ""} {
+				var got string
+				if withMinTTL {
+					result, err := store.TryTakeIdleWithMinTTL(ctx, pool, time.Millisecond)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = result.SandboxID
+				} else {
+					got, err = store.TryTakeIdle(ctx, pool)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if got != want {
+					t.Errorf("take idle = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkInMemoryStoreReapUnchanged(b *testing.B) {
+	for _, size := range []int{16, 1024} {
+		b.Run(fmt.Sprintf("idle=%d", size), func(b *testing.B) {
+			store := NewInMemoryPoolStateStore()
+			ctx := context.Background()
+			const pool = "bench"
+			now := time.Now()
+			for i := 0; i < size; i++ {
+				if err := store.PutIdle(ctx, pool, fmt.Sprint(i)); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := store.ReapExpiredIdle(ctx, pool, now); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

@@ -83,8 +83,6 @@ func seedIdle(t *testing.T, store PoolStateStore, poolName string, n int) {
 
 func durationPtr(d time.Duration) *time.Duration { return &d }
 
-// ---------- Destroy Protocol Tests ----------
-
 func TestSandboxPoolManager_Destroy(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -380,8 +378,6 @@ func TestSandboxPoolManager_Destroy_InvalidOptions(t *testing.T) {
 	}
 }
 
-// ---------- Fence Observation Tests ----------
-
 func TestSandboxPoolManager_Destroy_FenceStopsLivePool(t *testing.T) {
 	ctx := context.Background()
 	execdSrv := newMockExecdServer(t)
@@ -515,10 +511,7 @@ func (s *scriptedDestroyStateStore) GetDestroyState(_ context.Context, _ string)
 	return PoolDestroyStateDestroyed, nil
 }
 
-// TestSandboxPoolManager_Destroy_BlocksDirectCreateOnLivePool covers the case a
-// store-level fence alone cannot: a peer that is still RUNNING when the fence
-// lands would otherwise find an empty idle buffer and mint a fresh sandbox into
-// the retired namespace via the direct-create fallthrough.
+// A store fence alone cannot prevent a running peer from direct-creating into a retired namespace.
 func TestSandboxPoolManager_Destroy_BlocksDirectCreateOnLivePool(t *testing.T) {
 	ctx := context.Background()
 	execdSrv := newMockExecdServer(t)
@@ -569,8 +562,6 @@ func TestSandboxPoolManager_Destroy_BlocksDirectCreateOnLivePool(t *testing.T) {
 	}
 }
 
-// TestPool_Acquire_KillsSandboxFencedMidCreate covers a destroy that lands while
-// a direct create is already in flight.
 func TestPool_Acquire_KillsSandboxFencedMidCreate(t *testing.T) {
 	ctx := context.Background()
 	execdSrv := newMockExecdServer(t)
@@ -611,11 +602,7 @@ func TestPool_Acquire_KillsSandboxFencedMidCreate(t *testing.T) {
 	}
 }
 
-// TestPool_Acquire_KillsIdleSandboxFencedMidAcquire covers the fence landing
-// between the preflight check and the idle take. TryTakeIdle is unfenced so the
-// destroy manager can drain, which means the ID is already out of the store by
-// then and a concurrent Destroy can no longer reach it: the acquire has to kill
-// it rather than hand back a sandbox from a retired namespace.
+// Destroy cannot reach an idle already taken from the store; acquire owns its cleanup after a fence.
 func TestPool_Acquire_KillsIdleSandboxFencedMidAcquire(t *testing.T) {
 	ctx := context.Background()
 	execdSrv := newMockExecdServer(t)
@@ -662,9 +649,7 @@ func TestPool_Acquire_KillsIdleSandboxFencedMidAcquire(t *testing.T) {
 	}
 }
 
-// TestPool_Acquire_IdlePathFenceCheckIsFailClosed pins the deliberate asymmetry
-// with the direct-create path: an idle sandbox is already out of the store, so an
-// unreachable store cannot be assumed ACTIVE the way direct create may.
+// A taken idle is no longer store-owned, so store outages must fail closed on this path.
 func TestPool_Acquire_IdlePathFenceCheckIsFailClosed(t *testing.T) {
 	ctx := context.Background()
 	execdSrv := newMockExecdServer(t)
@@ -729,9 +714,6 @@ func (s *outageAfterNCallsStore) GetDestroyState(ctx context.Context, poolName s
 	}
 }
 
-// TestPool_Acquire_NamespaceCheckDegradesOnStoreOutage keeps a store outage from
-// making direct-create policies less available than the OSEP-0005 matrix
-// documents, while fail-closed policies still surface it.
 func TestPool_Acquire_NamespaceCheckDegradesOnStoreOutage(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -935,8 +917,6 @@ func TestInMemoryPoolStateStore_MarkDestroyedRejectsBlankOwnerAndNegativeTTL(t *
 	}
 }
 
-// ---------- Builder Tests ----------
-
 func TestSandboxPoolManagerBuilder_Validation(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1017,4 +997,85 @@ func waitForIdleCount(t *testing.T, store PoolStateStore, poolName string, want 
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %d idle entries in pool %q", want, poolName)
+}
+
+// deadlineDrainStore simulates a context-aware state store whose take operation stalls.
+type deadlineDrainStore struct {
+	PoolStateStore
+	takeContext context.Context
+}
+
+func (s *deadlineDrainStore) TryTakeIdle(ctx context.Context, poolName string) (string, error) {
+	s.takeContext = ctx
+	if _, ok := ctx.Deadline(); !ok {
+		return "", nil
+	}
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func TestSandboxPoolManager_Destroy_DrainTimeoutBoundsStateStore(t *testing.T) {
+	store := &deadlineDrainStore{PoolStateStore: NewInMemoryPoolStateStore()}
+	rec := newKillRecorder(t)
+	manager := newTestPoolManager(t, store, rec.srv.URL)
+	_, err := manager.Destroy(context.Background(), "test-pool", PoolDestroyOptions{
+		DrainTimeout: durationPtr(10 * time.Millisecond),
+	})
+	var incomplete *PoolDestroyIncompleteError
+	if !errors.As(err, &incomplete) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Destroy error = %v, want incomplete drain wrapping deadline exceeded", err)
+	}
+	state, err := store.GetDestroyState(context.Background(), "test-pool")
+	if err != nil || state != PoolDestroyStateDestroying {
+		t.Fatalf("state after blocked drain = %s, %v, want DESTROYING", state, err)
+	}
+	// Retrying with no deadline can complete and leaves the store context unbounded.
+	result, err := manager.Destroy(context.Background(), "test-pool", PoolDestroyOptions{
+		DrainTimeout: durationPtr(0),
+	})
+	if err != nil || result.State != PoolDestroyStateDestroyed {
+		t.Fatalf("retry Destroy = %v, %v, want DESTROYED", result, err)
+	}
+	if _, ok := store.takeContext.Deadline(); ok {
+		t.Fatal("zero DrainTimeout must not add a deadline")
+	}
+}
+
+func TestSandboxPoolManager_Destroy_CancelledDrainPreservesIdle(t *testing.T) {
+	store := NewInMemoryPoolStateStore()
+	rec := newKillRecorder(t)
+	seedIdle(t, store, "test-pool", 1)
+	manager := newTestPoolManager(t, store, rec.srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := manager.Destroy(ctx, "test-pool", PoolDestroyOptions{DrainTimeout: durationPtr(0)})
+	var incomplete *PoolDestroyIncompleteError
+	if !errors.As(err, &incomplete) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("Destroy error = %v, want incomplete drain wrapping cancellation", err)
+	}
+	entries, err := store.SnapshotIdleEntries(context.Background(), "test-pool")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("idle entries after cancelled drain = %v, %v, want original entry", entries, err)
+	}
+	if got := rec.deleted.Load(); got != 0 {
+		t.Fatalf("DELETE requests = %d, want 0", got)
+	}
+}
+
+func TestSandboxPoolManager_Destroy_DrainRespectsEarlierCallerDeadline(t *testing.T) {
+	store := &deadlineDrainStore{PoolStateStore: NewInMemoryPoolStateStore()}
+	rec := newKillRecorder(t)
+	manager := newTestPoolManager(t, store, rec.srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := manager.Destroy(ctx, "test-pool", PoolDestroyOptions{DrainTimeout: durationPtr(time.Minute)})
+	var incomplete *PoolDestroyIncompleteError
+	if !errors.As(err, &incomplete) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Destroy error = %v, want incomplete drain wrapping caller deadline", err)
+	}
+	want, _ := ctx.Deadline()
+	got, ok := store.takeContext.Deadline()
+	if !ok || !got.Equal(want) {
+		t.Fatalf("store deadline = %v, %t, want caller deadline %v", got, ok, want)
+	}
 }

@@ -26,18 +26,36 @@ var (
 	ServerLogLevel int
 
 	// ServerAccessToken guards API entrypoints when set.
+	// Supports hashed verifier format "sha256:<kid>:<nonce>:<hex>" (or
+	// "sha256:<hex>") as well as deprecated plaintext tokens.
 	ServerAccessToken string
 
 	// ApiGracefulShutdownTimeout waits before tearing down SSE streams.
 	ApiGracefulShutdownTimeout time.Duration
 
 	// JupyterIdlePollInterval controls how often ExecuteCodeStream checks for
-	// late execute_result/error messages after receiving idle status.
+	// execute_reply after receiving the execution's matching idle status.
 	JupyterIdlePollInterval time.Duration
+
+	// JupyterReplyFinalizeTimeout bounds how long an execution waits for its
+	// matching idle status once execute_reply has arrived. The reply means the
+	// kernel finished the cell and only output delivery remains; if the idle
+	// never dispatches (lost, or relayed without the matching parent header),
+	// the execution would otherwise hold the session lock and keep the SSE
+	// stream open with pings forever.
+	JupyterReplyFinalizeTimeout time.Duration
+
+	// JupyterExecuteAcknowledgmentTimeout bounds how long an execution waits
+	// for the kernel's first message matching the execute_request before the
+	// stream fails with KernelAcknowledgmentTimeout.
+	JupyterExecuteAcknowledgmentTimeout time.Duration
 
 	// IsolationConfigPath points to the TOML isolation config file.
 	// Empty means use built-in defaults.
 	IsolationConfigPath string
+
+	// CommandOutputDir overrides the private directory for foreground and background command output.
+	CommandOutputDir string
 
 	// InitMode runs execd as the sandbox init: reap children, forward
 	// signals, and own the container lifecycle. Topology (PID 1 vs
@@ -55,4 +73,37 @@ var (
 	// disabled, /internal/init is still accepted and becomes authoritative on apply,
 	// preserving legacy behavior for control planes that never call it.
 	RuntimeInit bool
+
+	// InitAuth enforces access-token authentication on POST /internal/init
+	// whenever a RuntimeBinding token hash or EXECD_ACCESS_TOKEN is active.
+	// Enabled via --init-auth or EXECD_INIT_AUTH; defaults to false for backward
+	// compatibility with control planes that do not yet send
+	// X-EXECD-ACCESS-TOKEN on /internal/init. When neither token source is
+	// configured, /internal/init remains open for initial bootstrap.
+	InitAuth bool
+
+	// SseLegacyCompat omits the exit_code field from execution_complete and
+	// error SSE events so that clients whose EventNode schemas predate the
+	// field never observe an unknown key. Successful foreground commands
+	// carry no information in the field (it is a constant 0; failures are
+	// reported via the error event), and newer SDKs already infer 0 from a
+	// complete event without exit_code, so enabling this is lossless for
+	// successful commands. Enable it while legacy SDK versions are still
+	// deployed; turn it off once the fleet has upgraded.
+	SseLegacyCompat bool
+
+	// WatchMaxStreams caps the filesystem watch streams open at once. 0
+	// disables GET /files/watch.
+	WatchMaxStreams int
+
+	// WatchMaxDirectories caps the directories one watch stream watches.
+	WatchMaxDirectories int
+
+	// WatchMaxTotalDirectories caps the directories watched by all streams
+	// together, keeping most of the kernel's inotify budget for the workload.
+	WatchMaxTotalDirectories int
+
+	// WatchQueueSize is how many events a watch stream holds for a slow
+	// client before it reports that events were lost.
+	WatchQueueSize int
 )

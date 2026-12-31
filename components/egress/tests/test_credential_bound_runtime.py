@@ -333,7 +333,7 @@ class LiveRuntimeHarness:
         # intercepted request port stays 443, as real HTTPS interception has.
         # Loopback-only runs may pass an ephemeral high port instead; the
         # canonical_port_443 fixture addon then reproduces the canonical 443
-        # identity inside requestheaders (documented test-only remap, never
+        # identity in ClientHello and requestheaders (test-only remap, never
         # production configurability).
         self.origin_port = 443 if origin_port is None else origin_port
         self.proxy_port = free_port()
@@ -368,9 +368,10 @@ class LiveRuntimeHarness:
             "OPENSANDBOX_EGRESS_REVISION_TLS_CAPACITY": "64",
             "OPENSANDBOX_EGRESS_REVISION_REQUEST_CAPACITY": "256",
             "OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS": str(drain_seconds),
+            "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS": "[]",
         }
 
-    def start(self, drain_seconds: int = 1) -> None:
+    def start(self, drain_seconds: int = 1, *, canonical_port_443: bool = True) -> None:
         self.process = subprocess.Popen(
             [
                 MITMDUMP,
@@ -382,7 +383,7 @@ class LiveRuntimeHarness:
                 "--set", "ssl_verify_upstream_trusted_ca=" + str(self.root / "origin.pem"),
                 *(
                     ["-s", str(TESTS / "fixtures" / "canonical_port_443.py")]
-                    if self.origin_port != 443
+                    if self.origin_port != 443 and canonical_port_443
                     else []
                 ),
                 "-s", str(MITMSCRIPTS / "system.py"),
@@ -491,6 +492,26 @@ class LiveRuntimeHarness:
 
 
 @unittest.skipUnless(MITMDUMP, "mitmdump is not installed")
+class NonCanonicalPortRuntimeTest(unittest.TestCase):
+    def test_high_port_without_canonical_fixture_denies_bound_tls(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="osport-", dir="/tmp") as directory:
+            harness = LiveRuntimeHarness(Path(directory), origin_port=free_port())
+            try:
+                harness.start(canonical_port_443=False)
+                harness.install(1, [binding(SECRET_ONE)], [SECRET_ONE], 1)
+                with self.assertRaises((ssl.SSLError, ClientError, OSError, ConnectionError)):
+                    connection = harness.connect(sni=BOUND, trust="mitm")
+                    connection.close()
+            finally:
+                harness.stop()
+            # Process exit flushes mitmdump's redirected stdout before readback.
+            output = harness.log_path.read_text(errors="replace")
+            self.assertIn("credential proxy: tls-admission-v1 deny non_canonical_port", output)
+            self.assertNotIn("credential proxy: tls-admission-v1 decrypt", output)
+            self.assertNotIn(SECRET_ONE, output)
+
+
+@unittest.skipUnless(MITMDUMP, "mitmdump is not installed")
 class CredentialBoundRuntimeTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="oscbr-", dir="/tmp")
@@ -520,7 +541,10 @@ class CredentialBoundRuntimeTest(unittest.TestCase):
             self.connect(sni=BOUND, trust="mitm")
 
     def test_bound_sni_is_decrypted_and_receives_credential(self) -> None:
-        self.harness.install(1, [binding(SECRET_ONE)], [SECRET_ONE], 1)
+        mode_path = "/v1/revisions/interception-mode"
+        self.assertEqual(self.harness.command(mode_path), (503, {"error": "mode_unconfirmed"}))
+        envelope = self.harness.install(1, [binding(SECRET_ONE)], [SECRET_ONE], 1)
+        self.assertEqual(self.harness.command(mode_path), (200, {"interceptionMode": "credential-bound", "revision": envelope}))
         connection = self.connect(sni=BOUND, trust="mitm")
         status, payload = connection.request("GET", "/v1/data", BOUND)
         self.assertEqual(200, status)
@@ -906,6 +930,7 @@ class LiveSslInsecureStartupTest(unittest.TestCase):
                     "OPENSANDBOX_EGRESS_REVISION_TLS_CAPACITY": "64",
                     "OPENSANDBOX_EGRESS_REVISION_REQUEST_CAPACITY": "256",
                     "OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS": "5",
+                    "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS": "[]",
                 }
             )
         args = [
@@ -913,6 +938,7 @@ class LiveSslInsecureStartupTest(unittest.TestCase):
             "--listen-host", "127.0.0.1",
             "--listen-port", str(free_port()),
             "--set", "confdir=" + str(self.root / "ca"),
+            "--set", "connection_strategy=lazy",
             "--set", "flow_detail=0",
             "-s", str(MITMSCRIPTS / "system.py"),
         ]

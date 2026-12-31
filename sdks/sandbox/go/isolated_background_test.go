@@ -23,14 +23,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newIsolationSessionForTest(sb *Sandbox, sessionID string) *IsolationSession {
 	return sb.newIsolationSession(&IsolatedSessionInfo{SessionID: sessionID})
 }
 
-// TestIsolationRunBackground_BodyConstruction verifies that RunBackground
-// posts code/envs with background:true and never sends timeout_seconds.
 func TestIsolationRunBackground_BodyConstruction(t *testing.T) {
 	var (
 		called    int32
@@ -81,8 +80,6 @@ func TestIsolationRunBackground_BodyConstruction(t *testing.T) {
 	require.Equal(t, "2026-01-02T03:04:05Z", run.StartedAt.Format("2006-01-02T15:04:05Z07:00"))
 }
 
-// TestIsolationRunBackground_DefaultOpts verifies RunBackground works with no
-// opts and that the response handle parses from a 202.
 func TestIsolationRunBackground_DefaultOpts(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -107,7 +104,6 @@ func TestIsolationRunBackground_DefaultOpts(t *testing.T) {
 	require.True(t, run.StartedAt.IsZero(), "absent started_at should decode as zero time")
 }
 
-// TestIsolationRunBackground_NotFound verifies a 404 surfaces as an *APIError.
 func TestIsolationRunBackground_NotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -127,8 +123,32 @@ func TestIsolationRunBackground_NotFound(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
 }
 
-// TestIsolationGetRunStatus_ParsesRunningAndFinished verifies status parsing
-// for both a running and a finished background run.
+// An execd from before background runs ignores the background flag and
+// streams the run in the foreground. RunBackground must fail at once instead
+// of returning an empty handle once the run ends.
+func TestIsolationRunBackground_ForegroundStreamFromOlderExecd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, `{"type":"stdout","text":"started","timestamp":1}`+"\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	execd := NewExecdClient(srv.URL, "test-key")
+	sb := &Sandbox{id: "sbx-test", execd: execd}
+	session := newIsolationSessionForTest(sb, "sess-1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	run, err := session.RunBackground(ctx, "sleep 60")
+	require.ErrorIs(t, err, ErrUnexpectedEventStream)
+	require.True(t, strings.Contains(err.Error(), "does not support background runs"), err.Error())
+	require.True(t, run == nil, "RunBackground returned a handle for a foreground stream: %+v", run)
+	require.NoError(t, ctx.Err(), "RunBackground waited for the foreground stream to end")
+}
+
 func TestIsolationGetRunStatus_ParsesRunningAndFinished(t *testing.T) {
 	var called int32
 
@@ -175,8 +195,6 @@ func TestIsolationGetRunStatus_ParsesRunningAndFinished(t *testing.T) {
 	require.Equal(t, "2026-01-02T03:04:09Z", finished.FinishedAt.Format("2006-01-02T15:04:05Z07:00"))
 }
 
-// TestIsolationGetRunStatus_TerminatedSession verifies a run whose session
-// died mid-flight reports running=false with an error message.
 func TestIsolationGetRunStatus_TerminatedSession(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, map[string]any{
@@ -199,7 +217,6 @@ func TestIsolationGetRunStatus_TerminatedSession(t *testing.T) {
 	require.Equal(t, "session terminated", status.Error)
 }
 
-// TestIsolationGetRunStatus_NotFound verifies a 404 surfaces as an *APIError.
 func TestIsolationGetRunStatus_NotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -219,8 +236,6 @@ func TestIsolationGetRunStatus_NotFound(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
 }
 
-// TestIsolationGetRunLogs_HeaderCursor verifies the cursor query parameter and
-// the EXECD-ISOLATED-TAIL-CURSOR header parsing.
 func TestIsolationGetRunLogs_HeaderCursor(t *testing.T) {
 	var (
 		reqPath  string
@@ -249,9 +264,6 @@ func TestIsolationGetRunLogs_HeaderCursor(t *testing.T) {
 	require.Equal(t, int64(12), nextCursor)
 }
 
-// TestIsolationGetRunLogs_FallbackCursor verifies that without the header the
-// cursor advances by the number of bytes returned, and that cursor=0 omits the
-// query parameter.
 func TestIsolationGetRunLogs_FallbackCursor(t *testing.T) {
 	var reqQuery string
 
@@ -274,8 +286,6 @@ func TestIsolationGetRunLogs_FallbackCursor(t *testing.T) {
 	require.Equal(t, int64(5), nextCursor)
 }
 
-// TestIsolationGetRunLogs_InvalidHeaderFallsBack verifies an unparseable
-// EXECD-ISOLATED-TAIL-CURSOR header falls back to cursor + len(text).
 func TestIsolationGetRunLogs_InvalidHeaderFallsBack(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(execdIsolatedTailCursorHeader, "not-a-number")
@@ -294,7 +304,38 @@ func TestIsolationGetRunLogs_InvalidHeaderFallsBack(t *testing.T) {
 	require.Equal(t, int64(8), nextCursor)
 }
 
-// TestIsolationGetRunLogs_NotFound verifies a 404 surfaces as an *APIError.
+func TestIsolationGetRunLogs_RejectsUnexpectedStatus(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusNoContent, http.StatusFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "req-logs")
+				if status == http.StatusFound {
+					http.Redirect(w, r, "/elsewhere", status)
+					return
+				}
+				w.Header().Set(execdIsolatedTailCursorHeader, "99")
+				w.WriteHeader(status)
+				if status == http.StatusAccepted {
+					_, _ = io.WriteString(w, "pending")
+				}
+			}))
+			defer srv.Close()
+
+			execd := NewExecdClient(srv.URL, "test-key", WithHTTPClient(&http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+			session := newIsolationSessionForTest(&Sandbox{execd: execd}, "sess-1")
+			text, next, err := session.GetRunLogs(context.Background(), "run-1", 4)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr, "got log text %q and cursor %d", text, next)
+			require.Equal(t, status, apiErr.StatusCode)
+			require.Equal(t, "req-logs", apiErr.RequestID)
+			require.Equal(t, "", text)
+			require.Equal(t, int64(0), next)
+		})
+	}
+}
+
 func TestIsolationGetRunLogs_NotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -314,8 +355,6 @@ func TestIsolationGetRunLogs_NotFound(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, apiErr.StatusCode)
 }
 
-// TestIsolationBackground_Validation verifies argument validation without any
-// HTTP call.
 func TestIsolationBackground_Validation(t *testing.T) {
 	execd := NewExecdClient("http://unused.invalid", "test-key")
 	sb := &Sandbox{id: "sbx-test", execd: execd}

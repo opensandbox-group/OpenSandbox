@@ -13,20 +13,64 @@
 // limitations under the License.
 
 import { ConfigProvider } from 'antd';
-import zhCN from 'antd/locale/zh_CN';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 
-import { AuthProvider, RequireAuth } from './auth/AuthContext';
+import { AuthProvider, RequireAdmin, RequireAuth } from './auth/AuthContext';
+import { I18nProvider, antdLocales, useI18n } from './i18n';
 import { AppLayout } from './layout/AppLayout';
+import { AdminSandboxesPage } from './pages/AdminSandboxesPage';
+import { DiagnosticsPage } from './pages/DiagnosticsPage';
+import { LabelStatsPage } from './pages/LabelStatsPage';
 import { LoginPage } from './pages/LoginPage';
+import { MirrorAccelPage } from './pages/MirrorAccelPage';
 import { OverviewPage } from './pages/OverviewPage';
+import { PoolsPage } from './pages/PoolsPage';
 import { SandboxCreatePage } from './pages/SandboxCreatePage';
 import { SandboxDetailPage } from './pages/SandboxDetailPage';
+import { SandboxHistoryPage } from './pages/SandboxHistoryPage';
+import { SandboxImageListPage } from './pages/SandboxImageListPage';
+import { SandboxImageStatsPage } from './pages/SandboxImageStatsPage';
 import { SandboxListPage } from './pages/SandboxListPage';
+import { SandboxResourceRecommendationPage } from './pages/SandboxResourceRecommendationPage';
+import { SandboxShellPage } from './pages/SandboxShellPage';
+import { SnapshotsPage } from './pages/SnapshotsPage';
+import { TenantUsagePage } from './pages/TenantUsagePage';
+import { ComponentHealthPage } from './pages/platform/ComponentHealthPage';
+import { K8sEventsPage } from './pages/platform/K8sEventsPage';
+import { K8sWorkloadsPage } from './pages/platform/K8sWorkloadsPage';
+import { SystemSettingsPage } from './pages/platform/SystemSettingsPage';
+import { VersionPage } from './pages/platform/VersionPage';
 
-export default function App() {
+const consoleTheme = {
+  token: {
+    borderRadius: 8,
+    colorPrimary: '#1677ff',
+    fontSize: 14,
+  },
+  components: {
+    Menu: {
+      itemHeight: 40,
+      itemMarginInline: 8,
+      iconSize: 16,
+    },
+    Card: {
+      borderRadiusLG: 10,
+      paddingLG: 20,
+    },
+    Table: {
+      headerBg: '#fafafa',
+    },
+    Breadcrumb: {
+      fontSize: 14,
+    },
+  },
+};
+
+function ConsoleApp() {
+  const { locale } = useI18n();
+
   return (
-    <ConfigProvider locale={zhCN}>
+    <ConfigProvider locale={antdLocales[locale]} theme={consoleTheme}>
       <BrowserRouter>
         <AuthProvider>
           <Routes>
@@ -41,12 +85,76 @@ export default function App() {
               <Route index element={<OverviewPage />} />
               <Route path="sandboxes" element={<SandboxListPage />} />
               <Route path="sandboxes/new" element={<SandboxCreatePage />} />
+              <Route path="sandboxes/:id/shell" element={<SandboxShellPage />} />
+              <Route path="history/sandboxes" element={<SandboxHistoryPage />} />
+              <Route path="history/label-stats" element={<LabelStatsPage />} />
+              <Route path="history/resource-recommendations" element={<SandboxResourceRecommendationPage />} />
+              <Route
+                path="history/resource-recommendations/:runId"
+                element={<SandboxResourceRecommendationPage />}
+              />
+              <Route path="history/mirror-accel" element={<MirrorAccelPage />} />
+              <Route path="images/list" element={<SandboxImageListPage />} />
+              <Route path="history/images" element={<SandboxImageStatsPage />} />
+              <Route path="history/usage" element={<TenantUsagePage />} />
               <Route path="sandboxes/:id" element={<SandboxDetailPage />} />
+              <Route
+                path="admin/sandboxes"
+                element={
+                  <RequireAdmin>
+                    <AdminSandboxesPage />
+                  </RequireAdmin>
+                }
+              />
+              <Route path="snapshots" element={<SnapshotsPage />} />
+              <Route
+                path="pools"
+                element={
+                  <RequireAdmin>
+                    <PoolsPage />
+                  </RequireAdmin>
+                }
+              />
+              <Route path="diagnostics" element={<DiagnosticsPage />} />
+              <Route path="platform/health" element={<ComponentHealthPage />} />
+              <Route path="platform/version" element={<VersionPage />} />
+              <Route
+                path="platform/settings"
+                element={
+                  <RequireAdmin>
+                    <SystemSettingsPage />
+                  </RequireAdmin>
+                }
+              />
+              <Route
+                path="platform/k8s/workloads"
+                element={
+                  <RequireAdmin>
+                    <K8sWorkloadsPage />
+                  </RequireAdmin>
+                }
+              />
+              <Route
+                path="platform/k8s/events"
+                element={
+                  <RequireAdmin>
+                    <K8sEventsPage />
+                  </RequireAdmin>
+                }
+              />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
         </AuthProvider>
       </BrowserRouter>
     </ConfigProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <I18nProvider>
+      <ConsoleApp />
+    </I18nProvider>
   );
 }

@@ -27,14 +27,22 @@ from uuid import UUID
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.exception_converter import ExceptionConverter
 from opensandbox.adapters.converter.filesystem_model_converter import (
     FilesystemModelConverter,
 )
 from opensandbox.adapters.converter.response_handler import (
+    build_api_exception_from_httpx,
     extract_request_id,
     handle_api_error,
+)
+from opensandbox.adapters.download_response import (
+    create_read_bytes_response,
+    iter_response_bytes,
 )
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
@@ -44,6 +52,8 @@ from opensandbox.models.filesystem import (
     DirectoryListEntry,
     EntryInfo,
     MoveEntry,
+    ReadBytesResponse,
+    ReadBytesStream,
     SearchEntry,
     SetPermissionEntry,
     WriteEntry,
@@ -74,7 +84,12 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         self.connection_config = connection_config
         self.execd_endpoint = execd_endpoint
         self._session_id = session_id
-        self._session_uuid = UUID(session_id)
+        try:
+            self._session_uuid = UUID(session_id)
+        except ValueError as e:
+            raise InvalidArgumentException(
+                f"Invalid session_id: {session_id}", cause=e
+            ) from e
 
         from opensandbox.api.execd import Client
 
@@ -88,7 +103,7 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
 
@@ -99,9 +114,15 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         )
         self._client.set_httpx_client(self._httpx_client)
 
+    def close(self) -> None:
+        """Close the adapter-owned HTTP client without closing shared transport."""
+        self._httpx_client.close()
+
     def _get_url(self, path_template: str) -> str:
+        from urllib.parse import quote
+
         protocol = self.connection_config.protocol
-        path = path_template.format(session_id=self._session_id)
+        path = path_template.format(session_id=quote(self._session_id, safe=""))
         return f"{protocol}://{self.execd_endpoint.endpoint}{path}"
 
     def read_file(
@@ -126,6 +147,18 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         offset: int | None = None,
         limit: int | None = None,
     ) -> bytes:
+        return self.read_bytes_detailed(
+            path, range_header=range_header, offset=offset, limit=limit
+        ).body
+
+    def read_bytes_detailed(
+        self,
+        path: str,
+        *,
+        range_header: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> ReadBytesResponse[bytes]:
         try:
             url = self._get_url(self.DOWNLOAD_PATH)
             params: dict[str, str] = {"path": path}
@@ -139,7 +172,11 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
 
             response = self._httpx_client.get(url, headers=headers, params=params)
             response.raise_for_status()
-            return response.content
+            return create_read_bytes_response(
+                response,
+                response.content,
+                line_based=offset is not None or limit is not None,
+            )
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -152,39 +189,59 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
         offset: int | None = None,
         limit: int | None = None,
     ) -> Iterator[bytes]:
-        url = self._get_url(self.DOWNLOAD_PATH)
-        params: dict[str, str] = {"path": path}
-        headers: dict[str, str] = {}
-        if range_header:
-            headers["Range"] = range_header
-        if offset is not None:
-            params["offset"] = str(offset)
-        if limit is not None:
-            params["limit"] = str(limit)
+        return self.read_bytes_stream_detailed(
+            path,
+            chunk_size=chunk_size,
+            range_header=range_header,
+            offset=offset,
+            limit=limit,
+        ).body
 
-        request = self._httpx_client.build_request(
-            "GET", url, headers=headers, params=params
-        )
-        response = self._httpx_client.send(request, stream=True)
+    def read_bytes_stream_detailed(
+        self,
+        path: str,
+        *,
+        chunk_size: int = 64 * 1024,
+        range_header: str | None = None,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> ReadBytesResponse[ReadBytesStream]:
+        try:
+            url = self._get_url(self.DOWNLOAD_PATH)
+            params: dict[str, str] = {"path": path}
+            headers: dict[str, str] = {}
+            if range_header:
+                headers["Range"] = range_header
+            if offset is not None:
+                params["offset"] = str(offset)
+            if limit is not None:
+                params["limit"] = str(limit)
 
-        if response.status_code >= 300:
-            try:
-                response.read()
-            finally:
-                response.close()
-            raise SandboxApiException(
-                f"Failed to stream file {path}: {response.status_code}",
-                status_code=response.status_code,
-                request_id=extract_request_id(response.headers),
+            request = self._httpx_client.build_request(
+                "GET", url, headers=headers, params=params
             )
+            response = self._httpx_client.send(request, stream=True)
 
-        def _iter() -> Iterator[bytes]:
+            if response.status_code >= 300:
+                try:
+                    response.read()
+                finally:
+                    response.close()
+                raise build_api_exception_from_httpx(
+                    response, f"Stream file {path}"
+                )
+
             try:
-                yield from response.iter_bytes(chunk_size=chunk_size)
-            finally:
+                return create_read_bytes_response(
+                    response,
+                    iter_response_bytes(response, chunk_size),
+                    line_based=offset is not None or limit is not None,
+                )
+            except BaseException:
                 response.close()
-
-        return _iter()
+                raise
+        except Exception as e:
+            raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def write_files(self, entries: list[WriteEntry]) -> None:
         if not entries:
@@ -220,6 +277,8 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                             "File stream must be binary (opened with 'rb'). Text streams are not supported."
                         )
                     content = entry.data
+                    if content.seekable():
+                        content.seek(0)
                     content_type = "application/octet-stream"
                 else:
                     raise InvalidArgumentException(
@@ -329,23 +388,18 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
 
     def replace_contents(self, entries: list[ContentReplaceEntry]) -> None:
         try:
-            from json import JSONDecodeError
-
             from opensandbox.api.execd.api.isolated_execution import (
                 isolated_replace_content,
             )
 
-            try:
-                response_obj = isolated_replace_content.sync_detailed(
-                    self._session_uuid,
-                    client=self._client,
-                    body=FilesystemModelConverter.to_api_isolated_replace_content_body(
-                        entries
-                    ),
-                )
-                handle_api_error(response_obj, "Replace contents")
-            except JSONDecodeError:
-                pass
+            response_obj = isolated_replace_content.sync_detailed(
+                self._session_uuid,
+                client=self._client,
+                body=FilesystemModelConverter.to_api_isolated_replace_content_body(
+                    entries
+                ),
+            )
+            handle_api_error(response_obj, "Replace contents")
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
@@ -363,6 +417,7 @@ class IsolatedFilesystemAdapterSync(FilesystemSync):
                 body=FilesystemModelConverter.to_api_isolated_replace_content_body(
                     entries
                 ),
+                verbose=True,
             )
             handle_api_error(response_obj, "Replace contents")
             return FilesystemModelConverter.to_replace_results(response_obj.parsed)

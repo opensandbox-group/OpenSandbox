@@ -27,11 +27,14 @@
 package runtime
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -84,6 +87,62 @@ func (i *siginfoWait) waitStatus() syscall.WaitStatus {
 		return syscall.WaitStatus(uint32(i.status & 0x7f))
 	default:
 		return 0
+	}
+}
+
+// CheckProcessWaitSupport checks the Linux wait operations needed at startup.
+func CheckProcessWaitSupport(initMode bool) error {
+	return checkProcessWaitSupport(initMode, unix.Waitid, unix.Wait4)
+}
+
+func checkProcessWaitSupport(
+	initMode bool,
+	waitid func(int, int, *unix.Siginfo, int, *unix.Rusage) error,
+	wait4 func(int, *unix.WaitStatus, int, *unix.Rusage) (int, error),
+) error {
+	// Our own PID cannot be a child. PID-specific probes return
+	// ECHILD without blocking or consuming another child's exit status.
+	idType, id := unix.P_PID, os.Getpid()
+	options := unix.WEXITED | unix.WNOWAIT
+	if initMode {
+		idType, id = unix.P_ALL, 0
+		options |= unix.WNOHANG
+	}
+	if err := probeWait("waitid(WNOWAIT)", func() error {
+		var info unix.Siginfo
+		return waitid(idType, id, &info, options, nil)
+	}); err != nil {
+		return err
+	}
+
+	if initMode {
+		// The reaper also needs a consuming wait with different arguments.
+		if err := probeWait("waitid(P_PID) for init reaping", func() error {
+			var info unix.Siginfo
+			return waitid(unix.P_PID, os.Getpid(), &info, unix.WEXITED|unix.WNOHANG, nil)
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Go also uses wait4 to reap a child when exec fails, even with pidfds.
+	return probeWait("wait4", func() error {
+		var status unix.WaitStatus
+		_, err := wait4(os.Getpid(), &status, 0, nil)
+		return err
+	})
+}
+
+func probeWait(name string, call func() error) error {
+	for {
+		err := call()
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err == nil || errors.Is(err, unix.ECHILD) {
+			return nil
+		}
+		return fmt.Errorf("execd requires %s on Linux: %w", name, err)
 	}
 }
 
@@ -196,9 +255,7 @@ func (r *reaper) drain() {
 			// consuming wait, while the kernel still reserves the PID/PGID
 			// (isolated sessions rely on this to avoid signalling a recycled
 			// process group).
-			if mp.preReap != nil {
-				mp.preReap()
-			}
+			mp.runPreReapHooks()
 			ws, err := waitidConsume(pid)
 			if err != nil {
 				if errors.Is(err, unix.EINTR) {
@@ -236,7 +293,10 @@ type managedProcess struct {
 	stateMu     sync.Mutex
 	exited      bool
 	preReap     func()
+	beforeReap  func()
 	noHardening bool
+	noQoS       bool
+	entrypoint  bool
 	stripEnv    []string // nil = default blacklist; explicit list overrides
 	done        chan struct{}
 	once        sync.Once
@@ -252,6 +312,15 @@ func (mp *managedProcess) pid() int {
 	return mp.cmd.Process.Pid
 }
 
+func (mp *managedProcess) runPreReapHooks() {
+	if mp.preReap != nil {
+		mp.preReap()
+	}
+	if mp.beforeReap != nil {
+		mp.beforeReap()
+	}
+}
+
 func (mp *managedProcess) deliver(ws syscall.WaitStatus) {
 	mp.once.Do(func() {
 		mp.ws = ws
@@ -262,12 +331,18 @@ func (mp *managedProcess) deliver(ws syscall.WaitStatus) {
 
 func (mp *managedProcess) Wait() error {
 	if initReaper == nil {
-		return waitCommandWithExitBarrier(mp.cmd, func(_ error) {
+		return waitCommandWithExitBarrier(mp.cmd, func(barrierErr error) {
 			// Success marks exit before reap. A failed barrier cannot prove
 			// ownership, so also disable signaling rather than risk PID reuse.
 			mp.stateMu.Lock()
 			mp.exited = true
 			mp.stateMu.Unlock()
+			// Run after mp.exited is visible so any Interrupt that delivered
+			// SIGTERM under mp.stateMu has already armed beforeReap, while the
+			// leader is still unreaped and still pins the numeric PGID.
+			if barrierErr == nil && mp.beforeReap != nil {
+				mp.beforeReap()
+			}
 		})
 	}
 	<-mp.done
@@ -322,12 +397,33 @@ func withPreReap(fn func()) launchOption {
 	}
 }
 
+// withBeforeReap registers a callback invoked right before the leader is
+// reaped in both --init mode (under initReaper.mu) and non-init mode (after
+// waitid WNOWAIT and mp.exited=true, before cmd.Wait reaps the child).
+func withBeforeReap(fn func()) launchOption {
+	return func(mp *managedProcess) {
+		mp.beforeReap = fn
+	}
+}
+
 // withoutHardening exempts a launch from the hardening floor. Used for the
 // bwrap process of isolated sessions, whose workload is already reduced
 // inside the namespace and whose own syscalls (unshare) the floor would deny.
 func withoutHardening() launchOption {
 	return func(mp *managedProcess) {
 		mp.noHardening = true
+	}
+}
+
+func withoutQoS() launchOption {
+	return func(mp *managedProcess) {
+		mp.noQoS = true
+	}
+}
+
+func asEntrypoint() launchOption {
+	return func(mp *managedProcess) {
+		mp.entrypoint = true
 	}
 }
 
@@ -348,37 +444,92 @@ var bootstrapStripEnv = []string{
 	"OPENSANDBOX_LIFECYCLE",
 	"EXECD_LIFECYCLE_CONFIG",
 	"EXECD_RUNTIME_INIT",
+	"EXECD_INIT_AUTH",
 }
 
-// launchManagedWith starts the command and registers it with the reaper.
-// startFn is called under the reaper lock so the child cannot be observed
-// (and misclassified as an orphan) before registration. When the hardening
-// floor is active, cmd is first rewritten to exec through the launcher.
+// launchManagedWith applies eligible hardening/QoS policies and holds the reaper lock across start and registration.
 func launchManagedWith(cmd *exec.Cmd, startFn func() error, opts ...launchOption) (*managedProcess, error) {
 	mp := newManagedProcess(cmd)
 	for _, o := range opts {
 		o(mp)
 	}
-	policyFile, err := hardenCmd(cmd, mp.noHardening, mp.stripEnv)
+	noQoS := mp.noQoS || (mp.entrypoint && (qos.config.Entrypoint == "high" || cgroupQoS.isHighEntrypoint()))
+	originalPath := cmd.Path
+	var execErrorRead, execErrorWrite *os.File
+	if !noQoS && qos.enabled.Load() && (mp.noHardening || !hardening.enabled.Load()) {
+		var err error
+		execErrorRead, execErrorWrite, err = os.Pipe()
+		if err != nil {
+			log.Warn("qos: exec error pipe unavailable, skipping QoS: %v", err)
+			noQoS = true
+		} else {
+			defer execErrorRead.Close()
+			defer execErrorWrite.Close()
+		}
+	}
+	policyFile, err := hardenCmd(cmd, mp.noHardening, noQoS, mp.stripEnv)
 	if err != nil {
 		return nil, err
 	}
 	if policyFile != nil {
 		defer policyFile.Close()
-	}
-	if initReaper == nil {
-		if err := startFn(); err != nil {
-			return nil, err
+		if execErrorWrite != nil {
+			cmd.Args[2] = strconv.Itoa(3 + len(cmd.ExtraFiles))
+			cmd.ExtraFiles = append(cmd.ExtraFiles, execErrorWrite)
 		}
-		return mp, nil
 	}
-	initReaper.mu.Lock()
-	defer initReaper.mu.Unlock()
-	if err := startFn(); err != nil {
+	if initReaper != nil {
+		initReaper.mu.Lock()
+	}
+	cgroupErrRead, cgroupErrWrite, err := cgroupQoS.startWithPlacement(cmd, startFn, noQoS)
+	if initReaper != nil {
+		if err == nil {
+			initReaper.owned[cmd.Process.Pid] = mp
+		}
+		initReaper.mu.Unlock()
+	}
+	if err != nil {
 		return nil, err
 	}
-	initReaper.owned[cmd.Process.Pid] = mp
+	if cgroupErrRead != nil {
+		defer cgroupErrRead.Close()
+		defer cgroupErrWrite.Close()
+		if err := awaitExecErrorPipe(mp, cmd, originalPath, cgroupErrRead, cgroupErrWrite); err != nil {
+			return nil, err
+		}
+	}
+	if policyFile != nil && execErrorWrite != nil {
+		if err := awaitExecErrorPipe(mp, cmd, originalPath, execErrorRead, execErrorWrite); err != nil {
+			return nil, err
+		}
+	}
 	return mp, nil
+}
+
+// awaitExecErrorPipe waits for a pre-exec helper (opensandbox-launcher or
+// --cgroup-wait) to either succeed (EOF via FD_CLOEXEC) or write a 4-byte
+// native-endian errno. On failure the child is reaped before returning a
+// synchronous PathError matching exec.Cmd.Start.
+func awaitExecErrorPipe(mp *managedProcess, cmd *exec.Cmd, originalPath string, errRead, errWrite *os.File) error {
+	_ = errWrite.Close()
+	var value [4]byte
+	n, readErr := io.ReadFull(errRead, value[:])
+	if n == 0 && errors.Is(readErr, io.EOF) {
+		return nil
+	}
+	if readErr == nil {
+		readErr = syscall.Errno(binary.NativeEndian.Uint32(value[:]))
+	}
+	// The registered child must be reaped before reporting a synchronous start failure.
+	_ = mp.Wait()
+	if initReaper != nil {
+		// Release the reaped process so Cmd.Wait only drains and closes its pipes.
+		_ = cmd.Process.Release()
+		_ = cmd.Wait()
+	}
+	cmd.Process = nil
+	cmd.ProcessState = nil
+	return &os.PathError{Op: "fork/exec", Path: originalPath, Err: readErr}
 }
 
 func launchManaged(cmd *exec.Cmd, opts ...launchOption) (*managedProcess, error) {
@@ -423,10 +574,11 @@ func exitStatusError(ws syscall.WaitStatus) error {
 }
 
 // PrepareInitMode activates the init/reaper duties and registers signal
-// handling before any managed child starts. The returned function launches
+// handling before any managed child starts. exit terminates the process
+// with the supervised exit status. The returned function launches
 // (or replaces) the user entrypoint; the legacy startup path calls it once
 // and POST /internal/init calls it again when a RuntimeBinding reassigns the sandbox.
-func PrepareInitMode() func([]string) error {
+func PrepareInitMode(exit func(int)) func([]string) error {
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		log.Warn("init: PR_SET_DUMPABLE(0) failed: %v", err)
 	}
@@ -448,9 +600,9 @@ func PrepareInitMode() func([]string) error {
 	// hitting the runtime default handler.
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, initForwardedSignals...)
-	safego.Go(func() { forwardInitSignals(sigCh) })
+	safego.Go(func() { forwardInitSignals(sigCh, exit) })
 
-	return LaunchUserEntrypoint
+	return func(args []string) error { return launchUserEntrypoint(args, exit) }
 }
 
 // entrypointSupervisor tracks the current user entrypoint generation so
@@ -566,8 +718,7 @@ func (s *entrypointSupervisor) retireCurrent() {
 	}
 }
 
-// LaunchUserEntrypoint starts (or replaces) the supervised user entrypoint.
-func LaunchUserEntrypoint(args []string) error {
+func launchUserEntrypoint(args []string, exit func(int)) error {
 	if len(args) == 0 {
 		log.Warn("init: --init set but no user command provided; no entrypoint to supervise")
 		entrypoints.markNoEntrypoint()
@@ -579,7 +730,7 @@ func LaunchUserEntrypoint(args []string) error {
 		return err
 	}
 	entrypoints.setEntry(entry)
-	safego.Go(func() { waitEntrypointExit(entry) })
+	safego.Go(func() { waitEntrypointExit(entry, exit) })
 	return nil
 }
 
@@ -613,7 +764,7 @@ func StopUserProcesses(keepEntrypoint bool) {
 	stopChildrenExcept(nil)
 }
 
-func forwardInitSignals(sigCh chan os.Signal) {
+func forwardInitSignals(sigCh chan os.Signal, exit func(int)) {
 	termPending := false
 	for {
 		if entrypoints.isDisabled() {
@@ -622,7 +773,7 @@ func forwardInitSignals(sigCh chan os.Signal) {
 		}
 		entry := entrypoints.currentEntry()
 		if entry != nil && termPending {
-			terminateInit(entry)
+			terminateInit(entry, exit)
 			return
 		}
 		select {
@@ -638,7 +789,8 @@ func forwardInitSignals(sigCh chan os.Signal) {
 					// stopped before any workload exists.
 					log.Info("init: received SIGTERM before any entrypoint; stopping children and exiting")
 					stopChildrenExcept(nil)
-					os.Exit(128 + int(syscall.SIGTERM))
+					exit(128 + int(syscall.SIGTERM))
+					return
 				}
 				termPending = true
 				continue
@@ -666,7 +818,7 @@ func launchEntrypoint(args []string) (*managedProcess, error) {
 	// /init RuntimeBinding envs; transport/credential names are stripped both
 	// here and again by the launcher at execve time (bootstrapEnv).
 	cmd.Env = mergeEnvs(filterEnvNames(os.Environ(), bootstrapStripEnv), UserEnvOverlay())
-	mp, err := launchManaged(cmd, bootstrapEnv())
+	mp, err := launchManaged(cmd, bootstrapEnv(), asEntrypoint())
 	if err != nil {
 		return nil, fmt.Errorf("start user entrypoint %q: %w", args[0], err)
 	}
@@ -678,7 +830,7 @@ func launchEntrypoint(args []string) (*managedProcess, error) {
 // entrypoint exits, the other children are stopped gracefully and execd
 // exits with the entrypoint's status so Docker/kubelet observe it. A retired
 // entrypoint (replaced by runtime init) must not tear the container down.
-func waitEntrypointExit(entry *managedProcess) {
+func waitEntrypointExit(entry *managedProcess, exit func(int)) {
 	entryErr := entry.Wait()
 	if entrypoints.isRetired(entry) {
 		log.Info("init: previous entrypoint exited after runtime init: code=%d err=%v", initExitCode(entry), entryErr)
@@ -688,7 +840,7 @@ func waitEntrypointExit(entry *managedProcess) {
 	log.Info("init: user entrypoint exited: code=%d err=%v", code, entryErr)
 	stopChildrenExcept(entry)
 	log.Info("init: exiting with entrypoint status %d", code)
-	os.Exit(code)
+	exit(code)
 }
 
 // initExitCode converts a delivered status into the container exit code,
@@ -707,7 +859,7 @@ func initExitCode(mp *managedProcess) int {
 // terminateInit performs the SIGTERM shutdown: forward TERM to the entrypoint
 // tree, stop the other children, then exit once the entrypoint is reaped
 // (SIGKILL after a bounded grace).
-func terminateInit(entry *managedProcess) {
+func terminateInit(entry *managedProcess, exit func(int)) {
 	if err := killGroup(entry.pid(), syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 		log.Warn("init: SIGTERM entrypoint group: %v", err)
 	}
@@ -725,7 +877,7 @@ func terminateInit(entry *managedProcess) {
 		}
 	}
 	log.Info("init: exiting after SIGTERM shutdown")
-	os.Exit(initExitCode(entry))
+	exit(initExitCode(entry))
 }
 
 // stopChildrenExcept signals every other tracked child group with SIGTERM,

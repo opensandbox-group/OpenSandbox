@@ -17,7 +17,10 @@
 package com.alibaba.opensandbox.sandbox.infrastructure.adapters.service
 
 import com.alibaba.opensandbox.sandbox.HttpClientProvider
+import com.alibaba.opensandbox.sandbox.api.SandboxesApi
+import com.alibaba.opensandbox.sandbox.api.models.ResumeSandboxRequest
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
+import com.alibaba.opensandbox.sandbox.domain.exceptions.InvalidArgumentException
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.ActivityProbe
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.CredentialProxyConfig
@@ -34,6 +37,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxImageSpec
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxLifecycle
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxState
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotFilter
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotMode
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Volume
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -44,6 +48,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -80,8 +85,36 @@ class SandboxesAdapterTest {
     }
 
     @Test
+    fun `resume keeps the default body empty and maps an explicit lifetime to seconds`() {
+        repeat(2) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        sandboxesAdapter.resumeSandbox("sandbox-1")
+        sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofHours(1))
+        assertEquals("", mockWebServer.takeRequest().body.readUtf8())
+        assertEquals("""{"timeout":3600}""", mockWebServer.takeRequest().body.readUtf8())
+        assertThrows(InvalidArgumentException::class.java) {
+            sandboxesAdapter.resumeSandbox("sandbox-1", Duration.ofMillis(1500))
+        }
+    }
+
+    @Test
+    fun `generated resume client sends an optional timeout body`() {
+        repeat(3) { mockWebServer.enqueue(MockResponse().setResponseCode(202)) }
+        val api = SandboxesApi(mockWebServer.url("/v1").toString())
+
+        api.sandboxesSandboxIdResumePost("sandbox-1")
+        api.sandboxesSandboxIdResumePost("sandbox-1", ResumeSandboxRequest(timeout = 3600L))
+        api.sandboxesSandboxIdResumePost("sandbox-1", ResumeSandboxRequest())
+
+        for (expectedBody in listOf("", """{"timeout":3600}""", """{"timeout":null}""")) {
+            val request = mockWebServer.takeRequest()
+            assertEquals("POST", request.method)
+            assertEquals("/v1/sandboxes/sandbox-1/resume", request.path)
+            assertEquals(expectedBody, request.body.readUtf8())
+        }
+    }
+
+    @Test
     fun `createSandbox should send correct request and parse response`() {
-        // Mock response
         val responseBody =
             """
             {
@@ -95,7 +128,6 @@ class SandboxesAdapterTest {
             """.trimIndent()
         mockWebServer.enqueue(MockResponse().setBody(responseBody).setResponseCode(201))
 
-        // Execute
         val spec = SandboxImageSpec.builder().image("ubuntu:latest").build()
         val extensions = mapOf("storage.id" to "abc123", "debug" to "true")
         val networkPolicy =
@@ -145,7 +177,6 @@ class SandboxesAdapterTest {
                         .build(),
             )
 
-        // Verify request
         val request = mockWebServer.takeRequest()
         assertEquals("POST", request.method)
         assertEquals("/v1/sandboxes", request.path)
@@ -185,7 +216,6 @@ class SandboxesAdapterTest {
         assertEquals("true", gotCredentialProxy!!["enabled"]!!.jsonPrimitive.content)
         assertEquals("true", payload["secureAccess"]!!.jsonPrimitive.content)
 
-        // Verify response
         assertEquals("550e8400-e29b-41d4-a716-446655440000", result.id)
         assertEquals("amd64", result.platform?.arch)
     }
@@ -359,7 +389,8 @@ class SandboxesAdapterTest {
         val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals("snap-123", payload["snapshotId"]!!.jsonPrimitive.content)
         assertEquals(JsonNull, payload["image"])
-        assertEquals(JsonNull, payload["entrypoint"])
+        assertFalse("entrypoint" in payload)
+        assertEquals(JsonNull, payload["timeout"])
     }
 
     @Test
@@ -435,6 +466,86 @@ class SandboxesAdapterTest {
         assertEquals("/v1/sandboxes/$sandboxId/snapshots", request.path)
         val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals("baseline", payload["name"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `createSnapshot should send the requested rootfsOnly mode and map it back`() {
+        val sandboxId = "sandbox-123"
+        val responseBody =
+            """
+            {
+                "id": "snap-123",
+                "sandboxId": "$sandboxId",
+                "name": "workspace-state",
+                "mode": "rootfsOnly",
+                "status": {
+                    "state": "Ready",
+                    "reason": "snapshot_ready",
+                    "message": null,
+                    "lastTransitionAt": "2023-01-01T10:00:00Z"
+                },
+                "createdAt": "2023-01-01T10:00:00Z"
+            }
+            """.trimIndent()
+        mockWebServer.enqueue(MockResponse().setBody(responseBody).setResponseCode(201))
+
+        val result = sandboxesAdapter.createSnapshot(sandboxId, "workspace-state", SnapshotMode.ROOTFS_ONLY)
+
+        assertEquals(SnapshotMode.ROOTFS_ONLY, result.mode)
+
+        val request = mockWebServer.takeRequest()
+        val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+        assertEquals("workspace-state", payload["name"]!!.jsonPrimitive.content)
+        assertEquals("rootfsOnly", payload["mode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `createSnapshot should keep an unset mode off the generated default and read legacy responses as full`() {
+        val sandboxId = "sandbox-123"
+        // The response body predates the mode field: it must read back as full.
+        val responseBody =
+            """
+            {
+                "id": "snap-123",
+                "sandboxId": "$sandboxId",
+                "name": "baseline",
+                "status": {
+                    "state": "Ready",
+                    "reason": "snapshot_ready",
+                    "message": null,
+                    "lastTransitionAt": "2023-01-01T10:00:00Z"
+                },
+                "createdAt": "2023-01-01T10:00:00Z"
+            }
+            """.trimIndent()
+        mockWebServer.enqueue(MockResponse().setBody(responseBody).setResponseCode(201))
+
+        val result = sandboxesAdapter.createSnapshot(sandboxId, "baseline")
+
+        assertEquals(SnapshotMode.FULL, result.mode)
+
+        val request = mockWebServer.takeRequest()
+        val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
+        assertEquals("baseline", payload["name"]!!.jsonPrimitive.content)
+        // The generated serializer (encodeDefaults = true, explicitNulls = true)
+        // cannot omit the field entirely, so an unset mode serializes as an
+        // explicit null. Every server tolerates that: Optional[Literal] on the
+        // current server, pydantic's default extra=ignore on servers predating
+        // the field. What must never reach the wire is the generated `full`
+        // default, which would mislabel servers that forbid unknown fields.
+        val mode = payload["mode"]
+        assertTrue(
+            mode is JsonNull,
+            "unset mode must serialize as an explicit null, got: $payload",
+        )
+    }
+
+    @Test
+    fun `createSnapshot should reject an unknown mode before any request is sent`() {
+        assertThrows(InvalidArgumentException::class.java) {
+            sandboxesAdapter.createSnapshot("sandbox-123", "baseline", "diskOnly")
+        }
+        assertEquals(0, mockWebServer.requestCount)
     }
 
     @Test
@@ -732,6 +843,29 @@ class SandboxesAdapterTest {
         val payload = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
         assertEquals(JsonNull, payload["team"])
         assertEquals("production", payload["env"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `listSandboxes sends and reads the Resuming state`() {
+        val responseBody =
+            """
+            {
+                "items": [{
+                    "id": "restoring",
+                    "status": { "state": "Resuming" },
+                    "entrypoint": ["/bin/bash"],
+                    "createdAt": "2023-01-01T10:00:00Z"
+                }],
+                "pagination": { "page": 1, "pageSize": 10, "totalItems": 1, "totalPages": 1, "hasNextPage": false }
+            }
+            """.trimIndent()
+        mockWebServer.enqueue(MockResponse().setBody(responseBody))
+        val filter = SandboxFilter.builder().states(SandboxState.PAUSED, SandboxState.RESUMING).build()
+
+        val result = sandboxesAdapter.listSandboxes(filter)
+
+        assertEquals(listOf("Paused", "Resuming"), mockWebServer.takeRequest().requestUrl!!.queryParameterValues("state"))
+        assertEquals(SandboxState.RESUMING, result.sandboxInfos.single().status.state)
     }
 
     @Test

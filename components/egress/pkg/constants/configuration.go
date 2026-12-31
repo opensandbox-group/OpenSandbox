@@ -14,24 +14,9 @@
 
 package constants
 
-import (
-	"os"
-	"strconv"
-	"strings"
-)
+import "time"
 
-const (
-	EnvCredentialVaultTrustedProxyCIDRs  = "OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_TRUSTED_PROXY_CIDRS"
-	EnvCredentialVaultRequireScopedMatch = "OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH"
-)
-
-// Fast Sandbox profile: the egress control plane serves N sandboxes
-// sharing one host/network domain; sidecar remains the default profile.
-const (
-	EnvEgressProfile  = "OPENSANDBOX_EGRESS_PROFILE"
-	EnvPendingPushTTL = "OPENSANDBOX_EGRESS_PENDING_PUSH_TTL"
-)
-
+// Egress deployment profiles.
 const (
 	ProfileSidecar = "sidecar"
 	// ProfileFastSandbox: one egress control plane serving N sandboxes sharing one
@@ -39,144 +24,64 @@ const (
 	ProfileFastSandbox = "fast-sandbox"
 )
 
-// Sandbox Actions Handler protocol (fast-sandbox, docs/concepts/
-// sandbox-actions.md): the Fastlet delivers Binding synchronization and
-// Lifecycle Hooks to the egress Handler over two Pod-loopback HTTP endpoints
-// on the action target port.
-const (
-	ActionsAPIVersion   = "sandbox.fast.io/actions/v1"
-	ActionsStatusPath   = "/_fastlet/v1/actions/status"
-	ActionsDispatchPath = "/_fastlet/v1/actions"
-
-	HookRuntimeReady   = "sandbox.runtime-ready"
-	HookDataPlaneReady = "sandbox.data-plane-ready"
-)
-
-// Fast Sandbox-profile HTTP listener and trust model: the listener binds the Pod
-// netns loopback only; the fastlet proxy and the Fastlet's action dispatcher
-// are the only peers. The proxy injects the UID header that routes a push to
-// its subject; the action dispatcher carries the identity in the envelope.
-const (
-	EgressSubjectUIDHeader        = "X-Fast-Sandbox-Uid"
-	EgressSubjectGenerationHeader = "X-Fast-Sandbox-Generation"
-	DefaultPendingPushTTL         = 30
-)
-
-const (
-	EnvBlockDoH443               = "OPENSANDBOX_EGRESS_BLOCK_DOH_443"
-	EnvDoHBlocklist              = "OPENSANDBOX_EGRESS_DOH_BLOCKLIST"
-	EnvEgressMode                = "OPENSANDBOX_EGRESS_MODE"
-	EnvEgressHTTPAddr            = "OPENSANDBOX_EGRESS_HTTP_ADDR"
-	EnvEgressToken               = "OPENSANDBOX_EGRESS_TOKEN"
-	EnvCredentialProxySocket     = "OPENSANDBOX_CREDENTIAL_PROXY_SOCKET"
-	EnvEgressRules               = "OPENSANDBOX_EGRESS_RULES"
-	EnvEgressPolicyFile          = "OPENSANDBOX_EGRESS_POLICY_FILE"
-	EnvEgressLogLevel            = "OPENSANDBOX_EGRESS_LOG_LEVEL"
-	EnvMaxEgressRules            = "OPENSANDBOX_EGRESS_MAX_RULES"
-	EnvBlockedWebhook            = "OPENSANDBOX_EGRESS_DENY_WEBHOOK"
-	EnvSandboxID                 = "OPENSANDBOX_EGRESS_SANDBOX_ID"
-	EnvEgressMetricsExtraAttrs   = "OPENSANDBOX_EGRESS_METRICS_EXTRA_ATTRS"
-	EnvNameserverExempt          = "OPENSANDBOX_EGRESS_NAMESERVER_EXEMPT"
-	EnvCredentialVaultRequireTLS = "OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_TLS"
-
-	// MITM: mitmdump transparent; Linux + CAP_NET_ADMIN, runs as a dedicated user.
-	// Static mitm options (mode, connection_strategy, listen_host, stream_large_bodies,
-	// ignore_hosts, ssl_verify_upstream_trusted_confdir default) live in
-	// /var/lib/mitmproxy/.mitmproxy/config.yaml; only per-deployment overrides are env-driven.
-	EnvMitmproxyTransparent      = "OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT"
-	EnvMitmproxyPort             = "OPENSANDBOX_EGRESS_MITMPROXY_PORT"
-	EnvMitmproxyScript           = "OPENSANDBOX_EGRESS_MITMPROXY_SCRIPT"
-	EnvMitmproxyUpstreamTrustDir = "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_TRUST_DIR"
-	// EnvMitmproxyUpstreamExtraCA: path to a PEM file with one or more extra CA
-	// certificates, passed to mitmproxy ssl_verify_upstream_trusted_ca. Additive
-	// with the system/confdir trust, and applies to every mitmproxy upstream TLS
-	// connection (HTTPS proxy and intercepted origins), not only the proxy hop.
-	EnvMitmproxyUpstreamExtraCA = "OPENSANDBOX_EGRESS_MITMPROXY_UPSTREAM_EXTRA_CA"
-	EnvMitmproxySslInsecure     = "OPENSANDBOX_EGRESS_MITMPROXY_SSL_INSECURE"
-	// EnvExperimentalRevisionRuntime enables the internal OSEP-0023
-	// per-mitmdump revision bootstrap path. It is not a public interception mode.
-	EnvExperimentalRevisionRuntime = "OPENSANDBOX_EGRESS_EXPERIMENTAL_REVISION_RUNTIME"
-	// OSEP-0023 live admission budgets, handed to the mitmdump child with the
-	// revision session bundle. Decrypted-connection and admitted-request caps,
-	// plus the credential transition drain timeout in seconds (1..300).
-	// Operator-owned tuning only; not a public sandbox-user API.
-	EnvRevisionTLSCapacity         = "OPENSANDBOX_EGRESS_REVISION_TLS_CAPACITY"
-	EnvRevisionRequestCapacity     = "OPENSANDBOX_EGRESS_REVISION_REQUEST_CAPACITY"
-	EnvRevisionDrainTimeoutSeconds = "OPENSANDBOX_EGRESS_REVISION_DRAIN_TIMEOUT_SECONDS"
-	// EnvMitmproxyExtraPorts (EXPERIMENTAL): extra TCP dports to intercept,
-	// appended to the always-on 80,443. Comma-separated. May change or be
-	// removed without notice.
-	EnvMitmproxyExtraPorts = "OPENSANDBOX_EGRESS_MITMPROXY_EXTRA_PORTS"
-
-	// EnvUpstreamProxy: chained upstream proxy endpoint ("http://host:port" or
-	// "https://host:port"). When set, the bundled upstream_proxy.py addon is
-	// loaded and all mitm-handled egress is chained through it (fail-closed:
-	// anything that cannot be chained is refused). Empty = disabled.
-	EnvUpstreamProxy = "OPENSANDBOX_EGRESS_UPSTREAM_PROXY"
-	// EnvUpstreamProxyAuth: complete Proxy-Authorization header value sent on
-	// the upstream CONNECT (e.g. "Basic base64(user:pass)"). Requires
-	// EnvUpstreamProxy. Never logged.
-	EnvUpstreamProxyAuth = "OPENSANDBOX_EGRESS_UPSTREAM_PROXY_AUTH"
-
-	// Comma-separated upstream resolvers: literal IP only (optional :port) — no hostnames (see dnsproxy REDIRECT note).
-	EnvDNSUpstream                 = "OPENSANDBOX_EGRESS_DNS_UPSTREAM"
-	EnvDNSUpstreamTimeout          = "OPENSANDBOX_EGRESS_DNS_UPSTREAM_TIMEOUT"
-	EnvDNSUpstreamProbe            = "OPENSANDBOX_EGRESS_DNS_UPSTREAM_PROBE"
-	EnvDNSUpstreamProbeIntervalSec = "OPENSANDBOX_EGRESS_DNS_UPSTREAM_PROBE_INTERVAL_SEC"
-)
-
+// Egress enforcement modes.
 const (
 	PolicyDnsOnly = "dns"
 	PolicyDnsNft  = "dns+nft"
+	// PolicyForward (OSEP-0030) relays all outbound TCP to the upstream
+	// gateway via CONNECT. Parsed strictly by config.IsForwardMode, never by
+	// config.ParseEgressMode, so it cannot fall back to dns-only.
+	PolicyForward = "forward"
 )
 
+// Mitmproxy transparent intercept port constants.
+const (
+	// MitmproxyBasePorts: always-intercepted dports; extras cannot remove these.
+	MitmproxyBasePorts = "80,443"
+	// IptablesMultiportMax is the iptables multiport module hard cap.
+	IptablesMultiportMax = 15
+)
+
+// Default addresses, ports, capacities, and timeouts.
 const (
 	DefaultEgressServerAddr      = ":18080"
 	DefaultFastSandboxServerAddr = "127.0.0.1:18080"
+	DefaultDNSProxyPort          = 15353
+	DefaultDNSProxyListenAddr    = "127.0.0.1:15353"
 	DefaultMitmproxyPort         = 18081
-	DefaultCredentialProxySocket = "/run/opensandbox/credential-proxy/active.sock"
-	ResolvNameserverCap          = 10
-	DefaultMaxEgressRules        = 4096
-	DefaultDNSUpstreamTimeoutSec = 2
-	OpenSandboxRootDir           = "/opt/opensandbox"
+	DefaultForwarderPort         = 18082
+
+	ResolvNameserverCap             = 10
+	DefaultMaxEgressRules           = 4096
+	MaxPolicyBodyBytes              = 1 << 20
+	DefaultDNSUpstreamTimeoutSec    = 2
+	DefaultDNSUpstreamProbeInterval = 10 * time.Second
+
+	// Credential header resolver client defaults (OSEP-0025).
+	DefaultCredentialResolverTimeoutSeconds = 2
+	DefaultCredentialResolverMaxConcurrency = 32
+
 	// OSEP-0023 live admission defaults (experimental sidecar only).
 	DefaultRevisionTLSCapacity         = 1024
 	DefaultRevisionRequestCapacity     = 4096
 	DefaultRevisionDrainTimeoutSeconds = 30
+	DefaultRevisionMaxSnapshotSize     = 8 << 20
+
+	// OSEP-0023 Fast Sandbox credential-bound admission budgets. The process
+	// budget is sized from the measured 158-166 KB of egress memory per held
+	// decrypted connection: 32768 connections stay within an 8 GiB egress
+	// container with headroom for the process and other connection state.
+	DefaultFSBTLSCapacity        = 32
+	DefaultFSBProcessTLSCapacity = 32768
+
+	// Graceful shutdown budgets.
+	DefaultWebhookDrainTimeout   = 5 * time.Second
+	DefaultPolicyShutdownTimeout = 5 * time.Second
+	DefaultMitmShutdownTimeout   = 5 * time.Second
+
+	// Drop telemetry defaults.
+	DefaultDropTelemetryNFLOGGroup uint16 = 3085
+	DefaultDropTelemetryRate              = "20/second"
+	DefaultDropTelemetryBurst      uint32 = 40
+	DefaultDropTelemetryPoll              = 15 * time.Second
 )
-
-func EnvIntOrDefault(key string, defaultVal int) int {
-	s := strings.TrimSpace(os.Getenv(key))
-	if s == "" {
-		return defaultVal
-	}
-	v, err := strconv.Atoi(s)
-	if err != nil {
-		return defaultVal
-	}
-	return v
-}
-
-// EnvIntRange returns the env int only when it parses into [min, max];
-// otherwise it returns defaultVal. Operator-owned budgets use this to reject
-// silently-clamped nonsense rather than guessing a replacement value.
-func EnvIntRange(key string, defaultVal, minValue, maxValue int) int {
-	s := strings.TrimSpace(os.Getenv(key))
-	if s == "" {
-		return defaultVal
-	}
-	v, err := strconv.Atoi(s)
-	if err != nil || v < minValue || v > maxValue {
-		return defaultVal
-	}
-	return v
-}
-
-func IsTruthy(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "y", "on":
-		return true
-	default:
-		return false
-	}
-}

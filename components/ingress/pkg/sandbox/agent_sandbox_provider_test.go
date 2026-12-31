@@ -69,13 +69,14 @@ func TestAgentSandboxProvider_Start_Success(t *testing.T) {
 	// Register explicitly: the fake client's plural guessing does not produce "sandboxes".
 	assert.NoError(t, fakeDyn.Tracker().Create(gvr, obj, namespace))
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 	assert.Equal(t, gvr, provider.gvr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err, "Start should succeed with fake dynamic informer")
 
 	key := obj.GetNamespace() + "/" + obj.GetName()
@@ -106,12 +107,13 @@ func TestAgentSandboxProvider_Start_ContextCancelled(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel before start
 
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.Error(t, err, "Start should fail when context already cancelled")
 }
 
@@ -141,18 +143,19 @@ func TestAgentSandboxProvider_GetEndpoint_ServiceFQDN(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	// Seed store
 	err = provider.informer.GetStore().Add(obj)
 	assert.NoError(t, err)
 
-	endpoint, err := provider.GetEndpoint("demo")
+	endpoint, err := provider.getEndpoint("demo")
 	assert.NoError(t, err)
 	assert.Equal(t, "sandbox.demo.svc.cluster.local", endpoint.Endpoint)
 }
@@ -171,14 +174,15 @@ func TestAgentSandboxProvider_GetEndpoint_NotFound(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
-	_, err = provider.GetEndpoint("missing")
+	_, err = provider.getEndpoint("missing")
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, ErrSandboxNotFound))
 }
@@ -201,18 +205,19 @@ func TestAgentSandboxProvider_GetEndpoint_NoServiceFQDN(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	// Seed store
 	err = provider.informer.GetStore().Add(obj)
 	assert.NoError(t, err)
 
-	_, err = provider.GetEndpoint("demo")
+	_, err = provider.getEndpoint("demo")
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, ErrSandboxNotReady))
 }
@@ -245,18 +250,19 @@ func TestAgentSandboxProvider_GetEndpoint_NotReadyCondition(t *testing.T) {
 		},
 	)
 
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := provider.Start(ctx)
+	err = provider.Start(ctx)
 	assert.NoError(t, err)
 
 	// Seed store
 	err = provider.informer.GetStore().Add(obj)
 	assert.NoError(t, err)
 
-	_, err = provider.GetEndpoint("demo")
+	_, err = provider.getEndpoint("demo")
 	assert.Error(t, err)
 	assert.True(t, errors.Is(err, ErrSandboxNotReady))
 }
@@ -286,14 +292,15 @@ func TestAgentSandboxProvider_GetEndpoint_GlobalWatchAcrossNamespaces(t *testing
 			gvr: "SandboxList",
 		},
 	)
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	assert.NoError(t, provider.Start(ctx))
 	assert.NoError(t, provider.informer.GetStore().Add(obj))
 
-	endpoint, err := provider.GetEndpoint("demo")
+	endpoint, err := provider.getEndpoint("demo")
 	assert.NoError(t, err)
 	assert.Equal(t, "sandbox.demo.svc.cluster.local", endpoint.Endpoint)
 }
@@ -333,7 +340,8 @@ func TestAgentSandboxProvider_GetEndpoint_AmbiguousAcrossNamespaces(t *testing.T
 			gvr: "SandboxList",
 		},
 	)
-	provider := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -341,7 +349,7 @@ func TestAgentSandboxProvider_GetEndpoint_AmbiguousAcrossNamespaces(t *testing.T
 	assert.NoError(t, provider.informer.GetStore().Add(first))
 	assert.NoError(t, provider.informer.GetStore().Add(second))
 
-	_, err := provider.GetEndpoint(name)
+	_, err = provider.getEndpoint(name)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "ambiguous sandbox id")
 }
@@ -367,4 +375,85 @@ func TestToDNS1035Label_TruncatesWithHashSuffix(t *testing.T) {
 	assert.LessOrEqual(t, len(name), 63)
 	assert.Regexp(t, `^[a-z][a-z0-9-]*$`, name)
 	assert.Regexp(t, `[0-9a-f]{8}$`, name)
+}
+
+func TestAgentSandboxProvider_StatelessAndLegacySecureAccess(t *testing.T) {
+	readyStatus := func(fqdn string) map[string]any {
+		return map[string]any{
+			"serviceFQDN": fqdn,
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True"},
+			},
+		}
+	}
+
+	// Numeric sandbox ID "12345" normalizes to CR metadata.name "sandbox-12345".
+	stateless := buildUnstructuredSandbox("sandbox-12345", "tenant-a")
+	stateless.SetUID("550e8400-e29b-41d4-a716-446655440000")
+	stateless.SetAnnotations(map[string]string{
+		AnnotationSecureAccess: "v1:a",
+		AnnotationAccessToken:  "legacy-ignored",
+	})
+	stateless.Object["status"] = readyStatus("sandbox-12345.tenant-a.svc.cluster.local")
+
+	legacy := buildUnstructuredSandbox("legacy-sb", "tenant-a")
+	legacy.SetAnnotations(map[string]string{
+		AnnotationAccessToken: " legacy-secret ",
+	})
+	legacy.Object["status"] = readyStatus("legacy-sb.tenant-a.svc.cluster.local")
+
+	malformed := buildUnstructuredSandbox("bad-ann", "tenant-a")
+	malformed.SetUID("uid-bad")
+	malformed.SetAnnotations(map[string]string{
+		AnnotationSecureAccess: "v9:a",
+	})
+	malformed.Object["status"] = readyStatus("bad-ann.tenant-a.svc.cluster.local")
+
+	missingUID := buildUnstructuredSandbox("missing-uid", "tenant-a")
+	missingUID.SetAnnotations(map[string]string{
+		AnnotationSecureAccess: "v1:a",
+	})
+	missingUID.Object["status"] = readyStatus("missing-uid.tenant-a.svc.cluster.local")
+
+	scheme := runtime.NewScheme()
+	gvr := schema.GroupVersionResource{
+		Group:    agentSandboxGroup,
+		Version:  agentSandboxVersion,
+		Resource: agentSandboxResource,
+	}
+	fakeDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{gvr: "SandboxList"},
+	)
+	provider, err := newAgentSandboxProviderWithClient(fakeDyn, 30*time.Second)
+	assert.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	assert.NoError(t, provider.Start(ctx))
+	for _, item := range []*unstructured.Unstructured{stateless, legacy, malformed, missingUID} {
+		assert.NoError(t, provider.informer.GetStore().Add(item))
+	}
+
+	info, err := provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "12345", Port: 8080})
+	assert.NoError(t, err)
+	assert.Equal(t, "sandbox-12345.tenant-a.svc.cluster.local", info.Endpoint)
+	assert.True(t, info.SecureAccessRequired)
+	assert.Equal(t, "a", info.SecureAccessKeyID)
+	assert.Equal(t, "", info.SecureAccessToken)
+	assert.Equal(t, "tenant-a", info.SandboxNamespace)
+	assert.Equal(t, "sandbox-12345", info.SandboxName)
+	assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", info.SandboxUID)
+
+	legacyInfo, err := provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "legacy-sb", Port: 8080})
+	assert.NoError(t, err)
+	assert.False(t, legacyInfo.SecureAccessRequired)
+	assert.Equal(t, "legacy-secret", legacyInfo.SecureAccessToken)
+	assert.True(t, legacyInfo.AccessVerificationRequired())
+
+	_, err = provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "bad-ann", Port: 8080})
+	assert.True(t, errors.Is(err, ErrResolutionUnavailable))
+
+	_, err = provider.ResolveEndpoint(ctx, EndpointTarget{SandboxID: "missing-uid", Port: 8080})
+	assert.True(t, errors.Is(err, ErrResolutionUnavailable))
 }

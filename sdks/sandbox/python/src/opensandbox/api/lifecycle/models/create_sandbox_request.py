@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from ..models.network_policy import NetworkPolicy
     from ..models.platform_spec import PlatformSpec
     from ..models.resource_limits import ResourceLimits
+    from ..models.resource_requests import ResourceRequests
     from ..models.sandbox_lifecycle import SandboxLifecycle
     from ..models.volume import Volume
 
@@ -46,7 +47,7 @@ class CreateSandboxRequest:
     or a pre-configured pool (via `extensions.poolRef`).
 
     **Standard mode**: Exactly one of `image` or `snapshotId` must be provided,
-    and `resourceLimits` is required.
+    and `resourceLimits` is required except for an FSB RootfsOnly snapshot restore.
 
     When `image` is provided, `entrypoint` is required. When `snapshotId` is
     provided, `entrypoint` is optional. If omitted, the server defaults the
@@ -69,13 +70,54 @@ class CreateSandboxRequest:
                 Supports public registry images and private registry images with authentication.
             snapshot_id (str | Unset): Snapshot identifier to restore from.
                 Mutually exclusive with `image`.
-            template_id (str | Unset): Fsb (fast-sandbox microVM) template to create the sandbox from; on the
-                `kubernetes` runtime this routes the create to the fsb catalog.
+                For fast-sandbox snapshots, near-end `runtime-init` is opt-in via
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable).
+                When enabled, both Full and RootfsOnly creates require a
+                `runtime-init` handler on the default SandboxPool and an execd
+                supporting `/internal/init`. The handler binds a new sandbox identity
+                with `entrypointPolicy=keep` and `preserveRuntimeState=true`; existing
+                processes and restored sessions retain their environment, while new
+                standard `/command` and bash/PTY `/session` invocations receive the new
+                `OPENSANDBOX_ID` and captured env with request overrides.
+                Passing `env` or restoring an authenticated snapshot without
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` returns 400. Missing pool
+                capability or captured runtime env metadata when enabled returns 400;
+                legacy snapshots must be captured again before opting in.
+                On fast-sandbox restores, `volumes` (`Volume.pvc` on volume-enabled
+                Firecracker pools) is accepted for `rootfsOnly` snapshots and
+                rejected with 400 for `full` snapshots.
+            template_id (str | Unset): fast-sandbox microVM template to create the sandbox from; on the
+                `kubernetes` runtime this routes the create to the fast-sandbox catalog.
                 Mutually exclusive with `image` and `snapshotId`; in template mode
                 the workload shape is fixed by the template's golden image, so
-                `entrypoint`, `env`, `resourceLimits`, `resourceRequests`,
-                `volumes`, `platform`, `credentialProxy`, `secureAccess` and
+                `entrypoint`, `resourceLimits`, `resourceRequests`,
+                `platform`, and
                 lifecycle hooks are rejected (400), and `timeout` is required.
+                `secureAccess` is accepted when ingress gateway mode and
+                `[ingress.secure_access]` signing keys are configured.
+                `volumes` is accepted where the target backend supports it
+                (`Volume.pvc` on volume-enabled Firecracker pools using templates
+                built with VirtIO-PCI support, provided `mountPath` does not overlap
+                an active process working directory in the golden image; `host` and
+                `ossfs` remain rejected with 400).
+                Near-end `runtime-init` is opt-in via
+                `extensions["bootstrap.execd.runtime-init"] = "enable"` (omit to disable; required
+                when `env` is provided). When enabled, the create requires a
+                `runtime-init` action handler on the selected SandboxPool; otherwise
+                the server returns 400 INVALID_PARAMETER. The handler binds the new
+                sandbox identity and optional env to an `/internal/init`-capable execd
+                with `entrypointPolicy=keep`: new standard `/command` and bash/PTY
+                `/session` invocations receive the new `OPENSANDBOX_ID` and env, but
+                the running entrypoint is not restarted and keeps its existing env.
+                When server signing is configured and `bootstrap.execd.runtime-init` is enabled, it
+                also binds a new execd token. Initialization authentication must remain
+                disabled for this handler. Null values, `=` in keys, reserved execd env
+                names, invalid keys, and runtime-init binding payloads exceeding
+                64 KiB are rejected with 400.
+                `credentialProxy` is accepted and ignored: the vault is not
+                carried at create time — it is configured after creation through
+                the server-routed Credential Vault API
+                (`/sandboxes/{sandboxId}/credential-vault`).
                 `lifecycle.idlePolicy` is allowed: it is control-plane state,
                 not workload shape.
                 The template must belong to the requester's tenant and be
@@ -104,18 +146,28 @@ class CreateSandboxRequest:
                 - `cpu`: CPU allocation in millicores (e.g., "250m" for 0.25 CPU cores)
                 - `memory`: Memory allocation in bytes or human-readable format (e.g., "512Mi", "1Gi")
                 - `gpu`: Number of GPU devices (e.g., "1")
+                - `disk`: Writable-layer disk quota (e.g., "10G", "512M"); `storage` and
+                  `ephemeral-storage` are accepted as aliases. On the Docker runtime this
+                  bounds only the container's writable layer via HostConfig.StorageOpt —
+                  bind mounts, named volumes, and read-only image layers are not covered —
+                  and requires a quota-capable storage driver (for example overlay2 on XFS
+                  with pquota); the create request fails with INVALID_PARAMETER if the
+                  daemon cannot enforce it. On the Windows profile this maps to the
+                  sandbox disk size.
 
                 New resource types can be added without API changes.
                  Example: {'cpu': '500m', 'memory': '512Mi', 'gpu': '1'}.
-            resource_requests (ResourceLimits | Unset): Runtime resource constraints as key-value pairs. Similar to
-                Kubernetes resource specifications,
-                allows flexible definition of resource limits. Common resource types include:
-                - `cpu`: CPU allocation in millicores (e.g., "250m" for 0.25 CPU cores)
-                - `memory`: Memory allocation in bytes or human-readable format (e.g., "512Mi", "1Gi")
-                - `gpu`: Number of GPU devices (e.g., "1")
+            resource_requests (ResourceRequests | Unset): Resource reservations for the sandbox, as key-value pairs in
+                Kubernetes
+                resource specification syntax (same key space as `resourceLimits`):
+                - `cpu`: CPU reservation (e.g., "250m" for 0.25 CPU cores)
+                - `memory`: Memory reservation (e.g., "512Mi", "1Gi")
 
-                New resource types can be added without API changes.
-                 Example: {'cpu': '500m', 'memory': '512Mi', 'gpu': '1'}.
+                On Kubernetes-based runtimes these become the sandbox container's
+                `requests` — scheduling guarantees, not hard caps. This field is
+                ignored by the Docker runtime, which reads only `resourceLimits`, so
+                a `disk` reservation here does not create a writable-layer quota.
+                 Example: {'cpu': '500m', 'memory': '512Mi'}.
             env (CreateSandboxRequestEnv | Unset): Environment variables to inject into the sandbox runtime. Example:
                 {'API_KEY': 'secret-key', 'DEBUG': 'true', 'LOG_LEVEL': 'info'}.
             metadata (CreateSandboxRequestMetadata | Unset): Custom key-value metadata for management, filtering, and
@@ -128,9 +180,9 @@ class CreateSandboxRequest:
                 fields without changing the semantics of existing fields.
 
                 `preStart` and `periodic` are hooks executed inside the sandbox by
-                execd. `idlePolicy` is control-plane policy (OSEP-0024): it tells the
-                server how to treat the sandbox's state machine and never reaches the
-                guest.
+                execd. `idlePolicy` (OSEP-0024) and `renewalPolicy` (OSEP-0009) are
+                control-plane policies: they tell the server how to treat the
+                sandbox's state machine and never reach the guest.
             entrypoint (list[str] | Unset): The command to execute as the sandbox's entry process.
 
                 Required when `image` is provided.
@@ -162,18 +214,23 @@ class CreateSandboxRequest:
                 is strongly recommended; default-allow remains temporarily supported for
                 backward compatibility and emits a security warning.
             secure_access (bool | Unset): Opts the sandbox into secured access for endpoint access.
-                This is currently supported only for Kubernetes sandboxes exposed
-                through ingress gateway mode. When enabled, the server provisions
-                access credentials and returns the required request headers with
+                Supported for Kubernetes pod sandboxes and Fast Sandbox (`fsb-`)
+                sandboxes (image, template, and snapshot creates) exposed through
+                ingress gateway mode with `[ingress.secure_access]` signing keys
+                configured. When enabled, the server provisions
+                the required request headers and returns them with
                 endpoint responses. Clients must include those endpoint headers when
                 calling the sandbox. When omitted or false, endpoints remain
-                accessible without the additional access token for backward
+                accessible without the additional header for backward
                 compatibility.
                  Default: False.
             volumes (list[Volume] | Unset): Storage mounts for the sandbox. Each volume entry specifies a named backend-
                 specific
                 storage source and common mount settings. Exactly one backend type must be specified
-                per volume entry.
+                per volume entry. On fast-sandbox (`templateId` and `rootfsOnly` `snapshotId` creates),
+                up to 8 unique `Volume.pvc` claims (`claimName`) may be attached per sandbox (multiple
+                `subPath` mounts of the same `claimName` share a single drive); `host` and `ossfs` are
+                rejected with 400.
             extensions (CreateSandboxRequestExtensions | Unset): Opaque container for provider-specific or transient
                 parameters not supported by the core API.
 
@@ -185,10 +242,23 @@ class CreateSandboxRequest:
                 - **Pass-through**: SDKs and middleware must treat this object as opaque and pass it through transparently.
 
                 **Well-known keys**:
-                - `access.renew.extend.seconds` (optional): Decimal integer string from **300** to **86400** (5 minutes to 24
-                hours inclusive). Opts the sandbox into OSEP-0009 renew-on-access and sets per-renewal extension seconds. Omit
-                to disable. Invalid values are rejected at creation with HTTP 400 (validated on the lifecycle create endpoint
-                via `validate_extensions` in server `src/extensions/validation.py`).
+                - `bootstrap.execd.runtime-init`: Set to `"enable"` to opt into Fast Sandbox near-end `runtime-init` on
+                `templateId` and `snapshotId` creates (omit to disable). Required when passing `env` to a template/snapshot
+                create or restoring an authenticated fast-sandbox snapshot. Rejected on ordinary `image` creates and for any
+                other value (HTTP 400).
+                - `kubernetes.podNamePrefix`: Optional DNS subdomain of up to 126 characters for dedicated BatchSandbox Pod
+                names. The controller appends a stable suffix and replica index. Incompatible with `poolRef`.
+                - `access.renew.extend.seconds` (**deprecated**): Decimal integer
+                  string from **300** to **86400** (5 minutes to 24 hours
+                  inclusive). Opts the sandbox into OSEP-0009 renew-on-access and
+                  sets per-renewal extension seconds. Omit to disable. Invalid
+                  values are rejected at creation with HTTP 400 (validated on the
+                  lifecycle create endpoint via `validate_extensions` in server
+                  `src/extensions/validation.py`). Superseded by
+                  `lifecycle.renewalPolicy.extendSeconds`: prefer the structured
+                  field in new code. The extensions key remains supported
+                  throughout 1.x and is removed in 2.0; when both are set, their
+                  parsed values must match or creation fails with HTTP 400.
     """
 
     image: ImageSpec | Unset = UNSET
@@ -197,7 +267,7 @@ class CreateSandboxRequest:
     platform: PlatformSpec | Unset = UNSET
     timeout: int | None | Unset = UNSET
     resource_limits: ResourceLimits | Unset = UNSET
-    resource_requests: ResourceLimits | Unset = UNSET
+    resource_requests: ResourceRequests | Unset = UNSET
     env: CreateSandboxRequestEnv | Unset = UNSET
     metadata: CreateSandboxRequestMetadata | Unset = UNSET
     lifecycle: SandboxLifecycle | Unset = UNSET
@@ -321,6 +391,7 @@ class CreateSandboxRequest:
         from ..models.network_policy import NetworkPolicy
         from ..models.platform_spec import PlatformSpec
         from ..models.resource_limits import ResourceLimits
+        from ..models.resource_requests import ResourceRequests
         from ..models.sandbox_lifecycle import SandboxLifecycle
         from ..models.volume import Volume
 
@@ -360,11 +431,11 @@ class CreateSandboxRequest:
             resource_limits = ResourceLimits.from_dict(_resource_limits)
 
         _resource_requests = d.pop("resourceRequests", UNSET)
-        resource_requests: ResourceLimits | Unset
+        resource_requests: ResourceRequests | Unset
         if isinstance(_resource_requests, Unset):
             resource_requests = UNSET
         else:
-            resource_requests = ResourceLimits.from_dict(_resource_requests)
+            resource_requests = ResourceRequests.from_dict(_resource_requests)
 
         _env = d.pop("env", UNSET)
         env: CreateSandboxRequestEnv | Unset

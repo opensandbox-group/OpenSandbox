@@ -19,10 +19,11 @@ Synchronous SandboxManager implementation.
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
+from opensandbox._httpx import close_services
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.models.diagnostics import DiagnosticContent
+from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
     CreateSnapshotRequest,
     PagedSandboxInfos,
@@ -115,9 +116,17 @@ class SandboxManagerSync:
             connection_config or ConnectionConfigSync()
         ).with_transport_if_missing()
         factory = AdapterFactorySync(config)
-        sandbox_service = factory.create_sandbox_service()
-        diagnostics_service = factory.create_diagnostics_service()
-        return cls(sandbox_service, config, diagnostics_service)
+        created_services: list[object] = []
+        try:
+            sandbox_service = factory.create_sandbox_service()
+            created_services.append(sandbox_service)
+            diagnostics_service = factory.create_diagnostics_service()
+            created_services.append(diagnostics_service)
+            return cls(sandbox_service, config, diagnostics_service)
+        except BaseException:
+            close_services(created_services, log=logger, context="sandbox manager")
+            config.close_transport_if_owned()
+            raise
 
     def list_sandbox_infos(self, filter: SandboxFilter) -> PagedSandboxInfos:
         """
@@ -149,6 +158,10 @@ class SandboxManagerSync:
         """
         logger.debug(f"Getting info for sandbox: {sandbox_id}")
         return self._sandbox_service.get_sandbox_info(sandbox_id)
+
+    def get_diagnostic_context(self, sandbox_id: str) -> DiagnosticContext:
+        """Get backend routing context without connecting to execd."""
+        return self._diagnostics_service.get_context(sandbox_id)
 
     def get_diagnostic_logs(
         self,
@@ -239,23 +252,38 @@ class SandboxManagerSync:
         logger.info(f"Pausing sandbox: {sandbox_id}")
         self._sandbox_service.pause_sandbox(sandbox_id)
 
-    def resume_sandbox(self, sandbox_id: str) -> None:
+    def resume_sandbox(
+        self, sandbox_id: str, *, timeout: timedelta | None = None
+    ) -> None:
         """
         Resume a previously paused sandbox.
 
         Args:
             sandbox_id: Sandbox ID to resume
+            timeout: Optional Fast Sandbox lifetime after resume, in whole seconds.
 
         Raises:
             SandboxException: if the operation fails
         """
         logger.info(f"Resuming sandbox: {sandbox_id}")
-        self._sandbox_service.resume_sandbox(sandbox_id)
+        if timeout is None:
+            self._sandbox_service.resume_sandbox(sandbox_id)
+        else:
+            self._sandbox_service.resume_sandbox(sandbox_id, timeout=timeout)
 
-    def create_snapshot(self, sandbox_id: str, name: str | None = None) -> SnapshotInfo:
-        """Create a snapshot from a sandbox (blocking)."""
+    def create_snapshot(
+        self,
+        sandbox_id: str,
+        name: str | None = None,
+        mode: Literal["full", "rootfsOnly"] | None = None,
+    ) -> SnapshotInfo:
+        """Create a snapshot from a sandbox (blocking).
+
+        ``mode`` selects what the snapshot persists; see the async
+        :meth:`SandboxManager.create_snapshot` for details.
+        """
         return self._sandbox_service.create_snapshot(
-            sandbox_id, CreateSnapshotRequest(name=name)
+            sandbox_id, CreateSnapshotRequest(name=name, mode=mode)
         )
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
@@ -296,11 +324,18 @@ class SandboxManagerSync:
         issues in context manager cleanup.
         """
         try:
-            self._connection_config.close_transport_if_owned()
-        except Exception as e:
-            logger.warning(
-                f"Error closing resources for sandbox manager: {e}", exc_info=True
+            close_services(
+                (self._sandbox_service, self._diagnostics_service),
+                log=logger,
+                context="sandbox manager",
             )
+        finally:
+            try:
+                self._connection_config.close_transport_if_owned()
+            except Exception as e:
+                logger.warning(
+                    f"Error closing resources for sandbox manager: {e}", exc_info=True
+                )
 
     def __enter__(self) -> "SandboxManagerSync":
         """Sync context manager entry."""

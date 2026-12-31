@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import importlib.util
 import json
@@ -26,11 +27,23 @@ spec = importlib.util.spec_from_file_location(
 system = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(system)
 
+
+def _drive_async_hook(hook):
+    """Run the async requestheaders hook synchronously, like mitmproxy."""
+
+    def run(*args, **kwargs):
+        return asyncio.run(hook(*args, **kwargs))
+
+    return run
+
+
+system.requestheaders = _drive_async_hook(system.requestheaders)
+
 HOST = "bound.example.com"
 SECRET = "synthetic-h2-old-value"
 
 
-def install(receiver, epoch=1, secret=SECRET, removed=False):
+def install(receiver, epoch=1, secret=SECRET, removed=False, exchange=False):
     bindings = (
         []
         if removed
@@ -47,6 +60,11 @@ def install(receiver, epoch=1, secret=SECRET, removed=False):
             }
         ]
     )
+    if exchange:
+        exchange_spec = {"credential": "spi-signer"}
+        if isinstance(exchange, dict):
+            exchange_spec.update(exchange)
+        bindings[0].update(headers=[], substitutions=[], exchange=exchange_spec)
     payload = json.dumps(
         {
             "version": 1,
@@ -56,7 +74,7 @@ def install(receiver, epoch=1, secret=SECRET, removed=False):
             "state": "active-empty" if removed else "active",
             "tlsBindingHostSelectors": [] if removed else [HOST],
             "fullRenderedBindings": bindings,
-            "redactions": [] if removed else [secret],
+            "redactions": [] if removed or exchange else [secret],
         },
         separators=(",", ":"),
     ).encode()
@@ -162,7 +180,7 @@ class SystemH2Hooks(unittest.TestCase):
         self.client.alpn = b"h2"
         self.client.tls = True
         self.client.sni = HOST
-        self.token = self.runtime.admit_tls(HOST).token
+        self.token = self.runtime.admit_tls(HOST, destination_port=443).token
         self.runtime.track(self.token, self.client)
         self.adapter = HookAdapter(self.token)
         self.runtime.adapter = self.adapter
@@ -191,6 +209,24 @@ class SystemH2Hooks(unittest.TestCase):
         flow.request.data.host = "203.0.113.42"
         self.adapter.observe(flow, sid, headers)
         return flow
+
+    def test_exchange_awaits_resolve_on_admitted_h2_stream(self):
+        revision = install(self.receiver, epoch=2, exchange=True)
+        flow = self.flow()
+        def resolve(socket, timeout, path, payload):
+            self.assertIn("admission=", path)
+            self.assertNotIn("clientIp", path)
+            self.assertEqual(payload["request"]["host"], HOST)
+            return dict(revision=2, binding="synthetic",
+                        headers=[dict(name="Authorization", value="h2-resolved")],
+                        redactions=["h2-resolved"], suppressHeaders=["authorization"])
+        with patch.object(system, "_resolve_exchange_http", side_effect=resolve) as rpc:
+            system.requestheaders(flow)
+        rpc.assert_called_once()
+        self.assertEqual(flow.request.headers["authorization"], "h2-resolved")
+        self.assertEqual(flow.metadata[system.FLOW_REQUEST_HANDLE_KEY].revision, revision)
+        system.response(flow)
+        self.assertEqual(self.adapter.done, [flow])
 
     def test_single_admission_pins_snapshot_and_response_redaction(self):
         flow = self.flow()
@@ -368,7 +404,7 @@ class SystemH2Hooks(unittest.TestCase):
         with patch(__name__ + ".HOST", "xn--bcher-kva.example"):
             install(self.receiver, 2)
             self.client.sni = HOST
-            self.token = self.runtime.admit_tls(HOST).token
+            self.token = self.runtime.admit_tls(HOST, destination_port=443).token
             self.runtime.track(self.token, self.client)
             self.adapter.token = self.token
             flow = self.flow()
@@ -471,6 +507,40 @@ class SystemH2Hooks(unittest.TestCase):
         self.assertTrue(self.adapter.failed)
         self.assertEqual(self.runtime.acquisitions, 0)
         self.assertNotIn("authorization", flow.request.headers)
+
+    def test_body_digest_exchange_resolves_empty_body_on_end_stream_h2(self):
+        revision = install(self.receiver, epoch=2, exchange={"bodyDigest": "sha256"})
+        flow = self.flow()
+        flow.request.data.content = b""
+        if "content-length" in flow.request.headers:
+            del flow.request.headers["content-length"]
+
+        def resolve(socket, timeout, path, payload):
+            self.assertEqual(
+                payload["request"]["bodySha256"],
+                hashlib.sha256(b"").hexdigest(),
+            )
+            return dict(
+                revision=2,
+                binding="synthetic",
+                headers=[dict(name="Authorization", value="h2-digest-resolved")],
+                redactions=["h2-digest-resolved"],
+                suppressHeaders=["authorization"],
+            )
+
+        with patch.object(system, "_resolve_exchange_http", side_effect=resolve) as rpc:
+            system.requestheaders(flow)
+            self.assertFalse(self.adapter.failed)
+            self.assertIsNone(flow.error)
+            self.assertTrue(flow.metadata.get(system.FLOW_H2_END_STREAM_KEY))
+            rpc.assert_not_called()
+            asyncio.run(system.request(flow))
+
+        rpc.assert_called_once()
+        self.assertEqual(flow.request.headers["authorization"], "h2-digest-resolved")
+        self.assertEqual(flow.metadata[system.FLOW_REQUEST_HANDLE_KEY].revision, revision)
+        system.response(flow)
+        self.assertEqual(self.adapter.done, [flow])
 
 
 if __name__ == "__main__":

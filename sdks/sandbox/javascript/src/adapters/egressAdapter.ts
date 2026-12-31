@@ -15,7 +15,7 @@
 import type { EgressClient } from "../openapi/egressClient.js";
 import { throwOnOpenApiFetchError } from "./openapiError.js";
 import type { paths as EgressPaths } from "../api/egress.js";
-import { SandboxApiException, SandboxError } from "../core/exceptions.js";
+import { SandboxApiException, SandboxError, SandboxException } from "../core/exceptions.js";
 import type {
   CredentialBindingMetadata,
   CredentialBindingListResponse,
@@ -136,16 +136,26 @@ function sanitizeCredentialAuthMetadata(
 ): CredentialBindingMetadata["auth"] {
   if (value == null) return undefined;
   const raw = expectObject(value, context);
-  const auth: NonNullable<CredentialBindingMetadata["auth"]> = {
-    type: expectString(raw.type, `${context}.type`),
-  };
-  if (raw.name != null) {
-    auth.name = expectString(raw.name, `${context}.name`);
+  if (raw.type != null) {
+    const auth: NonNullable<CredentialBindingMetadata["auth"]> = {
+      type: expectString(raw.type, `${context}.type`),
+    };
+    if (raw.name != null) {
+      auth.name = expectString(raw.name, `${context}.name`);
+    }
+    return auth;
   }
-  return auth;
+  if (raw.credential != null) {
+    const auth: NonNullable<CredentialBindingMetadata["auth"]> = {
+      credential: expectString(raw.credential, `${context}.credential`),
+    };
+    if (raw.bodyDigest === "sha256") auth.bodyDigest = raw.bodyDigest;
+    return auth;
+  }
+  throw new Error(`${context}: expected "type" or "credential"`);
 }
 
-function sanitizeCredentialMetadata(value: unknown, context: string): CredentialMetadata {
+export function sanitizeCredentialMetadata(value: unknown, context: string): CredentialMetadata {
   const raw = expectObject(value, context);
   return {
     name: expectString(raw.name, `${context}.name`),
@@ -154,7 +164,7 @@ function sanitizeCredentialMetadata(value: unknown, context: string): Credential
   };
 }
 
-function sanitizeCredentialBindingMetadata(
+export function sanitizeCredentialBindingMetadata(
   value: unknown,
   context: string,
 ): CredentialBindingMetadata {
@@ -170,7 +180,7 @@ function sanitizeCredentialBindingMetadata(
   return binding;
 }
 
-function sanitizeCredentialVaultState(
+export function sanitizeCredentialVaultState(
   value: unknown,
   operation: string,
 ): CredentialVaultState {
@@ -190,7 +200,7 @@ function sanitizeCredentialVaultState(
   };
 }
 
-function sanitizeCredentialListResponse(
+export function sanitizeCredentialListResponse(
   value: unknown,
   operation: string,
 ): CredentialMetadata[] {
@@ -206,7 +216,7 @@ function sanitizeCredentialListResponse(
   return response.credentials;
 }
 
-function sanitizeCredentialBindingListResponse(
+export function sanitizeCredentialBindingListResponse(
   value: unknown,
   operation: string,
 ): CredentialBindingMetadata[] {
@@ -286,6 +296,9 @@ export class EgressAdapter implements Egress, CredentialVault {
     try {
       response = await this.rawFetch(this.credentialVaultUrl(path), init);
     } catch (err) {
+      if (err instanceof SandboxException) {
+        throw err;
+      }
       const message = err instanceof Error ? err.message : String(err);
       throw new SandboxApiException({
         message: `${operation} failed: ${message}`,

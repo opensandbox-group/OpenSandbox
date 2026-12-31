@@ -31,6 +31,8 @@ export {
 
 // Factory pattern (stable public interface; does NOT expose OpenAPI generated models).
 export type { AdapterFactory } from "./factory/adapterFactory.js";
+export type { DiagnosticContext, DiagnosticContent } from "./models/diagnostics.js";
+export type { Diagnostics } from "./services/diagnostics.js";
 export { DefaultAdapterFactory, createDefaultAdapterFactory } from "./factory/defaultAdapterFactory.js";
 
 export { ConnectionConfig } from "./config/connection.js";
@@ -63,8 +65,12 @@ export type {
   CustomHeaderEntry,
   Endpoint,
   Host,
+  ImageAuth,
+  ImageSpec,
   ActivityProbe,
   IdlePolicy,
+  RenewalPolicy,
+  ExchangeCredentialSource,
   InlineCredentialSource,
   LifecycleHook,
   ListSnapshotsParams,
@@ -75,18 +81,23 @@ export type {
   NetworkRule,
   NetworkRuleAction,
   OSSFS,
+  PaginationInfo,
   PeriodicLifecycleHook,
   PlatformSpec,
   PVC,
   RenewSandboxExpirationRequest,
   RenewSandboxExpirationResponse,
+  ResourceLimits,
   SnapshotInfo,
+  SnapshotMode,
   SnapshotState,
   SnapshotStatus,
   SandboxId,
   SandboxInfo,
   SandboxLifecycle,
   SandboxMetadataPatch,
+  SandboxState,
+  SandboxStatus,
   Volume,
 } from "./models/sandboxes.js";
 export { SandboxOrigin } from "./models/sandboxes.js";
@@ -111,12 +122,18 @@ export type { SandboxFilter, SandboxManagerOptions } from "./manager.js";
 export type { ExecdHealth } from "./services/execdHealth.js";
 export type { ExecdMetrics } from "./services/execdMetrics.js";
 export type {
+  ByteRange,
   FileEntryType,
   FileInfo,
   FileMetadata,
+  FilesystemChangeType,
+  FilesystemEvent,
+  FilesystemEventType,
   Permission,
   RenameFileItem,
   ReplaceFileContentItem,
+  ReadBytesResponse,
+  ReadBytesStream,
   SearchFilesResponse,
   FilesInfoResponse,
 } from "./models/filesystem.js";
@@ -202,6 +219,7 @@ export type {
   MoveEntry,
   SearchEntry,
   SetPermissionEntry,
+  WatchOptions,
   WriteEntry,
 } from "./models/filesystem.js";
 export type { SandboxFiles } from "./services/filesystem.js";
@@ -218,7 +236,50 @@ export type {
   IsolatedBackgroundRun,
   IsolatedRunStatus,
   IsolatedRunLogs,
+  HardeningLayerState,
+  HardeningStatus,
   IsolatedCapabilities,
   IsolatedSessionSummary,
   ListIsolatedSessionsResponse,
 } from "./models/isolated.js";
+
+export {
+  CREDENTIAL_HEADER,
+  CredentialVaultCallerAuth,
+  DEFAULT_ALLOWED_ALGS,
+  DEFAULT_CACHE_CAP,
+  DEFAULT_FETCH_TIMEOUT_SECONDS,
+  DEFAULT_ISSUER,
+  DEFAULT_MAX_CACHE_AGE_SECONDS,
+  DEFAULT_MAX_CONCURRENT_FETCHES,
+  DEFAULT_NEGATIVE_TTL_SECONDS,
+  JWKSClient,
+  JWKSFetchError,
+  LEEWAY_SECONDS,
+  MAX_POOL_NAME_LEN,
+  POOL_KID_RE,
+  SIDECAR_KID_RE,
+  TTL_MAX_SECONDS,
+  TYP,
+  VerifyError,
+  canonicalResolverAudience,
+  isValidKid,
+  parseKid,
+  precheckCredentialHeader,
+  verifyCredential,
+} from "./resolverAuth.js";
+export type {
+  CACertInput,
+  CredentialVaultCallerAuthOptions,
+  JWKSClientOptions,
+  JWKSTransport,
+  JWKSTransportResponse,
+  NormalizedVerifierConfig,
+  ParsedKid,
+  ParsedPoolKid,
+  ParsedSidecarKid,
+  PrecheckResult,
+  VerifierConfig,
+  VerifyCredentialOptions,
+  VerifyErrorCode,
+} from "./resolverAuth.js";

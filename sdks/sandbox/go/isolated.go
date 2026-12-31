@@ -16,6 +16,7 @@ package opensandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -213,19 +214,20 @@ type HardeningStatus struct {
 	Seccomp      *HardeningLayerState `json:"seccomp"`
 	Landlock     *HardeningLayerState `json:"landlock"`
 	Ebpf         *HardeningLayerState `json:"ebpf"`
+	CgroupQoS    *HardeningLayerState `json:"cgroup_qos,omitempty"`
 }
 
 // IsolatedCapabilities reports isolation capabilities.
 type IsolatedCapabilities struct {
-	Available        bool             `json:"available"`
-	Isolator         string           `json:"isolator,omitempty"`
-	Version          string           `json:"version,omitempty"`
-	Message          string           `json:"message,omitempty"`
-	SetprivAvailable bool             `json:"setpriv_available"`
-	UsernsAvailable  bool             `json:"userns_available"`
-	CommitSupported  bool             `json:"commit_supported"`
-	DiffSupported    bool             `json:"diff_supported"`
-	Hardening        *HardeningStatus `json:"hardening,omitempty"`
+	Available           bool             `json:"available"`
+	Isolator            string           `json:"isolator,omitempty"`
+	Version             string           `json:"version,omitempty"`
+	Message             string           `json:"message,omitempty"`
+	SetprivAvailable    bool             `json:"setpriv_available"`
+	SetprivNetAvailable bool             `json:"setpriv_net_available"`
+	UsernsAvailable     bool             `json:"userns_available"`
+	UsernsNetAvailable  bool             `json:"userns_net_available"`
+	Hardening           *HardeningStatus `json:"hardening,omitempty"`
 }
 
 // IsolatedCreate creates an isolated bash session.
@@ -284,6 +286,12 @@ func (e *ExecdClient) IsolatedRunBackground(ctx context.Context, sessionID, code
 	var result IsolatedBackgroundRun
 	path := "/v1/isolated/session/" + url.PathEscape(sessionID) + "/run"
 	err := e.client.doRequest(ctx, http.MethodPost, path, req, &result)
+	if errors.Is(err, ErrUnexpectedEventStream) {
+		// execd before v1.0.22 ignores the background flag and runs the code in
+		// the foreground, which stops once the stream is closed.
+		return nil, fmt.Errorf("opensandbox: execd does not support background runs (v1.0.22 or later): "+
+			"the code started in the foreground and was cancelled: %w", err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +341,7 @@ func (e *ExecdClient) IsolatedRunLogs(ctx context.Context, sessionID, runID stri
 
 	var text string
 	nextCursor := cursor
-	err := e.client.withRetry(ctx, func() error {
+	err := e.client.withRetry(ctx, func(ctx context.Context) error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.client.baseURL+path, nil)
 		if err != nil {
 			return fmt.Errorf("opensandbox: create request: %w", err)
@@ -342,18 +350,20 @@ func (e *ExecdClient) IsolatedRunLogs(ctx context.Context, sessionID, runID stri
 		for k, v := range e.client.headers {
 			req.Header.Set(k, v)
 		}
-		if e.client.apiKey != "" {
+		// A caller-supplied auth header entry (any casing, including empty)
+		// takes precedence over the configured token.
+		if e.client.apiKey != "" && !hasHeaderName(req.Header, e.client.authHeader) {
 			req.Header.Set(e.client.authHeader, e.client.apiKey)
 		}
 		req.Header.Set("Accept", "text/plain")
 
-		resp, err := e.client.httpClient.Do(req)
+		resp, err := doAttempt(e.client.httpClient, req)
 		if err != nil {
 			return fmt.Errorf("opensandbox: do request: %w", err)
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode >= 400 {
+		if resp.StatusCode != http.StatusOK {
 			return handleError(resp)
 		}
 

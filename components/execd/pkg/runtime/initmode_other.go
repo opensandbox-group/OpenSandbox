@@ -22,15 +22,14 @@ package runtime
 
 import "github.com/alibaba/opensandbox/execd/pkg/log"
 
-// PrepareInitMode is unsupported off Linux; execd keeps today's behavior.
-func PrepareInitMode() func([]string) error {
-	log.Warn("init: mode unsupported on this platform; continuing without init duties")
-	return LaunchUserEntrypoint
-}
+// CheckProcessWaitSupport is a no-op off Linux.
+func CheckProcessWaitSupport(_ bool) error { return nil }
 
-// LaunchUserEntrypoint is a no-op off Linux: there is no supervised
-// entrypoint to (re)start, and POST /internal/init only applies the RuntimeBinding.
-func LaunchUserEntrypoint([]string) error { return nil }
+// PrepareInitMode is unsupported off Linux; execd keeps today's behavior.
+func PrepareInitMode(_ func(int)) func([]string) error {
+	log.Warn("init: mode unsupported on this platform; continuing without init duties")
+	return func([]string) error { return nil }
+}
 
 // EntrypointRunning is always false off Linux: no supervised entrypoint.
 func EntrypointRunning() bool { return false }

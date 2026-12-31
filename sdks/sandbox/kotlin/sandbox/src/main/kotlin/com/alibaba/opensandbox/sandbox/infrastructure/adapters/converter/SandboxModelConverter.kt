@@ -41,6 +41,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PagedSandboxInfos
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PagedSnapshotInfos
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PaginationInfo
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PlatformSpec
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.RenewalPolicy
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxAllocation
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxCreateResponse
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxEndpoint
@@ -51,6 +52,7 @@ import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxLifecycle
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxMetrics
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SandboxRenewResponse
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotInfo
+import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotMode
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotStatus
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.Volume
 import java.time.Duration
@@ -67,6 +69,7 @@ import com.alibaba.opensandbox.sandbox.api.models.PVC as ApiPVC
 import com.alibaba.opensandbox.sandbox.api.models.PaginationInfo as ApiPaginationInfo
 import com.alibaba.opensandbox.sandbox.api.models.PeriodicLifecycleHook as ApiPeriodicLifecycleHook
 import com.alibaba.opensandbox.sandbox.api.models.PlatformSpec as ApiPlatformSpec
+import com.alibaba.opensandbox.sandbox.api.models.RenewalPolicy as ApiRenewalPolicy
 import com.alibaba.opensandbox.sandbox.api.models.Sandbox as ApiSandbox
 import com.alibaba.opensandbox.sandbox.api.models.SandboxLifecycle as ApiSandboxLifecycle
 import com.alibaba.opensandbox.sandbox.api.models.SandboxStatus as ApiSandboxStatus
@@ -121,6 +124,9 @@ internal object SandboxModelConverter {
                             NetworkRule.Action.DENY -> ApiNetworkRule.Action.deny
                         },
                     target = rule.target,
+                    // The generated model maps the spec's uniqueItems array to Set;
+                    // the domain model keeps List so declaration order survives.
+                    ports = rule.ports?.toSet(),
                 )
             }
         return ApiNetworkPolicy(
@@ -135,7 +141,7 @@ internal object SandboxModelConverter {
                 NetworkRule.Action.ALLOW -> ApiNetworkRule.Action.allow
                 NetworkRule.Action.DENY -> ApiNetworkRule.Action.deny
             }
-        return ApiNetworkRule(action = action, target = this.target)
+        return ApiNetworkRule(action = action, target = this.target, ports = this.ports?.toSet())
     }
 
     fun NetworkRule.toApiEgressNetworkRule(): ApiEgressNetworkRule {
@@ -144,7 +150,7 @@ internal object SandboxModelConverter {
                 NetworkRule.Action.ALLOW -> ApiEgressNetworkRule.Action.allow
                 NetworkRule.Action.DENY -> ApiEgressNetworkRule.Action.deny
             }
-        return ApiEgressNetworkRule(action = action, target = this.target)
+        return ApiEgressNetworkRule(action = action, target = this.target, ports = this.ports?.toSet())
     }
 
     fun ApiNetworkRule.toDomainNetworkRule(): NetworkRule {
@@ -153,11 +159,7 @@ internal object SandboxModelConverter {
                 ApiNetworkRule.Action.allow -> NetworkRule.Action.ALLOW
                 ApiNetworkRule.Action.deny -> NetworkRule.Action.DENY
             }
-        return NetworkRule
-            .builder()
-            .action(action)
-            .target(this.target)
-            .build()
+        return toDomainRule(action, this.target, this.ports)
     }
 
     fun ApiNetworkPolicy.toDomainNetworkPolicy(): NetworkPolicy {
@@ -179,11 +181,26 @@ internal object SandboxModelConverter {
                 ApiEgressNetworkRule.Action.allow -> NetworkRule.Action.ALLOW
                 ApiEgressNetworkRule.Action.deny -> NetworkRule.Action.DENY
             }
-        return NetworkRule
-            .builder()
-            .action(action)
-            .target(this.target)
-            .build()
+        return toDomainRule(action, this.target, this.ports)
+    }
+
+    /**
+     * Shared read-back normalization for both lifecycle and egress rules:
+     * the sidecar emits "target": "" for port-only rules and an empty ports
+     * list is contract-invalid, so both are treated as absent. Builds via
+     * the lenient [NetworkRule.fromWire] — read-back must not run write-path
+     * validation.
+     */
+    private fun toDomainRule(
+        action: NetworkRule.Action,
+        target: String?,
+        ports: Set<Int>?,
+    ): NetworkRule {
+        return NetworkRule.fromWire(
+            action,
+            target?.takeIf { it.isNotBlank() },
+            ports?.takeIf { it.isNotEmpty() }?.toList(),
+        )
     }
 
     fun ApiEgressNetworkPolicy.toDomainEgressNetworkPolicy(): NetworkPolicy {
@@ -283,7 +300,10 @@ internal object SandboxModelConverter {
             env = env,
             metadata = metadata,
             lifecycle = lifecycle?.takeUnless { it.isEmpty }?.toApiSandboxLifecycle(),
-            resourceLimits = resource,
+            resourceLimits =
+                resource.takeUnless {
+                    it.isEmpty() && (snapshotId != null || (spec == null && !extensions["poolRef"].isNullOrBlank()))
+                },
             resourceRequests = resourceRequests,
             platform = platform?.toApiPlatformSpec(),
             networkPolicy = networkPolicy?.toApiNetworkPolicy(),
@@ -313,7 +333,13 @@ internal object SandboxModelConverter {
                     )
                 },
             idlePolicy = idlePolicy?.toApiIdlePolicy(),
+            renewalPolicy = renewalPolicy?.toApiRenewalPolicy(),
         )
+    }
+
+    /** Converts Domain RenewalPolicy -> API RenewalPolicy (OSEP-0009). */
+    internal fun RenewalPolicy.toApiRenewalPolicy(): ApiRenewalPolicy {
+        return ApiRenewalPolicy(extendSeconds = extendSeconds)
     }
 
     /**
@@ -406,12 +432,7 @@ internal object SandboxModelConverter {
                 .image(uri)
 
         auth?.let { authInfo ->
-            val sandboxAuth =
-                SandboxImageAuth.builder()
-                    .username(authInfo.username.orEmpty())
-                    .password(authInfo.password.orEmpty())
-                    .build()
-            builder.auth(sandboxAuth)
+            SandboxImageAuth.fromWire(authInfo.username, authInfo.password)?.let(builder::auth)
         }
 
         return builder.build()
@@ -480,6 +501,8 @@ internal object SandboxModelConverter {
                     lastTransitionAt = this.status.lastTransitionAt,
                 ),
             createdAt = this.createdAt,
+            // Responses that predate the mode field read back as full.
+            mode = this.mode?.value ?: SnapshotMode.FULL,
         )
     }
 
@@ -491,12 +514,19 @@ internal object SandboxModelConverter {
     }
 
     fun Metrics.toSandboxMetrics(): SandboxMetrics {
-        return SandboxMetrics(
+        return SandboxMetrics.fromWire(
             cpuCount = this.cpuCount,
             cpuUsedPercentage = cpuUsedPct,
             memoryTotalInMiB = memTotalMib,
             memoryUsedInMiB = memUsedMib,
             timestamp = this.timestamp,
+            cpuNrThrottled = this.cpuNrThrottled,
+            cpuThrottledUsec = this.cpuThrottledUsec,
+            workloadCpuNrThrottled = this.workloadCpuNrThrottled,
+            workloadCpuThrottledUsec = this.workloadCpuThrottledUsec,
+            cpuSomePressureAvg10 = this.cpuSomePressureAvg10,
+            memFullPressureAvg10 = this.memFullPressureAvg10,
+            ioFullPressureAvg10 = this.ioFullPressureAvg10,
         )
     }
 

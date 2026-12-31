@@ -21,9 +21,15 @@ Models for code execution, results, and output handling.
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+
+# Matches maxScanLineBytes in components/execd/pkg/runtime/output_limits.go.
+_MAX_COMMAND_LINE_BYTES = 16 * 1024 * 1024
+# scanBashSessionOutput keeps this many bytes before aligning to UTF-8.
+_BASH_HOLD_BACK = len("__ENV_DUMP_START__") - 1
+_CommandOutput = Literal["command", "session"]
 
 
 class OutputMessage(BaseModel):
@@ -82,6 +88,15 @@ class ExecutionError(BaseModel):
         description="Unix timestamp in milliseconds when error occurred"
     )
     traceback: list[str] = Field(default_factory=list, description="Stack trace lines")
+    exit_code: int | None = Field(
+        default=None,
+        description=(
+            "Exit status for CommandExecError or CommandTimeout after a command exits "
+            "non-zero (-1 when terminated by a signal). None when the process failed to "
+            "start, no exit status was observed, or the error is not from a command. "
+            "Also None on servers that predate error.exit_code."
+        ),
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -102,25 +117,84 @@ class ExecutionLogs(BaseModel):
     )
 
     def add_stdout(self, message: OutputMessage) -> None:
-        """Add a message to standard output log."""
         self.stdout.append(message)
 
     def add_stderr(self, message: OutputMessage) -> None:
-        """Add a message to standard error log."""
         self.stderr.append(message)
 
 
-def _format_output_messages(messages: list[OutputMessage]) -> str:
-    """Format both legacy line events and events carrying their own line endings."""
+def _utf8_size(text: str) -> int:
+    if text.isascii():
+        return len(text)
+    # Bound temporary allocations without caching a mutable log entry's size.
+    step = 64 * 1024
+    return sum(
+        len(text[i : i + step].encode("utf-8")) for i in range(0, len(text), step)
+    )
+
+
+def _command_line_carry(
+    previous: str, following: str, mode: _CommandOutput | None, carry: int
+) -> int | None:
+    """Return bytes held for the next piece, or None for a line boundary."""
+    if mode is None:
+        return None
+    # Bash prepends the previous held bytes before withholding a new tail.
+    limit = _MAX_COMMAND_LINE_BYTES + carry
+    held = _BASH_HOLD_BACK if mode == "session" else 0
+    # Each cut can retreat by up to three bytes to avoid splitting a rune.
+    slack = 6 if held else 3
+    if len(previous) > limit - held or 4 * len(previous) < limit - held - slack:
+        return None
+    try:
+        remaining = limit - _utf8_size(previous)
+        if not held <= remaining <= held + slack:
+            return None
+        if previous.rfind("\n") >= 0 or previous.rfind("\r") >= 0:
+            return None
+        width = len(following[0].encode("utf-8"))
+        if not held:
+            # A foreground command cuts only if the next rune did not fit.
+            return 0 if remaining < width else None
+        # Back over UTF-8 continuation bytes to recover Bash's first cut.
+        # A shorter last piece is followed by the stripped ASCII marker.
+        prefix = following[: remaining + 1].encode("utf-8")
+        while remaining < len(prefix) and 0x80 <= prefix[remaining] < 0xC0:
+            remaining -= 1
+        return remaining if held <= remaining < held + width else None
+    except UnicodeEncodeError:
+        # Manually constructed messages can contain lone surrogates.
+        return None
+
+
+def _format_output_messages(
+    messages: list[OutputMessage],
+    *,
+    preserve_fragments: bool = False,
+    command_output: _CommandOutput | None = None,
+) -> str:
+    """Format command lines or code fragments, normalizing line endings for display."""
     parts: list[str] = []
-    last_char = ""
+    previous = ""
+    carry = 0
     for message in messages:
         text = message.text
-        if text and last_char and last_char not in "\r\n" and text[0] not in "\r\n":
-            parts.append("\n")
+        if not text:
+            continue
+        if (
+            not preserve_fragments
+            and previous
+            and previous[-1] not in "\r\n"
+            and text[0] not in "\r\n"
+        ):
+            split = _command_line_carry(previous, text, command_output, carry)
+            if split is None:
+                parts.append("\n")
+            carry = split or 0
+        else:
+            carry = 0
         parts.append(text)
-        if text:
-            last_char = text[-1]
+        previous = text
     return "".join(parts).replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
 
 
@@ -162,6 +236,11 @@ class Execution(BaseModel):
     for all execution-related data that is exposed to users.
     """
 
+    _is_code_execution: bool = PrivateAttr(default=False)
+    # Only command and Bash streams retain terminators. Isolated runs deliver
+    # stripped lines, even when a complete line happens to match a split.
+    _command_output: _CommandOutput | None = PrivateAttr(default=None)
+
     id: str | None = Field(default=None, description="Unique execution identifier")
     execution_count: int | None = Field(
         default=None,
@@ -187,7 +266,6 @@ class Execution(BaseModel):
     )
 
     def add_result(self, result: ExecutionResult) -> None:
-        """Add a new execution result."""
         self.result.append(result)
 
     @property
@@ -199,7 +277,11 @@ class Execution(BaseModel):
         """
         chunks: list[str] = []
 
-        stdout_text = _format_output_messages(self.logs.stdout)
+        stdout_text = _format_output_messages(
+            self.logs.stdout,
+            preserve_fragments=self._is_code_execution,
+            command_output=self._command_output,
+        )
         if stdout_text:
             chunks.append(stdout_text)
 
@@ -217,7 +299,11 @@ class Execution(BaseModel):
             parts.append(self.text)
 
         if self.logs.stderr:
-            stderr_text = _format_output_messages(self.logs.stderr)
+            stderr_text = _format_output_messages(
+                self.logs.stderr,
+                preserve_fragments=self._is_code_execution,
+                command_output=self._command_output,
+            )
             parts.append(f"[stderr]\n{stderr_text}")
 
         if self.error:
@@ -293,6 +379,10 @@ class RunCommandOpts(BaseModel):
 
     background: bool = Field(
         default=False, description="Whether to run in background (detached)"
+    )
+    cancel_on_disconnect: bool = Field(
+        default=False,
+        description="Cancel the foreground command when the HTTP/SSE client disconnects. Ignored when background is true.",
     )
     working_directory: str | None = Field(
         default=None,

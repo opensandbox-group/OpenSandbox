@@ -30,8 +30,10 @@ const (
 	// sandboxNameIndex indexes sandbox resources by metadata.name.
 	sandboxNameIndex = "sandbox-name"
 
-	// AnnotationAccessToken marks a sandbox that requires signed ingress routes when non-empty.
+	// AnnotationAccessToken marks a legacy sandbox that carries a plaintext static token.
 	AnnotationAccessToken = "opensandbox.io/secure-access-token"
+	// AnnotationSecureAccess stores stateless secure-access metadata ("v1:<key_id>") on sandbox CRs.
+	AnnotationSecureAccess = "opensandbox.io/secure-access"
 )
 
 func (t ProviderType) String() string { return string(t) }
@@ -43,6 +45,9 @@ var (
 	// ErrSandboxNotReady indicates the sandbox exists but is not ready
 	// This includes: not enough ready replicas, missing endpoints, invalid configuration
 	ErrSandboxNotReady = errors.New("sandbox not ready")
+
+	// ErrResolutionUnavailable indicates transient control-plane RPC failure during route resolution.
+	ErrResolutionUnavailable = errors.New("sandbox route resolution temporarily unavailable")
 
 	// ErrTargetUnsupported indicates that a route handle exists but traffic to
 	// the requested target is not implemented by this provider.
@@ -75,17 +80,20 @@ type Provider interface {
 	// may perform a bounded FastPath RPC and cache the resulting short-lived route.
 	ResolveEndpoint(ctx context.Context, target EndpointTarget) (*EndpointInfo, error)
 
-	// Start initializes and starts the provider's informer cache
-	// Waits for cache sync before returning
+	// Start prepares the provider; informer-backed providers wait for cache sync.
 	// Must be called before using ResolveEndpoint.
 	Start(ctx context.Context) error
 }
 
-// EndpointInvalidator is implemented by providers with expiring or
-// assignment-fenced routes. The proxy calls it after an authenticated upstream
-// reports that a cached route is stale; the current request is not replayed.
+// EndpointInvalidator retires expiring or assignment-fenced routes after authenticated stale-route feedback.
 type EndpointInvalidator interface {
 	Invalidate(target EndpointTarget)
+}
+
+// ConditionalEndpointInvalidator retires a route only when the cache still
+// contains the endpoint observed by the failed request.
+type ConditionalEndpointInvalidator interface {
+	InvalidateIfCurrent(target EndpointTarget, expected EndpointInfo)
 }
 
 // AuthenticatedRouteProvider marks providers that reject legacy unsigned

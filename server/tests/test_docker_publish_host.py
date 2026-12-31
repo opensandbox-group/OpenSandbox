@@ -22,6 +22,19 @@ from opensandbox_server.config import DockerConfig
 from opensandbox_server.services.docker import port_allocator
 
 
+@pytest.fixture(autouse=True)
+def _clean_reserved_ports():
+    with port_allocator._RESERVATION_LOCK:
+        saved = set(port_allocator._RESERVED_HOST_PORTS)
+        port_allocator._RESERVED_HOST_PORTS.clear()
+    try:
+        yield
+    finally:
+        with port_allocator._RESERVATION_LOCK:
+            port_allocator._RESERVED_HOST_PORTS.clear()
+            port_allocator._RESERVED_HOST_PORTS.update(saved)
+
+
 class _FakeSocket:
     def __init__(self, bound_addresses, refuse=None):
         self._bound_addresses = bound_addresses
@@ -57,6 +70,15 @@ def test_publish_host_rejects_a_name() -> None:
     # Docker publishes on addresses, not names: a name would fail at container start, per sandbox.
     with pytest.raises(ValueError, match="publish_host must be an IP address"):
         DockerConfig(publish_host="host.docker.internal")
+
+
+def test_port_range_counts_inclusive_ports() -> None:
+    # randint(min, max) is inclusive, so 40000-40099 is 100 allocatable ports.
+    config = DockerConfig(port_range_min=40000, port_range_max=40099)
+    assert config.port_range_max - config.port_range_min + 1 == 100
+
+    with pytest.raises(ValueError, match="at least 100"):
+        DockerConfig(port_range_min=40000, port_range_max=40098)
 
 
 def test_publish_host_rejects_ipv6() -> None:

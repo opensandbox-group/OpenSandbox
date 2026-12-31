@@ -22,7 +22,10 @@ from datetime import timedelta
 
 import httpx
 
-from opensandbox._httpx import build_redirect_client_options
+from opensandbox._httpx import (
+    build_redirect_client_options,
+    non_closing_sync_transport,
+)
 from opensandbox.adapters.converter.command_execution import (
     build_run_command_request_body as _build_run_command_request_body,
 )
@@ -35,6 +38,7 @@ from opensandbox.adapters.converter.command_execution import (
 from opensandbox.adapters.converter.command_execution import (
     infer_foreground_exit_code as _infer_foreground_exit_code,
 )
+from opensandbox.adapters.converter.command_execution import require_command_terminal
 from opensandbox.adapters.converter.command_execution import (
     resolve_run_in_session_timeout as _resolve_run_in_session_timeout,
 )
@@ -52,6 +56,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import constrain_readiness_request
 from opensandbox.models.execd import (
     CommandLogs,
     CommandStatus,
@@ -64,7 +69,7 @@ from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
 from opensandbox.sync.services.command import CommandsSync
-from opensandbox.transport import unwrap_retry_transport
+from opensandbox.transport import sse_timeout, streaming_transport
 
 logger = logging.getLogger(__name__)
 
@@ -112,31 +117,39 @@ class CommandsAdapterSync(CommandsSync):
             base_url=base_url,
             headers=headers,
             timeout=timeout,
-            transport=self.connection_config.transport,
+            transport=non_closing_sync_transport(self.connection_config.transport),
             **build_redirect_client_options(self.connection_config, base_url),
         )
         self._client.set_httpx_client(self._httpx_client)
 
-        # SSE client (read timeout disabled); endpoint headers already in headers
+        # SSE client: read timeout bounds the wait for response headers and the gap
+        # between stream bytes (see sse_timeout); endpoint headers already in headers
         sse_headers = {
             **headers,
             "Accept": "text/event-stream",
             "Cache-Control": "no-cache",
         }
-        # SSE bootstraps bypass the retry wrapper: request bodies are
-        # not replayable and a non-idempotent status opt-in would cause
-        # duplicate execution on a resent SSE POST.
+        # SSE bootstraps keep only the wake-timeout retry: a non-idempotent
+        # status opt-in would cause duplicate execution on a resent SSE POST.
         self._sse_client = httpx.Client(
             headers=sse_headers,
-            timeout=httpx.Timeout(
-                connect=timeout_seconds,
-                read=None,
-                write=timeout_seconds,
-                pool=None,
+            timeout=sse_timeout(timeout_seconds),
+            transport=non_closing_sync_transport(
+                streaming_transport(self.connection_config.transport)
             ),
-            transport=unwrap_retry_transport(self.connection_config.transport),
-            **build_redirect_client_options(self.connection_config, base_url),
+            **build_redirect_client_options(
+                self.connection_config,
+                base_url,
+                additional_request_hooks=(constrain_readiness_request,),
+            ),
         )
+
+    def close(self) -> None:
+        """Close adapter-owned HTTP and SSE clients without closing shared transport."""
+        try:
+            self._httpx_client.close()
+        finally:
+            self._sse_client.close()
 
     def _get_execd_url(self, path: str) -> str:
         """Build URL for execd endpoint."""
@@ -188,11 +201,24 @@ class CommandsAdapterSync(CommandsSync):
         opts: RunCommandOpts | None = None,
         handlers: ExecutionHandlersSync | None = None,
     ) -> Execution:
+        opts = opts or RunCommandOpts()
+        background = opts.background
+        execution = self._run_command(command, opts, handlers)
+        if not background:
+            require_command_terminal(execution)
+            execution._command_output = "command"
+        return execution
+
+    def _run_command(
+        self,
+        command: str | list[str],
+        opts: RunCommandOpts,
+        handlers: ExecutionHandlersSync | None,
+    ) -> Execution:
         if isinstance(command, str) and not command.strip():
             raise InvalidArgumentException("Command cannot be empty")
 
         try:
-            opts = opts or RunCommandOpts()
             json_body = _build_run_command_request_body(command, opts).to_dict()
             url = self._get_execd_url(self.RUN_COMMAND_PATH)
             return self._execute_streaming_request(
@@ -205,16 +231,16 @@ class CommandsAdapterSync(CommandsSync):
             )
 
         except Exception as e:
-            logger.error("Failed to run command", exc_info=e)
+            logger.debug("Failed to run command", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def set_env(self, key: str, value: str) -> None:
         """Persist an environment variable for future commands and sessions."""
         command = build_set_env_command(key, value)
         try:
-            execution = self.run(command)
+            execution = self._run_command(command, RunCommandOpts(), None)
         except Exception as e:
-            logger.error("Failed to run command", exc_info=e)
+            logger.debug("Failed to run command", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
         raise_for_set_env_failure(key, execution)
 
@@ -233,7 +259,7 @@ class CommandsAdapterSync(CommandsSync):
             )
             handle_api_error(response_obj, "Interrupt command")
         except Exception as e:
-            logger.error("Failed to interrupt command", exc_info=e)
+            logger.debug("Failed to interrupt command", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def get_command_status(self, execution_id: str) -> CommandStatus:
@@ -256,7 +282,7 @@ class CommandsAdapterSync(CommandsSync):
             )
             return to_command_status(parsed)
         except Exception as e:
-            logger.error("Failed to get command status", exc_info=e)
+            logger.debug("Failed to get command status", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def get_background_command_logs(
@@ -284,7 +310,7 @@ class CommandsAdapterSync(CommandsSync):
                     next_cursor = None
             return CommandLogs(content=content, cursor=next_cursor)
         except Exception as e:
-            logger.error("Failed to get command logs", exc_info=e)
+            logger.debug("Failed to get command logs", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
 
     def create_session(self, *, working_directory: str | None = None) -> str:
@@ -325,15 +351,17 @@ class CommandsAdapterSync(CommandsSync):
         if not (command and command.strip()):
             raise InvalidArgumentException("command cannot be empty")
 
+        from urllib.parse import quote
+
         timeout_ms = _resolve_run_in_session_timeout(timeout)
         body = _build_run_in_session_request_body(
             command, working_directory, timeout_ms
         )
         url = self._get_execd_url(
-            self.RUN_IN_SESSION_PATH.format(session_id=session_id)
+            self.RUN_IN_SESSION_PATH.format(session_id=quote(session_id, safe=""))
         )
         try:
-            return self._execute_streaming_request(
+            execution = self._execute_streaming_request(
                 url=url,
                 json_body=body.to_dict(),
                 handlers=handlers,
@@ -342,6 +370,9 @@ class CommandsAdapterSync(CommandsSync):
             )
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
+        require_command_terminal(execution)
+        execution._command_output = "session"
+        return execution
 
     def delete_session(self, session_id: str) -> None:
         if not (session_id and session_id.strip()):

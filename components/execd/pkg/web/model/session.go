@@ -29,7 +29,7 @@ type CreateSessionResponse struct {
 type RunInSessionRequest struct {
 	Command string `json:"command" validate:"required"`
 	Cwd     string `json:"cwd,omitempty"`
-	Timeout int64  `json:"timeout,omitempty" validate:"omitempty,gte=0"`
+	Timeout int64  `json:"timeout,omitempty" validate:"omitempty,gte=0,lte=9223372036854"` // milliseconds; at most what a time.Duration holds
 }
 
 // Validate performs structural validation only. The cwd is validated against

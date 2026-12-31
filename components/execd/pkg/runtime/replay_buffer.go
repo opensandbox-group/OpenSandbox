@@ -18,9 +18,9 @@ import "sync"
 
 const replayBufferSize = 1 << 20 // 1 MiB
 
-// replayBuffer is a fixed-capacity circular byte buffer with a monotonic write counter.
+// replayBuffer grows on demand up to a fixed replay window.
 //
-// Invariant: head == total % size (where size is the buffer capacity).
+// Invariant: head == total % size, even while len(buf) < size.
 // This means the byte at absolute offset o (o >= oldest) is stored at buf[o % size].
 type replayBuffer struct {
 	mu      sync.Mutex
@@ -32,20 +32,28 @@ type replayBuffer struct {
 }
 
 func newReplayBuffer() *replayBuffer {
-	return &replayBuffer{
-		buf:  make([]byte, replayBufferSize),
-		size: replayBufferSize,
-	}
+	return &replayBuffer{size: replayBufferSize}
 }
 
-// write appends p to the buffer, evicting the oldest bytes when the buffer is full.
-// The invariant head == total % size is preserved on every call.
 func (r *replayBuffer) write(p []byte) {
 	if len(p) == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	// Before the first wrap the history is contiguous. Grow in fourfold
+	// steps to limit copying under the lock as busy sessions fill the window.
+	if len(r.buf) < r.size && len(p) > len(r.buf)-r.head {
+		needed := r.head + min(len(p), r.size-r.head)
+		capacity := 4 << 10
+		for capacity < needed {
+			capacity *= 4
+		}
+		buf := make([]byte, min(capacity, r.size))
+		copy(buf, r.buf[:r.head])
+		r.buf = buf
+	}
 
 	// When p is larger than the whole buffer we only keep the last size bytes,
 	// but we still advance total by the full len(p) to maintain the invariant.
@@ -54,7 +62,6 @@ func (r *replayBuffer) write(p []byte) {
 		r.total += int64(skip)
 		r.head = (r.head + skip) % r.size
 		p = p[skip:]
-		// len(p) == r.size now
 	}
 
 	// len(p) <= r.size — split into at most two contiguous copies.
@@ -121,7 +128,6 @@ func (r *replayBuffer) readFromLocked(offset int64) ([]byte, int64) {
 		return nil, r.total
 	}
 
-	// Oldest retained absolute offset.
 	oldest := r.total - int64(r.size)
 	if oldest < 0 {
 		oldest = 0
@@ -135,8 +141,6 @@ func (r *replayBuffer) readFromLocked(offset int64) ([]byte, int64) {
 		return nil, r.total
 	}
 
-	// Thanks to the invariant head == total % size, the byte at absolute offset o
-	// is stored at buf[o % size].  This holds whether or not the buffer has wrapped.
 	start := int(offset % int64(r.size))
 	end := start + count
 

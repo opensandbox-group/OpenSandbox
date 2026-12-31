@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Awaitable, Optional, cast
 
 import redis.asyncio as redis_async
 from redis.asyncio import Redis
@@ -48,7 +48,11 @@ async def connect_renew_intent_redis_from_config(
         str(dsn).strip(),
         decode_responses=True,
     )
-    await client.ping()
+    try:
+        await cast(Awaitable[bool], client.ping())
+    except BaseException:
+        await client.aclose()
+        raise
     line, ex = renew_bundle(
         event=RENEW_EVENT_REDIS_CONNECTED,
         source=RENEW_SOURCE_REDIS_QUEUE,

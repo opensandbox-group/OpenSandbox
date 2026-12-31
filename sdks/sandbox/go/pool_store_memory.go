@@ -27,7 +27,6 @@ type poolLock struct {
 	expiresAt time.Time
 }
 
-// poolState is the internal state for a single pool.
 type poolState struct {
 	mu sync.Mutex
 
@@ -36,10 +35,8 @@ type poolState struct {
 	// FIFO order of sandbox IDs. May contain stale IDs (lazy cleanup).
 	idleQueue []string
 
-	// primary lock state.
 	lock poolLock
 
-	// configurable per-pool settings.
 	idleTTL time.Duration
 	maxIdle int
 
@@ -58,15 +55,13 @@ type InMemoryPoolStateStore struct {
 	pools map[string]*poolState
 }
 
-// NewInMemoryPoolStateStore creates a new InMemoryPoolStateStore.
 func NewInMemoryPoolStateStore() *InMemoryPoolStateStore {
 	return &InMemoryPoolStateStore{
 		pools: make(map[string]*poolState),
 	}
 }
 
-// getOrCreatePool returns the poolState for the given pool, creating it if needed.
-// Caller must NOT hold s.mu.
+// Caller must not hold s.mu.
 func (s *InMemoryPoolStateStore) getOrCreatePool(poolName string) *poolState {
 	s.mu.RLock()
 	ps, ok := s.pools[poolName]
@@ -194,14 +189,16 @@ func (s *InMemoryPoolStateStore) PutIdle(_ context.Context, poolName string, san
 	return nil
 }
 
-// RemoveIdle removes a sandbox from the idle pool map. The queue is cleaned up
-// lazily during take operations. Idempotent.
+// RemoveIdle removes a sandbox from the idle pool and its FIFO queue. Idempotent.
 func (s *InMemoryPoolStateStore) RemoveIdle(_ context.Context, poolName string, sandboxID string) error {
 	ps := s.getOrCreatePool(poolName)
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	delete(ps.idleMap, sandboxID)
+	// Drop the old queue position before the same ID can be reinserted.
+	// Otherwise it would become live again at its previous position.
+	ps.rebuildQueue()
 	return nil
 }
 
@@ -490,6 +487,11 @@ func (ps *poolState) compactQueueIfNeeded() {
 // rebuildQueue rebuilds the idleQueue to only include IDs that exist in idleMap,
 // preserving FIFO order. Must be called with ps.mu held.
 func (ps *poolState) rebuildQueue() {
+	// Every live ID has a queue slot, so equal lengths rule out stale slots.
+	if len(ps.idleQueue) == len(ps.idleMap) {
+		return
+	}
+
 	newQueue := make([]string, 0, len(ps.idleMap))
 	for _, id := range ps.idleQueue {
 		if _, exists := ps.idleMap[id]; exists {

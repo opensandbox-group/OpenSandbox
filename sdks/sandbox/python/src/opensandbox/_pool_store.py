@@ -97,16 +97,26 @@ class InMemoryPoolStateStore:
         with self._lock:
             self._reject_if_destroyed_locked(pool_name)
             state = self._pools.setdefault(pool_name, _PoolIdleState())
-            expires_at = _now() + self._resolve_idle_ttl(pool_name)
-            if sandbox_id not in state.entries:
-                state.queue.append(sandbox_id)
-            state.entries.setdefault(sandbox_id, IdleEntry(sandbox_id, expires_at))
+            now = _now()
+            expires_at = now + self._resolve_idle_ttl(pool_name)
+            existing = state.entries.get(sandbox_id)
+            if existing is not None and existing.expires_at > now:
+                return
+            if existing is not None:
+                state.queue = deque(
+                    item for item in state.queue if item != sandbox_id
+                )
+            state.queue.append(sandbox_id)
+            state.entries[sandbox_id] = IdleEntry(sandbox_id, expires_at)
 
     def remove_idle(self, pool_name: str, sandbox_id: str) -> None:
         with self._lock:
             state = self._pools.get(pool_name)
             if state is not None:
                 state.entries.pop(sandbox_id, None)
+                state.queue = deque(
+                    item for item in state.queue if item != sandbox_id
+                )
 
     def try_acquire_primary_lock(
         self, pool_name: str, owner_id: str, ttl: timedelta

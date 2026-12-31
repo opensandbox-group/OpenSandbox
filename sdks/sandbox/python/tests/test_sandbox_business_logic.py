@@ -16,16 +16,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from opensandbox.config import ConnectionConfig
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
 from opensandbox.exceptions import (
     InvalidArgumentException,
-    SandboxException,
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
@@ -854,7 +855,7 @@ async def test_create_restore_from_snapshot_passes_snapshot_id(
             assert secure_access is False
             assert snapshot_id == "snap-123"
             assert spec is None
-            assert entrypoint == ["tail", "-f", "/dev/null"]
+            assert entrypoint is None
             return _CreateResponse()
 
         async def get_sandbox_endpoint(self, _sandbox_id, port: int, _use_server_proxy: bool = False):
@@ -997,6 +998,9 @@ async def test_create_from_template_passes_only_allowed_fields(
             network_policy=None,
             extensions=None,
             idle_policy=None,
+            env=None,
+            volumes=None,
+            secure_access=False,
         ):
             self.template_calls.append(
                 {
@@ -1006,6 +1010,9 @@ async def test_create_from_template_passes_only_allowed_fields(
                     "network_policy": network_policy,
                     "extensions": extensions,
                     "idle_policy": idle_policy,
+                    "env": env,
+                    "volumes": volumes,
+                    "secure_access": secure_access,
                 }
             )
             return _CreateResponse()
@@ -1072,6 +1079,105 @@ async def test_create_from_template_passes_only_allowed_fields(
     assert call["network_policy"] is None
     assert call["extensions"] is None
     assert call["idle_policy"] is None
+    assert call["volumes"] is None
+    assert call["secure_access"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_from_template_passes_secure_access() -> None:
+    payloads: list[dict[str, object]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            payloads.append(json.loads(request.content))
+            return httpx.Response(
+                202,
+                json={
+                    "id": "sbx-from-template",
+                    "status": {"state": "Running"},
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "entrypoint": ["sleep", "infinity"],
+                },
+            )
+        if request.method == "GET" and "/endpoints/" in request.url.path:
+            return httpx.Response(200, json={"endpoint": "sbx.internal:44772"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async with httpx.MockTransport(handle) as transport:
+        sandbox = await Sandbox.create_from_template(
+            "tpl_1",
+            timeout=timedelta(minutes=5),
+            secure_access=True,
+            connection_config=ConnectionConfig(
+                domain="localhost:8080", transport=transport, disable_metrics=True
+            ),
+            skip_health_check=True,
+        )
+        try:
+            assert payloads == [
+                {
+                    "templateId": "tpl_1",
+                    "timeout": 300,
+                    "secureAccess": True,
+                }
+            ]
+        finally:
+            await sandbox.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env", [{"APP_MODE": "测试", "EMPTY": ""}, None, {}])
+async def test_create_from_template_serializes_env(env: dict[str, str] | None) -> None:
+    payloads: list[dict[str, object]] = []
+    endpoint_paths: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            payloads.append(json.loads(request.content))
+            return httpx.Response(
+                202,
+                json={
+                    "id": "sbx-from-template",
+                    "status": {"state": "Running"},
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "entrypoint": ["sleep", "infinity"],
+                },
+            )
+        if request.method == "GET" and "/endpoints/" in request.url.path:
+            endpoint_paths.append(request.url.path)
+            return httpx.Response(200, json={"endpoint": "sbx.internal:44772"})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    async with httpx.MockTransport(handle) as transport:
+        sandbox = await Sandbox.create_from_template(
+            "tpl_1",
+            timeout=timedelta(minutes=5),
+            env=env,
+            metadata={"team": "platform"},
+            extensions={"debug": "true"},
+            connection_config=ConnectionConfig(
+                domain="localhost:8080", transport=transport, disable_metrics=True
+            ),
+            skip_health_check=True,
+        )
+        try:
+            assert sandbox.id == "sbx-from-template"
+            assert sandbox.origin == SandboxOrigin.TEMPLATE
+            expected: dict[str, object] = {
+                "templateId": "tpl_1",
+                "timeout": 300,
+                "secureAccess": False,
+                "metadata": {"team": "platform"},
+                "extensions": {"debug": "true"},
+            }
+            if env:
+                expected["env"] = env
+            assert payloads == [expected]
+            assert endpoint_paths == [
+                f"/v1/sandboxes/sbx-from-template/endpoints/{DEFAULT_EXECD_PORT}"
+            ]
+        finally:
+            await sandbox.close()
 
 
 @pytest.mark.asyncio
@@ -1083,10 +1189,12 @@ async def test_create_from_template_rejects_blank_template_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_credential_vault_raises_for_template_sandbox() -> None:
+async def test_credential_vault_routes_through_egress_service_for_template_sandbox() -> None:
+    """Template-backed sandboxes expose the vault through the lifecycle
+    control-plane adapter (OSEP-0022): the same object that serves policy
+    serves the server-routed vault."""
     sandbox = await _make_template_sandbox()
-    with pytest.raises(SandboxException, match="Credential Vault"):
-        _ = sandbox.credential_vault
+    assert sandbox.credential_vault is sandbox._egress_service
 
 
 @pytest.mark.asyncio
@@ -1146,8 +1254,8 @@ async def test_connect_from_template_skips_egress_sidecar(
     assert sandbox.origin == SandboxOrigin.TEMPLATE
     assert factory.service.endpoint_ports == [DEFAULT_EXECD_PORT]
     assert factory.network_policy_calls == ["sbx-1"]
-    with pytest.raises(SandboxException, match="Credential Vault"):
-        _ = sandbox.credential_vault
+    # The vault rides the same lifecycle adapter the policy uses (OSEP-0022).
+    assert sandbox.credential_vault is sandbox._egress_service
 
 
 async def _make_template_sandbox() -> Sandbox:
@@ -1186,6 +1294,10 @@ async def test_create_snapshot_restore_reports_template_origin_via_server_header
         async def get_sandbox_endpoint(
             self, _sandbox_id, port: int, _use_server_proxy: bool = False
         ):
+            if port == DEFAULT_EGRESS_PORT:
+                raise AssertionError(
+                    "port 18080 sidecar endpoint must not be queried for template-backed snapshot restore"
+                )
             return SandboxEndpoint(
                 endpoint=f"sbx.internal:{port}", origin=SandboxOrigin.TEMPLATE
             )

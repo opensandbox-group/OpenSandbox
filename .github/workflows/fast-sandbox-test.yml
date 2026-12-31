@@ -2,17 +2,41 @@ name: Fast Sandbox Integration Tests
 
 on:
   workflow_dispatch:
+    inputs:
+      fsb_commit:
+        description: Optional fast-sandbox commit SHA to test instead of the pinned commit (full 40-char SHA; a PR head SHA works)
+        required: false
+        type: string
+      verify_volumes:
+        description: Run OSEP-0037 volumes E2E (posix, nfs4, juicefs)
+        required: false
+        type: boolean
+        default: true
+      pool_mode:
+        description: SandboxPool profile (resource-aware | legacy)
+        required: false
+        type: string
+        default: resource-aware
+  repository_dispatch:
+    types: [fast-sandbox-pr]
   pull_request:
     branches: [ main ]
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
   pull-requests: read
   actions: write
 
+# PR pushes supersede each other. Dispatch runs key on client_payload.pr so a
+# new push to the same fast-sandbox PR cancels the in-flight KVM run (its
+# dispatcher is already gone); no pr -> unique group per run. Unrelated
+# `labeled` events get their own group: the job gate skips them anyway, and a
+# shared group would let cancel-in-progress kill an in-flight KVM run before
+# the gate gets a chance to skip.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name != 'ok-to-test') && format('{0}-label-noise', github.event.pull_request.number) || github.event.pull_request.number || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '' && format('fsb-pr-{0}', github.event.client_payload.pr)) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'repository_dispatch' && github.event.client_payload.pr != '') }}
 
 jobs:
   changes:
@@ -20,71 +44,47 @@ jobs:
     with:
       area: fast-sandbox
 
+  verifier-tests:
+    name: Credential-bound verifier tests
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install test dependency
+        run: python -m pip install PyYAML==6.0.3
+      - name: Verify local test prerequisites
+        # Fail instead of letting the YAML/TLS/proc tests skip.
+        run: |
+          bash -c 'test "${BASH_VERSINFO[0]}" -ge 4'
+          python -c 'import yaml'
+          command -v jq
+          command -v openssl
+          test -d /proc/self
+      - name: Run verifier regression tests
+        run: python -m unittest discover -v -s scripts/fast-sandbox-env/tests -p 'test_*.py'
+
+  # Egress runs in the default (credential-bound) interception mode only.
   integration:
     name: Integration Env (self-hosted kvm)
     needs: changes
-    if: needs.changes.outputs.relevant == 'true'
-    runs-on: kvm
-    timeout-minutes: 180
-    env:
-      # Full-stack profile (single round while scenarios stabilize).
-      IDLE_PAUSE: "1"
-      IDLE_PAUSE_ROUNDS: "1"
-    steps:
-      # actions/checkout always executes as the runner user; the script
-      # steps below run as root and leave root-owned files (venv, pycache)
-      # in the workspace, so hand ownership back before every checkout.
-      - name: Reset workspace ownership
-        run: sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" 2>/dev/null || true
-
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v6
-        with:
-          go-version: '1.25'
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v7
-
-      - name: Test integration script failure handling
-        # The self-hosted runner's system python3 may still be Python 3.6.
-        run: uv run --no-project --python 3.12 python -m unittest discover -s scripts/tests -p test_fast_sandbox_integration_env.py -v
-
-      - name: Run integration tests
-        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh up --auto-clean
-
-      - name: Run base SDK e2e
-        timeout-minutes: 30
-        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh sdk-e2e
-
-      - name: Run idle-pause SDK e2e
-        timeout-minutes: 45
-        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh idle-e2e
-
-      # Collect the env's own failure dump ($WORK/logs/failure-*.txt: kind
-      # nodes/pods, controller / firecracker-runtime / fastlet / builder /
-      # server / gateway / RustFS log tails, SandboxTemplates, SandboxPool,
-      # events) plus live status, BEFORE teardown removes the cluster.
-      - name: Collect failure diagnostics
-        if: failure()
-        run: |
-          work="/data/fast-sandbox-env"; [ -d "$work" ] || work="$PWD/.fast-sandbox-env"
-          mkdir -p diagnostics
-          sudo cp -a "$work/logs" "$work/run.log" diagnostics/ 2>/dev/null || true
-          sudo chown -R "$(id -u):$(id -g)" diagnostics || true
-          sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh status \
-            > diagnostics/live-status.txt 2>&1 || true
-
-      - name: Upload failure diagnostics
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fast-sandbox-diagnostics-${{ github.run_attempt }}
-          path: diagnostics/
-          retention-days: 7
-
-      - name: Teardown
-        if: always()
-        run: sudo -E env "PATH=$PATH" ./scripts/fast-sandbox-env/integration-env.sh down
+    if: >-
+      github.event_name != 'pull_request' ||
+      ( needs.changes.outputs.relevant == 'true' &&
+      contains(github.event.pull_request.labels.*.name, 'ok-to-test') &&
+      ( github.event.action != 'labeled' ||
+      github.event.label.name == 'ok-to-test' ) )
+    uses: ./.github/workflows/fast-sandbox-e2e.yml
+    with:
+      # OSEP-0026: the integration lane exercises the ResourceAware pool by
+      # default; LegacySlot regression lives in the nightly full-stack run.
+      pool_mode: ${{ inputs.pool_mode || github.event.client_payload.pool_mode || 'resource-aware' }}
+      fsb_commit_override: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
+      verify_volumes: ${{ (github.event_name == 'workflow_dispatch' && inputs.verify_volumes) || github.event_name != 'workflow_dispatch' }}
+      idle_pause_rounds: "1"
+      artifact_prefix: fast-sandbox-diagnostics-default
+      timeout_minutes: 240

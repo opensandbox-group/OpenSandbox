@@ -20,6 +20,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -40,6 +41,7 @@ import (
 	sourcegroup "github.com/alibaba/opensandbox/nodeagent/pkg/source"
 	_ "github.com/alibaba/opensandbox/nodeagent/pkg/source/containerlogs"
 	_ "github.com/alibaba/opensandbox/nodeagent/pkg/source/syscalls"
+	_ "github.com/alibaba/opensandbox/nodeagent/pkg/source/vmconsole"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/state"
 	"github.com/alibaba/opensandbox/nodeagent/pkg/store"
 	"k8s.io/client-go/kubernetes"
@@ -48,6 +50,15 @@ import (
 
 func main() {
 	os.Exit(run())
+}
+
+func configureGoMemoryLimit(cgroupBytes int64) int64 {
+	if cgroupBytes <= 0 || os.Getenv("GOMEMLIMIT") != "" {
+		return 0
+	}
+	limit := cgroupBytes * 4 / 5
+	debug.SetMemoryLimit(limit)
+	return limit
 }
 
 func run() (exitCode int) {
@@ -124,48 +135,57 @@ func run() (exitCode int) {
 		<-signalCtx.Done()
 		return
 	}
-	if err := resourcecheck.Validate(cfg); err != nil {
+	memoryLimit, err := resourcecheck.ValidateWithMemoryLimit(cfg)
+	if err != nil {
 		readiness.Replace("host-reserve-unavailable")
 		log.Errorf("host resource reserve unavailable: %v", err)
 		<-signalCtx.Done()
 		return
 	}
 
-	restConfig, err := rest.InClusterConfig()
-	if err != nil {
-		readiness.Replace("kubernetes-config-unavailable")
-		log.Errorf("Kubernetes configuration unavailable: %v", err)
-		<-signalCtx.Done()
-		return
+	if limit := configureGoMemoryLimit(memoryLimit); limit > 0 {
+		log.Infof("set Go soft memory limit to %d bytes (80%% of cgroup limit %d)", limit, memoryLimit)
 	}
-	restConfig.UserAgent = "opensandbox-nodeagent/" + version.GitCommit
-	client, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		readiness.Replace("kubernetes-client-unavailable")
-		log.Errorf("Kubernetes client unavailable: %v", err)
-		<-signalCtx.Done()
-		return
-	}
-	identityStore := store.New(client, cfg.NodeName, cfg.ClusterID)
-	if err := identityStore.Start(runCtx); err != nil {
-		readiness.Replace("store-not-synced")
-		log.Errorf("Sandbox Store failed to sync: %v", err)
-		<-signalCtx.Done()
-		return
-	}
-	staleThreshold := max(3*config.InternalReconcileInterval, time.Minute)
-	safego.Go(func() {
-		ticker := time.NewTicker(min(config.InternalReconcileInterval, time.Minute))
-		defer ticker.Stop()
-		for {
-			select {
-			case <-runCtx.Done():
-				return
-			case now := <-ticker.C:
-				readiness.Set("store-stale", identityStore.Stale(now, staleThreshold))
-			}
+
+	var identityStore *store.Store
+	if len(cfg.Sources) != 1 || cfg.Sources[0] != api.SourceNameVMConsole {
+		restConfig, err := rest.InClusterConfig()
+		if err != nil {
+			readiness.Replace("kubernetes-config-unavailable")
+			log.Errorf("Kubernetes configuration unavailable: %v", err)
+			<-signalCtx.Done()
+			return
 		}
-	})
+		restConfig.UserAgent = "opensandbox-nodeagent/" + version.GitCommit
+		client, err := kubernetes.NewForConfig(restConfig)
+		if err != nil {
+			readiness.Replace("kubernetes-client-unavailable")
+			log.Errorf("Kubernetes client unavailable: %v", err)
+			<-signalCtx.Done()
+			return
+		}
+		identityStore = store.New(client, cfg.NodeName, cfg.ClusterID)
+		if err := identityStore.Start(runCtx); err != nil {
+			readiness.Replace("store-not-synced")
+			log.Errorf("Sandbox Store failed to sync: %v", err)
+			<-signalCtx.Done()
+			return
+		}
+		staleThreshold := max(3*config.InternalReconcileInterval, time.Minute)
+		safego.Go(func() {
+			ticker := time.NewTicker(min(config.InternalReconcileInterval, time.Minute))
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case now := <-ticker.C:
+					readiness.Set("store-stale", identityStore.Stale(now, staleThreshold))
+				}
+			}
+		})
+
+	}
 
 	onRuntimeError := func(err error) {
 		readiness.Set("runtime-error", true)
@@ -173,12 +193,16 @@ func run() (exitCode int) {
 	}
 	sourceChildren := make([]sourcegroup.Child, 0, len(cfg.Sources))
 	for _, sourceName := range cfg.Sources {
-		sourceStore, viewErr := identityStore.ForSource(sourceName)
-		if viewErr != nil {
-			readiness.Replace("source-unavailable")
-			log.Errorf("source Store view failed: %v", viewErr)
-			<-signalCtx.Done()
-			return
+		var sourceStore store.View
+		if sourceName != api.SourceNameVMConsole {
+			var viewErr error
+			sourceStore, viewErr = identityStore.ForSource(sourceName)
+			if viewErr != nil {
+				readiness.Replace("source-unavailable")
+				log.Errorf("source Store view failed: %v", viewErr)
+				<-signalCtx.Done()
+				return
+			}
 		}
 		sourceState, stateErr := checkpoint.SourceState(sourceName)
 		if stateErr != nil {
@@ -187,7 +211,10 @@ func run() (exitCode int) {
 			<-signalCtx.Done()
 			return
 		}
-		implementation, buildErr := registry.BuildSource(sourceName, registry.SourceDependencies{Config: cfg, Store: sourceStore, State: sourceState, Logger: log, OnError: onRuntimeError})
+		implementation, buildErr := registry.BuildSource(sourceName, registry.SourceDependencies{
+			Config: cfg, Store: sourceStore, State: sourceState, Logger: log, OnError: onRuntimeError,
+			OnWatchOverflow: func(active bool) { readiness.Set("watch-overflow", active) },
+		})
 		if buildErr != nil {
 			readiness.Replace("source-unavailable")
 			log.Errorf("source factory failed: %v", buildErr)

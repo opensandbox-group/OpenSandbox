@@ -18,6 +18,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -37,8 +39,18 @@ const (
 
 var legacyCommandOutputPattern = regexp.MustCompile(`^[0-9a-f]{32}\.(stdout|stderr|output)$`)
 
+// newCommandID assigns correlation once, before all callbacks and goroutines.
+// Allocation does not emit init or commit response headers.
+func (c *Controller) newCommandID(request *ExecuteCodeRequest) string {
+	session := c.newContextID()
+	if request.Hooks.OnCommandAllocated != nil {
+		request.Hooks.OnCommandAllocated(session)
+	}
+	return session
+}
+
 // tailStdPipe streams appended log data until the process finishes.
-func (c *Controller) tailStdPipe(file string, onExecute func(text string), done <-chan struct{}) {
+func (c *Controller) tailStdPipe(file string, onExecute func(text string), done <-chan struct{}) error {
 	var tail commandOutputTail
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -46,12 +58,32 @@ func (c *Controller) tailStdPipe(file string, onExecute func(text string), done 
 	for {
 		select {
 		case <-done:
-			tail.read(file, onExecute, true)
-			return
+			return tail.read(file, onExecute, true)
 		case <-ticker.C:
-			tail.read(file, onExecute, false)
+			// A later poll can resume from the last byte consumed.
+			_ = tail.read(file, onExecute, false)
 		}
 	}
+}
+
+// Keep file paths in the server log, out of command status and SSE events.
+func commandOutputErrors(session string, stdoutErr, stderrErr error) []string {
+	var messages []string
+	report := func(stream string, err error) {
+		if err == nil {
+			return
+		}
+		log.ErrorWithCommandID(session, "command: %s output unavailable: %v", stream, err)
+		op := "read"
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			op = pathErr.Op
+		}
+		messages = append(messages, fmt.Sprintf("failed to %s %s", op, stream))
+	}
+	report("stdout", stdoutErr)
+	report("stderr", stderrErr)
+	return messages
 }
 
 func (c *Controller) getCommandKernel(sessionID string) *commandKernel {
@@ -67,9 +99,8 @@ func (c *Controller) storeCommandKernel(sessionID string, kernel *commandKernel)
 	c.commandClientMap.Store(sessionID, kernel)
 }
 
-// stdLogDescriptor creates temporary files for capturing command output.
-// It ensures the temp directory exists before opening files, so that commands
-// continue to work even after the /tmp directory has been removed and recreated.
+// Recheck the output directory on each command because a workload can remove
+// or replace it after execd starts.
 func (c *Controller) stdLogDescriptor(session string) (io.WriteCloser, io.WriteCloser, error) {
 	logDir := c.commandOutputDir()
 	if err := ensurePrivateCommandOutputDir(logDir); err != nil {
@@ -83,7 +114,7 @@ func (c *Controller) stdLogDescriptor(session string) (io.WriteCloser, io.WriteC
 	stderr, err := openNewCommandOutput(c.stderrFileName(session))
 	if err != nil {
 		_ = stdout.Close()
-		removeCommandOutputFiles(c.stdoutFileName(session))
+		removeCommandOutputFilesWithID(session, c.stdoutFileName(session))
 		return nil, nil, err
 	}
 
@@ -99,6 +130,9 @@ func (c *Controller) combinedOutputDescriptor(session string) (io.WriteCloser, e
 }
 
 func (c *Controller) commandOutputDir() string {
+	if c.outputDir != "" {
+		return c.outputDir
+	}
 	return filepath.Join(os.TempDir(), commandOutputDirName)
 }
 
@@ -115,6 +149,10 @@ func (c *Controller) combinedOutputFileName(session string) string {
 }
 
 func removeCommandOutputFiles(paths ...string) {
+	removeCommandOutputFilesWithID("", paths...)
+}
+
+func removeCommandOutputFilesWithID(commandID string, paths ...string) {
 	seen := make(map[string]struct{}, len(paths))
 	for _, path := range paths {
 		if path == "" {
@@ -124,9 +162,25 @@ func removeCommandOutputFiles(paths ...string) {
 			continue
 		}
 		seen[path] = struct{}{}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			log.Warn("command output: remove %s: %v", path, err)
-		}
+		removeCommandOutputFile(commandID, path)
+	}
+}
+
+func removeCommandOutputFile(commandID, path string) {
+	// Truncate before unlinking: forked children may outlive the command
+	// while still holding the output fd, so the unlinked inode's data
+	// blocks would stay allocated (invisible "(deleted)" growth) until the
+	// last holder exits. Truncation releases them immediately, without
+	// needing to track or kill grandchildren. The helper never follows
+	// symlinks: a workload can swap the entry between a directory scan and
+	// this call, and a following truncate would zero an arbitrary file
+	// where the remove below would only unlink the link.
+	// See opensandbox-group/OpenSandbox#2291.
+	if err := truncateCommandOutputFile(path); err != nil && !os.IsNotExist(err) {
+		log.WarnWithCommandID(commandID, "command output: truncate %s: %v", path, err)
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		log.WarnWithCommandID(commandID, "command output: remove %s: %v", path, err)
 	}
 }
 
@@ -181,7 +235,7 @@ func (c *Controller) protectedCommandOutputPaths() map[string]struct{} {
 }
 
 func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
-	var paths []string
+	var outputs []struct{ commandID, path string }
 	c.mu.Lock()
 	c.commandClientMap.Range(func(key, value any) bool {
 		kernel, ok := value.(*commandKernel)
@@ -189,27 +243,43 @@ func (c *Controller) cleanupFinishedCommands(cutoff time.Time) {
 			return true
 		}
 
-		paths = append(paths, kernel.stdoutPath, kernel.stderrPath)
+		commandID, _ := key.(string)
+		for _, path := range []string{kernel.stdoutPath, kernel.stderrPath} {
+			outputs = append(outputs, struct{ commandID, path string }{commandID, path})
+		}
 		c.commandClientMap.Delete(key)
 		return true
 	})
 	c.mu.Unlock()
-	removeCommandOutputFiles(paths...)
+	seen := make(map[string]struct{}, len(outputs))
+	for _, output := range outputs {
+		if output.path == "" {
+			continue
+		}
+		if _, ok := seen[output.path]; ok {
+			continue
+		}
+		seen[output.path] = struct{}{}
+		removeCommandOutputFile(output.commandID, output.path)
+	}
 }
 
 func (c *Controller) cleanupOrphanedCommandOutputs(now time.Time) {
 	cutoff := now.Add(-commandOutputRetention)
 	protected := c.protectedCommandOutputPaths()
-	if err := ensurePrivateCommandOutputDir(c.commandOutputDir()); err != nil {
+	dir := c.commandOutputDir()
+	if err := ensurePrivateCommandOutputDir(dir); err != nil {
 		log.Warn("command output: skip private cleanup: %v", err)
 	} else {
-		cleanupStaleCommandOutputFiles(c.commandOutputDir(), cutoff, legacyCommandOutputPattern.MatchString, protected)
+		cleanupStaleCommandOutputFiles(dir, cutoff, legacyCommandOutputPattern.MatchString, protected)
 	}
-	cleanupStaleCommandOutputFiles(os.TempDir(), cutoff, legacyCommandOutputPattern.MatchString, nil)
+	// An explicit default path still uses the layout that owns legacy files in the temp root.
+	if tmp := os.TempDir(); dir == filepath.Join(tmp, commandOutputDirName) {
+		cleanupStaleCommandOutputFiles(tmp, cutoff, legacyCommandOutputPattern.MatchString, nil)
+	}
 }
 
-// StartCommandOutputJanitor bounds command metadata and output retention and
-// removes legacy files that older execd versions placed directly in /tmp.
+// StartCommandOutputJanitor bounds command metadata and output retention.
 func (c *Controller) StartCommandOutputJanitor(ctx context.Context) error {
 	// Create and validate the private directory synchronously, before init mode
 	// launches the sandbox workload. A workload may otherwise pre-create the
@@ -242,32 +312,51 @@ type commandOutputTail struct {
 	pending bytes.Buffer
 }
 
-func (t *commandOutputTail) read(path string, onExecute func(string), flushIncomplete bool) {
+func (t *commandOutputTail) read(path string, onExecute func(string), flushIncomplete bool) error {
+	err := t.readAvailable(path, onExecute)
+	// Flush pending bytes even on I/O errors. A deferred flush would retry a panicking callback.
+	if flushIncomplete && t.pending.Len() > 0 {
+		onExecute(t.pending.String())
+		t.pending = bytes.Buffer{}
+	}
+	return err
+}
+
+func (t *commandOutputTail) readAvailable(path string, onExecute func(string)) error {
 	file, err := os.Open(path)
 	if err != nil {
-		return
+		return err
 	}
 	defer file.Close()
 
 	if _, err := file.Seek(t.offset, io.SeekStart); err != nil {
-		return
+		return err
 	}
 
 	reader := bufio.NewReader(file)
 	for {
 		b, err := reader.ReadByte()
-		if err != nil {
-			if err == io.EOF && flushIncomplete && t.pending.Len() > 0 {
-				onExecute(t.pending.String())
-				t.pending.Reset()
-			}
+		if err == io.EOF {
 			break
+		}
+		if err != nil {
+			return err
 		}
 		t.offset++
 		t.pending.WriteByte(b)
 		if b == '\n' || b == '\r' {
 			onExecute(t.pending.String())
 			t.pending.Reset()
+		} else if t.pending.Len() > maxScanLineBytes {
+			// Deliver an overlong line in pieces, as session output does, so a
+			// command that never writes a newline cannot grow this buffer
+			// until execd runs out of memory.
+			pending := t.pending.Bytes()
+			cut := lastRuneBoundary(pending[:maxScanLineBytes])
+			onExecute(string(pending[:cut]))
+			rest := bytes.Clone(pending[cut:])
+			t.pending.Reset()
+			t.pending.Write(rest)
 		}
 	}
 	// Reuse storage within a poll, but release completed long lines between polls.
@@ -277,4 +366,5 @@ func (t *commandOutputTail) read(path string, onExecute func(string), flushIncom
 		// Keep a short trailing fragment without retaining a completed long line's storage.
 		t.pending = *bytes.NewBuffer(bytes.Clone(t.pending.Bytes()))
 	}
+	return nil
 }

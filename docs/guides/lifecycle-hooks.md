@@ -1,90 +1,152 @@
 ---
 title: Lifecycle Hooks
-description: Run setup work before a sandbox entrypoint and schedule recurring work while it is running.
+description: Run setup commands before a sandbox entrypoint starts and schedule recurring background tasks on Docker and Kubernetes sandboxes.
 ---
 
 # Lifecycle Hooks
 
-Lifecycle hooks let a sandbox run declarative commands at defined points in its runtime. OpenSandbox currently supports a blocking `preStart` hook and one or more non-blocking `periodic` hooks.
+Lifecycle hooks run declarative commands inside a sandbox at defined points in its runtime:
 
-## Supported hooks
-
-| Hook | Cardinality | When it runs | Failure behavior |
-|---|---:|---|---|
-| `preStart` | Zero or one | After execd starts listening, before the user entrypoint starts | A failure or timeout prevents the user entrypoint from starting |
-| `periodic` | Zero or more | The scheduler starts after `preStart` succeeds and runs each hook on its schedule | A failed or timed-out run is logged and later runs normally continue; if a timed-out process cannot be terminated, that hook is disabled |
-
-Both hooks run inside the sandbox with the sandbox environment. Commands are argument arrays and are executed directly. To use shell syntax such as pipes, redirects, or variable expansion, invoke a shell explicitly, for example `['sh', '-c', 'command > file']`.
+| Hook | Count | When It Runs | Failure Behavior |
+|---|---|---|---|
+| `preStart` | `0` or `1` | After `execd` starts listening, **before** the user `entrypoint` starts | Blocks `entrypoint`; a non-zero exit or timeout fails startup |
+| `periodic` | `0` or more | Scheduled after `preStart` succeeds while the sandbox is running | Logged without stopping the sandbox; later runs continue (a hung process that cannot be killed disables that hook) |
 
 ![Lifecycle hook timing in bootstrap and execd-as-init modes](../public/images/lifecycle-hooks-startup.png)
 
-The ordering is the same in both startup modes:
+## Availability and Constraints
 
-1. execd starts and its HTTP server begins listening.
-2. `preStart` runs to completion, if configured.
-3. The periodic scheduler starts, if configured.
-4. The user entrypoint starts.
+- Kubernetes Pod sandboxes and Linux Docker sandboxes support `preStart` and `periodic`. The Docker Windows profile and Fast Sandbox reject hooks with `400 Bad Request`.
+- Creating a snapshot of a Docker sandbox with lifecycle hooks returns `409 Conflict`.
+- **On-demand image creation only**: Lifecycle hooks cannot be combined with `templateId` or `extensions.poolRef` (note that non-hook fields under `lifecycle`, such as [`renewalPolicy`](/guides/renew-on-access), remain compatible with `poolRef`).
+- **Direct exec, no implicit shell**: `command` is executed directly as an argument vector without a shell. Wrap shell pipelines, redirections, or `$VAR` expansion with `["sh", "-c", "..."]`.
 
-In execd-as-init mode, execd remains PID 1 and starts the entrypoint as its supervised child. In bootstrap mode, the bootstrap process starts the entrypoint after execd reports that lifecycle startup completed.
+## Configure Hooks at Sandbox Creation
 
-## Configuration
+::: code-group
 
-Lifecycle hooks are part of the sandbox creation request:
+```python [Python]
+from opensandbox import Sandbox
+from opensandbox.models.sandboxes import (
+    LifecycleHook,
+    PeriodicLifecycleHook,
+    SandboxLifecycle,
+)
 
-```json
-{
-  "image": { "uri": "ubuntu:24.04" },
-  "entrypoint": ["tail", "-f", "/dev/null"],
-  "resourceLimits": {
-    "cpu": "1",
-    "memory": "1Gi"
-  },
-  "lifecycle": {
-    "preStart": {
-      "command": ["sh", "-c", "echo ready > /tmp/prestart.done"],
-      "timeoutSeconds": 120
-    },
-    "periodic": [
-      {
-        "name": "checkpoint",
-        "schedule": "@every 5m",
-        "command": ["sh", "-c", "date -u >> /tmp/checkpoints.log"],
-        "timeoutSeconds": 120
-      }
-    ]
-  }
-}
+sandbox = await Sandbox.create(
+    "ubuntu:24.04",
+    connection_config=config,
+    lifecycle=SandboxLifecycle(
+        pre_start=LifecycleHook(
+            command=["sh", "-c", "echo ready > /tmp/prestart.done"],
+            timeout_seconds=120,
+        ),
+        periodic=[
+            PeriodicLifecycleHook(
+                name="checkpoint",
+                schedule="@every 5m",
+                command=["sh", "-c", "date -u >> /tmp/checkpoints.log"],
+                timeout_seconds=120,
+            )
+        ],
+    ),
+)
 ```
+
+```ts [TypeScript]
+import { Sandbox } from "@alibaba-group/opensandbox";
+
+const sandbox = await Sandbox.create({
+  connectionConfig: config,
+  image: "ubuntu:24.04",
+  lifecycle: {
+    preStart: {
+      command: ["sh", "-c", "echo ready > /tmp/prestart.done"],
+      timeoutSeconds: 120,
+    },
+    periodic: [
+      {
+        name: "checkpoint",
+        schedule: "@every 5m",
+        command: ["sh", "-c", "date -u >> /tmp/checkpoints.log"],
+        timeoutSeconds: 120,
+      },
+    ],
+  },
+});
+```
+
+```go [Go]
+hookTimeout := 120
+sandbox, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
+	Image: "ubuntu:24.04",
+	Lifecycle: &opensandbox.SandboxLifecycle{
+		PreStart: &opensandbox.LifecycleHook{
+			Command:        []string{"sh", "-c", "echo ready > /tmp/prestart.done"},
+			TimeoutSeconds: &hookTimeout,
+		},
+		Periodic: []opensandbox.PeriodicLifecycleHook{
+			{
+				Name:           "checkpoint",
+				Schedule:       "@every 5m",
+				Command:        []string{"sh", "-c", "date -u >> /tmp/checkpoints.log"},
+				TimeoutSeconds: &hookTimeout,
+			},
+		},
+	},
+})
+```
+
+:::
+
+## Field Reference
 
 ### `preStart`
 
-| Field | Required | Description |
-|---|---:|---|
-| `command` | Yes | Non-empty command and argument array |
-| `timeoutSeconds` | No | When omitted, defaults to 60 seconds; explicit values must be from 1 through 10800 seconds (3 hours) |
-
-`preStart` runs on each container start. Make the command idempotent so retrying or restarting a sandbox does not corrupt its state.
+| Field | Required | Default / Range | Description |
+|---|---|---|---|
+| `command` | Yes | Non-empty `string[]` | Command and arguments executed on every container start. Make it idempotent across container restarts or [Pause & Resume](/guides/pause-resume). |
+| `timeoutSeconds` | No | `60` (`1`–`10800`, up to 3 hours) | Maximum execution time validated by the Lifecycle Server. |
 
 ### `periodic`
 
-| Field | Required | Description |
-|---|---:|---|
-| `name` | Yes | Non-blank name, unique within the sandbox |
-| `schedule` | Yes | Standard five-field cron expression or descriptor such as `@hourly` or `@every 30s` |
-| `command` | Yes | Non-empty command and argument array |
-| `timeoutSeconds` | No | When omitted, defaults to 60 seconds; explicit values must be from 1 through 300 seconds |
+| Field | Required | Default / Range | Description |
+|---|---|---|---|
+| `name` | Yes | Unique string per sandbox | Identifier for logs and overlap tracking. Runs of the same named hook never overlap; if the prior run is still active, the next trigger is skipped. |
+| `schedule` | Yes | 5-field cron or `@hourly` / `@every <Ns>` | Cron schedule or interval (`@every` requires whole seconds `>= 1s`, e.g., `@every 30s` or `@every 5m`). |
+| `command` | Yes | Non-empty `string[]` | Command and arguments executed in the sandbox environment. |
+| `timeoutSeconds` | No | `60` (`1`–`300`, up to 5 minutes) | Per-run timeout validated by the Lifecycle Server. |
 
-An `@every` interval must be a whole number of seconds and at least one second. Runs of the same named hook never overlap: if the previous run is still active, the next scheduled run is skipped.
+## Check Hook Status
 
-## Current availability
+`GET /v1/lifecycle/status` on the `execd` endpoint (port `44772`) reports how startup and the hooks are doing. Unlike `/ping` and `/ready`, it requires the sandbox access token when one is configured:
 
-Lifecycle hooks currently require the Kubernetes provider. They are rejected by the Docker provider and Fast Sandbox backend. A request cannot combine `lifecycle` with `poolRef`.
+```json
+{
+  "startup": { "state": "succeeded" },
+  "preStart": {
+    "lastRunAt": "2026-12-22T09:08:05Z",
+    "lastExitCode": 0,
+    "consecutiveFailures": 0
+  },
+  "periodic": [
+    {
+      "name": "checkpoint",
+      "lastRunAt": "2026-12-22T09:13:05Z",
+      "lastExitCode": 1,
+      "consecutiveFailures": 2,
+      "nextRunAt": "2026-12-22T09:18:05Z"
+    }
+  ]
+}
+```
 
-The SDKs expose lifecycle fields on their sandbox creation APIs but do not enforce the timeout range. The Server is the authority for request validation. See the language-specific examples in the [SDK documentation](/sdks/).
+- `startup.state` is `pending`, `running`, `succeeded`, or `failed`. A `preStart` failure also stops the container, so `failed` may only be visible briefly. A runtime restored from a snapshot reports `succeeded` without `preStart`, because the hook did not run in this `execd` process.
+- The `last*` fields describe the most recent finished run. `lastExitCode` is missing when the command could not be started or was killed, for example on timeout.
+- `nextRunAt` is missing once a periodic hook has been disabled.
+- The status is kept in memory and starts over when the container restarts. Hook output is in the `execd` logs, not in the status.
+- Older `execd` versions return `404`.
 
-## Operational guidance
-
-- Keep `preStart` bounded and deterministic because the entrypoint waits for it.
-- Make periodic work idempotent and safe to retry.
-- Store credentials through the platform's supported secret mechanism rather than embedding them in commands.
-- Write data that must survive node replacement to durable storage. Lifecycle hooks schedule recovery and synchronization work; they do not make the sandbox filesystem durable by themselves.
+::: tip Best Practices
+Keep `preStart` fast and deterministic since user workloads wait on it, avoid hardcoding secrets inside hook commands (use [Credential Vault](/guides/credential-vault) instead), and write outputs that must survive Pod eviction to a mounted persistent volume or external storage.
+:::

@@ -123,3 +123,79 @@ test("run() parses SSE data:-framed events, including an unterminated tail frame
     ["a", "b"],
   );
 });
+
+test("run() infers the exit code the way commands.run() does", async () => {
+  const cases = [
+    [`{"type":"execution_complete","timestamp":2,"execution_time":3}\n`, 0],
+    [
+      // execd reports a kernel error without exit_code; the code comes from evalue.
+      `{"type":"error","timestamp":2,"error":{"ename":"SystemExit","evalue":"3","traceback":[]}}\n`,
+      3,
+    ],
+    [
+      `{"type":"error","timestamp":2,"error":{"ename":"ZeroDivisionError","evalue":"division by zero","traceback":[]}}\n`,
+      null,
+    ],
+  ];
+  for (const [terminal, expected] of cases) {
+    const codes = makeCodes({
+      fetchImpl: async () => new Response("unused", { status: 404 }),
+      sseFetchImpl: async () =>
+        sseResponse([`{"type":"init","timestamp":1,"text":"exec-1"}\n`, terminal]),
+    });
+
+    const execution = await codes.run("raise SystemExit(3)");
+
+    assert.equal(execution.exitCode, expected, terminal);
+  }
+});
+
+test("cancelOnDisconnect maps to cancel_on_disconnect only when opted in", async () => {
+  for (const [opts, expected] of [
+    [{}, undefined],
+    [{ cancelOnDisconnect: false }, undefined],
+    [{ cancelOnDisconnect: true }, true],
+  ]) {
+    const bodies = [];
+    const codes = makeCodes({
+      fetchImpl: async () => new Response("unused", { status: 404 }),
+      sseFetchImpl: async (_input, init = {}) => {
+        bodies.push(JSON.parse(String(init.body)));
+        return sseResponse([
+          `{"type":"execution_complete","timestamp":1,"execution_time":1}\n`,
+        ]);
+      },
+    });
+
+    await codes.run("print('hi')", opts);
+    assert.equal(bodies[0].cancel_on_disconnect, expected);
+    assert.equal(Object.hasOwn(bodies[0], "cancel_on_disconnect"), expected !== undefined);
+    assert.equal(Object.hasOwn(bodies[0], "cancelOnDisconnect"), false);
+  }
+});
+
+test("runStream maps public cancelOnDisconnect onto the wire field", async () => {
+  for (const [req, expected] of [
+    [{ code: "print('hi')", context: { language: "python" } }, undefined],
+    [{ code: "print('hi')", context: { language: "python" }, cancelOnDisconnect: false }, undefined],
+    [{ code: "print('hi')", context: { language: "python" }, cancelOnDisconnect: true }, true],
+  ]) {
+    let body;
+    const codes = makeCodes({
+      fetchImpl: async () => new Response("unused", { status: 404 }),
+      sseFetchImpl: async (_input, init = {}) => {
+        body = JSON.parse(String(init.body));
+        return sseResponse([
+          `{"type":"execution_complete","timestamp":1,"execution_time":1}\n`,
+        ]);
+      },
+    });
+
+    for await (const _event of codes.runStream(req)) {
+      // Drain the stream so the request body is captured.
+    }
+    assert.equal(body.cancel_on_disconnect, expected);
+    assert.equal(Object.hasOwn(body, "cancel_on_disconnect"), expected !== undefined);
+    assert.equal(Object.hasOwn(body, "cancelOnDisconnect"), false);
+  }
+});

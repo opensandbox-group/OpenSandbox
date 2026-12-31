@@ -14,20 +14,26 @@
 
 """
 HTTP and WebSocket proxy routes for reaching services inside sandboxes via the lifecycle API.
+
+DEPRECATED — maintenance mode. The server-proxied data path couples data-plane
+traffic to the control-plane server; it receives no new features and is maintained
+for security fixes and bug fixes only. Deploy the ingress gateway and route
+data-plane traffic through it instead.
 """
 
+import asyncio
 import hmac
 import logging
 from collections.abc import AsyncIterator, Mapping
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import anyio
 import httpx
 import websockets
 from fastapi import APIRouter, Request, WebSocket, status
 from fastapi.exceptions import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 from websockets.asyncio.client import ClientConnection
@@ -38,8 +44,17 @@ from opensandbox_server.api import lifecycle
 from opensandbox_server.config import get_config
 from opensandbox_server.api.schema import Endpoint
 from opensandbox_server.middleware.auth import SANDBOX_API_KEY_HEADER
-from opensandbox_server.services.constants import OPEN_SANDBOX_EGRESS_AUTH_HEADER, OPEN_SANDBOX_SECURE_ACCESS_HEADER
+from opensandbox_server.services.constants import (
+    DEFAULT_EXECD_PORT,
+    OPEN_SANDBOX_EGRESS_AUTH_HEADER,
+    OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER,
+    OPEN_SANDBOX_SECURE_ACCESS_HEADER,
+    SandboxErrorCodes,
+)
+from opensandbox_server.tenants.configmap_provider import ConfigMapTenantProvider
 from opensandbox_server.tenants.context import set_current_tenant
+from opensandbox_server.tenants.file_provider import FileTenantProvider
+from opensandbox_server.tenants.http_provider import HTTPTenantProvider
 from opensandbox_server.tenants.provider import TenantProviderUnavailable
 
 logger = logging.getLogger(__name__)
@@ -105,6 +120,25 @@ WEBSOCKET_HANDSHAKE_HEADERS = {
 
 router = APIRouter(tags=["Sandboxes"])
 
+# RFC 9745 Section 2.1: the Deprecation field is a Structured Field Date
+# (@<unix seconds>) recording when the deprecation took effect. The proxy data
+# path was declared deprecated on 2026-11-02T00:00:00Z.
+DEPRECATION_HEADER_VALUE = "@1793577600"
+
+_deprecation_warned = False
+
+
+def _warn_proxy_deprecated() -> None:
+    """Log the maintenance-mode notice once per process."""
+    global _deprecation_warned
+    if not _deprecation_warned:
+        _deprecation_warned = True
+        logger.warning(
+            "The sandbox server proxy (/sandboxes/{id}/proxy/{port}) is deprecated and in "
+            "maintenance mode: no new features, security and bug fixes only. Route "
+            "data-plane traffic through the ingress gateway instead."
+        )
+
 
 def _build_proxy_target_url(
     endpoint: Endpoint,
@@ -115,9 +149,10 @@ def _build_proxy_target_url(
 ) -> str:
     """Build the backend URL from an endpoint plus optional path/query suffix.
 
-    The raw query is appended as-is for both HTTP and WebSocket. Passing it to httpx
-    via ``params=`` would re-serialize it: repeated keys get regrouped, valueless keys
-    gain ``=``, non-UTF-8 escapes become U+FFFD and ``%20`` turns into ``+``.
+    ``full_path`` must already be percent-encoded. The raw query is appended as-is
+    for both HTTP and WebSocket. Passing it to httpx via ``params=`` would
+    re-serialize it: repeated keys get regrouped, valueless keys gain ``=``,
+    non-UTF-8 escapes become U+FFFD and ``%20`` turns into ``+``.
     """
     scheme = "ws" if websocket else "http"
     base = endpoint.endpoint.rstrip("/")
@@ -127,7 +162,25 @@ def _build_proxy_target_url(
         url = f"{url}/{normalized_path}"
     if query_string:
         url = f"{url}?{query_string}"
-    return url
+    # uvicorn can pass a literal '#' through; httpx drops the fragment and the
+    # websockets client rejects it. A '#' in the path also drops the query.
+    return url.partition("#")[0]
+
+
+def _raw_path_suffix(scope: Scope, full_path: str) -> str:
+    """Return the client's still-encoded form of the decoded ``full_path`` match.
+
+    Starlette binds ``{full_path:path}`` from the decoded path, where ``%2F``,
+    ``%3F``, ``%23`` and ``%25`` are indistinguishable from ``/ ? # %``. The
+    raw tail after as many ``/`` as precede the match is used only if it decodes
+    back to ``full_path``; an encoded ``/`` earlier in the path shifts it and
+    falls back to re-encoding the decoded value.
+    """
+    path: str = scope["path"]
+    depth = path[: len(path) - len(full_path)].count("/")
+    raw_path: bytes = scope.get("raw_path") or b""
+    raw_suffix = raw_path.decode("latin-1").split("/", depth)[-1]
+    return raw_suffix if unquote(raw_suffix) == full_path else quote(full_path)
 
 
 def _filter_proxy_headers(
@@ -137,6 +190,7 @@ def _filter_proxy_headers(
     extra_excluded: Optional[set[str]] = None,
     connection_header: Optional[str] = None,
     internal: bool = False,
+    forward_secure_access: bool = False,
 ) -> dict[str, str]:
     """Drop transport/auth headers while preserving app-level headers.
 
@@ -144,8 +198,12 @@ def _filter_proxy_headers(
     credentials which callers must explicitly provide on server-proxy requests.
 
     When *internal* is True the call originates from a server-managed API route
-    (e.g. ``/networkpolicy``) rather than from the external ``/proxy/{port}``
-    path, so egress-auth credentials resolved from the endpoint are preserved.
+    (e.g. ``/networkpolicy`` or ``/credential-vault``) rather than from the
+    external ``/proxy/{port}`` path, so egress-auth credentials resolved from
+    the endpoint are preserved. When *forward_secure_access* is also True
+    (internal routes traversing the ingress gateway with ``resolve_internal``
+    disabled), the endpoint-resolved secure-access token is forwarded so the
+    gateway can authenticate the hop and strip it before reaching the workload.
     """
     excluded = (
         set(HOP_BY_HOP_HEADERS) | set(SENSITIVE_HEADERS) | set(FORWARDED_HEADERS) | PROXY_CONTROL_HEADERS
@@ -165,8 +223,10 @@ def _filter_proxy_headers(
 
     if endpoint_headers:
         endpoint_header_excluded = {
-            OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower(),
+            OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER.lower(),
         } | FORWARDED_HEADERS
+        if not (internal and forward_secure_access):
+            endpoint_header_excluded.add(OPEN_SANDBOX_SECURE_ACCESS_HEADER.lower())
         if not internal:
             endpoint_header_excluded.add(OPEN_SANDBOX_EGRESS_AUTH_HEADER.lower())
         else:
@@ -203,6 +263,20 @@ def _set_forwarded_headers(
         headers["X-Forwarded-Host"] = inbound_host
     if request.client:
         headers["X-Forwarded-For"] = request.client.host
+
+
+def _request_has_body(request: Request) -> bool:
+    """Whether the client request carries a body to forward.
+
+    Any method may carry one; its framing headers (RFC 9112, section 6) say
+    whether it does. Content-Length is forwarded as is, so a declared body
+    must be streamed with it.
+    """
+    return (
+        request.method in ("POST", "PUT", "PATCH", "DELETE")
+        or "content-length" in request.headers
+        or "transfer-encoding" in request.headers
+    )
 
 
 def _rewrite_proxy_location(
@@ -244,8 +318,6 @@ async def _authenticate_websocket_tenant(websocket: WebSocket) -> bool:
     connections must be authenticated here to establish tenant context.
     Returns True if the request is authorized (or single-tenant mode).
     """
-    import asyncio
-
     provider = getattr(websocket.app.state, "tenant_provider", None)
     if provider is None:
         return True
@@ -258,7 +330,13 @@ async def _authenticate_websocket_tenant(websocket: WebSocket) -> bool:
         return False
 
     try:
-        tenant = await asyncio.to_thread(provider.lookup, api_key)
+        if isinstance(provider, (FileTenantProvider, ConfigMapTenantProvider)):
+            tenant = provider.lookup(api_key)
+        elif isinstance(provider, HTTPTenantProvider):
+            hit, cached_tenant = provider.lookup_cached(api_key)
+            tenant = cached_tenant if hit else await asyncio.to_thread(provider.lookup, api_key)
+        else:
+            tenant = await asyncio.to_thread(provider.lookup, api_key)
     except TenantProviderUnavailable:
         await _fail_client_websocket(
             websocket, status.WS_1011_INTERNAL_ERROR, "tenant provider unavailable"
@@ -347,6 +425,58 @@ def _verify_secure_access(endpoint: Endpoint, caller_headers: Mapping[str, str])
         )
 
 
+def _reject_proxy_if_execd_auth_enabled(port: int) -> None:
+    """Reject external server-proxy requests to execd when execd.auth_signing_key_file is enabled."""
+    if port != DEFAULT_EXECD_PORT:
+        return
+    cfg = get_config()
+    execd_cfg = getattr(cfg, "execd", None)
+    if execd_cfg and getattr(execd_cfg, "auth_signing_key_file", None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "code": SandboxErrorCodes.INVALID_PARAMETER,
+                "message": (
+                    "use_server_proxy is not supported for execd endpoints when "
+                    "execd.auth_signing_key_file is enabled."
+                ),
+            },
+        )
+
+
+_MAX_INTERNAL_ERROR_BODY_BYTES = 65536
+
+
+def _internal_proxy_error_code(status_code: int) -> str:
+    if status_code == status.HTTP_400_BAD_REQUEST:
+        return SandboxErrorCodes.INVALID_PARAMETER
+    if status_code == status.HTTP_401_UNAUTHORIZED:
+        return "UNAUTHORIZED"
+    if status_code == status.HTTP_403_FORBIDDEN:
+        return "FORBIDDEN"
+    if status_code == status.HTTP_404_NOT_FOUND:
+        return "NOT_FOUND"
+    if status_code == status.HTTP_409_CONFLICT:
+        return "CONFLICT"
+    if status_code == status.HTTP_412_PRECONDITION_FAILED:
+        return "PRECONDITION_FAILED"
+    if status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
+        return SandboxErrorCodes.INTERNAL_ERROR
+    return SandboxErrorCodes.UNKNOWN_ERROR
+
+
+async def _read_bounded_error_message(resp: httpx.Response) -> str:
+    chunks: list[bytes] = []
+    remaining = _MAX_INTERNAL_ERROR_BODY_BYTES
+    async for chunk in resp.aiter_bytes():
+        if remaining <= 0:
+            break
+        piece = chunk[:remaining]
+        chunks.append(piece)
+        remaining -= len(piece)
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
 async def _proxy_http_request(
     request: Request,
     sandbox_id: str,
@@ -354,17 +484,26 @@ async def _proxy_http_request(
     full_path: str,
     *,
     internal: bool = False,
-) -> StreamingResponse:
+) -> Response:
     resolve_internal = get_config().proxy.resolve_internal
-    endpoint = lifecycle.sandbox_service.get_endpoint(
+    if not internal:
+        _reject_proxy_if_execd_auth_enabled(port)
+        # Only the external /proxy/{port} path is deprecated; internal callers
+        # such as network-policy and credential-vault routes are supported
+        # control-plane operations and must not consume the one-time warning.
+        _warn_proxy_deprecated()
+    # get_endpoint does blocking Docker/Kubernetes I/O; keep it off the event loop.
+    endpoint = await asyncio.to_thread(
+        lifecycle.sandbox_service.get_endpoint,
         sandbox_id,
         port,
         resolve_internal=resolve_internal,
         use_proxy_host=not resolve_internal,
     )
-    _verify_secure_access(endpoint, request.headers)
-    _schedule_proxy_renew(request, sandbox_id)
-    query_string = request.url.query
+    if not internal:
+        _verify_secure_access(endpoint, request.headers)
+        _schedule_proxy_renew(request, sandbox_id)
+    query_string = request.scope.get("query_string", b"").decode()
     target_url = _build_proxy_target_url(endpoint, full_path, query_string, websocket=False)
     client: httpx.AsyncClient = request.app.state.http_client
 
@@ -373,7 +512,10 @@ async def _proxy_http_request(
         if upgrade_header.lower() == "websocket":
             raise HTTPException(
                 status_code=400,
-                detail="Websocket upgrade is not supported yet",
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": "Websocket upgrade is not supported yet",
+                },
             )
 
         headers = _filter_proxy_headers(
@@ -381,17 +523,17 @@ async def _proxy_http_request(
             endpoint.headers,
             connection_header=request.headers.get("connection"),
             internal=internal,
+            forward_secure_access=internal and not resolve_internal,
         )
         # Forwarded headers are stripped above and rebuilt from the connection
         # observed by this trusted proxy, so clients cannot spoof transport state.
         _set_forwarded_headers(headers, request)
 
-        stream_body = request.method in ("POST", "PUT", "PATCH", "DELETE")
         req = client.build_request(
             method=request.method,
             url=target_url,
             headers=headers,
-            content=request.stream() if stream_body else None,
+            content=request.stream() if _request_has_body(request) else None,
         )
 
         resp = await client.send(req, stream=True)
@@ -406,18 +548,54 @@ async def _proxy_http_request(
                     if header.strip()
                 )
             response_header_exclusions = hop_by_hop | SERVER_GENERATED_RESPONSE_HEADERS
+            if (
+                internal
+                and resp.status_code >= 400
+                and resp.status_code != status.HTTP_501_NOT_IMPLEMENTED
+                and "application/json" not in (resp.headers.get("content-type") or "").lower()
+            ):
+                # Control-plane routes (/networkpolicy, /credential-vault) specify
+                # JSON ErrorResponse for non-2xx statuses (except 501 dropEstablished,
+                # which the OpenAPI contract declares as text/plain), while the Go
+                # egress sidecar emits text/plain via http.Error().
+                raw_message = await _read_bounded_error_message(resp)
+                status_code = resp.status_code
+                json_excluded = response_header_exclusions | {
+                    "content-type",
+                    "content-length",
+                    "content-encoding",
+                }
+                forwarded_headers = {
+                    key.decode("latin-1"): value.decode("latin-1")
+                    for key, value in resp.headers.raw
+                    if key.decode("latin-1").lower() not in json_excluded
+                }
+                await _close_backend_response(resp)
+                return JSONResponse(
+                    status_code=status_code,
+                    content={
+                        "code": _internal_proxy_error_code(status_code),
+                        "message": raw_message or f"Sidecar returned HTTP {status_code}.",
+                    },
+                    headers=forwarded_headers,
+                )
+
             response_headers = [
                 (
                     key.lower(),
                     _rewrite_proxy_location(
                         value.decode("latin-1"), request, sandbox_id, port
                     ).encode("latin-1")
-                    if key.lower() == b"location"
+                    if (not internal and key.lower() == b"location")
                     else value,
                 )
                 for key, value in resp.headers.raw
                 if key.decode("latin-1").lower() not in response_header_exclusions
             ]
+            if not internal:
+                response_headers.append(
+                    (b"deprecation", DEPRECATION_HEADER_VALUE.encode())
+                )
 
             return _ProxyStreamingResponse(
                 resp,
@@ -435,6 +613,17 @@ async def _proxy_http_request(
             detail={
                 "code": "BACKEND_CONNECTION_FAILED",
                 "message": f"Could not connect to the backend sandbox {endpoint.endpoint}: {e}",
+            },
+        ) from e
+    except httpx.PoolTimeout as e:
+        # Every connection of the shared client is busy (for example held by
+        # long-lived streamed responses): the server, not the sandbox, is out
+        # of capacity.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "PROXY_POOL_EXHAUSTED",
+                "message": f"No proxy connection to the backend sandbox {endpoint.endpoint} became free in time: {e}",
             },
         ) from e
     except (httpx.ReadTimeout, httpx.WriteTimeout) as e:
@@ -456,9 +645,22 @@ async def _proxy_http_request(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception(f"Unexpected proxy error for sandbox={sandbox_id} port={port}: {e}")
         raise HTTPException(
-            status_code=500, detail=f"An internal error occurred in the proxy: {e}"
+            status_code=500,
+            detail={
+                "code": SandboxErrorCodes.INTERNAL_ERROR,
+                "message": "An internal error occurred in the proxy.",
+            },
         ) from e
+
+
+def _truncate_ws_close_reason(reason: str) -> str:
+    """RFC 6455 §5.5 caps close frame payload at 125 bytes (2-byte code + 123 UTF-8 bytes)."""
+    encoded = reason.encode("utf-8")
+    if len(encoded) <= 123:
+        return reason
+    return encoded[:123].decode("utf-8", errors="ignore")
 
 
 async def _fail_client_websocket(websocket: WebSocket, code: int, reason: str = "") -> None:
@@ -473,7 +675,7 @@ async def _fail_client_websocket(websocket: WebSocket, code: int, reason: str = 
     except RuntimeError:
         pass
     try:
-        await websocket.close(code=code, reason=reason[:123])
+        await websocket.close(code=code, reason=_truncate_ws_close_reason(reason))
     except RuntimeError:
         pass
 
@@ -546,10 +748,13 @@ async def _relay_backend_messages(
             else:
                 await websocket.send_text(payload)
     except websockets.ConnectionClosed as exc:
+        rcvd = exc.rcvd
+        close_code = rcvd.code if rcvd is not None else CloseCode.ABNORMAL_CLOSURE
+        close_reason = (rcvd.reason or "") if rcvd is not None else ""
         try:
             await websocket.close(
-                code=_client_websocket_close_code(exc.code),
-                reason=exc.reason or "",
+                code=_client_websocket_close_code(close_code),
+                reason=_truncate_ws_close_reason(close_reason),
             )
         except RuntimeError:
             pass
@@ -566,9 +771,13 @@ async def _proxy_websocket_request(
     if not await _authenticate_websocket_tenant(websocket):
         return
 
+    _warn_proxy_deprecated()
+
     try:
+        _reject_proxy_if_execd_auth_enabled(port)
         resolve_internal = get_config().proxy.resolve_internal
-        endpoint = lifecycle.sandbox_service.get_endpoint(
+        endpoint = await asyncio.to_thread(
+            lifecycle.sandbox_service.get_endpoint,
             sandbox_id,
             port,
             resolve_internal=resolve_internal,
@@ -579,10 +788,14 @@ async def _proxy_websocket_request(
             f"Rejecting websocket proxy request for sandbox={sandbox_id} "
             f"port={port}: {exc.detail}"
         )
+        if isinstance(exc.detail, dict):
+            reason_msg = str(exc.detail.get("message") or exc.detail.get("code") or "")
+        else:
+            reason_msg = str(exc.detail) if exc.detail else ""
         await _fail_client_websocket(
             websocket,
             status.WS_1011_INTERNAL_ERROR,
-            str(exc.detail) if exc.detail else "",
+            reason_msg,
         )
         return
 
@@ -597,7 +810,7 @@ async def _proxy_websocket_request(
         return
 
     _schedule_proxy_renew(websocket, sandbox_id)
-    query_string = websocket.url.query or ""
+    query_string = websocket.scope.get("query_string", b"").decode()
     target_url = _build_proxy_target_url(
         endpoint,
         full_path,
@@ -644,7 +857,7 @@ async def _proxy_websocket_request(
             f"port={port}: {exc}"
         )
         await _fail_client_websocket(websocket, status.WS_1008_POLICY_VIOLATION, "")
-    except OSError as exc:
+    except (OSError, asyncio.TimeoutError) as exc:
         logger.warning(
             f"Could not connect websocket proxy for sandbox={sandbox_id} "
             f"port={port}: {exc}"
@@ -673,7 +886,9 @@ async def proxy_sandbox_endpoint_request(
     full_path: str,
 ):
     """Proxy HTTP requests to sandbox-backed services."""
-    return await _proxy_http_request(request, sandbox_id, port, full_path)
+    return await _proxy_http_request(
+        request, sandbox_id, port, _raw_path_suffix(request.scope, full_path)
+    )
 
 
 _PROXY_HTTP_METHODS = ("GET", "POST", "PUT", "DELETE", "PATCH")
@@ -695,8 +910,8 @@ _PROXY_OPENAPI_EXTRA = {
 
 # Keep the multi-method route first for runtime dispatch so 405 responses retain
 # the complete Allow header. The method-specific routes provide unique OpenAPI IDs.
-# Merge response metadata via openapi_extra after FastAPI adds validation errors;
-# responses={"default": ...} would suppress its automatic 422 response.
+# Response metadata is merged via openapi_extra. main.py drops FastAPI's
+# automatic 422 from these operations: "default" already covers server errors.
 router.add_api_route(
     "/sandboxes/{sandbox_id}/proxy/{port}",
     proxy_sandbox_endpoint_root,
@@ -711,6 +926,7 @@ for _method in _PROXY_HTTP_METHODS:
         methods=[_method],
         response_class=StreamingResponse,
         openapi_extra=_PROXY_OPENAPI_EXTRA,
+        deprecated=True,
     )
 
 router.add_api_route(
@@ -727,6 +943,7 @@ for _method in _PROXY_HTTP_METHODS:
         methods=[_method],
         response_class=StreamingResponse,
         openapi_extra=_PROXY_OPENAPI_EXTRA,
+        deprecated=True,
     )
 
 
@@ -748,4 +965,6 @@ async def proxy_sandbox_endpoint_request_websocket(
     full_path: str,
 ):
     """Proxy WebSocket connections to sandbox-backed services."""
-    await _proxy_websocket_request(websocket, sandbox_id, port, full_path)
+    await _proxy_websocket_request(
+        websocket, sandbox_id, port, _raw_path_suffix(websocket.scope, full_path)
+    )

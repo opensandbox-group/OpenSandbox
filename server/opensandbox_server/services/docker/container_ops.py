@@ -12,20 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""
-Container operations mixin for Docker sandboxes.
-
-Provides image management, platform resolution, and container creation utilities.
-Mixed into DockerSandboxService.
-"""
-
 from __future__ import annotations
 
+import json
 import logging
+from contextlib import AbstractContextManager
 from datetime import datetime
-from typing import Any, Dict, Optional
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from docker.errors import DockerException, ImageNotFound
+from docker.errors import APIError, DockerException, ImageNotFound
 from docker.types import DeviceRequest
 from fastapi import HTTPException, status
 
@@ -39,8 +35,13 @@ from opensandbox_server.api.schema import (
     PlatformSpec,
 )
 from opensandbox_server.services.constants import (
+    EXECD_INIT_AUTH_ENV,
+    OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT,
+    OPENSANDBOX_LIFECYCLE,
+    RESERVED_LABEL_PREFIX,
     SANDBOX_EXPIRES_AT_LABEL,
     SANDBOX_ID_LABEL,
+    SANDBOX_METADATA_KEYS_LABEL,
     SANDBOX_MANUAL_CLEANUP_LABEL,
     SANDBOX_PLATFORM_ARCH_LABEL,
     SANDBOX_PLATFORM_OS_LABEL,
@@ -48,6 +49,8 @@ from opensandbox_server.services.constants import (
     SandboxErrorCodes,
 )
 from opensandbox_server.services.helpers import (
+    apply_execd_isolation_config,
+    apply_lifecycle_hooks,
     parse_gpu_request,
     parse_memory_limit,
     parse_nano_cpus,
@@ -72,9 +75,38 @@ from opensandbox_server.services.docker.windows_profile import (
 
 logger = logging.getLogger(__name__)
 
+# Errors the daemon raises only while resolving a volume subpath.
+_SUBPATH_REJECTED_MARKERS = (
+    "escapes the base directory",
+    "cannot access path",
+    "error while resolving symlinks in combined path",
+)
+
+
+def _is_lifecycle_env(key: str) -> bool:
+    # Docker treats the first '=' as the separator even when it is part of a key.
+    return key.partition("=")[0].upper() == OPENSANDBOX_LIFECYCLE
+
 
 class DockerContainerOpsMixin:
-    """Mixin providing image management, platform resolution, and container creation."""
+    if TYPE_CHECKING:
+        from opensandbox_server.config import AppConfig
+
+        app_config: AppConfig
+        docker_client: Any
+        docker_runtime: Optional[str]
+        execd_image: str
+        _windows_profile_cache: dict[str, bytes]
+        _execd_archive_lock: Lock
+
+        def _docker_operation(
+            self, action: str, sandbox_id: Optional[str] = None
+        ) -> AbstractContextManager[object]: ...
+        def _ensure_directory(
+            self, container: Any, path: str, sandbox_id: Optional[str] = None
+        ) -> None: ...
+        def _prepare_sandbox_runtime(self, *args: Any, **kwargs: Any) -> None: ...
+
 
     def _normalize_platform_key(self, platform: Optional[PlatformSpec]) -> str:
         if platform is None:
@@ -150,7 +182,10 @@ class DockerContainerOpsMixin:
         # API contract: platform is only echoed from explicit constraints.
         # Runtime image metadata is used only for internal runtime preparation.
         if include_runtime_metadata:
-            image_attrs = getattr(container.image, "attrs", {}) or {}
+            try:
+                image_attrs = getattr(container.image, "attrs", {}) or {}
+            except DockerException:
+                image_attrs = {}
             if isinstance(image_attrs, dict):
                 os_value = image_attrs.get("Os") or image_attrs.get("os")
                 arch_value = image_attrs.get("Architecture") or image_attrs.get("architecture")
@@ -163,21 +198,6 @@ class DockerContainerOpsMixin:
                 if normalized_os and normalized_arch:
                     return PlatformSpec(os=normalized_os, arch=normalized_arch)
         return self._platform_from_labels(labels)
-
-
-    def _update_container_labels(self, container, labels: Dict[str, str]) -> None:
-        """
-        Update container labels, falling back to raw API if docker-py lacks support.
-        """
-        try:
-            container.update(labels=labels)
-        except TypeError:
-            # Older docker-py versions do not accept labels; call low-level API directly.
-            url = self.docker_client.api._url(f"/containers/{container.id}/update")  # noqa: SLF001
-            data = {"Labels": labels}
-            self.docker_client.api._post_json(url, data=data)  # noqa: SLF001
-        container.reload()
-
 
     def _pull_image(
         self,
@@ -288,6 +308,7 @@ class DockerContainerOpsMixin:
     ) -> tuple[dict[str, str], list[str]]:
         metadata = request.metadata or {}
         labels = {key: str(value) for key, value in metadata.items()}
+        labels[SANDBOX_METADATA_KEYS_LABEL] = json.dumps(sorted(metadata))
         labels[SANDBOX_ID_LABEL] = sandbox_id
         if expires_at is None:
             labels[SANDBOX_MANUAL_CLEANUP_LABEL] = "true"
@@ -299,23 +320,133 @@ class DockerContainerOpsMixin:
         if request.snapshot_id:
             labels[SANDBOX_SNAPSHOT_ID_LABEL] = request.snapshot_id
 
-        apply_access_renew_extend_seconds_to_mapping(labels, request.extensions)
+        apply_access_renew_extend_seconds_to_mapping(
+            labels, request.extensions, lifecycle=request.lifecycle
+        )
         apply_extensions_to_mapping(labels, request.extensions)
 
-        env_dict = {**(self.app_config.docker.sandbox_env or {}), **(request.env or {})}
+        if request.env and any(
+            isinstance(k, str) and k.split("=", 1)[0].strip().upper() == EXECD_INIT_AUTH_ENV
+            for k in request.env
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Environment variable '{EXECD_INIT_AUTH_ENV}' cannot be set in "
+                        "create request; execd init authentication is controlled by the platform."
+                    ),
+                },
+            )
+        if request.env and any(_is_lifecycle_env(key) for key in request.env):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "code": SandboxErrorCodes.INVALID_PARAMETER,
+                    "message": (
+                        f"Environment variable '{OPENSANDBOX_LIFECYCLE}' is reserved. "
+                        "Use the lifecycle request field instead."
+                    ),
+                },
+            )
+        config = self.app_config
+        env_dict: dict[str, Optional[str]] = {
+            key: value
+            for key, value in (config.docker.sandbox_env or {}).items()
+            if not _is_lifecycle_env(key)
+        }
+        env_dict.update(request.env or {})
+        apply_execd_isolation_config(env_dict, config.runtime.execd_isolation_config)
+        apply_lifecycle_hooks(env_dict, request.lifecycle)
+        env_dict.pop("OPENSANDBOX_ID", None)
+        if config.runtime.execd_run_as_init:
+            env_dict.pop("EXECD_INIT", None)
+        for key, value in env_dict.items():
+            if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "message": (
+                            f"Invalid environment variable name {key!r}: "
+                            "must be a non-empty string without '=' or NUL characters."
+                        ),
+                    },
+                )
+            if isinstance(value, str) and "\x00" in value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "message": (
+                            f"Invalid environment variable '{key}': "
+                            "value must not contain NUL characters."
+                        ),
+                    },
+                )
         environment = []
         for key, value in env_dict.items():
             if value is None:
                 continue
             environment.append(f"{key}={value}")
-        if self.app_config and self.app_config.runtime.execd_run_as_init:
+        if config.runtime.execd_run_as_init:
             environment.append("EXECD_INIT=1")
         environment.append(f"OPENSANDBOX_ID={sandbox_id}")
         return labels, environment
 
+    def _inspect_image_config(self, image_uri: str, sandbox_id: str) -> dict[str, Any]:
+        with self._docker_operation(f"inspect image {image_uri} labels", sandbox_id):
+            image = self.docker_client.images.get(image_uri)
+        return ((image.attrs or {}).get("Config") or {})
+
+    def _mask_inherited_system_labels(
+        self,
+        image_uri: str,
+        labels: dict[str, str],
+        sandbox_id: str,
+        *,
+        _image_config: Optional[dict[str, Any]] = None,
+    ) -> dict[str, str]:
+        """Blank reserved labels the image would pass on to the container.
+
+        Docker merges image labels into container labels, and a snapshot image
+        keeps every label of the sandbox it was committed from (expiration,
+        host ports, managed volumes, egress token, ...). Labels can be
+        overridden but not removed, so set the ones this sandbox does not
+        define itself to an empty value.
+        """
+        image_config = (
+            _image_config
+            if _image_config is not None
+            else self._inspect_image_config(image_uri, sandbox_id)
+        )
+        image_labels = image_config.get("Labels") or {}
+        masked = dict(labels)
+        for key in image_labels:
+            if key.startswith(RESERVED_LABEL_PREFIX) and key not in masked:
+                masked[key] = ""
+        return masked
+
+    @staticmethod
+    def _mask_inherited_system_env(
+        image_config: dict[str, Any],
+        environment: list[str],
+    ) -> list[str]:
+        """Override platform MITM env baked into snapshot images when unused."""
+        image_env = image_config.get("Env") or []
+        mitm_prefix = f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}="
+        if any(
+            isinstance(entry, str) and entry.startswith(mitm_prefix)
+            for entry in image_env
+        ) and not any(entry.startswith(mitm_prefix) for entry in environment):
+            return [*environment, f"{OPENSANDBOX_EGRESS_MITMPROXY_TRANSPARENT}=false"]
+        return environment
+
     def _resolve_image_auth(
         self, request: CreateSandboxRequest, sandbox_id: str
     ) -> tuple[str, Optional[dict]]:
+        assert request.image is not None
         image_uri = request.image.uri
         auth_config = None
         if request.image.auth:
@@ -328,13 +459,21 @@ class DockerContainerOpsMixin:
 
     def _resolve_resource_limits(
         self, request: CreateSandboxRequest
-    ) -> tuple[Optional[int], Optional[int], Optional[int]]:
+    ) -> tuple[Optional[int], Optional[int], Optional[int], Optional[int]]:
         resource_limits = (request.resource_limits.root if request.resource_limits else None) or {}
+        # `disk` is the canonical writable-layer quota key; `storage` and
+        # `ephemeral-storage` are accepted as aliases with the same precedence the
+        # Windows profile resolves them, so callers can move between runtimes
+        # without changing keys.
+        for alias in ("storage", "ephemeral-storage"):
+            if "disk" not in resource_limits and alias in resource_limits:
+                resource_limits = {**resource_limits, "disk": resource_limits[alias]}
         resolved: dict[str, Optional[int]] = {}
         for key, parser in (
             ("memory", parse_memory_limit),
             ("cpu", parse_nano_cpus),
             ("gpu", parse_gpu_request),
+            ("disk", parse_memory_limit),
         ):
             if key not in resource_limits:
                 resolved[key] = None
@@ -357,7 +496,22 @@ class DockerContainerOpsMixin:
                     },
                 )
             resolved[key] = parsed
-        return resolved["memory"], resolved["cpu"], resolved["gpu"]
+        return resolved["memory"], resolved["cpu"], resolved["gpu"], resolved["disk"]
+
+    def _profile_security_opts(self) -> list[str]:
+        """Return the ``security_opt`` entries for the configured AppArmor/seccomp profiles.
+
+        Shared by every container the server creates (sandbox containers and the execd
+        cache container) so that ``[docker] apparmor_profile`` / ``seccomp_profile`` apply
+        uniformly.
+        """
+        docker_cfg = self.app_config.docker
+        opts: list[str] = []
+        if docker_cfg.apparmor_profile:
+            opts.append(f"apparmor={docker_cfg.apparmor_profile}")
+        if docker_cfg.seccomp_profile:
+            opts.append(f"seccomp={docker_cfg.seccomp_profile}")
+        return opts
 
     def _base_host_config_kwargs(
         self,
@@ -365,16 +519,14 @@ class DockerContainerOpsMixin:
         nano_cpus: Optional[int],
         network_mode: str,
         gpu_count: Optional[int] = None,
+        disk_quota: Optional[int] = None,
     ) -> Dict[str, Any]:
         host_config_kwargs: Dict[str, Any] = {"network_mode": network_mode}
         security_opts: list[str] = []
         docker_cfg = self.app_config.docker
         if docker_cfg.no_new_privileges:
             security_opts.append("no-new-privileges=true")
-        if docker_cfg.apparmor_profile:
-            security_opts.append(f"apparmor={docker_cfg.apparmor_profile}")
-        if docker_cfg.seccomp_profile:
-            security_opts.append(f"seccomp={docker_cfg.seccomp_profile}")
+        security_opts.extend(self._profile_security_opts())
         if security_opts:
             host_config_kwargs["security_opt"] = security_opts
         if docker_cfg.drop_capabilities:
@@ -392,6 +544,15 @@ class DockerContainerOpsMixin:
             host_config_kwargs["device_requests"] = [
                 DeviceRequest(count=gpu_count, capabilities=[["gpu"]])
             ]
+        if disk_quota is not None:
+            # Bounds the container's writable layer (upper dir) via HostConfig
+            # StorageOpt; bind mounts, named volumes, and read-only image layers
+            # are not covered. The quota is sent in bytes so the value is
+            # storage-driver independent. If the node's storage driver cannot
+            # enforce it (for example overlay2 without pquota), the Engine fails
+            # the create call and _create_and_start_container maps that to a 400
+            # instead of silently ignoring the request.
+            host_config_kwargs["storage_opt"] = {"size": str(disk_quota)}
         if self.docker_runtime:
             logger.info(
                 f"Using Docker runtime '{self.docker_runtime}' for container creation"
@@ -425,6 +586,11 @@ class DockerContainerOpsMixin:
         container = None
         container_id: Optional[str] = None
         try:
+            image_config = self._inspect_image_config(image_uri, sandbox_id)
+            labels = self._mask_inherited_system_labels(
+                image_uri, labels, sandbox_id, _image_config=image_config
+            )
+            environment = self._mask_inherited_system_env(image_config, environment)
             with self._docker_operation("create sandbox container", sandbox_id):
                 container_kwargs = {
                     "image": image_uri,
@@ -461,6 +627,12 @@ class DockerContainerOpsMixin:
                 include_runtime_metadata=True,
             )
             if requested_windows_platform:
+                ensure_execd_image = lambda: self._ensure_image_available(  # noqa: E731
+                    self.execd_image,
+                    auth_config=None,
+                    sandbox_id=f"execd-win-cache:{sandbox_id}",
+                    platform=None,
+                )
                 install_bat_bytes = fetch_execd_install_bat(
                     docker_client=self.docker_client,
                     execd_image=self.execd_image,
@@ -468,6 +640,7 @@ class DockerContainerOpsMixin:
                     cache_lock=self._execd_archive_lock,
                     docker_operation=self._docker_operation,
                     logger=logger,
+                    ensure_image=ensure_execd_image,
                 )
                 execd_windows_bin_bytes = fetch_execd_windows_binary(
                     docker_client=self.docker_client,
@@ -476,6 +649,7 @@ class DockerContainerOpsMixin:
                     cache_lock=self._execd_archive_lock,
                     docker_operation=self._docker_operation,
                     logger=logger,
+                    ensure_image=ensure_execd_image,
                 )
                 install_windows_oem_scripts(
                     container=container,
@@ -512,6 +686,24 @@ class DockerContainerOpsMixin:
                         f"Failed to cleanup container for sandbox {sandbox_id}: {cleanup_exc}"
                     )
 
+            # _prepare_sandbox_runtime wraps the Docker error in an HTTPException.
+            mount_exc = exc.__cause__ if isinstance(exc, HTTPException) else exc
+            if (
+                host_config_kwargs.get("mounts")
+                and isinstance(mount_exc, APIError)
+                and any(marker in str(mount_exc) for marker in _SUBPATH_REJECTED_MARKERS)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_SUB_PATH,
+                        "message": (
+                            "Docker could not mount a volume subPath: it does not "
+                            "exist in the volume or resolves outside it."
+                        ),
+                    },
+                ) from exc
+
             if isinstance(exc, HTTPException):
                 raise exc
             if isinstance(exc, TypeError) and docker_platform is not None:
@@ -522,6 +714,24 @@ class DockerContainerOpsMixin:
                         "message": (
                             "The configured Docker client/daemon does not support "
                             f"platform-aware container create for '{docker_platform}'."
+                        ),
+                    },
+                ) from exc
+
+            if isinstance(exc, APIError) and "storage-opt" in str(exc):
+                # The Engine rejects HostConfig.StorageOpt when the node's storage
+                # driver cannot enforce a writable-layer quota (for example
+                # overlay2 over ext4, or XFS without pquota). Fail fast with a
+                # clear 400 instead of silently dropping resourceLimits.disk.
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "code": SandboxErrorCodes.INVALID_PARAMETER,
+                        "message": (
+                            "The Docker daemon rejected resourceLimits.disk: "
+                            f"{str(exc)}. The node's Docker storage driver must "
+                            "support writable-layer quotas (for example overlay2 "
+                            "on XFS with pquota, devicemapper, or zfs)."
                         ),
                     },
                 ) from exc

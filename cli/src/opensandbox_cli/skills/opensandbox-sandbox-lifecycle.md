@@ -34,6 +34,8 @@ Check the resolved values for:
 
 `osb config show` redacts the API key. Use it to confirm which server and protocol the CLI will target, not to recover credentials.
 
+`config set connection.api_key` also redacts the value in its success message while storing the supplied key in the config file.
+
 Do not focus only on environment variables. `osb config show` already reflects the effective configuration after applying CLI flags, environment variables, config file values, and defaults.
 
 Hard stop:
@@ -113,15 +115,16 @@ osb sandbox create --image python:3.12 --extension storage.id=abc123 -o json
 osb sandbox create --image python:3.12 --ready-timeout 90s -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json -o json
 osb sandbox create --image python:3.12 --network-policy-file network-policy.json --credential-proxy -o json
+osb sandbox create --image python:3.12 --secure-access -o json
 osb sandbox create --image python:3.12 --volumes-file volumes.json -o json
 osb sandbox create -f sandbox-request.json -o json
 ```
 
 Use these options deliberately:
 
-- `--image`: required unless the CLI already has `defaults.image` configured
+- `--image` selects a container image. To use a configured `defaults.image`, run `osb sandbox create -o json` with no source flags. Blank `--template` and `--snapshot-id` values are rejected.
 - `--image-auth-username` and `--image-auth-password`: use together when the image is in a private registry
-- `--timeout`: recommended for most temporary workloads so sandboxes do not linger indefinitely
+- Set `--timeout` or `defaults.timeout` to at least 60 seconds (e.g. `1m`) for automatic expiration
 - `--timeout none`: disable automatic expiration and switch the sandbox to manual cleanup mode
 - omit `--timeout`: use `defaults.timeout` when configured; otherwise the request falls back to the SDK/server default TTL
 - `--entrypoint`: repeat the flag once per argv item; do not use JSON or shell-wrapped command strings
@@ -129,8 +132,10 @@ Use these options deliberately:
 - `--ready-timeout`: increase this when the image or workload needs more startup time
 - `--skip-health-check`: use only when the user explicitly wants object creation without waiting for readiness; do not use it to mask startup problems
 - `--credential-proxy`: enable Credential Vault transparent proxy support; requires `--network-policy-file`
+- `--secure-access`: enable secured access for sandbox endpoints in gateway mode (supported for on-demand Kubernetes and Fast Sandbox, including `--template`; not supported for Docker or `extensions.poolRef`)
 - `--template <tpl-id>`: create from a `Succeeded` template; mutually exclusive with `--image` and `--snapshot-id`; requires an explicit `--timeout`
 - `--snapshot-id <snap-id>`: restore a sandbox from a snapshot; mutually exclusive with `--image` and `--template`
+- `--inherit-snapshot-resources`: with `--snapshot-id`, omit the SDK's default limits when the backend supports inheriting the snapshot's resources.
 - `-f <request-file>`: read the full request from a JSON file in the public `CreateSandboxRequest` wire format (camelCase: `image`/`templateId`/`snapshotId`, `timeout` in seconds or `null`, `resourceLimits`, `networkPolicy`, `volumes`, `lifecycle`, ...); mutually exclusive with request-building flags (`--skip-health-check`, `--ready-timeout`, `-o` still apply). Prefer this when the user already has a request document or needs fields without dedicated flags.
 
 If the user does not specify an image, recommend one that matches the runtime they need instead of guessing silently.
@@ -140,7 +145,8 @@ If the user does not specify an image, recommend one that matches the runtime th
 Templates are golden-image builds. The build is asynchronous: `template create` returns a template in `Pending`; poll `template get` until the phase is `Succeeded` (or `Failed`).
 
 ```bash
-osb template create --image python:3.12 --publish s3://bucket/publish -o json
+osb template create --image python:3.12 --publish s3://bucket/publish --format native -o json
+osb template create --image python:3.12 --publish oci://registry.example.com/sandbox/templates --format overlaybd -o json
 osb template create -f template-request.json -o json
 osb template get <template-id> -o json
 osb template list -o json
@@ -149,23 +155,29 @@ osb template delete <template-id> -o json
 
 Useful `template create` options: `--resource cpu=1 memory=512Mi disk=2Gi`, `--entrypoint` (repeat per argv item), `--env KEY=VALUE`, `--metadata KEY=VALUE`, `--format native|overlaybd`, `--readiness-probe tcp://127.0.0.1:44772`, `--warmup-seconds 60`. `-f <request-file>` reads the full request as public `CreateTemplateRequest` JSON (camelCase: `image`, `publish`, `resourceLimits`, `entrypoint`, `env`, `metadata`, `format`, `readiness.probe`, `readiness.warmupSeconds`), mutually exclusive with those flags.
 
+OCI publication requires a repository-only target without a tag or digest, `overlaybd` format, and a server-configured `.dockerconfigjson` Secret (`kubernetes.template_oci_publish_secret`). Sandbox creation also requires an OCI-enabled Fast Sandbox pool and the OverlayBD node daemon. S3 publication uses `native`. Wait for `Succeeded` before creating a sandbox; the server uses the immutable OCI manifest reference for OCI templates.
+
 Create a sandbox from a succeeded template:
 
 ```bash
 osb sandbox create --template <template-id> --timeout 30m -o json
 ```
 
-Template mode fixes the workload shape on the server: `--image`, `--env`, `--resource`, `--entrypoint`, `--volumes-file`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--metadata`, `--extension`, and `--network-policy-file` may accompany it.
+Template mode fixes the workload shape on the server: `--image`, `--resource`, `--entrypoint`, and `--credential-proxy` cannot be combined with `--template`. Only `--timeout` (required), `--env`, `--metadata`, `--extension`, `--network-policy-file`, `--secure-access`, and `--volumes-file` (experimental `Volume.pvc` on volume-enabled Firecracker pools) may accompany it. `--env KEY=VALUE` sets runtime environment overrides for new commands and sessions; it does not restart the template entrypoint.
 
-Snapshots capture a running sandbox's memory and disk state and can back new sandboxes:
+Snapshots capture a sandbox so new sandboxes can be restored from it. What is captured depends on the runtime and `--mode`:
 
 ```bash
 osb snapshot create <sandbox-id> --name golden -o json
+osb snapshot create <sandbox-id> --mode rootfsOnly -o json
 osb snapshot get <snapshot-id> -o json
 osb snapshot list --sandbox-id <sandbox-id> -o json
 osb snapshot delete <snapshot-id> -o json
 osb sandbox create --snapshot-id <snapshot-id> --timeout 30m -o json
 ```
+
+- `full` (default): the runtime's most complete capture. On fast-sandbox that includes memory and running processes; Docker and Kubernetes capture the filesystem only and do not restore processes.
+- `rootfsOnly` (fast-sandbox only; other runtimes reject it): the writable filesystem only. Restore cold-boots, re-runs the entrypoint, and loses memory and running processes.
 
 Template-based creation requires a Kubernetes-backed fast-sandbox runtime; snapshot flows depend on the runtime supporting checkpoint/restore.
 
@@ -275,6 +287,7 @@ Rules:
 - `create --timeout none` means no automatic expiration; cleanup becomes an explicit `kill` responsibility
 - `create` without `--timeout` does not mean manual cleanup; it uses `defaults.timeout` first and otherwise leaves TTL selection to the SDK/server default
 - `pause` is asynchronous; `Pause request accepted` does not mean the sandbox is already paused
+- Only pass `--timeout 1h` on resume for a Fast Sandbox lifetime. `--resume-timeout` controls the readiness wait.
 - `pause` and `resume` may depend on the underlying runtime; if the runtime does not support them, avoid promising they will work
 - only templates in the `Succeeded` phase can back `sandbox create --template`; poll `template get` while the build is `Pending`/`Building`
 - `sandbox create --template` requires an explicit finite `--timeout`; `--timeout none` is rejected in template mode
@@ -320,7 +333,7 @@ osb sandbox health <sandbox-id> -o json
 Build a template, wait for it, and create from it:
 
 ```bash
-osb template create --image python:3.12 --publish s3://bucket/publish -o json
+osb template create --image python:3.12 --publish s3://bucket/publish --format native -o json
 osb template get <template-id> -o json
 osb sandbox create --template <template-id> --timeout 30m -o json
 osb sandbox health <sandbox-id> -o json

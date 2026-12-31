@@ -53,6 +53,9 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 )
 
+// DefaultTerminationLogPath is the default container termination message path.
+const DefaultTerminationLogPath = logger.DefaultTerminationLogPath
+
 // Hook describes an auxiliary process invoked around the worker lifecycle.
 // Argv[0] is the executable; remaining entries are arguments. Hooks are
 // invoked directly (no shell); wrap in a shell script if expansion is needed.
@@ -81,9 +84,7 @@ type Spec struct {
 	PreStartTimeout time.Duration // default 30s
 	PostExitTimeout time.Duration // default 30s
 
-	// Backoff controls inter-restart sleep. Sleep grows exponentially from
-	// BackoffMin to BackoffMax with ±*BackoffJitter*prev jitter. After the
-	// worker has been alive at least StableAfter, the backoff resets.
+	// Jitter scales the doubled, clamped backoff base; a StableAfter run resets backoff.
 	BackoffMin time.Duration // default 1s
 	BackoffMax time.Duration // default 30s
 	// BackoffJitter is a *float64 so callers can distinguish "unset"
@@ -92,14 +93,23 @@ type Spec struct {
 	BackoffJitter *float64
 	StableAfter   time.Duration // default 60s
 
-	// Crashloop circuit breaker. If more than BurstMax launches occur
-	// within BurstWindow, the supervisor either returns (OnBurstExit=true,
-	// default) so the surrounding runtime can react, or continues looping.
+	// At BurstMax launches within BurstWindow, OnBurstExit chooses exit (default) or continued supervision.
 	BurstWindow time.Duration // default 5m
 	BurstMax    int           // default 10
 	// OnBurstExit selects burst behavior. Default true.
 	// A *bool lets callers override the non-zero default; nil means default.
 	OnBurstExit *bool
+
+	// NoRetryExitCodes lists worker exit codes that stop supervision immediately
+	// without backoff retries (for example sysexits EX_CONFIG = 78). Ignored when
+	// the worker was killed by a signal or stopped during supervisor shutdown.
+	NoRetryExitCodes []int
+
+	// FailureMarker is an optional file path written atomically when Run terminates
+	// with ErrBurstExceeded or NoRetryExitError. Any stale marker at this path is
+	// removed when Run begins; an existing non-empty file written by the worker on
+	// its terminal exit is preserved.
+	FailureMarker string
 
 	// GracePeriod is how long SIGTERM is given to the worker on shutdown
 	// before SIGKILL. Default 10s.
@@ -107,6 +117,12 @@ type Spec struct {
 
 	// EventLog receives one JSON object per line. nil => os.Stderr.
 	EventLog io.Writer
+
+	// TerminationLog is the path to a Kubernetes-style termination message
+	// file (e.g. /dev/termination-log). When non-empty, Run clears stale
+	// content before launching each worker and preserves or populates a
+	// concise failure summary on ErrBurstExceeded. Empty disables handling.
+	TerminationLog string
 
 	// WorkerStdout / WorkerStderr forward the worker's standard streams.
 	// nil defaults to the supervisor's own streams.

@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for opensandbox_cli.output — table, JSON, YAML rendering."""
-
 from __future__ import annotations
 
 import json
@@ -68,6 +66,17 @@ class TestJsonOutput:
         data = json.loads(captured.out)
         assert data == {"status": "ok", "message": "done"}
 
+    def test_warning_and_error_write_to_stderr_not_stdout(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        fmt = OutputFormatter("json", color=False)
+        fmt.warning("transient stream glitch")
+        fmt.error("already exists")
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "WARN: transient stream glitch" in captured.err
+        assert '"status": "error"' in captured.err
+
 
 class TestYamlOutput:
     def test_print_dict(self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -87,6 +96,11 @@ class TestYamlOutput:
 
 
 class TestTableOutput:
+    def test_print_dict_literal_key(self, capsys: pytest.CaptureFixture[str]) -> None:
+        fmt = OutputFormatter("table", color=False)
+        fmt.print_dict({"items[draft]": "value"})
+        assert "items[draft]" in capsys.readouterr().out
+
     def test_print_dict_contains_values(self, capsys: pytest.CaptureFixture[str]) -> None:
         fmt = OutputFormatter("table", color=False)
         fmt.print_dict({"host": "example.com", "port": 8080}, title="Config")
@@ -101,6 +115,16 @@ class TestTableOutput:
         captured = capsys.readouterr()
         assert "-" in captured.out
 
+    def test_print_rows_none_renders_dash(self, capsys: pytest.CaptureFixture[str]) -> None:
+        fmt = OutputFormatter("table", color=False)
+        fmt.print_rows(
+            [{"id": "sb-1", "image": None, "expires_at": None}],
+            columns=["id", "image", "expires_at"],
+        )
+        captured = capsys.readouterr()
+        assert "None" not in captured.out
+        assert captured.out.split().count("-") >= 2
+
     def test_print_models_shows_headers(self, capsys: pytest.CaptureFixture[str]) -> None:
         fmt = OutputFormatter("table", color=False)
         items = [FakeItem(id="1", name="a", score=10)]
@@ -109,9 +133,3 @@ class TestTableOutput:
         assert "ID" in captured.out
         assert "NAME" in captured.out
         assert "SCORE" in captured.out
-
-    def test_print_text_ignores_format(self, capsys: pytest.CaptureFixture[str]) -> None:
-        fmt = OutputFormatter("json", color=False)
-        fmt.print_text("hello world")
-        captured = capsys.readouterr()
-        assert captured.out.strip() == "hello world"

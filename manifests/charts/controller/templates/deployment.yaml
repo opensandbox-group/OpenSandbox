@@ -52,8 +52,19 @@ spec:
         - /workspace/server
         args:
         {{- $healthPort := .Values.controller.livenessProbe.httpGet.port }}
-        {{- if .Values.controller.leaderElection.enabled }}
+        {{- with .Values.controller.leaderElection }}
+        {{- if .enabled }}
         - --leader-elect
+        {{- with .leaseDuration }}
+        - --leader-elect-lease-duration={{ . }}
+        {{- end }}
+        {{- with .renewDeadline }}
+        - --leader-elect-renew-deadline={{ . }}
+        {{- end }}
+        {{- with .retryPeriod }}
+        - --leader-elect-retry-period={{ . }}
+        {{- end }}
+        {{- end }}
         {{- end }}
         - --health-probe-bind-address=:{{ $healthPort }}
         - --zap-log-level={{ .Values.controller.logLevel }}
@@ -66,6 +77,15 @@ spec:
         {{- end }}
         {{- if and .Values.controller.kubeClient (gt (int .Values.controller.kubeClient.burst) 0) }}
         - --kube-client-burst={{ .Values.controller.kubeClient.burst }}
+        {{- end }}
+        {{- if .Values.controller.namespaces }}
+        - --namespaces={{ join "," .Values.controller.namespaces }}
+        {{- end }}
+        {{- with .Values.controller.podLabelSelector }}
+        - {{ printf "--pod-label-selector=%s" . | quote }}
+        {{- end }}
+        {{- with .Values.controller.jobLabelSelector }}
+        - {{ printf "--job-label-selector=%s" . | quote }}
         {{- end }}
         {{- if .Values.controller.snapshot.imageCommitterImage }}
         - --image-committer-image={{ .Values.controller.snapshot.imageCommitterImage }}
@@ -85,6 +105,25 @@ spec:
         {{- if .Values.controller.snapshot.imageURITemplate }}
         - {{ printf "--snapshot-image-uri-template=%s" .Values.controller.snapshot.imageURITemplate | quote }}
         {{- end }}
+        {{- if not (kindIs "invalid" .Values.controller.snapshot.excludeContainers) }}
+        {{- if not (kindIs "slice" .Values.controller.snapshot.excludeContainers) }}
+        {{- fail "controller.snapshot.excludeContainers must be a list of container names (e.g. [\"egress\"])" }}
+        {{- end }}
+        {{- $excludeContainers := list }}
+        {{- range .Values.controller.snapshot.excludeContainers }}
+        {{- if not (kindIs "string" .) }}
+        {{- fail (printf "controller.snapshot.excludeContainers entries must be strings, got %s" (kindOf .)) }}
+        {{- end }}
+        {{- $trimmed := trim . }}
+        {{- if or (gt (len $trimmed) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $trimmed)) }}
+        {{- fail (printf "controller.snapshot.excludeContainers entries must be valid RFC 1123 DNS labels (1-63 lowercase alphanumeric or '-'), got %q" .) }}
+        {{- end }}
+        {{- $excludeContainers = append $excludeContainers $trimmed }}
+        {{- end }}
+        {{- if $excludeContainers }}
+        - {{ printf "--snapshot-exclude-containers=%s" (join "," $excludeContainers) | quote }}
+        {{- end }}
+        {{- end }}
         {{- if .Values.controller.snapshot.registryInsecure }}
         - --snapshot-registry-insecure={{ .Values.controller.snapshot.registryInsecure }}
         {{- end }}
@@ -96,6 +135,9 @@ spec:
         {{- end }}
         {{- if .Values.controller.snapshot.resumePullSecret }}
         - --resume-pull-secret={{ .Values.controller.snapshot.resumePullSecret }}
+        {{- end }}
+        {{- with .Values.controller.extraArgs }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
         ports:
         - name: health
@@ -179,4 +221,6 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      terminationGracePeriodSeconds: 10
+      {{- if ne .Values.controller.terminationGracePeriodSeconds nil }}
+      terminationGracePeriodSeconds: {{ .Values.controller.terminationGracePeriodSeconds }}
+      {{- end }}

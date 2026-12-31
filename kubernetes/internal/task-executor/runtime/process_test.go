@@ -17,14 +17,17 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/alibaba/OpenSandbox/sandbox-k8s/internal/task-executor/config"
@@ -132,6 +135,82 @@ func TestProcessExecutor_Lifecycle(t *testing.T) {
 	if status.State != types.TaskStateFailed {
 		t.Errorf("Task should be failed (terminated), got: %s", status.State)
 	}
+}
+
+func TestProcessExecutor_StopWaitsForGracefulShutdown(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+	t.Parallel()
+
+	executor, dataDir := setupTestExecutor(t)
+	ctx := context.Background()
+	readyPath := filepath.Join(dataDir, "ready")
+	donePath := filepath.Join(dataDir, "done")
+	task := startSignalTask(t, executor, "graceful", fmt.Sprintf(
+		`trap 'sleep 1; touch %s; exit 0' TERM; touch %s; while :; do sleep 0.1; done`, donePath, readyPath))
+	waitForFile(t, readyPath)
+
+	require.NoError(t, executor.Stop(ctx, task))
+
+	assert.FileExists(t, donePath, "Stop returned before the process had shut down")
+	status, err := executor.Inspect(ctx, task)
+	require.NoError(t, err)
+	assert.Equal(t, types.TaskStateFailed, status.State)
+	require.Len(t, status.SubStatuses, 1)
+	assert.Equal(t, 143, status.SubStatuses[0].ExitCode)
+}
+
+// This test waits out the full grace period that Stop gives a process before
+// SIGKILL.
+func TestProcessExecutor_StopKillsProcessThatIgnoresSIGTERM(t *testing.T) {
+	skipIfBinaryMissing(t, "sh")
+	t.Parallel()
+
+	executor, dataDir := setupTestExecutor(t)
+	readyPath := filepath.Join(dataDir, "ready")
+	heartbeatPath := filepath.Join(dataDir, "heartbeat")
+	task := startSignalTask(t, executor, "stubborn", fmt.Sprintf(
+		`trap '' TERM; touch %s; while :; do touch %s; sleep 0.1; done`, readyPath, heartbeatPath))
+	waitForFile(t, readyPath)
+
+	require.NoError(t, executor.Stop(context.Background(), task))
+
+	// SIGKILL is delivered asynchronously. Once it has landed, nothing
+	// recreates the heartbeat.
+	require.Eventually(t, func() bool {
+		_ = os.Remove(heartbeatPath)
+		time.Sleep(500 * time.Millisecond)
+		_, err := os.Stat(heartbeatPath)
+		return errors.Is(err, os.ErrNotExist)
+	}, 5*time.Second, 10*time.Millisecond, "the process is still running after Stop")
+}
+
+// startSignalTask starts a shell script as a task and kills its process group
+// when the test ends.
+func startSignalTask(t *testing.T, executor Executor, name, script string) *types.Task {
+	t.Helper()
+	task := &types.Task{
+		Name:    name,
+		Process: &api.Process{Command: []string{"/bin/sh", "-c", script}},
+	}
+	taskDir, err := utils.SafeJoin(executor.(*processExecutor).rootDir, name)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(taskDir, 0755))
+	require.NoError(t, executor.Start(context.Background(), task))
+
+	pidData, err := os.ReadFile(filepath.Join(taskDir, pidFile))
+	require.NoError(t, err)
+	pid, err := strconv.Atoi(string(pidData))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+	return task
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestProcessExecutor_ShortLived(t *testing.T) {
@@ -354,13 +433,11 @@ func TestProcessExecutor_TimeoutDetection(t *testing.T) {
 		t.Fatalf("Inspect failed: %v", err)
 	}
 
-	// Should detect timeout
 	assert.Equal(t, types.TaskStateTimeout, status.State, "Task should be in Timeout state")
 	assert.NotEmpty(t, status.SubStatuses)
 	assert.Equal(t, "TaskTimeout", status.SubStatuses[0].Reason)
 	assert.Contains(t, status.SubStatuses[0].Message, "timeout of 2 seconds")
 
-	// Cleanup
 	executor.Stop(ctx, task)
 }
 
@@ -394,7 +471,6 @@ func TestProcessExecutor_TimeoutNotExceeded(t *testing.T) {
 		t.Fatalf("Inspect failed: %v", err)
 	}
 
-	// Should be Succeeded, not Timeout
 	assert.Equal(t, types.TaskStateSucceeded, status.State, "Task should be Succeeded, not Timeout")
 }
 
@@ -405,7 +481,6 @@ func TestProcessExecutor_PreStartHook(t *testing.T) {
 	pExecutor := executor.(*processExecutor)
 	ctx := context.Background()
 
-	// Create a marker file path to verify preStart ran
 	markerFile := filepath.Join(pExecutor.rootDir, "prestart-marker")
 
 	task := &types.Task{
@@ -433,12 +508,10 @@ func TestProcessExecutor_PreStartHook(t *testing.T) {
 	// Wait for completion
 	time.Sleep(300 * time.Millisecond)
 
-	// Verify preStart hook created the marker file
 	data, err := os.ReadFile(markerFile)
 	assert.Nil(t, err, "preStart hook should have created marker file")
 	assert.Contains(t, string(data), "prestart-executed")
 
-	// Verify main process ran successfully
 	status, err := executor.Inspect(ctx, task)
 	assert.Nil(t, err)
 	assert.Equal(t, types.TaskStateSucceeded, status.State)
@@ -473,7 +546,6 @@ func TestProcessExecutor_PreStartHookFailure(t *testing.T) {
 	assert.NotNil(t, err, "Start should fail when preStart hook fails")
 	assert.Contains(t, err.Error(), "preStart hook failed")
 
-	// Verify the error is a StartError with correct Reason
 	var startErr *types.StartError
 	assert.True(t, errors.As(err, &startErr), "error should be *types.StartError")
 	assert.Equal(t, types.ReasonPreStartHookFailed, startErr.Reason)
@@ -491,7 +563,6 @@ func TestProcessExecutor_PostStopHook(t *testing.T) {
 	pExecutor := executor.(*processExecutor)
 	ctx := context.Background()
 
-	// Create a marker file path to verify postStop ran
 	markerFile := filepath.Join(pExecutor.rootDir, "poststop-marker")
 
 	task := &types.Task{
@@ -516,7 +587,6 @@ func TestProcessExecutor_PostStopHook(t *testing.T) {
 		t.Fatalf("Start failed: %v", err)
 	}
 
-	// Verify it's running
 	time.Sleep(100 * time.Millisecond)
 	status, err := executor.Inspect(ctx, task)
 	assert.Nil(t, err)
@@ -527,7 +597,6 @@ func TestProcessExecutor_PostStopHook(t *testing.T) {
 		t.Fatalf("Stop failed: %v", err)
 	}
 
-	// Verify postStop hook created the marker file
 	time.Sleep(200 * time.Millisecond)
 	data, err := os.ReadFile(markerFile)
 	assert.Nil(t, err, "postStop hook should have created marker file")
@@ -593,6 +662,48 @@ func TestProcessExecutor_StopSkipsStalePIDWhenExitMarkerExists(t *testing.T) {
 	}
 }
 
+// writeTaskFiles fakes the shim's pid and exit files for a task.
+func writeTaskFiles(t *testing.T, rootDir, name string, pid int, exitData string) {
+	t.Helper()
+	taskDir, err := utils.SafeJoin(rootDir, name)
+	assert.NoError(t, err)
+	assert.NoError(t, os.MkdirAll(taskDir, 0755))
+	assert.NoError(t, os.WriteFile(filepath.Join(taskDir, pidFile), []byte(strconv.Itoa(pid)), 0644))
+	assert.NoError(t, os.WriteFile(filepath.Join(taskDir, exitFile), []byte(exitData), 0644))
+}
+
+func TestProcessExecutor_InspectEmptyExitFileWhileRunning(t *testing.T) {
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+
+	// The shim has created the exit file but not written the code yet.
+	task := &types.Task{Name: "exit-file-being-written"}
+	writeTaskFiles(t, pExecutor.rootDir, task.Name, os.Getpid(), "")
+
+	status, err := executor.Inspect(context.Background(), task)
+	assert.NoError(t, err)
+	assert.Equal(t, types.TaskStateRunning, status.State)
+}
+
+func TestProcessExecutor_InspectEmptyExitFileAfterCrash(t *testing.T) {
+	skipIfBinaryMissing(t, "true")
+
+	executor, _ := setupTestExecutor(t)
+	pExecutor := executor.(*processExecutor)
+
+	exited := exec.Command("true")
+	assert.NoError(t, exited.Run())
+
+	// The shim was killed between creating the exit file and writing to it.
+	task := &types.Task{Name: "exit-file-left-empty"}
+	writeTaskFiles(t, pExecutor.rootDir, task.Name, exited.Process.Pid, "")
+
+	status, err := executor.Inspect(context.Background(), task)
+	assert.NoError(t, err)
+	assert.Equal(t, types.TaskStateFailed, status.State)
+	assert.Equal(t, "ProcessCrashed", status.SubStatuses[0].Reason)
+}
+
 func TestProcessExecutor_LifecycleExecModeLocal(t *testing.T) {
 	skipIfBinaryMissing(t, "sh")
 
@@ -633,7 +744,6 @@ func TestProcessExecutor_LifecycleExecModeLocal(t *testing.T) {
 
 	time.Sleep(300 * time.Millisecond)
 
-	// Verify hook ran locally
 	data, err := os.ReadFile(markerFile)
 	assert.Nil(t, err)
 	assert.Contains(t, string(data), "local-hook")
@@ -710,10 +820,8 @@ func TestProcessExecutor_NoTimeout(t *testing.T) {
 		t.Fatalf("Inspect failed: %v", err)
 	}
 
-	// Should be Running, not Timeout
 	assert.Equal(t, types.TaskStateRunning, status.State, "Task should be Running when no timeout is set")
 
-	// Cleanup
 	executor.Stop(ctx, task)
 }
 
@@ -749,10 +857,8 @@ func TestProcessExecutor_LifecycleHookTimeout(t *testing.T) {
 
 	assert.NotNil(t, err, "Start should fail when preStart hook times out")
 	assert.Contains(t, err.Error(), "timed out", "Error should mention timeout")
-	// Should not take much longer than the 1s timeout
 	assert.Less(t, elapsed, 5*time.Second, "Should fail within a reasonable time after timeout")
 
-	// Verify it's a StartError with PreStartHookFailed reason
 	var startErr *types.StartError
 	assert.True(t, errors.As(err, &startErr))
 	assert.Equal(t, types.ReasonPreStartHookFailed, startErr.Reason)

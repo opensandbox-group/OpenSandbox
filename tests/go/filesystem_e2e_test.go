@@ -16,9 +16,12 @@ package e2e
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/alibaba/OpenSandbox/sdks/sandbox/go"
 	"github.com/stretchr/testify/require"
@@ -183,14 +186,12 @@ func TestFilesystem_ReplaceInFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, exec.Text(), "example.com")
 
-	// No match → replacedCount=0
 	resp, err = sb.ReplaceInFilesDetailed(ctx, opensandbox.ReplaceRequest{
 		"/tmp/replace-e2e.txt": {Old: "nonexistent", New: "irrelevant"},
 	})
 	require.NoError(t, err)
 	require.Equal(t, 0, resp["/tmp/replace-e2e.txt"].ReplacedCount)
 
-	// Multiple matches
 	_, err = sb.RunCommand(ctx, `echo "foo bar foo baz foo" > /tmp/replace-multi.txt`, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sb.DeleteFiles(context.Background(), []string{"/tmp/replace-multi.txt"}) })
@@ -200,7 +201,6 @@ func TestFilesystem_ReplaceInFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 3, resp["/tmp/replace-multi.txt"].ReplacedCount)
 
-	// Batch replace across multiple files
 	_, err = sb.RunCommand(ctx, `echo "hello world" > /tmp/replace-batch-a.txt`, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sb.DeleteFiles(context.Background(), []string{"/tmp/replace-batch-a.txt"}) })
@@ -224,7 +224,6 @@ func TestFilesystem_ReplaceInFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, execB.Text(), "hi hi")
 
-	// Verify original ReplaceInFiles (verbose=false, error-only return) still works
 	err = sb.ReplaceInFiles(ctx, opensandbox.ReplaceRequest{
 		"/tmp/replace-multi.txt": {Old: "qux", New: "done"},
 	})
@@ -243,7 +242,6 @@ func TestFilesystem_DownloadFileLineReading(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sb.DeleteFiles(context.Background(), []string{remotePath}) })
 
-	// offset=2, limit=2 → lines 2-3
 	rc, err := sb.DownloadFile(ctx, remotePath, "", opensandbox.DownloadFileOptions{Offset: 2, Limit: 2})
 	require.NoError(t, err)
 	data, err := io.ReadAll(rc)
@@ -251,7 +249,6 @@ func TestFilesystem_DownloadFileLineReading(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "line2\nline3", string(data))
 
-	// offset=4, no limit → lines 4-5
 	rc, err = sb.DownloadFile(ctx, remotePath, "", opensandbox.DownloadFileOptions{Offset: 4})
 	require.NoError(t, err)
 	data, err = io.ReadAll(rc)
@@ -259,11 +256,41 @@ func TestFilesystem_DownloadFileLineReading(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "line4\nline5", string(data))
 
-	// limit=2, no offset → lines 1-2
 	rc, err = sb.DownloadFile(ctx, remotePath, "", opensandbox.DownloadFileOptions{Limit: 2})
 	require.NoError(t, err)
 	data, err = io.ReadAll(rc)
 	rc.Close()
 	require.NoError(t, err)
 	require.Equal(t, "line1\nline2", string(data))
+}
+
+func TestFilesystem_WatchFiles(t *testing.T) {
+	ctx, sb := createTestSandbox(t)
+
+	dir := "/tmp/go-e2e-watch"
+	require.NoError(t, sb.CreateDirectory(ctx, dir, 755))
+	path := dir + "/uploaded.txt"
+
+	watchCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	errSeen := errors.New("saw the upload")
+	var events []opensandbox.FilesystemEvent
+	err := sb.WatchFiles(watchCtx, dir, opensandbox.WatchOptions{}, func(event opensandbox.FilesystemEvent) error {
+		events = append(events, event)
+		switch {
+		case event.Type == opensandbox.FilesystemEventInit:
+			// The watch is live: write the file it should report.
+			return sb.UploadFile(watchCtx, strings.NewReader("watched"), opensandbox.UploadFileOptions{
+				FileName: "uploaded.txt",
+				Metadata: opensandbox.FileMetadata{Path: path},
+			})
+		case event.Type == opensandbox.FilesystemEventCreate && event.Path == path:
+			return errSeen
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, errSeen, "events: %+v", events)
+	require.Equal(t, opensandbox.FilesystemEventInit, events[0].Type)
+	require.Equal(t, dir, events[0].Path)
+	require.False(t, events[len(events)-1].IsDir)
 }

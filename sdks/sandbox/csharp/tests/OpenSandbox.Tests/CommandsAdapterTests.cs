@@ -30,6 +30,33 @@ namespace OpenSandbox.Tests;
 public class CommandsAdapterTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RunStreamAsync_ShouldPreserveOptionalSuccessExitCode(bool explicitExitCode, bool background)
+    {
+        var eventJson = explicitExitCode
+            ? "{\"type\":\"execution_complete\",\"exit_code\":0}"
+            : "{\"type\":\"execution_complete\"}";
+        var handler = new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent($"data: {eventJson}\n\n", Encoding.UTF8, "text/event-stream")
+            }));
+        IExecdCommands commands = CreateAdapter(handler);
+        var events = new List<ServerStreamEvent>();
+
+        await foreach (var streamEvent in commands.RunStreamAsync("exit 0", new RunCommandOptions { Background = background }))
+        {
+            events.Add(streamEvent);
+        }
+
+        var complete = events.Should().ContainSingle().Which;
+        complete.Type.Should().Be(ServerStreamEventTypes.ExecutionComplete);
+        complete.ExitCode.Should().Be(explicitExitCode ? 0 : (int?)null);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task BackgroundCommand_StopsAtCompleteAndDisposesStream(bool argv)
@@ -45,6 +72,24 @@ public class CommandsAdapterTests
         execution.Complete.Should().NotBeNull();
         execution.ExitCode.Should().BeNull();
         stream.Disposed.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForegroundCommand_RejectsEofWithoutTerminalEvent(bool argv)
+    {
+        var adapter = CreateAdapter(new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("data: {\"type\":\"stdout\",\"text\":\"partial\"}\n\n", Encoding.UTF8, "text/event-stream")
+            })));
+
+        var error = await Assert.ThrowsAsync<SandboxException>(() => argv
+            ? adapter.RunAsync(new[] { "echo", "test" })
+            : adapter.RunAsync("echo test"));
+
+        error.Error.Code.Should().Be("COMMAND_STREAM_INCOMPLETE");
     }
 
     [Theory]
@@ -142,6 +187,11 @@ public class CommandsAdapterTests
             "if [ -z \"${EXECD_ENVS:-}\" ]; then printf '%s\\n' " +
             "'EXECD_ENVS is not set; cannot persist environment variable MY_TOKEN' >&2; exit 1; fi\n" +
             "mkdir -p \"$(dirname \"$EXECD_ENVS\")\"\n" +
+            "if [ -s \"$EXECD_ENVS\" ]; then\n" +
+            "  if ! last=$(tail -c 1 2>/dev/null < \"$EXECD_ENVS\") || [ -n \"$last\" ]; then\n" +
+            "    printf '\\n' >> \"$EXECD_ENVS\" || exit 1\n" +
+            "  fi\n" +
+            "fi\n" +
             "printf '%s\\n' 'MY_TOKEN='\\''value'\\''' >> \"$EXECD_ENVS\"");
     }
 
@@ -190,8 +240,6 @@ public class CommandsAdapterTests
             File.Delete(envFile);
         }
     }
-
-    private static string QuoteForSh(string s) => "'" + s.Replace("'", "'\\''") + "'";
 
     [Theory]
     [InlineData("")]
@@ -680,6 +728,79 @@ data: {"type":"error","error":{"ename":"CommandExecError","evalue":"7","tracebac
         execution.Error!.Value.Should().Be("7");
         execution.Complete.Should().BeNull();
         execution.ExitCode.Should().Be(7);
+    }
+
+    [Fact]
+    public async Task RunInSessionAsync_RejectsEofWithoutTerminalEvent()
+    {
+        var cases = new (string Sse, string[] ExpectedStdout)[]
+        {
+            ("", Array.Empty<string>()),
+            ("data: {\"type\":\"init\",\"text\":\"sess-init\",\"timestamp\":1}\n\n", Array.Empty<string>()),
+            (
+                "data: {\"type\":\"init\",\"text\":\"sess-part\",\"timestamp\":1}\n\n" +
+                "data: {\"type\":\"stdout\",\"text\":\"part-1\",\"timestamp\":2}\n\n" +
+                "data: {\"type\":\"stdout\",\"text\":\"part-2\",\"timestamp\":3}\n\n",
+                new[] { "part-1", "part-2" }
+            )
+        };
+
+        foreach (var (sse, expectedStdout) in cases)
+        {
+            var handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(sse, Encoding.UTF8, "text/event-stream")
+                }));
+            var adapter = CreateAdapter(handler);
+            var seenStdout = new List<string>();
+            var handlers = new ExecutionHandlers
+            {
+                OnStdout = msg =>
+                {
+                    seenStdout.Add(msg.Text);
+                    return Task.CompletedTask;
+                }
+            };
+
+            var error = await Assert.ThrowsAsync<SandboxException>(() =>
+                adapter.RunInSessionAsync("sess-incomplete", "export X=1", handlers: handlers));
+
+            error.Error.Code.Should().Be(SandboxErrorCodes.CommandStreamIncomplete);
+            seenStdout.Should().Equal(expectedStdout);
+            handler.RequestUris.Should().ContainSingle();
+        }
+    }
+
+    [Fact]
+    public async Task RunInSessionAsync_PropagatesMidStreamTransportReadError()
+    {
+        const string sse =
+            "data: {\"type\":\"init\",\"text\":\"sess-drop\",\"timestamp\":1}\n\n" +
+            "data: {\"type\":\"stdout\",\"text\":\"partial\",\"timestamp\":2}\n\n";
+        using var stream = new CommandEventStream(sse, failAtEnd: true);
+        var handler = new StubHttpMessageHandler((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StreamContent(stream)
+            }));
+        var adapter = CreateAdapter(handler);
+        var seenStdout = new List<string>();
+        var handlers = new ExecutionHandlers
+        {
+            OnStdout = msg =>
+            {
+                seenStdout.Add(msg.Text);
+                return Task.CompletedTask;
+            }
+        };
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            adapter.RunInSessionAsync("sess-drop", "export X=1", handlers: handlers));
+
+        seenStdout.Should().Equal("partial");
+        handler.RequestUris.Should().ContainSingle();
+        stream.Disposed.Should().BeTrue();
     }
 
     [Fact]

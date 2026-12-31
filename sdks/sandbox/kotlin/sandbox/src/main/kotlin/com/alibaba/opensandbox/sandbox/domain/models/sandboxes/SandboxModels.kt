@@ -26,18 +26,24 @@ import java.time.OffsetDateTime
  * - Running: Sandbox is running and ready to accept requests
  * - Pausing: Sandbox is in the process of pausing
  * - Paused: Sandbox has been paused while retaining its state
+ * - Resuming: Sandbox is being restored after a pause
  * - Stopping: Sandbox is being terminated
  * - Terminated: Sandbox has been successfully terminated
  * - Failed: Sandbox encountered a critical error
+ *
+ * Sandbox listings can report [RESUMING] during restore. You can filter for it with [SandboxFilter].
  *
  * State transitions:
  * - Pending → Running (after creation completes)
  * - Running → Pausing (when pause is requested)
  * - Pausing → Paused (pause operation completes)
- * - Paused → Running (when resume is requested)
+ * - Paused → Resuming (when resume is requested)
+ * - Failed → Resuming (when an explicit retry is accepted for a Kubernetes BatchSandbox
+ *   with ResumeFailed=True and no terminal Pod failure)
+ * - Resuming → Running (when resume completes)
  * - Running/Paused → Stopping (when kill is requested or TTL expires)
  * - Stopping → Terminated (kill/timeout operation completes)
- * - Pending/Running/Paused → Failed (on error)
+ * - Pending/Running/Paused/Resuming → Failed (on error)
  *
  * Note: New state values may be added in future versions.
  * Clients should handle unknown state values gracefully.
@@ -47,6 +53,7 @@ object SandboxState {
     const val RUNNING = "Running"
     const val PAUSING = "Pausing"
     const val PAUSED = "Paused"
+    const val RESUMING = "Resuming"
     const val STOPPING = "Stopping"
     const val TERMINATED = "Terminated"
     const val FAILED = "Failed"
@@ -59,7 +66,7 @@ object SandboxState {
  * @property states Filter by sandbox states (e.g., RUNNING, PAUSED)
  * @property metadata Filter by metadata key-value pairs
  * @property pageSize Number of items per page
- * @property page Page number (0-indexed)
+ * @property page Page number (1-indexed)
  */
 class SandboxFilter private constructor(
     val states: List<String>?,
@@ -188,6 +195,20 @@ class SandboxImageAuth private constructor(
     companion object {
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        /** Lenient wire decoder: servers redact registry passwords on read-back. */
+        internal fun fromWire(
+            username: String?,
+            password: String?,
+        ): SandboxImageAuth? {
+            if (username.isNullOrBlank() && password.isNullOrBlank()) {
+                return null
+            }
+            return SandboxImageAuth(
+                username = username.orEmpty(),
+                password = password.orEmpty(),
+            )
+        }
     }
 
     class Builder {
@@ -262,11 +283,17 @@ class PlatformSpec private constructor(
  * Egress rule for matching network targets.
  *
  * @property action Whether to allow or deny matching targets.
- * @property target FQDN or wildcard domain (e.g., "example.com", "*.example.com")
+ * @property target FQDN, wildcard domain (e.g., "example.com", "*.example.com"), IP address, or
+ * CIDR. May be null when [ports] is set; otherwise required.
+ * @property ports Restricts this rule to specific TCP destination ports (1-65535, max 256, no
+ * duplicates). A null [target] with [ports] set applies to all IPv4/IPv6 destinations. A domain
+ * [target] combined with [ports] is rejected by the server/sidecar: domain rules are evaluated at
+ * the DNS layer, which has no port dimension.
  */
 class NetworkRule private constructor(
     val action: Action,
-    val target: String,
+    val target: String?,
+    val ports: List<Int>?,
 ) {
     enum class Action {
         ALLOW,
@@ -274,13 +301,30 @@ class NetworkRule private constructor(
     }
 
     companion object {
+        private const val MAX_PORTS_PER_RULE = 256
+
         @JvmStatic
         fun builder(): Builder = Builder()
+
+        /**
+         * Lenient wire-shape factory for READ-BACK paths only (policy
+         * GET/EffectiveOf results): it skips the write-path validation so
+         * contract drift on the server can never turn a policy read into an
+         * uncaught [IllegalArgumentException]. Callers normalize wire
+         * artifacts first (blank target, empty ports list) — see the
+         * model converters.
+         */
+        internal fun fromWire(
+            action: Action,
+            target: String?,
+            ports: List<Int>?,
+        ): NetworkRule = NetworkRule(action = action, target = target, ports = ports)
     }
 
     class Builder {
         private var action: Action? = null
         private var target: String? = null
+        private var ports: List<Int>? = null
 
         fun action(action: Action): Builder {
             this.action = action
@@ -293,13 +337,82 @@ class NetworkRule private constructor(
             return this
         }
 
+        fun ports(ports: List<Int>): Builder {
+            require(ports.isNotEmpty()) { "Ports cannot be empty" }
+            require(ports.size <= MAX_PORTS_PER_RULE) { "Ports cannot exceed $MAX_PORTS_PER_RULE entries" }
+            require(ports.toSet().size == ports.size) { "Ports cannot contain duplicates" }
+            for (port in ports) {
+                require(port in 1..65535) { "Port $port out of range 1-65535" }
+            }
+            // Snapshot at set time: later caller mutation must not bypass
+            // the checks above.
+            this.ports = ports.toList()
+            return this
+        }
+
         fun build(): NetworkRule {
             val actionValue = action ?: throw IllegalArgumentException("Action must be specified")
-            val targetValue = target ?: throw IllegalArgumentException("Target must be specified")
+            val targetValue = target
+            val portsValue = ports
+            require(targetValue != null || portsValue != null) { "Either target or ports must be specified" }
+            if (portsValue != null && targetValue != null && !isIpOrCidr(targetValue)) {
+                throw IllegalArgumentException(
+                    "Ports are not supported for domain targets: \"$targetValue\" " +
+                        "(domain rules are evaluated at the DNS layer, which has no port dimension)",
+                )
+            }
             return NetworkRule(
                 action = actionValue,
                 target = targetValue,
+                ports = portsValue?.toList(),
             )
+        }
+
+        /**
+         * Mirrors the sidecar's netip-based IP-vs-domain classification,
+         * on the trimmed target.
+         */
+        private fun isIpOrCidr(target: String): Boolean {
+            val t = target.trim()
+            if (t.count { it == '/' } > 1) return false
+            val addr = t.substringBefore('/')
+            val prefix = t.substringAfter('/', missingDelimiterValue = "")
+            if (prefix.isNotEmpty()) {
+                if (t.contains('%')) return false // scoped prefixes: netip rejects
+                if (prefix.any { it !in '0'..'9' }) return false
+                val limit = if (addr.contains(':')) 128 else 32
+                if (prefix.toInt() > limit) return false
+            }
+            return if (addr.contains(':')) isIpv6Literal(addr) else isIpv4Literal(addr)
+        }
+
+        private fun isIpv4Literal(addr: String): Boolean {
+            val octets = addr.split('.')
+            return octets.size == 4 &&
+                octets.all { octet ->
+                    // Leading zeros are rejected (server-side too).
+                    octet.length in 1..3 && octet.all { it in '0'..'9' } &&
+                        (octet.length == 1 || octet[0] != '0') && octet.toInt() <= 255
+                }
+        }
+
+        private fun isIpv6Literal(addr: String): Boolean {
+            val host = addr.substringBefore('%')
+            if (host.isEmpty() || host.contains(":::")) return false
+            val halves = host.split("::")
+            if (halves.size > 2) return false
+            var groups = halves.flatMap { half -> half.split(':').filter(String::isNotEmpty) }
+            if (groups.lastOrNull()?.contains('.') == true) {
+                // Embedded IPv4 tail counts as two groups.
+                if (!isIpv4Literal(groups.last())) return false
+                groups = groups.dropLast(1) + listOf("0", "0")
+            }
+            if (groups.any { group -> group.length > 4 || group.any { ch -> ch !in '0'..'9' && ch !in 'a'..'f' && ch !in 'A'..'F' } }) {
+                return false
+            }
+            // "::" compresses one or more all-zero groups; without it the
+            // address must carry exactly eight groups.
+            return if (halves.size == 2) groups.size <= 7 else groups.size == 8
         }
     }
 }
@@ -352,10 +465,6 @@ class NetworkPolicy private constructor(
         }
     }
 }
-
-// ============================================================================
-// Volume Models
-// ============================================================================
 
 /**
  * Host path bind mount backend.
@@ -821,6 +930,24 @@ object SnapshotState {
     const val UNKNOWN = "Unknown"
 }
 
+/**
+ * Artifact class of a snapshot.
+ *
+ * [FULL] is the runtime's most complete capture: memory and process state on
+ * the fast-sandbox backend (restoring resumes in place); Docker and Kubernetes
+ * snapshots capture the filesystem only and do not restore running processes.
+ * [ROOTFS_ONLY] preserves only the writable filesystem, so restoring boots a
+ * fresh sandbox and re-runs the entrypoint. It requires the fast-sandbox
+ * backend and is rejected by other backends; an unqualified fast-sandbox node
+ * fails the snapshot instead of silently producing a full artifact.
+ *
+ * Note: snapshots created before the mode field existed report [FULL].
+ */
+object SnapshotMode {
+    const val FULL = "full"
+    const val ROOTFS_ONLY = "rootfsOnly"
+}
+
 class SnapshotStatus(
     val state: String,
     val reason: String?,
@@ -834,7 +961,30 @@ class SnapshotInfo(
     val name: String? = null,
     val status: SnapshotStatus,
     val createdAt: OffsetDateTime,
-)
+) {
+    /**
+     * Artifact class of the snapshot. Snapshots created before the mode field
+     * existed report [SnapshotMode.FULL].
+     */
+    var mode: String = SnapshotMode.FULL
+        private set
+
+    /**
+     * Mode-aware constructor. The five-parameter primary constructor keeps the
+     * published ABI — including the compiler-generated default-argument bridge
+     * for callers that omit [name] — intact for pre-upgrade binaries.
+     */
+    constructor(
+        id: String,
+        sandboxId: String,
+        name: String?,
+        status: SnapshotStatus,
+        createdAt: OffsetDateTime,
+        mode: String,
+    ) : this(id, sandboxId, name, status, createdAt) {
+        this.mode = mode
+    }
+}
 
 class SnapshotFilter private constructor(
     val sandboxId: String?,
@@ -954,11 +1104,82 @@ class PaginationInfo(
  * @property memoryTotalInMiB Total memory available in Mebibytes
  * @property memoryUsedInMiB Memory currently used in Mebibytes
  * @property timestamp Timestamp of the metric collection (Unix epoch milliseconds)
+ * @property cpuNrThrottled Sandbox base throttled periods since the allocation baseline, if available
+ * @property cpuThrottledUsec Sandbox base throttled time in microseconds since the allocation baseline, if available
+ * @property workloadCpuNrThrottled Workload throttled periods since the allocation baseline, if available
+ * @property workloadCpuThrottledUsec Workload throttled time in microseconds since the allocation baseline, if available
+ * @property cpuSomePressureAvg10 Sandbox CPU some pressure avg10 percentage, if available
+ * @property memFullPressureAvg10 Sandbox memory full pressure avg10 percentage, if available
+ * @property ioFullPressureAvg10 Sandbox I/O full pressure avg10 percentage, if available
  */
-class SandboxMetrics(
+class SandboxMetrics private constructor(
     val cpuCount: Float,
     val cpuUsedPercentage: Float,
     val memoryTotalInMiB: Float,
     val memoryUsedInMiB: Float,
     val timestamp: Long,
-)
+    val cpuNrThrottled: Long?,
+    val cpuThrottledUsec: Long?,
+    val workloadCpuNrThrottled: Long?,
+    val workloadCpuThrottledUsec: Long?,
+    val cpuSomePressureAvg10: Double?,
+    val memFullPressureAvg10: Double?,
+    val ioFullPressureAvg10: Double?,
+) {
+    @JvmOverloads
+    constructor(
+        cpuCount: Float,
+        cpuUsedPercentage: Float,
+        memoryTotalInMiB: Float,
+        memoryUsedInMiB: Float,
+        timestamp: Long,
+        cpuNrThrottled: Long? = null,
+        cpuThrottledUsec: Long? = null,
+        workloadCpuNrThrottled: Long? = null,
+        workloadCpuThrottledUsec: Long? = null,
+    ) : this(
+        cpuCount,
+        cpuUsedPercentage,
+        memoryTotalInMiB,
+        memoryUsedInMiB,
+        timestamp,
+        cpuNrThrottled,
+        cpuThrottledUsec,
+        workloadCpuNrThrottled,
+        workloadCpuThrottledUsec,
+        null,
+        null,
+        null,
+    )
+
+    companion object {
+        internal fun fromWire(
+            cpuCount: Float,
+            cpuUsedPercentage: Float,
+            memoryTotalInMiB: Float,
+            memoryUsedInMiB: Float,
+            timestamp: Long,
+            cpuNrThrottled: Long?,
+            cpuThrottledUsec: Long?,
+            workloadCpuNrThrottled: Long?,
+            workloadCpuThrottledUsec: Long?,
+            cpuSomePressureAvg10: Double?,
+            memFullPressureAvg10: Double?,
+            ioFullPressureAvg10: Double?,
+        ): SandboxMetrics =
+            SandboxMetrics(
+                cpuCount,
+                cpuUsedPercentage,
+                memoryTotalInMiB,
+                memoryUsedInMiB,
+                timestamp,
+                cpuNrThrottled,
+                cpuThrottledUsec,
+                workloadCpuNrThrottled,
+                workloadCpuThrottledUsec,
+                cpuSomePressureAvg10,
+                memFullPressureAvg10,
+                ioFullPressureAvg10,
+            )
+    }
+}

@@ -20,6 +20,7 @@ import functools
 import json
 import re
 import sys
+from collections.abc import Iterable
 from datetime import timedelta
 
 import click
@@ -33,17 +34,16 @@ _DURATION_RE = re.compile(
 
 
 def parse_duration(value: str) -> timedelta:
-    """Parse a human-friendly duration string into a ``timedelta``.
-
-    Supported formats: ``10m``, ``1h30m``, ``90s``, ``2h``, ``1h30m45s``.
-    A plain integer is treated as seconds.
-    """
+    """Parse ``10m``, ``1h30m``, ``90s``, etc.; a plain integer is seconds."""
     value = value.strip()
     if not value:
         raise click.BadParameter("Duration cannot be empty")
 
     if value.isdigit():
-        return timedelta(seconds=int(value))
+        try:
+            return timedelta(seconds=int(value))
+        except (OverflowError, ValueError) as exc:
+            raise click.BadParameter(f"Duration '{value}' is out of range") from exc
 
     m = _DURATION_RE.match(value)
     if not m or not m.group(0):
@@ -51,17 +51,17 @@ def parse_duration(value: str) -> timedelta:
             f"Invalid duration '{value}'. Use format like 10m, 1h30m, 90s."
         )
 
-    hours = int(m.group("hours") or 0)
-    minutes = int(m.group("minutes") or 0)
-    seconds = int(m.group("seconds") or 0)
-    return timedelta(hours=hours, minutes=minutes, seconds=seconds)
+    try:
+        hours = int(m.group("hours") or 0)
+        minutes = int(m.group("minutes") or 0)
+        seconds = int(m.group("seconds") or 0)
+        return timedelta(hours=hours, minutes=minutes, seconds=seconds)
+    except (OverflowError, ValueError) as exc:
+        raise click.BadParameter(f"Duration '{value}' is out of range") from exc
 
 
 def parse_nullable_duration(value: str) -> timedelta | None:
-    """Parse a duration string or the literal ``none``.
-
-    ``none`` means no automatic timeout / manual cleanup mode.
-    """
+    """Parse a duration string, or return None for ``none`` (manual cleanup)."""
     normalized = value.strip().lower()
     if normalized == "none":
         return None
@@ -80,12 +80,8 @@ class DurationType(click.ParamType):
             return value
         try:
             return parse_duration(value)
-        except click.BadParameter:
-            self.fail(
-                f"Invalid duration '{value}'. Use format like 10m, 1h30m, 90s.",
-                param,
-                ctx,
-            )
+        except click.BadParameter as exc:
+            self.fail(exc.format_message(), param, ctx)
 
 
 DURATION = DurationType()
@@ -104,30 +100,57 @@ class KeyValueType(click.ParamType):
         if "=" not in value:
             self.fail(f"Expected KEY=VALUE format, got '{value}'", param, ctx)
         key, _, val = value.partition("=")
+        if not key:
+            self.fail(
+                f"Expected non-empty KEY in KEY=VALUE format, got '{value}'",
+                param,
+                ctx,
+            )
         return (key, val)
 
 
 KEY_VALUE = KeyValueType()
 
 
-def load_json_object(path: str) -> dict:
-    """Load a JSON object from a file, with CLI-friendly errors."""
+def load_json_file(path: str, kind: str = "request file") -> object:
+    """Load JSON from a file, with CLI-friendly errors naming ``kind``."""
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        with open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
     except json.JSONDecodeError as exc:
-        raise click.ClickException(
-            f"Invalid JSON in request file '{path}': {exc}"
-        ) from exc
+        raise click.ClickException(f"Invalid JSON in {kind} '{path}': {exc}") from exc
     except (OSError, UnicodeError) as exc:
-        raise click.ClickException(
-            f"Cannot read request file '{path}': {exc}"
-        ) from exc
+        raise click.ClickException(f"Cannot read {kind} '{path}': {exc}") from exc
+
+
+def load_json_object(path: str, kind: str = "request file") -> dict:
+    """Load a JSON object from a file, with CLI-friendly errors."""
+    data = load_json_file(path, kind)
     if not isinstance(data, dict):
         raise click.ClickException(
-            f"Request file '{path}' must contain a JSON object."
+            f"{kind[:1].upper()}{kind[1:]} '{path}' must contain a JSON object."
         )
     return data
+
+
+def normalize_state_filters(
+    states: tuple[str, ...], valid: Iterable[str], kind: str
+) -> list[str] | None:
+    """Map case-insensitive ``--state`` values to their canonical spelling."""
+    if not states:
+        return None
+
+    canonical = {state.lower(): state for state in valid}
+    normalized: list[str] = []
+    for state in states:
+        match = canonical.get(state.strip().lower())
+        if match is None:
+            choices = ", ".join(sorted(canonical.values()))
+            raise click.ClickException(
+                f"Invalid {kind} state '{state}'. Valid values: {choices}"
+            )
+        normalized.append(match)
+    return normalized
 
 
 def validation_message(exc: ValidationError) -> str:
@@ -187,7 +210,6 @@ def handle_errors(fn):  # type: ignore[no-untyped-def]
         except (click.exceptions.Exit, click.ClickException):
             raise
         except Exception as exc:
-            # Import here to avoid circular imports at module level
             from opensandbox.exceptions import SandboxException
 
             ctx = click.get_current_context(silent=True)
@@ -199,7 +221,7 @@ def handle_errors(fn):  # type: ignore[no-untyped-def]
                     output.error_panel(str(exc), title="Sandbox Error")
                 else:
                     output.error_panel(
-                        f"{str(exc)}\n\n[dim]Type: {type(exc).__qualname__}[/]",
+                        f"{exc}\n\nType: {type(exc).__qualname__}",
                         title=type(exc).__name__,
                     )
             else:

@@ -1,92 +1,76 @@
 ---
 title: Python SDK
-description: Python SDK for creating, managing, and interacting with secure OpenSandbox environments.
+description: Create and manage OpenSandbox environments, run streaming commands, transfer files, and configure policies with async and sync Python APIs.
 ---
 
-# OpenSandbox SDK for Python
+# Python SDK
 
-Create sandboxes, run commands, and manage files with async or synchronous Python APIs.
+The `opensandbox` package provides both asynchronous (`Sandbox`, `SandboxManager`, `ConnectionConfig`) and synchronous (`SandboxSync`, `SandboxManagerSync`, `ConnectionConfigSync`) clients for Python 3.10+.
 
 ## Installation
 
-### pip
+::: code-group
 
-```bash
+```bash [pip]
 pip install opensandbox
 ```
 
-### uv
-
-```bash
+```bash [uv]
 uv add opensandbox
 ```
 
-## Quick Start
-
-The following example shows how to create a sandbox and execute a shell command.
-
-::: tip
-Before running this example, ensure the OpenSandbox service is running. See the [Getting Started](/getting-started/) guide for startup instructions.
 :::
 
-```python
+## Quick Start
+
+::: code-group
+
+```python [Async (Recommended)]
 import asyncio
-from opensandbox.sandbox import Sandbox
+from datetime import timedelta
+
+from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxException
 
-async def main():
-    # 1. Configure connection
-    config = ConnectionConfig(
-        domain="api.opensandbox.io",
-        api_key="your-api-key"
-    )
 
-    # 2. Create a Sandbox
+async def main() -> None:
+    config = ConnectionConfig(
+        domain="localhost:8080",
+        api_key="your-api-key",  # or set OPEN_SANDBOX_API_KEY
+    )
     try:
         sandbox = await Sandbox.create(
-            "ubuntu",
-            connection_config=config
+            "ubuntu:24.04",
+            timeout=timedelta(minutes=10),
+            connection_config=config,
         )
         try:
-            # 3. Execute a shell command
             execution = await sandbox.commands.run("echo 'Hello Sandbox!'")
-
-            # 4. Print output
             print(execution.logs.stdout[0].text)
         finally:
-            # 5. Terminate the remote sandbox and close local resources
             await sandbox.destroy()
+    except SandboxException as exc:
+        print(f"Sandbox Error [{exc.error.code}]: {exc.error.message} (request_id={exc.request_id})")
 
-    except SandboxException as e:
-        # Handle Sandbox specific exceptions
-        print(f"Sandbox Error: [{e.error.code}] {e.error.message}")
-        # Server logs can be correlated by this request id (if available)
-        print(f"Request ID: {e.request_id}")
-    except Exception as e:
-        print(f"Error: {e}")
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-### Synchronous Quick Start
-
-If you prefer a synchronous API, use `SandboxSync` / `SandboxManagerSync` and `ConnectionConfigSync`:
-
-```python
+```python [Synchronous]
 from datetime import timedelta
 
 from opensandbox import SandboxSync
 from opensandbox.config import ConnectionConfigSync
 
 config = ConnectionConfigSync(
-    domain="api.opensandbox.io",
+    domain="localhost:8080",
     api_key="your-api-key",
     request_timeout=timedelta(seconds=30),
 )
 
-sandbox = SandboxSync.create("ubuntu", connection_config=config)
+sandbox = SandboxSync.create("ubuntu:24.04", connection_config=config)
 try:
     execution = sandbox.commands.run("echo 'Hello Sandbox!'")
     print(execution.logs.stdout[0].text)
@@ -94,377 +78,158 @@ finally:
     sandbox.destroy()
 ```
 
-Use `destroy()` for create-use-discard workflows. It calls `kill()` before
-`close()` and still closes local resources if remote termination fails. Context
-managers continue to call only `close()`, so the remote sandbox remains available
-for later `connect()` calls unless you explicitly kill or destroy it.
+:::
 
-## Client Pool and observability
+::: info `destroy()` vs. `close()`
+`destroy()` calls `kill()` to terminate the remote sandbox and always calls `close()` to release local HTTP pools. Exiting an `async with sandbox:` / `with sandbox:` context manager calls `close()` only, leaving the remote sandbox alive for later `Sandbox.connect()` calls.
+:::
 
-Use `SandboxPoolSync` for synchronous applications and `SandboxPoolAsync` for
-asyncio. Both provide in-memory and Redis-backed stores, four acquire policies,
-and staged warmup controls. See [Client Pool](/guides/client-pool) for examples,
-configuration, cleanup, and distributed deployment.
+## Core Operations
 
-Enable `ConnectionConfig(enable_tracing=True)` or
-`ConnectionConfigSync(enable_tracing=True)` for [pool warmup traces](/sdks/observability#pool-warmup-tracing).
-For remote logs/events, use the [Diagnostics](/api/#diagnostics) manager API.
-Create-latency reporting is controlled separately by [SDK Telemetry](/sdks/observability#creation-metrics).
+All async examples below have identical synchronous counterparts on `SandboxSync` and `SandboxManagerSync` (simply omit `await` / `async`).
 
-## Lifecycle Hooks
-
-Pass a `SandboxLifecycle` when creating a sandbox. `pre_start` completes before the entrypoint starts, while `periodic` hooks run on their schedules after startup.
+### Lifecycle, Pause/Resume & Endpoints
 
 ```python
-from opensandbox.models.sandboxes import (
-    LifecycleHook,
-    PeriodicLifecycleHook,
-    SandboxLifecycle,
-)
-
-sandbox = await Sandbox.create(
-    "ubuntu:24.04",
-    connection_config=config,
-    lifecycle=SandboxLifecycle(
-        pre_start=LifecycleHook(
-            command=["sh", "-c", "echo ready > /tmp/prestart.done"],
-            timeout_seconds=120,
-        ),
-        periodic=[
-            PeriodicLifecycleHook(
-                name="checkpoint",
-                schedule="@every 5m",
-                command=["sh", "-c", "date -u >> /tmp/checkpoints.log"],
-                timeout_seconds=120,
-            )
-        ],
-    ),
-)
-```
-
-The Server validates `timeout_seconds`; `pre_start` accepts 1–10800 seconds, while `periodic` accepts 1–300 seconds. Both default to 60 seconds when omitted. See [Lifecycle Hooks](/guides/lifecycle-hooks) for timing, failure behavior, and provider limitations.
-
-### Idle policy (auto-pause and wake-on-access)
-
-`SandboxLifecycle.idle_policy` (OSEP-0024, fast-sandbox only) tells the control
-plane to auto-pause the sandbox after `idle_timeout_seconds` (30–86400) of
-continuously idle ingress-observed traffic, and to wake it on the next request.
-It is control-plane state: it never reaches the guest, is allowed in template
-mode (`Sandbox.create_from_template(idle_policy=...)`), and is rejected by
-non-fast-sandbox backends. Omitting it preserves non-automated behavior exactly.
-
-```python
-sandbox = await Sandbox.create(
-    "ubuntu:24.04",
-    connection_config=config,
-    timeout_seconds=86400,
-    lifecycle=SandboxLifecycle(
-        idle_policy=IdlePolicy(
-            idle_timeout_seconds=300,
-            on_idle="pause",
-            wake_on_access=True,
-        )
-    ),
-)
-```
-
-`active_probe` lets the application veto a pause while real work runs without
-producing ingress traffic: declare an endpoint answering
-`{"active": bool, "message"?: string}` and the server polls it when the sandbox
-is otherwise idle; a busy answer resets the idle clock.
-
-```python
-IdlePolicy(
-    idle_timeout_seconds=300,
-    on_idle="pause",
-    active_probe=ActivityProbe(port=8080, path="/active", timeout_seconds=2),
-)
-```
-
-### Wake retry
-
-A request to a paused sandbox may arrive while its restore is still in
-progress. The gateway answers `503` with the `OpenSandbox-Wake: expired`
-marker; the SDK recognizes it and resends the original request after the
-`Retry-After` delay (safe for any method — the marker proves the request was
-never forwarded). The wake budget defaults to 5 attempts / 60 seconds across
-all wake cycles; when it is exhausted the SDK raises
-`SandboxWakeTimeoutException` (carrying `attempts` and `waited`) while the
-server-side restore continues in the background. Bare `503` responses follow
-the existing retry rules untouched. Streaming (SSE) calls bypass wake retry.
-
-## Usage Examples
-
-The snippets below use `config` and a live `sandbox` from the quick start. Run
-async snippets inside an async function, before its cleanup block. Creation
-examples are alternatives; call `destroy()` when each sandbox is no longer needed.
-For the synchronous API, use `SandboxSync` and `SandboxManagerSync`, and omit
-`await` / `async` from SDK calls and context managers.
-
-### 1. Lifecycle Management
-
-Manage the sandbox lifecycle, including renewal, pausing, and resuming.
-
-```python
-import time
+import asyncio
 from datetime import timedelta
+import httpx
 
-# Renew the sandbox
-# This resets the expiration time to (current time + duration)
+# 1. Inspect and renew TTL (sets expires_at = now + duration; pass timeout=None at create to disable TTL)
 await sandbox.renew(timedelta(minutes=30))
+info = await sandbox.get_info()
+print(info.status.state, info.expires_at)
 
-# Request pause (runtime-dependent)
+# 2. Resolve an application port endpoint (always forward endpoint.headers)
+endpoint = await sandbox.get_endpoint(8080)
+url = f"{sandbox.connection_config.protocol}://{endpoint.endpoint}/health"
+
+# 3. Pause and resume (see /guides/pause-resume for supported runtimes)
 await sandbox.pause()
-
-deadline = time.monotonic() + 120
-while True:
-    if time.monotonic() >= deadline:
-        raise TimeoutError("Sandbox did not pause within 120 seconds")
-    info = await sandbox.get_info()
-    if info.status.state == "Paused":
-        break
-    if info.status.state == "Failed":
-        raise RuntimeError(info.status.message)
+while (await sandbox.get_info()).status.state != "Paused":
     await asyncio.sleep(1)
 
-# Resume creates a new local handle.
 resumed = await Sandbox.resume(sandbox_id=sandbox.id, connection_config=config)
 await sandbox.close()
 sandbox = resumed
 
-# Get current status
-info = await sandbox.get_info()
-print(f"State: {info.status.state}")
-print(f"Expires: {info.expires_at}")  # None when no automatic expiration is configured
+# 4. Attach to an existing running sandbox by ID
+attached = await Sandbox.connect(sandbox.id, connection_config=config)
+await attached.close()
 ```
 
-Pause is asynchronous and runtime-dependent. See [Pause and Resume](/guides/pause-resume).
-Use `await Sandbox.connect(sandbox_id, connection_config=config)` to attach to an
-already running sandbox without resuming it.
-
-Create a non-expiring sandbox by explicitly passing `timeout=None`. Omitting
-`timeout` uses the default 10-minute TTL:
+To wait for a custom service inside the sandbox during `Sandbox.create()`, pass an async `health_check` predicate:
 
 ```python
-manual = await Sandbox.create(
-    "ubuntu",
-    connection_config=config,
-    timeout=None,
-)
-```
-
-### 2. Custom Health Check
-
-Resolving an endpoint confirms that a route exists; it does not confirm that the
-application on that port is healthy. For service readiness, make a bounded request
-to the application's health endpoint and include the returned endpoint headers.
-
-With the built-in health probe, readiness checks during creation, connection, and
-resume fail immediately when the health endpoint returns HTTP 401 or 403.
-The SDK raises `SandboxApiException`
-with the original status, error details, and request ID instead of waiting for
-`SandboxReadyTimeoutException`. Check the endpoint credentials or permissions
-before retrying. Transient health failures retain their existing polling behavior;
-`is_healthy()` still returns `False` for a failed built-in health probe.
-
-Define custom logic to determine if the sandbox is healthy. This overrides the default ping check. Synchronous checks must set their own timeouts because the SDK cannot interrupt them; asynchronous checks must not block the event loop or suppress cancellation.
-
-```python
-import httpx
-
-async def custom_health_check(sbx: Sandbox) -> bool:
-    endpoint = await sbx.get_endpoint(80)
-    url = f"{sbx.connection_config.protocol}://{endpoint.endpoint}/"
+async def check_nginx(sbx: Sandbox) -> bool:
+    ep = await sbx.get_endpoint(80)
     try:
         async with httpx.AsyncClient(timeout=2) as client:
-            response = await client.get(url, headers=endpoint.headers)
-        return response.status_code == 200
+            resp = await client.get(f"{sbx.connection_config.protocol}://{ep.endpoint}/", headers=ep.headers)
+            return resp.status_code == 200
     except httpx.RequestError:
         return False
 
-sandbox = await Sandbox.create(
+web = await Sandbox.create(
     "nginx:latest",
     entrypoint=["nginx", "-g", "daemon off;"],
     connection_config=config,
-    health_check=custom_health_check,
+    health_check=check_nginx,
 )
 ```
 
-### 3. Command Execution & Streaming
-
-Execute commands and handle output streams in real-time.
+### Command Execution, Sessions & Streaming
 
 ```python
+import asyncio
+from datetime import timedelta
 from opensandbox.models.execd import ExecutionHandlers, RunCommandOpts
 
-# Define async handlers for streaming output
-async def handle_stdout(msg):
-    print(f"STDOUT: {msg.text}")
+# 1. Real-time streaming callbacks (use `async def` handlers with async Sandbox)
+async def on_out(msg):
+    print("STDOUT:", msg.text, end="")
 
-async def handle_stderr(msg):
-    print(f"STDERR: {msg.text}")
-
-async def handle_complete(complete):
-    print(f"Command finished in {complete.execution_time_in_millis}ms")
-
-# Create handlers (all handlers must be async)
-handlers = ExecutionHandlers(
-    on_stdout=handle_stdout,
-    on_stderr=handle_stderr,
-    on_execution_complete=handle_complete
+await sandbox.commands.run(
+    "for i in 1 2 3; do echo step-$i; sleep 0.2; done",
+    handlers=ExecutionHandlers(on_stdout=on_out),
 )
 
-# Execute command with handlers
-result = await sandbox.commands.run(
-    "for i in {1..5}; do echo \"Count $i\"; sleep 0.5; done",
-    handlers=handlers
+# 2. Direct argv execution (bypasses shell parsing for untrusted arguments)
+await sandbox.commands.run(["printf", "%s\n", "$HOME", "hello world"])
+
+# 3. Persistent environment variables & stateful Bash sessions
+await sandbox.commands.set_env("APP_ENV", "staging")
+session_id = await sandbox.commands.create_session(working_directory="/tmp")
+try:
+    await sandbox.commands.run_in_session(session_id, "export STEP=1")
+    res = await sandbox.commands.run_in_session(session_id, 'echo "$APP_ENV:$STEP $(pwd)"')
+    print("".join(m.text for m in res.logs.stdout))
+finally:
+    await sandbox.commands.delete_session(session_id)
+
+# 4. Background commands with paged cursor log polling
+bg = await sandbox.commands.run(
+    "python -u long_job.py",
+    opts=RunCommandOpts(background=True, timeout=timedelta(minutes=5)),
 )
-```
-
-To execute a native program without shell parsing, pass an argument list. On Linux,
-this example prints literal `$HOME` and keeps `hello world` as one argument:
-
-```python
-result = await sandbox.commands.run(["printf", "%s\n", "$HOME", "hello world"])
-```
-
-Native argv execution requires an updated execd. See [command execution modes](/architecture/data-plane/execd#command-execution) for executable lookup and platform behavior.
-
-#### Background commands
-
-Start a bounded command, read incremental logs, and check its exit status.
-Command timeout and sandbox TTL are separate settings.
-
-```python
-import time
-from datetime import timedelta
-from opensandbox.models.execd import RunCommandOpts
-
-execution = await sandbox.commands.run(
-    'for i in 1 2 3; do echo "step $i"; sleep 1; done',
-    opts=RunCommandOpts(background=True, timeout=timedelta(seconds=30)),
-)
-if not execution.id:
-    raise RuntimeError("No command ID returned")
 cursor = 0
-deadline = time.monotonic() + 45
 while True:
-    if time.monotonic() >= deadline:
-        await sandbox.commands.interrupt(execution.id)
-        raise TimeoutError("Command did not finish")
-    status = await sandbox.commands.get_command_status(execution.id)
-    logs = await sandbox.commands.get_background_command_logs(execution.id, cursor)
-    print(logs.content, end="")
-    cursor = logs.cursor if logs.cursor is not None else cursor
+    status = await sandbox.commands.get_command_status(bg.id)
+    while True:
+        page = await sandbox.commands.get_background_command_logs(bg.id, cursor)
+        if not page.content or page.cursor is None or page.cursor == cursor:
+            break
+        print(page.content, end="")
+        cursor = page.cursor
     if status.running is False:
-        if status.exit_code != 0:
-            raise RuntimeError(f"Command failed: {status.exit_code}, {status.error}")
         break
     await asyncio.sleep(0.5)
 ```
 
-#### Persistent shell sessions
+Pass `RunCommandOpts(cancel_on_disconnect=True)` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open).
 
-Use a Bash session to preserve shell variables and the working directory across
-commands. Delete the session when finished.
+For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
-```python
-session_id = await sandbox.commands.create_session(working_directory="/tmp")
-try:
-    await sandbox.commands.run_in_session(session_id, "export DEMO=hello")
-    result = await sandbox.commands.run_in_session(session_id, 'echo "$DEMO"; pwd')
-    print("".join(message.text for message in result.logs.stdout))
-finally:
-    await sandbox.commands.delete_session(session_id)
-```
-
-#### Persistent environment variables
-
-Set environment variables that the runtime injects into every subsequent command
-and session — without hand-writing shell escaping against the sandbox env file.
+### File Operations
 
 ```python
-await sandbox.commands.set_env("MY_TOKEN", "it's a safe value")
-```
+from contextlib import aclosing
+from opensandbox.models.filesystem import DirectoryListEntry, SearchEntry, WriteEntry
 
-Keys must match `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are
-stored verbatim; values containing a single quote use the env file's
-double-quoted form, in which shell-style `$NAME` sequences may be expanded
-when the runtime loads the file. The env file is append-only: the
-last write for a key wins. Raises `SandboxException` if the sandbox fails to
-persist the variable. The sync API exposes the same method on
-`sandbox.commands`.
-
-For commands that need filesystem/process isolation within a sandbox, see
-[Isolation Sessions](/guides/isolation-sessions). These are separate from Bash sessions.
-
-### 4. File Operations
-
-Manage files and directories, including read, write, list, delete, and search.
-
-```python
-from opensandbox.models.filesystem import DirectoryListEntry, WriteEntry, SearchEntry
-
-# 1. Write file
+# Write, read, list, search, and delete
 await sandbox.files.write_files([
-    WriteEntry(
-        path="/tmp/hello.txt",
-        data="Hello World",
-        mode=644
-    )
+    WriteEntry(path="/tmp/hello.txt", data="Hello World", mode=644)
 ])
+print(await sandbox.files.read_file("/tmp/hello.txt"))
 
-# 2. Read file
-content = await sandbox.files.read_file("/tmp/hello.txt")
-print(f"Content: {content}")
-
-# List immediate children; search filters by a filename pattern.
 entries = await sandbox.files.list_directory(DirectoryListEntry(path="/tmp", depth=1))
-print([entry.path for entry in entries])
-
-# 3. Search files
-files = await sandbox.files.search(
-    SearchEntry(
-        path="/tmp",
-        pattern="*.txt"
-    )
-)
-for f in files:
-    print(f"Found: {f.path}")
-
-# 4. Delete file
+matches = await sandbox.files.search(SearchEntry(path="/tmp", pattern="*.txt"))
 await sandbox.files.delete_files(["/tmp/hello.txt"])
+
+# Stream large binary downloads (use aclosing if breaking early)
+async with aclosing(await sandbox.files.read_bytes_stream("/tmp/archive.tar.gz")) as chunks:
+    async for chunk in chunks:
+        process(chunk)
+
+# Run file operations as a specific Linux UID/GID
+user_files = sandbox.files_with_identity(1001, 1001)
 ```
 
-For binary data, pass `bytes` to `WriteEntry.data` and use `read_bytes()`;
-use `read_bytes_stream()` for large downloads. `read_file()` and `read_bytes()`
-also accept `offset` and `limit` for partial reads.
+*(For HTTP status and `Content-Range` metadata on partial downloads, check `isinstance(sandbox.files, DownloadFilesystem)` and call `read_bytes_detailed(..., range_header="bytes=0-1023")`.)*
 
-#### File operations with an explicit identity
-
-Bind a filesystem client to a Linux UID and GID:
+To follow changes under a directory, check `isinstance(sandbox.files, WatchFilesystem)` (`WatchFilesystemSync` for `SandboxSync`) and call `watch`. The first event is `init`, once the watch is live; after an `overflow`, some events were lost, so rescan. The watch is not resumed once it ends: an `error` event raises `SandboxException` with code `FILESYSTEM_WATCH_FAILED`, and a cut-off stream (a lost connection, for example) raises one with code `FILESYSTEM_WATCH_INTERRUPTED`. Close the watch from the task that reads it; to stop it from elsewhere, cancel that task.
 
 ```python
-files = sandbox.files_with_identity(1001, 2000)
+from opensandbox.services import WatchFilesystem
+
+files = sandbox.files
+assert isinstance(files, WatchFilesystem)
+async with files.watch("/workspace", recursive=True) as events:
+    async for event in events:
+        print(event.type, event.path, event.new_path)
 ```
 
-Both the asynchronous and synchronous Sandbox clients expose this helper.
-
-The bound client exposes the usual file operations and shares the sandbox
-connection, authentication, and endpoint routing headers. The existing file
-client retains its default identity. Select the UID/GID separately for command
-execution.
-
-This requires Linux and an Execd version that supports filesystem execution
-identity. Unsupported servers return an error; requests never fall back to the
-default filesystem routes. Keep sandbox credentials and identity selection in
-the trusted backend. Linux filesystem permissions apply; this feature does not
-create a tenant isolation boundary. See [Execd](/architecture/data-plane/execd)
-for permission and workspace provisioning details.
-
-### 5. Sandbox Management (Admin)
-
-Use `SandboxManager` for administrative tasks and finding existing sandboxes.
+### Administration & Metrics (`SandboxManager`)
 
 `SandboxFilter`, `SnapshotFilter`, and `TemplateFilter` use 1-based page numbers
 and page sizes from 1 to 200. Omit these fields to use the server defaults. Use
@@ -475,314 +240,91 @@ fail local validation.
 from opensandbox.manager import SandboxManager
 from opensandbox.models.sandboxes import SandboxFilter
 
-# Create manager using async context manager
+# Read live sandbox CPU & memory usage from execd
+metrics = await sandbox.get_metrics()
+
+# List sandboxes or fetch control-plane diagnostics without connecting to execd
 async with await SandboxManager.create(connection_config=config) as manager:
-
-    # First page only; increase page to retrieve subsequent pages.
-    sandboxes = await manager.list_sandbox_infos(
-        SandboxFilter(
-            states=["Running"],
-            page_size=10
-        )
-    )
-
-    for info in sandboxes.sandbox_infos:
-        print(f"Found sandbox: {info.id}")
+    page = await manager.list_sandbox_infos(SandboxFilter(states=["Running"], page_size=20))
+    for item in page.sandbox_infos:
+        print(item.id, item.status.state)
 ```
 
-### Resource metrics
+## Advanced Workflows
 
-Read current sandbox resource usage with `await sandbox.get_metrics()`. This is
-separate from [SDK creation telemetry](/sdks/observability#creation-metrics).
+### Snapshots, Templates & Metadata
 
-## Snapshots, templates, and metadata
+| Task | Method | Guide |
+| --- | --- | --- |
+| Create snapshot (`"full"` or `"rootfsOnly"`) | `sandbox.create_snapshot(name=..., mode=...)` | [Pause & Resume](/guides/pause-resume), [Rootfs-Only Snapshots](/guides/rootfs-only-snapshots) |
+| Inspect / list / delete snapshots | `manager.get_snapshot`, `list_snapshots`, `delete_snapshot` | — |
+| Restore from snapshot | `Sandbox.create(snapshot_id=..., connection_config=config)` | — |
+| Build & manage Fast Sandbox templates | `manager.create_template`, `get_template`, `list_templates`, `delete_template` | [OCI Templates](/guides/oci-templates) |
+| Create from `Succeeded` template | `Sandbox.create_from_template(template_id, timeout=..., connection_config=config)` | — |
+| Update or delete metadata (`None` deletes) | `sandbox.patch_metadata({"team": "ai", "old": None})` | [Configuration](/getting-started/configuration#updating-kubernetes-pod-labels-from-metadata) |
 
-| Operation | Public API |
-| --- | --- |
-| Snapshot a sandbox | `sandbox.create_snapshot(name=...)` or `manager.create_snapshot(sandbox_id, name=...)` |
-| Inspect/list/delete snapshots | `manager.get_snapshot`, `list_snapshots`, `delete_snapshot` |
-| Restore a snapshot | `Sandbox.create(snapshot_id=..., connection_config=config)` |
-| Manage Fsb templates | `manager.create_template`, `get_template`, `list_templates`, `delete_template` |
-| Create from a published template | `Sandbox.create_from_template(template_id, timeout=..., connection_config=config)` |
-| Patch metadata | `sandbox.patch_metadata` or `manager.patch_sandbox_metadata` |
-
-These APIs also exist on the synchronous SDK. Snapshot creation and template
-builds are asynchronous: inspect status before restoring or using a template.
-Templates must reach `Succeeded`; template-backed creation requires a TTL and
-inherits environment, resources, volumes, and lifecycle hooks from the template.
-Metadata patch values add/replace keys; `None` deletes a key.
-See the [lifecycle contract](/api/#1-sandbox-lifecycle-yml) for backend constraints.
-
-Snapshot support depends on the runtime and server configuration. Renew the source
-sandbox first if its remaining TTL may expire during snapshot creation. This example
-waits up to 15 minutes, restores a new sandbox, and retains the snapshot for reuse:
+Optional `env` on `create_from_template` requires `extensions={"bootstrap.execd.runtime-init": "enable"}` and applies to new standard commands and bash/PTY sessions without restarting the prewarmed entrypoint; enabling `bootstrap.execd.runtime-init` requires a pool with `runtime-init` support. See [per-create environment variables](/guides/oci-templates#per-create-environment-variables) for prerequisites.
 
 ```python
-import time
-from opensandbox.manager import SandboxManager
+import asyncio
+from datetime import timedelta
 
+# Create a portable rootfs-only snapshot (Fast Sandbox) or default "full" snapshot
+snap = await sandbox.create_snapshot(name="workspace-v1", mode="rootfsOnly")
 async with await SandboxManager.create(connection_config=config) as manager:
-    snapshot = await sandbox.create_snapshot(name="demo")
-    print("Snapshot:", snapshot.id)
-    deadline = time.monotonic() + 900
-    while True:
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"Snapshot {snapshot.id} is not ready")
-        snapshot = await manager.get_snapshot(snapshot.id)
-        if snapshot.status.state == "Ready":
-            break
-        if snapshot.status.state == "Failed":
-            raise RuntimeError(snapshot.status.message)
+    while (snap := await manager.get_snapshot(snap.id)).status.state not in ("Ready", "Failed"):
         await asyncio.sleep(2)
-    restored = await Sandbox.create(snapshot_id=snapshot.id, connection_config=config)
-    try:
-        print(restored.id)
-    finally:
-        await restored.destroy()
-    # When no longer needed: await manager.delete_snapshot(snapshot.id)
-```
 
-Create from an existing template after its build reaches `Succeeded`:
+restored = await Sandbox.create(snapshot_id=snap.id, connection_config=config)
 
-```python
-from datetime import timedelta
-
+# Or boot from a pre-built Fast Sandbox template (TTL is required)
 templated = await Sandbox.create_from_template(
-    "your-published-template-id",
-    timeout=timedelta(minutes=10),
-    connection_config=config,
-)
-```
-
-Add, replace, or remove metadata on a running sandbox:
-
-```python
-await sandbox.patch_metadata({"project": "demo", "obsolete-key": None})
-```
-
-## Configuration
-
-### 1. Connection Configuration
-
-The `ConnectionConfig` class manages API server connection settings.
-
-| Parameter         | Description                                | Default                      | Environment Variable   |
-| ----------------- | ------------------------------------------ | ---------------------------- | ---------------------- |
-| `api_key`         | API Key for authentication                 | Optional; needed when server auth is enabled | `OPEN_SANDBOX_API_KEY` |
-| `domain`          | The endpoint domain of the sandbox service | `localhost:8080` | `OPEN_SANDBOX_DOMAIN`  |
-| `protocol`        | HTTP protocol (http/https)                 | `http`                       | -                      |
-| `request_timeout` | Timeout for API requests                   | 30 seconds                   | -                      |
-| `debug`           | Enable debug logging for HTTP requests     | `False`                      | -                      |
-| `headers`         | Custom HTTP headers                        | Empty                        | -                      |
-| `follow_redirects` | Follow HTTP redirects for SDK requests    | `False`                      | -                      |
-| `event_hooks`     | Additional httpx hooks for adapter clients | Empty                        | -                      |
-| `transport`       | Shared httpx transport (pool/proxy/retry); custom transports must honor request timeouts  | SDK-created per instance     | -                      |
-| `retry_policy`    | Automatic retry policy for non-streaming requests (see [Automatic retries](#_2-automatic-retries)) | Enabled (`RetryPolicy()`) | -                 |
-| `use_server_proxy` | Use sandbox server as proxy for execd/endpoint requests (e.g. when client cannot reach the sandbox directly) | `False` | -                      |
-| `disable_metrics` | Disable SDK create-latency telemetry (see [SDK Telemetry](/sdks/observability#creation-metrics)) | `False` | `OPENSANDBOX_DISABLE_METRICS` |
-| `enable_tracing` | Enable OpenTelemetry tracing for pool warmup (see [SDK Tracing](/sdks/observability#pool-warmup-tracing)) | `False` | - |
-
-The Python Code Interpreter inherits the sandbox's connection configuration.
-With `use_server_proxy=True`, context requests and streamed code execution include
-the configured API key in `OPEN-SANDBOX-API-KEY` for server authentication. In direct
-mode, the SDK does not automatically attach this key to code execution requests.
-This applies to both the asynchronous and synchronous APIs.
-
-When `follow_redirects` is enabled, same-origin redirects preserve request
-headers. An origin is the combination of scheme, host, and port, so changing
-any of those values is cross-origin. Before following a cross-origin redirect,
-the SDK removes every header whose name starts with `OPEN-SANDBOX-` or
-`OPENSANDBOX-` (case-insensitive). Other custom headers are not stripped
-automatically.
-
-File uploads never follow redirects, even when `follow_redirects` is enabled,
-because streamed or file-backed multipart request bodies cannot always be
-safely replayed. This applies to both direct chunked uploads and uploads through
-the server proxy. A redirect response from an upload is surfaced as a
-`SandboxApiException` with the original 3xx status.
-
-`ConnectionConfig.event_hooks` accepts async httpx hooks, while
-`ConnectionConfigSync.event_hooks` accepts synchronous hooks. Configured
-request hooks run before the SDK safety hook, so they cannot re-add protected
-OpenSandbox headers to a cross-origin request. Lifecycle telemetry honors
-`follow_redirects` and the SDK safety hook, but does not invoke configured user
-hooks.
-
-```python
-from datetime import timedelta
-
-# 1. Basic configuration
-config = ConnectionConfig(
-    api_key="your-key",
-    domain="api.opensandbox.io",
-    request_timeout=timedelta(seconds=60)
-)
-
-# 2. Advanced: Custom headers and custom transport
-# If you create many Sandbox instances, configuring a shared transport is recommended to optimize resource usage.
-# SDK default keep-alive is 30 seconds for its own transports.
-import httpx
-
-config = ConnectionConfig(
-    api_key="your-key",
-    domain="api.opensandbox.io",
-    headers={
-        "X-Custom-Header": "value",
-        "X-Request-ID": "trace-123",
-    },
-    transport=httpx.AsyncHTTPTransport(
-        limits=httpx.Limits(
-            max_connections=100,
-            max_keepalive_connections=50,
-            keepalive_expiry=30.0,
-        )
-    ),
-)
-
-# If you provide a custom transport, you are responsible for closing it:
-# await config.transport.aclose()
-```
-
-### 2. Automatic retries
-
-The SDK retries transient failures automatically. `ConnectionConfig` /
-`ConnectionConfigSync` install a retry wrapper around the default shared
-transport, controlled by `retry_policy` (`opensandbox.transport.RetryPolicy`).
-
-Default behavior:
-
-- **Enabled by default.** Idempotent methods (`GET/HEAD/PUT/DELETE/OPTIONS`)
-  are retried on `429`, `502`, `503`, and on pre-send transport failures
-  (DNS, TCP connect, TLS handshake, fresh-connection reset).
-- **`POST`/`PATCH` are never retried on a status code by default**, since the
-  request may already have been applied server-side. Pre-send transport
-  failures (before any byte is written) are still retried for these methods.
-- Up to `3` retries with decorrelated-jitter exponential backoff, honoring a
-  server `Retry-After` header (capped at 60s).
-- **SSE / streaming requests bypass retry** entirely (bodies are not
-  replayable).
-
-::: warning Behavior change
-Retries are on by default. This can increase the number of HTTP attempts and
-tail latency compared to earlier SDK versions. If you rely on fast-fail
-semantics, opt out explicitly with `RetryPolicy.disabled()`.
-:::
-
-```python
-from datetime import timedelta
-
-from opensandbox.transport import RetryPolicy
-
-# Fast-fail: never retry (also skips fresh-connection recovery).
-config = ConnectionConfig(
-    api_key="your-key",
-    domain="api.opensandbox.io",
-    retry_policy=RetryPolicy.disabled(),
-)
-
-# Custom policy: more retries, an overall wall-clock deadline, and an
-# opt-in to retry POST/PATCH on 503 (only safe if your endpoints are
-# idempotent).
-from http import HTTPStatus
-
-config = ConnectionConfig(
-    api_key="your-key",
-    domain="api.opensandbox.io",
-    retry_policy=RetryPolicy(
-        max_retries=5,
-        overall_deadline=timedelta(seconds=20),
-        retryable_status_codes_non_idempotent=frozenset(
-            {HTTPStatus.SERVICE_UNAVAILABLE}
-        ),
-    ),
-)
-```
-
-::: info
-If you pass a custom `transport`, the SDK does **not** wrap it; installing
-retry behavior is then your responsibility.
-:::
-
-### 3. Sandbox Creation Configuration
-
-The `Sandbox.create()` allows configuring the sandbox environment.
-
-| Parameter       | Description                              | Default                         |
-| --------------- | ---------------------------------------- | ------------------------------- |
-| `image`    | Docker image specification               | One of image or snapshot ID |
-| `timeout`       | Automatic termination timeout            | 10 minutes                      |
-| `entrypoint`    | Container entrypoint command             | `["tail", "-f", "/dev/null"]`   |
-| `resource`      | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}` |
-| `env`           | Environment variables                    | Empty                           |
-| `metadata`      | Custom metadata tags                     | Empty                           |
-| `network_policy` | Optional outbound network policy (egress) | -                             |
-| `credential_proxy` | Optional Credential Vault proxy startup settings | -                     |
-| `ready_timeout` | Total budget for endpoint publication and health checks | 30 seconds                      |
-| `snapshot_id` | Restore a snapshot instead of passing `image` | - |
-| `resource_requests` | Kubernetes resource requests; must not exceed limits | - |
-| `lifecycle` | Pre-start and periodic hooks | - |
-| `platform` | OS/architecture constraint | - |
-| `volumes` | Host, PVC, or OSSFS mounts | - |
-| `secure_access` | Require endpoint access credentials | `False` |
-| `skip_health_check` | Skip health checks; endpoint publication is still awaited | `False` |
-
-::: warning
-Metadata keys under `opensandbox.io/` are reserved for system-managed labels and will be rejected by the server.
-:::
-
-```python
-from datetime import timedelta
-
-from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
-
-sandbox = await Sandbox.create(
-    "python:3.11",
-    connection_config=config,
+    "tpl-python-agent",
     timeout=timedelta(minutes=30),
-    resource={"cpu": "2", "memory": "4Gi"},
-    env={"PYTHONPATH": "/app"},
-    metadata={"project": "demo"},
-    network_policy=NetworkPolicy(
-        defaultAction="deny",
-        egress=[NetworkRule(action="allow", target="pypi.org")],
-    ),
+    connection_config=config,
 )
 ```
 
-### 4. Runtime Egress Policy Updates
+### Lifecycle Hooks, Idle & Renewal Policies
 
-Runtime egress policy routing depends on the sandbox origin.
-For image-backed sandboxes, the SDK resolves port `18080` and calls the sidecar
-`/policy` API. For template-backed sandboxes (including restored template snapshots),
-the SDK detects `OPEN-SANDBOX-ORIGIN: template` and routes policy operations through
-the lifecycle `/sandboxes/{sandboxId}/networkpolicy` API.
-
-Patch uses merge semantics:
-- Incoming rules take priority over existing rules with the same `target`.
-- Existing rules for other targets remain unchanged.
-- Within a single patch payload, the first rule for a `target` wins.
-- The current `defaultAction` is preserved.
+Configure startup/periodic commands ([Lifecycle Hooks](/guides/lifecycle-hooks), Kubernetes containers) and traffic-driven TTL extension ([Renew-on-Access](/guides/renew-on-access), Docker and Kubernetes containers) via `lifecycle` on `Sandbox.create()`, or configure idle auto-pause ([Auto-Pause & Wake-on-Access](/guides/auto-pause-wake), Fast Sandbox only) via `idle_policy` on `Sandbox.create_from_template()`:
 
 ```python
-from opensandbox.models.sandboxes import NetworkRule
+from datetime import timedelta
+from opensandbox.models.sandboxes import (
+    IdlePolicy,
+    LifecycleHook,
+    PeriodicLifecycleHook,
+    RenewalPolicy,
+    SandboxLifecycle,
+)
 
-policy = await sandbox.get_egress_policy()
+# Kubernetes container sandbox: pre-start/periodic hooks + renew-on-access
+sandbox = await Sandbox.create(
+    "ubuntu:24.04",
+    timeout=timedelta(hours=4),
+    connection_config=config,
+    lifecycle=SandboxLifecycle(
+        pre_start=LifecycleHook(command=["sh", "-c", "echo init > /tmp/ready"], timeout_seconds=120),
+        periodic=[PeriodicLifecycleHook(name="heartbeat", schedule="@every 5m", command=["date"])],
+        renewal_policy=RenewalPolicy(extend_seconds=3600),
+    ),
+)
 
-await sandbox.patch_egress_rules(
-    [
-        NetworkRule(action="allow", target="www.github.com"),
-        NetworkRule(action="deny", target="pypi.org"),
-    ]
+# Fast Sandbox template: auto-pause & wake-on-access
+fsb = await Sandbox.create_from_template(
+    "tpl-python-agent",
+    timeout=timedelta(hours=4),
+    connection_config=config,
+    idle_policy=IdlePolicy(idle_timeout_seconds=300, on_idle="pause", wake_on_access=True),
 )
 ```
 
-### 5. Credential Vault
+When calling a paused sandbox enabled for wake-on-access, the SDK automatically honors `503` responses carrying `OpenSandbox-Wake: expired` + `Retry-After` (up to 5 attempts / 60s across HTTP and SSE stream startups), raising `SandboxWakeTimeoutException` only if restoration exceeds the client wake budget.
 
-Credential Vault requires a sandbox-side egress service and is unavailable for
-template-backed sandboxes. It injects outbound credentials from the egress sidecar while
-keeping real secrets out of sandbox environment variables, commands, files, and
-logs. Create the sandbox with `credential_proxy` enabled, then write credentials
-and bindings through `sandbox.credential_vault`.
+### Network Policy & Credential Vault
+
+Enforce outbound FQDN/CIDR rules ([Sandbox Network Security](/guides/network-security)) and inject secrets at the egress proxy without exposing tokens inside the sandbox ([Credential Vault](/guides/credential-vault)). The SDK routes calls automatically for both container sidecars and template-backed sandboxes:
 
 ```python
 from opensandbox.models.sandboxes import (
@@ -794,7 +336,7 @@ from opensandbox.models.sandboxes import (
 )
 
 sandbox = await Sandbox.create(
-    "python:3.11",
+    "python:3.12",
     connection_config=config,
     network_policy=NetworkPolicy(
         defaultAction="deny",
@@ -804,20 +346,83 @@ sandbox = await Sandbox.create(
 )
 
 await sandbox.credential_vault.create(
-    credentials=[Credential(name="api-token", source={"value": "<token>"})],
+    credentials=[Credential(name="api-token", source={"value": "<secret-token>"})],
     bindings=[
         CredentialBinding(
             name="api-token",
-            match={
-                "schemes": ["https"],
-                "hosts": ["api.example.com"],
-                "paths": ["/v1/*"],
-            },
+            match={"schemes": ["https"], "hosts": ["api.example.com"], "paths": ["/v1/*"]},
             auth={"type": "apiKey", "name": "x-api-key", "credential": "api-token"},
         )
     ],
 )
+
+# Mutate egress rules at runtime (merges by target; preserves defaultAction)
+await sandbox.patch_egress_rules([NetworkRule(action="allow", target="pypi.org")])
 ```
 
-See [Credential Vault](/guides/credential-vault) for auth types, binding
-guidance, and Git/curl examples.
+### Client Pool & Observability
+
+Use `SandboxPoolAsync` or `SandboxPoolSync` to maintain a pre-warmed client-side buffer backed by in-memory or Redis state stores — see [Client Pool](/guides/client-pool) and [SDK Observability](/sdks/observability).
+
+## Configuration & Retries
+
+### `ConnectionConfig`
+
+Reuse a single `ConnectionConfig` across sandboxes to share TLS certificate loading (or pass a shared `httpx.AsyncHTTPTransport` / `httpx.HTTPTransport` to share connection pools across many sandboxes; close custom transports yourself when finished).
+
+| Parameter | Default | Env Fallback | Description |
+| --- | --- | --- | --- |
+| `domain` | `"localhost:8080"` | `OPEN_SANDBOX_DOMAIN` | Server `host[:port]` or base URL |
+| `api_key` | `None` | `OPEN_SANDBOX_API_KEY` | Lifecycle API key (`OPEN-SANDBOX-API-KEY`) |
+| `protocol` | `"http"` | — | `"http"` or `"https"` |
+| `request_timeout` | `30s` | — | Per-request timeout (SSE streams allow `max(request_timeout, 30s)` between chunks) |
+| `headers` | `{}` | — | Extra HTTP headers (OpenSandbox auth tokens are automatically stripped on cross-origin redirects) |
+| `follow_redirects` | `False` | — | Follow redirects unless they turn a write into GET (see below). File uploads never follow redirects. |
+| `transport` | Per-instance | — | Custom `httpx` transport (bypasses built-in `retry_policy` wrapper) |
+| `retry_policy` | `RetryPolicy()` | — | Automatic transient-error retry policy |
+| `enable_tracing` | `False` | — | Emit OpenTelemetry spans during [pool warmup](/sdks/observability#pool-warmup-tracing) |
+| `disable_metrics` | `False` | `OPENSANDBOX_DISABLE_METRICS` | Opt out of [create-latency reporting](/sdks/observability#creation-metrics) |
+
+With `follow_redirects=True`, the Python SDK raises `SandboxApiException` before following a redirect that would turn a write into a GET. An apparent success from the redirect target could otherwise hide a lost write. Use the final URL directly or configure the proxy to return 307 or 308.
+
+The SDKs reject only the method changes their HTTP clients would make. For example, a 302 after PUT raises in Python but preserves PUT in JavaScript.
+
+| Redirect | Writes rejected by Python (httpx) | Writes rejected by JavaScript (Fetch) |
+| --- | --- | --- |
+| 301 | POST | POST |
+| 302 | All methods except GET and HEAD | POST |
+| 303 | All methods except GET and HEAD | All methods except GET and HEAD |
+| 307, 308 | None | None |
+
+GET and HEAD keep their usual redirect behavior. The table assumes the redirect status is visible and the body can be replayed. Browsers hide manual redirect details, so the JavaScript SDK rejects opaque redirects for writes even on 307 or 308.
+
+The tenant API key is never sent to a sandbox that the client connects to directly: requests to a sandbox's own services (commands, files, metrics, network policy) drop `OPEN-SANDBOX-API-KEY`, including a key supplied through `headers`. Only the deprecated server-proxy mode attaches the key to those requests, and there a key supplied through `headers` or by the endpoint still wins over `api_key`, whatever its casing.
+
+### `Sandbox.create()` Options
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `image` / `snapshot_id` | — | Container image or snapshot ID (omit both only for `extensions={"poolRef": "..."}` pool-only claims) |
+| `timeout` | `10m` | Sandbox TTL (`timedelta`, or `None` to disable automatic expiration) |
+| `entrypoint` | `["tail", "-f", "/dev/null"]` | Workload entrypoint command list |
+| `resource` / `resource_requests` | `{"cpu": "1", "memory": "2Gi"}` / `None` | Resource limits and optional Kubernetes requests |
+| `env` / `metadata` | `{}` / `{}` | Environment variables and custom labels (`opensandbox.io/*` is reserved) |
+| `volumes` | `None` | `host`, `pvc`, or `ossfs` volume mounts |
+| `network_policy` / `credential_proxy` | `None` | Outbound egress policy and Credential Vault proxy toggle |
+| `lifecycle` | `None` | `SandboxLifecycle` hooks, `idle_policy`, and `renewal_policy` |
+| `secure_access` | `False` | Request [Secure Access](/guides/secure-access) endpoint credentials on Kubernetes |
+| `ready_timeout` / `skip_health_check` | `30s` / `False` | Readiness wait budget and health-probe toggle |
+| `extensions` | `{}` | Provider extensions (e.g. `{"poolRef": "python-pool"}`) |
+
+### Automatic Retries
+
+By default, `RetryPolicy()` retries idempotent requests (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) up to 3 times with decorrelated-jitter backoff on `429`, `502`, `503`, and pre-send network errors (`POST`/`PATCH` retry only pre-send connection failures before any bytes are written). Opt out for fast-fail behavior with `RetryPolicy.disabled()`:
+
+```python
+from opensandbox.transport import RetryPolicy
+
+fast_fail_config = ConnectionConfig(
+    domain="localhost:8080",
+    retry_policy=RetryPolicy.disabled(),
+)
+```

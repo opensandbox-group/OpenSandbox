@@ -14,6 +14,7 @@
 # limitations under the License.
 #
 import asyncio
+import json
 from datetime import timedelta
 
 import httpx
@@ -21,7 +22,11 @@ import pytest
 
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import SandboxApiException, SandboxReadyTimeoutException
+from opensandbox.exceptions import (
+    InvalidArgumentException,
+    SandboxApiException,
+    SandboxReadyTimeoutException,
+)
 from opensandbox.sandbox import Sandbox
 from opensandbox.sync.sandbox import SandboxSync
 
@@ -62,6 +67,111 @@ def responder(calls, failures=2, code=CODE, status=404):
 
 def endpoint_calls(calls, port):
     return [p for p in calls if p.endswith(f"/{port}")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(("options", "expected"), [
+    ({"image": "python:3.11"}, ["tail", "-f", "/dev/null"]),
+    ({"snapshot_id": "snap"}, None),
+    ({"snapshot_id": "snap", "entrypoint": []}, []),
+    ({"snapshot_id": "snap", "entrypoint": ["python", "app.py"]}, ["python", "app.py"]),
+], ids=["image-default", "snapshot-omitted", "snapshot-empty", "snapshot-command"])
+async def test_create_entrypoint_on_wire(sync, options, expected):
+    payloads = []
+    respond = responder([], failures=0)
+
+    def handle(request):
+        if request.method == "POST":
+            payloads.append(json.loads(request.content))
+        return respond(request)
+
+    config = ConnectionConfigSync if sync else ConnectionConfig
+    connection = config(transport=httpx.MockTransport(handle), disable_metrics=True)
+    if sync:
+        with SandboxSync.create(connection_config=connection, skip_health_check=True, **options):
+            pass
+    else:
+        async with await Sandbox.create(connection_config=connection, skip_health_check=True, **options):
+            pass
+
+    [payload] = payloads
+    if expected is None:
+        assert "entrypoint" not in payload
+    else:
+        assert payload["entrypoint"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"snapshot_id": "snap"}, {"cpu": "1", "memory": "2Gi"}),
+        ({"snapshot_id": "snap", "inherit_snapshot_resources": True}, None),
+        (
+            {
+                "snapshot_id": "snap",
+                "inherit_snapshot_resources": True,
+                "resource": {"memory": "4Gi"},
+            },
+            {"memory": "4Gi"},
+        ),
+    ],
+    ids=["snapshot-default", "snapshot-inherit", "snapshot-partial-override"],
+)
+async def test_create_snapshot_resource_limits_on_wire(sync, options, expected):
+    payloads = []
+    respond = responder([], failures=0)
+
+    def handle(request):
+        if request.method == "POST":
+            payloads.append(json.loads(request.content))
+        return respond(request)
+
+    if sync:
+        connection = ConnectionConfigSync(transport=httpx.MockTransport(handle), disable_metrics=True)
+        with SandboxSync.create(connection_config=connection, skip_health_check=True, **options):
+            pass
+    else:
+        connection = ConnectionConfig(transport=httpx.MockTransport(handle), disable_metrics=True)
+        async with await Sandbox.create(connection_config=connection, skip_health_check=True, **options):
+            pass
+
+    [payload] = payloads
+    assert payload["snapshotId"] == "snap"
+    if expected is None:
+        assert "resourceLimits" not in payload
+    else:
+        assert payload["resourceLimits"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_create_inherit_snapshot_resources_requires_snapshot_id(sync):
+    called = False
+
+    def handle(_request):
+        nonlocal called
+        called = True
+        return httpx.Response(500)
+
+    with pytest.raises(InvalidArgumentException, match="inherit_snapshot_resources requires a snapshot ID"):
+        if sync:
+            SandboxSync.create(
+                extensions={"poolRef": "python-pool"},
+                inherit_snapshot_resources=True,
+                connection_config=ConnectionConfigSync(transport=httpx.MockTransport(handle), disable_metrics=True),
+                skip_health_check=True,
+            )
+        else:
+            await Sandbox.create(
+                extensions={"poolRef": "python-pool"},
+                inherit_snapshot_resources=True,
+                connection_config=ConnectionConfig(transport=httpx.MockTransport(handle), disable_metrics=True),
+                skip_health_check=True,
+            )
+    assert not called
 
 
 @pytest.mark.asyncio
@@ -138,6 +248,35 @@ def create(request):
             await sandbox.close()
 
     return run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("template", [False, True], ids=["image", "template"])
+@pytest.mark.parametrize("skip_health_check", [False, True])
+@pytest.mark.parametrize("seconds", [0, -1])
+async def test_invalid_ready_timeout_sends_no_create_request(
+    sync: bool, template: bool, skip_health_check: bool, seconds: int
+) -> None:
+    calls: list[str] = []
+    config = ConnectionConfigSync if sync else ConnectionConfig
+    sandbox = SandboxSync if sync else Sandbox
+    launch = sandbox.create_from_template if template else sandbox.create
+    source = "tpl-test" if template else "python:3.11"
+    options = {
+        "connection_config": config(
+            transport=httpx.MockTransport(responder(calls)), disable_metrics=True
+        ),
+        "timeout": timedelta(minutes=10),
+        "ready_timeout": timedelta(seconds=seconds),
+        "skip_health_check": skip_health_check,
+    }
+    with pytest.raises(InvalidArgumentException, match="Ready timeout"):
+        if sync:
+            launch(source, **options)
+        else:
+            await launch(source, **options)
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -352,3 +491,44 @@ async def test_async_create_sibling_cancellation_preserves_original_error():
     # The sibling was genuinely mid-retry when the failure surfaced.
     assert endpoint_calls(calls, 18080)
     assert calls.count("/v1/sandboxes/sbx-created") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owned", [True, False], ids=["sdk-owned", "caller-owned"])
+async def test_cancelled_create_rollback_releases_only_owned_transport(monkeypatch, owned):
+    rollback_started = asyncio.Event()
+
+    class TrackingTransport(httpx.MockTransport):
+        close_calls = 0
+
+        async def aclose(self):
+            self.close_calls += 1
+            await super().aclose()
+
+    async def respond(request):
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(202, json=CREATE_RESPONSE)
+        if request.method == "GET" and "/endpoints/" in request.url.path:
+            return httpx.Response(400, json={"code": "TEST", "message": "endpoint unavailable"})
+        if request.method == "DELETE" and request.url.path == "/v1/sandboxes/sbx-created":
+            rollback_started.set()
+            await asyncio.Future()
+        raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+    transport = TrackingTransport(respond)
+    if owned:
+        monkeypatch.setattr(ConnectionConfig, "new_owned_transport", lambda _self, **_kwargs: transport)
+    config = ConnectionConfig(transport=None if owned else transport, disable_metrics=True)
+    task = asyncio.create_task(Sandbox.create("python:3.11", connection_config=config))
+    try:
+        await asyncio.wait_for(rollback_started.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert transport.close_calls == int(owned)
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if not transport.close_calls:
+            await transport.aclose()

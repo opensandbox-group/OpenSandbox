@@ -24,6 +24,7 @@ drain expiry, and fail-closed boundaries.
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import hashlib
 import importlib.util
@@ -67,6 +68,7 @@ _SYSTEM_MODULES = (
     "tls_decision",
     "decision_snapshot",
     "host_selectors",
+    "static_passthrough",
 )
 
 
@@ -112,7 +114,7 @@ class _Headers:
             value for key, value in self._values.items() if key.lower() == name.lower()
         ]
 
-    def items(self) -> list[tuple[str, str]]:
+    def items(self, multi: bool = False) -> list[tuple[str, str]]:
         return list(self._values.items())
 
     def __setitem__(self, name: str, value: str) -> None:
@@ -159,7 +161,8 @@ class _ClientHelloData:
     ) -> None:
         self.client_hello = _ClientHello(sni, extensions)
         client = client_conn if client_conn is not None else _ClientConn(sni)
-        self.context = types.SimpleNamespace(client=client)
+        self.context = types.SimpleNamespace(
+            client=client, server=types.SimpleNamespace(address=("192.0.2.1", 443)))
         self.ignore_connection = False
 
     @property
@@ -215,6 +218,15 @@ class _Flow:
         self.live = False
 
 
+def _drive_async_hook(hook):
+    """Run the async requestheaders hook synchronously, like mitmproxy."""
+
+    def run(*args, **kwargs):
+        return asyncio.run(hook(*args, **kwargs))
+
+    return run
+
+
 def _load_system_module() -> Any:
     mitmproxy = types.ModuleType("mitmproxy")
     mitmproxy.ctx = types.SimpleNamespace(
@@ -231,6 +243,7 @@ def _load_system_module() -> Any:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module.requestheaders = _drive_async_hook(module.requestheaders)
     return module
 
 
@@ -283,16 +296,17 @@ def _sort_bindings(bindings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(bindings, key=lambda item: item["name"])
 
 
-def _system_with_live_runtime() -> tuple[Any, Any, Any]:
+def _system_with_live_runtime(static_json="[]") -> tuple[Any, Any, Any]:
     # Load the system module first: it installs the fake mitmproxy package
     # that the mitmscripts modules import at module scope.
     system = _load_system_module()
     from credential_bound import LiveRuntime
     from revision_publication import LiveReceiver
+    from static_passthrough import parse_handoff
 
     receiver = LiveReceiver(
         CONTROL, SUBJECT, max_snapshot_bytes=1 << 20, capacity=64, request_capacity=256,
-        drain_timeout_seconds=1,
+        drain_timeout_seconds=1, static_passthrough=parse_handoff(static_json),
     )
     runtime = LiveRuntime(receiver, identity=(CONTROL, SUBJECT))
     system._live_runtime = runtime
@@ -337,6 +351,22 @@ class CredentialBoundTLSTest(unittest.TestCase):
         self.assertFalse(data.client_conn.closed)
         self.assertIsNotNone(self.runtime.token_for(data.client_conn))
 
+    def test_repeated_handshake_replaces_exact_connection_token(self) -> None:
+        self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
+        data = _ClientHelloData("api.example.com")
+        self.system.tls_clienthello(data)
+        first = self.runtime.token_for(data.client_conn)
+        self.assertIs(self.runtime._connection_for_token(first), data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(replace(first)))
+        self.system.tls_clienthello(data)
+        second = self.runtime.token_for(data.client_conn)
+        self.assertIsNot(first, second)
+        self.assertIsNone(self.runtime._connection_for_token(first))
+        self.assertIs(self.runtime._connection_for_token(second), data.client_conn)
+        self.runtime.client_disconnected(data.client_conn)
+        self.assertIsNone(self.runtime._connection_for_token(second))
+        self.assertFalse(self.runtime._token_clients)
+
     def test_unbound_host_passes_through(self) -> None:
         self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
         data = _ClientHelloData("other.example.com")
@@ -358,25 +388,40 @@ class CredentialBoundTLSTest(unittest.TestCase):
         self.assertFalse(data.ignore_connection)
         self.assertTrue(data.client_conn.closed)
 
-    def test_legacy_ignore_hosts_static_passthrough_wins(self) -> None:
-        import mitmproxy as fake_mitmproxy
-
-        fake_mitmproxy.ctx.options.ignore_hosts = ["^ignored\\."]
-
-        class _WithOptions:
-            def __enter__(self) -> None:
-                return None
-
-            def __exit__(self, *_args: object) -> bool:
-                return True
-
-        # ctx is shared per module load; patch the option directly.
-        self.system.ctx.options.ignore_hosts = ["^ignored\\."]
-        self._install([_binding("api", "api.example.com", "token-v1")], ["token-v1"], 1)
+    def test_live_never_uses_dynamic_ignore_hosts(self) -> None:
+        self.system.ctx.options.ignore_hosts = [".*"]
         data = _ClientHelloData("ignored.example.com")
         self.system.tls_clienthello(data)
-        self.assertTrue(data.ignore_connection)
-        self.assertFalse(data.client_conn.closed)
+        self.assertFalse(data.ignore_connection)
+        self.assertTrue(data.client_conn.closed)
+
+    def test_static_hook_uses_original_destination_without_snapshot_or_registry(self) -> None:
+        self.system, self.receiver, self.runtime = _system_with_live_runtime('["*.example.com"]')
+        self.assertIs(self.runtime.static_passthrough, self.receiver.static_passthrough)
+        self.assertIs(self.runtime.static_passthrough, self.receiver._publisher.static_passthrough)
+        for owner in (self.runtime, self.receiver, self.receiver._publisher):
+            with self.assertRaises(AttributeError):
+                owner.static_passthrough = ()
+        for address, expected in ((("192.0.2.1", 443), True), (("192.0.2.1", 80), False),
+                                  (("192.0.2.1", 8443), False), (None, False),
+                                  (("192.0.2.1", True), False), (("192.0.2.1", "443"), False),
+                                  (["192.0.2.1", 443], False), (("", 443), False)):
+            with self.subTest(address=address):
+                data = _ClientHelloData("A.B.Example.com.")
+                data.context.server = types.SimpleNamespace(address=address, peername=None)
+                self.system.tls_clienthello(data)
+                self.assertEqual(data.ignore_connection, expected)
+                self.assertEqual(data.client_conn.closed, not expected)
+                self.assertIsNone(self.runtime.token_for(data.client_conn))
+                self.assertEqual(len(self.runtime.registry._entries), 0)
+        for sni, extensions in ((None, []), ("a.example.com", [(0xFE0D, b"ech")])):
+            data = _ClientHelloData(sni, extensions=extensions)
+            data.context.server = types.SimpleNamespace(address=None)
+            self.system.tls_clienthello(data)
+            self.assertTrue(data.ignore_connection)
+        self.receiver.close()
+        result = self.runtime.admit_tls("a.example.com", destination_port=443)
+        self.assertEqual(result.action, "deny")
 
     def test_registry_exhaustion_closes_new_bound_connection(self) -> None:
         # capacity=64 in setUp: admit 64 connections first.
@@ -427,6 +472,31 @@ class CredentialBoundRequestTest(unittest.TestCase):
         self.system.tls_clienthello(data)
         self.assertFalse(conn.closed)
         return _Flow(client_conn=conn, host=host)
+
+    def test_exchange_sidecar_awaits_resolve_with_pinned_snapshot(self) -> None:
+        from urllib.parse import parse_qs, urlsplit
+        item = _binding("exchange", "api.example.com", "")
+        item.update(headers=[], substitutions=[], exchange={"credential": "spi-signer"})
+        payload = _decision_payload([item], [], 2)
+        revision = _revision(payload, 2, 2)
+        self.receiver.prepare(revision, payload)
+        self.receiver.commit(revision)
+        flow = self._admitted_flow()
+        calls = []
+        def resolve(socket, timeout, path, payload):
+            calls.append(path)
+            admission = json.loads(parse_qs(urlsplit(path).query)["admission"][0])
+            self.assertEqual(admission["subjectKey"], "")
+            self.assertEqual(admission["revision"]["digest"], revision.digest)
+            return dict(revision=2, binding="exchange", headers=[dict(name="Authorization", value="resolved")],
+                        redactions=["resolved"], suppressHeaders=["authorization"])
+        with mock.patch.object(self.system, "_resolve_exchange_http", side_effect=resolve), \
+                mock.patch.object(self.system, "_flow_client_ip", side_effect=AssertionError("IP lookup")):
+            self.system.requestheaders(flow)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(flow.request.headers.get("Authorization"), "resolved")
+        self.system.response(flow)
+        self.assertEqual(self.runtime.registry.request_count, 0)
 
     def test_authorized_request_receives_credential(self) -> None:
         flow = self._admitted_flow()
@@ -510,12 +580,12 @@ class CredentialBoundRequestTest(unittest.TestCase):
 
     def test_plain_http_is_untouched(self) -> None:
         conn = _ClientConn(sni="api.example.com")
-        data = _ClientHelloData("api.example.com", conn)
-        self.system.tls_clienthello(data)
         flow = _Flow(client_conn=conn)
         flow.request.scheme = "http"
         flow.request.port = 80
-        self.system.requestheaders(flow)
+        with mock.patch.object(self.runtime, "admit_tls") as admit:
+            self.system.requestheaders(flow)
+            admit.assert_not_called()
         self.assertNotIn("Authorization", flow.request.headers)
         self.assertIsNone(flow.response)
 
@@ -903,6 +973,7 @@ class CredentialBoundEnvTest(unittest.TestCase):
         env[ENV["control"]] = CONTROL
         env[ENV["subject"]] = SUBJECT
         env[ENV["limit"]] = "1048576"
+        env["OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"] = "[]"
         env.update(extra)
         return env
 
@@ -922,6 +993,94 @@ class CredentialBoundEnvTest(unittest.TestCase):
             system._live_runtime.close()
         finally:
             system.done()
+
+    def test_native_selectors_and_bad_handoff_never_start_ipc(self) -> None:
+        live = {LIVE_ENV["tls_capacity"]: "64", LIVE_ENV["request_capacity"]: "256",
+                LIVE_ENV["drain_timeout"]: "5"}
+        key = "OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS"
+        cases = [("ignore_hosts", [".*"], "[]", ""),
+                 ("allow_hosts", ["never-matches.example"], "[]", ""),
+                 ("ignore_hosts", [], None, ""), ("ignore_hosts", [], "null", ""),
+                 ("ignore_hosts", [], '["static.example"]', "http://proxy.example:8080")]
+        for option, value, raw, upstream in cases:
+            with self.subTest(option=option, raw=raw):
+                system = _load_system_module()
+                setattr(system.ctx.options, option, value)
+                env = self._env(live)
+                if raw is None:
+                    env.pop(key)
+                else:
+                    env[key] = raw
+                env["OPENSANDBOX_EGRESS_UPSTREAM_PROXY"] = upstream
+                with mock.patch.dict(os_environ(), env, clear=True), mock.patch("revision_ipc.Server.start") as start:
+                    with self.assertRaises(SystemExit):
+                        system.load(None)
+                    start.assert_not_called()
+                self.assertFalse(Path(self.path).exists())
+                self.assertIsNone(system._revision_server)
+                self.assertIsNone(system._live_runtime)
+
+    def test_native_selectors_rejected_on_configure_before_and_after_load(self) -> None:
+        for option in ("ignore_hosts", "allow_hosts"):
+            for value in ([".*"], ("",)):
+                for enabled in (False, True):
+                    system = _load_system_module()
+                    system._live_runtime = object() if enabled else None
+                    setattr(system.ctx.options, option, value)
+                    with mock.patch.dict(os_environ(), {LIVE_ENV["tls_capacity"]: "64"}, clear=True):
+                        with self.assertRaises(SystemExit):
+                            system.configure({option})
+                    system._live_runtime = None
+                    with mock.patch.dict(os_environ(), {}, clear=True):
+                        system.configure({option})  # Legacy options stay supported.
+
+    def test_native_empty_regex_entries_never_start_ipc_on_either_path(self) -> None:
+        system = _load_system_module()
+        import credential_bound
+        from static_passthrough import NATIVE_OPTIONS_ERROR
+
+        live = {LIVE_ENV["tls_capacity"]: "64", LIVE_ENV["request_capacity"]: "256",
+                LIVE_ENV["drain_timeout"]: "5"}
+        actions = (lambda: system.load(None),
+                   lambda: credential_bound.configure(self.path, TOKEN, CONTROL, SUBJECT, 1048576))
+        for option in ("ignore_hosts", "allow_hosts"):
+            for value in (("",), [""]):
+                with self.subTest(option=option, value=value), \
+                        mock.patch.object(system.ctx.options, option, value, create=True), \
+                        mock.patch.dict(os_environ(), self._env(live), clear=True), \
+                        mock.patch("revision_ipc.Server.start") as start:
+                    for action in actions:
+                        with self.assertRaises(SystemExit) as raised:
+                            action()
+                        self.assertEqual(str(raised.exception), NATIVE_OPTIONS_ERROR)
+                    start.assert_not_called()
+                    self.assertFalse(Path(self.path).exists())
+
+    def test_empty_or_absent_native_options_are_valid_on_both_paths(self) -> None:
+        system = _load_system_module()
+        import credential_bound
+
+        for options in (types.SimpleNamespace(),
+                        types.SimpleNamespace(ignore_hosts=(), allow_hosts=()),
+                        types.SimpleNamespace(ignore_hosts=[], allow_hosts=[])):
+            with self.subTest(options=options), mock.patch.object(system.ctx, "options", options):
+                system._validate_live_options()
+                credential_bound.validate_live_options()
+
+    def test_native_option_diagnostics_name_migration_without_values(self) -> None:
+        for option in ("ignore_hosts", "allow_hosts"):
+            system = _load_system_module()
+            setattr(system.ctx.options, option, ["private-sensitive.example"])
+            live = {LIVE_ENV["tls_capacity"]: "64", LIVE_ENV["request_capacity"]: "256",
+                    LIVE_ENV["drain_timeout"]: "5"}
+            with mock.patch.dict(os_environ(), self._env(live), clear=True):
+                for action in (lambda: system.load(None), lambda: system.configure({option})):
+                    with self.assertRaises(SystemExit) as raised:
+                        action()
+                    message = str(raised.exception)
+                    self.assertIn("OPENSANDBOX_EGRESS_MITMPROXY_PASSTHROUGH_HOSTS", message)
+                    self.assertNotIn("private-sensitive.example", message)
+                    self.assertIn("must be empty", message)
 
     def test_partial_live_bundle_fails_closed(self) -> None:
         system = _load_system_module()
@@ -1289,6 +1448,61 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
                     time.monotonic() + offset
                 )
 
+    def test_expired_page_does_not_close_a_replacement_admission(self) -> None:
+        pairs = self._admit(1)
+        old, client = pairs[0]
+        self._expire(pairs)
+        page = self.runtime.registry.expired_connections()
+        self.assertEqual(page, (old,))
+        self.system.tls_clienthello(_ClientHelloData("api.example.com", client))
+        self.assertIsNot(self.runtime.token_for(client), old)
+        self.assertEqual(self.runtime.registry.count, 1)
+        with mock.patch.object(self.runtime.registry, "expired_connections", return_value=page):
+            self.assertEqual(self.runtime.drain_sweep_once(), 0)
+        self.assertFalse(client.closed)
+
+    def test_queued_close_rechecks_admission_on_the_event_loop(self) -> None:
+        pairs = self._admit(1)
+        old, client = pairs[0]
+        self._expire(pairs)
+        handler = mock.Mock()
+        loop = self.runtime._loop = mock.Mock()
+        self.runtime._proxyserver = types.SimpleNamespace(connections={client.id: handler})
+        self.assertEqual(self.runtime.drain_sweep_once(), 1)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+
+        self.system.tls_clienthello(_ClientHelloData("api.example.com", client))
+        current = self.runtime.token_for(client)
+        self.assertIsNotNone(current)
+        self.assertIsNot(current, old)
+        callback(*args)
+        handler.close_connection.assert_not_called()
+
+        self._expire([(current, client)])
+        self.assertEqual(self.runtime.drain_sweep_once(), 1)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+        handler.close_connection.assert_called_once_with(client)
+
+    def test_queued_drain_leaves_new_h2_owner_in_charge(self) -> None:
+        pairs = self._admit(1)
+        _, client = pairs[0]
+        self._expire(pairs)
+        handler = mock.Mock()
+        loop = self.runtime._loop = mock.Mock()
+        self.runtime._proxyserver = types.SimpleNamespace(connections={client.id: handler})
+        self.assertEqual(self.runtime.drain_sweep_once(), 1)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        self.runtime._h2[id(client)] = (client, object())
+        callback(*args)
+        handler.close_connection.assert_not_called()
+
+        # Explicit protocol failures still close the transport unconditionally.
+        self.runtime._close_established(client)
+        callback, *args = loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+        handler.close_connection.assert_called_once_with(client)
+
     def test_sweep_pages_past_page_limit_without_starvation(self) -> None:
         # 130 expired transports > 2 * _DRAIN_PAGE_LIMIT: one sweep must reach
         # every page, not stop at the first page or a stuck target.
@@ -1310,12 +1524,12 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
         serials = {id(conn): token.serial for token, conn in pairs}
         failed_once: set = set()
 
-        def flaky(conn):
+        def flaky(conn, *, expected_token):
             serial = serials.get(id(conn))
             if serial in failing and serial not in failed_once:
                 failed_once.add(serial)
                 return False
-            return original(conn)
+            return original(conn, expected_token=expected_token)
 
         self.runtime._close_established = flaky
         first = self.runtime.drain_sweep_once()
@@ -1406,6 +1620,41 @@ class CredentialBoundDrainPagingTest(unittest.TestCase):
         self.assertEqual(4, self.runtime.registry.count)
         self.system.client_disconnected(pairs[0][1])
         self.assertEqual(3, self.runtime.registry.count)
+
+    def test_sidecar_live_connection_gauge_and_budget_events(self) -> None:
+        self.system.ctx.log.messages.clear()
+        pairs = self._admit(2)
+        capacity = self.runtime.registry._capacity
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 1 {capacity}",
+            self.system.ctx.log.messages,
+        )
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 2 {capacity}",
+            self.system.ctx.log.messages,
+        )
+
+        with self.assertLogs("credential_bound", level="WARNING") as captured:
+            self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual(
+            [rec.getMessage() for rec in captured.records],
+            ["credential proxy: tls-connections-v1 2 0"],
+        )
+
+        self._expire([pairs[0]], offset=60)
+        with self.assertLogs("credential_bound", level="WARNING") as captured:
+            self.runtime.drain_sweep_once(sample=True)
+        self.assertEqual(
+            [rec.getMessage() for rec in captured.records],
+            ["credential proxy: tls-connections-v1 1 1"],
+        )
+
+        self.system.ctx.log.messages.clear()
+        self.system.client_disconnected(pairs[0][1])
+        self.assertIn(
+            f"credential proxy: tls-budget-v1 process 1 {capacity}",
+            self.system.ctx.log.messages,
+        )
 
 
 class CredentialBoundModuleIsolationTest(unittest.TestCase):

@@ -80,6 +80,10 @@ func TestVerifySignature_OKAnd401(t *testing.T) {
 	v := &Verifier{Keys: map[string][]byte{"z": secret}}
 	assert.NoError(t, v.VerifySignature(sig, sb, port, exp))
 
+	var nilVerifier *Verifier
+	assert.ErrorIs(t, nilVerifier.VerifySignature(sig, sb, port, exp), ErrVerifierNotConfigured)
+	assert.ErrorIs(t, (&Verifier{}).VerifySignature(sig, sb, port, exp), ErrVerifierNotConfigured)
+
 	badSig := "00000000" + "z"
 	err := v.VerifySignature(badSig, sb, port, exp)
 	assert.Error(t, err)
@@ -205,6 +209,22 @@ func TestCheckIngressSecureAccess(t *testing.T) {
 	}), ErrSignatureRequired)
 }
 
+func TestCheckIngressSecureAccess_EmptyExpectedTokenNeverMatchesEmptyHeader(t *testing.T) {
+	for _, expected := range []string{"", "   "} {
+		for _, requested := range []string{"", "   "} {
+			err := CheckIngressSecureAccess(IngressAccessInput{
+				Secure:                    true,
+				ExpectedAccessToken:       expected,
+				SecureAccessHeaderPresent: true,
+				RequestedAccessToken:      requested,
+				SandboxID:                 "sb",
+				Port:                      8080,
+			})
+			assert.ErrorIs(t, err, ErrSecureHeaderMismatch, "expected=%q requested=%q", expected, requested)
+		}
+	}
+}
+
 func TestParseKeys(t *testing.T) {
 	raw := []byte{0xab, 0xcd}
 	keys, err := ParseKeys("k=" + base64.StdEncoding.EncodeToString(raw))
@@ -216,4 +236,63 @@ func TestParseKeys(t *testing.T) {
 
 	_, err = ParseKeys("K=" + base64.StdEncoding.EncodeToString(raw))
 	assert.Error(t, err)
+}
+
+func TestParsePortSegment_RejectsSign(t *testing.T) {
+	// OSEP-0011: port is decimal 1..65535 with no leading zeros. strconv.Atoi
+	// also takes a sign, which would let "+08080" slip past the zero check.
+	for _, s := range []string{"+8080", "+08080", "-1", "+0"} {
+		_, err := ParsePortSegment(s)
+		assert.Errorf(t, err, "port %q", s)
+	}
+	p, err := ParsePortSegment("8080")
+	assert.NoError(t, err)
+	assert.Equal(t, 8080, p)
+}
+
+func TestDeriveKubernetesStaticToken_CrossLanguageVectorAndErrors(t *testing.T) {
+	v := &Verifier{
+		Keys: map[string][]byte{
+			"a": []byte("cross-lang-k8s-secret"),
+		},
+	}
+
+	// Cross-language vectors shared with server/tests/k8s/test_kubernetes_service.py.
+	k8sTok, err := v.DeriveKubernetesStaticToken(
+		"a",
+		"tenant-a",
+		"sandbox-12345",
+		"550e8400-e29b-41d4-a716-446655440000",
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, "6I-872xcL0eg4MB5lcXuHRwyOWrBt_-W", k8sTok)
+
+	fsbTok, err := v.DeriveFastSandboxStaticToken(
+		"a",
+		"tenant-a",
+		"sandbox-12345",
+		"550e8400-e29b-41d4-a716-446655440000",
+	)
+	assert.NoError(t, err)
+	assert.Equal(t, "_WxhcHk6g84vL4KhAEpCDAJUmp7QgGS6", fsbTok)
+	assert.NotEqual(t, k8sTok, fsbTok, "domain tags must separate K8s and Fast Sandbox tokens")
+
+	var nilVerifier *Verifier
+	_, err = nilVerifier.DeriveKubernetesStaticToken("a", "tenant-a", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("z", "tenant-a", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("A", "tenant-a", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("a", "", "sandbox-12345", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("a", "tenant-a", "", "uid-1")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
+
+	_, err = v.DeriveKubernetesStaticToken("a", "tenant-a", "sandbox-12345", "")
+	assert.ErrorIs(t, err, ErrVerifierNotConfigured)
 }

@@ -13,16 +13,18 @@
   "pnpm": {
     "overrides": {
       "minimatch@^5.0.0": "5.1.8",
+      "minimatch@^11.0.0": "11.0.25",
+      "cross-spawn@^7.0.0": "7.1.2",
       "rollup@^4.0.0": "4.60.2",
       "picomatch@^4.0.0": "4.0.4",
       "brace-expansion@^1.0.0": "1.1.21",
       "brace-expansion@^2.0.0": "2.1.7",
       "brace-expansion@^5.0.0": "5.0.12",
       "flatted@^3.0.0": "3.4.2",
-      "fast-uri@^3.0.0": "3.1.8",
+      "fast-uri@^3.0.0": "3.1.9",
       "@humanfs/node": "0.16.8",
       "js-yaml@^4.0.0": "4.3.2",
-      "undici": "7.29.1"
+      "undici": "7.30.1"
     }
   },
   "devDependencies": {
@@ -30,6 +32,6 @@
     "eslint": "^9.39.4",
     "globals": "^17.0.0",
     "typescript": "^5.7.2",
-    "typescript-eslint": "^8.59.0"
+    "typescript-eslint": "^8.73.0"
   }
 }

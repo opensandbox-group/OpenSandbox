@@ -36,6 +36,7 @@ from opensandbox.models.filesystem import (
 from opensandbox.models.isolated import (
     BindMount,
     CreateIsolatedSessionRequest,
+    EnvPassthroughSpec,
     IsolatedRunOpts,
     IsolatedRunStatus,
     IsolatedWorkspaceSpec,
@@ -71,22 +72,29 @@ class TestIsolatedSessionE2E:
 
         caps = await sandbox.isolation.capabilities()
         logger.info(
-            "Isolation capabilities: available=%s isolator=%s version=%s "
-            "commit_supported=%s diff_supported=%s message=%s",
-            caps.available, caps.isolator, caps.version,
-            caps.commit_supported, caps.diff_supported, caps.message,
+            "Isolation capabilities: available=%s isolator=%s version=%s message=%s",
+            caps.available, caps.isolator, caps.version, caps.message,
         )
         if not caps.available:
             pytest.fail(f"Isolation NOT available: {caps.message or 'unknown reason'}")
 
-        cls.overlay_supported = caps.commit_supported or caps.diff_supported
+        try:
+            probe = await sandbox.isolation.create(
+                CreateIsolatedSessionRequest(
+                    workspace=IsolatedWorkspaceSpec(path="/tmp", mode="overlay"),
+                )
+            )
+            try:
+                cls.overlay_supported = True
+            finally:
+                await probe.delete()
+        except Exception:
+            cls.overlay_supported = False
 
         yield
 
         await sandbox.kill()
         await sandbox.close()
-
-    # ── Helpers ────────────────────────────────────────────────────────
 
     async def _create_session(self, mode: str = "rw", path: str = "/tmp"):
         return await self.sandbox.isolation.create(
@@ -98,8 +106,6 @@ class TestIsolatedSessionE2E:
     def _require_overlay(self):
         if not self.overlay_supported:
             pytest.skip("overlay mode not available in this environment")
-
-    # ── Core session tests ────────────────────────────────────────────
 
     async def test_capabilities(self):
         caps = await self.sandbox.isolation.capabilities()
@@ -128,7 +134,6 @@ class TestIsolatedSessionE2E:
             assert by_id[session_a.session_id].status == "active"
             assert by_id[session_a.session_id].created_at is not None
 
-            # After deleting a session it should no longer be listed.
             await session_b.delete()
             session_b_deleted = True
             remaining = await self.sandbox.isolation.list()
@@ -211,9 +216,7 @@ class TestIsolatedSessionE2E:
         with pytest.raises(SandboxApiException):
             fake_session = await self._create_session()
             await fake_session.delete()
-            await fake_session.delete()  # second delete should fail
-
-    # ── Attach (stateless recovery) ───────────────────────────────────
+            await fake_session.delete()
 
     async def test_attach_roundtrip(self):
         """Stateless-recovery flow: create → drop handle → attach by
@@ -222,19 +225,14 @@ class TestIsolatedSessionE2E:
         created = await self._create_session(mode="rw")
         session_id = created.session_id
         try:
-            # Prove the original handle can write state we want to
-            # observe after we re-attach.
             await created.run("echo attached-state > /tmp/attach-marker.txt")
 
-            # Simulate a stateless client that only kept the sessionId.
             attached = await self.sandbox.isolation.attach(session_id)
             assert attached.session_id == session_id
-            # Creation-param echo fields should now be populated.
             assert attached.info.workspace is not None
             assert attached.info.workspace.path == "/tmp"
             assert attached.info.workspace.mode == "rw"
 
-            # Handle must work end-to-end via sessionId alone.
             state = await attached.get()
             assert state.status == "active"
 
@@ -243,9 +241,6 @@ class TestIsolatedSessionE2E:
 
             await attached.delete()
         except Exception:
-            # If attach failed before delete, clean up via the original handle.
-            # Best-effort: swallow cleanup errors so the original exception
-            # surfaces, but log them for debuggability.
             try:
                 await created.delete()
             except Exception as cleanup_exc:
@@ -260,8 +255,6 @@ class TestIsolatedSessionE2E:
             await self.sandbox.isolation.attach(
                 "00000000-0000-0000-0000-000000000000",
             )
-
-    # ── RW mode: run-based file tests ─────────────────────────────────
 
     async def test_rw_files_write_via_run(self):
         session = await self._create_session(mode="rw")
@@ -294,8 +287,6 @@ class TestIsolatedSessionE2E:
         finally:
             await session.run(f"rm -f /tmp/{marker}")
             await session.delete()
-
-    # ── RW mode: filesystem API tests ─────────────────────────────────
 
     async def test_rw_files_upload_download(self):
         session = await self._create_session(mode="rw")
@@ -418,8 +409,6 @@ class TestIsolatedSessionE2E:
         finally:
             await session.delete()
 
-    # ── RO mode tests ─────────────────────────────────────────────────
-
     async def test_ro_can_read_existing_files(self):
         """RO mode: session can read files that exist on host."""
         marker = f"ro_read_{int(time.time() * 1000)}.txt"
@@ -479,8 +468,6 @@ class TestIsolatedSessionE2E:
             await session.delete()
             await self.sandbox.commands.run(f"rm -rf {prefix}")
 
-    # ── Overlay mode tests ────────────────────────────────────────────
-
     async def test_overlay_writes_not_visible_on_host(self):
         """Overlay mode: writes inside session are NOT visible on host."""
         self._require_overlay()
@@ -533,7 +520,6 @@ class TestIsolatedSessionE2E:
             await session.files.write_files([WriteEntry(path=path, data="overlay file", mode=644)])
             content = await session.files.read_file(path, encoding="utf-8")
             assert content == "overlay file"
-            # Host should NOT see it
             host_check = await self.sandbox.commands.run(f"cat {path} 2>&1 || echo NOT_FOUND")
             assert "NOT_FOUND" in host_check.text or "No such file" in host_check.text
         finally:
@@ -567,7 +553,6 @@ class TestIsolatedSessionE2E:
             await session.files.delete_files([f"{prefix}/target.txt"])
             with pytest.raises(SandboxApiException):
                 await session.files.get_file_info([f"{prefix}/target.txt"])
-            # Host file should be untouched
             host_check = await self.sandbox.commands.run(f"cat {prefix}/target.txt")
             assert "x" in host_check.text
         finally:
@@ -599,7 +584,6 @@ class TestIsolatedSessionE2E:
             ])
             info_map = await session.files.get_file_info([f"/tmp/{marker}"])
             assert info_map[f"/tmp/{marker}"].mode == 755
-            # Host should still be 644
             host_check = await self.sandbox.commands.run(f"stat -c %a /tmp/{marker}")
             assert "644" in host_check.text
         finally:
@@ -618,7 +602,6 @@ class TestIsolatedSessionE2E:
             ])
             content = await session.files.read_file(f"/tmp/{marker}", encoding="utf-8")
             assert "new" in content and "old" not in content
-            # Host unchanged
             host_check = await self.sandbox.commands.run(f"cat /tmp/{marker}")
             assert "old" in host_check.text
         finally:
@@ -642,8 +625,6 @@ class TestIsolatedSessionE2E:
         finally:
             await session.delete()
             await self.sandbox.commands.run(f"rm -rf {prefix}")
-
-    # ── run_once / session convenience method tests ──────────────────
 
     async def test_run_once(self):
         result = await self.sandbox.isolation.run_once(
@@ -675,7 +656,7 @@ class TestIsolatedSessionE2E:
             workspace=IsolatedWorkspaceSpec(path="/tmp", mode="rw"),
         )
         async with self.sandbox.isolation.session(request) as session:
-            r1 = await session.run("export CTX_VAR=hello123")
+            await session.run("export CTX_VAR=hello123")
             r2 = await session.run("echo $CTX_VAR")
             assert "hello123" in r2.text
 
@@ -688,19 +669,14 @@ class TestIsolatedSessionE2E:
             result = await session.run("cat /tmp/ctx_test.txt")
             assert "step1" in result.text
 
-    # ── Bind mount tests (explicit source->dest binds) ─────────────────
-
     async def test_bind_read_write_host_visible(self):
         """Legal RW bind: sandbox writes at dest are visible on host at source."""
         ts = int(time.time() * 1000)
-        # Source must be within the execd writable allowlist (e.g. /data).
         src_dir = f"/data/bind_rw_{ts}"
         dest = "/mnt/bind_rw"
         file_name = "from_sandbox.txt"
         content = "bind-rw-visible-on-host"
 
-        # Create the source dir and the destination mount point (bwrap binds
-        # onto an existing dir; it cannot create one under the read-only root).
         await self.sandbox.commands.run(f"mkdir -p {src_dir} {dest}")
 
         session = await self.sandbox.isolation.create(
@@ -727,7 +703,6 @@ class TestIsolatedSessionE2E:
             await self.sandbox.isolation.create(
                 CreateIsolatedSessionRequest(
                     workspace=IsolatedWorkspaceSpec(path="/tmp", mode="rw"),
-                    # /etc is not in the writable allowlist.
                     binds=[BindMount(source="/etc", dest="/mnt/etc")],
                 )
             )
@@ -767,7 +742,89 @@ class TestIsolatedSessionE2E:
             await session.delete()
             await self.sandbox.commands.run(f"rm -rf {src_dir}")
 
-    # ── Background run tests ─────────────────────────────────────────
+    async def test_bind_files_api_read_write_roundtrip(self):
+        """session.files reads/writes bind dests and stays consistent with
+        session.run in both directions: the files API serves the same mounts
+        the run namespace exposes."""
+        ts = int(time.time() * 1000)
+        src_dir = f"/data/bind_files_{ts}"
+        dest = "/mnt/bind_files"
+
+        await self.sandbox.commands.run(f"mkdir -p {src_dir} {dest}")
+
+        session = await self.sandbox.isolation.create(
+            CreateIsolatedSessionRequest(
+                workspace=IsolatedWorkspaceSpec(path="/tmp", mode="rw"),
+                binds=[BindMount(source=src_dir, dest=dest)],
+            )
+        )
+        try:
+            api_path = f"{dest}/from_files_api.txt"
+            await session.files.write_files([
+                WriteEntry(path=api_path, data="via-files-api", mode=644)
+            ])
+            via_run = await session.run(f"cat {api_path}")
+            assert "via-files-api" in via_run.text
+            host_check = await self.sandbox.commands.run(
+                f"cat {src_dir}/from_files_api.txt"
+            )
+            assert "via-files-api" in host_check.text
+
+            await session.run(f"echo -n via-run > {dest}/from_run.txt")
+            content = await session.files.read_file(
+                f"{dest}/from_run.txt", encoding="utf-8"
+            )
+            assert content == "via-run"
+
+            await self.sandbox.commands.run(f"echo -n seeded > {src_dir}/seeded.txt")
+            assert (
+                await session.files.read_file(f"{dest}/seeded.txt", encoding="utf-8")
+                == "seeded"
+            )
+            listed = await session.files.list_directory(
+                DirectoryListEntry(path=dest, depth=1)
+            )
+            names = [e.path for e in listed]
+            assert any("seeded.txt" in n for n in names)
+        finally:
+            await session.delete()
+            await self.sandbox.commands.run(f"rm -rf {src_dir}")
+
+    async def test_bind_files_api_readonly_write_rejected(self):
+        """files-API writes to a readonly bind are rejected; reads work,
+        matching --ro-bind inside the namespace."""
+        ts = int(time.time() * 1000)
+        src_dir = f"/data/bind_ro_files_{ts}"
+        dest = "/mnt/bind_ro_files"
+
+        await self.sandbox.commands.run(
+            f"mkdir -p {src_dir} {dest} && echo -n ro-content > {src_dir}/host.txt"
+        )
+
+        session = await self.sandbox.isolation.create(
+            CreateIsolatedSessionRequest(
+                workspace=IsolatedWorkspaceSpec(path="/tmp", mode="rw"),
+                binds=[BindMount(source=src_dir, dest=dest, readonly=True)],
+            )
+        )
+        try:
+            content = await session.files.read_file(
+                f"{dest}/host.txt", encoding="utf-8"
+            )
+            assert content == "ro-content"
+
+            with pytest.raises(SandboxApiException):
+                await session.files.write_files([
+                    WriteEntry(path=f"{dest}/denied.txt", data="x", mode=644)
+                ])
+
+            check = await self.sandbox.commands.run(
+                f"test -e {src_dir}/denied.txt && echo EXISTS || echo ABSENT"
+            )
+            assert "ABSENT" in check.text
+        finally:
+            await session.delete()
+            await self.sandbox.commands.run(f"rm -rf {src_dir}")
 
     async def _wait_for_background_run(
         self, session, run_id: str, timeout: float = 30.0
@@ -796,7 +853,6 @@ class TestIsolatedSessionE2E:
             assert "hello-background" in logs.text
             assert logs.cursor > 0
 
-            # Incremental read from the returned cursor returns the remainder.
             tail = await session.run_logs(run.run_id, cursor=logs.cursor)
             assert tail.text == ""
         finally:
@@ -856,3 +912,75 @@ class TestIsolatedSessionE2E:
             assert exc_info.value.status_code == 404
         finally:
             await session.delete()
+
+    async def test_unmapped_uid_synthesizes_passwd_and_home(self):
+        caps = await self.sandbox.isolation.capabilities()
+        host_uid = (await self.sandbox.commands.run("id -u")).logs.stdout[0].text.strip()
+        uid, gid = 142424, 142425
+        ws_dir = f"/tmp/uid_e2e_{int(time.time() * 1000)}"
+
+        session = None
+        if host_uid == "0" and caps.setpriv_available:
+            probe = await self.sandbox.commands.run(
+                f"setpriv --reuid={uid} --regid={gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO"
+            )
+            probe_out = "".join(m.text for m in probe.logs.stdout).strip()
+            if probe_out == "OK":
+                await self.sandbox.commands.run(
+                    f"mkdir -p {ws_dir} && chown {uid}:{gid} {ws_dir}"
+                )
+                try:
+                    session = await self.sandbox.isolation.create(
+                        CreateIsolatedSessionRequest(
+                            workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                            profile="strict",
+                            uid=uid,
+                            gid=gid,
+                            uid_mode="setpriv",
+                            env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+                        )
+                    )
+                except SandboxApiException as exc:
+                    if "cannot switch" not in str(exc):
+                        await self.sandbox.commands.run(f"rm -rf {ws_dir}")
+                        raise
+
+        if session is None:
+            if not caps.userns_available:
+                await self.sandbox.commands.run(f"rm -rf {ws_dir}")
+                pytest.skip("neither setpriv identity switch nor userns is available")
+            await self.sandbox.commands.run(f"rm -rf {ws_dir} && mkdir -p {ws_dir}")
+            session = await self.sandbox.isolation.create(
+                CreateIsolatedSessionRequest(
+                    workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                    profile="strict",
+                    uid=uid,
+                    gid=gid,
+                    uid_mode="userns",
+                    env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+                )
+            )
+        try:
+            result = await session.run(
+                "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && "
+                "echo ENV=$USER:$LOGNAME:$HOME && "
+                "echo -n home-ok > \"$HOME/.toolrc\" && "
+                "if command -v python3 >/dev/null 2>&1; then "
+                "python3 -c 'import os, pwd, grp; p=pwd.getpwuid(os.getuid()); "
+                "g=grp.getgrgid(os.getgid()); print(\"PY=\"+p.pw_name+\":\"+p.pw_dir+\":\"+g.gr_name)'; "
+                "fi"
+            )
+            assert f"ID={uid}:{gid}:session_{uid}:session_{gid}" in result.text
+            assert f"ENV=session_{uid}:session_{uid}:/tmp/home" in result.text
+            if "PY=" in result.text:
+                assert f"PY=session_{uid}:/tmp/home:session_{gid}" in result.text
+            assert await session.files.read_bytes("/tmp/home/.toolrc") == b"home-ok"
+
+            host_passwd = await self.sandbox.commands.run(
+                f"grep -c '^session_{uid}:' /etc/passwd || true"
+            )
+            host_out = "".join(m.text for m in host_passwd.logs.stdout).strip()
+            assert host_out == "0"
+        finally:
+            await session.delete()
+            await self.sandbox.commands.run(f"rm -rf {ws_dir}")

@@ -35,6 +35,7 @@ async function waitForBackgroundRun(
 
 describe("IsolatedSession E2E", () => {
   let sandbox: Sandbox;
+  let overlaySupported = false;
 
   beforeAll(async () => {
     sandbox = await Sandbox.create({
@@ -49,6 +50,19 @@ describe("IsolatedSession E2E", () => {
     );
     if (!caps.available) {
       throw new Error(`Isolation NOT available: ${caps.message ?? "unknown reason"}`);
+    }
+
+    try {
+      const probe = await sandbox.isolation.create({
+        workspace: { path: "/tmp", mode: "overlay" },
+      });
+      try {
+        overlaySupported = true;
+      } finally {
+        await probe.delete();
+      }
+    } catch {
+      overlaySupported = false;
     }
   }, 120_000);
 
@@ -237,9 +251,7 @@ describe("IsolatedSession E2E", () => {
     }
   });
 
-  // ---------------------------------------------------------------------------
   // RW filesystem API tests
-  // ---------------------------------------------------------------------------
 
   it("test_rw_host_visible", async () => {
     const tag = `rw_host_${Date.now()}`;
@@ -408,9 +420,7 @@ describe("IsolatedSession E2E", () => {
     }
   });
 
-  // ---------------------------------------------------------------------------
   // RO mode tests
-  // ---------------------------------------------------------------------------
 
   it("test_ro_can_read_existing_files", async () => {
     const tag = `ro_read_${Date.now()}`;
@@ -501,13 +511,9 @@ describe("IsolatedSession E2E", () => {
     }
   });
 
-  // ---------------------------------------------------------------------------
   // Overlay mode tests (skip if not supported)
-  // ---------------------------------------------------------------------------
 
   it("test_overlay_writes_not_visible_on_host", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_nohost_${Date.now()}`;
@@ -528,8 +534,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_can_read_host_files", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_readhost_${Date.now()}`;
@@ -548,8 +552,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_cow_does_not_mutate_host", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_cow_${Date.now()}`;
@@ -571,8 +573,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_upload_download", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_updown_${Date.now()}`;
@@ -585,7 +585,6 @@ describe("IsolatedSession E2E", () => {
       await session.files.writeFiles([{ path: filePath, data: content }]);
       const downloaded = await session.files.readFile(filePath, { encoding: "utf-8" });
       expect(downloaded).toContain(content);
-      // Verify not visible on host
       const hostCheck = await sandbox.commands.run(
         `cat ${filePath} 2>&1 || echo NOT_FOUND`
       );
@@ -597,8 +596,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_search", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_search_${Date.now()}`;
@@ -617,8 +614,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_delete", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_del_${Date.now()}`;
@@ -637,8 +632,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_move", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_move_${Date.now()}`;
@@ -658,8 +651,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_chmod", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_chmod_${Date.now()}`;
@@ -678,8 +669,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_replace", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_replace_${Date.now()}`;
@@ -701,8 +690,6 @@ describe("IsolatedSession E2E", () => {
   });
 
   it("test_overlay_files_api_list_directory", async () => {
-    const caps = await sandbox.isolation.capabilities();
-    const overlaySupported = caps.commit_supported || caps.diff_supported;
     if (!overlaySupported) return;
 
     const tag = `ovl_listdir_${Date.now()}`;
@@ -844,7 +831,7 @@ describe("IsolatedSession E2E", () => {
       workspace: { path: "/tmp", mode: "rw" },
     });
     try {
-      await expect(session.getRunStatus("no-such-run")).rejects.toThrow(/404/);
+      await expect(session.getRunStatus("no-such-run")).rejects.toMatchObject({ statusCode: 404 });
     } finally {
       await session.delete();
     }
@@ -925,6 +912,78 @@ describe("IsolatedSession E2E", () => {
     } finally {
       await session.delete();
       await sandbox.commands.run(`rm -rf ${srcDir}`);
+    }
+  });
+
+  it("test_unmapped_uid_synthesizes_passwd_and_home", async () => {
+    const caps = await sandbox.isolation.capabilities();
+    const hostUidExec = await sandbox.commands.run("id -u");
+    const hostUid = hostUidExec.logs.stdout.map(m => m.text).join("").trim();
+    const uid = 142424;
+    const gid = 142425;
+    const wsDir = `/tmp/uid_e2e_${Date.now()}`;
+
+    let session: Awaited<ReturnType<typeof sandbox.isolation.create>> | undefined;
+    if (hostUid === "0" && caps.setpriv_available) {
+      const probe = await sandbox.commands.run(
+        `setpriv --reuid=${uid} --regid=${gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO`
+      );
+      const probeOut = probe.logs.stdout.map(m => m.text).join("").trim();
+      if (probeOut === "OK") {
+        await sandbox.commands.run(`mkdir -p ${wsDir} && chown ${uid}:${gid} ${wsDir}`);
+        try {
+          session = await sandbox.isolation.create({
+            workspace: { path: wsDir, mode: "rw" },
+            profile: "strict",
+            uid,
+            gid,
+            uid_mode: "setpriv",
+            env_passthrough: { mode: "allow", keys: ["PATH"] },
+          });
+        } catch (err) {
+          if (!String(err).includes("cannot switch")) {
+            await sandbox.commands.run(`rm -rf ${wsDir}`);
+            throw err;
+          }
+        }
+      }
+    }
+
+    if (!session) {
+      if (!caps.userns_available) {
+        await sandbox.commands.run(`rm -rf ${wsDir}`);
+        return;
+      }
+      await sandbox.commands.run(`rm -rf ${wsDir} && mkdir -p ${wsDir}`);
+      session = await sandbox.isolation.create({
+        workspace: { path: wsDir, mode: "rw" },
+        profile: "strict",
+        uid,
+        gid,
+        uid_mode: "userns",
+        env_passthrough: { mode: "allow", keys: ["PATH"] },
+      });
+    }
+    try {
+      const exec = await session.run(
+        "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && " +
+        "echo ENV=$USER:$LOGNAME:$HOME && " +
+        "echo -n home-ok > \"$HOME/.toolrc\""
+      );
+      const out = exec.logs.stdout.map(m => m.text).join("");
+      expect(out).toContain(`ID=${uid}:${gid}:session_${uid}:session_${gid}`);
+      expect(out).toContain(`ENV=session_${uid}:session_${uid}:/tmp/home`);
+
+      const rc = await session.files.readFile("/tmp/home/.toolrc", { encoding: "utf-8" });
+      expect(rc).toBe("home-ok");
+
+      const hostCheck = await sandbox.commands.run(
+        `grep -c '^session_${uid}:' /etc/passwd || true`
+      );
+      expect(hostCheck.logs.stdout.map(m => m.text).join("").trim()).toBe("0");
+    } finally {
+      await session.delete();
+      await sandbox.commands.run(`rm -rf ${wsDir}`);
     }
   });
 });

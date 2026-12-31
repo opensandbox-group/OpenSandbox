@@ -53,7 +53,8 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
 
         return new LifecycleStack
         {
-            Sandboxes = sandboxes
+            Sandboxes = sandboxes,
+            Diagnostics = new DiagnosticsAdapter(clientWrapper)
         };
     }
 
@@ -77,7 +78,8 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
         var files = new FilesystemAdapter(
             clientWrapper,
             options.ExecdBaseUrl,
-            headers);
+            headers,
+            sseHttpClient: options.HttpClientProvider.SseHttpClient);
         var commands = new CommandsAdapter(
             clientWrapper,
             options.HttpClientProvider.SseHttpClient,
@@ -134,10 +136,12 @@ public sealed class DefaultAdapterFactory : IAdapterFactory
             options.ConnectionConfig.Headers,
             options.LoggerFactory.CreateLogger("OpenSandbox.HttpClientWrapper"),
             wakeRetry: options.ConnectionConfig.WakeRetry);
+        var networkPolicyAdapter = new NetworkPolicyAdapter(clientWrapper, options.SandboxId);
 
         return new NetworkPolicyStack
         {
-            Egress = new NetworkPolicyAdapter(clientWrapper, options.SandboxId)
+            Egress = networkPolicyAdapter,
+            CredentialVault = networkPolicyAdapter
         };
     }
 

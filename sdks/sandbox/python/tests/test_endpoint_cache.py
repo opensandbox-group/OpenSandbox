@@ -17,14 +17,147 @@ import gc
 import threading
 import time
 
+import httpx
 import pytest
 
 from opensandbox.adapters.endpoint_cache import AsyncEndpointCache, EndpointCache
+from opensandbox.config import ConnectionConfig
+from opensandbox.config.connection_sync import ConnectionConfigSync
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.sandbox import Sandbox
+from opensandbox.sync.sandbox import SandboxSync
 
 
 def _ep(addr: str) -> SandboxEndpoint:
     return SandboxEndpoint(endpoint=addr, headers={})
+
+
+@pytest.mark.parametrize("cache_type", [EndpointCache, AsyncEndpointCache])
+@pytest.mark.parametrize("replace", [False, True])
+def test_cache_entries_are_isolated(
+    cache_type: type[EndpointCache] | type[AsyncEndpointCache], replace: bool
+) -> None:
+    cache = cache_type(maxsize=10, ttl=60.0)
+    key = ("sb-1", 8080, False)
+    if replace:
+        cache.put(key, _ep("old"))
+    original = SandboxEndpoint(
+        endpoint="host:8080", headers={"X-Route": "original"}, origin="origin"
+    )
+    cache.put(key, original)
+    original.endpoint = "caller:8080"
+    original.headers["X-Route"] = "caller"
+    original.origin = "caller"
+
+    for _ in range(2):
+        result = cache.get(key)
+        assert result == SandboxEndpoint(
+            endpoint="host:8080", headers={"X-Route": "original"}, origin="origin"
+        )
+        result.endpoint = "changed:8080"
+        result.headers.clear()
+        result.origin = "changed"
+
+
+@pytest.mark.parametrize("action", ["pause", "kill"])
+def test_sync_endpoint_fetched_during_lifecycle_request_is_invalidated(
+    action: str,
+) -> None:
+    accepted = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal accepted
+        if request.method == "GET":
+            if accepted:
+                return httpx.Response(404, json={"code": "Gone", "message": "gone"})
+            return httpx.Response(200, json={"endpoint": "old:8080"})
+
+        # Resolve the endpoint after the initial invalidation but before acceptance.
+        assert sandbox.get_endpoint(8080).endpoint == "old:8080"
+        accepted = True
+        return httpx.Response(202 if action == "pause" else 204)
+
+    config = ConnectionConfigSync(transport=httpx.MockTransport(handle))
+    with SandboxSync.connect(
+        "sb", connection_config=config, skip_health_check=True
+    ) as sandbox:
+        assert sandbox.get_endpoint(8080).endpoint == "old:8080"
+        getattr(sandbox, action)()
+        with pytest.raises(SandboxApiException) as caught:
+            sandbox.get_endpoint(8080)
+        assert caught.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "kill"])
+async def test_async_endpoint_fetched_during_lifecycle_request_is_invalidated(
+    action: str,
+) -> None:
+    accepted = False
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal accepted
+        if request.method == "GET":
+            if accepted:
+                return httpx.Response(404, json={"code": "Gone", "message": "gone"})
+            return httpx.Response(200, json={"endpoint": "old:8080"})
+
+        assert (await sandbox.get_endpoint(8080)).endpoint == "old:8080"
+        accepted = True
+        return httpx.Response(202 if action == "pause" else 204)
+
+    config = ConnectionConfig(transport=httpx.MockTransport(handle))
+    async with await Sandbox.connect(
+        "sb", connection_config=config, skip_health_check=True
+    ) as sandbox:
+        assert (await sandbox.get_endpoint(8080)).endpoint == "old:8080"
+        await getattr(sandbox, action)()
+        with pytest.raises(SandboxApiException) as caught:
+            await sandbox.get_endpoint(8080)
+        assert caught.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "kill"])
+async def test_late_endpoint_response_cannot_repopulate_cache(action: str) -> None:
+    lifecycle_started = asyncio.Event()
+    lookup_started = asyncio.Event()
+    lifecycle_finished = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            lifecycle_started.set()
+            await lookup_started.wait()
+            return httpx.Response(202 if action == "pause" else 204)
+
+        if lifecycle_finished.is_set():
+            return httpx.Response(404, json={"code": "Gone", "message": "gone"})
+        if lifecycle_started.is_set():
+            lookup_started.set()
+            await lifecycle_finished.wait()
+        return httpx.Response(200, json={"endpoint": "old:8080"})
+
+    config = ConnectionConfig(transport=httpx.MockTransport(handle))
+    async with await Sandbox.connect(
+        "sb", connection_config=config, skip_health_check=True
+    ) as sandbox:
+
+        async def change_state() -> None:
+            await getattr(sandbox, action)()
+            lifecycle_finished.set()
+
+        async def lookup_during_request() -> SandboxEndpoint:
+            await lifecycle_started.wait()
+            return await sandbox.get_endpoint(8080)
+
+        _, late = await asyncio.wait_for(
+            asyncio.gather(change_state(), lookup_during_request()), timeout=2
+        )
+        assert late.endpoint == "old:8080"
+        with pytest.raises(SandboxApiException) as caught:
+            await sandbox.get_endpoint(8080)
+        assert caught.value.status_code == 404
 
 
 class TestEndpointCacheSync:
@@ -92,6 +225,11 @@ class TestEndpointCacheSync:
 
         assert fetch_count[0] == 1
         assert all(r.endpoint == "result" for r in results)
+        for result in results:
+            assert result == _ep("result")
+            result.endpoint = "caller"
+            result.headers["X-Route"] = "caller"
+        assert c.get(key) == _ep("result")
 
     def test_get_or_fetch_cache_hit(self):
         c = EndpointCache(maxsize=10, ttl=60.0)
@@ -106,6 +244,43 @@ class TestEndpointCacheSync:
         result = c.get_or_fetch(key, fetch)
         assert result.endpoint == "cached"
         assert fetch_count[0] == 0
+        result.endpoint = "caller"
+        result.headers["X-Route"] = "caller"
+        assert c.get_or_fetch(key, fetch) == _ep("cached")
+
+    @pytest.mark.parametrize("other_cached", [False, True])
+    def test_unrelated_invalidation_preserves_inflight_cache_fill(self, other_cached):
+        c = EndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        other_key = ("sb-2", 8080, False)
+        if other_cached:
+            c.put(other_key, _ep("other"))
+        calls = 0
+
+        def fetch():
+            nonlocal calls
+            calls += 1
+            # Invalidation happens after this key's fetch has registered inflight.
+            c.invalidate("sb-2")
+            return _ep("result")
+
+        assert c.get_or_fetch(key, fetch) == _ep("result")
+        assert c.get(key) == _ep("result")
+        assert c.get_or_fetch(key, fetch) == _ep("result")
+        assert calls == 1
+        assert c.get(other_key) is None
+
+    def test_invalidated_fetch_cannot_overwrite_completed_replacement(self):
+        c = EndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+
+        def fetch():
+            c.invalidate("sb-1")
+            assert c.get_or_fetch(key, lambda: _ep("new")) == _ep("new")
+            return _ep("old")
+
+        assert c.get_or_fetch(key, fetch) == _ep("old")
+        assert c.get(key) == _ep("new")
 
     def test_invalidate_does_not_remove_replacement_inflight(self):
         c = EndpointCache(maxsize=10, ttl=60.0)
@@ -160,12 +335,15 @@ class TestEndpointCacheSync:
             with c._lock:
                 assert c._inflight.get(key) is second_inflight
 
+            assert c.get(key) is None
+
             release_second.set()
             second_thread.join(timeout=2)
             assert not second_thread.is_alive()
             assert [result.endpoint for result in first_result] == ["first"]
             assert [result.endpoint for result in second_result] == ["second"]
             assert fetch_count == 2
+            assert c.get(key) == _ep("second")
         finally:
             release_first.set()
             release_second.set()
@@ -226,6 +404,11 @@ class TestAsyncEndpointCache:
         results = await asyncio.gather(*[c.get_or_fetch(key, fetch) for _ in range(5)])
         assert fetch_count[0] == 1
         assert all(r.endpoint == "result" for r in results)
+        for result in results:
+            assert result == _ep("result")
+            result.endpoint = "caller"
+            result.headers["X-Route"] = "caller"
+        assert await c.get_or_fetch(key, fetch) == _ep("result")
 
     @pytest.mark.asyncio
     async def test_get_or_fetch_error(self, caplog):
@@ -251,6 +434,122 @@ class TestAsyncEndpointCache:
         # Cache should not be populated on error
         assert c.get(key) is None
         assert not [r for r in caplog.records if r.levelname == "ERROR"]
+
+    @pytest.mark.asyncio
+    async def test_owner_cancellation_does_not_cancel_waiters(self):
+        c = AsyncEndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        first_started = asyncio.Event()
+        fetch_count = 0
+
+        async def fetch():
+            nonlocal fetch_count
+            fetch_count += 1
+            if fetch_count == 1:
+                first_started.set()
+                await asyncio.Event().wait()
+            return _ep("result")
+
+        owner = asyncio.create_task(c.get_or_fetch(key, fetch))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        waiter = asyncio.create_task(c.get_or_fetch(key, fetch))
+        await asyncio.sleep(0)
+
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+
+        assert await asyncio.wait_for(waiter, timeout=2) == _ep("result")
+        assert fetch_count == 2
+        assert c.get(key) == _ep("result")
+
+    @pytest.mark.asyncio
+    async def test_owner_cancellation_without_waiters_is_not_logged(self, caplog):
+        c = AsyncEndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        started = asyncio.Event()
+
+        async def fetch():
+            started.set()
+            await asyncio.Event().wait()
+            return _ep("never")
+
+        with caplog.at_level("ERROR", logger="asyncio"):
+            owner = asyncio.create_task(c.get_or_fetch(key, fetch))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            owner.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await owner
+            await asyncio.sleep(0)
+            gc.collect()
+            await asyncio.sleep(0)
+
+        assert not [r for r in caplog.records if r.levelname == "ERROR"]
+        assert key not in c._inflight
+
+    @pytest.mark.asyncio
+    async def test_waiter_cancellation_does_not_cancel_owner(self):
+        c = AsyncEndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fetch():
+            started.set()
+            await release.wait()
+            return _ep("result")
+
+        owner = asyncio.create_task(c.get_or_fetch(key, fetch))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter = asyncio.create_task(c.get_or_fetch(key, fetch))
+        await asyncio.sleep(0)
+
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        release.set()
+        assert await owner == _ep("result")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("other_cached", [False, True])
+    async def test_unrelated_invalidation_preserves_inflight_cache_fill(
+        self, other_cached
+    ):
+        c = AsyncEndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        other_key = ("sb-2", 8080, False)
+        if other_cached:
+            c.put(other_key, _ep("other"))
+        calls = 0
+
+        async def fetch():
+            nonlocal calls
+            calls += 1
+            c.invalidate("sb-2")
+            return _ep("result")
+
+        assert await c.get_or_fetch(key, fetch) == _ep("result")
+        assert c.get(key) == _ep("result")
+        assert await c.get_or_fetch(key, fetch) == _ep("result")
+        assert calls == 1
+        assert c.get(other_key) is None
+
+    @pytest.mark.asyncio
+    async def test_invalidated_fetch_cannot_overwrite_completed_replacement(self):
+        c = AsyncEndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+
+        async def replacement():
+            return _ep("new")
+
+        async def fetch():
+            c.invalidate("sb-1")
+            assert await c.get_or_fetch(key, replacement) == _ep("new")
+            return _ep("old")
+
+        assert await c.get_or_fetch(key, fetch) == _ep("old")
+        assert c.get(key) == _ep("new")
 
     @pytest.mark.asyncio
     async def test_invalidate_does_not_remove_replacement_inflight(self):
@@ -289,6 +588,9 @@ class TestAsyncEndpointCache:
         assert await first_task == _ep("first")
         assert c._inflight.get(key) is second_inflight
 
+        assert c.get(key) is None
+
         release_second.set()
         assert await second_task == _ep("second")
         assert fetch_count == 2
+        assert c.get(key) == _ep("second")

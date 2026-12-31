@@ -70,6 +70,24 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             $"Isolation capabilities: available={caps.Available} isolator={caps.Isolator} " +
             $"version={caps.Version} message={caps.Message}");
         Assert.True(caps.Available, $"Isolation NOT available: {caps.Message ?? "unknown reason"}");
+
+        try
+        {
+            var probe = await _sandbox.Isolation.CreateAsync(
+                new CreateIsolatedSessionRequest(new IsolatedWorkspaceSpec("/tmp", "overlay")));
+            try
+            {
+                _overlaySupported = true;
+            }
+            finally
+            {
+                await probe.DeleteAsync();
+            }
+        }
+        catch
+        {
+            _overlaySupported = false;
+        }
     }
 
     public async Task DisposeAsync()
@@ -180,8 +198,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         }
     }
 
-    // ── Background runs ─────────────────────────────────────────────
-
     [Fact]
     public async Task TestBackgroundRunEcho()
     {
@@ -201,8 +217,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             var logs = await session.GetRunLogsAsync(run.RunId);
             Assert.Contains("bg-echo-output", logs.Text);
 
-            // Incremental read: the next cursor fetch returns only the remainder
-            // (empty here) and the cursor stays at the tail.
             var remainder = await session.GetRunLogsAsync(run.RunId, logs.Cursor);
             Assert.DoesNotContain("bg-echo-output", remainder.Text);
             Assert.Equal(logs.Cursor, remainder.Cursor);
@@ -304,8 +318,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             await sessionB.DeleteAsync();
         }
     }
-
-    // ── RW mode: filesystem API tests ───────────────────────────────
 
     [Fact]
     public async Task TestRwFilesUploadDownload()
@@ -542,8 +554,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         }
     }
 
-    // ── RO mode tests ───────────────────────────────────────────────
-
     [Fact]
     public async Task TestRoCanReadExistingFiles()
     {
@@ -641,12 +651,11 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         }
     }
 
-    // ── Overlay mode tests ──────────────────────────────────────────
+    private bool _overlaySupported;
 
-    private async Task<bool> OverlaySupported()
+    private Task<bool> OverlaySupported()
     {
-        var caps = await _sandbox!.Isolation.CapabilitiesAsync();
-        return caps.CommitSupported || caps.DiffSupported;
+        return Task.FromResult(_overlaySupported);
     }
 
     [Fact]
@@ -734,7 +743,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             });
             var content = await session.Files.ReadFileAsync(path);
             Assert.Equal("overlay file", content);
-            // Host should NOT see it
             var hostCheck = await _sandbox.Commands.RunAsync(
                 $"cat {path} 2>&1 || echo NOT_FOUND");
             var hostText = StdoutText(hostCheck);
@@ -790,7 +798,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             await session.Files.DeleteFilesAsync(new[] { $"{prefix}/target.txt" });
             await Assert.ThrowsAsync<SandboxApiException>(
                 () => session.Files.GetFileInfoAsync(new[] { $"{prefix}/target.txt" }));
-            // Host file should be untouched
             var hostCheck = await _sandbox.Commands.RunAsync($"cat {prefix}/target.txt");
             Assert.Contains("x", StdoutText(hostCheck));
         }
@@ -846,7 +853,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             });
             var infoMap = await session.Files.GetFileInfoAsync(new[] { $"/tmp/{marker}" });
             Assert.Equal(755, infoMap[$"/tmp/{marker}"].Mode);
-            // Host should still be 644
             var hostCheck = await _sandbox.Commands.RunAsync($"stat -c %a /tmp/{marker}");
             Assert.Contains("644", StdoutText(hostCheck));
         }
@@ -880,7 +886,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             var content = await session.Files.ReadFileAsync($"/tmp/{marker}");
             Assert.Contains("new", content);
             Assert.DoesNotContain("old", content);
-            // Host unchanged
             var hostCheck = await _sandbox.Commands.RunAsync($"cat /tmp/{marker}");
             Assert.Contains("old", StdoutText(hostCheck));
         }
@@ -917,8 +922,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             await _sandbox.Commands.RunAsync($"rm -rf {prefix}");
         }
     }
-
-    // ── RunOnceAsync / WithSessionAsync convenience API tests ────────
 
     [Fact]
     public async Task TestRunOnce()
@@ -968,20 +971,15 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         Assert.Contains("step1", output);
     }
 
-    // ── Bind mount tests (explicit source->dest binds) ─────────────────
-
     [Fact]
     public async Task TestBindReadWriteHostVisible()
     {
         var ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        // Source must be within the execd writable allowlist (e.g. /data).
         var srcDir = $"/data/bind_rw_{ts}";
         var dest = "/mnt/bind_rw";
         var fileName = "from_sandbox.txt";
         var content = "bind-rw-visible-on-host";
 
-        // Create the source dir and the destination mount point (bwrap binds
-        // onto an existing dir; it cannot create one under the read-only root).
         await _sandbox!.Commands.RunAsync($"mkdir -p {srcDir} {dest}");
 
         var session = await _sandbox.Isolation.CreateAsync(
@@ -1011,7 +1009,6 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
             () => _sandbox!.Isolation.CreateAsync(
                 new CreateIsolatedSessionRequest(
                     new IsolatedWorkspaceSpec("/tmp", "rw"),
-                    // /etc is not in the writable allowlist.
                     Binds: new List<BindMount> { new BindMount("/etc", "/mnt/etc") })));
     }
 
@@ -1048,6 +1045,84 @@ public sealed class IsolatedSessionE2ETests : IAsyncLifetime
         {
             await session.DeleteAsync();
             await _sandbox.Commands.RunAsync($"rm -rf {srcDir}");
+        }
+    }
+
+    [Fact]
+    public async Task TestUnmappedUidSynthesizesPasswdAndHome()
+    {
+        var caps = await _sandbox!.Isolation.CapabilitiesAsync();
+        var hostUidExec = await _sandbox.Commands.RunAsync("id -u");
+        var hostUid = StdoutText(hostUidExec).Trim();
+        const long uid = 142424;
+        const long gid = 142425;
+        var wsDir = $"/tmp/uid_e2e_{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}";
+
+        IIsolationSession? session = null;
+        if (hostUid == "0" && caps.SetprivAvailable)
+        {
+            var probe = await _sandbox.Commands.RunAsync(
+                $"setpriv --reuid={uid} --regid={gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO");
+            if (StdoutText(probe).Trim() == "OK")
+            {
+                await _sandbox.Commands.RunAsync($"mkdir -p {wsDir} && chown {uid}:{gid} {wsDir}");
+                try
+                {
+                    session = await _sandbox.Isolation.CreateAsync(
+                        new CreateIsolatedSessionRequest(
+                            new IsolatedWorkspaceSpec(wsDir, "rw"),
+                            Profile: "strict",
+                            EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
+                            Uid: uid,
+                            Gid: gid,
+                            UidMode: "setpriv"));
+                }
+                catch (SandboxApiException ex)
+                {
+                    if (!ex.Message.Contains("cannot switch"))
+                    {
+                        await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+                        throw;
+                    }
+                }
+            }
+        }
+        if (session == null)
+        {
+            if (!caps.UsernsAvailable)
+            {
+                await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
+                return;
+            }
+            await _sandbox.Commands.RunAsync($"rm -rf {wsDir} && mkdir -p {wsDir}");
+            session = await _sandbox.Isolation.CreateAsync(
+                new CreateIsolatedSessionRequest(
+                    new IsolatedWorkspaceSpec(wsDir, "rw"),
+                    Profile: "strict",
+                    EnvPassthrough: new EnvPassthroughSpec("allow", new List<string> { "PATH" }),
+                    Uid: uid,
+                    Gid: gid,
+                    UidMode: "userns"));
+        }
+        try
+        {
+            var exec = await session.RunAsync(
+                "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && "
+                + "echo ENV=$USER:$LOGNAME:$HOME && "
+                + "echo -n home-ok > \"$HOME/.toolrc\"");
+            var text = StdoutText(exec);
+            Assert.Contains($"ID={uid}:{gid}:session_{uid}:session_{gid}", text);
+            Assert.Contains($"ENV=session_{uid}:session_{uid}:/tmp/home", text);
+            Assert.Equal("home-ok", await session.Files.ReadFileAsync("/tmp/home/.toolrc"));
+
+            var hostCheck = await _sandbox.Commands.RunAsync(
+                $"grep -c '^session_{uid}:' /etc/passwd || true");
+            Assert.Equal("0", StdoutText(hostCheck).Trim());
+        }
+        finally
+        {
+            await session.DeleteAsync();
+            await _sandbox.Commands.RunAsync($"rm -rf {wsDir}");
         }
     }
 }

@@ -16,6 +16,8 @@ package dnsproxy
 
 import (
 	"net"
+	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/firewall/nftables"
 )
 
 func TestUpstreamProbeIntervalFromEnv(t *testing.T) {
@@ -82,6 +85,12 @@ func TestNormalizeEnvUpstreamAddr(t *testing.T) {
 
 	_, err = normalizeEnvUpstreamAddr("dns.google:53")
 	require.Error(t, err)
+
+	// A bad port must fail at startup, not as SERVFAIL on every query.
+	for _, bad := range []string{"8.8.8.8:0", "8.8.8.8:70000", "8.8.8.8:dns", "[2001:db8::1]:-53", "8.8.8.8:+53"} {
+		_, err = normalizeEnvUpstreamAddr(bad)
+		require.Errorf(t, err, "upstream %q", bad)
+	}
 }
 
 func TestParseEnvDNSUpstreams(t *testing.T) {
@@ -101,11 +110,13 @@ func TestParseEnvDNSUpstreams(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestAllowIPsFromUpstreamAddrs(t *testing.T) {
-	ips := AllowIPsFromUpstreamAddrs([]string{"8.8.8.8:53", "1.1.1.1:53", "resolver.example.com:53"})
-	require.Len(t, ips, 2)
-	require.Equal(t, "8.8.8.8", ips[0].String())
-	require.Equal(t, "1.1.1.1", ips[1].String())
+func TestResolversFromUpstreamAddrs(t *testing.T) {
+	got := ResolversFromUpstreamAddrs([]string{"8.8.8.8:53", "10.0.0.2:5353", "[2001:db8::1]:53", "resolver.example.com:53"})
+	require.Equal(t, []netip.AddrPort{
+		netip.MustParseAddrPort("8.8.8.8:53"),
+		netip.MustParseAddrPort("10.0.0.2:5353"),
+		netip.MustParseAddrPort("[2001:db8::1]:53"),
+	}, got)
 }
 
 func TestShouldFailoverAfterResponse(t *testing.T) {
@@ -148,4 +159,73 @@ func TestShouldFailoverAfterResponse(t *testing.T) {
 	sf.Rcode = dns.RcodeServerFailure
 	try, _ = p2.shouldFailoverAfterResponse(sf)
 	require.True(t, try)
+}
+
+func TestShouldFailoverAfterRefused(t *testing.T) {
+	refused := new(dns.Msg)
+	refused.Rcode = dns.RcodeRefused
+
+	p := &Proxy{}
+	try, reason := p.shouldFailoverAfterResponse(refused)
+	require.True(t, try, "REFUSED fails over by default (dns / dns+nft unchanged)")
+	require.Equal(t, "REFUSED", reason)
+
+	p.SetRefusedFinal(true)
+	try, _ = p.shouldFailoverAfterResponse(refused)
+	require.False(t, try, "forward mode policy resolver: REFUSED is final")
+}
+
+// With refusedFinal, a policy denial from the first resolver is returned to
+// the client and the second resolver is never asked.
+func TestForwardRefusedFinalDoesNotEscapeToNextUpstream(t *testing.T) {
+	t.Setenv(constants.EnvNameserverExempt, "127.0.0.1")
+	resetNameserverExemptCache(t)
+	t.Cleanup(func() { resetNameserverExemptCache(t) })
+
+	startUpstream := func(rcode int, hits *atomic.Int32) string {
+		conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			hits.Add(1)
+			resp := new(dns.Msg)
+			resp.SetRcode(q, rcode)
+			_ = w.WriteMsg(resp)
+		})}
+		ready := make(chan struct{})
+		server.NotifyStartedFunc = func() { close(ready) }
+		go func() { _ = server.ActivateAndServe() }()
+		t.Cleanup(func() { _ = server.Shutdown() })
+		<-ready
+		return conn.LocalAddr().String()
+	}
+
+	var policyHits, openHits atomic.Int32
+	policyDNS := startUpstream(dns.RcodeRefused, &policyHits)
+	openDNS := startUpstream(dns.RcodeSuccess, &openHits)
+
+	p := &Proxy{upstreams: []string{policyDNS, openDNS}, upstreamExchangeTimeout: 2 * time.Second}
+	p.SetRefusedFinal(true)
+	q := new(dns.Msg)
+	q.SetQuestion("blocked.example.", dns.TypeA)
+	resp, _, err := p.forward(q, "udp")
+	require.NoError(t, err)
+	require.Equal(t, dns.RcodeRefused, resp.Rcode)
+	require.Equal(t, int32(1), policyHits.Load())
+	require.Zero(t, openHits.Load())
+}
+
+func TestSetInfraDomainChainsCallbacks(t *testing.T) {
+	p := &Proxy{}
+	var order []string
+	p.SetInfraDomain("infra.example.com", func(domain string, _ []nftables.ResolvedIP) {
+		order = append(order, "gateway:"+domain)
+	})
+	p.SetInfraDomain("INFRA.EXAMPLE.COM.", func(domain string, _ []nftables.ResolvedIP) {
+		order = append(order, "telemetry:"+domain)
+	})
+	cb := p.infraCallback("infra.example.com")
+	require.NotNil(t, cb)
+	cb("infra.example.com", nil)
+	require.Equal(t, []string{"gateway:infra.example.com", "telemetry:infra.example.com"}, order)
 }

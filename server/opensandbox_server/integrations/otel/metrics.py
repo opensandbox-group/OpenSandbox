@@ -25,6 +25,8 @@ from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 from opentelemetry.sdk.metrics.view import ExplicitBucketHistogramAggregation, View
 from opentelemetry.sdk.resources import Resource
 
+from opensandbox_server.integrations.otel.tracing import resolve_otlp_http_endpoint
+
 if TYPE_CHECKING:
     from opensandbox_server.config import OtelConfig
 
@@ -92,14 +94,31 @@ def _http_request_histogram_from_provider(provider: MeterProvider):
     )
 
 
+def get_server_meter() -> Optional[metrics.Meter]:
+    """Return a Meter bound to the server's active OTel MeterProvider, if any."""
+    if _meter_provider is None:
+        return None
+    return _meter_provider.get_meter("opensandbox.server")
+
+
+def _reset_dependent_instruments() -> None:
+    from opensandbox_server.integrations.idle_pause.metrics import reset_instruments
+
+    reset_instruments()
+
+
 def setup_otel_metrics(config: OtelConfig) -> None:
     """Configure OTEL metrics export when enabled; otherwise keep recording as noop."""
     global _meter_provider, _create_duration_histogram, _http_request_duration_histogram
+
+    if _meter_provider is not None:
+        shutdown_otel_metrics()
 
     # Disabled: do not attach instruments to any global provider (may already export).
     if not config.enabled:
         _create_duration_histogram = None
         _http_request_duration_histogram = None
+        _reset_dependent_instruments()
         logger.info(
             "OpenTelemetry metrics export disabled; Server and SDK metrics are noops"
         )
@@ -114,7 +133,7 @@ def setup_otel_metrics(config: OtelConfig) -> None:
             "opentelemetry-exporter-otlp-proto-http is required when [otel] enabled=true"
         ) from exc
 
-    endpoint = (config.endpoint or "").strip() or None
+    endpoint = resolve_otlp_http_endpoint(config.endpoint, "/v1/metrics")
     exporter_kwargs = {}
     if endpoint:
         exporter_kwargs["endpoint"] = endpoint
@@ -159,6 +178,7 @@ def setup_otel_metrics(config: OtelConfig) -> None:
     _meter_provider = provider
     _create_duration_histogram = _histogram_from_provider(provider)
     _http_request_duration_histogram = _http_request_histogram_from_provider(provider)
+    _reset_dependent_instruments()
     logger.info(
         f"OpenTelemetry metrics enabled (service={config.service_name}, "
         f"endpoint={endpoint or '(default from OTEL_EXPORTER_OTLP_* env)'})"
@@ -172,6 +192,7 @@ def shutdown_otel_metrics() -> None:
     _meter_provider = None
     _create_duration_histogram = None
     _http_request_duration_histogram = None
+    _reset_dependent_instruments()
     if provider is None:
         return
     try:

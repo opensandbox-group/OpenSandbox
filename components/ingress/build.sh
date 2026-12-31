@@ -38,7 +38,7 @@ GIT_COMMIT=${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo "unknown")}
 BUILD_TIME=${BUILD_TIME:-$(default_build_time)}
 BUILD_METADATA_FILE=${BUILD_METADATA_FILE:-build/ingress-image-metadata.json}
 BUILD_ARGS=()
-for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS; do
+for name in GOFLAGS LDFLAGS CGO_ENABLED CC CXX CFLAGS CXXFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS APT_MIRROR; do
   build_arg_if_set "${name}"
 done
 

@@ -16,6 +16,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using OpenSandbox;
 using OpenSandbox.Adapters;
 using OpenSandbox.Core;
 using OpenSandbox.Internal;
@@ -27,18 +28,28 @@ namespace OpenSandbox.Tests;
 public class SandboxesAdapterTests
 {
     [Fact]
+    public async Task ResumeSandbox_ShouldSendLifetimeOnlyWhenSpecified()
+    {
+        var handler = new CapturingHandler("{}");
+        using var client = new HttpClient(handler);
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, "http://localhost:8080/v1"));
+        await adapter.ResumeSandboxAsync("sbx-1");
+        handler.RequestBody.Should().BeNullOrEmpty();
+        await adapter.ResumeSandboxWithTimeoutAsync("sbx-1", 3600);
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-1/resume");
+        handler.RequestBody.Should().Be("""{"timeout":3600}""");
+    }
+
+    [Fact]
     public async Task GetSandboxEndpointAsync_ShouldIncludeUseServerProxyQueryParam()
     {
-        // Arrange
         var handler = new CaptureHandler();
         var client = new HttpClient(handler);
         var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
         var adapter = new SandboxesAdapter(wrapper);
 
-        // Act
         _ = await adapter.GetSandboxEndpointAsync("sbx-1", 44772, useServerProxy: true);
 
-        // Assert
         handler.LastRequestUri.Should().NotBeNull();
         handler.LastRequestUri!.PathAndQuery.Should().Contain("/sandboxes/sbx-1/endpoints/44772");
         handler.LastRequestUri!.Query.Should().Contain("use_server_proxy=true");
@@ -47,16 +58,13 @@ public class SandboxesAdapterTests
     [Fact]
     public async Task GetSandboxEndpointAsync_ShouldDefaultUseServerProxyToFalse()
     {
-        // Arrange
         var handler = new CaptureHandler();
         var client = new HttpClient(handler);
         var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
         var adapter = new SandboxesAdapter(wrapper);
 
-        // Act
         _ = await adapter.GetSandboxEndpointAsync("sbx-2", 44772);
 
-        // Assert
         handler.LastRequestUri.Should().NotBeNull();
         handler.LastRequestUri!.Query.Should().Contain("use_server_proxy=false");
     }
@@ -278,6 +286,53 @@ public class SandboxesAdapterTests
         result.Metadata.Should().ContainKey("team").WhoseValue.Should().Be("platform");
     }
 
+    public static TheoryData<string, int?, int?, string> InvalidPagination => new()
+    {
+        { "sandboxes", 0, null, "page" },
+        { "sandboxes", null, -1, "pageSize" },
+        { "snapshots", -1, null, "page" },
+        { "snapshots", null, 0, "pageSize" },
+        { "templates", 0, null, "page" },
+        { "templates", null, -5, "pageSize" },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidPagination))]
+    public async Task ListAsync_ShouldRejectNonPositivePaginationBeforeSending(
+        string resource, int? page, int? pageSize, string field)
+    {
+        var handler = new CapturingHandler("""{"items": []}""");
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        var act = () => ListAsync(adapter, resource, page, pageSize);
+
+        (await act.Should().ThrowAsync<InvalidArgumentException>())
+            .WithMessage($"{field} must be a positive integer*");
+        handler.PathAndQuery.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("sandboxes")]
+    [InlineData("snapshots")]
+    [InlineData("templates")]
+    public async Task ListAsync_ShouldSendPositivePagination(string resource)
+    {
+        var handler = new CapturingHandler("""{"items": []}""");
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        await ListAsync(adapter, resource, page: 1, pageSize: 200);
+
+        handler.PathAndQuery.Should().Be($"/v1/{resource}?page=1&pageSize=200");
+    }
+
+    private static Task ListAsync(SandboxesAdapter adapter, string resource, int? page, int? pageSize) => resource switch
+    {
+        "sandboxes" => adapter.ListSandboxesAsync(new ListSandboxesParams { Page = page, PageSize = pageSize }),
+        "snapshots" => adapter.ListSnapshotsAsync(new ListSnapshotsParams { Page = page, PageSize = pageSize }),
+        "templates" => adapter.ListTemplatesAsync(new ListTemplatesParams { Page = page, PageSize = pageSize }),
+        _ => throw new ArgumentOutOfRangeException(nameof(resource), resource, null),
+    };
+
     [Fact]
     public async Task ListSnapshotsAsync_ShouldIncludeExactNameFilter()
     {
@@ -293,6 +348,82 @@ public class SandboxesAdapterTests
 
         handler.PathAndQuery.Should().Be(
             "/v1/snapshots?name=toolchain%3Acsharp%40rev-1");
+    }
+
+    [Fact]
+    public async Task CreateSnapshotAsync_ShouldSendRequestedModeAndMapItBack()
+    {
+        var handler = new CaptureCreateSnapshotHandler(withMode: true);
+        var client = new HttpClient(handler);
+        var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
+        var adapter = new SandboxesAdapter(wrapper);
+
+        var snapshot = await adapter.CreateSnapshotAsync(
+            "sbx-7",
+            new CreateSnapshotRequest { Name = "workspace-state", Mode = SnapshotModes.RootfsOnly });
+
+        handler.PathAndQuery.Should().Be("/v1/sandboxes/sbx-7/snapshots");
+        using var request = JsonDocument.Parse(handler.RequestBody!);
+        request.RootElement.GetProperty("name").GetString().Should().Be("workspace-state");
+        request.RootElement.GetProperty("mode").GetString().Should().Be(SnapshotModes.RootfsOnly);
+        snapshot.Mode.Should().Be(SnapshotModes.RootfsOnly);
+    }
+
+    [Fact]
+    public async Task CreateSnapshotAsync_ShouldKeepModeOffTheWireWhenUnsetAndReadLegacyResponsesAsFull()
+    {
+        var handler = new CaptureCreateSnapshotHandler(withMode: false);
+        var client = new HttpClient(handler);
+        var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
+        var adapter = new SandboxesAdapter(wrapper);
+
+        var snapshot = await adapter.CreateSnapshotAsync(
+            "sbx-7",
+            new CreateSnapshotRequest { Name = "baseline" });
+
+        using var request = JsonDocument.Parse(handler.RequestBody!);
+        request.RootElement.GetProperty("name").GetString().Should().Be("baseline");
+        request.RootElement.TryGetProperty("mode", out _).Should().BeFalse();
+        snapshot.Mode.Should().Be(SnapshotModes.Full);
+    }
+
+    [Fact]
+    public async Task GetSnapshotAsync_ShouldReportFullWhenResponsePredatesMode()
+    {
+        var handler = new CaptureCreateSnapshotHandler(withMode: false);
+        var client = new HttpClient(handler);
+        var wrapper = new HttpClientWrapper(client, "http://localhost:8080/v1");
+        var adapter = new SandboxesAdapter(wrapper);
+
+        var snapshot = await adapter.GetSnapshotAsync("snap-1");
+
+        snapshot.Mode.Should().Be(SnapshotModes.Full);
+    }
+
+    [Fact]
+    public void CreateSnapshotAsync_ShouldPreserveLegacyAndModeOverloads()
+    {
+        // Published overloads must keep their exact signatures: existing binaries bind
+        // to them, and recompiled calls like ("name", default) or (null) must stay
+        // unambiguous — the mode-aware path is therefore a distinct method, never an
+        // overlapping CreateSnapshotAsync overload.
+        typeof(Sandbox)
+            .GetMethod(nameof(Sandbox.CreateSnapshotAsync), new[] { typeof(string), typeof(CancellationToken) })
+            .Should().NotBeNull("the pre-mode (name, cancellationToken) overload must survive");
+        typeof(Sandbox)
+            .GetMethod(nameof(Sandbox.CreateSnapshotWithModeAsync), new[] { typeof(string), typeof(string), typeof(CancellationToken) })
+            .Should().NotBeNull("the mode-aware (name, mode, cancellationToken) method must exist");
+        typeof(SandboxManager)
+            .GetMethod(nameof(SandboxManager.CreateSnapshotAsync), new[] { typeof(string), typeof(string), typeof(CancellationToken) })
+            .Should().NotBeNull("the pre-mode (sandboxId, name, cancellationToken) overload must survive");
+        typeof(SandboxManager)
+            .GetMethod(nameof(SandboxManager.CreateSnapshotWithModeAsync), new[] { typeof(string), typeof(string), typeof(string), typeof(CancellationToken) })
+            .Should().NotBeNull("the mode-aware (sandboxId, name, mode, cancellationToken) method must exist");
+        // The legacy path must not leak a mode value when it is not requested.
+        typeof(CreateSnapshotRequest)
+            .GetProperty(nameof(CreateSnapshotRequest.Mode))!
+            .GetValue(new CreateSnapshotRequest { Name = "x" })
+            .Should().BeNull();
     }
 
     [Fact]
@@ -639,6 +770,63 @@ public class SandboxesAdapterTests
         }
     }
 
+    /// <summary>
+    /// Captures the create-snapshot request body and replies with a snapshot whose
+    /// mode field is present or absent depending on <paramref name="withMode"/>.
+    /// </summary>
+    private sealed class CaptureCreateSnapshotHandler(bool withMode) : HttpMessageHandler
+    {
+        public string? PathAndQuery { get; private set; }
+        public string? RequestBody { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            PathAndQuery = request.RequestUri?.PathAndQuery;
+            RequestBody = request.Content is null
+                ? null
+                : await request.Content.ReadAsStringAsync(cancellationToken);
+            var statusPayload = """
+            {
+              "id": "snap-1",
+              "sandboxId": "sbx-7",
+              "name": "baseline",
+              "status": {
+                "state": "Creating",
+                "reason": "snapshot_accepted",
+                "message": null,
+                "lastTransitionAt": "2026-03-14T12:00:00Z"
+              },
+              "createdAt": "2026-03-14T12:00:00Z"
+            }
+            """;
+            var modePayload = """
+            {
+              "id": "snap-1",
+              "sandboxId": "sbx-7",
+              "name": "baseline",
+              "mode": "rootfsOnly",
+              "status": {
+                "state": "Creating",
+                "reason": "snapshot_accepted",
+                "message": null,
+                "lastTransitionAt": "2026-03-14T12:00:00Z"
+              },
+              "createdAt": "2026-03-14T12:00:00Z"
+            }
+            """;
+            var response = new HttpResponseMessage(HttpStatusCode.Accepted)
+            {
+                Content = new StringContent(
+                    withMode ? modePayload : statusPayload,
+                    Encoding.UTF8,
+                    "application/json")
+            };
+            return response;
+        }
+    }
+
     private sealed class CaptureEndpointHandler(string? origin) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(
@@ -682,5 +870,38 @@ public class SandboxesAdapterTests
             };
             return response;
         }
+    }
+
+    [Fact]
+    public async Task GetSandboxAsync_ShouldParseOffsetlessIsoTimestampsAsUtcAndLastTransitionAt()
+    {
+        const string payload = """
+        {
+          "id": "sbx-utc",
+          "entrypoint": ["sh"],
+          "status": {
+            "state": "Running",
+            "lastTransitionAt": "2026-03-14T12:30:00"
+          },
+          "createdAt": "2026-03-14T12:00:00"
+        }
+        """;
+        var handler = new CapturingHandler(payload);
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        var info = await adapter.GetSandboxAsync("sbx-utc");
+
+        info.CreatedAt.Should().Be(new DateTime(2026, 3, 14, 12, 0, 0, DateTimeKind.Utc));
+        info.Status.LastTransitionAt.Should().Be(new DateTime(2026, 3, 14, 12, 30, 0, DateTimeKind.Utc));
+    }
+
+    [Fact]
+    public async Task GetSandboxAsync_ShouldRejectEmptyIdAndWrapMalformedPayloadInSandboxApiException()
+    {
+        var handler = new CapturingHandler("{}");
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(new HttpClient(handler), "http://localhost:8080/v1"));
+
+        await Assert.ThrowsAsync<InvalidArgumentException>(() => adapter.GetSandboxAsync("   "));
+        await Assert.ThrowsAsync<SandboxApiException>(() => adapter.GetSandboxAsync("sbx-1"));
     }
 }

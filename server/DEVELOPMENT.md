@@ -7,7 +7,7 @@ cd OpenSandbox/server
 uv sync --all-groups
 cp opensandbox_server/examples/example.config.toml ~/.sandbox.toml
 # Edit ~/.sandbox.toml as needed
-uv run python -m opensandbox_server.main
+uv run opensandbox-server
 ```
 
 Example dev config:
@@ -23,7 +23,7 @@ level = "DEBUG"
 
 [runtime]
 type = "docker"
-execd_image = "opensandbox/execd:v1.1.0"
+execd_image = "opensandbox/execd:release-1.3.1"
 
 [docker]
 network_mode = "bridge"
@@ -41,6 +41,21 @@ uv run ruff check                                # lint
 uv run pyright                                   # type check
 uv run pytest --cov=opensandbox_server --cov-report=term  # with coverage
 ```
+
+### FastPath stub regeneration
+
+The gRPC stubs under `opensandbox_server/services/fast_sandbox/generated/` are generated from the fast-sandbox repo's `api/proto/v2/fastpath.proto`. Regenerate them after fast-sandbox proto changes (version must match `grpcio-tools` in `pyproject.toml` — currently protobuf Python 7.35.x / grpcio 1.83.x):
+
+```bash
+# from the server/ directory; <proto-dir> holds fastpath.proto
+uv run python -m grpc_tools.protoc \
+  -I <proto-dir> \
+  --python_out=opensandbox_server/services/fast_sandbox/generated \
+  --grpc_python_out=opensandbox_server/services/fast_sandbox/generated \
+  <proto-dir>/fastpath.proto
+```
+
+Then post-process both files to match the checked-in style: prepend the pyright banner (`# pyright: reportAttributeAccessIssue=false` + "protobuf-generated modules expose dynamic attributes.") and rewrite the grpc module's `import fastpath_pb2 as fastpath__pb2` to `from . import fastpath_pb2 as fastpath__pb2` (relative import).
 
 ## Architecture
 
@@ -72,11 +87,11 @@ In-memory timer tracking per sandbox. On timeout, sandbox is cleaned up automati
 
 ### Network Modes
 
-**Bridge (recommended):** isolated networks, HTTP proxy for routing.
-- Endpoint: `http://{server}/route/{sandbox_id}/{port}/path`
+**Bridge (recommended):** isolated per-container networking with host-mapped ports (or deprecated server reverse-proxy via `/v1/sandboxes/{sandbox_id}/proxy/{port}`).
+- Direct endpoint (`GET /v1/sandboxes/{sandbox_id}/endpoints/{port}`): `{host}:{mapped_port}`
 
-**Host:** sandboxes share host network, direct port access. Not recommended — no network isolation.
-- Endpoint: `http://{domain}/{sandbox_id}/{port}`
+**Host:** sandboxes share the host network namespace and bind ports directly on the host. Not recommended — no network isolation.
+- Direct endpoint (`GET /v1/sandboxes/{sandbox_id}/endpoints/{port}`): `{host}:{port}`
 
 ```bash
 # Local Docker

@@ -31,10 +31,9 @@ package com.alibaba.opensandbox.sandbox.domain.models.execd.executions
  * @property exitCode Foreground command exit code: `0` for completed
  *   foreground commands, the numeric `error.value` when the command failed
  *   with one, `null` for unfinished/background commands. For streamed code
- *   runs (code-interpreter SDKs in Kotlin/C#) it is inferred best-effort the
- *   same way — `0` on completion, or the numeric kernel `error.value` (e.g.
- *   a `SystemExit` code) — while the Python and JS code-interpreter SDKs do
- *   not expose an exit code at all and always report `null` there.
+ *   runs (the code-interpreter SDKs) it is inferred best-effort the same
+ *   way: `0` on completion, or the numeric kernel `error.value` (e.g. a
+ *   `SystemExit` code).
  * @property logs Container for stdout and stderr output messages
  */
 class Execution(
@@ -127,7 +126,9 @@ class ExecutionResult(
      */
     var timestamp: Long,
     /**
-     * Other result content in UTF-8 encoded format
+     * Other representations of the result, keyed by MIME type; [text] is not repeated here.
+     * Strings are kept verbatim, including base64 image data, which stays in memory with this result.
+     * Structured values are encoded as compact JSON.
      */
     val extraProperties: Map<String, String> = emptyMap(),
 )
@@ -143,12 +144,21 @@ class ExecutionResult(
  * @property timestamp Unix timestamp in milliseconds when the error occurred
  * @property traceback List of traceback lines showing the complete error stack trace
  */
-class ExecutionError(
-    val name: String,
-    val value: String,
-    val timestamp: Long,
-    val traceback: List<String> = emptyList(),
-)
+class ExecutionError
+    @JvmOverloads
+    constructor(
+        val name: String,
+        val value: String,
+        val timestamp: Long,
+        val traceback: List<String> = emptyList(),
+        /**
+         * Exit status for CommandExecError or CommandTimeout after a command exits
+         * non-zero (-1 when terminated by a signal). Null when the process failed to
+         * start, no exit status was observed, or the error is not from a command.
+         * Also null on servers that predate error.exit_code.
+         */
+        val exitCode: Int? = null,
+    )
 
 /**
  * Execution complete event.
@@ -156,17 +166,25 @@ class ExecutionError(
  * Represents the completion of a code execution,
  * including timing information about when the execution finished.
  */
-class ExecutionComplete(
-    /**
-     * Timestamp when the execution completed.
-     * Unix timestamp in milliseconds indicating when the execution finished.
-     */
-    val timestamp: Long,
-    /**
-     * Execution time in mills
-     */
-    val executionTimeInMillis: Long,
-)
+class ExecutionComplete
+    @JvmOverloads
+    constructor(
+        /**
+         * Timestamp when the execution completed.
+         * Unix timestamp in milliseconds indicating when the execution finished.
+         */
+        val timestamp: Long,
+        /**
+         * Execution time in mills
+         */
+        val executionTimeInMillis: Long,
+        /**
+         * Successful foreground POST /command exit status (0), when present on the
+         * wire execution_complete event. Null for background startup, code
+         * execution, and servers that omit execution_complete.exit_code.
+         */
+        val exitCode: Int? = null,
+    )
 
 /**
  * Execution init event.

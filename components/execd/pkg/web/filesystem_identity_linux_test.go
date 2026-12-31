@@ -36,8 +36,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sys/unix"
 
+	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
@@ -126,6 +126,20 @@ func TestFilesystemIdentityPermissions(t *testing.T) {
 	router.ServeHTTP(ranged, req)
 	require.Equal(t, http.StatusPartialContent, ranged.Code)
 	require.Equal(t, "orig", ranged.Body.String())
+
+	t.Run("multi-range download", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/v1/filesystem/41001/41000/files/download?path="+url.QueryEscape(bfile), nil)
+		req.Header.Set("Range", "bytes=0-1,5-6")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+
+		require.Equal(t, http.StatusOK, response.Code, "body: %q; Content-Range: %q", response.Body.String(), response.Header().Get("Content-Range"))
+		require.Equal(t, "original\nsecond line\n", response.Body.String())
+		require.Empty(t, response.Header().Get("Content-Range"))
+		require.Equal(t, "21", response.Header().Get("Content-Length"))
+		require.Equal(t, "application/octet-stream", response.Header().Get("Content-Type"))
+	})
+
 	lines := identityRequest(router, 41001, http.MethodGet, "/files/download?offset=2&limit=1&path="+url.QueryEscape(bfile), nil, "")
 	require.Equal(t, http.StatusOK, lines.Code)
 	require.Equal(t, "second line", lines.Body.String())
@@ -266,25 +280,73 @@ func TestFilesystemIdentityConcurrentRequests(t *testing.T) {
 	require.Equal(t, 0, os.Geteuid())
 }
 
+type watchInitRecorder struct {
+	*httptest.ResponseRecorder
+	initSeen chan struct{}
+	initOnce sync.Once
+}
+
+func (r *watchInitRecorder) Write(p []byte) (int, error) {
+	n, err := r.ResponseRecorder.Write(p)
+	if bytes.Contains(r.ResponseRecorder.Body.Bytes(), []byte(`"type":"init"`)) {
+		r.initOnce.Do(func() { close(r.initSeen) })
+	}
+	return n, err
+}
+
 func TestFilesystemIdentityCancellation(t *testing.T) {
 	_, a, _ := identityFixture(t)
-	fifo := filepath.Join(a, "blocked")
-	require.NoError(t, unix.Mkfifo(fifo, 0600))
-	require.NoError(t, os.Chown(fifo, 41001, 41000))
+	setIdentityWatchLimits(t, 4, 16)
 	router := identityTestRouter()
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	router.GET(identityWatchPath, func(c *gin.Context) {
+		// As the access-token middleware does.
+		c.Set(admittedRevisionKey, binding.CurrentSnapshot())
+		serveIdentityWatch(c)
+	})
+
+	// A directory watch is a valid filesystem request that keeps the worker
+	// blocked after it starts streaming. Wait for the worker's init event, then
+	// cancel the request and require the handler to return.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	request := httptest.NewRequest(http.MethodGet, "/v1/filesystem/41001/41000/files/download?path="+url.QueryEscape(fifo), nil).WithContext(ctx)
+	request := httptest.NewRequest(
+		http.MethodGet,
+		"/v1/filesystem/41001/41000/files/watch?path="+url.QueryEscape(a),
+		nil,
+	).WithContext(ctx)
+	recorder := &watchInitRecorder{
+		ResponseRecorder: httptest.NewRecorder(),
+		initSeen:         make(chan struct{}),
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		router.ServeHTTP(httptest.NewRecorder(), request)
+		router.ServeHTTP(recorder, request)
 	}()
+
+	select {
+	case <-recorder.initSeen:
+	case <-done:
+		t.Fatalf("filesystem worker exited before starting the watch: code=%d body=%q", recorder.Code, recorder.Body.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("filesystem worker did not start the watch")
+	}
+	select {
+	case <-done:
+		t.Fatal("filesystem request returned before cancellation")
+	default:
+	}
+
+	cancel()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("canceled request did not terminate the filesystem worker")
 	}
+
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"type":"init"`)
 }
 
 func TestFilesystemIdentityRequiresAuthentication(t *testing.T) {

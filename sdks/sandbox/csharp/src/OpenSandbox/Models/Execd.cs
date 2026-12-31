@@ -58,6 +58,15 @@ public class ServerStreamEvent
     public int? ExecutionCount { get; set; }
 
     /// <summary>
+    /// Gets or sets the successful foreground command exit status (zero).
+    /// Absent for older servers, background startup, and code execution.
+    /// Non-zero command exits are reported in the error payload instead.
+    /// </summary>
+    [JsonPropertyName("exit_code")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ExitCode { get; set; }
+
+    /// <summary>
     /// Gets or sets the execution time in milliseconds.
     /// </summary>
     [JsonPropertyName("execution_time")]
@@ -133,6 +142,13 @@ public class RunCommandRequest
     public bool? Background { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to cancel a foreground command when the HTTP/SSE client disconnects.
+    /// </summary>
+    [JsonPropertyName("cancel_on_disconnect")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool CancelOnDisconnect { get; set; }
+
+    /// <summary>
     /// Gets or sets the maximum execution time in milliseconds.
     /// </summary>
     [JsonPropertyName("timeout")]
@@ -172,6 +188,11 @@ public class RunCommandOptions
     /// Gets or sets whether to run the command in detached mode.
     /// </summary>
     public bool Background { get; set; }
+
+    /// <summary>
+    /// Gets or sets whether to cancel a foreground command when the HTTP/SSE client disconnects.
+    /// </summary>
+    public bool CancelOnDisconnect { get; set; }
 
     /// <summary>
     /// Gets or sets the maximum execution time in seconds.
@@ -255,7 +276,7 @@ public class CommandLogs
     public required string Content { get; set; }
 
     /// <summary>
-    /// Gets or sets the latest cursor for incremental log polling.
+    /// Gets or sets the cursor just past the returned bytes, for incremental log polling.
     /// </summary>
     public long? Cursor { get; set; }
 }
@@ -314,6 +335,55 @@ public class Metrics
     public double? CpuUsedPct { get; set; }
 
     /// <summary>
+    /// Gets or sets the sandbox base throttled periods since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("cpu_nr_throttled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? CpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox base throttled time in microseconds since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("cpu_throttled_usec")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? CpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled periods since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("workload_cpu_nr_throttled")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? WorkloadCpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled time in microseconds since the allocation baseline.
+    /// </summary>
+    [JsonPropertyName("workload_cpu_throttled_usec")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? WorkloadCpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox CPU some pressure avg10 percentage, if available.
+    /// </summary>
+    [JsonPropertyName("cpu_some_pressure_avg10")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? CpuSomePressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox memory full pressure avg10 percentage, if available.
+    /// </summary>
+    [JsonPropertyName("mem_full_pressure_avg10")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? MemFullPressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox I/O full pressure avg10 percentage, if available.
+    /// </summary>
+    [JsonPropertyName("io_full_pressure_avg10")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? IoFullPressureAvg10 { get; set; }
+
+    /// <summary>
     /// Gets or sets the total memory in MiB.
     /// </summary>
     [JsonPropertyName("mem_total_mib")]
@@ -346,6 +416,41 @@ public class SandboxMetrics
     /// Gets or sets the CPU usage percentage.
     /// </summary>
     public double CpuUsedPercentage { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox base throttled periods since the allocation baseline, if available.
+    /// </summary>
+    public long? CpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox base throttled time in microseconds since the allocation baseline, if available.
+    /// </summary>
+    public long? CpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled periods since the allocation baseline, if available.
+    /// </summary>
+    public long? WorkloadCpuNrThrottled { get; set; }
+
+    /// <summary>
+    /// Gets or sets the workload throttled time in microseconds since the allocation baseline, if available.
+    /// </summary>
+    public long? WorkloadCpuThrottledUsec { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox CPU some pressure avg10 percentage, if available.
+    /// </summary>
+    public double? CpuSomePressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox memory full pressure avg10 percentage, if available.
+    /// </summary>
+    public double? MemFullPressureAvg10 { get; set; }
+
+    /// <summary>
+    /// Gets or sets the sandbox I/O full pressure avg10 percentage, if available.
+    /// </summary>
+    public double? IoFullPressureAvg10 { get; set; }
 
     /// <summary>
     /// Gets or sets the total memory in MiB.

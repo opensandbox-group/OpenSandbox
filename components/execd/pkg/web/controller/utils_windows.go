@@ -47,7 +47,7 @@ func DeleteFile(filePath string) error {
 	}
 
 	if fileInfo.IsDir() {
-		return fmt.Errorf("path is a directory: %s", filePath)
+		return fmt.Errorf("%w: %s", errPathIsDirectory, filePath)
 	}
 
 	if err := os.Remove(absPath); err != nil {
@@ -82,6 +82,14 @@ func SetFileOwnership(_ string, _ string, _ string) error {
 	return nil
 }
 
+type fileOwnership struct{}
+
+func resolveFileOwnership(_, _ string) (fileOwnership, error) {
+	return fileOwnership{}, nil
+}
+
+func (fileOwnership) apply(_ string) error { return nil }
+
 func RenameFile(item model.RenameFileItem) error {
 	srcPath, err := pathutil.ExpandAbsPath(item.Src)
 	if err != nil {
@@ -104,7 +112,7 @@ func RenameFile(item model.RenameFileItem) error {
 	}
 
 	if _, err := os.Stat(dstPath); err == nil {
-		return fmt.Errorf("destination path already exists: %s", item.Dest)
+		return fmt.Errorf("%w: %s", errDestinationExists, item.Dest)
 	}
 
 	if err := os.Rename(srcPath, dstPath); err != nil {
@@ -160,29 +168,6 @@ func MkdirAllWithOwnership(targetDir string, dirPerm os.FileMode, owner, group s
 	return nil
 }
 
-func MakeDir(dir string, perm model.Permission) error {
-	abs, err := pathutil.ExpandAbsPath(dir)
-	if err != nil {
-		return err
-	}
-
-	_, statErr := os.Stat(abs)
-	existed := statErr == nil
-
-	if err := MkdirAllWithOwnership(abs, os.ModePerm, perm.Owner, perm.Group); err != nil {
-		return err
-	}
-
-	if !existed && perm.Mode != 0 {
-		mode, err := strconv.ParseUint(strconv.Itoa(perm.Mode), 8, 32)
-		if err != nil {
-			return err
-		}
-		return os.Chmod(abs, os.FileMode(mode))
-	}
-	return nil
-}
-
 func fileType(fileInfo os.FileInfo) string {
 	mode := fileInfo.Mode()
 	if mode&os.ModeSymlink != 0 {
@@ -198,7 +183,7 @@ func fileType(fileInfo os.FileInfo) string {
 }
 
 func buildFileInfo(absPath string, fileInfo os.FileInfo) (model.FileInfo, error) {
-	createdAt := getFileCreateTime(fileInfo)
+	createdAt := getFileCreateTime(absPath, fileInfo)
 	if data, ok := fileInfo.Sys().(*syscall.Win32FileAttributeData); ok && data != nil {
 		createdAt = time.Unix(0, data.CreationTime.Nanoseconds())
 	}

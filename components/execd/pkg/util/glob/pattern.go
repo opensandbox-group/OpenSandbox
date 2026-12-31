@@ -67,3 +67,34 @@ VALIDATE:
 
 	return altDepth == 0
 }
+
+// negationGroupsClosed reports whether every "!(" outside a character class
+// has a matching ")", which PathMatch requires once it reaches the group.
+func negationGroupsClosed(s string, separator rune) bool {
+	allowEscaping := separator != '\\'
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if allowEscaping {
+				i++
+			}
+		case '[':
+			// A '!' or '(' inside a class is a class member, not a group.
+			if i+1 < len(s) && (s[i+1] == '!' || s[i+1] == '^') {
+				i++
+			}
+			i++
+			for i < len(s) && s[i] != ']' {
+				if allowEscaping && s[i] == '\\' {
+					i++
+				}
+				i++
+			}
+		case '!':
+			if i+1 < len(s) && s[i+1] == '(' && findMatchedClosingBracketIndex(s[i+1:], allowEscaping) == -1 {
+				return false
+			}
+		}
+	}
+	return true
+}

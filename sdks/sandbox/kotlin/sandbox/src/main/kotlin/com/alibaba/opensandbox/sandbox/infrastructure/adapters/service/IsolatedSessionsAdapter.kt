@@ -40,6 +40,7 @@ import com.alibaba.opensandbox.sandbox.domain.services.Filesystem
 import com.alibaba.opensandbox.sandbox.domain.services.IsolationService
 import com.alibaba.opensandbox.sandbox.domain.services.IsolationSession
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.ExecutionEventDispatcher
+import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.decodeResponseBody
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxApiException
 import com.alibaba.opensandbox.sandbox.infrastructure.adapters.converter.toSandboxException
 import kotlinx.serialization.Serializable
@@ -165,8 +166,6 @@ private data class IsolatedCapabilitiesResponse(
     val message: String? = null,
     val setpriv_available: Boolean = false,
     val userns_available: Boolean = false,
-    val commit_supported: Boolean = false,
-    val diff_supported: Boolean = false,
     val hardening: HardeningStatusResponse? = null,
 )
 
@@ -178,6 +177,7 @@ private data class HardeningStatusResponse(
     val seccomp: HardeningLayerStateResponse? = null,
     val landlock: HardeningLayerStateResponse? = null,
     val ebpf: HardeningLayerStateResponse? = null,
+    val cgroup_qos: HardeningLayerStateResponse? = null,
 )
 
 @Serializable
@@ -226,8 +226,13 @@ internal class IsolatedSessionsAdapter(
     internal val execdEndpoint: SandboxEndpoint,
 ) : IsolationService {
     private val logger = LoggerFactory.getLogger(IsolatedSessionsAdapter::class.java)
-    private val execdBaseUrl =
-        "${httpClientProvider.config.protocol}://${execdEndpoint.endpoint}"
+    private val execdBaseUrl = httpClientProvider.config.resolveEndpointBaseUrl(execdEndpoint.endpoint)
+
+    private fun isolatedUrl(vararg segments: String) =
+        execdBaseUrl.toHttpUrl().newBuilder().apply {
+            addPathSegments("v1/isolated")
+            segments.forEach { addPathSegment(it) }
+        }.build()
 
     override fun create(request: CreateIsolatedSessionRequest): IsolationSession {
         require(request.workspace != null || !request.overlays.isNullOrEmpty()) {
@@ -260,7 +265,7 @@ internal class IsolatedSessionsAdapter(
                 )
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session")
+                    .url(isolatedUrl("session"))
                     .post(
                         json
                             .encodeToString(IsolatedCreateBody.serializer(), body)
@@ -272,9 +277,10 @@ internal class IsolatedSessionsAdapter(
             httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "create isolated session")
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         IsolatedSessionInfoResponse.serializer(),
                         response.body!!.string(),
+                        "create isolated session",
                     )
                 val info =
                     IsolatedSessionInfo(
@@ -293,7 +299,7 @@ internal class IsolatedSessionsAdapter(
         try {
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session/$sessionId")
+                    .url(isolatedUrl("session", sessionId))
                     .get()
                     .headers(execdEndpoint.headers.toHeaders())
                     .build()
@@ -301,9 +307,10 @@ internal class IsolatedSessionsAdapter(
             httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "attach isolated session")
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         IsolatedSessionStateResponse.serializer(),
                         response.body!!.string(),
+                        "attach isolated session",
                     )
                 val info =
                     IsolatedSessionInfo(
@@ -343,7 +350,7 @@ internal class IsolatedSessionsAdapter(
         try {
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session/$sessionId")
+                    .url(isolatedUrl("session", sessionId))
                     .get()
                     .headers(execdEndpoint.headers.toHeaders())
                     .build()
@@ -351,9 +358,10 @@ internal class IsolatedSessionsAdapter(
             httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated session")
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         IsolatedSessionStateResponse.serializer(),
                         response.body!!.string(),
+                        "get isolated session",
                     )
                 return IsolatedSessionState(
                     status = resp.status,
@@ -403,7 +411,7 @@ internal class IsolatedSessionsAdapter(
                 )
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session/$sessionId/run")
+                    .url(isolatedUrl("session", sessionId, "run"))
                     .post(
                         json
                             .encodeToString(IsolatedRunBody.serializer(), body)
@@ -418,14 +426,8 @@ internal class IsolatedSessionsAdapter(
                 ensureSuccess(response, "run in isolated session")
                 response.body?.byteStream()?.bufferedReader(Charsets.UTF_8)?.use { reader ->
                     val dispatcher = ExecutionEventDispatcher(execution, null)
-                    reader.lineSequence().forEach { line ->
-                        decodeEventLine(line)?.let { eventNode ->
-                            try {
-                                dispatcher.dispatch(eventNode)
-                            } catch (e: Exception) {
-                                logger.error("Failed to dispatch SSE event: {}", eventNode, e)
-                            }
-                        }
+                    ExecdEventSupport.eventPayloads(reader).forEach { payload ->
+                        decodeEvent(payload)?.let(dispatcher::dispatch)
                     }
                 }
             }
@@ -455,7 +457,7 @@ internal class IsolatedSessionsAdapter(
                 )
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session/$sessionId/run")
+                    .url(isolatedUrl("session", sessionId, "run"))
                     .post(
                         json
                             .encodeToString(IsolatedRunBody.serializer(), body)
@@ -471,9 +473,10 @@ internal class IsolatedSessionsAdapter(
                     }
                 }
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         IsolatedBackgroundRunResponse.serializer(),
                         response.body!!.string(),
+                        "run background in isolated session",
                     )
                 return IsolatedBackgroundRun(
                     sessionId = resp.session_id,
@@ -495,7 +498,7 @@ internal class IsolatedSessionsAdapter(
         try {
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session/$sessionId/runs/$runId")
+                    .url(isolatedUrl("session", sessionId, "runs", runId))
                     .get()
                     .headers(execdEndpoint.headers.toHeaders())
                     .build()
@@ -503,9 +506,10 @@ internal class IsolatedSessionsAdapter(
             httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated run status")
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         IsolatedRunStatusResponse.serializer(),
                         response.body!!.string(),
+                        "get isolated run status",
                     )
                 return IsolatedRunStatus(
                     sessionId = resp.session_id,
@@ -532,7 +536,7 @@ internal class IsolatedSessionsAdapter(
         require(cursor >= 0) { "cursor cannot be negative" }
         try {
             val urlBuilder =
-                "$execdBaseUrl/v1/isolated/session/$sessionId/runs/$runId/logs".toHttpUrl().newBuilder()
+                isolatedUrl("session", sessionId, "runs", runId, "logs").newBuilder()
             if (cursor > 0) {
                 urlBuilder.addQueryParameter("cursor", cursor.toString())
             }
@@ -562,7 +566,7 @@ internal class IsolatedSessionsAdapter(
         try {
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/session/$sessionId")
+                    .url(isolatedUrl("session", sessionId))
                     .delete()
                     .headers(execdEndpoint.headers.toHeaders())
                     .build()
@@ -579,7 +583,7 @@ internal class IsolatedSessionsAdapter(
         try {
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/capabilities")
+                    .url(isolatedUrl("capabilities"))
                     .get()
                     .headers(execdEndpoint.headers.toHeaders())
                     .build()
@@ -587,9 +591,10 @@ internal class IsolatedSessionsAdapter(
             httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "get isolated capabilities")
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         IsolatedCapabilitiesResponse.serializer(),
                         response.body!!.string(),
+                        "get isolated capabilities",
                     )
                 return IsolatedCapabilities(
                     available = resp.available,
@@ -598,8 +603,6 @@ internal class IsolatedSessionsAdapter(
                     message = resp.message,
                     setprivAvailable = resp.setpriv_available,
                     usernsAvailable = resp.userns_available,
-                    commitSupported = resp.commit_supported,
-                    diffSupported = resp.diff_supported,
                     hardening =
                         resp.hardening?.let {
                             HardeningStatus(
@@ -609,6 +612,7 @@ internal class IsolatedSessionsAdapter(
                                 seccomp = it.seccomp?.toDomain(),
                                 landlock = it.landlock?.toDomain(),
                                 ebpf = it.ebpf?.toDomain(),
+                                cgroupQos = it.cgroup_qos?.toDomain(),
                             )
                         },
                 )
@@ -622,7 +626,7 @@ internal class IsolatedSessionsAdapter(
         try {
             val httpRequest =
                 Request.Builder()
-                    .url("$execdBaseUrl/v1/isolated/sessions")
+                    .url(isolatedUrl("sessions"))
                     .get()
                     .headers(execdEndpoint.headers.toHeaders())
                     .build()
@@ -630,9 +634,10 @@ internal class IsolatedSessionsAdapter(
             httpClientProvider.httpClient.newCall(httpRequest).execute().use { response ->
                 ensureSuccess(response, "list isolated sessions")
                 val resp =
-                    json.decodeFromString(
+                    json.decodeResponseBody(
                         ListIsolatedSessionsResponse.serializer(),
                         response.body!!.string(),
+                        "list isolated sessions",
                     )
                 return resp.sessions.map { summary ->
                     IsolatedSessionSummary(
@@ -659,11 +664,11 @@ internal class IsolatedSessionsAdapter(
         }
     }
 
-    // Delegates to the shared helpers so all execd consumers parse SSE lines
+    // Delegates to the shared helpers so all execd consumers parse SSE events
     // and infer exit codes identically.
-    private fun decodeEventLine(line: String): EventNode? =
-        ExecdEventSupport.decodeEventLine(line) { failingLine, error ->
-            logger.error("Failed to parse SSE line: {}", failingLine, error)
+    private fun decodeEvent(payload: String): EventNode? =
+        ExecdEventSupport.decodeEvent(payload) { failingPayload, error ->
+            logger.error("Failed to parse SSE event: {}", failingPayload, error)
         }
 
     private fun inferExitCode(execution: Execution): Int? = ExecdEventSupport.inferForegroundExitCode(execution)

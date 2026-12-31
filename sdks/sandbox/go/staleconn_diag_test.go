@@ -12,18 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// This file contains DIAGNOSTIC tests for the "stale keep-alive connection"
-// hypothesis behind intermittent GetEndpoint timeouts
-// ("context deadline exceeded (Client.Timeout exceeded while awaiting headers)").
-//
-// They do not change any SDK behavior. They:
-//  1. Prove the SDK's default transport reuses idle pooled connections.
-//  2. Reproduce the exact "Client.Timeout ... while awaiting headers" error on a
-//     connection that goes black-hole (dead but no FIN) after being idle.
-//  3. Show that forcing a fresh connection (DisableKeepAlives, or an
-//     IdleConnTimeout shorter than the idle gap) avoids the hang.
-//  4. Provide an env-gated probe to run against the REAL lifecycle server.
-
 package opensandbox
 
 import (
@@ -31,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -93,9 +82,6 @@ func (tt *traceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-// TestDiag_ConnReuseAfterIdle confirms the necessary precondition for the bug:
-// the SDK's default transport keeps an idle connection in the pool and REUSES it
-// on the next request (Reused=true, WasIdle=true) rather than dialing fresh.
 func TestDiag_ConnReuseAfterIdle(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -201,16 +187,7 @@ func blackHoleAfterReuseServer(t *testing.T) (addr string, cleanup func()) {
 	}
 }
 
-// TestDiag_ReusedConnBlackHoleReproducesClientTimeout demonstrates the raw
-// transport-level root cause behind the screenshot error: issuing requests
-// directly on the SDK's default (keep-alive) transport, the second request
-// reuses the idle connection that the "LB" has black-holed, hangs until
-// http.Client.Timeout, and fails with the exact
-// "Client.Timeout exceeded while awaiting headers" text.
-//
-// This uses the raw *http.Client (NOT Client.doRequest) so it keeps documenting
-// the underlying transport behavior even after the SDK's doRequest recovery is
-// in place; the SDK-level recovery is covered by staleconn_fix_test.go.
+// Use raw http.Client to isolate stale-connection behavior from SDK recovery.
 func TestDiag_ReusedConnBlackHoleReproducesClientTimeout(t *testing.T) {
 	addr, cleanup := blackHoleAfterReuseServer(t)
 	defer cleanup()
@@ -232,13 +209,20 @@ func TestDiag_ReusedConnBlackHoleReproducesClientTimeout(t *testing.T) {
 	_, err = httpClient.Get(baseURL + "/")
 	require.Error(t, err)
 	t.Logf("req2 error: %v", err)
-	assert.Contains(t, err.Error(), "Client.Timeout exceeded while awaiting headers")
-	t.Log("=> Raw transport: reused idle connection + black-hole => Client.Timeout while awaiting headers.")
+	// net/http may surface either the request context deadline or a timeout
+	// decorated with "Client.Timeout exceeded while awaiting headers". Both
+	// represent the same timeout; the wording depends on cancellation timing.
+	var timeoutErr net.Error
+	if !errors.As(err, &timeoutErr) || !timeoutErr.Timeout() {
+		t.Fatalf("request 2 should report a network timeout, got: %v", err)
+	}
+	tt.mu.Lock()
+	reused := tt.lastReused
+	tt.mu.Unlock()
+	require.True(t, reused, "request 2 should reuse the black-holed idle connection")
+	t.Log("=> Raw transport: reused idle connection + black-hole => deadline timeout.")
 }
 
-// TestDiag_FixDisableKeepAlives shows that using a fresh connection per request
-// (DisableKeepAlives) avoids the hang: every request is the FIRST on its
-// connection, so the black-hole server always serves it.
 func TestDiag_FixDisableKeepAlives(t *testing.T) {
 	addr, cleanup := blackHoleAfterReuseServer(t)
 	defer cleanup()
@@ -259,9 +243,6 @@ func TestDiag_FixDisableKeepAlives(t *testing.T) {
 	t.Log("=> DisableKeepAlives: every request dials fresh (no reuse) => no hang.")
 }
 
-// TestDiag_FixShortIdleConnTimeout shows that an IdleConnTimeout shorter than
-// the idle gap makes the SDK evict the pooled connection before it is reused, so
-// the next request dials fresh and the black-hole is avoided.
 func TestDiag_FixShortIdleConnTimeout(t *testing.T) {
 	addr, cleanup := blackHoleAfterReuseServer(t)
 	defer cleanup()
@@ -283,10 +264,6 @@ func TestDiag_FixShortIdleConnTimeout(t *testing.T) {
 	t.Log("=> Short IdleConnTimeout: idle connection evicted before reuse => req2 dials fresh => OK.")
 }
 
-// TestDiag_SDKTransportUsesHTTP1 proves that the SDK's default transport shape
-// (custom DialContext + TLSClientConfig, no ForceAttemptHTTP2) negotiates
-// HTTP/1.1 even against an HTTP/2-capable TLS server, and that HTTP/2 is only
-// used when ForceAttemptHTTP2 is explicitly enabled.
 func TestDiag_SDKTransportUsesHTTP1(t *testing.T) {
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(r.Proto))

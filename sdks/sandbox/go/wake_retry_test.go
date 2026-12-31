@@ -373,6 +373,90 @@ func TestCreateSandbox_RejectsInvalidIdlePolicy(t *testing.T) {
 	require.Equal(t, "IdleTimeoutSeconds", argErr.Field)
 }
 
+func TestRenewalPolicyValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		policy  *RenewalPolicy
+		wantErr string
+	}{
+		{"nil ok", nil, ""},
+		{"below range", &RenewalPolicy{ExtendSeconds: 299}, "ExtendSeconds"},
+		{"above range", &RenewalPolicy{ExtendSeconds: 86401}, "ExtendSeconds"},
+		{"min boundary", &RenewalPolicy{ExtendSeconds: 300}, ""},
+		{"max boundary", &RenewalPolicy{ExtendSeconds: 86400}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.policy.Validate()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCreateSandbox_ForwardsRenewalPolicyWire(t *testing.T) {
+	var received *SandboxLifecycle
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/sandboxes":
+			var request CreateSandboxRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+			received = request.Lifecycle
+			jsonResponse(w, http.StatusCreated, SandboxInfo{
+				ID:        "sbx-renew",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/sandboxes/sbx-renew":
+			jsonResponse(w, http.StatusOK, SandboxInfo{
+				ID:        "sbx-renew",
+				Status:    SandboxStatus{State: StateRunning},
+				CreatedAt: time.Now().UTC(),
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/endpoints/"):
+			jsonResponse(w, http.StatusOK, Endpoint{Endpoint: srv.URL})
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	_, err := CreateSandbox(context.Background(), ConnectionConfig{
+		Domain:         srv.URL,
+		DisableMetrics: true,
+	}, SandboxCreateOptions{
+		Image:           "python:3.12",
+		SkipHealthCheck: true,
+		Lifecycle: &SandboxLifecycle{
+			RenewalPolicy: &RenewalPolicy{ExtendSeconds: 3600},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, received)
+	require.NotNil(t, received.RenewalPolicy)
+	require.Equal(t, 3600, received.RenewalPolicy.ExtendSeconds)
+}
+
+func TestCreateSandbox_RejectsInvalidRenewalPolicy(t *testing.T) {
+	_, err := CreateSandbox(context.Background(), ConnectionConfig{
+		Domain:         "http://127.0.0.1:1",
+		DisableMetrics: true,
+	}, SandboxCreateOptions{
+		Image:           "python:3.12",
+		SkipHealthCheck: true,
+		Lifecycle:       &SandboxLifecycle{RenewalPolicy: &RenewalPolicy{ExtendSeconds: 299}},
+	})
+	require.Error(t, err)
+	var argErr *InvalidArgumentError
+	require.ErrorAs(t, err, &argErr)
+	require.Equal(t, "ExtendSeconds", argErr.Field)
+}
+
 func TestCreateSandboxFromTemplate_ForwardsIdlePolicy(t *testing.T) {
 	var received *CreateSandboxRequest
 	var srv *httptest.Server
@@ -442,10 +526,11 @@ func intPtr(v int) *int { return &v }
 
 func boolPtr(v bool) *bool { return &v }
 
-func TestWakeRetry_StreamConnectDoesNotParkOnWake(t *testing.T) {
-	// The other SDKs leave streaming transports unwrapped: a marked 503 while
-	// establishing a stream must fail fast instead of parking the connect for
-	// up to the wake budget. Generic retries still apply.
+func TestWakeRetry_StreamConnectRetriesMarkedWake(t *testing.T) {
+	// A marked wake 503 proves the gateway parked the request and never
+	// forwarded it, so the stream connect retries it under the OSEP-0024 wake
+	// contract exactly like a non-streaming request. Failing fast here would
+	// make a command against an auto-paused sandbox fail instead of waking it.
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := attempts.Add(1)
@@ -474,7 +559,77 @@ func TestWakeRetry_StreamConnectDoesNotParkOnWake(t *testing.T) {
 		events = append(events, event)
 		return nil
 	})
-	require.NoErrorf(t, err, "expected success after generic stream retry, got")
+	require.NoError(t, err, "a marked wake 503 on a POST stream must be retried")
 	require.Equal(t, 2, int(attempts.Load()))
 	require.Len(t, events, 1)
+}
+
+func TestWakeRetry_Marked429OnPostIsRetriedAndExhaustionPreservesStatus(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		if attempts.Add(1) == 1 {
+			w.Header().Set(wakeMarkerHeader, wakeMarkerExpired)
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"code":"sandbox_wake_timeout","message":"restore in progress"}}`))
+			return
+		}
+		jsonResponse(w, http.StatusCreated, SandboxInfo{ID: "sbx-429", CreatedAt: time.Now()})
+	}))
+	defer srv.Close()
+
+	client := NewLifecycleClient(srv.URL, "key", WithRetry(wakeConfig(5, time.Minute)))
+	got, err := client.CreateSandbox(context.Background(), CreateSandboxRequest{
+		TemplateID: "tpl_1",
+		Timeout:    intPtr(60),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "sbx-429", got.ID)
+	require.Equal(t, 2, int(attempts.Load()))
+
+	var exhaustedAttempts atomic.Int32
+	exhaustedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exhaustedAttempts.Add(1)
+		w.Header().Set(wakeMarkerHeader, wakeMarkerExpired)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":{"code":"sandbox_wake_timeout","message":"restore in progress"}}`))
+	}))
+	defer exhaustedSrv.Close()
+
+	exhaustedClient := NewLifecycleClient(exhaustedSrv.URL, "key", WithRetry(wakeConfig(2, time.Minute)))
+	_, err = exhaustedClient.CreateSandbox(context.Background(), CreateSandboxRequest{
+		TemplateID: "tpl_1",
+		Timeout:    intPtr(60),
+	})
+	require.Error(t, err)
+	var wakeErr *SandboxWakeTimeoutError
+	require.ErrorAs(t, err, &wakeErr)
+	require.Equal(t, 2, wakeErr.Attempts)
+	var apiErr *APIError
+	require.ErrorAs(t, wakeErr.LastErr, &apiErr)
+	require.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+	require.Equal(t, 2, int(exhaustedAttempts.Load()))
+}
+
+func TestWakeRetry_Bare429OnPostIsNotRetried(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := NewLifecycleClient(srv.URL, "key", WithRetry(wakeConfig(5, time.Minute)))
+	_, err := client.CreateSandbox(context.Background(), CreateSandboxRequest{
+		TemplateID: "tpl_1",
+		Timeout:    intPtr(60),
+	})
+	require.Error(t, err)
+	var wakeErr *SandboxWakeTimeoutError
+	if errors.As(err, &wakeErr) {
+		t.Fatalf("expected a non-wake error, got *SandboxWakeTimeoutError")
+	}
+	require.Equal(t, 1, int(attempts.Load()))
 }

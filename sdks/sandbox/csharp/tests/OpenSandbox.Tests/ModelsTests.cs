@@ -21,6 +21,62 @@ namespace OpenSandbox.Tests;
 
 public class ModelsTests
 {
+    [Theory]
+    [InlineData("{\"type\":\"execution_complete\",\"exit_code\":0}", 0)]
+    [InlineData("{\"type\":\"execution_complete\"}", null)]
+    public void ServerStreamEvent_ShouldPreserveOptionalZeroExitCode(string json, int? expected)
+    {
+        var streamEvent = JsonSerializer.Deserialize<ServerStreamEvent>(json)!;
+        streamEvent.ExitCode.Should().Be(expected);
+
+        using var serialized = JsonDocument.Parse(JsonSerializer.Serialize(streamEvent));
+        if (expected.HasValue)
+        {
+            serialized.RootElement.GetProperty("exit_code").GetInt32().Should().Be(0);
+        }
+        else
+        {
+            serialized.RootElement.TryGetProperty("exit_code", out _).Should().BeFalse();
+        }
+    }
+
+    [Fact]
+    public void RenewalPolicy_ShouldAcceptBoundaries()
+    {
+        var act300 = () => new RenewalPolicy { ExtendSeconds = 300 }.Validate();
+        act300.Should().NotThrow();
+        var act86400 = () => new RenewalPolicy { ExtendSeconds = 86400 }.Validate();
+        act86400.Should().NotThrow();
+    }
+
+    [Fact]
+    public void RenewalPolicy_ShouldRejectOutOfRange()
+    {
+        var actLow = () => new RenewalPolicy { ExtendSeconds = 299 }.Validate();
+        actLow.Should().Throw<ArgumentOutOfRangeException>();
+        var actHigh = () => new RenewalPolicy { ExtendSeconds = 86401 }.Validate();
+        actHigh.Should().Throw<ArgumentOutOfRangeException>();
+    }
+
+    [Fact]
+    public void SandboxLifecycle_ShouldSerializeRenewalPolicyWithWireNames()
+    {
+        // Catches a JsonPropertyName typo on lifecycle.renewalPolicy.extendSeconds.
+        var lifecycle = new SandboxLifecycle
+        {
+            RenewalPolicy = new RenewalPolicy { ExtendSeconds = 3600 }
+        };
+
+        string json = JsonSerializer.Serialize(lifecycle);
+
+        using var doc = JsonDocument.Parse(json);
+        doc.RootElement
+            .GetProperty("renewalPolicy")
+            .GetProperty("extendSeconds")
+            .GetInt32()
+            .Should().Be(3600);
+    }
+
     [Fact]
     public void IsolatedCapabilities_ShouldDeserializeModeAvailability()
     {
@@ -28,9 +84,7 @@ public class ModelsTests
         {
           "available": true,
           "setpriv_available": false,
-          "userns_available": true,
-          "commit_supported": false,
-          "diff_supported": false
+          "userns_available": true
         }
         """;
 
@@ -42,47 +96,33 @@ public class ModelsTests
     }
 
     [Fact]
-    public void IsolatedCapabilities_ShouldPreserveExistingPositionalArguments()
+    public void IsolatedCapabilities_ShouldIgnoreLegacyCommitAndDiffFields()
     {
-        var capabilities = new IsolatedCapabilities(true, null, null, null, true, true);
+        const string json = """
+        {
+          "available": true,
+          "isolator": "bwrap",
+          "setpriv_available": true,
+          "userns_available": false,
+          "commit_supported": false,
+          "diff_supported": false
+        }
+        """;
 
-        capabilities.CommitSupported.Should().BeTrue();
-        capabilities.DiffSupported.Should().BeTrue();
-        capabilities.SetprivAvailable.Should().BeFalse();
+        var capabilities = JsonSerializer.Deserialize<IsolatedCapabilities>(json);
+
+        capabilities.Should().NotBeNull();
+        capabilities!.Available.Should().BeTrue();
+        capabilities.Isolator.Should().Be("bwrap");
+        capabilities.SetprivAvailable.Should().BeTrue();
         capabilities.UsernsAvailable.Should().BeFalse();
-    }
-
-    [Fact]
-    public void IsolatedCapabilities_ShouldPreserveExistingSixValueDeconstruction()
-    {
-        var capabilities = new IsolatedCapabilities(
-            true,
-            "bwrap",
-            "0.11.0",
-            "available",
-            true,
-            false,
-            true,
-            true
-        );
-
-        var (available, isolator, version, message, commitSupported, diffSupported) = capabilities;
-
-        available.Should().BeTrue();
-        isolator.Should().Be("bwrap");
-        version.Should().Be("0.11.0");
-        message.Should().Be("available");
-        commitSupported.Should().BeTrue();
-        diffSupported.Should().BeFalse();
     }
 
     [Fact]
     public void Execution_ShouldInitializeWithEmptyCollections()
     {
-        // Arrange & Act
         var execution = new Execution();
 
-        // Assert
         execution.Id.Should().BeNull();
         execution.ExecutionCount.Should().BeNull();
         execution.Logs.Should().NotBeNull();
@@ -97,16 +137,13 @@ public class ModelsTests
     [Fact]
     public void ExecutionLogs_ShouldAllowAddingMessages()
     {
-        // Arrange
         var logs = new ExecutionLogs();
         var stdoutMsg = new OutputMessage { Text = "stdout", Timestamp = 1000, IsError = false };
         var stderrMsg = new OutputMessage { Text = "stderr", Timestamp = 2000, IsError = true };
 
-        // Act
         logs.Stdout.Add(stdoutMsg);
         logs.Stderr.Add(stderrMsg);
 
-        // Assert
         logs.Stdout.Should().HaveCount(1);
         logs.Stdout[0].Text.Should().Be("stdout");
         logs.Stderr.Should().HaveCount(1);
@@ -117,7 +154,6 @@ public class ModelsTests
     [Fact]
     public void OutputMessage_ShouldStoreProperties()
     {
-        // Arrange & Act
         var msg = new OutputMessage
         {
             Text = "Hello World",
@@ -125,7 +161,6 @@ public class ModelsTests
             IsError = false
         };
 
-        // Assert
         msg.Text.Should().Be("Hello World");
         msg.Timestamp.Should().Be(1234567890);
         msg.IsError.Should().BeFalse();
@@ -134,7 +169,6 @@ public class ModelsTests
     [Fact]
     public void ExecutionResult_ShouldStoreProperties()
     {
-        // Arrange & Act
         var result = new ExecutionResult
         {
             Text = "Result text",
@@ -142,7 +176,6 @@ public class ModelsTests
             Raw = new Dictionary<string, object> { ["text/plain"] = "Result text" }
         };
 
-        // Assert
         result.Text.Should().Be("Result text");
         result.Timestamp.Should().Be(1234567890);
         result.Raw.Should().ContainKey("text/plain");
@@ -151,7 +184,6 @@ public class ModelsTests
     [Fact]
     public void ExecutionError_ShouldStoreProperties()
     {
-        // Arrange & Act
         var error = new ExecutionError
         {
             Name = "ValueError",
@@ -160,7 +192,6 @@ public class ModelsTests
             Traceback = new List<string> { "line 1", "line 2" }
         };
 
-        // Assert
         error.Name.Should().Be("ValueError");
         error.Value.Should().Be("Invalid value");
         error.Timestamp.Should().Be(1234567890);
@@ -170,14 +201,12 @@ public class ModelsTests
     [Fact]
     public void ExecutionComplete_ShouldStoreProperties()
     {
-        // Arrange & Act
         var complete = new ExecutionComplete
         {
             Timestamp = 1234567890,
             ExecutionTimeMs = 500
         };
 
-        // Assert
         complete.Timestamp.Should().Be(1234567890);
         complete.ExecutionTimeMs.Should().Be(500);
     }
@@ -185,7 +214,6 @@ public class ModelsTests
     [Fact]
     public void SandboxInfo_ShouldStoreProperties()
     {
-        // Arrange & Act
         var info = new SandboxInfo
         {
             Id = "sandbox-123",
@@ -198,7 +226,6 @@ public class ModelsTests
             Metadata = new Dictionary<string, string> { ["key"] = "value" }
         };
 
-        // Assert
         info.Id.Should().Be("sandbox-123");
         info.Image.Uri.Should().Be("ubuntu:latest");
         info.Platform.Should().NotBeNull();
@@ -226,7 +253,6 @@ public class ModelsTests
     [Fact]
     public void SandboxStatus_ShouldStoreProperties()
     {
-        // Arrange & Act
         var status = new SandboxStatus
         {
             State = "Error",
@@ -234,7 +260,6 @@ public class ModelsTests
             Message = "Failed to pull image"
         };
 
-        // Assert
         status.State.Should().Be("Error");
         status.Reason.Should().Be("ImagePullFailed");
         status.Message.Should().Be("Failed to pull image");
@@ -243,7 +268,6 @@ public class ModelsTests
     [Fact]
     public void ImageSpec_WithAuth_ShouldStoreCredentials()
     {
-        // Arrange & Act
         var image = new ImageSpec
         {
             Uri = "private-registry.com/image:tag",
@@ -254,7 +278,6 @@ public class ModelsTests
             }
         };
 
-        // Assert
         image.Uri.Should().Be("private-registry.com/image:tag");
         image.Auth.Should().NotBeNull();
         image.Auth!.Username.Should().Be("user");
@@ -264,7 +287,6 @@ public class ModelsTests
     [Fact]
     public void NetworkPolicy_ShouldStoreRules()
     {
-        // Arrange & Act
         var policy = new NetworkPolicy
         {
             DefaultAction = NetworkRuleAction.Deny,
@@ -275,7 +297,6 @@ public class ModelsTests
             }
         };
 
-        // Assert
         policy.DefaultAction.Should().Be(NetworkRuleAction.Deny);
         policy.Egress.Should().HaveCount(2);
         policy.Egress![0].Action.Should().Be(NetworkRuleAction.Allow);
@@ -324,7 +345,6 @@ public class ModelsTests
     [Fact]
     public void SandboxMetrics_ShouldStoreProperties()
     {
-        // Arrange & Act
         var metrics = new SandboxMetrics
         {
             CpuCount = 4,
@@ -334,7 +354,6 @@ public class ModelsTests
             Timestamp = 1234567890
         };
 
-        // Assert
         metrics.CpuCount.Should().Be(4);
         metrics.CpuUsedPercentage.Should().Be(25.5);
         metrics.MemoryTotalMiB.Should().Be(8192);
@@ -345,7 +364,6 @@ public class ModelsTests
     [Fact]
     public void SandboxFileInfo_ShouldStoreProperties()
     {
-        // Arrange & Act
         var fileInfo = new SandboxFileInfo
         {
             Path = "/tmp/test.txt",
@@ -357,7 +375,6 @@ public class ModelsTests
             ModifiedAt = DateTime.UtcNow
         };
 
-        // Assert
         fileInfo.Path.Should().Be("/tmp/test.txt");
         fileInfo.Size.Should().Be(1024);
         fileInfo.Mode.Should().Be(644);
@@ -367,7 +384,6 @@ public class ModelsTests
     [Fact]
     public void WriteEntry_ShouldStoreProperties()
     {
-        // Arrange & Act
         var entry = new WriteEntry
         {
             Path = "/tmp/file.txt",
@@ -377,7 +393,6 @@ public class ModelsTests
             Group = "group"
         };
 
-        // Assert
         entry.Path.Should().Be("/tmp/file.txt");
         entry.Data.Should().Be("Hello World");
         entry.Mode.Should().Be(644);
@@ -386,14 +401,12 @@ public class ModelsTests
     [Fact]
     public void SearchEntry_ShouldStoreProperties()
     {
-        // Arrange & Act
         var entry = new SearchEntry
         {
             Path = "/tmp",
             Pattern = "*.txt"
         };
 
-        // Assert
         entry.Path.Should().Be("/tmp");
         entry.Pattern.Should().Be("*.txt");
     }
@@ -401,14 +414,12 @@ public class ModelsTests
     [Fact]
     public void MoveEntry_ShouldStoreProperties()
     {
-        // Arrange & Act
         var entry = new MoveEntry
         {
             Src = "/tmp/old.txt",
             Dest = "/tmp/new.txt"
         };
 
-        // Assert
         entry.Src.Should().Be("/tmp/old.txt");
         entry.Dest.Should().Be("/tmp/new.txt");
     }
@@ -416,7 +427,6 @@ public class ModelsTests
     [Fact]
     public void RunCommandOptions_ShouldStoreProperties()
     {
-        // Arrange & Act
         var options = new RunCommandOptions
         {
             WorkingDirectory = "/home/user",
@@ -430,7 +440,6 @@ public class ModelsTests
             }
         };
 
-        // Assert
         options.WorkingDirectory.Should().Be("/home/user");
         options.Background.Should().BeTrue();
         options.TimeoutSeconds.Should().Be(30);
@@ -489,7 +498,6 @@ public class ModelsTests
     [Fact]
     public void ServerStreamEvent_ShouldStoreProperties()
     {
-        // Arrange & Act
         var ev = new ServerStreamEvent
         {
             Type = "stdout",
@@ -499,7 +507,6 @@ public class ModelsTests
             ExecutionTime = 100
         };
 
-        // Assert
         ev.Type.Should().Be("stdout");
         ev.Text.Should().Be("output text");
         ev.Timestamp.Should().Be(1234567890);
@@ -547,7 +554,6 @@ public class ModelsTests
     [Fact]
     public void PaginationInfo_ShouldStoreProperties()
     {
-        // Arrange & Act
         var pagination = new PaginationInfo
         {
             Page = 1,
@@ -557,11 +563,28 @@ public class ModelsTests
             HasNextPage = true
         };
 
-        // Assert
         pagination.Page.Should().Be(1);
         pagination.PageSize.Should().Be(10);
         pagination.TotalItems.Should().Be(100);
         pagination.TotalPages.Should().Be(10);
         pagination.HasNextPage.Should().BeTrue();
+    }
+
+    [Fact]
+    public void RunCommandRequest_OmitsDefaultCancelOnDisconnectAndSerializesOptIn()
+    {
+        var omitted = JsonSerializer.Serialize(new RunCommandRequest
+        {
+            Command = "echo hi",
+            CancelOnDisconnect = false
+        });
+        omitted.Should().NotContain("cancel_on_disconnect");
+
+        var optedIn = JsonSerializer.Serialize(new RunCommandRequest
+        {
+            Command = "echo hi",
+            CancelOnDisconnect = true
+        });
+        optedIn.Should().Contain("\"cancel_on_disconnect\":true");
     }
 }

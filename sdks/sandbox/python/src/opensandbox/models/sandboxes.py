@@ -19,6 +19,7 @@ Sandbox-related data models.
 Models for sandbox creation, configuration, status, and lifecycle management.
 """
 
+import ipaddress
 import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -30,13 +31,35 @@ if TYPE_CHECKING:
     from opensandbox.config.connection_sync import ConnectionConfigSync
 
 
+def _is_ip_or_cidr(value: str) -> bool:
+    """Mirror the sidecar's netip-based target classification."""
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        pass
+    if "/" in value and not value.partition("/")[2].isdigit():
+        return False
+    # netip.ParsePrefix rejects scoped prefixes ("fe80::1%eth0/64") even
+    # though Python's ipaddress accepts them; classify those as domains too.
+    if "/" in value and "%" in value:
+        return False
+    try:
+        ipaddress.ip_network(value, strict=False)
+        return True
+    except ValueError:
+        return False
+
+
 class SandboxImageAuth(BaseModel):
     """
     Authentication credentials for container registries.
     """
 
     username: str = Field(description="Registry username")
-    password: str = Field(description="Registry password or access token")
+    password: str = Field(
+        description="Registry password or access token", repr=False
+    )
 
     @field_validator("username")
     @classmethod
@@ -122,16 +145,57 @@ class NetworkRule(BaseModel):
     action: Literal["allow", "deny"] = Field(
         description='Whether to allow or deny matching targets. One of "allow" or "deny".'
     )
-    target: str = Field(
-        description='FQDN or wildcard domain (e.g., "example.com", "*.example.com").'
+    target: str | None = Field(
+        default=None,
+        description=(
+            'FQDN, wildcard domain (e.g., "example.com", "*.example.com"), IP address, or CIDR. '
+            "May be omitted when `ports` is set; otherwise required."
+        ),
+    )
+    ports: list[int] | None = Field(
+        default=None,
+        description=(
+            "Restricts this rule to specific TCP destination ports (1-65535, max 256, no "
+            "duplicates). Omitted target with ports set applies to all IPv4/IPv6 destinations; "
+            "a domain target with ports is rejected. TCP only."
+        ),
+        min_length=1,
+        max_length=256,
     )
 
     @field_validator("target")
     @classmethod
-    def target_must_not_be_empty(cls, v: str) -> str:
-        if not v.strip():
-            raise ValueError("Network rule target cannot be blank")
+    def target_must_not_be_empty(cls, v: str | None) -> str | None:
+        # Blank = omitted (sidecar read-back emits "target": ""); trim like
+        # the server does.
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
+
+    @field_validator("ports")
+    @classmethod
+    def ports_must_be_valid_tcp_ports(cls, v: list[int] | None) -> list[int] | None:
+        if v is None:
+            return v
+        seen: set[int] = set()
+        for port in v:
+            if port < 1 or port > 65535:
+                raise ValueError(f"Network rule port {port} out of range 1-65535")
+            if port in seen:
+                raise ValueError(f"Network rule has duplicate port {port}")
+            seen.add(port)
         return v
+
+    @model_validator(mode="after")
+    def target_or_ports_required(self) -> "NetworkRule":
+        if self.target is None and not self.ports:
+            raise ValueError("Network rule requires target, ports, or both")
+        # Classify the trimmed target the way the sidecar does, so " 10.0.0.5"
+        # is an IP locally too instead of a misleading domain+ports error.
+        if self.ports and self.target is not None and not _is_ip_or_cidr(self.target.strip()):
+            raise ValueError("Network rule ports are not supported for domain targets")
+        return self
 
 
 class NetworkPolicy(BaseModel):
@@ -324,6 +388,27 @@ class IdlePolicy(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
 
+class RenewalPolicy(BaseModel):
+    """
+    Renew-on-access behavior (OSEP-0009): observed access moves the
+    expiration to ``max(now + extend_seconds, current)``. Control-plane
+    policy; supersedes the deprecated ``access.renew.extend.seconds``
+    extensions key.
+    """
+
+    extend_seconds: int = Field(
+        alias="extendSeconds",
+        ge=300,
+        le=86400,
+        description=(
+            "Extension window X in seconds for each access-driven renewal: "
+            "the expiration is moved to max(now + X, current expiresAt)."
+        ),
+    )
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+
 class SandboxLifecycle(BaseModel):
     """Optional lifecycle hooks applied when a sandbox is created."""
 
@@ -336,6 +421,14 @@ class SandboxLifecycle(BaseModel):
             "Auto-pause and wake-on-access behavior (OSEP-0024). Control-plane "
             "policy only: it never reaches the guest. Supported only by the "
             "fast-sandbox backend."
+        ),
+    )
+    renewal_policy: RenewalPolicy | None = Field(
+        default=None,
+        alias="renewalPolicy",
+        description=(
+            "Renew-on-access behavior (OSEP-0009). Control-plane policy; "
+            "supersedes the deprecated extensions['access.renew.extend.seconds'] key."
         ),
     )
 
@@ -354,6 +447,8 @@ class InlineCredentialSource(BaseModel):
     Write-only inline credential material for Credential Vault.
     """
 
+    model_config = ConfigDict(extra="forbid")
+
     value: str = Field(repr=False, description="Inline credential value.")
     type: Literal["inline"] = Field(
         default="inline",
@@ -368,12 +463,35 @@ class InlineCredentialSource(BaseModel):
         return v
 
 
+class ExchangeCredentialSource(BaseModel):
+    """
+    Exchange credential source (OSEP-0025): no local material; ``endpoint``
+    is configuration, not secret material.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["exchange"] = Field(
+        default="exchange", description="Credential source type."
+    )
+    endpoint: str = Field(
+        description="Header-resolver endpoint (unix:///path or https://host[:port])."
+    )
+
+    @field_validator("endpoint")
+    @classmethod
+    def endpoint_must_not_be_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Credential source endpoint cannot be blank")
+        return v
+
+
 class Credential(BaseModel):
     """Sandbox-local Credential Vault credential."""
 
     name: str = Field(description="Sandbox-local credential name.")
-    source: InlineCredentialSource | dict[str, str] = Field(
-        description="Write-only credential source."
+    source: InlineCredentialSource | ExchangeCredentialSource | dict[str, str] = Field(
+        description="Write-only credential source (inline material or exchange endpoint)."
     )
 
     @field_validator("name")
@@ -386,7 +504,10 @@ class Credential(BaseModel):
     @model_validator(mode="after")
     def normalize_source(self) -> "Credential":
         if isinstance(self.source, dict):
-            self.source = InlineCredentialSource.model_validate(self.source)
+            if self.source.get("type", "inline") == "exchange":
+                self.source = ExchangeCredentialSource.model_validate(self.source)
+            else:
+                self.source = InlineCredentialSource.model_validate(self.source)
         return self
 
 
@@ -427,13 +548,38 @@ class CredentialSubstitution(BaseModel):
 
 
 class CredentialAuth(BaseModel):
-    """Typed Credential Vault auth rule."""
+    """Credential Vault auth rule: ``type`` selects one of the five static
+    kinds; leaving it unset selects the typeless exchange form (OSEP-0025),
+    which sets ``credential`` and can opt into a body digest."""
 
-    type: Literal["bearer", "basic", "apiKey", "customHeaders", "passthrough"]
+    type: Literal["bearer", "basic", "apiKey", "customHeaders", "passthrough"] | None = (
+        None
+    )
     credential: str | None = None
+    body_digest: Literal["sha256"] | None = Field(default=None, alias="bodyDigest")
     name: str | None = None
     headers: list[CustomHeaderEntry] | None = None
     substitutions: list[CredentialSubstitution] | None = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    @model_validator(mode="after")
+    def validate_auth_shape(self) -> "CredentialAuth":
+        if self.type is not None:
+            if self.body_digest is not None:
+                raise ValueError("body_digest is only supported for typeless exchange auth")
+            return self
+        if not (self.credential or "").strip():
+            raise ValueError(
+                "CredentialAuth requires either a static 'type' or an"
+                " exchange 'credential' reference"
+            )
+        if self.name is not None or self.headers is not None or self.substitutions is not None:
+            raise ValueError(
+                "The typeless exchange auth form carries only 'credential';"
+                " 'name', 'headers', and 'substitutions' require a static 'type'"
+            )
+        return self
 
 
 class CredentialBinding(BaseModel):
@@ -463,17 +609,25 @@ class CredentialMetadata(BaseModel):
     """Sanitized credential metadata returned by Credential Vault."""
 
     name: str
-    source_type: str = Field(alias="sourceType")
+    source_type: str = Field(
+        alias="sourceType",
+        description="Credential source kind (inline or exchange).",
+    )
     revision: int
 
     model_config = ConfigDict(populate_by_name=True)
 
 
 class CredentialAuthMetadata(BaseModel):
-    """Sanitized auth metadata returned for a Credential Vault binding."""
+    """Sanitized auth metadata: static kinds carry ``type`` (``name`` for
+    apiKey); the typeless form can carry ``credential`` and ``body_digest``."""
 
-    type: str
+    type: str | None = None
     name: str | None = None
+    credential: str | None = None
+    body_digest: Literal["sha256"] | None = Field(default=None, alias="bodyDigest")
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class CredentialBindingMetadata(BaseModel):
@@ -514,6 +668,18 @@ class CredentialMutationSet(BaseModel):
     replace: list[Credential | dict[str, object]] | None = None
     delete: list[str] | None = None
 
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_credentials(
+        cls, v: list[Credential | dict[str, object]] | None
+    ) -> list[Credential | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item if isinstance(item, Credential) else Credential.model_validate(item)
+            for item in v
+        ]
+
 
 class CredentialBindingMutationSet(BaseModel):
     """Atomic binding mutation set for Credential Vault patch."""
@@ -521,6 +687,20 @@ class CredentialBindingMutationSet(BaseModel):
     add: list[CredentialBinding | dict[str, object]] | None = None
     replace: list[CredentialBinding | dict[str, object]] | None = None
     delete: list[str] | None = None
+
+    @field_validator("add", "replace", mode="after")
+    @classmethod
+    def _coerce_bindings(
+        cls, v: list[CredentialBinding | dict[str, object]] | None
+    ) -> list[CredentialBinding | dict[str, object]] | None:
+        if v is None:
+            return None
+        return [
+            item
+            if isinstance(item, CredentialBinding)
+            else CredentialBinding.model_validate(item)
+            for item in v
+        ]
 
 
 class CredentialVaultPatchRequest(BaseModel):
@@ -532,10 +712,25 @@ class CredentialVaultPatchRequest(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True)
 
+    @field_validator("credentials", mode="after")
+    @classmethod
+    def _coerce_credential_mutations(
+        cls, v: CredentialMutationSet | dict[str, object] | None
+    ) -> CredentialMutationSet | None:
+        if v is None or isinstance(v, CredentialMutationSet):
+            return v
+        return CredentialMutationSet.model_validate(v)
 
-# ============================================================================
-# Volume Models
-# ============================================================================
+    @field_validator("bindings", mode="after")
+    @classmethod
+    def _coerce_binding_mutations(
+        cls, v: CredentialBindingMutationSet | dict[str, object] | None
+    ) -> CredentialBindingMutationSet | None:
+        if v is None or isinstance(v, CredentialBindingMutationSet):
+            return v
+        return CredentialBindingMutationSet.model_validate(v)
+
+
 
 # Matches Unix absolute paths (/…) and Windows drive-letter paths (C:\ or C:/).
 # Aligned with server-side pattern in server/opensandbox_server/api/schema.py.
@@ -651,6 +846,7 @@ class OSSFS(BaseModel):
         default=None,
         alias="accessKeySecret",
         description="OSS access key secret for inline credentials mode.",
+        repr=False,
     )
     model_config = ConfigDict(populate_by_name=True)
 
@@ -818,6 +1014,16 @@ class SnapshotInfo(BaseModel):
         alias="sandbox_id",
     )
     name: str | None = Field(default=None, description="Optional snapshot name")
+    mode: Literal["full", "rootfsOnly"] = Field(
+        default="full",
+        description=(
+            "Artifact class of the snapshot: 'full' is the runtime's most "
+            "complete capture (memory and process state on fast-sandbox; "
+            "filesystem-only on Docker and Kubernetes), 'rootfsOnly' is the "
+            "writable filesystem only. Snapshots created before this field "
+            "existed report 'full'."
+        ),
+    )
     status: SnapshotStatus = Field(description="Current status of the snapshot")
     created_at: datetime = Field(description="Creation timestamp", alias="created_at")
 
@@ -883,6 +1089,23 @@ class CreateSnapshotRequest(BaseModel):
     """
 
     name: str | None = Field(default=None, description="Optional snapshot name")
+    mode: Literal["full", "rootfsOnly"] | None = Field(
+        default=None,
+        description=(
+            "What the snapshot persists. 'full' (default) is the most "
+            "complete capture the runtime supports: on the fast-sandbox "
+            "backend that includes memory and process state (restoring "
+            "resumes in place); Docker and Kubernetes snapshots capture the "
+            "filesystem only and do not restore running processes. "
+            "'rootfsOnly' captures only the writable filesystem; restoring "
+            "boots a fresh sandbox from the disk, so the entrypoint re-runs "
+            "and resume takes seconds instead of milliseconds. 'rootfsOnly' "
+            "requires the fast-sandbox backend; other backends reject it "
+            "before any capture starts, and an unqualified fast-sandbox "
+            "node fails the snapshot instead of silently producing a "
+            "full artifact."
+        ),
+    )
 
 
 class SandboxRenewResponse(BaseModel):
@@ -896,6 +1119,10 @@ class SandboxRenewResponse(BaseModel):
     )
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+def _is_api_key_header(name: str) -> bool:
+    return name.lower() == "open-sandbox-api-key"
 
 
 class SandboxEndpoint(BaseModel):
@@ -927,14 +1154,30 @@ class SandboxEndpoint(BaseModel):
         The API key is attached only when the client declared server-proxy
         mode (``ConnectionConfig.use_server_proxy``): such requests pass the
         server's auth gate. In direct mode execd performs no auth and the
-        key must never travel into the untrusted sandbox.
+        key must never travel into the untrusted sandbox, so a key supplied
+        through ``headers`` or by the endpoint is removed as well. In
+        server-proxy mode such a key is kept ahead of the configured one.
         """
         headers = {
             "User-Agent": connection_config.user_agent,
             **connection_config.headers,
             **self.headers,
         }
-        if connection_config.use_server_proxy:
+        # Header names are case-insensitive but dict keys are not, so the key
+        # may be present under more than one spelling.
+        endpoint_key = next(
+            (name for name in self.headers if _is_api_key_header(name)), None
+        )
+        supplied = [name for name in headers if _is_api_key_header(name)]
+        if not connection_config.use_server_proxy:
+            for name in supplied:
+                del headers[name]
+        elif endpoint_key is not None:
+            # An endpoint-scoped key replaces a connection-level one.
+            for name in supplied:
+                if name != endpoint_key:
+                    del headers[name]
+        elif not supplied:
             api_key = connection_config.get_api_key()
             if api_key:
                 headers["OPEN-SANDBOX-API-KEY"] = api_key
@@ -1077,6 +1320,27 @@ class SandboxMetrics(BaseModel):
     timestamp: int = Field(
         description="Timestamp of metric collection (Unix epoch milliseconds)"
     )
+    cpu_nr_throttled: int | None = Field(
+        default=None, description="Sandbox base throttled periods since the allocation baseline"
+    )
+    cpu_throttled_usec: int | None = Field(
+        default=None, description="Sandbox base throttled time in microseconds since the allocation baseline"
+    )
+    workload_cpu_nr_throttled: int | None = Field(
+        default=None, description="Workload throttled periods since the allocation baseline"
+    )
+    workload_cpu_throttled_usec: int | None = Field(
+        default=None, description="Workload throttled time in microseconds since the allocation baseline"
+    )
+    cpu_some_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox CPU some pressure avg10 percentage"
+    )
+    mem_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox memory full pressure avg10 percentage"
+    )
+    io_full_pressure_avg10: float | None = Field(
+        default=None, description="Sandbox I/O full pressure avg10 percentage"
+    )
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -1093,6 +1357,7 @@ class SandboxState:
         RUNNING (str): Sandbox is running and ready to accept requests.
         PAUSING (str): Sandbox is in the process of pausing.
         PAUSED (str): Sandbox has been paused while retaining its state.
+        RESUMING (str): Sandbox is being restored after a pause.
         STOPPING (str): Sandbox is being terminated.
         TERMINATED (str): Sandbox has been successfully terminated.
         FAILED (str): Sandbox encountered a critical error.
@@ -1102,16 +1367,18 @@ class SandboxState:
         - Pending -> Running: After creation completes.
         - Running -> Pausing: When pause is requested.
         - Pausing -> Paused: After pause operation completes.
-        - Paused -> Running: When resume is requested.
+        - Paused -> Resuming: When resume is requested.
+        - Resuming -> Running: When resume completes.
         - Running/Paused -> Stopping: When kill is requested or TTL expires.
         - Stopping -> Terminated: After kill/timeout operation completes.
-        - Pending/Running/Paused -> Failed: On critical error.
+        - Pending/Running/Paused/Resuming -> Failed: On critical error.
     """
 
     PENDING = "Pending"
     RUNNING = "Running"
     PAUSING = "Pausing"
     PAUSED = "Paused"
+    RESUMING = "Resuming"
     STOPPING = "Stopping"
     TERMINATED = "Terminated"
     FAILED = "Failed"

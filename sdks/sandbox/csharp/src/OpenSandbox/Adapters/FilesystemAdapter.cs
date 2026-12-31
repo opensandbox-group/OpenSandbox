@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -26,10 +27,11 @@ namespace OpenSandbox.Adapters;
 /// <summary>
 /// Adapter for the execd filesystem service.
 /// </summary>
-internal sealed class FilesystemAdapter : IIdentitySandboxFiles
+internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandboxFiles, IWatchSandboxFiles
 {
     internal const uint MaxIdentityId = uint.MaxValue - 1;
     private readonly HttpClientWrapper _client;
+    private readonly HttpClient? _sseHttpClient;
     private readonly string _baseUrl;
     private readonly string _identityBaseUrl;
     private readonly IReadOnlyDictionary<string, string> _headers;
@@ -45,9 +47,11 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
         HttpClientWrapper client,
         string baseUrl,
         IReadOnlyDictionary<string, string> headers,
-        string? identityBaseUrl = null)
+        string? identityBaseUrl = null,
+        HttpClient? sseHttpClient = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
+        _sseHttpClient = sseHttpClient;
         _baseUrl = baseUrl?.TrimEnd('/') ?? throw new ArgumentNullException(nameof(baseUrl));
         _identityBaseUrl = identityBaseUrl?.TrimEnd('/') ?? _baseUrl;
         _headers = headers ?? new Dictionary<string, string>();
@@ -60,7 +64,7 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
         if (gid > MaxIdentityId)
             throw new ArgumentOutOfRangeException(nameof(gid), $"GID must be between 0 and {MaxIdentityId}.");
         var baseUrl = _identityBaseUrl + FormattableString.Invariant($"/v1/filesystem/{uid}/{gid}");
-        return new FilesystemAdapter(_client.WithBaseUrl(baseUrl), baseUrl, _headers, _identityBaseUrl);
+        return new FilesystemAdapter(_client.WithBaseUrl(baseUrl), baseUrl, _headers, _identityBaseUrl, _sseHttpClient);
     }
 
     public async Task<IReadOnlyDictionary<string, SandboxFileInfo>> GetFileInfoAsync(
@@ -142,7 +146,7 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
         using var form = new MultipartFormDataContent();
         foreach (var entry in entryList)
         {
-            var fileName = GetFileName(entry.Path);
+            var fileName = EscapeMultipartFileName(GetFileName(entry.Path));
             var metadata = new FileMetadata
             {
                 Path = entry.Path,
@@ -163,6 +167,10 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
         {
             Content = form
         };
+
+        // A 301, 302 or 303 would resend the upload as a GET without the files, and the target's
+        // answer would read as a successful upload.
+        ProtectedRedirectHandler.RequireBodyOnRedirect(request);
 
         foreach (var header in _headers)
         {
@@ -203,34 +211,109 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
         ReadBytesOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var headers = new Dictionary<string, string>();
-        var range = options?.Range;
-        if (range != null && range.Length > 0)
+        var response = await ReadBytesDetailedAsync(path, options, cancellationToken).ConfigureAwait(false);
+        return response.Body;
+    }
+
+    public async Task<ReadBytesResponse<byte[]>> ReadBytesDetailedAsync(
+        string path,
+        ReadBytesOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        using var response = await _client.SendWithWakeRetryAsync(
+            () => BuildDownloadRequest(path, options), cancellationToken, _client.SendTransferAsync).ConfigureAwait(false);
+        await _client.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        var body = await HttpClientWrapper.ReadContentBytesAsync(response.Content, cancellationToken).ConfigureAwait(false);
+        return CreateReadBytesResponse(response, body, options);
+    }
+
+    public IAsyncEnumerable<FilesystemEvent> WatchAsync(
+        string path,
+        WatchOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        // Isolated sessions reuse this adapter without a stream client: they have no watch route.
+        if (_sseHttpClient == null)
+            throw new NotSupportedException("This filesystem does not support watching.");
+        return WatchCoreAsync(_sseHttpClient, path, options, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<FilesystemEvent> WatchCoreAsync(
+        HttpClient sseHttpClient,
+        string path,
+        WatchOptions? options,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var query = new Dictionary<string, string?> { ["path"] = path };
+        if (options?.Recursive == true)
+            query["recursive"] = "true";
+        if (options?.Events is { Count: > 0 } events)
+            query["events"] = string.Join(",", events.Select(e => e.ToString().ToLowerInvariant()));
+        var url = _client.BuildUrl("/files/watch", query);
+
+        // Nothing is delivered before init, so the open may be replayed while the sandbox wakes.
+        using var response = await _client.SendWithWakeRetryAsync(
+            () => BuildWatchRequest(url),
+            cancellationToken,
+            (request, token) => sseHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)).ConfigureAwait(false);
+        await SseParser.EnsureSuccessAsync(response, "Failed to watch directory", cancellationToken).ConfigureAwait(false);
+
+        await foreach (var ev in FilesystemWatchReader.ReadEventsAsync(response, cancellationToken).ConfigureAwait(false))
         {
-            headers["Range"] = range;
+            yield return ev;
+        }
+    }
+
+    private HttpRequestMessage BuildWatchRequest(string url)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        foreach (var header in _headers)
+        {
+            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
         }
 
-        var queryParams = new Dictionary<string, string?>
-        {
-            ["path"] = path
-        };
-
-        if (options?.Offset != null)
-        {
-            queryParams["offset"] = options.Offset.Value.ToString();
-        }
-        if (options?.Limit != null)
-        {
-            queryParams["limit"] = options.Limit.Value.ToString();
-        }
-
-        return await _client.GetBytesAsync("/files/download", queryParams, headers, cancellationToken).ConfigureAwait(false);
+        return request;
     }
 
     public async IAsyncEnumerable<byte[]> ReadBytesStreamAsync(
         string path,
         ReadBytesOptions? options = null,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var response = await ReadBytesStreamDetailedAsync(path, options, cancellationToken).ConfigureAwait(false);
+        await using var body = response.Body;
+        await foreach (var chunk in body.WithCancellation(cancellationToken).ConfigureAwait(false))
+        {
+            yield return chunk;
+        }
+    }
+
+    public async Task<ReadBytesResponse<IAsyncReadBytesStream>> ReadBytesStreamDetailedAsync(
+        string path,
+        ReadBytesOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        var response = await _client.SendWithWakeRetryAsync(
+            () => BuildDownloadRequest(path, options),
+            cancellationToken,
+            _client.SendTransferAsync).ConfigureAwait(false);
+
+        try
+        {
+            await _client.EnsureSuccessAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            response.Dispose();
+            throw;
+        }
+
+        IAsyncReadBytesStream body = new ResponseByteStream(response, cancellationToken);
+        return CreateReadBytesResponse(response, body, options);
+    }
+
+    private HttpRequestMessage BuildDownloadRequest(string path, ReadBytesOptions? options)
     {
         var url = $"{_baseUrl}/files/download?path={Uri.EscapeDataString(path)}";
         if (options?.Offset != null)
@@ -242,43 +325,117 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
             url += $"&limit={options.Limit.Value}";
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        foreach (var header in _headers)
-        {
-            request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-        }
-
+        var request = new HttpRequestMessage(HttpMethod.Get, url);
         var range = options?.Range;
-        if (range != null && range.Length > 0)
+        if (!string.IsNullOrEmpty(range))
         {
             request.Headers.TryAddWithoutValidation("Range", range);
         }
+        return request;
+    }
 
-        using var response = await _client.SendTransferAsync(request, cancellationToken).ConfigureAwait(false);
+    private static ReadBytesResponse<T> CreateReadBytesResponse<T>(HttpResponseMessage response, T body, ReadBytesOptions? options)
+    {
+        var isPartial = (int)response.StatusCode == 206;
+        var contentLength = response.Content.Headers.ContentLength ?? -1;
+        var lineBased = options?.Offset != null || options?.Limit != null;
+        var contentRange = isPartial ? ParseContentRange(GetContentHeader(response, "Content-Range")) : null;
+        var encodings = response.Content.Headers.ContentEncoding;
+        var encoded = encodings.Any(value => !string.Equals(value, "identity", StringComparison.OrdinalIgnoreCase));
+        // HttpClientHandler removes both headers when it transparently decompresses a response.
+        var encodingUnknown = isPartial && contentLength < 0 && !encodings.Any();
+        return new ReadBytesResponse<T>(
+            Body: body,
+            StatusCode: (int)response.StatusCode,
+            ContentType: GetContentHeader(response, "Content-Type"),
+            ContentDisposition: GetContentHeader(response, "Content-Disposition"),
+            ContentLength: contentLength,
+            TotalSize: encoded || encodingUnknown ? -1 : isPartial ? contentRange?.Total ?? -1 : lineBased ? -1 : contentLength,
+            ContentRange: contentRange);
+    }
 
-        if (!response.IsSuccessStatusCode)
+    private static ByteRange? ParseContentRange(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw))
         {
-            var content = await HttpClientWrapper.ReadContentStringAsync(response.Content, cancellationToken).ConfigureAwait(false);
-            var requestId = response.Headers.TryGetValues(Constants.RequestIdHeader, out var values)
-                ? values.FirstOrDefault()
-                : null;
-
-            throw new SandboxApiException(
-                message: "Download stream failed",
-                statusCode: (int)response.StatusCode,
-                requestId: requestId,
-                rawBody: content);
+            return null;
         }
 
-        var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
-        var buffer = new byte[8192];
-        int bytesRead;
-
-        while ((bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false)) > 0)
+        if (ContentRangeHeaderValue.TryParse(raw, out var range) &&
+            string.Equals(range.Unit, "bytes", StringComparison.OrdinalIgnoreCase) && range.HasRange)
         {
-            var chunk = new byte[bytesRead];
-            Array.Copy(buffer, chunk, bytesRead);
-            yield return chunk;
+            return new ByteRange(range.From!.Value, range.To!.Value, range.Length ?? -1, raw!);
+        }
+        return new ByteRange(-1, -1, -1, raw!);
+    }
+
+    private static string? GetContentHeader(HttpResponseMessage response, string name)
+    {
+        return response.Content.Headers.TryGetValues(name, out var values)
+            ? values.FirstOrDefault()
+            : null;
+    }
+
+    private sealed class ResponseByteStream : IAsyncReadBytesStream
+    {
+        private readonly HttpResponseMessage _response;
+        private readonly CancellationToken _requestCancellationToken;
+        private int _enumerated;
+        private int _disposed;
+
+        public ResponseByteStream(
+            HttpResponseMessage response,
+            CancellationToken requestCancellationToken)
+        {
+            _response = response;
+            _requestCancellationToken = requestCancellationToken;
+        }
+
+        public IAsyncEnumerator<byte[]> GetAsyncEnumerator(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref _enumerated, 1) != 0)
+            {
+                throw new InvalidOperationException("Download body can only be read once");
+            }
+            return ReadChunksAsync(cancellationToken).GetAsyncEnumerator();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                _response.Dispose();
+            }
+            return default;
+        }
+
+        private async IAsyncEnumerable<byte[]> ReadChunksAsync(
+            [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                _requestCancellationToken,
+                cancellationToken);
+            try
+            {
+                using var stream = await _response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                var buffer = new byte[8192];
+                int bytesRead;
+
+                while ((bytesRead = await stream.ReadAsync(
+                    buffer,
+                    0,
+                    buffer.Length,
+                    linkedCancellation.Token).ConfigureAwait(false)) > 0)
+                {
+                    var chunk = new byte[bytesRead];
+                    Array.Copy(buffer, chunk, bytesRead);
+                    yield return chunk;
+                }
+            }
+            finally
+            {
+                await DisposeAsync().ConfigureAwait(false);
+            }
         }
     }
 
@@ -372,8 +529,20 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
 
     private static string GetFileName(string path)
     {
-        var parts = path.Split('/', '\\');
-        return parts.Length > 0 ? parts[^1] : "file";
+        var trimmed = path.TrimEnd('/', '\\');
+        var parts = trimmed.Split('/', '\\');
+        var fileName = parts.Length > 0 ? parts[^1] : string.Empty;
+        return string.IsNullOrEmpty(fileName) ? "file" : fileName;
+    }
+
+    // MultipartFormDataContent rejects a file name with a quote or a line break. Execd writes to
+    // the path in the metadata part, so escaping the name here does not change the target file.
+    private static string EscapeMultipartFileName(string fileName)
+    {
+        return fileName
+            .Replace("\r", "%0D")
+            .Replace("\n", "%0A")
+            .Replace("\"", "%22");
     }
 
     private static string BuildRepeatedPathQuery(string route, string key, IEnumerable<string> values)
@@ -428,24 +597,45 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles
 
     private static SandboxFileInfo ParseFileInfo(JsonElement element)
     {
+        if (!element.TryGetProperty("path", out var pathElement) || pathElement.ValueKind != JsonValueKind.String)
+        {
+            throw new SandboxApiException("Missing path in file info response");
+        }
+
         return new SandboxFileInfo
         {
-            Path = element.GetProperty("path").GetString() ?? string.Empty,
-            Type = element.TryGetProperty("type", out var type) ? type.GetString() : null,
+            Path = pathElement.GetString() ?? string.Empty,
+            Type = element.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String ? type.GetString() : null,
             Size = element.TryGetProperty("size", out var size) && size.ValueKind == JsonValueKind.Number
                 ? size.GetInt64()
                 : null,
             ModifiedAt = element.TryGetProperty("modified_at", out var modifiedAt) && modifiedAt.ValueKind == JsonValueKind.String
-                ? DateTime.TryParse(modifiedAt.GetString(), out var modDate) ? modDate : null
+                ? ParseOptionalUtcDateTime(modifiedAt.GetString())
                 : null,
             CreatedAt = element.TryGetProperty("created_at", out var createdAt) && createdAt.ValueKind == JsonValueKind.String
-                ? DateTime.TryParse(createdAt.GetString(), out var createDate) ? createDate : null
+                ? ParseOptionalUtcDateTime(createdAt.GetString())
                 : null,
             Mode = element.TryGetProperty("mode", out var mode) && mode.ValueKind == JsonValueKind.Number
                 ? mode.GetInt32()
                 : null,
-            Owner = element.TryGetProperty("owner", out var owner) ? owner.GetString() : null,
-            Group = element.TryGetProperty("group", out var group) ? group.GetString() : null
+            Owner = element.TryGetProperty("owner", out var owner) && owner.ValueKind == JsonValueKind.String ? owner.GetString() : null,
+            Group = element.TryGetProperty("group", out var group) && group.ValueKind == JsonValueKind.String ? group.GetString() : null
         };
+    }
+
+    private static DateTime? ParseOptionalUtcDateTime(string? value)
+    {
+        if (string.IsNullOrEmpty(value))
+        {
+            return null;
+        }
+
+        return DateTimeOffset.TryParse(
+            value,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var dto)
+            ? dto.UtcDateTime
+            : null;
     }
 }

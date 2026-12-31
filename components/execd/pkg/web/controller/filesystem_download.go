@@ -17,13 +17,13 @@ package controller
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/alibaba/opensandbox/execd/pkg/util/pathutil"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
@@ -32,9 +32,6 @@ import (
 // DownloadFile serves a file for download with support for range requests
 // and line-based reading via offset/limit query parameters.
 func (c *FilesystemController) DownloadFile() {
-	rec := beginFilesystemMetric("download")
-	defer rec.Finish(c.basicController)
-
 	filePath := c.ctx.Query("path")
 	if filePath == "" {
 		c.RespondError(
@@ -53,6 +50,10 @@ func (c *FilesystemController) DownloadFile() {
 		)
 		return
 	}
+	if err := rejectStagingPath(resolvedFilePath); err != nil {
+		c.handleFileError(err)
+		return
+	}
 
 	rawOffset := c.ctx.Query("offset")
 	rawLimit := c.ctx.Query("limit")
@@ -68,18 +69,23 @@ func (c *FilesystemController) DownloadFile() {
 		return
 	}
 
-	file, err := os.Open(resolvedFilePath)
+	// Stat before opening: opening a FIFO without a writer blocks until a
+	// writer appears, so non-regular targets must be rejected up front.
+	pathInfo, err := os.Stat(resolvedFilePath)
+	if err != nil {
+		c.handleFileError(err)
+		return
+	}
+	if c.rejectUnsupportedDownloadTarget(pathInfo, resolvedFilePath) {
+		return
+	}
+
+	file, err := openDownloadFile(resolvedFilePath)
 	if err != nil {
 		c.handleFileError(err)
 		return
 	}
 	defer file.Close()
-
-	if hasLineParams {
-		c.serveLineRange(file, rawOffset, rawLimit)
-		rec.MarkSuccess()
-		return
-	}
 
 	fileInfo, err := file.Stat()
 	if err != nil {
@@ -90,38 +96,83 @@ func (c *FilesystemController) DownloadFile() {
 		)
 		return
 	}
+	// The path may have been replaced between stat and open. Validate the
+	// opened file as well before using its size or seeking it.
+	if c.rejectUnsupportedDownloadTarget(fileInfo, resolvedFilePath) {
+		return
+	}
+
+	if hasLineParams {
+		c.serveLineRange(file, rawOffset, rawLimit)
+		return
+	}
 
 	// Parse Range first: the 416 error body must not carry the file's headers.
+	request := c.ctx.Request
 	var ranges []httpRange
 	if rangeHeader != "" {
 		ranges, err = ParseRange(rangeHeader, fileInfo.Size())
 		if err != nil {
-			c.RespondError(
-				http.StatusRequestedRangeNotSatisfiable,
-				model.ErrorCodeUnknown,
-			)
-			return
+			switch rangeErrorStatus(request, fileInfo.ModTime(), err) {
+			case http.StatusNotModified:
+				if modtime := fileInfo.ModTime(); !modtime.IsZero() {
+					c.ctx.Header("Last-Modified", modtime.UTC().Format(http.TimeFormat))
+				}
+				c.ctx.Status(http.StatusNotModified)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusPreconditionFailed:
+				c.ctx.Status(http.StatusPreconditionFailed)
+				c.ctx.Writer.WriteHeaderNow()
+				return
+			case http.StatusOK:
+				request = request.Clone(request.Context())
+				request.Header.Del("Range")
+			default:
+				c.respondRangeError(rangeHeader, fileInfo.Size(), err)
+				return
+			}
+		} else if len(ranges) == 0 {
+			// Let ServeContent serve the full body when the range is ignored.
+			request = request.Clone(request.Context())
+			request.Header.Del("Range")
 		}
 	}
 
 	c.ctx.Header("Content-Type", "application/octet-stream")
 	c.ctx.Header("Content-Disposition", formatContentDisposition(filepath.Base(resolvedFilePath)))
-	c.ctx.Header("Content-Length", strconv.FormatInt(fileInfo.Size(), 10))
 
-	if len(ranges) > 0 {
-		r := ranges[0]
-		c.ctx.Status(http.StatusPartialContent)
-		c.ctx.Header("Content-Range", fmt.Sprintf("bytes %d-%d/%d", r.start, r.start+r.length-1, fileInfo.Size()))
-		c.ctx.Header("Content-Length", strconv.FormatInt(r.length, 10))
-
-		_, _ = file.Seek(r.start, io.SeekStart)
-		_, _ = io.CopyN(c.ctx.Writer, file, r.length)
-		rec.MarkSuccess()
-		return
+	if len(ranges) > 1 {
+		// ServeContent would otherwise generate a multipart response.
+		request = request.Clone(request.Context())
+		request.Header.Del("Range")
 	}
 
-	rec.MarkSuccess()
-	http.ServeContent(c.ctx.Writer, c.ctx.Request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+	http.ServeContent(c.ctx.Writer, request, filepath.Base(resolvedFilePath), fileInfo.ModTime(), file)
+}
+
+// rejectUnsupportedDownloadTarget answers a 400 when info does not describe a
+// regular file. Directories keep their existing error; other non-regular
+// entries (FIFO, socket, device) are rejected before they can block an open or
+// be served with a misleading size.
+func (c *FilesystemController) rejectUnsupportedDownloadTarget(fileInfo os.FileInfo, path string) bool {
+	if fileInfo.IsDir() {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is a directory: %s", path),
+		)
+		return true
+	}
+	if !fileInfo.Mode().IsRegular() {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a regular file: %s", path),
+		)
+		return true
+	}
+	return false
 }
 
 // serveLineRange reads lines from file starting at a 1-based offset and
@@ -159,22 +210,21 @@ func (c *FilesystemController) serveLineRange(file *os.File, rawOffset, rawLimit
 	c.ctx.Status(http.StatusOK)
 
 	reader := bufio.NewReader(file)
-	var lineNum int64
+	if !skipDownloadLines(reader, offset-1) {
+		return
+	}
 	var written int64
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			line = bytes.TrimRight(line, "\r\n")
-			lineNum++
-			if lineNum >= offset {
-				if written > 0 {
-					_, _ = c.ctx.Writer.Write([]byte("\n"))
-				}
-				_, _ = c.ctx.Writer.Write(line)
-				written++
-				if limit >= 0 && written >= limit {
-					break
-				}
+			if written > 0 {
+				_, _ = c.ctx.Writer.Write([]byte("\n"))
+			}
+			_, _ = c.ctx.Writer.Write(line)
+			written++
+			if limit >= 0 && written >= limit {
+				break
 			}
 		}
 		if err != nil {
@@ -183,13 +233,30 @@ func (c *FilesystemController) serveLineRange(file *os.File, rawOffset, rawLimit
 	}
 }
 
+// skipDownloadLines discards complete lines without allocating in proportion to
+// their length. An unterminated last line has no following line to return.
+func skipDownloadLines(reader *bufio.Reader, count int64) bool {
+	for count > 0 {
+		_, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		count--
+	}
+	return true
+}
+
 // formatContentDisposition formats the Content-Disposition header value with proper
 // encoding for non-ASCII filenames according to RFC 6266 and RFC 5987.
 func formatContentDisposition(filename string) string {
 	needsEncoding := false
 	for _, r := range filename {
 		// A quote closes, and a backslash escapes inside, the quoted-string below.
-		if r > 127 || r == '"' || r == '\\' {
+		// CR, LF, and other controls would split the header or inject another one.
+		if r < 0x20 || r == 0x7f || r > 127 || r == '"' || r == '\\' {
 			needsEncoding = true
 			break
 		}
@@ -199,6 +266,29 @@ func formatContentDisposition(filename string) string {
 		return "attachment; filename=\"" + filename + "\""
 	}
 
-	encodedFilename := url.PathEscape(filename)
+	encodedFilename := encodeExtValue(filename)
 	return "attachment; filename=\"" + encodedFilename + "\"; filename*=UTF-8''" + encodedFilename
+}
+
+// encodeExtValue percent-encodes every byte outside the RFC 8187 attr-char set.
+// url.PathEscape is not enough: it keeps characters such as '=', ':' and '@',
+// which an ext-value may not contain unencoded.
+func encodeExtValue(value string) string {
+	var b strings.Builder
+	for i := range len(value) {
+		if c := value[i]; isAttrChar(c) {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+	}
+	return b.String()
+}
+
+func isAttrChar(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return true
+	}
+	return strings.IndexByte("!#$&+-.^_`|~", c) >= 0
 }

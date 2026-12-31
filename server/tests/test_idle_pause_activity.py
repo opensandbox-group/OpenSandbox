@@ -35,6 +35,8 @@ class FakeAsyncRedis:
         self.ttls: dict[str, int] = {}
         self.fail = fail
         self.scripts: dict[str, object] = {}
+        self.mget_batches: list[list[str]] = []
+        self.fail_on_mget_call: Optional[int] = None
 
     async def ping(self) -> bool:
         if self.fail:
@@ -47,7 +49,11 @@ class FakeAsyncRedis:
         return self.store.get(key)
 
     async def mget(self, keys: list[str]) -> list[Optional[str]]:
-        if self.fail:
+        self.mget_batches.append(list(keys))
+        if self.fail or (
+            self.fail_on_mget_call is not None
+            and len(self.mget_batches) == self.fail_on_mget_call
+        ):
             raise RedisError("down")
         return [self.store.get(k) for k in keys]
 
@@ -159,3 +165,48 @@ async def test_lock_admits_one_and_release_is_owner_checked(redis_client: FakeAs
     assert await locks.try_acquire("sb_1", "replica-b") is False
     await locks.release("sb_1", "replica-a")
     assert await locks.try_acquire("sb_1", "replica-b") is True
+
+
+@pytest.mark.asyncio
+async def test_read_many_with_tombstones_chunks_1200_candidates_and_preserves_mapping(
+    redis_client: FakeAsyncRedis,
+):
+    registry = ActivityRegistry(redis_client, activity_ttl_seconds=1800)  # type: ignore[arg-type]
+    sandbox_ids = [f"sb_{i}" for i in range(1200)]
+
+    expected_activity: dict[str, Optional[int]] = {}
+    expected_tombstones: dict[str, Optional[int]] = {}
+    for i, sid in enumerate(sandbox_ids):
+        mode = i % 4
+        if mode == 0:
+            ts = NOW_MS - i * 100
+            await registry.record(sid, now_ms=ts)
+            expected_activity[sid] = ts
+            expected_tombstones[sid] = None
+        elif mode == 1:
+            ts = NOW_MS - i * 50
+            await registry.ensure_tombstone(sid, now_ms=ts)
+            expected_activity[sid] = None
+            expected_tombstones[sid] = ts
+        elif mode == 2:
+            act_ts = NOW_MS - i * 10
+            tomb_ts = NOW_MS - 500_000
+            await registry.record(sid, now_ms=act_ts)
+            await redis_client.set(unknown_tombstone_key(sid), tomb_ts, ex=1800)
+            expected_activity[sid] = act_ts
+            expected_tombstones[sid] = tomb_ts
+        else:
+            expected_activity[sid] = None
+            expected_tombstones[sid] = None
+
+    activity, tombstones = await registry.read_many_with_tombstones(sandbox_ids)
+
+    # Default chunk is 500 sandboxes = 1000 keys -> 1200 sandboxes split into [1000, 1000, 400]
+    assert [len(batch) for batch in redis_client.mget_batches] == [1000, 1000, 400]
+    assert activity == expected_activity
+    assert tombstones == expected_tombstones
+
+
+def test_activity_registry_rejects_invalid_chunk_size(redis_client: FakeAsyncRedis):
+    with pytest.raises(ValueError, match="mget_chunk_size"):
+        ActivityRegistry(redis_client, activity_ttl_seconds=1800, mget_chunk_size=0)  # type: ignore[arg-type]

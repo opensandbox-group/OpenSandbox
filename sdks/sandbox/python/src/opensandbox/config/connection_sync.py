@@ -20,6 +20,8 @@ This mirrors ConnectionConfig (async) but uses httpx sync transports.
 """
 
 import os
+import ssl
+import warnings
 from datetime import timedelta
 
 import httpx
@@ -43,6 +45,7 @@ class ConnectionConfigSync(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     _owns_transport: bool = PrivateAttr(default=True)
+    _ssl_context: ssl.SSLContext | None = PrivateAttr(default=None)
 
     api_key: str | None = Field(
         default=None, description="API key for authentication with sandbox service"
@@ -59,7 +62,7 @@ class ConnectionConfigSync(BaseModel):
         default=False, description="Enable debug logging for HTTP requests"
     )
     user_agent: str = Field(
-        default="OpenSandbox-Python-SDK/1.1.1", description="User agent string"
+        default="OpenSandbox-Python-SDK/1.3.2", description="User agent string"
     )
     headers: dict[str, str] = Field(
         default_factory=dict, description="User defined headers"
@@ -92,15 +95,18 @@ class ConnectionConfigSync(BaseModel):
     retry_policy: RetryPolicy = Field(
         default_factory=RetryPolicy,
         description=(
-            "Retry policy applied to non-streaming requests going through "
-            "the shared transport. Pass RetryPolicy.disabled() for fast-fail."
+            "Retry policy applied to requests going through the shared "
+            "transport. Streaming (SSE) requests only get its wake-timeout "
+            "retry. Pass RetryPolicy.disabled() for fast-fail."
         ),
     )
     use_server_proxy: bool = Field(
         default=False,
         description=(
-            "Using sandbox server as proxy for process execd requests"
-            "It's useful when client sdk can't access the created sandbox directly"
+            "Deprecated: the server-proxied data path is in maintenance mode "
+            "(security and bug fixes only); route data-plane traffic through the "
+            "ingress gateway instead. Routes execd/endpoint requests through the "
+            "sandbox server; useful when the client cannot access the sandbox directly."
         ),
     )
     endpoint_cache_ttl: timedelta = Field(
@@ -133,7 +139,13 @@ class ConnectionConfigSync(BaseModel):
     _API_VERSION = "v1"
 
     def model_post_init(self, __context: object) -> None:
-        self._owns_transport = "transport" not in self.model_fields_set
+        self._owns_transport = self.transport is None
+        if "protocol" not in self.model_fields_set:
+            from opensandbox.config.connection import _infer_protocol_from_domain
+
+            inferred = _infer_protocol_from_domain(self.get_domain())
+            if inferred is not None:
+                self.protocol = inferred
         # Best-effort: attach the SDK host's own IP (see async ConnectionConfig).
         from opensandbox.config import client_ip
 
@@ -158,7 +170,9 @@ class ConnectionConfigSync(BaseModel):
         shared `transport` on this config is never touched. Callers that
         close what they build (e.g. adapter clients) can do so safely.
         """
-        ssl_context = httpx.create_ssl_context()
+        if self._ssl_context is None:
+            self._ssl_context = httpx.create_ssl_context()
+        ssl_context = self._ssl_context
         inner = httpx.HTTPTransport(
             verify=ssl_context,
             limits=httpx.Limits(
@@ -201,6 +215,19 @@ class ConnectionConfigSync(BaseModel):
         except Exception:
             pass
 
+    @field_validator("use_server_proxy")
+    @classmethod
+    def _warn_deprecated_use_server_proxy(cls, v: bool) -> bool:
+        if v:
+            warnings.warn(
+                "use_server_proxy is deprecated: the server proxy data path is in "
+                "maintenance mode (security and bug fixes only). Route data-plane "
+                "traffic through the ingress gateway instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return v
+
     @field_validator("protocol")
     @classmethod
     def protocol_must_be_valid(cls, v: str) -> str:
@@ -223,7 +250,14 @@ class ConnectionConfigSync(BaseModel):
         return self.domain or os.getenv(self._ENV_DOMAIN, self._DEFAULT_DOMAIN)
 
     def get_base_url(self) -> str:
-        domain = self.get_domain()
-        if domain.startswith("http://") or domain.startswith("https://"):
-            return f"{domain}/{self._API_VERSION}"
+        # Same normalization as ConnectionConfig.get_base_url().
+        domain = self.get_domain().strip().rstrip("/")
+        version_suffix = f"/{self._API_VERSION}"
+        if domain.endswith(version_suffix):
+            domain = domain[: -len(version_suffix)]
+        lowered = domain.lower()
+        if lowered.startswith("http://") or lowered.startswith("https://"):
+            scheme_end = domain.index("://")
+            normalized = f"{domain[:scheme_end].lower()}{domain[scheme_end:]}"
+            return f"{normalized}/{self._API_VERSION}"
         return f"{self.protocol}://{domain}/{self._API_VERSION}"
