@@ -385,7 +385,6 @@ func TestPathMatchCharacterClassDelimiters(t *testing.T) {
 		{"{a,[}]}", "b", false},
 		{"{a,[}]}*", "", false},
 		{"{a,{b[}]c}}", "b}c", true},
-		{"{a,b[\\]]c}", "b]c", true},
 		{"!(a[)])", "b", true},
 		{"!(a[)])", "a)", false},
 		{"{a,b[c,d]e}", "bce", true},
@@ -417,6 +416,11 @@ func TestMatchWithBackslashSeparatorInCharacterClass(t *testing.T) {
 		{`[\]]`, `]`, false},
 		{`[a\]]`, `a]`, true},
 		{`[a\]`, `a`, true},
+		{"{a,b[\\]]c}", "b\\]c", true},
+		{"{a,b[\\]]c}", "b]c", false},
+	}
+	if got, err := matchWithSeparator("{a,b[\\]]c}", "b]c", '/', true); err != nil || !got {
+		t.Errorf("matchWithSeparator({a,b[\\]]c}, b]c, '/', true) = %v, %v; want true, nil", got, err)
 	}
 	for _, tc := range cases {
 		got, err := matchWithSeparator(tc.pattern, tc.name, '\\', true)
