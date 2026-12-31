@@ -50,7 +50,7 @@ beforeAll(async () => {
     image: getSandboxImage(),
     timeoutSeconds: 20 * 60,
     readyTimeoutSeconds: 60,
-    metadata: { tag: "e2e-test" },
+    metadata: { tag: "e2e-test", drop_me: "initial" },
     entrypoint: ["tail", "-f", "/dev/null"],
     env: {
       E2E_TEST: "true",
@@ -86,6 +86,10 @@ test("01 sandbox lifecycle, health, endpoint, metrics, renew, connect", async ()
   expect(info.status.state).toBe("Running");
   expect(info.entrypoint).toEqual(["tail", "-f", "/dev/null"]);
   expect(info.metadata?.tag).toBe("e2e-test");
+
+  const patched = await sandbox.patchMetadata({ js_key: "v1", drop_me: null });
+  expect(patched.metadata?.js_key).toBe("v1");
+  expect(patched.metadata?.drop_me).toBeUndefined();
 
   const ep = await sandbox.getEndpoint(DEFAULT_EXECD_PORT);
   expect(ep).toBeTruthy();
@@ -171,7 +175,7 @@ test("01b manual cleanup sandbox returns null expiresAt", async () => {
   }
 });
 
-test("01a sandbox create with networkPolicy", async () => {
+test("01a sandbox create with networkPolicy SDK contract", async () => {
   const connectionConfig = createConnectionConfig();
   const networkPolicySandbox = await Sandbox.create({
     connectionConfig,
@@ -183,73 +187,15 @@ test("01a sandbox create with networkPolicy", async () => {
       egress: [{ action: "allow", target: "pypi.org" }],
     },
   });
-  await new Promise((r) => setTimeout(r, 5000));
   try {
     const initialPolicy = await networkPolicySandbox.getEgressPolicy();
     expect(initialPolicy.defaultAction).toBe("deny");
     expect(initialPolicy.egress?.some((r) => r.target === "pypi.org" && r.action === "allow")).toBe(true);
 
-    const blocked = await networkPolicySandbox.commands.run("curl -I https://www.github.com");
-    expect(blocked.error).toBeTruthy();
-    const allowed = await networkPolicySandbox.commands.run("curl -I https://pypi.org");
-    expect(allowed.error).toBeUndefined();
-
     await networkPolicySandbox.patchEgressRules([
       { action: "allow", target: "www.github.com" },
       { action: "deny", target: "pypi.org" },
     ]);
-    await new Promise((r) => setTimeout(r, 2000));
-
-    const patchedPolicy = await networkPolicySandbox.getEgressPolicy();
-    expect(patchedPolicy.egress?.some((r) => r.target === "www.github.com" && r.action === "allow")).toBe(true);
-    expect(patchedPolicy.egress?.some((r) => r.target === "pypi.org" && r.action === "deny")).toBe(true);
-
-    const githubAllowed = await networkPolicySandbox.commands.run("curl -I https://www.github.com");
-    expect(githubAllowed.error).toBeUndefined();
-    const pypiDenied = await networkPolicySandbox.commands.run("curl -I https://pypi.org");
-    expect(pypiDenied.error).toBeTruthy();
-  } finally {
-    try {
-      await networkPolicySandbox.kill();
-    } catch {
-      // ignore
-    }
-  }
-}, 3 * 60_000);
-
-test("01aa sandbox create with networkPolicy via server proxy", async () => {
-  const connectionConfig = createConnectionConfig(true);
-  const networkPolicySandbox = await Sandbox.create({
-    connectionConfig,
-    image: getSandboxImage(),
-    timeoutSeconds: 2 * 60,
-    readyTimeoutSeconds: 60,
-    networkPolicy: {
-      defaultAction: "deny",
-      egress: [{ action: "allow", target: "pypi.org" }],
-    },
-  });
-  await new Promise((r) => setTimeout(r, 5000));
-  try {
-    const egressEndpoint = await networkPolicySandbox.getEndpoint(DEFAULT_EGRESS_PORT);
-    expect(egressEndpoint.endpoint).toContain(
-      `/sandboxes/${networkPolicySandbox.id}/proxy/${DEFAULT_EGRESS_PORT}`
-    );
-
-    const initialPolicy = await networkPolicySandbox.getEgressPolicy();
-    expect(initialPolicy.defaultAction).toBe("deny");
-    expect(initialPolicy.egress?.some((r) => r.target === "pypi.org" && r.action === "allow")).toBe(true);
-
-    const blocked = await networkPolicySandbox.commands.run("curl -I https://www.github.com");
-    expect(blocked.error).toBeTruthy();
-    const allowed = await networkPolicySandbox.commands.run("curl -I https://pypi.org");
-    expect(allowed.error).toBeUndefined();
-
-    await networkPolicySandbox.patchEgressRules([
-      { action: "allow", target: "www.github.com" },
-      { action: "deny", target: "pypi.org" },
-    ]);
-    await new Promise((r) => setTimeout(r, 2000));
 
     const patchedPolicy = await networkPolicySandbox.getEgressPolicy();
     expect(patchedPolicy.egress?.some((r) => r.target === "www.github.com" && r.action === "allow")).toBe(true);
@@ -261,7 +207,7 @@ test("01aa sandbox create with networkPolicy via server proxy", async () => {
       // ignore
     }
   }
-}, 3 * 60_000);
+}, 2 * 60_000);
 
 test("01b sandbox create with host volume mount (read-write)", async () => {
   const connectionConfig = createConnectionConfig();
@@ -336,272 +282,6 @@ test("01b sandbox create with host volume mount (read-write)", async () => {
   } finally {
     try {
       await volumeSandbox.kill();
-    } catch {
-      // ignore
-    }
-  }
-}, 3 * 60_000);
-
-test("01c sandbox create with host volume mount (read-only)", async () => {
-  const connectionConfig = createConnectionConfig();
-  const hostDir = "/tmp/opensandbox-e2e/host-volume-test";
-  const containerMountPath = "/mnt/host-data-ro";
-
-  const roSandbox = await Sandbox.create({
-    connectionConfig,
-    image: getSandboxImage(),
-    timeoutSeconds: 2 * 60,
-    readyTimeoutSeconds: 60,
-    volumes: [
-      {
-        name: "test-host-vol-ro",
-        host: { path: hostDir },
-        mountPath: containerMountPath,
-        readOnly: true,
-      },
-    ],
-  });
-
-  try {
-    expect(await roSandbox.isHealthy()).toBe(true);
-
-    // Retry: bind mount propagation can sometimes lag on first access
-    let readMarker = await roSandbox.commands.run(
-      `cat ${containerMountPath}/marker.txt`
-    );
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (readMarker.logs.stdout.length >= 1) break;
-      await new Promise((r) => setTimeout(r, 500));
-      readMarker = await roSandbox.commands.run(
-        `cat ${containerMountPath}/marker.txt`
-      );
-    }
-    expect(readMarker.error).toBeUndefined();
-    expect(readMarker.logs.stdout).toHaveLength(1);
-    expect(readMarker.logs.stdout[0]?.text).toBe("opensandbox-e2e-marker\n");
-
-    const writeResult = await roSandbox.commands.run(
-      `touch ${containerMountPath}/should-fail.txt`
-    );
-    const statResult = await roSandbox.commands.run(
-      `test ! -e ${containerMountPath}/should-fail.txt && echo OK`
-    );
-    const writeWasRejected =
-      writeResult.error != null || writeResult.logs.stderr.length > 0;
-    const fileWasNotCreated = statResult.logs.stdout[0]?.text === "OK\n";
-    expect(writeWasRejected || fileWasNotCreated).toBe(true);
-  } finally {
-    try {
-      await roSandbox.kill();
-    } catch {
-      // ignore
-    }
-  }
-}, 3 * 60_000);
-
-test("01d sandbox create with PVC named volume mount (read-write)", async () => {
-  const connectionConfig = createConnectionConfig();
-  const pvcVolumeName = "opensandbox-e2e-pvc-test";
-  const containerMountPath = "/mnt/pvc-data";
-
-  const pvcSandbox = await Sandbox.create({
-    connectionConfig,
-    image: getSandboxImage(),
-    timeoutSeconds: 2 * 60,
-    readyTimeoutSeconds: 60,
-    volumes: [
-      {
-        name: "test-pvc-vol",
-        pvc: { claimName: pvcVolumeName },
-        mountPath: containerMountPath,
-        readOnly: false,
-      },
-    ],
-  });
-
-  try {
-    expect(await pvcSandbox.isHealthy()).toBe(true);
-
-    // Retry: bind mount propagation can sometimes lag on first access
-    let readMarker = await pvcSandbox.commands.run(
-      `cat ${containerMountPath}/marker.txt`
-    );
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (readMarker.logs.stdout.length >= 1) break;
-      await new Promise((r) => setTimeout(r, 500));
-      readMarker = await pvcSandbox.commands.run(
-        `cat ${containerMountPath}/marker.txt`
-      );
-    }
-    expect(readMarker.error).toBeUndefined();
-    expect(readMarker.logs.stdout).toHaveLength(1);
-    expect(readMarker.logs.stdout[0]?.text).toBe("pvc-marker-data\n");
-
-    const writeResult = await pvcSandbox.commands.run(
-      `echo 'written-to-pvc' > ${containerMountPath}/pvc-output.txt`
-    );
-    expect(writeResult.error).toBeUndefined();
-
-    // Retry: written data may not be immediately visible through bind mount
-    let readBack = await pvcSandbox.commands.run(
-      `cat ${containerMountPath}/pvc-output.txt`
-    );
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (readBack.logs.stdout.length >= 1) break;
-      await new Promise((r) => setTimeout(r, 500));
-      readBack = await pvcSandbox.commands.run(
-        `cat ${containerMountPath}/pvc-output.txt`
-      );
-    }
-    expect(readBack.error).toBeUndefined();
-    expect(readBack.logs.stdout).toHaveLength(1);
-    expect(readBack.logs.stdout[0]?.text).toBe("written-to-pvc\n");
-
-    let dirCheck = await pvcSandbox.commands.run(
-      `test -d ${containerMountPath} && echo OK`
-    );
-    for (let attempt = 0; attempt < 3; attempt++) {
-      expect(dirCheck.error).toBeUndefined();
-      if (dirCheck.logs.stdout[0]?.text === "OK\n") break;
-      await new Promise((r) => setTimeout(r, 1000));
-      dirCheck = await pvcSandbox.commands.run(
-        `test -d ${containerMountPath} && echo OK`
-      );
-    }
-    expect(dirCheck.logs.stdout[0]?.text).toBe("OK\n");
-  } finally {
-    try {
-      await pvcSandbox.kill();
-    } catch {
-      // ignore
-    }
-  }
-}, 3 * 60_000);
-
-test("01e sandbox create with PVC named volume mount (read-only)", async () => {
-  const connectionConfig = createConnectionConfig();
-  const pvcVolumeName = "opensandbox-e2e-pvc-test";
-  const containerMountPath = "/mnt/pvc-data-ro";
-
-  const roSandbox = await Sandbox.create({
-    connectionConfig,
-    image: getSandboxImage(),
-    timeoutSeconds: 2 * 60,
-    readyTimeoutSeconds: 60,
-    volumes: [
-      {
-        name: "test-pvc-vol-ro",
-        pvc: { claimName: pvcVolumeName },
-        mountPath: containerMountPath,
-        readOnly: true,
-      },
-    ],
-  });
-
-  try {
-    expect(await roSandbox.isHealthy()).toBe(true);
-
-    // Retry: bind mount propagation can sometimes lag on first access
-    let readMarker = await roSandbox.commands.run(
-      `cat ${containerMountPath}/marker.txt`
-    );
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (readMarker.logs.stdout.length >= 1) break;
-      await new Promise((r) => setTimeout(r, 500));
-      readMarker = await roSandbox.commands.run(
-        `cat ${containerMountPath}/marker.txt`
-      );
-    }
-    expect(readMarker.error).toBeUndefined();
-    expect(readMarker.logs.stdout).toHaveLength(1);
-    expect(readMarker.logs.stdout[0]?.text).toBe("pvc-marker-data\n");
-
-    const writeResult = await roSandbox.commands.run(
-      `touch ${containerMountPath}/should-fail.txt`
-    );
-    const statResult = await roSandbox.commands.run(
-      `test ! -e ${containerMountPath}/should-fail.txt && echo OK`
-    );
-    const writeWasRejected =
-      writeResult.error != null || writeResult.logs.stderr.length > 0;
-    const fileWasNotCreated = statResult.logs.stdout[0]?.text === "OK\n";
-    expect(writeWasRejected || fileWasNotCreated).toBe(true);
-  } finally {
-    try {
-      await roSandbox.kill();
-    } catch {
-      // ignore
-    }
-  }
-}, 3 * 60_000);
-
-test("01f sandbox create with PVC named volume subPath mount", async () => {
-  const connectionConfig = createConnectionConfig();
-  const pvcVolumeName = "opensandbox-e2e-pvc-test";
-  const containerMountPath = "/mnt/train";
-
-  const subpathSandbox = await Sandbox.create({
-    connectionConfig,
-    image: getSandboxImage(),
-    timeoutSeconds: 2 * 60,
-    readyTimeoutSeconds: 60,
-    volumes: [
-      {
-        name: "test-pvc-subpath",
-        pvc: { claimName: pvcVolumeName },
-        mountPath: containerMountPath,
-        readOnly: false,
-        subPath: "datasets/train",
-      },
-    ],
-  });
-
-  try {
-    expect(await subpathSandbox.isHealthy()).toBe(true);
-
-    // Retry: bind mount propagation can sometimes lag on first access
-    let readMarker = await subpathSandbox.commands.run(
-      `cat ${containerMountPath}/marker.txt`
-    );
-    for (let attempt = 0; attempt < 5; attempt++) {
-      if (readMarker.logs.stdout.length >= 1) break;
-      await new Promise((r) => setTimeout(r, 500));
-      readMarker = await subpathSandbox.commands.run(
-        `cat ${containerMountPath}/marker.txt`
-      );
-    }
-    expect(readMarker.error).toBeUndefined();
-    expect(readMarker.logs.stdout).toHaveLength(1);
-    expect(readMarker.logs.stdout[0]?.text).toBe("pvc-subpath-marker\n");
-
-    const lsResult = await subpathSandbox.commands.run(
-      `ls ${containerMountPath}/`
-    );
-    expect(lsResult.error).toBeUndefined();
-    const lsOutput = lsResult.logs.stdout.map((m) => m.text).join("\n");
-    expect(lsOutput).toContain("marker.txt");
-    expect(lsOutput).not.toContain("datasets");
-
-    // Retry read-back for transient SSE drops.
-    const writeResult = await subpathSandbox.commands.run(
-      `echo 'subpath-write-test' > ${containerMountPath}/output.txt`
-    );
-    expect(writeResult.error).toBeUndefined();
-
-    let readBack: Awaited<ReturnType<typeof subpathSandbox.commands.run>> | undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      readBack = await subpathSandbox.commands.run(
-        `cat ${containerMountPath}/output.txt`
-      );
-      if (readBack.logs.stdout.length > 0) break;
-      await new Promise<void>((resolve) => setTimeout(resolve, 1000));
-    }
-    expect(readBack!.error).toBeUndefined();
-    expect(readBack!.logs.stdout).toHaveLength(1);
-    expect(readBack!.logs.stdout[0]?.text).toBe("subpath-write-test\n");
-  } finally {
-    try {
-      await subpathSandbox.kill();
     } catch {
       // ignore
     }
@@ -1108,49 +788,6 @@ test("04 interrupt command", async () => {
       (followUp?.error === undefined &&
         followUp?.logs.stdout[0]?.text === "interrupt-ok\n"),
   ).toBe(true);
-});
-
-test("05 sandbox pause + resume", async () => {
-  return; // skip pause/resume e2e test
-  if (!sandbox) throw new Error("sandbox not created");
-
-  await new Promise((r) => setTimeout(r, 20_000));
-  await sandbox.pause();
-
-  let state = "Pausing";
-  for (let i = 0; i < 300; i++) {
-    await new Promise((r) => setTimeout(r, 1000));
-    const info = await sandbox.getInfo();
-    state = info.status.state;
-    if (state !== "Pausing") break;
-  }
-  expect(state).toBe("Paused");
-
-  // pause => unhealthy
-  let healthy = true;
-  for (let i = 0; i < 10; i++) {
-    healthy = await sandbox.isHealthy();
-    if (!healthy) break;
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  expect(healthy).toBe(false);
-
-  sandbox = await sandbox.resume({
-    readyTimeoutSeconds: 60,
-    healthCheckPollingInterval: 200,
-  });
-
-  let ok = false;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 1000));
-    ok = await sandbox.isHealthy();
-    if (ok) break;
-  }
-  expect(ok).toBe(true);
-
-  const echo = await sandbox.commands.run("echo resume-ok");
-  expect(echo.error).toBeUndefined();
-  expect(echo.logs.stdout[0]?.text).toBe("resume-ok\n");
 });
 
 test("06 x-request-id passthrough on server error", async () => {

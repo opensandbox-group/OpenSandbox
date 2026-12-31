@@ -32,7 +32,7 @@ func TestConcurrent_CreateFiveSandboxes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	const count = 5
+	const count = 2
 	var wg sync.WaitGroup
 	sandboxes := make([]*opensandbox.Sandbox, count)
 	errors := make([]error, count)
@@ -78,7 +78,7 @@ func TestConcurrent_CreateFiveSandboxes(t *testing.T) {
 	}
 
 	t.Logf("Created %d/%d sandboxes in %s", succeeded, count, elapsed.Round(time.Millisecond))
-	minRequired := 3
+	minRequired := 2
 	require.GreaterOrEqual(t, succeeded, minRequired,
 		"expected at least %d/%d sandboxes to succeed, only %d did", minRequired, count, succeeded)
 

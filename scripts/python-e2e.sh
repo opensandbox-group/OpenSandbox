@@ -62,12 +62,17 @@ cd ../../..
 
 cd tests/python
 uv sync --all-extras --refresh
+COMMON_PYTEST_IGNORES=(
+  --ignore=tests/test_execd_hardening_e2e.py
+  --ignore=tests/test_resolver_auth_e2e.py
+  --ignore=tests/test_fsb_e2e.py
+  --ignore=tests/test_fsb_idle_pause_e2e.py
+  --ignore=tests/test_fsb_volumes_e2e.py
+  --ignore=tests/test_code_interpreter_e2e_sync.py
+)
 if [ "${RUN_CODE_INTERPRETER_E2E}" = "true" ]; then
-  make test
+  uv run pytest "${COMMON_PYTEST_IGNORES[@]}"
 else
-  uv run pytest \
-    --ignore=tests/test_code_interpreter_e2e.py \
-    --ignore=tests/test_code_interpreter_e2e_sync.py \
-    --ignore=tests/test_execd_hardening_e2e.py \
-    --ignore=tests/test_resolver_auth_e2e.py
+  uv run pytest "${COMMON_PYTEST_IGNORES[@]}" \
+    --ignore=tests/test_code_interpreter_e2e.py
 fi

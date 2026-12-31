@@ -40,6 +40,7 @@ LIFECYCLE_LOCAL_PORT="${LIFECYCLE_LOCAL_PORT:-8080}"
 
 SERVER_IMG_REPOSITORY="${SERVER_IMG%:*}"
 SERVER_IMG_TAG="${SERVER_IMG##*:}"
+export E2E_RUN_TASK_CLEANUP="${E2E_RUN_TASK_CLEANUP:-true}"
 
 k8s_e2e_export_kubeconfig
 k8s_e2e_setup_kind_and_controller

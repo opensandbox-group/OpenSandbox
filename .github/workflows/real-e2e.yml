@@ -33,7 +33,7 @@ jobs:
     if: needs.changes.outputs.relevant == 'true'
     runs-on: self-hosted
     env:
-      RUN_CODE_INTERPRETER_E2E: ${{ github.event_name == 'workflow_dispatch' && inputs.run_code_interpreter_e2e == true && 'true' || 'false' }}
+      RUN_CODE_INTERPRETER_E2E: ${{ (github.event_name != 'workflow_dispatch' || inputs.run_code_interpreter_e2e == true) && 'true' || 'false' }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -89,7 +89,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -269,7 +269,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -383,7 +383,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -483,7 +483,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]
@@ -585,7 +585,7 @@ jobs:
           [server]
           host = "127.0.0.1"
           port = 8080
-          api_key = ""
+          api_key = "e2e-test"
           [log]
           level = "INFO"
           [runtime]

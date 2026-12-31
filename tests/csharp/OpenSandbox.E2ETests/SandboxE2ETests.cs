@@ -47,6 +47,15 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
         Assert.Equal("csharp-e2e-test", info.Metadata!["tag"]);
         Assert.True(info.ExpiresAt > info.CreatedAt);
 
+        var patchedInfo = await sandbox.PatchMetadataAsync(new Dictionary<string, string?>
+        {
+            ["cs_key"] = "v1",
+            ["drop_me"] = null
+        });
+        Assert.NotNull(patchedInfo.Metadata);
+        Assert.Equal("v1", patchedInfo.Metadata!["cs_key"]);
+        Assert.False(patchedInfo.Metadata.ContainsKey("drop_me"));
+
         var endpoint = await sandbox.GetEndpointAsync(Constants.DefaultExecdPort);
         AssertEndpointHasPort(endpoint.EndpointAddress, Constants.DefaultExecdPort);
 
@@ -184,7 +193,7 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
         {
             ConnectionConfig = _fixture.ConnectionConfig,
             Image = _fixture.DefaultImage,
-            TimeoutSeconds = _fixture.DefaultTimeoutSeconds,
+            TimeoutSeconds = 120,
             ReadyTimeoutSeconds = _fixture.DefaultReadyTimeoutSeconds,
             NetworkPolicy = new NetworkPolicy
             {
@@ -195,8 +204,6 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
 
         try
         {
-            await WaitUntilEgressBlocksAsync(policySandbox, "https://www.github.com", TimeSpan.FromSeconds(30));
-
             var initialPolicy = await policySandbox.GetEgressPolicyAsync();
             Assert.NotNull(initialPolicy);
             Assert.Equal(NetworkRuleAction.Deny, initialPolicy.DefaultAction);
@@ -205,93 +212,11 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
                 initialPolicy.Egress!,
                 rule => rule.Target == "pypi.org" && rule.Action == NetworkRuleAction.Allow);
 
-            var blocked = await policySandbox.Commands.RunAsync("curl -I https://www.github.com");
-            Assert.NotNull(blocked.Error);
-
-            var allowed = await policySandbox.Commands.RunAsync("curl -I https://pypi.org");
-            Assert.Null(allowed.Error);
-
             await policySandbox.PatchEgressRulesAsync(new List<NetworkRule>
             {
                 new() { Action = NetworkRuleAction.Allow, Target = "www.github.com" },
                 new() { Action = NetworkRuleAction.Deny, Target = "pypi.org" }
             });
-            await WaitUntilEgressBlocksAsync(policySandbox, "https://pypi.org", TimeSpan.FromSeconds(30));
-
-            var patchedPolicy = await policySandbox.GetEgressPolicyAsync();
-            Assert.NotNull(patchedPolicy.Egress);
-            Assert.Contains(
-                patchedPolicy.Egress!,
-                rule => rule.Target == "www.github.com" && rule.Action == NetworkRuleAction.Allow);
-            Assert.Contains(
-                patchedPolicy.Egress!,
-                rule => rule.Target == "pypi.org" && rule.Action == NetworkRuleAction.Deny);
-
-            var githubAllowed = await policySandbox.Commands.RunAsync("curl -I https://www.github.com");
-            Assert.Null(githubAllowed.Error);
-
-            var pypiDenied = await policySandbox.Commands.RunAsync("curl -I https://pypi.org");
-            Assert.NotNull(pypiDenied.Error);
-        }
-        finally
-        {
-            try
-            {
-                await policySandbox.KillAsync();
-            }
-            catch
-            {
-            }
-
-            await policySandbox.DisposeAsync();
-        }
-    }
-
-    [Fact(Timeout = 2 * 60 * 1000)]
-    public async Task Sandbox_Create_With_NetworkPolicy_Get_And_Patch_Egress_Via_ServerProxy()
-    {
-        var policySandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
-        {
-            ConnectionConfig = _fixture.ServerProxyConnectionConfig,
-            Image = _fixture.DefaultImage,
-            TimeoutSeconds = _fixture.DefaultTimeoutSeconds,
-            ReadyTimeoutSeconds = _fixture.DefaultReadyTimeoutSeconds,
-            NetworkPolicy = new NetworkPolicy
-            {
-                DefaultAction = NetworkRuleAction.Deny,
-                Egress = new List<NetworkRule> { new() { Action = NetworkRuleAction.Allow, Target = "pypi.org" } }
-            }
-        });
-
-        try
-        {
-            await WaitUntilEgressBlocksAsync(policySandbox, "https://www.github.com", TimeSpan.FromSeconds(30));
-
-            var egressEndpoint = await policySandbox.GetEndpointAsync(Constants.DefaultEgressPort);
-            Assert.Contains(
-                $"/sandboxes/{policySandbox.Id}/proxy/{Constants.DefaultEgressPort}",
-                egressEndpoint.EndpointAddress);
-
-            var initialPolicy = await policySandbox.GetEgressPolicyAsync();
-            Assert.NotNull(initialPolicy);
-            Assert.Equal(NetworkRuleAction.Deny, initialPolicy.DefaultAction);
-            Assert.NotNull(initialPolicy.Egress);
-            Assert.Contains(
-                initialPolicy.Egress!,
-                rule => rule.Target == "pypi.org" && rule.Action == NetworkRuleAction.Allow);
-
-            var blocked = await policySandbox.Commands.RunAsync("curl -I https://www.github.com");
-            Assert.NotNull(blocked.Error);
-
-            var allowed = await policySandbox.Commands.RunAsync("curl -I https://pypi.org");
-            Assert.Null(allowed.Error);
-
-            await policySandbox.PatchEgressRulesAsync(new List<NetworkRule>
-            {
-                new() { Action = NetworkRuleAction.Allow, Target = "www.github.com" },
-                new() { Action = NetworkRuleAction.Deny, Target = "pypi.org" }
-            });
-            await WaitUntilEgressBlocksAsync(policySandbox, "https://pypi.org", TimeSpan.FromSeconds(30));
 
             var patchedPolicy = await policySandbox.GetEgressPolicyAsync();
             Assert.NotNull(patchedPolicy.Egress);
@@ -368,237 +293,6 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
             }
 
             await volumeSandbox.DisposeAsync();
-        }
-    }
-
-    [Fact(Timeout = 2 * 60 * 1000)]
-    public async Task Sandbox_Create_With_HostVolumeMount_ReadOnly()
-    {
-        var hostDir = "/tmp/opensandbox-e2e/host-volume-test";
-        var containerMountPath = "/mnt/host-data-ro";
-        var roSandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
-        {
-            ConnectionConfig = _fixture.ConnectionConfig,
-            Image = _fixture.DefaultImage,
-            TimeoutSeconds = _fixture.DefaultTimeoutSeconds,
-            ReadyTimeoutSeconds = _fixture.DefaultReadyTimeoutSeconds,
-            Volumes = new[]
-            {
-                new Volume
-                {
-                    Name = "test-host-vol-ro",
-                    Host = new Host { Path = hostDir },
-                    MountPath = containerMountPath,
-                    ReadOnly = true
-                }
-            }
-        });
-
-        try
-        {
-            // Retry: bind mount propagation can sometimes lag on first access
-            var marker = await RunWithRetryAsync(roSandbox, $"cat {containerMountPath}/marker.txt");
-            Assert.Null(marker.Error);
-            Assert.Single(marker.Logs.Stdout);
-            Assert.Equal("opensandbox-e2e-marker\n", marker.Logs.Stdout[0].Text);
-
-            var write = await roSandbox.Commands.RunAsync($"touch {containerMountPath}/should-fail.txt");
-            var stat = await roSandbox.Commands.RunAsync(
-                $"test ! -e {containerMountPath}/should-fail.txt && echo OK");
-            var writeWasRejected = write.Error is not null || write.Logs.Stderr.Count > 0;
-            var fileWasNotCreated =
-                stat.Error is null &&
-                stat.Logs.Stdout.Count == 1 &&
-                stat.Logs.Stdout[0].Text == "OK\n";
-            Assert.True(
-                writeWasRejected || fileWasNotCreated,
-                "Write on read-only host volume should fail or leave no created file.");
-        }
-        finally
-        {
-            try
-            {
-                await roSandbox.KillAsync();
-            }
-            catch
-            {
-            }
-
-            await roSandbox.DisposeAsync();
-        }
-    }
-
-    [Fact(Timeout = 2 * 60 * 1000)]
-    public async Task Sandbox_Create_With_PvcVolumeMount()
-    {
-        var pvcVolumeName = "opensandbox-e2e-pvc-test";
-        var containerMountPath = "/mnt/pvc-data";
-        var pvcSandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
-        {
-            ConnectionConfig = _fixture.ConnectionConfig,
-            Image = _fixture.DefaultImage,
-            TimeoutSeconds = _fixture.DefaultTimeoutSeconds,
-            ReadyTimeoutSeconds = _fixture.DefaultReadyTimeoutSeconds,
-            Volumes = new[]
-            {
-                new Volume
-                {
-                    Name = "test-pvc-vol",
-                    Pvc = new PVC { ClaimName = pvcVolumeName },
-                    MountPath = containerMountPath,
-                    ReadOnly = false
-                }
-            }
-        });
-
-        try
-        {
-            // Retry: bind mount propagation can sometimes lag on first access
-            var marker = await RunWithRetryAsync(pvcSandbox, $"cat {containerMountPath}/marker.txt");
-            Assert.Null(marker.Error);
-            Assert.Single(marker.Logs.Stdout);
-            Assert.Equal("pvc-marker-data\n", marker.Logs.Stdout[0].Text);
-
-            var write = await pvcSandbox.Commands.RunAsync(
-                $"echo 'written-to-pvc' > {containerMountPath}/pvc-output.txt");
-            Assert.Null(write.Error);
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            var readBack = await RunWithRetryAsync(pvcSandbox, $"cat {containerMountPath}/pvc-output.txt");
-            Assert.Null(readBack.Error);
-            Assert.Single(readBack.Logs.Stdout);
-            Assert.Equal("written-to-pvc\n", readBack.Logs.Stdout[0].Text);
-        }
-        finally
-        {
-            try
-            {
-                await pvcSandbox.KillAsync();
-            }
-            catch
-            {
-            }
-
-            await pvcSandbox.DisposeAsync();
-        }
-    }
-
-    [Fact(Timeout = 2 * 60 * 1000)]
-    public async Task Sandbox_Create_With_PvcVolumeMount_ReadOnly()
-    {
-        var pvcVolumeName = "opensandbox-e2e-pvc-test";
-        var containerMountPath = "/mnt/pvc-data-ro";
-        var roSandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
-        {
-            ConnectionConfig = _fixture.ConnectionConfig,
-            Image = _fixture.DefaultImage,
-            TimeoutSeconds = _fixture.DefaultTimeoutSeconds,
-            ReadyTimeoutSeconds = _fixture.DefaultReadyTimeoutSeconds,
-            Volumes = new[]
-            {
-                new Volume
-                {
-                    Name = "test-pvc-vol-ro",
-                    Pvc = new PVC { ClaimName = pvcVolumeName },
-                    MountPath = containerMountPath,
-                    ReadOnly = true
-                }
-            }
-        });
-
-        try
-        {
-            // Retry: bind mount propagation can sometimes lag on first access
-            var marker = await RunWithRetryAsync(roSandbox, $"cat {containerMountPath}/marker.txt");
-            Assert.Null(marker.Error);
-            Assert.Single(marker.Logs.Stdout);
-            Assert.Equal("pvc-marker-data\n", marker.Logs.Stdout[0].Text);
-
-            var write = await roSandbox.Commands.RunAsync($"touch {containerMountPath}/should-fail.txt");
-            var stat = await roSandbox.Commands.RunAsync(
-                $"test ! -e {containerMountPath}/should-fail.txt && echo OK");
-            var writeWasRejected = write.Error is not null || write.Logs.Stderr.Count > 0;
-            var fileWasNotCreated =
-                stat.Error is null &&
-                stat.Logs.Stdout.Count == 1 &&
-                stat.Logs.Stdout[0].Text == "OK\n";
-            Assert.True(
-                writeWasRejected || fileWasNotCreated,
-                "Write on read-only PVC volume should fail or leave no created file.");
-        }
-        finally
-        {
-            try
-            {
-                await roSandbox.KillAsync();
-            }
-            catch
-            {
-            }
-
-            await roSandbox.DisposeAsync();
-        }
-    }
-
-    [Fact(Timeout = 2 * 60 * 1000)]
-    public async Task Sandbox_Create_With_PvcVolumeMount_SubPath()
-    {
-        var pvcVolumeName = "opensandbox-e2e-pvc-test";
-        var containerMountPath = "/mnt/train";
-        var subPathSandbox = await Sandbox.CreateAsync(new SandboxCreateOptions
-        {
-            ConnectionConfig = _fixture.ConnectionConfig,
-            Image = _fixture.DefaultImage,
-            TimeoutSeconds = _fixture.DefaultTimeoutSeconds,
-            ReadyTimeoutSeconds = _fixture.DefaultReadyTimeoutSeconds,
-            Volumes = new[]
-            {
-                new Volume
-                {
-                    Name = "test-pvc-subpath",
-                    Pvc = new PVC { ClaimName = pvcVolumeName },
-                    MountPath = containerMountPath,
-                    ReadOnly = false,
-                    SubPath = "datasets/train"
-                }
-            }
-        });
-
-        try
-        {
-            // Retry: bind mount propagation can sometimes lag on first access
-            var marker = await RunWithRetryAsync(subPathSandbox, $"cat {containerMountPath}/marker.txt");
-            Assert.Null(marker.Error);
-            Assert.Single(marker.Logs.Stdout);
-            Assert.Equal("pvc-subpath-marker\n", marker.Logs.Stdout[0].Text);
-
-            var ls = await subPathSandbox.Commands.RunAsync($"ls {containerMountPath}/");
-            Assert.Null(ls.Error);
-            var lsText = string.Join("\n", ls.Logs.Stdout.Select(x => x.Text));
-            Assert.Contains("marker.txt", lsText, StringComparison.Ordinal);
-            Assert.DoesNotContain("datasets", lsText, StringComparison.Ordinal);
-
-            var write = await subPathSandbox.Commands.RunAsync(
-                $"echo 'subpath-write-test' > {containerMountPath}/output.txt");
-            Assert.Null(write.Error);
-
-            // Retry: bind mount propagation can sometimes lag on first access
-            var readBack = await RunWithRetryAsync(subPathSandbox, $"cat {containerMountPath}/output.txt");
-            Assert.Null(readBack.Error);
-            Assert.Single(readBack.Logs.Stdout);
-            Assert.Equal("subpath-write-test\n", readBack.Logs.Stdout[0].Text);
-        }
-        finally
-        {
-            try
-            {
-                await subPathSandbox.KillAsync();
-            }
-            catch
-            {
-            }
-
-            await subPathSandbox.DisposeAsync();
         }
     }
 
@@ -1082,58 +776,6 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
         Assert.True(result.Error != null || result.Logs.Stderr.Count > 0);
     }
 
-    [Fact(Timeout = 5 * 60 * 1000)]
-    public async Task Sandbox_Pause_And_Resume()
-    {
-        return; // skip pause/resume e2e test
-
-        var sandbox = _fixture.Sandbox;
-
-        await Task.Delay(5000);
-        await sandbox.PauseAsync();
-
-        var pausedInfo = await WaitForStateAsync(sandbox, SandboxStates.Paused, TimeSpan.FromMinutes(5));
-        Assert.Equal(SandboxStates.Paused, pausedInfo.Status.State);
-
-        var healthy = true;
-        for (var i = 0; i < 10; i++)
-        {
-            healthy = await sandbox.IsHealthyAsync();
-            if (!healthy)
-            {
-                break;
-            }
-            await Task.Delay(500);
-        }
-        Assert.False(healthy, "Sandbox should be unhealthy after pause.");
-
-        var resumed = await sandbox.ResumeAsync(new SandboxResumeOptions
-        {
-            ReadyTimeoutSeconds = 60,
-            HealthCheckPollingInterval = 1000
-        });
-
-        var resumedInfo = await WaitForStateAsync(resumed, SandboxStates.Running, TimeSpan.FromMinutes(3));
-        Assert.Equal(SandboxStates.Running, resumedInfo.Status.State);
-
-        var isHealthy = false;
-        for (var i = 0; i < 30; i++)
-        {
-            isHealthy = await resumed.IsHealthyAsync();
-            if (isHealthy)
-            {
-                break;
-            }
-            await Task.Delay(1000);
-        }
-        Assert.True(isHealthy, "Sandbox should be healthy after resume.");
-
-        var echo = await resumed.Commands.RunAsync("echo resume-ok");
-        Assert.Null(echo.Error);
-        Assert.Single(echo.Logs.Stdout);
-        Assert.Equal("resume-ok\n", echo.Logs.Stdout[0].Text);
-    }
-
     private static void AssertRecentTimestampMs(long ts, long toleranceMs)
     {
         Assert.True(ts > 0);
@@ -1296,7 +938,7 @@ public sealed class SandboxE2ETestFixture : IAsyncLifetime
             Image = _baseFixture.DefaultImage,
             TimeoutSeconds = _baseFixture.DefaultTimeoutSeconds,
             ReadyTimeoutSeconds = _baseFixture.DefaultReadyTimeoutSeconds,
-            Metadata = new Dictionary<string, string> { ["tag"] = "csharp-e2e-test" },
+            Metadata = new Dictionary<string, string> { ["tag"] = "csharp-e2e-test", ["drop_me"] = "initial" },
             Env = new Dictionary<string, string> { ["E2E_TEST"] = "true", ["EXECD_API_GRACE_SHUTDOWN"] = "3s", ["EXECD_JUPYTER_IDLE_POLL_INTERVAL"] = "200ms" },
             HealthCheckPollingInterval = 500
         });

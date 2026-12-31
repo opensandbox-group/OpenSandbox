@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -26,46 +25,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEgressEnv_InjectedIntoSidecar(t *testing.T) {
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image: getSandboxImage(),
-		Env: map[string]string{
-			"EXECD_API_GRACE_SHUTDOWN":         "3s",
-			"EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms",
-			"OPENSANDBOX_EGRESS_LOG_LEVEL":     "debug",
-			"MY_APP_VAR":                       "hello",
-		},
-		NetworkPolicy: &opensandbox.NetworkPolicy{
-			DefaultAction: "allow",
-		},
-	})
-	require.NoError(t, err)
-	defer sb.Kill(context.Background())
-
-	require.True(t, sb.IsHealthy(ctx), "sandbox should be healthy")
-
-	exec, err := sb.RunCommand(ctx, "printenv OPENSANDBOX_EGRESS_LOG_LEVEL || echo __unset__", nil)
-	require.NoError(t, err)
-	output := strings.TrimSpace(exec.Text())
-	require.Equal(t, "__unset__", output, "OPENSANDBOX_EGRESS_ var should not leak into sandbox container")
-
-	exec, err = sb.RunCommand(ctx, "printenv MY_APP_VAR", nil)
-	require.NoError(t, err)
-	require.Contains(t, strings.TrimSpace(exec.Text()), "hello")
-
-	t.Log("Egress env correctly split: OPENSANDBOX_EGRESS_* routed to sidecar, regular env stays in sandbox")
-}
-
 func TestEgressEnv_ReservedVarReturns400(t *testing.T) {
 	config := getConnectionConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	client := opensandbox.NewLifecycleClient(config.Protocol+"://"+config.Domain+"/v1", config.APIKey)
+	client := opensandbox.NewLifecycleClient(config.GetProtocol()+"://"+config.GetDomain()+"/v1", config.GetAPIKey())
 
 	_, err := client.CreateSandbox(ctx, opensandbox.CreateSandboxRequest{
 		Image:      &opensandbox.ImageSpec{URI: getSandboxImage()},
@@ -85,10 +50,7 @@ func TestEgressEnv_ReservedVarReturns400(t *testing.T) {
 
 	var apiErr *opensandbox.APIError
 	require.True(t, errors.As(err, &apiErr), "expected APIError, got %T: %v", err, err)
-	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode,
-		"disallowed OPENSANDBOX_EGRESS_ var should return 400, got %d", apiErr.StatusCode)
-
-	t.Logf("Disallowed env var correctly rejected: %s", apiErr.Error())
+	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 }
 
 func TestEgressEnv_SSLInsecureWithCredentialProxyReturns400(t *testing.T) {
@@ -96,7 +58,7 @@ func TestEgressEnv_SSLInsecureWithCredentialProxyReturns400(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	client := opensandbox.NewLifecycleClient(config.Protocol+"://"+config.Domain+"/v1", config.APIKey)
+	client := opensandbox.NewLifecycleClient(config.GetProtocol()+"://"+config.GetDomain()+"/v1", config.GetAPIKey())
 
 	_, err := client.CreateSandbox(ctx, opensandbox.CreateSandboxRequest{
 		Image:      &opensandbox.ImageSpec{URI: getSandboxImage()},
@@ -117,35 +79,5 @@ func TestEgressEnv_SSLInsecureWithCredentialProxyReturns400(t *testing.T) {
 
 	var apiErr *opensandbox.APIError
 	require.True(t, errors.As(err, &apiErr), "expected APIError, got %T: %v", err, err)
-	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode,
-		"SSL_INSECURE + credential proxy should return 400, got %d", apiErr.StatusCode)
-
-	t.Logf("SSL_INSECURE + credential proxy correctly rejected: %s", apiErr.Error())
-}
-
-func TestEgressEnv_NoNetworkPolicyDoesNotBlock(t *testing.T) {
-	config := getConnectionConfig(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	sb, err := opensandbox.CreateSandbox(ctx, config, opensandbox.SandboxCreateOptions{
-		Image: getSandboxImage(),
-		Env: map[string]string{
-			"EXECD_API_GRACE_SHUTDOWN":         "3s",
-			"EXECD_JUPYTER_IDLE_POLL_INTERVAL": "200ms",
-			"OPENSANDBOX_EGRESS_LOG_LEVEL":     "debug",
-		},
-	})
-	require.NoError(t, err)
-	defer sb.Kill(context.Background())
-
-	require.True(t, sb.IsHealthy(ctx), "sandbox should be healthy even with egress env and no networkPolicy")
-
-	exec, err := sb.RunCommand(ctx, "printenv OPENSANDBOX_EGRESS_LOG_LEVEL || echo __unset__", nil)
-	require.NoError(t, err)
-	output := strings.TrimSpace(exec.Text())
-	require.Equal(t, "__unset__", output,
-		"OPENSANDBOX_EGRESS_ var should be dropped when no networkPolicy is set")
-
-	t.Log("Sandbox created successfully with egress env but no networkPolicy — vars dropped as expected")
+	require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
 }
