@@ -168,6 +168,19 @@ func TestTokenizeSQL(t *testing.T) {
 			},
 		},
 		{
+			name:  "number with suffix does not swallow decimal or exponent",
+			input: "1.INTO 1.5foo 1e+2foo",
+			want: []sqlToken{
+				{kind: sqlTokenNumber, text: "1."},
+				{kind: sqlTokenWord, text: "INTO"},
+				{kind: sqlTokenNumber, text: "1.5"},
+				{kind: sqlTokenWord, text: "foo"},
+				{kind: sqlTokenNumber, text: "1e+2"},
+				{kind: sqlTokenWord, text: "foo"},
+				{kind: sqlTokenEOF},
+			},
+		},
+		{
 			name:  "identifiers, unicode and punctuation",
 			input: "SELECT1 SELECT_name SELECT$x SELECTé (name), @@version",
 			want: []sqlToken{
@@ -286,6 +299,103 @@ func TestTokenizeSQL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			require.Equal(t, tt.want, tokenizeSQL(tt.input))
+		})
+	}
+}
+
+func TestTokenizeSQLWithOptions(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		opts      sqlLexerOptions
+		want      []sqlToken
+		anomalous bool
+	}{
+		{
+			name:  "default mode trailing escaped quote is complete",
+			input: `SELECT '\'' INTO @x`,
+			opts:  sqlLexerOptions{backslashEscapes: true},
+			want: []sqlToken{
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenString, text: `'\''`},
+				{kind: sqlTokenWord, text: "INTO"},
+				{kind: sqlTokenPunct, text: "@"},
+				{kind: sqlTokenWord, text: "x"},
+				{kind: sqlTokenEOF},
+			},
+		},
+		{
+			name:      "default mode unterminated string after escaped quote",
+			input:     `SELECT '\'`,
+			opts:      sqlLexerOptions{backslashEscapes: true},
+			anomalous: true,
+			want: []sqlToken{
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenString, text: `'\'`},
+				{kind: sqlTokenEOF},
+			},
+		},
+		{
+			name:  "no backslash escapes closes string after backslash",
+			input: `SELECT '\' AS p`,
+			opts:  sqlLexerOptions{backslashEscapes: false},
+			want: []sqlToken{
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenString, text: `'\'`},
+				{kind: sqlTokenWord, text: "AS"},
+				{kind: sqlTokenWord, text: "p"},
+				{kind: sqlTokenEOF},
+			},
+		},
+		{
+			name:  "ansi quotes treats double quote as identifier and backslash literal",
+			input: `WITH "c\" AS (SELECT 1) SELECT * FROM "c\"`,
+			opts:  sqlLexerOptions{backslashEscapes: true, ansiQuotes: true},
+			want: []sqlToken{
+				{kind: sqlTokenWord, text: "WITH"},
+				{kind: sqlTokenQuotedIdentifier, text: `"c\"`},
+				{kind: sqlTokenWord, text: "AS"},
+				{kind: sqlTokenPunct, text: "("},
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenNumber, text: "1"},
+				{kind: sqlTokenPunct, text: ")"},
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenPunct, text: "*"},
+				{kind: sqlTokenWord, text: "FROM"},
+				{kind: sqlTokenQuotedIdentifier, text: `"c\"`},
+				{kind: sqlTokenEOF},
+			},
+		},
+		{
+			name:  "ansi quotes double quote identifier with doubled quote",
+			input: `SELECT "a""b" FROM t`,
+			opts:  sqlLexerOptions{backslashEscapes: true, ansiQuotes: true},
+			want: []sqlToken{
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenQuotedIdentifier, text: `"a""b"`},
+				{kind: sqlTokenWord, text: "FROM"},
+				{kind: sqlTokenWord, text: "t"},
+				{kind: sqlTokenEOF},
+			},
+		},
+		{
+			name:      "bare backslash outside quotes is anomalous",
+			input:     `SELECT 1 \`,
+			opts:      sqlLexerOptions{backslashEscapes: true},
+			anomalous: true,
+			want: []sqlToken{
+				{kind: sqlTokenWord, text: "SELECT"},
+				{kind: sqlTokenNumber, text: "1"},
+				{kind: sqlTokenPunct, text: `\`},
+				{kind: sqlTokenEOF},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tokens, anomalous := tokenizeSQLWithOptions(tt.input, tt.opts)
+			require.Equal(t, tt.want, tokens)
+			require.Equal(t, tt.anomalous, anomalous)
 		})
 	}
 }

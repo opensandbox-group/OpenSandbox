@@ -37,12 +37,31 @@ type sqlToken struct {
 	text string
 }
 
+type sqlLexerOptions struct {
+	backslashEscapes bool
+	// ansiQuotes models ANSI_QUOTES: double quotes delimit identifiers, where
+	// a backslash is literal and a doubled quote is the only escape.
+	ansiQuotes bool
+}
+
 // tokenizeSQL splits input into MySQL tokens and appends a trailing
-// sqlTokenEOF. It never fails: malformed strings and comments consume the rest
-// of the input so the classifier degrades to the non-row-returning path, which
-// lets MySQL report the syntax error.
+// sqlTokenEOF using default SQL mode. It never fails: malformed strings and
+// comments consume the rest of the input so the classifier degrades to the
+// non-row-returning path, which lets MySQL report the syntax error.
 func tokenizeSQL(input string) []sqlToken {
+	tokens, _ := tokenizeSQLWithOptions(input, sqlLexerOptions{backslashEscapes: true})
+	return tokens
+}
+
+// tokenizeSQLWithOptions tokenizes input under the given quote rules. The
+// second result reports a lexical anomaly: a quoted token (string, quoted
+// identifier or backtick identifier) reached the end of input without a
+// closing delimiter, or a bare backslash appeared outside a quoted token or
+// comment. The classifier uses it to decide whether the query may only be
+// valid under NO_BACKSLASH_ESCAPES or ANSI_QUOTES.
+func tokenizeSQLWithOptions(input string, opts sqlLexerOptions) ([]sqlToken, bool) {
 	tokens := make([]sqlToken, 0, 16)
+	anomalous := false
 	for i := 0; i < len(input); {
 		b := input[i]
 		switch {
@@ -74,20 +93,34 @@ func tokenizeSQL(input string) []sqlToken {
 			tokens = append(tokens, sqlToken{kind: kind, text: input[i:end]})
 			i = end
 		case b == '\'' || b == '"':
-			end := scanSQLQuoted(input, i, b, true)
-			tokens = append(tokens, sqlToken{kind: sqlTokenString, text: input[i:end]})
+			kind := sqlTokenString
+			backslashEscapes := opts.backslashEscapes
+			if b == '"' && opts.ansiQuotes {
+				kind = sqlTokenQuotedIdentifier
+				backslashEscapes = false
+			}
+			end, closed := scanSQLQuoted(input, i, b, backslashEscapes)
+			if !closed {
+				anomalous = true
+			}
+			tokens = append(tokens, sqlToken{kind: kind, text: input[i:end]})
 			i = end
 		case b == '`':
-			end := scanSQLQuoted(input, i, b, false)
+			end, closed := scanSQLQuoted(input, i, b, false)
+			if !closed {
+				anomalous = true
+			}
 			tokens = append(tokens, sqlToken{kind: sqlTokenQuotedIdentifier, text: input[i:end]})
 			i = end
 		case isSQLDigit(b) || (b == '.' && i+1 < len(input) && isSQLDigit(input[i+1])):
 			end := scanSQLNumber(input, i)
 			// MySQL permits unquoted identifiers to begin with a digit (for
 			// example, 1abc), so reinterpret a numeric prefix followed by
-			// identifier bytes as a single word token.
-			if isSQLDigit(b) && end < len(input) && isSQLIdentifierByte(input[end]) {
-				end = i + 1
+			// identifier bytes as a single word token. Only a prefix made
+			// entirely of identifier bytes can be part of such an identifier;
+			// a decimal point or exponent sign terminates a real number
+			// (for example, 1.INTO is Number("1.") + Word("INTO")).
+			if isSQLDigit(b) && isSQLWordPrefix(input[i:end]) && end < len(input) && isSQLIdentifierByte(input[end]) {
 				for end < len(input) && isSQLIdentifierByte(input[end]) {
 					end++
 				}
@@ -104,11 +137,14 @@ func tokenizeSQL(input string) []sqlToken {
 			tokens = append(tokens, sqlToken{kind: sqlTokenWord, text: input[i:end]})
 			i = end
 		default:
+			if b == '\\' {
+				anomalous = true
+			}
 			tokens = append(tokens, sqlToken{kind: sqlTokenPunct, text: input[i : i+1]})
 			i++
 		}
 	}
-	return append(tokens, sqlToken{kind: sqlTokenEOF})
+	return append(tokens, sqlToken{kind: sqlTokenEOF}), anomalous
 }
 
 func scanSQLLineComment(input string, start int) int {
@@ -120,7 +156,7 @@ func scanSQLLineComment(input string, start int) int {
 	return len(input)
 }
 
-func scanSQLQuoted(input string, start int, quote byte, backslashEscapes bool) int {
+func scanSQLQuoted(input string, start int, quote byte, backslashEscapes bool) (int, bool) {
 	for i := start + 1; i < len(input); i++ {
 		if backslashEscapes && input[i] == '\\' {
 			i++
@@ -133,9 +169,21 @@ func scanSQLQuoted(input string, start int, quote byte, backslashEscapes bool) i
 			i++
 			continue
 		}
-		return i + 1
+		return i + 1, true
 	}
-	return len(input)
+	return len(input), false
+}
+
+func isSQLWordPrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !isSQLIdentifierByte(s[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 func scanSQLNumber(input string, start int) int {

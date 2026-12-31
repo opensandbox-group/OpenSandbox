@@ -29,11 +29,47 @@ import "strings"
 // matching the conservative behavior of not evaluating version-gated SQL.
 // Optimizer hints (/*+ ... */) are never statement syntax and are trivia too.
 func returnsRows(query string) bool {
-	tokens := significantSQLTokens(tokenizeSQL(query))
-	if len(tokens) == 0 || tokens[0].kind == sqlTokenEOF {
+	tokens, anomalous := tokenizeSQLWithOptions(query, sqlLexerOptions{backslashEscapes: true})
+	result := sqlTokensReturnRows(tokens)
+	if !anomalous || strings.IndexByte(query, '\\') < 0 {
+		return result
+	}
+
+	// The default lexer assumes backslash escapes and double-quoted strings. If
+	// that scan is incomplete (unterminated quote or bare backslash), the query
+	// may instead be valid under NO_BACKSLASH_ESCAPES or ANSI_QUOTES. Retry
+	// those modes and trust only a scan that completes; prefer the row path
+	// when any complete interpretation returns rows. The fallback never runs
+	// for a complete default scan, so default-mode edge cases such as
+	// SELECT '\'' INTO @x and WITH ... UPDATE keep their classification.
+	sawComplete := false
+	sawRows := false
+	for _, opts := range []sqlLexerOptions{
+		{backslashEscapes: false},
+		{backslashEscapes: true, ansiQuotes: true},
+		{backslashEscapes: false, ansiQuotes: true},
+	} {
+		variantTokens, variantAnomalous := tokenizeSQLWithOptions(query, opts)
+		if variantAnomalous {
+			continue
+		}
+		sawComplete = true
+		if sqlTokensReturnRows(variantTokens) {
+			sawRows = true
+		}
+	}
+	if !sawComplete {
+		return result
+	}
+	return sawRows
+}
+
+func sqlTokensReturnRows(tokens []sqlToken) bool {
+	significant := significantSQLTokens(tokens)
+	if len(significant) == 0 || significant[0].kind == sqlTokenEOF {
 		return false
 	}
-	return sqlStatementReturnsRows(tokens, 0)
+	return sqlStatementReturnsRows(significant, 0)
 }
 
 // significantSQLTokens drops comments and hints while keeping strings, quoted
@@ -75,18 +111,36 @@ func sqlKeywordReturnsRows(tokens []sqlToken, index int, keyword string) bool {
 		return !sqlStatementHasInto(tokens, index)
 	case "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "HELP":
 		return true
-	case "ANALYZE", "CHECK", "CHECKSUM", "OPTIMIZE", "REPAIR":
-		// Each of these is only a result-set-returning statement with TABLE.
+	case "ANALYZE", "OPTIMIZE", "REPAIR":
+		// Optional [NO_WRITE_TO_BINLOG | LOCAL] modifier before TABLE.
+		j := index + 1
+		if next, ok := sqlKeywordAt(tokens, j); ok && (next == "NO_WRITE_TO_BINLOG" || next == "LOCAL") {
+			j++
+		}
+		next, ok := sqlKeywordAt(tokens, j)
+		return ok && next == "TABLE"
+	case "CHECK", "CHECKSUM":
+		// CHECK/CHECKSUM TABLE take no NO_WRITE_TO_BINLOG/LOCAL modifier.
 		next, ok := sqlKeywordAt(tokens, index+1)
 		return ok && next == "TABLE"
+	case "CACHE", "LOAD":
+		// CACHE INDEX and LOAD INDEX INTO CACHE report progress as a result set.
+		next, ok := sqlKeywordAt(tokens, index+1)
+		return ok && next == "INDEX"
 	case "HANDLER":
 		return sqlHandlerReturnsRows(tokens, index+1)
 	case "CALL":
-		// A procedure may return zero, one, or more result sets.
+		// A procedure may return zero, one, or more result sets. The query
+		// path returns the first result set, drains trailing result sets and
+		// errors, and completes with an empty result when the call produces no
+		// result set because QueryContext does not expose affected_rows.
 		return true
 	case "EXECUTE":
-		// A prepared statement may be any statement, including SELECT.
-		return true
+		// A prepared statement may be DML, DDL, or SELECT, so statically it is
+		// not guaranteed to return rows. Keep it on the update path to preserve
+		// affected_rows (and match pre-classifier behavior); EXECUTE of a
+		// SELECT prepared statement is a known limitation.
+		return false
 	case "XA":
 		// XA RECOVER reports prepared XA transactions as a result set; the
 		// other XA transaction statements return an OK packet.
@@ -102,66 +156,88 @@ func sqlKeywordReturnsRows(tokens []sqlToken, index int, keyword string) bool {
 // and DELETE statements (and as a query expression prefix for TABLE/VALUES);
 // WITH ... INSERT/REPLACE is not valid MySQL syntax and is treated as
 // non-row-returning.
+//
+// A parenthesized query expression opens a new nesting level that may carry
+// its own WITH clause, for example:
+//
+//	WITH c AS (SELECT 1) (WITH d AS (SELECT * FROM c) SELECT * FROM d)
+//
+// Two WITH clauses at the same level (WITH ... WITH ...) are invalid MySQL
+// syntax and stay non-row-returning. Iterating rather than recursing keeps
+// deeply nested input bounded by the token stream and avoids stack growth.
 func sqlWithReturnsRows(tokens []sqlToken, start int) bool {
 	i := start
-	if keyword, ok := sqlKeywordAt(tokens, i); ok && keyword == "RECURSIVE" {
-		i++
-	}
 	for {
-		if !isSQLIdentifierAt(tokens, i) {
-			return false
+		if keyword, ok := sqlKeywordAt(tokens, i); ok && keyword == "RECURSIVE" {
+			i++
 		}
-		i++
-		if isSQLPunctAt(tokens, i, "(") {
+		for {
+			if !isSQLIdentifierAt(tokens, i) {
+				return false
+			}
+			i++
+			if isSQLPunctAt(tokens, i, "(") {
+				next, ok := skipSQLBalancedParens(tokens, i)
+				if !ok {
+					return false
+				}
+				i = next
+			}
+			keyword, ok := sqlKeywordAt(tokens, i)
+			if !ok || keyword != "AS" {
+				return false
+			}
+			i++
+			if !isSQLPunctAt(tokens, i, "(") {
+				return false
+			}
 			next, ok := skipSQLBalancedParens(tokens, i)
 			if !ok {
 				return false
 			}
 			i = next
+			if isSQLPunctAt(tokens, i, ",") {
+				i++
+				continue
+			}
+			break
+		}
+
+		// A query expression after the CTE list may itself be parenthesized.
+		hadParens := false
+		for isSQLPunctAt(tokens, i, "(") {
+			i++
+			hadParens = true
 		}
 		keyword, ok := sqlKeywordAt(tokens, i)
-		if !ok || keyword != "AS" {
-			return false
-		}
-		i++
-		if !isSQLPunctAt(tokens, i, "(") {
-			return false
-		}
-		next, ok := skipSQLBalancedParens(tokens, i)
 		if !ok {
 			return false
 		}
-		i = next
-		if isSQLPunctAt(tokens, i, ",") {
+		switch keyword {
+		case "WITH":
+			if !hadParens {
+				return false
+			}
 			i++
 			continue
+		case "SELECT", "TABLE", "VALUES":
+			return !sqlStatementHasInto(tokens, i)
+		case "UPDATE", "DELETE", "INSERT", "REPLACE":
+			return false
+		default:
+			return false
 		}
-		break
-	}
-
-	// A query expression after the CTE list may itself be parenthesized.
-	for isSQLPunctAt(tokens, i, "(") {
-		i++
-	}
-	keyword, ok := sqlKeywordAt(tokens, i)
-	if !ok {
-		return false
-	}
-	switch keyword {
-	case "SELECT", "TABLE", "VALUES":
-		return !sqlStatementHasInto(tokens, i)
-	case "UPDATE", "DELETE", "INSERT", "REPLACE":
-		return false
-	default:
-		return false
 	}
 }
 
 // sqlStatementHasInto reports whether a SELECT/TABLE/VALUES statement contains
-// an unquoted INTO keyword before the next statement terminator. Strings,
-// quoted identifiers and comments have already been tokenized, so text such as
-// 'INTO OUTFILE' cannot trigger a false positive. INTO is reserved in MySQL, so
-// an unquoted INTO token in these statements can only start an INTO clause.
+// an unquoted INTO keyword starting an INTO clause before the next statement
+// terminator. Strings, quoted identifiers and comments have already been
+// tokenized, so text such as 'INTO OUTFILE' cannot trigger a false positive.
+// INTO is reserved in MySQL, but it can still appear as an identifier or
+// variable name: qualified names allow reserved words after a period (t.into)
+// and user/system variable names follow @ or @@ (@into, @@into). Skip those
+// occurrences; only the remaining unquoted INTO tokens start an INTO clause.
 func sqlStatementHasInto(tokens []sqlToken, start int) bool {
 	for i := start; i < len(tokens); i++ {
 		token := tokens[i]
@@ -172,6 +248,12 @@ func sqlStatementHasInto(tokens []sqlToken, start int) bool {
 			return false
 		}
 		if keyword, ok := sqlTokenKeyword(token); ok && keyword == "INTO" {
+			if i > start {
+				prev := tokens[i-1]
+				if prev.kind == sqlTokenPunct && (prev.text == "." || prev.text == "@") {
+					continue
+				}
+			}
 			return true
 		}
 	}
@@ -243,11 +325,15 @@ func isSQLIdentifierAt(tokens []sqlToken, index int) bool {
 	if index < 0 || index >= len(tokens) {
 		return false
 	}
-	switch tokens[index].kind {
-	case sqlTokenWord, sqlTokenQuotedIdentifier, sqlTokenString:
-		// Double-quoted strings are identifiers under ANSI_QUOTES; the lexer
-		// keeps all quoted literals opaque, so accept them as a CTE/table name.
+	token := tokens[index]
+	switch token.kind {
+	case sqlTokenWord, sqlTokenQuotedIdentifier:
 		return true
+	case sqlTokenString:
+		// Under ANSI_QUOTES double-quoted literals are identifiers, and the
+		// default lexer cannot know the server mode. Accept only double-quoted
+		// tokens here; single-quoted strings are never identifiers.
+		return len(token.text) > 0 && token.text[0] == '"'
 	default:
 		return false
 	}

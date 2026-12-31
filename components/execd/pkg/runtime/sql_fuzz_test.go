@@ -24,19 +24,13 @@ func FuzzTokenizeSQL(f *testing.F) {
 	for _, seed := range []string{
 		"",
 		"   \t\r\n\v\f",
-		"SELECT 1",
-		"# comment\nSELECT 1",
-		"-- comment\nSELECT 1",
+		"# comment\n-- comment\n/* block */ SELECT 1",
 		"--not-comment",
-		"/* block */ SELECT 1",
-		"/*!40101 SELECT 1 */",
-		"/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1",
+		"/*!40101 SELECT 1 */ /*+ MAX_EXECUTION_TIME(1000) */",
 		"'a''b' \"c\\\"d\" `e``f`",
-		"1e-3 0xFF 0b10 1abc .5",
-		"SELECT ')' FROM t",
+		"1e-3 0xFF 0b10 1abc 1.INTO .5",
 		"/* unterminated",
 		"SELECT 'unterminated",
-		"SELECT `unterminated",
 	} {
 		f.Add([]byte(seed))
 	}
@@ -56,25 +50,21 @@ func FuzzTokenizeSQL(f *testing.F) {
 func FuzzReturnsRows(f *testing.F) {
 	for _, seed := range []string{
 		"",
-		"(",
-		"WITH",
-		"SELECT 1",
 		"SELECT 1 INTO @x",
-		"WITH cte AS (SELECT 1) SELECT * FROM cte",
-		"WITH cte AS (SELECT 1) UPDATE users SET name = 'bob'",
-		"WITH cte AS (SELECT ')') DELETE FROM users",
-		"SHOW TABLES",
+		"SELECT 1.INTO @x",
+		"SELECT '\\' AS a, 'INTO' AS b",
+		"SELECT \"a\\\" INTO @x",
+		"WITH c AS (SELECT '\\' AS p) SELECT p FROM c",
+		"WITH c AS (SELECT 1) (WITH d AS (SELECT 1) SELECT * FROM d)",
+		"WITH cte AS (SELECT ')') UPDATE users SET name = 'bob'",
 		"HANDLER t READ FIRST",
-		"XA RECOVER",
 		"CALL proc()",
-		"/*!40101 SELECT 1 */",
-		"/*+ MAX_EXECUTION_TIME(1000) */ SELECT 1",
-		"SELECT 'unterminated",
 	} {
 		f.Add([]byte(seed))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		query := string(data)
-		require.Equal(t, returnsRows(query), returnsRows(query))
+		result := returnsRows(query)
+		require.Equal(t, result, returnsRows(" "+query))
 	})
 }
