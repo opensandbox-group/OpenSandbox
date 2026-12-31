@@ -14,7 +14,7 @@
 
 import { Alert, Button, Card, Col, Row, Space, Statistic, Table, Tag, Tooltip, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 
 import { historyApi } from '../api/client';
@@ -26,6 +26,7 @@ import { AdminTenantSelect, ALL_TENANTS, tenantFilterToQuery } from '../componen
 import { TenantTag } from '../components/SemanticTags';
 import { useAuth } from '../auth/AuthContext';
 import { formatDateTime } from '../utils/format';
+import { POLL_INTERVAL_MS, shouldRetryPoll } from '../utils/pollRetry';
 
 const PAGE_SIZE = 20;
 
@@ -250,6 +251,7 @@ function RecommendationRunDetail({ runId }: { runId: string }) {
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
+    let consecutiveFailures = 0;
 
     const load = async (silent: boolean) => {
       if (!silent) {
@@ -259,14 +261,22 @@ function RecommendationRunDetail({ runId }: { runId: string }) {
       try {
         const data = await historyApi.getResourceRecommendationRun(runId);
         if (cancelled) return;
+        consecutiveFailures = 0;
         setRun(data);
         if (isActiveRun(data.status)) {
-          timer = window.setTimeout(() => void load(true), 3000);
+          timer = window.setTimeout(() => void load(true), POLL_INTERVAL_MS);
         }
       } catch (e) {
         if (cancelled) return;
         if (!silent) {
           setRun(null);
+          setError(e instanceof Error ? e.message : '加载失败');
+          return;
+        }
+        consecutiveFailures += 1;
+        if (shouldRetryPoll(e, consecutiveFailures)) {
+          timer = window.setTimeout(() => void load(true), POLL_INTERVAL_MS);
+        } else {
           setError(e instanceof Error ? e.message : '加载失败');
         }
       } finally {
@@ -333,6 +343,8 @@ export function SandboxResourceRecommendationPage() {
   const [totalItems, setTotalItems] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [tenantFilter, setTenantFilter] = useState(ALL_TENANTS);
+  const [pollRetry, setPollRetry] = useState(0);
+  const pollFailures = useRef(0);
 
   const loadList = useCallback(async (options?: { silent?: boolean }) => {
     if (!options?.silent) {
@@ -346,6 +358,7 @@ export function SandboxResourceRecommendationPage() {
         pageSize: PAGE_SIZE,
         ...(tenant ? { tenant } : {}),
       });
+      pollFailures.current = 0;
       setItems(resp.items ?? []);
       setTotalItems(resp.pagination?.totalItems ?? 0);
     } catch (e) {
@@ -353,6 +366,13 @@ export function SandboxResourceRecommendationPage() {
         setItems([]);
         setTotalItems(0);
         setError(e instanceof Error ? e.message : '加载记录失败');
+      } else {
+        pollFailures.current += 1;
+        if (shouldRetryPoll(e, pollFailures.current)) {
+          setPollRetry((retry) => retry + 1);
+        } else {
+          setError(e instanceof Error ? e.message : '加载记录失败');
+        }
       }
     } finally {
       if (!options?.silent) setLoading(false);
@@ -366,9 +386,9 @@ export function SandboxResourceRecommendationPage() {
 
   useEffect(() => {
     if (runId || !items.some((item) => isActiveRun(item.status))) return;
-    const timer = window.setTimeout(() => void loadList({ silent: true }), 3000);
+    const timer = window.setTimeout(() => void loadList({ silent: true }), POLL_INTERVAL_MS);
     return () => window.clearTimeout(timer);
-  }, [items, loadList, runId]);
+  }, [items, loadList, pollRetry, runId]);
 
   const columns: ColumnsType<ResourceRecommendationRunSummary> = useMemo(
     () => [
