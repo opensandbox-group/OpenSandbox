@@ -362,10 +362,13 @@ func WriteTerminationSummary(path, summary string) {
 
 // runHooks invokes each hook sequentially. The first non-zero exit (or
 // timeout / launch error) is recorded and returned; subsequent hooks still
-// run so cleanup paths complete.
+// run so cleanup paths complete, unless ctx itself is canceled.
 func runHooks(ctx context.Context, hooks []Hook, timeout time.Duration, env []string, ew *eventWriter, kind string) error {
 	var firstErr error
 	for _, h := range hooks {
+		if ctx.Err() != nil {
+			break
+		}
 		if len(h.Argv) == 0 {
 			continue
 		}
