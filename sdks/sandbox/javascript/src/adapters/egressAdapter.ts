@@ -257,8 +257,23 @@ export class EgressAdapter implements Egress, CredentialVault {
     code: string;
     message: string;
     rawBody: unknown;
+    cause?: unknown;
   }> {
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      if (err instanceof SandboxException) {
+        throw err;
+      }
+      const message = `HTTP ${response.status}`;
+      return {
+        code: SandboxError.UNEXPECTED_RESPONSE,
+        message,
+        rawBody: undefined,
+        cause: err,
+      };
+    }
     if (!text) {
       const message = `HTTP ${response.status}`;
       return { code: SandboxError.UNEXPECTED_RESPONSE, message, rawBody: undefined };
@@ -266,10 +281,26 @@ export class EgressAdapter implements Egress, CredentialVault {
 
     try {
       const rawBody = JSON.parse(text) as unknown;
-      if (rawBody && typeof rawBody === "object") {
+      if (rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)) {
         const obj = rawBody as JsonObject;
-        const code = typeof obj.code === "string" ? obj.code : SandboxError.UNEXPECTED_RESPONSE;
-        const message = typeof obj.message === "string" ? obj.message : text;
+        const nested =
+          obj.error && typeof obj.error === "object" && !Array.isArray(obj.error)
+            ? (obj.error as JsonObject)
+            : undefined;
+        const code =
+          typeof obj.code === "string" && obj.code.trim().length > 0
+            ? obj.code
+            : typeof nested?.code === "string" && nested.code.trim().length > 0
+              ? nested.code
+              : SandboxError.UNEXPECTED_RESPONSE;
+        const message =
+          typeof obj.message === "string" && obj.message.trim().length > 0
+            ? obj.message
+            : typeof nested?.message === "string" && nested.message.trim().length > 0
+              ? nested.message
+              : typeof obj.error === "string" && obj.error.trim().length > 0
+                ? obj.error
+                : text;
         return { code, message, rawBody };
       }
       return { code: SandboxError.UNEXPECTED_RESPONSE, message: text, rawBody };
@@ -308,9 +339,10 @@ export class EgressAdapter implements Egress, CredentialVault {
     }
 
     if (!response.ok) {
-      const { code, message, rawBody } = await this.readErrorResponse(response);
+      const { code, message, rawBody, cause } = await this.readErrorResponse(response);
       throw new SandboxApiException({
         message,
+        cause,
         statusCode: response.status,
         requestId: response.headers.get("x-request-id") ?? undefined,
         error: new SandboxError(code, message),
@@ -321,7 +353,22 @@ export class EgressAdapter implements Egress, CredentialVault {
     if (response.status === 204) {
       return undefined;
     }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      if (err instanceof SandboxException) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new SandboxApiException({
+        message: `${operation} failed: ${message}`,
+        cause: err,
+        statusCode: response.status,
+        requestId: response.headers.get("x-request-id") ?? undefined,
+        error: new SandboxError(SandboxError.UNEXPECTED_RESPONSE, message),
+      });
+    }
     if (!text) {
       return undefined;
     }
