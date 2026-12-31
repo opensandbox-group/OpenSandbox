@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+from contextlib import aclosing
 from datetime import datetime, timezone
 
 import httpx
@@ -206,6 +207,36 @@ async def test_generated_list_templates_parses_bad_request(
     assert response.status_code == 400
     assert isinstance(response.parsed, ErrorResponse)
     assert response.parsed.to_dict() == payload
+
+
+def test_generated_list_templates_preserves_plain_text_400_in_strict_mode() -> None:
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(400, text="Proxy rejected request")
+    )
+    with Client(
+        base_url="http://sandbox.test/v1",
+        raise_on_unexpected_status=True,
+        httpx_args={"transport": transport},
+    ) as client:
+        response = list_templates.sync_detailed(client=client)
+
+    assert response.status_code == 400
+    assert response.parsed is None
+    assert response.content == b"Proxy rejected request"
+
+
+@pytest.mark.asyncio
+async def test_list_templates_preserves_bad_request_error_code() -> None:
+    payload = {"code": "INVALID_METADATA_FORMAT", "message": "Invalid metadata format"}
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, json=payload))
+    config = ConnectionConfig(domain="sandbox.test", transport=transport)
+
+    async with transport, aclosing(SandboxesAdapter(config)) as adapter:
+        with pytest.raises(SandboxApiException) as exc_info:
+            await adapter.list_templates(TemplateFilter(metadata={"env": "prod"}))
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.error.code == "INVALID_METADATA_FORMAT"
 
 
 @pytest.mark.asyncio
