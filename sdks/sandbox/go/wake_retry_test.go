@@ -563,3 +563,73 @@ func TestWakeRetry_StreamConnectRetriesMarkedWake(t *testing.T) {
 	require.Equal(t, 2, int(attempts.Load()))
 	require.Len(t, events, 1)
 }
+
+func TestWakeRetry_Marked429OnPostIsRetriedAndExhaustionPreservesStatus(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, http.MethodPost, r.Method)
+		if attempts.Add(1) == 1 {
+			w.Header().Set(wakeMarkerHeader, wakeMarkerExpired)
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":{"code":"sandbox_wake_timeout","message":"restore in progress"}}`))
+			return
+		}
+		jsonResponse(w, http.StatusCreated, SandboxInfo{ID: "sbx-429", CreatedAt: time.Now()})
+	}))
+	defer srv.Close()
+
+	client := NewLifecycleClient(srv.URL, "key", WithRetry(wakeConfig(5, time.Minute)))
+	got, err := client.CreateSandbox(context.Background(), CreateSandboxRequest{
+		TemplateID: "tpl_1",
+		Timeout:    intPtr(60),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "sbx-429", got.ID)
+	require.Equal(t, 2, int(attempts.Load()))
+
+	var exhaustedAttempts atomic.Int32
+	exhaustedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exhaustedAttempts.Add(1)
+		w.Header().Set(wakeMarkerHeader, wakeMarkerExpired)
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte(`{"error":{"code":"sandbox_wake_timeout","message":"restore in progress"}}`))
+	}))
+	defer exhaustedSrv.Close()
+
+	exhaustedClient := NewLifecycleClient(exhaustedSrv.URL, "key", WithRetry(wakeConfig(2, time.Minute)))
+	_, err = exhaustedClient.CreateSandbox(context.Background(), CreateSandboxRequest{
+		TemplateID: "tpl_1",
+		Timeout:    intPtr(60),
+	})
+	require.Error(t, err)
+	var wakeErr *SandboxWakeTimeoutError
+	require.ErrorAs(t, err, &wakeErr)
+	require.Equal(t, 2, wakeErr.Attempts)
+	var apiErr *APIError
+	require.ErrorAs(t, wakeErr.LastErr, &apiErr)
+	require.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+	require.Equal(t, 2, int(exhaustedAttempts.Load()))
+}
+
+func TestWakeRetry_Bare429OnPostIsNotRetried(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := NewLifecycleClient(srv.URL, "key", WithRetry(wakeConfig(5, time.Minute)))
+	_, err := client.CreateSandbox(context.Background(), CreateSandboxRequest{
+		TemplateID: "tpl_1",
+		Timeout:    intPtr(60),
+	})
+	require.Error(t, err)
+	var wakeErr *SandboxWakeTimeoutError
+	if errors.As(err, &wakeErr) {
+		t.Fatalf("expected a non-wake error, got *SandboxWakeTimeoutError")
+	}
+	require.Equal(t, 1, int(attempts.Load()))
+}

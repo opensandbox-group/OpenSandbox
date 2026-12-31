@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,7 +136,18 @@ func newTestIsolatedSession(t *testing.T, workspaceMode string) (sessionID, work
 		WorkspaceMode: workspaceMode,
 	})
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = runner.DeleteIsolatedSession(sessionID) })
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = runner.DeleteIsolatedSession(sessionID)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("DeleteIsolatedSession(%s) blocked during cleanup", sessionID)
+		}
+	})
 	return sessionID, workspace
 }
 
@@ -181,7 +193,8 @@ func TestWriteReplacementRespectsReadOnlyFile(t *testing.T) {
 		t.Skip("process can write read-only files")
 	}
 
-	require.ErrorIs(t, writeReplacement(target, "new"), os.ErrPermission)
+	_, err := replaceFileContent(target, "old", "new")
+	require.ErrorIs(t, err, os.ErrPermission)
 
 	got, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -196,7 +209,8 @@ func TestWriteReplacementWithoutDirectoryWrite(t *testing.T) {
 	require.NoError(t, os.Chmod(dir, 0o555))
 	t.Cleanup(func() { require.NoError(t, os.Chmod(dir, 0o755)) })
 
-	require.NoError(t, writeReplacement(path, "new"))
+	_, err := replaceFileContent(path, "longer old content", "new")
+	require.NoError(t, err)
 
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -224,7 +238,8 @@ func TestWriteReplacementPreservesHardLinks(t *testing.T) {
 		t.Skipf("hard links unavailable: %v", err)
 	}
 
-	require.NoError(t, writeReplacement(target, "new"))
+	_, err := replaceFileContent(target, "longer old content", "new")
+	require.NoError(t, err)
 
 	got, err := os.ReadFile(link)
 	require.NoError(t, err)
@@ -255,15 +270,15 @@ func TestWriteReplacementRejectsSymlinkToFIFO(t *testing.T) {
 			}
 
 			done := make(chan error, 1)
-			go func() { done <- writeReplacement(link, "new") }()
+			go func() {
+				_, err := replaceFileContent(link, "old", "new")
+				done <- err
+			}()
 			select {
 			case err := <-done:
 				require.ErrorIs(t, err, errNotRegularFile)
 			case <-time.After(2 * time.Second):
-				// Release a writer blocked in open before cleaning up the fixture.
-				openReader()
-				<-done
-				t.Fatal("replacement waited for a FIFO reader")
+				t.Fatal("replacement blocked on a FIFO")
 			}
 
 			info, err := os.Lstat(fifo)
@@ -275,4 +290,26 @@ func TestWriteReplacementRejectsSymlinkToFIFO(t *testing.T) {
 			requireNoUploadStaging(t, dir)
 		})
 	}
+}
+
+func TestStagedReplacementRejectsChangedDestination(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "notes")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+	source, info, err := openRegularFileNonBlocking(path, os.O_RDWR, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, source.Close()) })
+
+	require.NoError(t, os.Rename(path, path+".old"))
+	require.NoError(t, os.WriteFile(path, []byte("other"), 0o600))
+	tmp, err := createUploadTemp(dir, 0o600)
+	require.NoError(t, err)
+	err = commitStagedFile(tmp, path, info, strings.NewReader("new"), source)
+
+	require.Error(t, err)
+	require.False(t, replacementNeedsInPlace(err))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "other", string(got))
+	requireNoUploadStaging(t, dir)
 }

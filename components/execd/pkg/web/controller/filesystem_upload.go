@@ -206,16 +206,17 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 		// A directory, a device or a FIFO cannot be staged and renamed over
 		// without replacing the node with a regular file, so refuse them. The
 		// metadata path is what is wrong, so this is the caller's error.
-		return newUploadError(
-			http.StatusBadRequest,
-			model.ErrorCodeInvalidFileMetadata,
-			fmt.Sprintf("error opening destination file %s. not a regular file", resolvedTarget),
-		)
+		return uploadNonRegularDestinationError(resolvedTarget)
 	case statErr == nil:
 		// A rename only needs a writable directory, so probe the file itself to
 		// keep rejecting a read-only destination the way an in-place write did.
-		probe, err := os.OpenFile(resolvedTarget, os.O_WRONLY, 0)
+		// The non-blocking open and descriptor check reject a FIFO swapped in
+		// after the stat instead of blocking in open.
+		probe, probeInfo, err := openRegularFileNonBlocking(resolvedTarget, os.O_WRONLY, 0)
 		if err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				return uploadNonRegularDestinationError(resolvedTarget)
+			}
 			return newUploadError(
 				http.StatusInternalServerError,
 				model.ErrorCodeRuntimeError,
@@ -223,6 +224,7 @@ func writeUploadStream(target string, r io.Reader) *uploadError {
 			)
 		}
 		_ = probe.Close()
+		existing = probeInfo
 	case !errors.Is(statErr, fs.ErrNotExist):
 		return newUploadError(
 			http.StatusInternalServerError,
@@ -301,6 +303,17 @@ func commitStagedFile(tmp *os.File, resolvedTarget string, existing os.FileInfo,
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	if source != nil {
+		// A replacement is based on a particular file. Don't publish it
+		// over a different entry that appeared while staging the edit.
+		current, err := os.Lstat(resolvedTarget)
+		if err != nil {
+			return err
+		}
+		if !os.SameFile(existing, current) {
+			return fmt.Errorf("replacement target changed: %s", resolvedTarget)
+		}
+	}
 	if err := os.Rename(tmpName, resolvedTarget); err != nil {
 		return err
 	}
@@ -330,8 +343,11 @@ func uploadDestinationMode(mode os.FileMode) os.FileMode {
 // not writable but whose file is. Unlike the staged path it truncates first, so
 // a copy that fails partway loses the previous content.
 func writeUploadInPlace(target string, r io.Reader) *uploadError {
-	file, err := os.OpenFile(target, os.O_WRONLY|os.O_TRUNC, 0)
+	file, _, err := openRegularFileNonBlocking(target, os.O_WRONLY, 0)
 	if err != nil {
+		if errors.Is(err, errNotRegularFile) {
+			return uploadNonRegularDestinationError(target)
+		}
 		return newUploadError(
 			http.StatusInternalServerError,
 			model.ErrorCodeRuntimeError,
@@ -339,6 +355,12 @@ func writeUploadInPlace(target string, r io.Reader) *uploadError {
 		)
 	}
 	defer file.Close()
+	if err := file.Truncate(0); err != nil {
+		return uploadWriteError(target, err)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return uploadWriteError(target, err)
+	}
 	if _, err := io.Copy(file, r); err != nil {
 		return uploadWriteError(target, err)
 	}
@@ -346,6 +368,14 @@ func writeUploadInPlace(target string, r io.Reader) *uploadError {
 		return uploadWriteError(target, err)
 	}
 	return nil
+}
+
+func uploadNonRegularDestinationError(path string) *uploadError {
+	return newUploadError(
+		http.StatusBadRequest,
+		model.ErrorCodeInvalidFileMetadata,
+		fmt.Sprintf("error opening destination file %s. not a regular file", path),
+	)
 }
 
 func uploadWriteError(path string, err error) *uploadError {

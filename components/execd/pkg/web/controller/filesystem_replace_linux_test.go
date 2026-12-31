@@ -101,7 +101,8 @@ func TestWriteReplacementPreservesAccessACL(t *testing.T) {
 			before, err := os.Stat(target)
 			require.NoError(t, err)
 
-			require.NoError(t, writeReplacement(target, "new"))
+			_, err = replaceFileContent(target, "old", "new")
+			require.NoError(t, err)
 
 			got, err := os.ReadFile(target)
 			require.NoError(t, err)

@@ -25,13 +25,21 @@ export function tenantFilterToQuery(value: string): string | undefined {
 }
 
 type Props = {
-  value: string;
+  value?: string;
   onChange: (value: string) => void;
   width?: number;
   placeholder?: string;
+  /** When false, the list has no "All tenants" option and a tenant must be chosen. */
+  includeAll?: boolean;
 };
 
-export function AdminTenantSelect({ value, onChange, width = 240, placeholder }: Props) {
+export function AdminTenantSelect({
+  value,
+  onChange,
+  width = 240,
+  placeholder,
+  includeAll = true,
+}: Props) {
   const [tenantOptions, setTenantOptions] = useState<{ label: string; value: string }[]>([]);
 
   useEffect(() => {
@@ -52,8 +60,8 @@ export function AdminTenantSelect({ value, onChange, width = 240, placeholder }:
   }, []);
 
   const options = useMemo(
-    () => [{ label: 'All tenants', value: ALL_TENANTS }, ...tenantOptions],
-    [tenantOptions],
+    () => (includeAll ? [{ label: 'All tenants', value: ALL_TENANTS }, ...tenantOptions] : tenantOptions),
+    [includeAll, tenantOptions],
   );
 
   return (

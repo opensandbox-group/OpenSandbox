@@ -34,7 +34,7 @@ from opensandbox.models.sandboxes import SandboxImageAuth, SandboxImageSpec, San
 
 from opensandbox_mcp.server import create_server
 
-_EXPECTED_TOOL_COUNT = 21
+_EXPECTED_TOOL_COUNT = 23
 _EXPECTED_NEGOTIATED_VERSION = LATEST_HANDSHAKE_VERSION
 
 
@@ -43,6 +43,7 @@ class _FakeManager:
         self.config = config
         self.closed = False
         self.killed: list[str] = []
+        self.paused: list[str] = []
 
     @classmethod
     async def create(cls, connection_config=None):
@@ -50,6 +51,9 @@ class _FakeManager:
 
     async def kill_sandbox(self, sandbox_id: str) -> None:
         self.killed.append(sandbox_id)
+
+    async def pause_sandbox(self, sandbox_id: str) -> None:
+        self.paused.append(sandbox_id)
 
     async def close(self) -> None:
         self.closed = True
@@ -134,6 +138,8 @@ async def test_mcp2_initialize_and_list_tools() -> None:
     assert {
         "sandbox_create",
         "sandbox_kill",
+        "sandbox_pause",
+        "sandbox_resume",
         "command_run",
         "command_get_status",
         "command_get_logs",
@@ -156,6 +162,22 @@ async def test_mcp2_tool_call_round_trips_structured_output(
     assert isinstance(result, types.CallToolResult)
     assert result.is_error is False
     assert result.structured_content == {"status": "killed"}
+
+
+async def test_mcp2_sandbox_pause_round_trips_structured_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("opensandbox_mcp.server.SandboxManager", _FakeManager)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        result = await mcp_session.call_tool(
+            "sandbox_pause", {"sandbox_id": "sandbox-1"}
+        )
+
+    assert isinstance(result, types.CallToolResult)
+    assert result.is_error is False
+    assert result.structured_content == {"status": "paused"}
 
 
 @pytest.mark.parametrize(
@@ -457,6 +479,53 @@ async def test_mcp2_command_status_errors_keep_actionable_message(
 
     assert result.is_error is True
     assert "command not found: cmd-missing" in _text_content(result)
+
+
+async def test_file_write_rejects_unsupported_encoding_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, invalid_encoding: str
+) -> None:
+    connect = AsyncMock(side_effect=AssertionError("unexpected connection"))
+    monkeypatch.setattr(Sandbox, "connect", connect)
+    async with _client_session() as session:
+        await session.initialize()
+        result = await session.call_tool(
+            "file_write",
+            {
+                "sandbox_id": "sbx-1",
+                "path": "/tmp/example.txt",
+                "content": "hello",
+                "encoding": invalid_encoding,
+                "connect_if_missing": True,
+            },
+        )
+
+    assert result.is_error is True
+    assert f"Unsupported text encoding: {invalid_encoding!r}" in _text_content(result)
+    connect.assert_not_awaited()
+
+
+async def test_file_write_passes_valid_text_encoding_to_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = AsyncMock(id="sbx-1")
+    monkeypatch.setattr(Sandbox, "connect", AsyncMock(return_value=sandbox))
+    async with _client_session() as session:
+        await session.initialize()
+        result = await session.call_tool(
+            "file_write",
+            {
+                "sandbox_id": "sbx-1",
+                "path": "/tmp/example.txt",
+                "content": "café",
+                "encoding": "latin-1",
+                "connect_if_missing": True,
+            },
+        )
+
+    assert result.structured_content == {"status": "written"}
+    sandbox.files.write_file.assert_awaited_once_with(
+        "/tmp/example.txt", "café", encoding="latin-1", mode=755, owner=None, group=None
+    )
 
 
 async def test_mcp2_unknown_tool_is_an_error_result() -> None:

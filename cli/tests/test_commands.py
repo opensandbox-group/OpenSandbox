@@ -18,9 +18,12 @@ import asyncio
 import json
 import os
 import sys
+import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Literal
 from unittest.mock import MagicMock, patch
 
@@ -30,7 +33,12 @@ import websockets
 import yaml
 from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
-from opensandbox.exceptions import SandboxError, SandboxInternalException
+from opensandbox.config import ConnectionConfigSync
+from opensandbox.exceptions import (
+    SandboxError,
+    SandboxInternalException,
+    SandboxTimeoutException,
+)
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.execd import (
     CommandLogs,
@@ -54,6 +62,7 @@ from opensandbox.models.templates import (
     TemplateInfo,
     TemplateStatus,
 )
+from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
@@ -62,6 +71,8 @@ from opensandbox_cli.client import ClientContext
 from opensandbox_cli.commands.terminal import (
     _connect_and_stream,
     _delete_pty_session,
+    _LocalDisconnect,
+    _make_stdin_reader,
     _raw_mode,
     _TerminalHeartbeatTimeout,
     stream_pty,
@@ -116,7 +127,7 @@ def _invoke(
     manager: MagicMock | None = None,
     sandbox: MagicMock | None = None,
     output_format: str = "json",
-    input: str | None = None,
+    input: str | bytes | None = None,
 ) -> Result:
     """Invoke CLI with mocked ClientContext."""
     mock_ctx = _build_mock_client_context(
@@ -292,6 +303,78 @@ class TestSandboxCreate:
         assert "OverflowError" not in result.output
         create.assert_not_called()
 
+    @pytest.mark.parametrize("value", ["0s", "59s"])
+    def test_create_rejects_short_timeout(self, runner: CliRunner, value: str) -> None:
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(
+                runner, ["sandbox", "create", "--image", "alpine", "--timeout", value]
+            )
+
+        assert result.exit_code != 0
+        assert "--timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("value", [0, 59, True, "60"])
+    def test_create_rejects_invalid_file_timeout(
+        self, runner: CliRunner, tmp_path: Path, value: object
+    ) -> None:
+        path = tmp_path / "request.json"
+        path.write_text(json.dumps({"image": "alpine", "timeout": value}))
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = _invoke(runner, ["sandbox", "create", "-f", str(path)])
+
+        assert result.exit_code == 1
+        assert str(path) in result.output
+        assert "timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    def test_create_rejects_inherited_short_timeout(
+        self, runner: CliRunner, tmp_path: Path, from_file: bool
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[defaults]\ntimeout = "30s"\n')
+        args = ["--image", "alpine"]
+        if from_file:
+            path = tmp_path / "request.json"
+            path.write_text(json.dumps({"image": "alpine"}))
+            args = ["-f", str(path)]
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            result = runner.invoke(cli, ["--config", str(cfg), "sandbox", "create", *args])
+
+        assert result.exit_code == 1
+        assert "defaults.timeout" in result.output
+        assert "at least 60 seconds" in result.output
+        create.assert_not_called()
+
+    @pytest.mark.parametrize("from_file", [False, True])
+    @pytest.mark.parametrize(("flag", "seconds"), [("60s", 60), ("none", None)])
+    def test_create_overrides_short_default_timeout(
+        self, runner: CliRunner, tmp_path: Path, from_file: bool, flag: str, seconds: int | None
+    ) -> None:
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('[defaults]\ntimeout = "30s"\n')
+        args = ["--image", "alpine", "--timeout", flag]
+        if from_file:
+            path = tmp_path / "request.json"
+            path.write_text(json.dumps({"image": "alpine", "timeout": seconds}))
+            args = ["-f", str(path)]
+
+        with patch("opensandbox.sync.sandbox.SandboxSync.create") as create:
+            create.return_value.id = "sb-123"
+            result = runner.invoke(
+                cli, ["--config", str(cfg), "sandbox", "create", *args, "--ready-timeout", "5s"]
+            )
+
+        assert result.exit_code == 0, result.output
+        expected = timedelta(seconds=seconds) if seconds is not None else None
+        assert create.call_args.kwargs["timeout"] == expected
+        assert create.call_args.kwargs["ready_timeout"] == timedelta(seconds=5)
+
     def test_create_uses_config_defaults(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-123"
@@ -315,6 +398,25 @@ class TestSandboxCreate:
         result = _invoke(runner, ["sandbox", "create"])
         assert result.exit_code != 0
         assert "Sandbox image is required" in result.output
+
+    @pytest.mark.parametrize("option", ["--template", "--snapshot-id"])
+    @pytest.mark.parametrize("value", ["", " \t"])
+    def test_create_rejects_blank_source_id_with_default_image(
+        self, runner: CliRunner, tmp_path: Path, option: str, value: str
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text('[defaults]\nimage = "python:3.12"\n')
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = runner.invoke(
+                cli,
+                ["--config", str(config), "sandbox", "create", option, value, "--timeout", "30m"],
+                catch_exceptions=False,
+            )
+
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
+        assert result.exit_code != 0
+        assert f"{option} must not be blank" in result.output
 
     def test_create_supports_timeout_none(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -1035,7 +1137,14 @@ class TestSandboxCreate:
 
     @pytest.mark.parametrize(
         "flags",
-        [["--image", "python:3.11"], ["--env", "K=V"], ["--inherit-snapshot-resources"], ["--secure-access"]],
+        [
+            ["--image", "python:3.11"],
+            ["--template", ""],
+            ["--snapshot-id", ""],
+            ["--env", "K=V"],
+            ["--inherit-snapshot-resources"],
+            ["--secure-access"],
+        ],
     )
     def test_create_from_file_rejects_payload_flags(
         self, runner: CliRunner, tmp_path: Path, flags: list[str]
@@ -1043,10 +1152,13 @@ class TestSandboxCreate:
         request_path = tmp_path / "sandbox-request.json"
         request_path.write_text(json.dumps({"image": "python:3.12"}))
 
-        result = _invoke(
-            runner,
-            ["sandbox", "create", "-f", str(request_path), *flags],
-        )
+        with patch("opensandbox.sync.sandbox.SandboxSync") as sdk:
+            result = _invoke(
+                runner,
+                ["sandbox", "create", "-f", str(request_path), *flags],
+            )
+        sdk.create.assert_not_called()
+        sdk.create_from_template.assert_not_called()
         assert result.exit_code != 0
         assert f"--file cannot be combined with: {flags[0]}" in result.output
 
@@ -1670,18 +1782,68 @@ class TestSandboxHealth:
 
 
 class TestFileCat:
-    def test_cat_outputs_content(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("args", "offset", "limit", "encoding", "content"),
+        [
+            ([], None, None, "utf-8", "hello world\n"),
+            (["--limit", "1"], None, 1, "utf-8", "first"),
+            (["--offset", "9"], 9, None, "utf-8", ""),
+            (
+                ["--offset", str(2**63 - 1), "--limit", str(2**63 - 1)],
+                2**63 - 1, 2**63 - 1, "utf-8", "",
+            ),
+            (
+                ["--offset", "2", "--limit", "2", "--encoding", "latin-1"],
+                2, 2, "latin-1", "café\nlast",
+            ),
+        ],
+    )
+    def test_cat_outputs_content(
+        self,
+        runner: CliRunner,
+        args: list[str],
+        offset: int | None,
+        limit: int | None,
+        encoding: str,
+        content: str,
+    ) -> None:
         mock_sb = MagicMock()
-        mock_sb.files.read_file.return_value = "hello world"
+        mock_sb.files.read_file.return_value = content
         result = _invoke(
             runner,
-            ["file", "cat", "sb-1", "/etc/hostname"],
+            ["file", "cat", "sb-1", "/tmp/log", *args],
             sandbox=mock_sb,
             output_format="table",
         )
         assert result.exit_code == 0
-        assert "hello world" in result.output
-        mock_sb.files.read_file.assert_called_once_with("/etc/hostname", encoding="utf-8")
+        assert result.output == content
+        mock_sb.files.read_file.assert_called_once_with(
+            "/tmp/log", encoding=encoding, offset=offset, limit=limit
+        )
+
+    @pytest.mark.parametrize("option", ["--offset", "--limit"])
+    @pytest.mark.parametrize("value", ["0", "-1", "1.5", str(2**63)])
+    def test_invalid_line_range_fails_before_connecting(
+        self, runner: CliRunner, option: str, value: str
+    ) -> None:
+        with (
+            patch("opensandbox_cli.main.resolve_config", return_value={}),
+            patch("opensandbox_cli.main.ClientContext.connect_sandbox") as connect,
+        ):
+            result = runner.invoke(cli, ["file", "cat", "sb-1", "/tmp/log", option, value])
+        assert result.exit_code == 2
+        assert f"Invalid value for '{option}'" in result.output
+        connect.assert_not_called()
+
+    def test_cat_closes_on_read_error(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.files.read_file.side_effect = OSError("read failed")
+        result = _invoke(
+            runner, ["file", "cat", "sb-1", "/tmp/log", "--limit", "2"], sandbox=sandbox
+        )
+        assert result.exit_code == 1
+        assert "read failed" in result.output
+        sandbox.close.assert_called_once()
 
 
 @pytest.mark.parametrize("command", ["write", "mkdir", "chmod"])
@@ -1729,6 +1891,62 @@ class TestFileWrite:
         mock_sb.files.write_file.assert_called_once_with(
             "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
+
+    @pytest.mark.parametrize(
+        "data", ["café 中文 😀\n".encode(), b"a\r\nb\rc\n", b"\x89PNG\r\n\x1a\n\xff"]
+    )
+    def test_write_keeps_piped_bytes(self, data: bytes) -> None:
+        mock_sb = MagicMock()
+        # The Windows ANSI code page of a Chinese system.
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["file", "write", "sb-1", "/tmp/test.txt"],
+            sandbox=mock_sb,
+            input=data,
+        )
+        assert result.exit_code == 0
+        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="utf-8")
+
+    @pytest.mark.parametrize("source", ["gbk", "utf-8"])
+    def test_write_does_not_convert_piped_bytes_to_encoding(self, source: str) -> None:
+        mock_sb = MagicMock()
+        data = "中文\r\n".encode(source)
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "gbk"],
+            sandbox=mock_sb,
+            input=data,
+        )
+        assert result.exit_code == 0
+        assert "--encoding does not convert piped input" in result.stderr
+        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="gbk")
+
+    @pytest.mark.parametrize("encoding", ["UTF-8", "utf8"])
+    def test_write_does_not_warn_for_utf8_aliases(self, encoding: str) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            CliRunner(),
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", encoding],
+            sandbox=mock_sb,
+            input=b"data",
+        )
+        assert result.exit_code == 0
+        assert "--encoding" not in result.stderr
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", b"data", encoding=encoding
+        )
+
+    def test_write_rejects_unknown_encoding_for_piped_input(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            runner,
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "nope"],
+            sandbox=mock_sb,
+            input=b"data",
+        )
+        assert result.exit_code == 1
+        assert "unknown encoding: nope" in result.output
+        mock_sb.files.write_file.assert_not_called()
 
 
 class TestFileTransfer:
@@ -2236,6 +2454,34 @@ bindings: []
         data = json.loads(result.output)
         assert data["revision"] == 2
 
+    @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+    def test_create_decodes_stdin_as_utf8(self, bom: bytes) -> None:
+        mock_sb = MagicMock()
+        mock_sb.credential_vault.create.return_value.model_dump.return_value = {"revision": 1}
+        credentials = [{"name": "token", "source": {"value": "pässword"}}]
+        payload = json.dumps({"credentials": credentials, "bindings": []}, ensure_ascii=False)
+
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["credential-vault", "create", "sb-1", "--file", "-", "-o", "json"],
+            sandbox=mock_sb,
+            input=bom + payload.encode(),
+        )
+
+        assert result.exit_code == 0
+        mock_sb.credential_vault.create.assert_called_once_with(
+            credentials=credentials, bindings=[]
+        )
+
+    def test_create_rejects_stdin_that_is_not_utf8(self) -> None:
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["credential-vault", "create", "sb-1", "--file", "-", "-o", "json"],
+            input="名称: 值\n".encode("gbk"),
+        )
+        assert result.exit_code == 1
+        assert "Failed to read credential vault payload from -" in result.output
+
     def test_delete_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
         mock_sb.id = "sb-1"
@@ -2443,7 +2689,7 @@ class TestCommandRun:
         [
             ("complete_with_newline", 0, "ok\n", None),
             ("complete_without_newline", 0, "ok\n", None),
-            ("execution_error", 1, "partial\n", "CommandExecError: exit status 7"),
+            ("execution_error", 7, "partial\n", "CommandExecError: exit status 7"),
             ("stream_incomplete_exception", 1, "partial\n", "The output stream ended before the command finished"),
             ("missing_complete_event", 1, "partial\n", "The output stream ended before the command finished"),
         ],
@@ -2484,6 +2730,7 @@ class TestCommandRun:
                     timestamp=3,
                     exit_code=7,
                 )
+                execution.exit_code = 7
                 return execution
             if outcome == "stream_incomplete_exception":
                 raise SandboxInternalException(
@@ -2507,6 +2754,59 @@ class TestCommandRun:
             combined = result.stdout + result.stderr
             assert expected_panel in combined
         mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize("session", [False, True])
+    @pytest.mark.parametrize(
+        ("exit_code", "evalue", "expected"),
+        [
+            pytest.param(7, "7", 7, id="exited-7"),
+            pytest.param(127, "127", 127, id="not-found"),
+            pytest.param(137, "137", 137, id="signal-reported-by-shell"),
+            pytest.param(255, "255", 255, id="highest"),
+            pytest.param(None, "7", 7, id="execd-without-exit-code-field"),
+            pytest.param(None, "fork/exec: no such file", 1, id="never-started"),
+            pytest.param(-1, "-1", 1, id="killed-by-signal"),
+            pytest.param(256, "256", 1, id="too-large-for-a-shell"),
+            pytest.param(0, "0", 1, id="zero-despite-error"),
+        ],
+    )
+    def test_failed_foreground_run_exits_with_remote_code(
+        self,
+        runner: CliRunner,
+        session: bool,
+        exit_code: int | None,
+        evalue: str,
+        expected: int,
+    ) -> None:
+        """Replay execd's stream through the real SDK so its exit code handling is covered too."""
+        error = {"ename": "CommandExecError", "evalue": evalue, "traceback": [f"exit status {evalue}"]}
+        if exit_code is not None:
+            error["exit_code"] = exit_code
+        events = [
+            {"type": "init", "text": "exec-1", "timestamp": 1},
+            {"type": "stdout", "text": "partial\n", "timestamp": 2},
+            {"type": "error", "timestamp": 3, "error": error},
+        ]
+        stream = "".join(f"{json.dumps(event)}\n\n" for event in events)
+        paths: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+
+        sandbox = MagicMock()
+        sandbox.commands = CommandsAdapterSync(
+            ConnectionConfigSync(protocol="http", transport=httpx.MockTransport(respond)),
+            SandboxEndpoint(endpoint="execd.test:44772"),
+        )
+        args = ["session", "run", "sb-1", "sess-1"] if session else ["run", "sb-1"]
+        result = _invoke(runner, ["command", *args, "-o", "raw", "--", "false"], sandbox=sandbox)
+
+        assert result.exit_code == expected
+        assert result.stdout == "partial\n"
+        assert f"CommandExecError: {evalue}" in result.stderr
+        assert paths == ["/session/sess-1/run" if session else "/command"]
+        sandbox.close.assert_called_once()
 
 
 class TestCommandLogs:
@@ -2719,6 +3019,295 @@ class TestCommandLogs:
         )
 
 
+class TestCommandWait:
+    @pytest.mark.parametrize(
+        ("delay", "status", "request_timeout", "exit_code"),
+        [
+            ("", 200, 10, 0),
+            ("", 404, 10, 1),
+            ("endpoint", 200, 10, 124),
+            ("status", 200, 10, 124),
+            ("status", 404, 10, 124),
+            ("logs", 200, 10, 124),
+            ("status", 200, 1, 0),
+            ("status", 404, 1, 1),
+        ],
+    )
+    def test_http_deadline(
+        self,
+        runner: CliRunner,
+        delay: str,
+        status: int,
+        request_timeout: int,
+        exit_code: int,
+    ) -> None:
+        requests: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                code = 200
+                if "/endpoints/" in self.path:
+                    stage = "endpoint"
+                    body = json.dumps({"endpoint": domain}).encode()
+                elif self.path == "/command/status/cmd":
+                    stage = "status"
+                    code = status
+                    body = (
+                        b'{"running":false,"exit_code":0}'
+                        if code == 200
+                        else (
+                            b'{"code":"COMMAND_NOT_FOUND","message":"Command unknown."}'
+                        )
+                    )
+                else:
+                    stage = "logs"
+                    body = b""
+                requests.append(stage)
+                if stage == delay and requests.count(stage) == 1:
+                    time.sleep(2.5)
+                try:
+                    self.send_response(code)
+                    self.send_header("EXECD-COMMANDS-TAIL-CURSOR", "0")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client stopped waiting.
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            domain = f"127.0.0.1:{server.server_port}"
+            thread = Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                start = time.monotonic()
+                result = runner.invoke(
+                    cli,
+                    [
+                        "--domain",
+                        domain,
+                        "--protocol",
+                        "http",
+                        "--request-timeout",
+                        str(request_timeout),
+                        "command",
+                        "wait",
+                        "sb",
+                        "cmd",
+                        "--timeout",
+                        "1s" if request_timeout == 10 else "5s",
+                        "-o",
+                        "json",
+                    ],
+                )
+                elapsed = time.monotonic() - start
+            finally:
+                server.shutdown()
+                thread.join()
+
+        assert result.exit_code == exit_code, result.output
+        if request_timeout == 1:
+            # The first attempt times out, but the SDK still has time to retry.
+            assert requests.count("status") == 2
+        assert elapsed < 2
+        if exit_code == 124:
+            assert elapsed >= 0.9
+            assert requests.count(delay) == 1
+            final = json.loads(result.stdout)
+            assert final["timed_out"] is True
+            assert final["cursor"] == 0
+        elif exit_code == 1:
+            assert not result.stdout
+            assert result.stderr
+        else:
+            assert json.loads(result.stdout)["exit_code"] == 0
+
+    def test_resumes_and_drains_after_exit(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        commands = sandbox.commands
+        commands.get_command_status.side_effect = [
+            CommandStatus(running=True),
+            CommandStatus(running=True),
+            CommandStatus(running=False, exit_code=7, error="exit status 7"),
+        ]
+        read = commands.get_background_command_logs
+        read.side_effect = [
+            CommandLogs(content="中", cursor=9),
+            CommandLogs(content="", cursor=9),
+            CommandLogs(content="last", cursor=13),
+            CommandLogs(content=" \x1b[31mpage\x1b[0m", cursor=27),
+            CommandLogs(content="", cursor=27),
+        ]
+        with patch("opensandbox_cli.commands.command.sleep"):
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", "--cursor", "6"], sandbox=sandbox
+            )
+
+        assert result.exit_code == 7
+        assert result.stdout == "中last \x1b[31mpage\x1b[0m"
+        assert "exit status 7" in result.stderr
+        assert [call.kwargs["cursor"] for call in read.call_args_list] == [6, 9, 9, 13, 27]
+        commands.run.assert_not_called()
+        commands.interrupt.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("fmt", ["json", "yaml"])
+    def test_finished_command_streams_pages_and_result(self, runner: CliRunner, fmt: str) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
+        sandbox.commands.get_background_command_logs.side_effect = [
+            CommandLogs(content="a\nb", cursor=3),
+            CommandLogs(content="", cursor=3),
+        ]
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-o", fmt], sandbox=sandbox)
+
+        assert result.exit_code == 0
+        assert not result.stderr
+        records = (
+            [json.loads(line) for line in result.stdout.splitlines()]
+            if fmt == "json" else list(yaml.safe_load_all(result.stdout))
+        )
+        assert records == [
+            {"content": "a\nb", "cursor": 3},
+            {"cursor": 3, "exit_code": 0, "error": None, "timed_out": False},
+        ]
+        sandbox.commands.get_command_status.assert_called_once_with("exec-1")
+
+    def test_timeout_detaches_with_last_cursor(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=True)
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now, \
+             patch("opensandbox_cli.commands.command.sleep") as sleep:
+            def read_page(execution_id: str, cursor: int) -> CommandLogs:
+                now.return_value = 0.9
+                return CommandLogs(content="abc", cursor=3)
+
+            def advance(seconds: float) -> None:
+                now.return_value += seconds
+
+            sandbox.commands.get_background_command_logs.side_effect = read_page
+            sleep.side_effect = advance
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", "-t", "1s", "-o", "json"], sandbox=sandbox
+            )
+
+        assert result.exit_code == 124
+        sleep.assert_called_once_with(pytest.approx(0.1))
+        final = json.loads(result.stdout.splitlines()[-1])
+        assert final["cursor"] == 3
+        assert final["timed_out"] is True
+        assert final["exit_code"] is None
+        sandbox.commands.interrupt.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("late_error", [False, True])
+    def test_timeout_during_status_does_not_start_log_request(
+        self, runner: CliRunner, late_error: bool
+    ) -> None:
+        sandbox = MagicMock()
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now:
+            def slow_status(execution_id: str) -> CommandStatus:
+                now.return_value = 1
+                if late_error:
+                    raise SandboxInternalException("Late status error")
+                return CommandStatus(running=True)
+
+            sandbox.commands.get_command_status.side_effect = slow_status
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", "-t", "1s"], sandbox=sandbox
+            )
+        assert result.exit_code == 124
+        assert "--cursor 0" in result.stderr
+        sandbox.commands.get_background_command_logs.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("sdk_timeout", [False, True])
+    def test_timeout_during_final_log_read(
+        self, runner: CliRunner, sdk_timeout: bool
+    ) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now:
+            def slow_tail(execution_id: str, cursor: int) -> CommandLogs:
+                now.return_value = 1.2
+                if sdk_timeout:
+                    raise SandboxTimeoutException("Log request timed out")
+                return CommandLogs(content="", cursor=cursor)
+
+            sandbox.commands.get_background_command_logs.side_effect = slow_tail
+            result = _invoke(
+                runner,
+                ["command", "wait", "sb-1", "exec-1", "--cursor", "3", "-t", "1s", "-o", "json"],
+                sandbox=sandbox,
+            )
+        assert result.exit_code == 124
+        final = json.loads(result.stdout)
+        assert final["cursor"] == 3
+        assert final["timed_out"] is True
+        assert final["exit_code"] is None
+
+    @pytest.mark.parametrize("timeout_args", [[], ["-t", "1s"]])
+    def test_sdk_timeout_without_expired_deadline(
+        self, runner: CliRunner, timeout_args: list[str]
+    ) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.side_effect = SandboxTimeoutException(
+            "Status request timed out"
+        )
+        with patch("opensandbox_cli.commands.command.monotonic", return_value=0):
+            result = _invoke(
+                runner, ["command", "wait", "sb-1", "exec-1", *timeout_args], sandbox=sandbox
+            )
+        assert result.exit_code == 1
+        assert "Status request timed out" in result.stderr
+        sandbox.close.assert_called_once()
+
+    def test_rejects_zero_timeout(self, runner: CliRunner) -> None:
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-t", "0s"])
+        assert result.exit_code == 2
+        assert "--timeout" in result.stderr
+
+    def test_ctrl_c_only_stops_waiting(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.side_effect = KeyboardInterrupt
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1", "-o", "raw"], sandbox=sandbox)
+        assert result.exit_code == 130
+        sandbox.commands.interrupt.assert_not_called()
+        sandbox.close.assert_called_once()
+
+    @pytest.mark.parametrize("cursor", [None, 3, 4])
+    def test_rejects_unusable_log_cursor(self, runner: CliRunner, cursor: int | None) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False, exit_code=0)
+        sandbox.commands.get_background_command_logs.return_value = CommandLogs(content="x", cursor=cursor)
+        result = _invoke(
+            runner, ["command", "wait", "sb-1", "exec-1", "--cursor", "4"], sandbox=sandbox
+        )
+        assert result.exit_code == 1
+        assert not result.stdout
+        assert "cursor" in result.stderr
+        sandbox.close.assert_called_once()
+
+    def test_unknown_exit_code_is_not_success(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(running=False)
+        sandbox.commands.get_background_command_logs.return_value = CommandLogs(content="", cursor=0)
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1"], sandbox=sandbox)
+        assert result.exit_code == 1
+        assert "exit code" in result.stderr
+
+    def test_error_with_zero_exit_code_is_not_success(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(
+            running=False, exit_code=0, error="output copy failed"
+        )
+        sandbox.commands.get_background_command_logs.return_value = CommandLogs(content="", cursor=0)
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1"], sandbox=sandbox)
+        assert result.exit_code == 1
+        assert "output copy failed" in result.stderr
+
+
 class TestCommandInterrupt:
     def test_interrupt_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
@@ -2924,6 +3513,7 @@ class _FakePTYWebSocket:
     """Minimal stand-in for a websockets client connection."""
 
     def __init__(self, incoming: list[bytes | str]) -> None:
+        self.transport = MagicMock()
         self._incoming = list(incoming)
         self.sent: list[bytes | str] = []
 
@@ -3124,6 +3714,103 @@ class TestTerminal:
             ("ws://execd.example:44772/pty/sess-1/ws", {"User-Agent": "osb-test"})
         ]
         assert delete.call_args.args[2] == "sess-1"
+
+    @pytest.mark.parametrize("chunks", [[b"~."], [b"\r~."], [b"\n", b"~", b"."]])
+    def test_local_disconnect(self, runner: CliRunner, chunks: list[bytes]) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"], incoming=[], stdin_chunks=chunks, websocket=ws
+        )
+        assert result.exit_code == 0
+        if chunks == [b"\r~."]:
+            assert not any(isinstance(frame, bytes) for frame in ws.sent)
+        assert "Disconnected locally. PTY session kept: sess-1" in result.output
+        assert all(b"~" not in data for data in ws.sent if isinstance(data, bytes))
+        ws.transport.abort.assert_called_once()
+        delete.assert_not_called()
+
+    def test_input_overflow_reports_disconnect(self, runner: CliRunner) -> None:
+        ws = _HeartbeatPTYWebSocket(reply=None)
+        result, _, _, delete, _, _ = _invoke_terminal(
+            runner,
+            ["terminal", "sbx-1"],
+            incoming=[],
+            stdin_chunks=[b"x"] * 1025,
+            websocket=ws,
+        )
+        assert result.exit_code == 1
+        assert "Terminal input buffer full." in result.output
+        assert "The PTY session was kept on the sandbox: sess-1" in result.output
+        assert "DELETE http://execd.example:44772/pty/sess-1" in result.output
+        ws.transport.abort.assert_called_once()
+        delete.assert_not_called()
+
+    @pytest.mark.parametrize("split", [False, True])
+    def test_literal_input(self, runner: CliRunner, split: bool) -> None:
+        data = b"~~.\r~~\n~/\r~x\n\x00\xff~.\r~"
+        chunks = [bytes([b]) for b in data] if split else [data]
+        result, ws, _, _, _, _ = _invoke_terminal(
+            runner, ["terminal", "sbx-1"],
+            incoming=['{"type":"exit","exit_code":7}'], stdin_chunks=chunks,
+        )
+        assert result.exit_code == 7
+        sent = b"".join(frame[1:] for frame in ws.sent if isinstance(frame, bytes))
+        assert sent == b"~.\r~\n~/\r~x\n\x00\xff~.\r~"
+
+    @pytest.mark.parametrize("block_resize", [False, True])
+    def test_escape_restores_tty_during_blocked_send(self, block_resize: bool) -> None:
+        pty = pytest.importorskip("pty")
+        termios = pytest.importorskip("termios")
+
+        async def scenario() -> None:
+            master, slave = pty.openpty()
+            cancelled = asyncio.Event()
+
+            async def handle(ws: websockets.ServerConnection) -> None:
+                await ws.wait_closed()
+
+            async def send(ws: websockets.ClientConnection, data: bytes | str) -> None:
+                if isinstance(data, str) and not block_resize:
+                    os.write(master, b"x")
+                    return
+                os.write(master, b"\r~.")
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            try:
+                async with websockets.serve(handle, "127.0.0.1", 0) as server:
+                    port = server.sockets[0].getsockname()[1]
+                    previous = termios.tcgetattr(slave)
+                    with (
+                        patch.object(websockets.ClientConnection, "send", send),
+                        pytest.raises(_LocalDisconnect),
+                        _raw_mode(slave),
+                    ):
+                        assert termios.tcgetattr(slave) != previous
+                        await asyncio.wait_for(
+                            _connect_and_stream(
+                                f"ws://127.0.0.1:{port}",
+                                {},
+                                stdin_read=_make_stdin_reader(slave),
+                                stdout_write=lambda _: None,
+                                get_size=lambda: (80, 24),
+                            ),
+                            timeout=1,
+                        )
+                    assert cancelled.is_set()
+                    restored = termios.tcgetattr(slave)
+                    if sys.platform == "darwin":
+                        restored[3] &= ~termios.PENDIN
+                        previous[3] &= ~termios.PENDIN
+                    assert restored == previous
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        asyncio.run(scenario())
 
     def test_unresponsive_sandbox_times_out_but_keeps_session(
         self, runner: CliRunner, monkeypatch: pytest.MonkeyPatch

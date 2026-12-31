@@ -20,6 +20,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -54,7 +55,7 @@ func (c *FilesystemController) handleFileError(err error) {
 			model.ErrorCodeFileNotFound,
 			fmt.Sprintf("file not found. %v", err),
 		)
-	} else if errors.Is(err, errDestinationExists) || errors.Is(err, errNotRegularFile) {
+	} else if errors.Is(err, errDestinationExists) {
 		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, err.Error())
 	} else {
 		c.RespondError(
@@ -478,26 +479,13 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		info, err := os.Stat(file)
+		contentStr, err := replaceFileContent(file, item.Old, item.New)
 		if err != nil {
-			c.handleFileError(err)
-			return
-		}
-		if !info.Mode().IsRegular() {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
-				fmt.Sprintf("path is not a regular file: %s", file))
-			return
-		}
-
-		content, err := os.ReadFile(file)
-		if err != nil {
-			c.handleFileError(err)
-			return
-		}
-
-		contentStr := string(content)
-		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
-		if err := writeReplacement(file, newContent); err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("path is not a regular file: %s", file))
+				return
+			}
 			c.handleFileError(err)
 			return
 		}
@@ -516,24 +504,19 @@ func (c *FilesystemController) ReplaceContent() {
 	}
 }
 
-// writeReplacement follows the final symlink and checks write access to the
-// file itself. A rename alone would only require access to its directory.
-func writeReplacement(path, content string) (err error) {
+// replaceFileContent reads and edits through one checked descriptor. The
+// caller uses the original text to count matches only for verbose requests.
+func replaceFileContent(path, old, replacement string) (original string, err error) {
 	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := rejectStagingPath(target); err != nil {
-		return err
+		return "", err
 	}
-	// The target can change after the initial check. A FIFO with no reader
-	// would block the open before we could check the descriptor.
-	source, err := os.OpenFile(target, os.O_WRONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if errors.Is(err, syscall.ENXIO) {
-		return errNotRegularFile
-	}
+	source, info, err := openRegularFileNonBlocking(target, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return err
+		return "", err
 	}
 	committed := false
 	defer func() {
@@ -545,17 +528,16 @@ func writeReplacement(path, content string) (err error) {
 			}
 		}
 	}()
-	info, err := source.Stat()
+	data, err := io.ReadAll(source)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !info.Mode().IsRegular() {
-		return errNotRegularFile
-	}
+	original = string(data)
+	content := strings.ReplaceAll(original, old, replacement)
 
 	// Replacing one name would leave the other links with stale content.
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
-		return replaceInPlace(source, content, nil)
+		return original, replaceInPlace(source, content, nil)
 	}
 	tmp, err := createUploadTemp(filepath.Dir(target), 0o600)
 	if err != nil {
@@ -563,20 +545,20 @@ func writeReplacement(path, content string) (err error) {
 		// controls where creation fails with ENOENT.
 		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) ||
 			errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.ENOTSUP) {
-			return replaceInPlace(source, content, err)
+			return original, replaceInPlace(source, content, err)
 		}
-		return err
+		return "", err
 	}
 	err = commitStagedFile(tmp, target, info, strings.NewReader(content), source)
 	if replacementNeedsInPlace(err) {
-		return replaceInPlace(source, content, err)
+		return original, replaceInPlace(source, content, err)
 	}
 	committed = err == nil
-	return err
+	return original, err
 }
 
 // Sticky directories and bind mounts can forbid a rename even for
-// writable files. Never retry storage or write failures with O_TRUNC.
+// writable files. Never retry storage or write failures in place.
 func replacementNeedsInPlace(err error) bool {
 	var linkErr *os.LinkError
 	if errors.As(err, &linkErr) && linkErr.Op == "rename" {
@@ -588,10 +570,7 @@ func replacementNeedsInPlace(err error) bool {
 
 // Reuse the checked descriptor so the fallback cannot reopen a different file.
 func replaceInPlace(file *os.File, content string, stageErr error) error {
-	if err := file.Truncate(0); err != nil {
-		return errors.Join(stageErr, err)
-	}
-	if _, err := file.WriteString(content); err != nil {
+	if err := overwriteOpenFile(file, []byte(content)); err != nil {
 		return errors.Join(stageErr, err)
 	}
 	return nil

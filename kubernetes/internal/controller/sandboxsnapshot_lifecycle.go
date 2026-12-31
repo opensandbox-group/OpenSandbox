@@ -904,7 +904,7 @@ func (r *SandboxSnapshotReconciler) buildUnpauseJob(snapshot *sandboxv1alpha1.Sa
 type commitJobResult = snapshotcontract.Result
 
 func (r *SandboxSnapshotReconciler) updateSnapshotStatusFromSucceededCommitJob(ctx context.Context, snapshot *sandboxv1alpha1.SandboxSnapshot, job *batchv1.Job) error {
-	result, found, err := r.getCommitJobResult(ctx, snapshot.Namespace, job.Name)
+	result, found, err := r.getCommitJobResult(ctx, job)
 	if err != nil {
 		return err
 	}
@@ -990,33 +990,45 @@ func containersWithoutDigest(containers []sandboxv1alpha1.ContainerSnapshot) []s
 	return missing
 }
 
-func (r *SandboxSnapshotReconciler) getCommitJobResult(ctx context.Context, namespace, jobName string) (*commitJobResult, bool, error) {
-	result, found, err := findCommitJobResult(ctx, r.Client, namespace, jobName)
+func (r *SandboxSnapshotReconciler) getCommitJobResult(ctx context.Context, job *batchv1.Job) (*commitJobResult, bool, error) {
+	result, found, err := findCommitJobResult(ctx, r.Client, job)
 	if err != nil || found {
 		return result, found, err
 	}
-	// The informer cache can lag behind the commit Job status: a Job is
-	// reported Succeeded only after its Pod reached a terminal state, but the
-	// Pod update may not have reached the cache yet. Reading the Pod from the
-	// API server keeps a cache miss from being mistaken for a lost result,
-	// which would be an unrecoverable pause failure.
+	// The informer cache can lag behind the commit Job status, or still list a
+	// completed Pod from a previous Job with the same name. Reading from the API
+	// server keeps a cache miss from being mistaken for a lost result, which
+	// would be an unrecoverable pause failure.
 	if r.APIReader == nil {
 		return nil, false, nil
 	}
-	return findCommitJobResult(ctx, r.APIReader, namespace, jobName)
+	return findCommitJobResult(ctx, r.APIReader, job)
 }
 
-func findCommitJobResult(ctx context.Context, reader client.Reader, namespace, jobName string) (*commitJobResult, bool, error) {
+func findCommitJobResult(ctx context.Context, reader client.Reader, job *batchv1.Job) (*commitJobResult, bool, error) {
+	if job == nil {
+		return nil, false, nil
+	}
 	for _, labelKey := range []string{"job-name", "batch.kubernetes.io/job-name"} {
 		podList := &corev1.PodList{}
 		if err := reader.List(ctx, podList,
-			client.InNamespace(namespace),
-			client.MatchingLabels{labelKey: jobName},
+			client.InNamespace(job.Namespace),
+			client.MatchingLabels{labelKey: job.Name},
 		); err != nil {
 			return nil, false, err
 		}
 		for i := range podList.Items {
-			if result, found, err := snapshotResultFromPod(&podList.Items[i]); found || err != nil {
+			pod := &podList.Items[i]
+			// Completed commit Pods can outlive their Job: snapshot cleanup uses
+			// background propagation and the garbage collector may still hold the
+			// previous Job's Pod when a same-name Job runs again. Only the current
+			// Job's own Pod may contribute its termination-message result; Job
+			// controller-created Pods carry this controller owner reference, while
+			// label-only Pods do not.
+			if !metav1.IsControlledBy(pod, job) {
+				continue
+			}
+			if result, found, err := snapshotResultFromPod(pod); found || err != nil {
 				return result, found, err
 			}
 		}

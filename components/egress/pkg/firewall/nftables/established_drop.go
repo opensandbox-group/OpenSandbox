@@ -40,6 +40,8 @@ type EstablishedPortDrop struct {
 	Prefix netip.Prefix
 	Ports  []int
 	Ranges []policy.PortRange
+	// UDP also covers UDP flows (keeps for DNS resolver endpoints).
+	UDP bool
 }
 
 // EstablishedDrops lists destinations whose established/related flows a
@@ -556,6 +558,7 @@ func portDropFromScoped(r policy.PortScopedRule) (EstablishedPortDrop, bool) {
 	pd := EstablishedPortDrop{
 		Ports:  append([]int(nil), r.Ports...),
 		Ranges: append([]policy.PortRange(nil), r.Ranges...),
+		UDP:    r.UDP,
 	}
 	if len(pd.Ports) == 0 && len(pd.Ranges) == 0 {
 		return EstablishedPortDrop{}, false
@@ -575,7 +578,7 @@ func portDropFromScoped(r policy.PortScopedRule) (EstablishedPortDrop, bool) {
 }
 
 func samePortDrop(a, b EstablishedPortDrop) bool {
-	if a.Addr != b.Addr || a.Prefix != b.Prefix || len(a.Ports) != len(b.Ports) || len(a.Ranges) != len(b.Ranges) {
+	if a.Addr != b.Addr || a.Prefix != b.Prefix || a.UDP != b.UDP || len(a.Ports) != len(b.Ports) || len(a.Ranges) != len(b.Ranges) {
 		return false
 	}
 	for i := range a.Ports {

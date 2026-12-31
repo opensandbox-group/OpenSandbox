@@ -16,17 +16,25 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from fastapi import HTTPException, status
+
 from opensandbox_server.api.schema import Endpoint
+from opensandbox_server.config import SecureAccessConfig
 from opensandbox_server.services.constants import (
     DEFAULT_EXECD_PORT,
     EXECD_ACCESS_TOKEN_ENV,
     SANDBOX_EGRESS_AUTH_TOKEN_METADATA_KEY,
+    SANDBOX_SECURE_ACCESS_ANNOTATION_KEY,
     SANDBOX_SECURE_ACCESS_TOKEN_METADATA_KEY,
+    SandboxErrorCodes,
 )
 from opensandbox_server.services.endpoint_auth import (
+    K8S_STATIC_TOKEN_TAG,
     build_egress_auth_headers,
     build_secure_access_headers,
+    derive_static_secure_access_token,
     merge_endpoint_headers,
+    parse_secure_access_annotation,
 )
 from opensandbox_server.services.execd_auth import (
     HASH_PREFIX,
@@ -56,6 +64,19 @@ def _get_annotation(workload: Any, key: str) -> Optional[str]:
     return None
 
 
+def _get_metadata_field(workload: Any, key: str) -> Optional[str]:
+    if isinstance(workload, dict):
+        metadata = workload.get("metadata") or {}
+        val = metadata.get(key) if isinstance(metadata, dict) else None
+    else:
+        metadata = getattr(workload, "metadata", None)
+        val = getattr(metadata, key, None)
+    if isinstance(val, str):
+        trimmed = val.strip()
+        return trimmed if trimmed else None
+    return None
+
+
 def _attach_egress_auth_headers(endpoint: Endpoint, workload: Any, port: int) -> None:
     if port != 18080:
         return
@@ -68,13 +89,68 @@ def _attach_egress_auth_headers(endpoint: Endpoint, workload: Any, port: int) ->
     )
 
 
-def _attach_secure_access_headers(endpoint: Endpoint, workload: Any) -> None:
-    token = _get_secure_access_token(workload)
-    if not token:
+def _attach_secure_access_headers(
+    endpoint: Endpoint,
+    workload: Any,
+    secure_access_config: Optional[SecureAccessConfig] = None,
+) -> None:
+    raw_annotation = _get_annotation(workload, SANDBOX_SECURE_ACCESS_ANNOTATION_KEY)
+    if raw_annotation is not None:
+        if not isinstance(raw_annotation, str):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "code": SandboxErrorCodes.K8S_API_ERROR,
+                    "message": "Cannot resolve secure access credentials for this sandbox.",
+                },
+            )
+        if raw_annotation.strip():
+            namespace = _get_metadata_field(workload, "namespace")
+            resource_name = _get_metadata_field(workload, "name")
+            sandbox_uid = _get_metadata_field(workload, "uid")
+            if (
+                secure_access_config is None
+                or not namespace
+                or not resource_name
+                or not sandbox_uid
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "code": SandboxErrorCodes.K8S_API_ERROR,
+                        "message": "Cannot resolve secure access credentials for this sandbox.",
+                    },
+                )
+            try:
+                key_id = parse_secure_access_annotation(raw_annotation)
+                token = derive_static_secure_access_token(
+                    secure_access_config,
+                    key_id,
+                    namespace,
+                    resource_name,
+                    sandbox_uid,
+                    tag=K8S_STATIC_TOKEN_TAG,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail={
+                        "code": SandboxErrorCodes.K8S_API_ERROR,
+                        "message": "Cannot resolve secure access credentials for this sandbox.",
+                    },
+                ) from exc
+            endpoint.headers = merge_endpoint_headers(
+                endpoint.headers,
+                build_secure_access_headers(token),
+            )
+            return
+
+    legacy_token = _get_secure_access_token(workload)
+    if not isinstance(legacy_token, str) or not legacy_token.strip():
         return
     endpoint.headers = merge_endpoint_headers(
         endpoint.headers,
-        build_secure_access_headers(token),
+        build_secure_access_headers(legacy_token.strip()),
     )
 
 

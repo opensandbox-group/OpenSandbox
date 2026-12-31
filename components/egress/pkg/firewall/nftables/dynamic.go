@@ -168,6 +168,16 @@ func (m *Manager) AddResolvedDomain(ctx context.Context, domain string, ips []Re
 	if err := m.addResolvedDeadlinesLocked(ctx, deadlines, now); err != nil {
 		return err
 	}
+	// Never let a domain's dnsUntil outrun the installed kernel lease when
+	// addResolvedDeadlinesLocked skips a sub-leaseExtendMinDelta extension.
+	for addr := range deadlines {
+		if installed := m.tracker.dynamicIPs[addr]; !installed.IsZero() {
+			if lease := entry.addresses[addr]; lease.dnsUntil.After(installed) {
+				lease.dnsUntil = installed
+				entry.addresses[addr] = lease
+			}
+		}
+	}
 	if victim != "" {
 		m.recordRetiredDomainLocked(victim, m.domains[victim])
 		delete(m.domains, victim)
@@ -450,6 +460,9 @@ func (m *Manager) applyDomainRefresh(ctx context.Context, domain string, entry *
 	}
 	for addr, lease := range entry.addresses {
 		if expiry, stillObserved := confirmed[addr]; stillObserved {
+			if installed := m.tracker.dynamicIPs[addr]; !installed.IsZero() && expiry.After(installed) {
+				expiry = installed
+			}
 			if expiry.After(lease.dnsUntil) {
 				lease.dnsUntil = expiry
 			}

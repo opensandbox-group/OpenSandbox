@@ -143,6 +143,17 @@ def resolve_config(
             f"Invalid protocol '{raw_protocol}'. Protocol must be 'http' or 'https'."
         )
 
+    # Parse an environment value only when no CLI flag outranks it, so a
+    # malformed lower-priority value cannot block an explicit override.
+    env_timeout = (
+        _env_int("OPEN_SANDBOX_REQUEST_TIMEOUT") if cli_timeout is None else None
+    )
+    env_use_server_proxy = (
+        _env_bool("OPEN_SANDBOX_USE_SERVER_PROXY")
+        if cli_use_server_proxy is None
+        else None
+    )
+
     return {
         "api_key": cli_api_key
         or os.getenv("OPEN_SANDBOX_API_KEY")
@@ -153,12 +164,12 @@ def resolve_config(
         "protocol": protocol,
         "request_timeout": _request_timeout_seconds(
             cli_timeout,
-            _env_int("OPEN_SANDBOX_REQUEST_TIMEOUT"),
+            env_timeout,
             _int_or_none(conn.get("request_timeout")),
         ),
         "use_server_proxy": _coalesce(
             cli_use_server_proxy,
-            _env_bool("OPEN_SANDBOX_USE_SERVER_PROXY"),
+            env_use_server_proxy,
             _bool_or_none(conn.get("use_server_proxy")),
             False,
         ),

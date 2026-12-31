@@ -306,6 +306,7 @@ class TestSkillsCommands:
         assert "Minimal Closed Loops:" in result.output
         assert "Full Skill:" in result.output
         assert "osb file cat" in result.output
+        assert "--offset 101 --limit 20 -o raw" in result.output
 
     def test_show_prints_network_and_vault_skills(
         self,
@@ -471,6 +472,57 @@ class TestSkillsCommands:
         dest = tmp_path / ".github" / "copilot-instructions.md"
         content = dest.read_text(encoding="utf-8")
         assert content.count("<!-- BEGIN opensandbox-sandbox-troubleshooting -->") == 1
+
+    def test_reinstall_all_builtins_on_append_target_reports_already_present(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        args = [
+            "skills", "install", "--all-builtins",
+            "--target", "copilot", "--scope", "project", "-o", "json",
+        ]
+        first = runner.invoke(cli, args)
+        assert first.exit_code == 0
+        dest = tmp_path / ".github" / "copilot-instructions.md"
+        installed = dest.read_text(encoding="utf-8")
+        mtime = dest.stat().st_mtime_ns
+
+        second = runner.invoke(cli, args)
+
+        assert second.exit_code == 0
+        operations = json.loads(second.output)["operations"]
+        assert len(operations) > 1
+        assert {op["status"] for op in operations} == {"already_present"}
+        assert dest.read_text(encoding="utf-8") == installed
+        assert dest.stat().st_mtime_ns == mtime
+
+    def test_reinstall_append_target_replaces_stale_block_before_a_current_copy(
+        self,
+        runner: CliRunner,
+        isolated_skill_targets: None,
+        tmp_path: Path,
+    ) -> None:
+        args = [
+            "skills", "install", "sandbox-troubleshooting",
+            "--target", "copilot", "--scope", "project", "-o", "json",
+        ]
+        assert runner.invoke(cli, args).exit_code == 0
+        dest = tmp_path / ".github" / "copilot-instructions.md"
+        current = dest.read_text(encoding="utf-8")
+        stale = (
+            "<!-- BEGIN opensandbox-sandbox-troubleshooting -->\n"
+            "stale guidance\n"
+            "<!-- END opensandbox-sandbox-troubleshooting -->\n"
+        )
+        dest.write_text(f"{stale}\n{current}", encoding="utf-8")
+
+        result = runner.invoke(cli, args)
+
+        assert result.exit_code == 0
+        assert json.loads(result.output)["operations"][0]["status"] == "updated"
+        assert "stale guidance" not in dest.read_text(encoding="utf-8")
 
     def test_append_target_ignores_reversed_markers_without_duplicating_text(
         self,
@@ -693,6 +745,7 @@ class TestSkillContentQuality:
         assert '"defaultAction": "deny"' in content
         assert '"mountPath": "/workspace/data"' in content
         assert "Prefer `health` over assuming readiness from `create` output alone" in content
+        assert "`--timeout` or `defaults.timeout` to at least 60 seconds" in content
         assert "`--timeout` (required), `--env`, `--metadata`" in content
         assert "runtime environment overrides for new commands and sessions" in content
         assert "does not restart the template entrypoint" in content
@@ -713,14 +766,20 @@ class TestSkillCliAlignment:
         run_cmd = _command(["command", "run"])
         session_run_cmd = _command(["command", "session", "run"])
         logs_cmd = _command(["command", "logs"])
+        wait_cmd = _command(["command", "wait"])
         session_delete_cmd = _command(["command", "session", "delete"])
 
         assert {"-d", "--background", "-w", "--workdir", "-t", "--timeout", "-o", "--output"} <= _option_names(run_cmd)
         assert {"-w", "--workdir", "-t", "--timeout", "-o", "--output"} <= _option_names(session_run_cmd)
         assert {"--cursor", "-o", "--output"} <= _option_names(logs_cmd)
+        assert {"--cursor", "-t", "--timeout", "-o", "--output"} <= _option_names(wait_cmd)
+        content = _read_builtin_skill("opensandbox-command-execution.md")
+        assert "osb command wait <sandbox-id> <execution-id>" in content
         assert {"-o", "--output"} <= _option_names(session_delete_cmd)
 
     def test_sandbox_lifecycle_skill_matches_sandbox_cli(self) -> None:
+        content = _read_builtin_skill("opensandbox-sandbox-lifecycle.md")
+        assert "`osb sandbox create -o json`" in content
         create_cmd = _command(["sandbox", "create"])
         resume_cmd = _command(["sandbox", "resume"])
         endpoint_cmd = _command(["sandbox", "endpoint"])
