@@ -155,7 +155,7 @@ MATCH:
 
 					// match a range
 					if last < utf8.MaxRune && patRune == '-' && patIdx < patLen && pattern[patIdx] != ']' {
-						if pattern[patIdx] == '\\' {
+						if separator != '\\' && pattern[patIdx] == '\\' {
 							// next character is escaped
 							patIdx++
 						}
@@ -173,7 +173,7 @@ MATCH:
 					}
 
 					// not a range - check if the next rune is escaped
-					if patRune == '\\' {
+					if separator != '\\' && patRune == '\\' {
 						patRune, patRuneLen = utf8.DecodeRuneInString(pattern[patIdx:])
 						patIdx += patRuneLen
 					}
@@ -188,21 +188,18 @@ MATCH:
 					last = patRune
 				}
 
-				if matched == negate {
-					// failed to match - if we reached the end of the pattern, that means
-					if patIdx >= patLen {
-						return false, globutil.ErrBadPattern
-					}
-					break
-				}
-
-				closingIdx := findUnescapedByteIndex(pattern[patIdx:], ']', true)
+				// Leave the class even on a mismatch, so the rest of the pattern is
+				// not validated from the middle of it.
+				closingIdx := findUnescapedByteIndex(pattern[patIdx:], ']', separator != '\\')
 				if closingIdx == -1 {
 					// no closing `]`
 					return false, globutil.ErrBadPattern
 				}
-
 				patIdx += closingIdx + 1
+				if matched == negate {
+					break
+				}
+
 				nameIdx += nameRuneLen
 				continue
 			case '!':
