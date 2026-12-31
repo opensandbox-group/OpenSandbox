@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 from typing import Any
 from urllib.parse import quote
 
@@ -41,10 +42,13 @@ def file_object_key(
     context_id: str,
     relative_path: str,
     sha256_hex: str,
+    *,
+    version: str | None = None,
 ) -> str:
     shard = sha256_hex[:8]
+    ver = (version or uuid.uuid4().hex).strip()
     safe_path = quote(relative_path, safe="/")
-    return f"{prefix}/v1/tenant/{tenant_id}/context/{context_id}/files/{shard}/{safe_path}"
+    return f"{prefix}/v1/tenant/{tenant_id}/context/{context_id}/files/{shard}-{ver}/{safe_path}"
 
 
 def tar_object_key(prefix: str, tenant_id: str, context_id: str) -> str:

@@ -251,11 +251,20 @@ def put_file(
         "sha256": digest,
         "ossKey": key,
     }
+    replaced_key: str | None = None
 
     def _merge_file(latest_manifest: dict[str, Any]) -> dict[str, Any]:
+        nonlocal replaced_key
         latest_files: dict[str, Any] = dict(latest_manifest.get("files") or {})
+        prev_meta = latest_files.get(relative_path)
+        prev_key = str(prev_meta.get("ossKey") or "") if isinstance(prev_meta, dict) else ""
         latest_files[relative_path] = entry
         _check_limits(settings, latest_files, len(data))
+        still_referenced = any(
+            isinstance(meta, dict) and str(meta.get("ossKey") or "") == prev_key
+            for meta in latest_files.values()
+        )
+        replaced_key = prev_key if (prev_key and prev_key != key and not still_referenced) else None
         latest_manifest["files"] = latest_files
         return latest_manifest
 
@@ -267,18 +276,25 @@ def put_file(
             updated_by=actor,
             clear_tar=True,
         )
-    except Exception:
+    except BuildContextError:
+        # Validation failed before commit; this newly uploaded immutable key is definitely unreferenced.
         try:
             oss.delete_object(key)
         except Exception:
             pass
         raise
     if updated is None:
+        # Context no longer exists; this newly uploaded immutable key is definitely unreferenced.
         try:
             oss.delete_object(key)
         except Exception:
             pass
         raise BuildContextError("NOT_FOUND", "Build context not found", 404)
+    if replaced_key:
+        try:
+            oss.delete_object(replaced_key)
+        except Exception:
+            pass
     return {"path": relative_path, "sha256": digest, "size": len(data)}
 
 
@@ -330,13 +346,18 @@ def delete_file(
     if existing is None:
         raise BuildContextError("NOT_FOUND", "Build context not found", 404)
 
-    removed_meta: dict[str, Any] = {}
+    removed_key: str | None = None
 
     def _remove_file(latest_manifest: dict[str, Any]) -> dict[str, Any]:
+        nonlocal removed_key
         latest_files: dict[str, Any] = dict(latest_manifest.get("files") or {})
         meta = latest_files.pop(relative_path, None)
-        if isinstance(meta, dict):
-            removed_meta.update(meta)
+        candidate = str(meta.get("ossKey") or "") if isinstance(meta, dict) else ""
+        still_referenced = any(
+            isinstance(item, dict) and str(item.get("ossKey") or "") == candidate
+            for item in latest_files.values()
+        )
+        removed_key = candidate if (candidate and not still_referenced) else None
         latest_manifest["files"] = latest_files
         return latest_manifest
 
@@ -349,9 +370,9 @@ def delete_file(
     )
     if updated is None:
         raise BuildContextError("NOT_FOUND", "Build context not found", 404)
-    if removed_meta.get("ossKey"):
+    if removed_key:
         oss = BuildContextOss(settings)
-        oss.delete_object(str(removed_meta["ossKey"]))
+        oss.delete_object(removed_key)
 
 
 def pack_context_tar(files: dict[str, bytes]) -> bytes:

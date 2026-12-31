@@ -166,3 +166,162 @@ def test_concurrent_put_file_merges_both_paths_without_dropping(monkeypatch):
     files = stored_row["manifest"]["files"]
     assert "a.txt" in files
     assert "b.txt" in files
+
+
+def test_resaving_same_bytes_on_db_failure_preserves_saved_object(monkeypatch):
+    from app.build_context import service as build_service
+    from app.build_context import store as build_store
+
+    objects: dict[str, bytes] = {}
+    stored_row = {
+        "id": "ctx-1",
+        "tenantId": "acme",
+        "displayName": "demo",
+        "dockerfilePath": "Dockerfile",
+        "manifest": {"dockerfile": "Dockerfile", "files": {}},
+    }
+
+    class FakeOss:
+        prefix = "console/image-build"
+
+        def __init__(self, _settings):
+            pass
+
+        def put_bytes(self, key, data, **_kwargs):
+            objects[key] = data
+
+        def get_bytes(self, key):
+            return objects[key]
+
+        def delete_object(self, key):
+            objects.pop(key, None)
+
+    monkeypatch.setattr(build_service, "is_enabled", lambda _s: True)
+    monkeypatch.setattr(build_service, "BuildContextOss", FakeOss)
+    monkeypatch.setattr(
+        build_store,
+        "get_context",
+        lambda _t, _c: {
+            **stored_row,
+            "manifest": {"dockerfile": "Dockerfile", "files": dict(stored_row["manifest"]["files"])},
+        },
+    )
+
+    fail_db = {"flag": False}
+
+    def fake_mutate(_t, _c, mutator, **_kwargs):
+        if fail_db["flag"]:
+            raise RuntimeError("db unavailable before lock")
+        stored_row["manifest"] = mutator(dict(stored_row["manifest"]))
+        return dict(stored_row)
+
+    monkeypatch.setattr(build_store, "mutate_context_manifest", fake_mutate)
+    settings = _settings()
+
+    build_service.put_file(
+        settings, "acme", "ctx-1", "a.txt", {"encoding": "utf-8", "content": "same-bytes"}, "alice"
+    )
+    original_key = stored_row["manifest"]["files"]["a.txt"]["ossKey"]
+
+    fail_db["flag"] = True
+    with pytest.raises(RuntimeError, match="db unavailable"):
+        build_service.put_file(
+            settings, "acme", "ctx-1", "a.txt", {"encoding": "utf-8", "content": "same-bytes"}, "alice"
+        )
+
+    assert stored_row["manifest"]["files"]["a.txt"]["ossKey"] == original_key
+    assert build_service.get_file_content(settings, "acme", "ctx-1", "a.txt")["content"] == "same-bytes"
+
+
+def test_delete_cleanup_does_not_remove_concurrently_reuploaded_same_bytes(monkeypatch):
+    import threading
+    from app.build_context import service as build_service
+    from app.build_context import store as build_store
+
+    state_lock = threading.Lock()
+    objects: dict[str, bytes] = {}
+    stored_row = {
+        "id": "ctx-1",
+        "tenantId": "acme",
+        "displayName": "demo",
+        "dockerfilePath": "Dockerfile",
+        "manifest": {"dockerfile": "Dockerfile", "files": {}},
+    }
+    delete_committed = threading.Event()
+    reupload_done = threading.Event()
+
+    class FakeOss:
+        prefix = "console/image-build"
+
+        def __init__(self, _settings):
+            pass
+
+        def put_bytes(self, key, data, **_kwargs):
+            objects[key] = data
+
+        def get_bytes(self, key):
+            return objects[key]
+
+        def delete_object(self, key):
+            if delete_committed.is_set() and not reupload_done.is_set():
+                reupload_done.wait(timeout=2)
+            objects.pop(key, None)
+
+    monkeypatch.setattr(build_service, "is_enabled", lambda _s: True)
+    monkeypatch.setattr(build_service, "BuildContextOss", FakeOss)
+    monkeypatch.setattr(
+        build_store,
+        "get_context",
+        lambda _t, _c: {
+            **stored_row,
+            "manifest": {"dockerfile": "Dockerfile", "files": dict(stored_row["manifest"]["files"])},
+        },
+    )
+
+    def fake_mutate(_t, _c, mutator, **_kwargs):
+        with state_lock:
+            before = set(stored_row["manifest"]["files"].keys())
+            stored_row["manifest"] = mutator(dict(stored_row["manifest"]))
+            after = set(stored_row["manifest"]["files"].keys())
+            if "a.txt" in before and "a.txt" not in after:
+                delete_committed.set()
+            return dict(stored_row)
+
+    monkeypatch.setattr(build_store, "mutate_context_manifest", fake_mutate)
+    settings = _settings()
+
+    build_service.put_file(
+        settings, "acme", "ctx-1", "a.txt", {"encoding": "utf-8", "content": "same-bytes"}, "alice"
+    )
+    first_key = stored_row["manifest"]["files"]["a.txt"]["ossKey"]
+    errors: list[Exception] = []
+
+    def do_delete():
+        try:
+            build_service.delete_file(settings, "acme", "ctx-1", "a.txt", "alice")
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_reupload():
+        try:
+            delete_committed.wait(timeout=2)
+            build_service.put_file(
+                settings, "acme", "ctx-1", "a.txt", {"encoding": "utf-8", "content": "same-bytes"}, "alice"
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            reupload_done.set()
+
+    t_del = threading.Thread(target=do_delete)
+    t_put = threading.Thread(target=do_reupload)
+    t_del.start()
+    t_put.start()
+    t_del.join(timeout=5)
+    t_put.join(timeout=5)
+
+    assert not errors
+    second_key = stored_row["manifest"]["files"]["a.txt"]["ossKey"]
+    assert second_key != first_key
+    assert first_key not in objects
+    assert build_service.get_file_content(settings, "acme", "ctx-1", "a.txt")["content"] == "same-bytes"
