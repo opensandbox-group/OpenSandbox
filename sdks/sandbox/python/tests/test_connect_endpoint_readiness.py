@@ -23,6 +23,7 @@ import pytest
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import (
+    InvalidArgumentException,
     SandboxApiException,
     SandboxError,
     SandboxReadyTimeoutException,
@@ -585,3 +586,29 @@ async def test_health_timeout_does_not_report_previous_endpoint_error(sync):
     assert raised.value.__cause__ is None
     assert "previous endpoint failure" not in str(raised.value)
     assert "health check timed out" in str(raised.value)
+
+
+@pytest.mark.parametrize("budget", [timedelta(0), timedelta(microseconds=-1)])
+@pytest.mark.parametrize("lifetime", [None, timedelta(seconds=60)])
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.asyncio
+async def test_resume_rejects_unusable_budget_before_dispatch(budget, lifetime, skip):
+    calls = []
+    transport = httpx.MockTransport(responder(calls))
+    with pytest.raises(InvalidArgumentException, match="Resume timeout"):
+        await Sandbox.resume(
+            "fsb-test",
+            connection_config=ConnectionConfig(domain="localhost:8080", transport=transport),
+            resume_timeout=budget,
+            timeout=lifetime,
+            skip_health_check=skip,
+        )
+    with pytest.raises(InvalidArgumentException, match="Resume timeout"):
+        SandboxSync.resume(
+            "fsb-test",
+            connection_config=ConnectionConfigSync(domain="localhost:8080", transport=transport),
+            resume_timeout=budget,
+            timeout=lifetime,
+            skip_health_check=skip,
+        )
+    assert calls == []

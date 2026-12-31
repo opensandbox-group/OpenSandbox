@@ -19,6 +19,7 @@ import {
   ConnectionConfig,
   DEFAULT_EGRESS_PORT,
   DEFAULT_EXECD_PORT,
+  InvalidArgumentException,
   Sandbox,
 } from "../dist/index.js";
 
@@ -142,3 +143,27 @@ test("Sandbox.resume refreshes endpoints through connect after resuming lifecycl
   await sandbox.resume({ skipHealthCheck: true, timeoutSeconds: 120 });
   assert.deepEqual(calls[0].args, ["sbx-2", undefined, 120]);
 });
+
+for (const readyTimeoutSeconds of [0, -1, NaN, Infinity]) {
+  test(`resume rejects a readiness budget of ${readyTimeoutSeconds} before changing state`, async () => {
+    const { adapterFactory, calls } = createAdapterFactory();
+    const options = {
+      sandboxId: "fsb-test",
+      connectionConfig: new ConnectionConfig({ domain: "http://127.0.0.1:8080" }),
+      adapterFactory,
+      skipHealthCheck: true,
+    };
+    const sandbox = await Sandbox.connect(options);
+    try {
+      calls.length = 0;
+      await assert.rejects(
+        Sandbox.resume({ ...options, readyTimeoutSeconds, timeoutSeconds: 60 }),
+        InvalidArgumentException,
+      );
+      await assert.rejects(sandbox.resume({ readyTimeoutSeconds }), InvalidArgumentException);
+      assert.deepEqual(calls, []);
+    } finally {
+      await sandbox.close();
+    }
+  });
+}

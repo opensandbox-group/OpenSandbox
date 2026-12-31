@@ -23,6 +23,14 @@ export function isReadinessAuthError(error: unknown): boolean {
   return error instanceof SandboxApiException && (error.statusCode === 401 || error.statusCode === 403);
 }
 
+export function validateResumeTimeout(seconds?: number): void {
+  if (seconds !== undefined && (!Number.isFinite(seconds) || seconds <= 0)) {
+    throw new InvalidArgumentException({
+      message: `Resume readiness timeout must be positive and finite, got: ${seconds}`,
+    });
+  }
+}
+
 export function validatePollingInterval(interval: number): void {
   // setTimeout() runs a negative delay immediately, which would hammer the
   // endpoint until the deadline. The Python SDK rejects the same values.
