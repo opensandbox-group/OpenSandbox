@@ -860,7 +860,7 @@ func initExitCode(mp *managedProcess) int {
 // tree, stop the other children, then exit once the entrypoint is reaped
 // (SIGKILL after a bounded grace).
 func terminateInit(entry *managedProcess, exit func(int)) {
-	if err := killGroup(entry.pid(), syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+	if err := signalEntryGroup(entry, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
 		log.Warn("init: SIGTERM entrypoint group: %v", err)
 	}
 	stopChildrenExcept(entry)
@@ -868,7 +868,7 @@ func terminateInit(entry *managedProcess, exit func(int)) {
 	select {
 	case <-entry.done:
 	case <-deadline:
-		if err := killGroup(entry.pid(), syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		if err := signalEntryGroup(entry, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 			log.Warn("init: SIGKILL entrypoint group: %v", err)
 		}
 		select {

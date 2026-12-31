@@ -451,3 +451,80 @@ func TestRunManagedCommandWithReaper(t *testing.T) {
 		t.Fatalf("RunManagedCommand exit code = %d, want 17", exitCode)
 	}
 }
+
+func TestTerminateInitSkipsUnownedProcessGroup(t *testing.T) {
+	oldGrace := initShutdownGrace
+	initShutdownGrace = 50 * time.Millisecond
+	t.Cleanup(func() { initShutdownGrace = oldGrace })
+
+	tests := []struct {
+		name     string
+		trapTerm bool
+		markDone bool
+	}{
+		{name: "sigterm_after_reap", trapTerm: false, markDone: true},
+		{name: "sigkill_after_reap_before_done_closes", trapTerm: true, markDone: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			startReaperForTest(t)
+
+			// Launch an unrelated process group outside initReaper.owned to model
+			// a recycled numeric PGID after the original entrypoint was reaped.
+			// Use `exec sleep 30` so the group leader itself handles SIGTERM
+			// directly rather than a shell deferring signals until a child exits.
+			script := "touch \"$READY\"; exec sleep 30"
+			if tt.trapTerm {
+				script = "trap '' TERM; touch \"$READY\"; exec sleep 30"
+			}
+			readyFile := filepath.Join(t.TempDir(), "ready")
+			decoy := exec.Command("sh", "-c", script)
+			decoy.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			decoy.Env = append(os.Environ(), "READY="+readyFile)
+			require.NoError(t, decoy.Start())
+			done := make(chan struct{})
+			var waitErr error
+			go func() {
+				defer close(done)
+				waitErr = decoy.Wait()
+			}()
+			t.Cleanup(func() {
+				_ = killGroup(decoy.Process.Pid, syscall.SIGKILL)
+				<-done
+			})
+			waitForFile(t, readyFile, 3*time.Second)
+
+			reaped := newManagedProcess(&exec.Cmd{Process: &os.Process{Pid: decoy.Process.Pid}})
+			if tt.markDone {
+				reaped.deliver(syscall.WaitStatus(0))
+			} else {
+				// Close done shortly after initShutdownGrace (50ms) so the
+				// deadline branch always runs SIGKILL without waiting 5s.
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					reaped.deliver(syscall.WaitStatus(0))
+				}()
+			}
+
+			gotExit := make(chan int, 1)
+			terminateInit(reaped, func(code int) { gotExit <- code })
+
+			select {
+			case code := <-gotExit:
+				require.Equal(t, 0, code)
+			case <-time.After(2 * time.Second):
+				t.Fatal("terminateInit did not invoke exit callback")
+			}
+
+			select {
+			case <-done:
+				t.Fatalf("terminateInit killed unowned/recycled process group %d: %v", decoy.Process.Pid, waitErr)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			require.NoError(t, syscall.Kill(decoy.Process.Pid, 0),
+				"terminateInit signaled an unowned/recycled process group %d", decoy.Process.Pid)
+		})
+	}
+}
