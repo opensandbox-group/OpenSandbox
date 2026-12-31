@@ -100,6 +100,7 @@ type FastSandboxConfig struct {
 	TLSCapacity                 int
 	ProcessTLSCapacity          int
 	VaultDir                    string
+	VaultKeyringFile            string
 	PolicyDir                   string
 }
 
@@ -140,6 +141,7 @@ func Load(lookup LookupFunc) Config {
 
 	policyDir := Get(lookup, constants.EnvEgressPolicyDir)
 	vaultDir := Get(lookup, constants.EnvEgressVaultDir)
+	vaultKeyringFile := Get(lookup, constants.EnvEgressVaultKeyringFile)
 
 	return Config{
 		Profile:          Get(lookup, constants.EnvEgressProfile),
@@ -201,6 +203,7 @@ func Load(lookup LookupFunc) Config {
 			TLSCapacity:                 IntRange(lookup, constants.EnvFSBTLSCapacity, constants.DefaultFSBTLSCapacity, 1, 65536),
 			ProcessTLSCapacity:          IntRange(lookup, constants.EnvFSBProcessTLSCapacity, constants.DefaultFSBProcessTLSCapacity, 1, 262144),
 			VaultDir:                    vaultDir,
+			VaultKeyringFile:            vaultKeyringFile,
 			PolicyDir:                   policyDir,
 		},
 		Vault: VaultConfig{

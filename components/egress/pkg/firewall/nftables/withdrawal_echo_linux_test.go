@@ -39,6 +39,19 @@ func TestWithdrawalEchoPeer(t *testing.T) {
 				go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
 			}
 		}()
+		u, err := net.ListenPacket("udp4", net.JoinHostPort("", port))
+		require.NoError(t, err)
+		defer u.Close()
+		go func() {
+			buf := make([]byte, 16)
+			for {
+				n, from, err := u.ReadFrom(buf)
+				if err != nil {
+					return
+				}
+				_, _ = u.WriteTo(buf[:n], from)
+			}
+		}()
 	}
 	require.NoError(t, os.WriteFile(ready, nil, 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

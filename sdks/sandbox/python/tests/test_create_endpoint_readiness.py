@@ -250,6 +250,35 @@ def create(request):
     return run
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize("template", [False, True], ids=["image", "template"])
+@pytest.mark.parametrize("skip_health_check", [False, True])
+@pytest.mark.parametrize("seconds", [0, -1])
+async def test_invalid_ready_timeout_sends_no_create_request(
+    sync: bool, template: bool, skip_health_check: bool, seconds: int
+) -> None:
+    calls: list[str] = []
+    config = ConnectionConfigSync if sync else ConnectionConfig
+    sandbox = SandboxSync if sync else Sandbox
+    launch = sandbox.create_from_template if template else sandbox.create
+    source = "tpl-test" if template else "python:3.11"
+    options = {
+        "connection_config": config(
+            transport=httpx.MockTransport(responder(calls)), disable_metrics=True
+        ),
+        "timeout": timedelta(minutes=10),
+        "ready_timeout": timedelta(seconds=seconds),
+        "skip_health_check": skip_health_check,
+    }
+    with pytest.raises(InvalidArgumentException, match="Ready timeout"):
+        if sync:
+            launch(source, **options)
+        else:
+            await launch(source, **options)
+    assert calls == []
+
+
 @pytest.mark.parametrize(
     "code,status", [("SANDBOX_NOT_FOUND", 404), (CODE, 401), (CODE, 403)]
 )

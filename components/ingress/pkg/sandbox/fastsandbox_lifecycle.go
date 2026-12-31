@@ -34,8 +34,8 @@ const (
 	// SandboxPhaseReady means runtime and data plane are Ready; the request
 	// is served through the normal resolution path.
 	SandboxPhaseReady SandboxPhase = iota
-	// SandboxPhaseWakeable means the sandbox is Pausing, Paused, or Resuming;
-	// the request parks until the restore converges.
+	// SandboxPhaseWakeable means the sandbox is Pausing, Publishing, Paused, or
+	// Resuming; the request parks until the restore converges.
 	SandboxPhaseWakeable
 	// SandboxPhaseTerminal means the sandbox is stopping, stopped, or an
 	// expired retained CR; requests fail fast with 404 and never resume.
@@ -221,8 +221,8 @@ func ParseSecureAccessAnnotation(annotations map[string]string) (required bool, 
 
 // ClassifySandboxInfo maps a FastPath SandboxInfo onto the ingress-facing
 // lifecycle phases. Ready requires both runtime and data plane Ready; the
-// paused family (Pausing/Paused/Resuming) is uniformly wakeable; stopping,
-// stopped, and expired retained CRs are terminal.
+// paused family (Pausing/Publishing/Paused/Resuming) is uniformly wakeable;
+// stopping, stopped, and expired retained CRs are terminal.
 func ClassifySandboxInfo(info *fastpathv2.SandboxInfo) SandboxProbe {
 	secureRequired, secureKeyID, parseErr := ParseSecureAccessAnnotation(info.GetAnnotations())
 	sandboxUID := strings.TrimSpace(info.GetIdentity().GetUid())
@@ -253,6 +253,7 @@ func ClassifySandboxInfo(info *fastpathv2.SandboxInfo) SandboxProbe {
 			probe.Phase = SandboxPhaseConverging
 		}
 	case fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING,
+		fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING,
 		fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED,
 		fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING:
 		probe.Phase = SandboxPhaseWakeable

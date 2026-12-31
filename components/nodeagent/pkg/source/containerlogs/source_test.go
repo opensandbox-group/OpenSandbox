@@ -281,6 +281,7 @@ func TestAcknowledgeRecordsDropForEveryPendingSpan(t *testing.T) {
 		revision:  1,
 		persisted: state.SourceStream{StreamRef: "stream", Resource: testFrozenResourceState(), Revision: 1},
 	}
+	runtime.pendingByToken = map[string][]*pendingSpan{"record": {runtime.pending[0], runtime.pending[1]}}
 	source := &containerLogSource{state: newTestCheckpointStore(t, db), streams: map[string]*streamRuntime{"stream": runtime}}
 	combined := first
 	combined.EndOffset = second.EndOffset
@@ -373,6 +374,7 @@ func TestAcknowledgeCommitsSameStreamBatchAtomically(t *testing.T) {
 		revision:  1,
 		persisted: state.SourceStream{StreamRef: "stream", Resource: testFrozenResourceState(), Revision: 1},
 	}
+	runtime.pendingByToken = map[string][]*pendingSpan{"old-record": {runtime.pending[0]}, "new-record": {runtime.pending[1]}}
 	checkpoints := &countingCheckpointStore{checkpointStore: newTestCheckpointStore(t, db), failCommitCall: 2}
 	source := &containerLogSource{state: checkpoints, streams: map[string]*streamRuntime{"stream": runtime}}
 	resultFor := func(tokenID string, span sourceSpan) api.AckResult {
@@ -417,6 +419,7 @@ func TestAcknowledgeFailsClosedOnSupersededCheckpoint(t *testing.T) {
 		revision:  1,
 		persisted: state.SourceStream{StreamRef: "stream", Resource: testFrozenResourceState(), Revision: 1},
 	}
+	runtime.pendingByToken = map[string][]*pendingSpan{"record": {runtime.pending[0]}}
 	source := &containerLogSource{state: newTestCheckpointStore(t, db), streams: map[string]*streamRuntime{"stream": runtime}}
 	value, err := json.Marshal(tokenValue{Spans: []sourceSpan{span}, Revision: runtime.revision})
 	if err != nil {

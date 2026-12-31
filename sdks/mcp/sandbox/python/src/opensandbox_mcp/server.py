@@ -129,6 +129,16 @@ class FileReadResponse(BaseModel):
     content: str = Field(description="File content.")
 
 
+def _validate_text_encoding(encoding: str) -> None:
+    try:
+        codec = codecs.lookup(encoding)
+    except LookupError as exc:
+        raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+    # CPython checks this flag in str.encode and bytes.decode to reject binary codecs.
+    if not getattr(codec, "_is_text_encoding", True):
+        raise ToolError(f"Unsupported text encoding: {encoding!r}")
+
+
 def _borrowed_config(state: ServerState) -> ConnectionConfig:
     """Borrow the shared transport so per-call cleanup cannot close other sandboxes' connections."""
     config = state.connection_config.model_copy()
@@ -883,32 +893,28 @@ def register_tools(
             path: File path to read.
             encoding: Text encoding.
             range_header: Optional byte range header (e.g., "bytes=0-1023").
+                Bytes that do not decode, such as a character cut at the edge
+                of the range, are returned as U+FFFD.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
             {"path": "...", "content": "..."}.
 
         """
-        # Match what the SDK does with this value: it decodes the response
-        # body with bytes.decode(encoding) (see
-        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
-        # which raises LookupError both for an unknown codec and for non-text
-        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
-        # The tool wrapper does not map LookupError to ToolError, so reject
-        # unsupported encodings here, before contacting the sandbox.
-        try:
-            codec = codecs.lookup(encoding)
-        except LookupError as exc:
-            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
-        if not getattr(codec, "_is_text_encoding", True):
-            raise ToolError(f"Unsupported text encoding: {encoding!r}")
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
         )
-        content = await sandbox.files.read_file(
-            path, encoding=encoding, range_header=range_header
-        )
+        if range_header is None:
+            content = await sandbox.files.read_file(path, encoding=encoding)
+        else:
+            data = await sandbox.files.read_bytes(path, range_header=range_header)
+            try:
+                content = data.decode(encoding)
+            except UnicodeDecodeError:
+                # A byte range can start or end inside a multi-byte character.
+                content = data.decode(encoding, errors="replace")
         return FileReadResponse(path=path, content=content)
 
     @tool()
@@ -938,6 +944,7 @@ def register_tools(
         Returns:
             {"status": "written"} when successful.
         """
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,

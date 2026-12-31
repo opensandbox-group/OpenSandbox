@@ -30,6 +30,7 @@ from opensandbox.exceptions import (
     SandboxReadyTimeoutException,
 )
 from opensandbox.internal.readiness import (
+    ReadinessBudget,
     is_readiness_auth_error,
     validate_polling_interval,
 )
@@ -210,13 +211,22 @@ class CodeInterpreterSync:
             f"(timeout: {timeout.total_seconds()}s)"
         )
 
-        deadline = time.monotonic() + timeout.total_seconds()
+        budget = ReadinessBudget(timeout, polling_interval)
         attempt = 0
 
-        while time.monotonic() < deadline:
+        while time.monotonic() < budget.deadline:
             attempt += 1
             try:
-                healthy = self._probe_health()
+                # Both the execd ping and the runtime command share this deadline.
+                probe = (
+                    self._probe_health
+                    if "is_healthy" not in self.__dict__
+                    and type(self).is_healthy is CodeInterpreterSync.is_healthy
+                    else self.is_healthy
+                )
+                healthy = budget.run_sync(probe)
+            except SandboxReadyTimeoutException:
+                break
             except Exception as error:
                 if is_readiness_auth_error(error):
                     raise
@@ -228,10 +238,10 @@ class CodeInterpreterSync:
                 )
                 return
 
-            remaining = deadline - time.monotonic()
+            remaining = budget.deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(polling_interval.total_seconds(), remaining))
+            time.sleep(min(budget.interval, remaining))
 
         raise SandboxReadyTimeoutException(
             f"Code interpreter {self.id} health check timed out after "

@@ -28,6 +28,7 @@ import httpx
 from opensandbox._httpx import build_async_redirect_client_options
 from opensandbox.adapters.converter.command_execution import (
     infer_foreground_exit_code,
+    require_command_terminal,
 )
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
@@ -352,6 +353,7 @@ class CodesAdapter(Codes):
                         continue
                     await dispatcher.dispatch(event_node)
 
+            require_command_terminal(execution)
             # Same inference as commands.run and the other SDKs' code interpreters:
             # 0 on completion, otherwise the error's exit code when it has one.
             execution.exit_code = infer_foreground_exit_code(execution)

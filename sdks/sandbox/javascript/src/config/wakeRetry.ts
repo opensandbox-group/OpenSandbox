@@ -106,16 +106,17 @@ export function resolveWakeRetryAfterMs(
 /**
  * Whether the response is the OSEP-0024 wake-timeout answer.
  *
- * Recognition is header-only on a 503: the gateway strips
+ * Recognition is header-only on a 503 or 429: the gateway strips
  * `OpenSandbox-Wake` from every upstream response, so a matching marker
- * proves the gateway parked the request and never forwarded it. The JSON
- * `code` in the body is documentation for humans, not a recognition
- * signal — a forged body without the header follows the SDK's existing
- * (bare 503) rules untouched.
+ * proves the gateway parked the request and never forwarded it. HTTP 429 is
+ * accepted alongside 503 for deployments behind L7 gateways that intercept or
+ * rewrite upstream 503 responses. The JSON `code` in the body is documentation
+ * for humans, not a recognition signal — a forged body without the header
+ * follows the SDK's existing (bare 503/429) rules untouched.
  */
 export function isWakeTimeoutResponse(response: Response): boolean {
   return (
-    response.status === 503 &&
+    (response.status === 503 || response.status === 429) &&
     response.headers.get(WAKE_MARKER_HEADER) === WAKE_MARKER_VALUE
   );
 }
@@ -342,6 +343,7 @@ export function createWakeRetryFetch(opts: {
             waitedMs: elapsedMs,
             requestId: res.headers.get("x-request-id") ?? undefined,
             rawBody,
+            statusCode: res.status,
           });
         }
 

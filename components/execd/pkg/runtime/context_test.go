@@ -17,11 +17,13 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -561,4 +563,65 @@ func TestCreateContextFailsFastWhenCwdIsAFile(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidContextCwd)
 	require.Less(t, time.Since(start), 500*time.Millisecond)
 	require.Equal(t, int32(1), specRequests.Load(), "an unusable cwd must not be retried")
+}
+
+func TestConcurrentStatelessRequestsShareOneDefaultContext(t *testing.T) {
+	const requests = 2
+
+	var (
+		mu       sync.Mutex
+		created  int
+		sessions = make(map[string]struct{})
+	)
+	allCreated := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/kernelspecs":
+			_, _ = w.Write([]byte(`{"default":"python","kernelspecs":{"python":{"name":"python","spec":{"language":"python"}}}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/sessions":
+			mu.Lock()
+			created++
+			id := fmt.Sprintf("session-%d", created)
+			sessions[id] = struct{}{}
+			if created == requests {
+				close(allCreated)
+			}
+			mu.Unlock()
+			// Hold each request until all of them have created a session.
+			select {
+			case <-allCreated:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"kernel":{"id":"kernel-1","name":"python"}}`, id)
+		case r.URL.Path == "/api/kernels":
+			_, _ = w.Write([]byte(`[{"id":"kernel-1","name":"python"}]`))
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			delete(sessions, strings.TrimPrefix(r.URL.Path, "/api/sessions/"))
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	c := NewController(server.URL, "token")
+	errs := make(chan error, requests)
+	for range requests {
+		go func() {
+			errs <- c.createDefaultLanguageJupyterContext(context.Background(), Python)
+		}()
+	}
+	for range requests {
+		require.NoError(t, <-errs)
+	}
+
+	defaultSession := c.getDefaultLanguageSession(Python)
+	contexts, err := c.ListContext(Python.String())
+	require.NoError(t, err)
+	require.Equal(t, []CodeContext{{ID: defaultSession, Language: Python}}, contexts)
+	require.Equal(t, map[string]struct{}{defaultSession: {}}, sessions)
 }

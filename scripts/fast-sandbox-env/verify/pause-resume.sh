@@ -33,9 +33,9 @@
 #      route, and confirm the policy is ENFORCING pre-pause
 #      (networkPolicy -> egress action binding -> nft convergence) — the
 #      recorded policy file must exist before the checkpoint can carry it.
-#   2. Pause semantics (durable-first): POST pause, poll GET until
-#      state=Paused (checkpoint durable in the artifact store + fastlet
-#      capacity released); pause -> Paused latency logged.
+#   2. POST pause and time the wait for the API to report Paused.
+#      The Fastlet has released capacity and the checkpoint is resumable.
+#      The artifact store upload may still be in progress.
 #   3. ARTIFACT (first pause): the egress logs "policy exported to
 #      snapshot bundle" for the subject, and the published bundle under
 #      the checkpoint manifestRef contains policy.json whose recorded
@@ -117,7 +117,7 @@ pause_resume_verify() {
 	# resume -> the sandbox serves again AND the policy is still enforced ->
 	# PATCH/DELETE rules -> pause again -> the NEW checkpoint bundle must
 	# carry the UPDATED policy (new rule present, deleted rule gone).
-	local created t0 t1 t2 t3 t4 rev1 rev2 sandbox_uid policy_file
+	local created t0 t1 pause_start pause_ms resume_start resume_ms rev1 rev2 sandbox_uid policy_file
 	# Every pause publishes a multi-GiB checkpoint set: drop stale ones from
 	# earlier runs before this verify adds its own (baseline template kept).
 	prune_artifact_store
@@ -152,13 +152,13 @@ pause_resume_verify() {
 		pause_policy_enforced example.com
 
 	log "verify (pause): osb sandbox pause $VERIFY_ID"
+	pause_start="$(now_ms)"
 	osb_api sandbox pause "$VERIFY_ID" >/dev/null 2>&1 \
 		|| fail "pause failed for $VERIFY_ID"
-	# Paused is durable-first: the checkpoint must be complete in the artifact
-	# store before the state is reported; the dump itself keeps serving.
-	wait_for "poll GET until Paused (checkpoint durable, capacity released)" 240 sandbox_paused
-	t2="$(now_ms)"
-	log "verify (pause): $VERIFY_ID pause->Paused (checkpoint durable) $(( (t2 - t1) / 1000000 ))ms"
+	# The API reports Paused for both Publishing and Paused runtimes.
+	wait_for "poll GET until Paused (resumable, capacity released)" 240 sandbox_paused
+	pause_ms=$(( ($(now_ms) - pause_start) / 1000000 ))
+	log "verify (pause): $VERIFY_ID pause->Paused (resumable) ${pause_ms}ms"
 	if execd_ping_ok; then
 		fail "paused sandbox still serves /ping through the gateway"
 	fi
@@ -175,12 +175,12 @@ pause_resume_verify() {
 	pass "checkpoint artifact carries the recorded policy (policy.json, revision $rev1, pre-pause rules intact)"
 
 	log "verify (pause): osb sandbox resume $VERIFY_ID"
-	t4="$(now_ms)"
+	resume_start="$(now_ms)"
 	osb_api sandbox resume "$VERIFY_ID" --skip-health-check >/dev/null 2>&1 \
 		|| fail "resume failed for $VERIFY_ID"
 	wait_for "poll GET until Running (checkpoint restored)" 240 sandbox_running
-	t3="$(now_ms)"
-	log "verify (pause): $VERIFY_ID resume->Running (checkpoint restored) $(( (t3 - t4) / 1000000 ))ms"
+	resume_ms=$(( ($(now_ms) - resume_start) / 1000000 ))
+	log "verify (pause): $VERIFY_ID resume->Running (checkpoint restored) ${resume_ms}ms"
 	wait_for "post-resume execd /ping 200 through a fresh route" 100 execd_ping_ok
 	runtime_auth_verify "$original_token"
 	runtime_state_verify "$VERIFY_ID" full "$original_session"
@@ -194,7 +194,7 @@ pause_resume_verify() {
 		pause_egress_log_contains "subject s-$sandbox_uid: policy (imported from snapshot bundle|bundle landed for the next registration)"
 	wait_for "policy still enforcing after resume (example.com)" 120 pause_policy_enforced example.com
 	pass "policy survived the resume (imported from the bundle, still enforcing)"
-	pass "resume->Running $(( (t3 - t4) / 1000000 ))ms (checkpoint restored from the artifact store)"
+	pass "resume->Running ${resume_ms}ms (checkpoint restored)"
 
 	# Policy update via PATCH + DELETE, then a second pause whose checkpoint
 	# must publish the UPDATED policy.
@@ -208,7 +208,7 @@ pause_resume_verify() {
 	log "verify (pause): osb sandbox pause $VERIFY_ID (second round, after the policy update)"
 	osb_api sandbox pause "$VERIFY_ID" >/dev/null 2>&1 \
 		|| fail "second pause failed for $VERIFY_ID"
-	wait_for "poll GET until Paused (second checkpoint durable)" 240 sandbox_paused
+	wait_for "poll GET until Paused (second checkpoint resumable)" 240 sandbox_paused
 
 	# Artifact check (second pause): the NEW checkpoint bundle must carry the
 	# UPDATED policy — the new rule present, the replaced rule gone, and a
