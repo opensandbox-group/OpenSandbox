@@ -27,6 +27,7 @@ import (
 	otelcodes "go.opentelemetry.io/otel/codes"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	fastpathv2 "github.com/alibaba/opensandbox/ingress/pkg/fastpath/v2"
 	"github.com/alibaba/opensandbox/ingress/pkg/sandbox"
 	"github.com/alibaba/opensandbox/ingress/pkg/telemetry"
 )
@@ -150,10 +151,15 @@ func (f *flight) run(parentCtx context.Context, checkpointID string) {
 	w := f.waker
 	backoff := newBackoff(w.cfg)
 
-	if !f.establishResume(ctx, backoff, &checkpointID) {
-		return
+	attempt := 0
+	for {
+		if !f.establishResume(ctx, backoff, &checkpointID, &attempt) {
+			return
+		}
+		if !f.pollUntilReady(ctx, backoff, &checkpointID) {
+			return
+		}
 	}
-	f.pollUntilReady(ctx, backoff)
 }
 
 func flightOutcome(err error) string {
@@ -173,13 +179,12 @@ func flightOutcome(err error) string {
 
 // establishResume submits the resume intent, restarting on the checkpoint
 // fence until it is accepted, joined, or the flight ends. It reports false
-// when the flight finished without reaching the poll phase.
-func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpointID *string) bool {
+// when the flight finished.
+func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpointID *string, attempt *int) bool {
 	w := f.waker
-	attempt := 0
 	for {
-		attempt++
-		requestID := f.requestID(attempt)
+		*attempt++
+		requestID := f.requestID(*attempt)
 		outcome, err := w.lifecycle.ResumeSandbox(ctx, f.target, *checkpointID, requestID)
 
 		// With an empty fence, "not paused" may also mean the pause is
@@ -193,7 +198,7 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				slogger.Field{Key: "namespace", Value: f.target.Namespace},
 				slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
 				slogger.Field{Key: "epoch", Value: f.epoch},
-				slogger.Field{Key: "attempt", Value: attempt},
+				slogger.Field{Key: "attempt", Value: *attempt},
 				slogger.Field{Key: "request_id", Value: requestID},
 			).Infof("ResumeSandbox accepted")
 			return true
@@ -203,7 +208,7 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 				slogger.Field{Key: "namespace", Value: f.target.Namespace},
 				slogger.Field{Key: "sandbox_id", Value: f.target.SandboxID},
 				slogger.Field{Key: "epoch", Value: f.epoch},
-				slogger.Field{Key: "attempt", Value: attempt},
+				slogger.Field{Key: "attempt", Value: *attempt},
 			).Warnf("resume fence conflict or ambiguous join, re-probing")
 		}
 		if err != nil {
@@ -245,9 +250,10 @@ func (f *flight) establishResume(ctx context.Context, backoff *backoff, checkpoi
 	}
 }
 
-// pollUntilReady polls until Ready or terminal; the park budget bounds the
-// waiters, never this loop.
-func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
+// pollUntilReady polls until Ready, terminal, or a newer wakeable checkpoint;
+// the park budget bounds the waiters, never this loop. It reports true when the
+// flight must re-enter establishResume for a newer checkpoint.
+func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff, checkpointID *string) bool {
 	w := f.waker
 	for {
 		probe, err := w.lifecycle.ProbeSandbox(ctx, f.target)
@@ -255,18 +261,39 @@ func (f *flight) pollUntilReady(ctx context.Context, backoff *backoff) {
 			switch probe.Phase {
 			case sandbox.SandboxPhaseReady:
 				f.finish(nil)
-				return
+				return false
 			case sandbox.SandboxPhaseTerminal:
 				f.finish(fmt.Errorf("%w: sandbox became terminal while resuming", sandbox.ErrSandboxNotFound))
-				return
+				return false
+			case sandbox.SandboxPhaseWakeable:
+				if probe.CheckpointID != "" && probe.CheckpointID != *checkpointID {
+					if probe.RuntimeState == fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING {
+						*checkpointID = probe.CheckpointID
+						break
+					}
+					if !f.now().Before(f.deadline) {
+						f.finish(ErrBudgetExhausted)
+						return false
+					}
+					if !w.policy.WakeAllowed(ctx, f.target.Namespace, f.target.SandboxID) {
+						f.finish(fmt.Errorf("%w: sandbox is paused without a wake-on-access policy", sandbox.ErrSandboxNotReady))
+						return false
+					}
+					*checkpointID = probe.CheckpointID
+					if !sleepBackoff(ctx, backoff) {
+						f.finish(ctx.Err())
+						return false
+					}
+					return true
+				}
 			}
 		} else if errors.Is(err, sandbox.ErrSandboxNotFound) || errors.Is(err, sandbox.ErrSandboxLifecycleRejected) {
 			f.finish(err)
-			return
+			return false
 		}
 		if !sleepBackoff(ctx, backoff) {
 			f.finish(ctx.Err())
-			return
+			return false
 		}
 	}
 }
