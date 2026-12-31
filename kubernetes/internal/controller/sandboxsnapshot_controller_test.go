@@ -601,6 +601,9 @@ func TestSnapshotSourceLookup(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: bs.Namespace},
 				Spec:       corev1.PodSpec{NodeName: "node", Containers: []corev1.Container{{Name: "main", Image: "test"}}},
 			}
+			if tc.name == "allocated" {
+				pod.Labels = map[string]string{labelPoolName: "pool"}
+			}
 			require.NoError(t, live.Create(ctx, pod))
 			pod.Status.Phase = corev1.PodRunning
 			require.NoError(t, live.Status().Update(ctx, pod))
@@ -644,8 +647,10 @@ func TestSnapshotSourceLookup(t *testing.T) {
 			return c.List(ctx, list, opts...)
 		},
 	}
+	intercepted := interceptor.NewClient(live, faults)
 	r := &SandboxSnapshotReconciler{
-		Client:           interceptor.NewClient(live, faults),
+		Client:           intercepted,
+		APIReader:        intercepted,
 		Scheme:           scheme,
 		Recorder:         mgr.GetEventRecorderFor("snapshot-test"),
 		SnapshotRegistry: "registry.example.com",
@@ -915,6 +920,9 @@ func TestSandboxSnapshotHandlePending_UsesSourcePodContainersWhenTemplateMissing
 			Name:      "pool-pod",
 			Namespace: "default",
 			UID:       types.UID("pool-pod-uid"),
+			Labels: map[string]string{
+				labelPoolName: "test-pool",
+			},
 		},
 		Spec: corev1.PodSpec{
 			NodeName: "node-a",
@@ -1288,6 +1296,10 @@ func useSnapshotPool(bs *sandboxv1alpha1.BatchSandbox, pod *corev1.Pod) {
 	bs.Spec.Template = nil
 	bs.Spec.PoolRef = "pool"
 	pod.Name = "pool-pod"
+	if pod.Labels == nil {
+		pod.Labels = make(map[string]string)
+	}
+	pod.Labels[labelPoolName] = bs.Spec.PoolRef
 	pod.OwnerReferences = []metav1.OwnerReference{{
 		APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
 		Kind:       "Pool",
