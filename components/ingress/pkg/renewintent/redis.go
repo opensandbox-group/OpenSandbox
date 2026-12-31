@@ -30,6 +30,10 @@ const (
 	redisOpTimeout = 5 * time.Second
 	publishWorkers = 4
 	publishChanCap = 8192
+
+	// failedPublishRetryInterval is how soon a sandbox may publish again after
+	// a failed publish, instead of waiting out MinInterval.
+	failedPublishRetryInterval = time.Second
 )
 
 type RedisPublisherConfig struct {
@@ -44,6 +48,7 @@ type intentReq struct {
 	sandboxID  string
 	port       int
 	requestURI string
+	reservedAt time.Time
 }
 
 type RedisPublisher struct {
@@ -67,7 +72,7 @@ func NewRedisPublisher(ctx context.Context, client *redis.Client, cfg RedisPubli
 			for {
 				select {
 				case req := <-p.ch:
-					p.doPublish(req.namespace, req.sandboxID, req.port, req.requestURI)
+					p.doPublish(req)
 				case <-ctx.Done():
 					return
 				}
@@ -95,12 +100,11 @@ func (p *RedisPublisher) Wait() {
 	p.workers.Wait()
 }
 
-func (p *RedisPublisher) reserveIntentSlot(namespace, sandboxID string) (bool, func()) {
+func (p *RedisPublisher) reserveIntentSlot(namespace, sandboxID string, now time.Time) (bool, func()) {
 	if p.cfg.MinInterval <= 0 {
 		return true, nil
 	}
 
-	now := time.Now()
 	key := struct{ namespace, sandboxID string }{namespace: namespace, sandboxID: sandboxID}
 	for {
 		prev, loaded := p.lastSent.LoadOrStore(key, now)
@@ -116,16 +120,28 @@ func (p *RedisPublisher) reserveIntentSlot(namespace, sandboxID string) (bool, f
 	}
 }
 
+// allowRetry shortens the throttle held by a failed publish. A newer
+// reservation, or one that ends sooner anyway, is left alone.
+func (p *RedisPublisher) allowRetry(req intentReq) {
+	retryFrom := time.Now().Add(failedPublishRetryInterval - p.cfg.MinInterval)
+	if !retryFrom.Before(req.reservedAt) {
+		return
+	}
+	key := struct{ namespace, sandboxID string }{namespace: req.namespace, sandboxID: req.sandboxID}
+	p.lastSent.CompareAndSwap(key, req.reservedAt, retryFrom)
+}
+
 func (p *RedisPublisher) PublishIntent(namespace, sandboxID string, port int, requestURI string) {
 	if p.stopped.Load() {
 		return
 	}
-	ok, rollback := p.reserveIntentSlot(namespace, sandboxID)
+	now := time.Now()
+	ok, rollback := p.reserveIntentSlot(namespace, sandboxID, now)
 	if !ok {
 		return
 	}
 	select {
-	case p.ch <- intentReq{namespace: namespace, sandboxID: sandboxID, port: port, requestURI: requestURI}:
+	case p.ch <- intentReq{namespace: namespace, sandboxID: sandboxID, port: port, requestURI: requestURI, reservedAt: now}:
 	default:
 		if rollback != nil {
 			rollback()
@@ -133,49 +149,47 @@ func (p *RedisPublisher) PublishIntent(namespace, sandboxID string, port int, re
 	}
 }
 
-func (p *RedisPublisher) doPublish(namespace, sandboxID string, port int, requestURI string) {
+func (p *RedisPublisher) doPublish(req intentReq) {
 	if p.client == nil {
 		return
 	}
-	intent := NewIntent(namespace, sandboxID, port, requestURI)
+	intent := NewIntent(req.namespace, req.sandboxID, req.port, req.requestURI)
 	payload, err := json.Marshal(intent)
 	if err != nil {
 		p.cfg.Logger.With(
-			logger.Field{Key: "namespace", Value: namespace},
-			logger.Field{Key: "sandbox_id", Value: sandboxID},
+			logger.Field{Key: "namespace", Value: req.namespace},
+			logger.Field{Key: "sandbox_id", Value: req.sandboxID},
 		).Errorf("renewintent: marshal intent: %v", err)
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), redisOpTimeout)
 	defer cancel()
-	pipe := p.client.Pipeline()
-	pipe.LPush(ctx, p.cfg.QueueKey, string(payload))
-	if p.cfg.QueueMaxLen > 0 {
-		pipe.LTrim(ctx, p.cfg.QueueKey, 0, int64(p.cfg.QueueMaxLen-1))
-	}
-	_, err = pipe.Exec(ctx)
-	if err != nil {
-		p.cfg.Logger.With(
-			logger.Field{Key: "namespace", Value: namespace},
-			logger.Field{Key: "sandbox_id", Value: sandboxID},
-			logger.Field{Key: "queue_key", Value: p.cfg.QueueKey},
-			logger.Field{Key: "error", Value: err},
-		).Errorf("renewintent: redis publish failed")
+	log := p.cfg.Logger.With(
+		logger.Field{Key: "namespace", Value: req.namespace},
+		logger.Field{Key: "sandbox_id", Value: req.sandboxID},
+		logger.Field{Key: "queue_key", Value: p.cfg.QueueKey},
+	)
+	if err := p.client.LPush(ctx, p.cfg.QueueKey, string(payload)).Err(); err != nil {
+		p.allowRetry(req)
+		log.With(logger.Field{Key: "error", Value: err}).Errorf("renewintent: redis publish failed")
 		return
 	}
-	p.cfg.Logger.With(
-		logger.Field{Key: "namespace", Value: namespace},
-		logger.Field{Key: "sandbox_id", Value: sandboxID},
-		logger.Field{Key: "queue_key", Value: p.cfg.QueueKey},
-	).Debugf("renewintent: published")
+	// Trim outside a pipeline: if the connection broke on LTRIM, go-redis would
+	// resend the whole pipeline and push the intent again.
+	if p.cfg.QueueMaxLen > 0 {
+		if err := p.client.LTrim(ctx, p.cfg.QueueKey, 0, int64(p.cfg.QueueMaxLen-1)).Err(); err != nil {
+			log.With(logger.Field{Key: "error", Value: err}).Errorf("renewintent: redis queue trim failed")
+		}
+	}
+	log.Debugf("renewintent: published")
 }
 
 func (p *RedisPublisher) runCleanupThrottle(_ context.Context) {
 	cutoff := time.Now().Add(-p.cfg.MinInterval * 2)
 	p.lastSent.Range(func(key, value any) bool {
 		if value.(time.Time).Before(cutoff) {
-			p.lastSent.Delete(key)
+			p.lastSent.CompareAndDelete(key, value)
 		}
 		return true
 	})

@@ -553,9 +553,10 @@ class DockerNetworkingMixin:
             containers = self.docker_client.containers.list(
                 all=True, filters={"label": f"{EGRESS_SIDECAR_LABEL}={sandbox_id}"}
             )
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             logger.warning(f"sandbox={sandbox_id} | failed to list egress sidecar: {exc}")
-            return
+            # The shared runtime volume can still be cleaned up independently.
+            containers = []
 
         for container in containers:
             try:

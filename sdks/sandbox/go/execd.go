@@ -236,7 +236,7 @@ func (e *ExecdClient) GetCommandLogs(ctx context.Context, commandID string, curs
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode >= 400 {
+		if resp.StatusCode != http.StatusOK {
 			return handleError(resp)
 		}
 

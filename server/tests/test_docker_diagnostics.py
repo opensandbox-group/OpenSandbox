@@ -97,7 +97,7 @@ def test_stable_log_diagnostics_policy_is_owned_by_docker_service() -> None:
 def test_stable_event_diagnostics_policy_is_owned_by_docker_service() -> None:
     service = _DiagnosticsService(_container({"State": {}}))
     events = [f"event {index}" for index in range(51)]
-    service.get_sandbox_events = MagicMock(return_value="\n".join(events))
+    service._collect_sandbox_events = MagicMock(return_value=("\n".join(events), False))
 
     result = service.get_sandbox_event_diagnostics("sbx-1", scope="ALL")
 
@@ -107,7 +107,40 @@ def test_stable_event_diagnostics_policy_is_owned_by_docker_service() -> None:
     assert result.warnings == (
         "The current backend only contributes runtime events to the all scope.",
     )
-    service.get_sandbox_events.assert_called_once_with("sbx-1", limit=51)
+    service._collect_sandbox_events.assert_called_once_with("sbx-1", limit=51)
+
+
+@pytest.mark.parametrize("scope", ["runtime", "all"])
+@pytest.mark.parametrize(
+    ("output", "expected_truncated"),
+    [
+        ("x" * 200, False),
+        ("x" * 200 + " ERROR: database connection refused", True),
+    ],
+    ids=["exact-limit", "clipped"],
+)
+def test_stable_event_diagnostics_report_clipped_health_output(
+    scope: str,
+    output: str,
+    expected_truncated: bool,
+) -> None:
+    entry = {"Start": "2026-01-01T00:00:00Z", "ExitCode": 1, "Output": output}
+    service = _DiagnosticsService(
+        _container(
+            {"State": {"Status": "running", "Health": {"Status": "unhealthy", "Log": [entry]}}}
+        )
+    )
+
+    result = service.get_sandbox_event_diagnostics("sbx-1", scope=scope)
+
+    assert result.content.endswith("exit=1 " + "x" * 200)
+    assert result.truncated is expected_truncated
+    expected_warnings = (
+        ("The current backend only contributes runtime events to the all scope.",)
+        if scope == "all"
+        else ()
+    )
+    assert result.warnings == expected_warnings
 
 
 @pytest.mark.parametrize(

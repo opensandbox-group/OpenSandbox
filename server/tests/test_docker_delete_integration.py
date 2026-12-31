@@ -48,13 +48,14 @@ def read_json(url):
 
 
 def wait_http(url):
+    # Docker can reset connections to a published port before the service is listening.
     deadline = time.monotonic() + 15
     while True:
         try:
             with urllib.request.urlopen(url, timeout=1) as response:
                 assert response.status == 200
                 return
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)

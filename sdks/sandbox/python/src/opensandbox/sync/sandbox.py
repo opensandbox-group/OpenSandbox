@@ -35,6 +35,7 @@ from opensandbox.internal.lifecycle_metrics import report_sandbox_create_metric
 from opensandbox.internal.readiness import (
     ReadinessBudget,
     validate_polling_interval,
+    validate_ready_timeout,
 )
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
@@ -388,6 +389,7 @@ class SandboxSync:
             SandboxException: if pause operation fails
         """
         logger.info(f"Pausing sandbox: {self.id}")
+        # Clear old routes now. On success the adapter invalidates overlapping lookups.
         self._sandbox_service.invalidate_endpoint_cache(self.id)
         self._sandbox_service.pause_sandbox(self.id)
 
@@ -403,6 +405,7 @@ class SandboxSync:
             SandboxException: if termination fails
         """
         logger.info(f"Killing sandbox: {self.id}")
+        # Clear old routes now. On success the adapter invalidates overlapping lookups.
         self._sandbox_service.invalidate_endpoint_cache(self.id)
         self._sandbox_service.kill_sandbox(self.id)
 
@@ -536,7 +539,7 @@ class SandboxSync:
         Args:
             image: Container image specification including image reference and optional auth
             timeout: Maximum sandbox lifetime. Pass None to require explicit cleanup.
-            ready_timeout: Total budget for endpoint publication and health checks.
+            ready_timeout: Positive budget for endpoint publication and health checks after creation.
             env: Environment variables for the sandbox
             metadata: Custom metadata for the sandbox
             resource: Resource limits (CPU, memory, etc.)
@@ -557,6 +560,7 @@ class SandboxSync:
             Fully configured and ready SandboxSync instance
 
         Raises:
+            InvalidArgumentException: if ready_timeout is not positive
             SandboxException: if sandbox creation or initialization fails
         """
         extensions = extensions or {}
@@ -568,6 +572,7 @@ class SandboxSync:
             raise InvalidArgumentException(
                 "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
+        validate_ready_timeout(ready_timeout)
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
         if inherit_snapshot_resources and not snapshot_id:
@@ -659,7 +664,7 @@ class SandboxSync:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManagerSync.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
-            ready_timeout: Total budget for endpoint publication and health checks.
+            ready_timeout: Positive budget for endpoint publication and health checks after creation.
             env: Runtime environment overrides for new standard commands and
                 bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
                 does not restart the entrypoint.
@@ -680,11 +685,12 @@ class SandboxSync:
             Fully configured and ready SandboxSync instance
 
         Raises:
-            InvalidArgumentException: if template_id is blank
+            InvalidArgumentException: if template_id is blank or ready_timeout is not positive
             SandboxException: if sandbox creation or initialization fails
         """
         if not template_id or not template_id.strip():
             raise InvalidArgumentException("Template ID must be specified")
+        validate_ready_timeout(ready_timeout)
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
 

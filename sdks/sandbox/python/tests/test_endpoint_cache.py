@@ -17,10 +17,16 @@ import gc
 import threading
 import time
 
+import httpx
 import pytest
 
 from opensandbox.adapters.endpoint_cache import AsyncEndpointCache, EndpointCache
+from opensandbox.config import ConnectionConfig
+from opensandbox.config.connection_sync import ConnectionConfigSync
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.sandbox import Sandbox
+from opensandbox.sync.sandbox import SandboxSync
 
 
 def _ep(addr: str) -> SandboxEndpoint:
@@ -52,6 +58,106 @@ def test_cache_entries_are_isolated(
         result.endpoint = "changed:8080"
         result.headers.clear()
         result.origin = "changed"
+
+
+@pytest.mark.parametrize("action", ["pause", "kill"])
+def test_sync_endpoint_fetched_during_lifecycle_request_is_invalidated(
+    action: str,
+) -> None:
+    accepted = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal accepted
+        if request.method == "GET":
+            if accepted:
+                return httpx.Response(404, json={"code": "Gone", "message": "gone"})
+            return httpx.Response(200, json={"endpoint": "old:8080"})
+
+        # Resolve the endpoint after the initial invalidation but before acceptance.
+        assert sandbox.get_endpoint(8080).endpoint == "old:8080"
+        accepted = True
+        return httpx.Response(202 if action == "pause" else 204)
+
+    config = ConnectionConfigSync(transport=httpx.MockTransport(handle))
+    with SandboxSync.connect(
+        "sb", connection_config=config, skip_health_check=True
+    ) as sandbox:
+        assert sandbox.get_endpoint(8080).endpoint == "old:8080"
+        getattr(sandbox, action)()
+        with pytest.raises(SandboxApiException) as caught:
+            sandbox.get_endpoint(8080)
+        assert caught.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "kill"])
+async def test_async_endpoint_fetched_during_lifecycle_request_is_invalidated(
+    action: str,
+) -> None:
+    accepted = False
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal accepted
+        if request.method == "GET":
+            if accepted:
+                return httpx.Response(404, json={"code": "Gone", "message": "gone"})
+            return httpx.Response(200, json={"endpoint": "old:8080"})
+
+        assert (await sandbox.get_endpoint(8080)).endpoint == "old:8080"
+        accepted = True
+        return httpx.Response(202 if action == "pause" else 204)
+
+    config = ConnectionConfig(transport=httpx.MockTransport(handle))
+    async with await Sandbox.connect(
+        "sb", connection_config=config, skip_health_check=True
+    ) as sandbox:
+        assert (await sandbox.get_endpoint(8080)).endpoint == "old:8080"
+        await getattr(sandbox, action)()
+        with pytest.raises(SandboxApiException) as caught:
+            await sandbox.get_endpoint(8080)
+        assert caught.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["pause", "kill"])
+async def test_late_endpoint_response_cannot_repopulate_cache(action: str) -> None:
+    lifecycle_started = asyncio.Event()
+    lookup_started = asyncio.Event()
+    lifecycle_finished = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            lifecycle_started.set()
+            await lookup_started.wait()
+            return httpx.Response(202 if action == "pause" else 204)
+
+        if lifecycle_finished.is_set():
+            return httpx.Response(404, json={"code": "Gone", "message": "gone"})
+        if lifecycle_started.is_set():
+            lookup_started.set()
+            await lifecycle_finished.wait()
+        return httpx.Response(200, json={"endpoint": "old:8080"})
+
+    config = ConnectionConfig(transport=httpx.MockTransport(handle))
+    async with await Sandbox.connect(
+        "sb", connection_config=config, skip_health_check=True
+    ) as sandbox:
+
+        async def change_state() -> None:
+            await getattr(sandbox, action)()
+            lifecycle_finished.set()
+
+        async def lookup_during_request() -> SandboxEndpoint:
+            await lifecycle_started.wait()
+            return await sandbox.get_endpoint(8080)
+
+        _, late = await asyncio.wait_for(
+            asyncio.gather(change_state(), lookup_during_request()), timeout=2
+        )
+        assert late.endpoint == "old:8080"
+        with pytest.raises(SandboxApiException) as caught:
+            await sandbox.get_endpoint(8080)
+        assert caught.value.status_code == 404
 
 
 class TestEndpointCacheSync:

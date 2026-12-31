@@ -30,6 +30,7 @@ import (
 	"github.com/alibaba/opensandbox/internal/logger"
 	internaltelemetry "github.com/alibaba/opensandbox/internal/telemetry"
 	"github.com/alicebob/miniredis/v2"
+	"github.com/alicebob/miniredis/v2/server"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -41,7 +42,9 @@ import (
 func newTestRecorder(t *testing.T, minInterval time.Duration) (*RedisRecorder, *miniredis.Miniredis, *atomic.Int64) {
 	t.Helper()
 	mr := miniredis.RunT(t)
-	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	options, err := redis.ParseURL("redis://" + mr.Addr())
+	require.NoError(t, err)
+	client := redis.NewClient(options)
 	t.Cleanup(func() { _ = client.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	var now atomic.Int64
@@ -177,7 +180,9 @@ func TestActivityBatchingFlushesEveryObservation(t *testing.T) {
 	}
 }
 
-func TestActivityReportBatchOutcomeCountsPerCommandErrors(t *testing.T) {
+// collectDroppedWrites returns a reader for the exported dropped-writes metric.
+func collectDroppedWrites(t *testing.T) func() int64 {
+	t.Helper()
 	var mu sync.Mutex
 	var droppedTotal int64
 	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +225,16 @@ func TestActivityReportBatchOutcomeCountsPerCommandErrors(t *testing.T) {
 	require.NoError(t, initErr)
 	t.Cleanup(func() { _ = shutdown(context.Background()) })
 
+	return func() int64 {
+		require.NoError(t, internaltelemetry.ForceFlush(context.Background()))
+		mu.Lock()
+		defer mu.Unlock()
+		return droppedTotal
+	}
+}
+
+func TestActivityReportBatchOutcomeCountsPerCommandErrors(t *testing.T) {
+	dropped := collectDroppedWrites(t)
 	recorder, _, _ := newTestRecorder(t, 0)
 	batch := make([]observation, 3)
 
@@ -229,15 +244,153 @@ func TestActivityReportBatchOutcomeCountsPerCommandErrors(t *testing.T) {
 
 	// Partial pipeline failure: 2 of 3 commands succeeded, only 1 was dropped.
 	recorder.reportBatchOutcome(batch, []redis.Cmder{okCmd, failCmd, okCmd}, failCmd.Err())
-	require.NoError(t, internaltelemetry.ForceFlush(context.Background()))
-	mu.Lock()
-	require.Equal(t, int64(1), droppedTotal)
-	mu.Unlock()
+	require.Equal(t, int64(1), dropped())
 
 	// Transport-level failure without per-command replies drops the whole batch (+3 = 4).
 	recorder.reportBatchOutcome(batch, nil, errors.New("connection reset"))
-	require.NoError(t, internaltelemetry.ForceFlush(context.Background()))
-	mu.Lock()
-	require.Equal(t, int64(4), droppedTotal)
-	mu.Unlock()
+	require.Equal(t, int64(4), dropped())
+}
+
+func TestActivityRetriesAfterFailedWrite(t *testing.T) {
+	recorder, mr, now := newTestRecorder(t, time.Minute)
+	base := now.Load()
+
+	mr.SetError("ERR injected failure")
+	recorder.Record("tenant-a", "sb-1")
+	require.Eventually(t, func() bool { return recorder.lastWarnUnix.Load() != 0 },
+		2*time.Second, 5*time.Millisecond, "the write never failed")
+	mr.SetError("")
+
+	// Retries are spaced, so a busy sandbox does not hit a failing Redis once per request.
+	require.False(t, recorder.shouldRecord(observation{namespace: "tenant-a", sandboxID: "sb-1", atMillis: base + 500}))
+
+	// Traffic is recorded again long before MinInterval ends.
+	now.Store(base + 2_000)
+	recorder.Record("tenant-a", "sb-1")
+	value := waitForValue(t, mr, KeyPrefix+":sb-1")
+	require.Equal(t, strconv.FormatInt(base+2_000, 10), value)
+}
+
+func TestActivityFailedCommandReleasesOnlyItsSandbox(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixMilli())
+	recorder := &RedisRecorder{
+		cfg:       RedisConfig{MinInterval: time.Minute, Logger: mustLogger()},
+		nowMillis: now.Load,
+	}
+	written := observation{namespace: "tenant-a", sandboxID: "written", atMillis: now.Load()}
+	answered := observation{namespace: "tenant-a", sandboxID: "answered", atMillis: now.Load()}
+	lost := observation{namespace: "tenant-a", sandboxID: "lost", atMillis: now.Load()}
+	batch := []observation{written, answered, lost}
+	for _, obs := range batch {
+		require.True(t, recorder.shouldRecord(obs))
+	}
+
+	okCmd := redis.NewCmd(context.Background())
+	// The script found a newer timestamp, then a go-redis retry failed.
+	answeredCmd := redis.NewCmd(context.Background())
+	answeredCmd.SetVal(int64(0))
+	answeredCmd.SetErr(context.DeadlineExceeded)
+	failCmd := redis.NewCmd(context.Background())
+	failCmd.SetErr(errors.New("ERR injected failure"))
+	recorder.reportBatchOutcome(batch, []redis.Cmder{okCmd, answeredCmd, failCmd}, context.DeadlineExceeded)
+
+	for i := range batch {
+		batch[i].atMillis += 2_000
+	}
+	require.False(t, recorder.shouldRecord(batch[0]))
+	require.False(t, recorder.shouldRecord(batch[1]))
+	require.True(t, recorder.shouldRecord(batch[2]))
+}
+
+func TestActivityScriptLossKeepsConfirmedWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failing     string // command rejected once the script is lost
+		disconnect  bool   // on the third command, leaving reconnects unanswered
+		wantEvals   int64
+		wantDropped int64
+	}{
+		{name: "reload fails", failing: "SCRIPT", wantEvals: 3, wantDropped: 2},
+		{name: "replay fails", failing: "EVALSHA", wantEvals: 4, wantDropped: 2},
+		{name: "replay succeeds", wantEvals: 4, wantDropped: 1},
+		{name: "connection lost and reconnect times out", disconnect: true, wantEvals: 3, wantDropped: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dropped := collectDroppedWrites(t)
+			recorder, mr, now := newTestRecorder(t, time.Minute)
+			_, err := recorder.loadedScriptSHA(context.Background())
+			require.NoError(t, err)
+
+			// The first pipeline writes one observation, loses the script on the
+			// second and fails the third for an unrelated reason.
+			var evals atomic.Int64
+			mr.Server().SetPreHook(func(c *server.Peer, cmd string, _ ...string) bool {
+				if cmd == "EVALSHA" {
+					evals.Add(1)
+				}
+				switch n := evals.Load(); {
+				case cmd == "EVALSHA" && n == 2:
+					c.WriteError("NOSCRIPT No matching script. Please use EVAL.")
+				case cmd == "EVALSHA" && n == 3 && tc.disconnect:
+					c.Close()
+				case cmd == "HELLO" && n == 3 && tc.disconnect:
+					// No reply: the reconnect hangs until it times out.
+				case cmd == "EVALSHA" && n == 3, cmd == tc.failing && n > 2:
+					c.WriteError("ERR injected failure")
+				default:
+					return false
+				}
+				return true
+			})
+
+			base := now.Load()
+			batch := []observation{
+				{namespace: "tenant-a", sandboxID: "written", atMillis: base},
+				{namespace: "tenant-a", sandboxID: "missed", atMillis: base},
+				{namespace: "tenant-a", sandboxID: "rejected", atMillis: base},
+			}
+			for _, obs := range batch {
+				require.True(t, recorder.shouldRecord(obs))
+			}
+			recorder.doRecordBatch(batch)
+
+			replayed := tc.wantDropped == 1
+			require.Equal(t, tc.wantEvals, evals.Load())
+			require.Equal(t, tc.wantDropped, dropped())
+			require.True(t, mr.Exists(KeyPrefix+":written"))
+			require.Equal(t, replayed, mr.Exists(KeyPrefix+":missed"))
+
+			// Only the lost writes may be retried after one second.
+			recordsAt := func(sandboxID string, elapsed time.Duration) bool {
+				return recorder.shouldRecord(observation{
+					namespace: "tenant-a", sandboxID: sandboxID, atMillis: base + elapsed.Milliseconds(),
+				})
+			}
+			require.False(t, recordsAt("missed", 999*time.Millisecond))
+			require.Equal(t, !replayed, recordsAt("missed", time.Second))
+			require.True(t, recordsAt("rejected", time.Second))
+			require.False(t, recordsAt("written", 59*time.Second))
+		})
+	}
+}
+
+func TestActivityRetriesAfterQueueFull(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixMilli())
+	// No background workers: capacity 1 saturates the queue deterministically.
+	recorder := &RedisRecorder{
+		cfg:       RedisConfig{MinInterval: time.Minute},
+		ch:        make(chan observation, 1),
+		nowMillis: now.Load,
+	}
+
+	recorder.Record("tenant-a", "occupant")
+	recorder.Record("tenant-a", "sb-1")
+	require.Equal(t, "occupant", (<-recorder.ch).sandboxID)
+
+	now.Add(2_000)
+	recorder.Record("tenant-a", "sb-1")
+	require.Len(t, recorder.ch, 1)
+	require.Equal(t, "sb-1", (<-recorder.ch).sandboxID)
 }

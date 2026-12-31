@@ -187,6 +187,11 @@ func (c *IsolatedSessionController) DownloadFile() {
 			fmt.Sprintf("path is a directory: %s", filePath))
 		return
 	}
+	if !fileInfo.Mode().IsRegular() {
+		c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a regular file: %s", filePath))
+		return
+	}
 
 	if hasLineParams {
 		c.serveIsolatedLineRange(f, rawOffset, rawLimit)
@@ -637,6 +642,9 @@ func (c *IsolatedSessionController) respondListError(path string, err error) {
 	}
 }
 
+// listIsolatedDir lists root and, to maxDepth levels, its subdirectories. Like
+// listDirectoryEntries it leaves out an entry removed while it is listed and a
+// subdirectory replaced by a file before it is read.
 func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxDepth int) ([]model.FileInfo, error) {
 	entries := make([]model.FileInfo, 0, 16)
 	if maxDepth == 0 {
@@ -646,6 +654,9 @@ func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxD
 	var walk func(string, int) error
 	walk = func(dir string, currentDepth int) error {
 		dirEntries, err := mv.ReadDir(dir)
+		if currentDepth > 0 && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -655,6 +666,9 @@ func (c *IsolatedSessionController) listIsolatedDir(mv vfs.FS, root string, maxD
 			}
 			entryPath := filepath.Join(dir, entry.Name())
 			info, err := entry.Info()
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
 			if err != nil {
 				return err
 			}

@@ -24,6 +24,7 @@ import httpx
 from opensandbox._httpx import build_redirect_client_options
 from opensandbox.adapters.converter.command_execution import (
     infer_foreground_exit_code,
+    require_command_terminal,
 )
 from opensandbox.adapters.converter.event_node import EventNode
 from opensandbox.adapters.converter.exception_converter import (
@@ -37,6 +38,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import constrain_readiness_request
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
@@ -107,7 +109,11 @@ class CodesAdapterSync(CodesSync):
             headers=headers,
             timeout=timeout,
             transport=main_transport,
-            **build_redirect_client_options(self.connection_config, base_url),
+            **build_redirect_client_options(
+                self.connection_config,
+                base_url,
+                additional_request_hooks=(constrain_readiness_request,),
+            ),
         )
         self._client.set_httpx_client(self._httpx_client)
 
@@ -326,6 +332,7 @@ class CodesAdapterSync(CodesSync):
                         continue
                     dispatcher.dispatch(event_node)
 
+            require_command_terminal(execution)
             # Same inference as commands.run and the other SDKs' code interpreters:
             # 0 on completion, otherwise the error's exit code when it has one.
             execution.exit_code = infer_foreground_exit_code(execution)

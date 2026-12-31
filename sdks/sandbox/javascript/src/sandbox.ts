@@ -1102,6 +1102,7 @@ export class Sandbox {
   }
 
   async pause(): Promise<void> {
+    // Clear old routes now; on success the adapter invalidates overlapping lookups.
     this.sandboxes.invalidateEndpointCache?.(this.id);
     await this.sandboxes.pauseSandbox(this.id);
   }
@@ -1194,6 +1195,7 @@ export class Sandbox {
    * runtime cleanup may continue afterward.
    */
   async kill(): Promise<void> {
+    // Clear old routes now; on success the adapter invalidates overlapping lookups.
     this.sandboxes.invalidateEndpointCache?.(this.id);
     await this.sandboxes.deleteSandbox(this.id);
   }

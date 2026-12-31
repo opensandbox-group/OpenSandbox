@@ -18,8 +18,9 @@ import asyncio
 
 import httpx
 import pytest
+from opensandbox.adapters.filesystem_adapter import FilesystemAdapter
 from opensandbox.config import ConnectionConfig
-from opensandbox.models.sandboxes import SandboxInfo
+from opensandbox.models.sandboxes import SandboxEndpoint, SandboxInfo
 
 from opensandbox_mcp.server import ServerState, register_tools
 
@@ -503,6 +504,33 @@ async def test_file_read_passes_valid_encoding_to_sdk(server) -> None:
     assert response.path == "/tmp/a.txt"
     assert response.content == "content"
     assert sbx.files.calls == [("/tmp/a.txt", "latin-1", None)]
+
+
+@pytest.mark.asyncio
+async def test_file_read_range_may_cut_a_character(server) -> None:
+    fake, state = server
+    data = "a你b".encode()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        start, end = request.headers["Range"].removeprefix("bytes=").split("-")
+        return httpx.Response(206, content=data[int(start) : int(end) + 1])
+
+    config = ConnectionConfig(transport=httpx.MockTransport(handle))
+    sbx = _FakeSandbox("sbx-range")
+    sbx.files = FilesystemAdapter(config, SandboxEndpoint(endpoint="sandbox.test"))
+    state.sandboxes["sbx-range"] = sbx
+
+    async def read(range_header: str, encoding: str = "utf-8") -> str:
+        response = await fake.tools["file_read"](
+            "sbx-range", "/tmp/a.txt", encoding=encoding, range_header=range_header
+        )
+        return response.content
+
+    assert await read("bytes=0-4") == "a你b"
+    assert await read("bytes=0-1") == "a\ufffd"
+    assert await read("bytes=3-4") == "\ufffdb"
+    # The idna codec accepts no error handler but "strict".
+    assert await read("bytes=0-0", encoding="idna") == "a"
 
 
 @pytest.mark.asyncio

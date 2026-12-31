@@ -883,6 +883,8 @@ def register_tools(
             path: File path to read.
             encoding: Text encoding.
             range_header: Optional byte range header (e.g., "bytes=0-1023").
+                Bytes that do not decode, such as a character cut at the edge
+                of the range, are returned as U+FFFD.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
@@ -906,9 +908,15 @@ def register_tools(
             sandbox_id,
             connect_if_missing=connect_if_missing,
         )
-        content = await sandbox.files.read_file(
-            path, encoding=encoding, range_header=range_header
-        )
+        if range_header is None:
+            content = await sandbox.files.read_file(path, encoding=encoding)
+        else:
+            data = await sandbox.files.read_bytes(path, range_header=range_header)
+            try:
+                content = data.decode(encoding)
+            except UnicodeDecodeError:
+                # A byte range can start or end inside a multi-byte character.
+                content = data.decode(encoding, errors="replace")
         return FileReadResponse(path=path, content=content)
 
     @tool()
