@@ -201,6 +201,43 @@ func TestGRPCRoutingByAuthority(t *testing.T) {
 	}
 }
 
+// The server may end a bidirectional stream while the client can still send.
+func TestGRPCStreamEndsWhenServerFinishesFirst(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		if err := stream.RecvMsg(&healthpb.HealthCheckRequest{}); err != nil {
+			return err
+		}
+		return stream.SendMsg(&healthpb.HealthCheckResponse{})
+	}))
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+
+	conn, err := grpc.NewClient(startH2CIngress(t), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	stream, err := conn.NewStream(routedContext(t, grpcTestSandbox+"-"+port),
+		&grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/test.Service/Stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.SendMsg(&healthpb.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.RecvMsg(&healthpb.HealthCheckResponse{}); err != nil {
+		t.Fatalf("receive the reply: %v", err)
+	}
+	if err := stream.RecvMsg(&healthpb.HealthCheckResponse{}); !errors.Is(err, io.EOF) {
+		t.Fatalf("after the server finished: %v, want EOF", err)
+	}
+}
+
 func TestGRPCFullDuplexIsNotBuffered(t *testing.T) {
 	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

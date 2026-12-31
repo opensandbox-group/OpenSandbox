@@ -39,3 +39,16 @@ func isGRPCRequest(r *http.Request) bool {
 	}
 	return mediaType == "application/grpc" || strings.HasPrefix(mediaType, "application/grpc+")
 }
+
+// closeRequestWithResponse makes closing the response body close the client's
+// request body first. A gRPC server can end a stream while the client may still
+// send. Closing the response then waits for the transport to stop reading the
+// request, and ReverseProxy in Go 1.26 keeps the transport from closing it
+// (golang/go#78973), so the stream would stay open until the client ends it.
+func closeRequestWithResponse(r *http.Request, response *http.Response) {
+	upstream := response.Body
+	response.Body = bodyWithClose{Reader: upstream, closeFn: func() error {
+		_ = r.Body.Close()
+		return upstream.Close()
+	}}
+}
