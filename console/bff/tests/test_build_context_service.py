@@ -325,3 +325,113 @@ def test_delete_cleanup_does_not_remove_concurrently_reuploaded_same_bytes(monke
     assert second_key != first_key
     assert first_key not in objects
     assert build_service.get_file_content(settings, "acme", "ctx-1", "a.txt")["content"] == "same-bytes"
+
+
+def test_concurrent_patch_remark_and_put_preserves_remark_and_readable_file(monkeypatch):
+    import threading
+    from app.build_context import service as build_service
+    from app.build_context import store as build_store
+
+    state_lock = threading.Lock()
+    objects: dict[str, bytes] = {}
+    stored_row = {
+        "id": "ctx-1",
+        "tenantId": "acme",
+        "displayName": "demo",
+        "dockerfilePath": "Dockerfile",
+        "manifest": {"dockerfile": "Dockerfile", "files": {}},
+    }
+    put_done = threading.Event()
+    patch_entered = threading.Event()
+
+    class FakeOss:
+        prefix = "console/image-build"
+
+        def __init__(self, _settings):
+            pass
+
+        def put_bytes(self, key, data, **_kwargs):
+            objects[key] = data
+
+        def get_bytes(self, key):
+            return objects[key]
+
+        def delete_object(self, key):
+            objects.pop(key, None)
+
+        def sign_get_url(self, key):
+            return f"https://oss.example/{key}"
+
+    monkeypatch.setattr(build_service, "is_enabled", lambda _s: True)
+    monkeypatch.setattr(build_service, "BuildContextOss", FakeOss)
+    monkeypatch.setattr(
+        build_store,
+        "get_context",
+        lambda _t, _c: {
+            **stored_row,
+            "manifest": {
+                **stored_row["manifest"],
+                "files": dict(stored_row["manifest"]["files"]),
+            },
+        },
+    )
+
+    def fake_mutate(_t, _c, mutator, **kwargs):
+        if kwargs.get("clear_tar") is False:
+            patch_entered.set()
+            put_done.wait(timeout=2)
+        with state_lock:
+            stored_row["manifest"] = mutator(dict(stored_row["manifest"]))
+            return dict(stored_row)
+
+    def fake_update(_t, _c, **kwargs):
+        with state_lock:
+            if kwargs.get("tar_oss_key") is not None:
+                stored_row["tarOssKey"] = kwargs["tar_oss_key"]
+                stored_row["tarSha256"] = kwargs.get("tar_sha256")
+                stored_row["tarSizeBytes"] = kwargs.get("tar_size_bytes")
+            return dict(stored_row)
+
+    monkeypatch.setattr(build_store, "mutate_context_manifest", fake_mutate)
+    monkeypatch.setattr(build_store, "update_context", fake_update)
+    settings = _settings()
+
+    dockerfile_text = "FROM python:3.12\n"
+    build_service.put_file(
+        settings, "acme", "ctx-1", "Dockerfile", {"encoding": "utf-8", "content": dockerfile_text}, "alice"
+    )
+    first_key = stored_row["manifest"]["files"]["Dockerfile"]["ossKey"]
+    errors: list[Exception] = []
+
+    def do_patch():
+        try:
+            build_service.patch_context(settings, "acme", "ctx-1", {"remark": "keep-this-remark"}, "alice")
+        except Exception as exc:
+            errors.append(exc)
+
+    def do_resave():
+        try:
+            patch_entered.wait(timeout=2)
+            build_service.put_file(
+                settings, "acme", "ctx-1", "Dockerfile", {"encoding": "utf-8", "content": dockerfile_text}, "alice"
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            put_done.set()
+
+    t_patch = threading.Thread(target=do_patch)
+    t_put = threading.Thread(target=do_resave)
+    t_patch.start()
+    t_put.start()
+    t_patch.join(timeout=5)
+    t_put.join(timeout=5)
+
+    assert not errors
+    assert stored_row["manifest"]["remark"] == "keep-this-remark"
+    second_key = stored_row["manifest"]["files"]["Dockerfile"]["ossKey"]
+    assert second_key != first_key
+    assert first_key not in objects
+    assert build_service.get_file_content(settings, "acme", "ctx-1", "Dockerfile")["content"] == dockerfile_text
+    tar_bytes, _digest = build_service.assemble_and_store_tar(settings, "acme", "ctx-1", "alice")
+    assert len(tar_bytes) > 0

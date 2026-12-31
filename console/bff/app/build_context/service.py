@@ -178,11 +178,9 @@ def patch_context(
     actor: str,
 ) -> dict[str, Any]:
     _require_enabled(settings)
-    existing = build_store.get_context(tenant_id, context_id)
-    if existing is None:
-        raise BuildContextError("NOT_FOUND", "Build context not found", 404)
 
     display_name = body.get("displayName")
+    normalized_display = str(display_name).strip()[:120] if display_name is not None else None
     dockerfile_path = body.get("dockerfilePath")
     normalized_dockerfile = None
     if dockerfile_path is not None:
@@ -190,27 +188,39 @@ def patch_context(
         if normalized_dockerfile is None:
             raise BuildContextError("INVALID_DOCKERFILE_PATH", "dockerfilePath is invalid")
 
-    manifest = dict(existing["manifest"])
-    manifest_dirty = False
+    manifest_updates: dict[str, Any] = {}
     if normalized_dockerfile:
-        manifest["dockerfile"] = normalized_dockerfile
-        manifest_dirty = True
+        manifest_updates["dockerfile"] = normalized_dockerfile
     if "buildVersion" in body:
-        manifest["buildVersion"] = _normalize_build_version(body.get("buildVersion"))
-        manifest_dirty = True
+        manifest_updates["buildVersion"] = _normalize_build_version(body.get("buildVersion"))
     if "remark" in body:
-        manifest["remark"] = _normalize_remark(body.get("remark"))
-        manifest_dirty = True
+        manifest_updates["remark"] = _normalize_remark(body.get("remark"))
 
-    updated = build_store.update_context(
-        tenant_id,
-        context_id,
-        display_name=str(display_name).strip()[:120] if display_name is not None else None,
-        dockerfile_path=normalized_dockerfile,
-        manifest=manifest if manifest_dirty else None,
-        updated_by=actor,
-        clear_tar=bool(normalized_dockerfile),
-    )
+    if manifest_updates:
+        def _merge_metadata(latest_manifest: dict[str, Any]) -> dict[str, Any]:
+            merged = dict(latest_manifest)
+            merged.update(manifest_updates)
+            return merged
+
+        updated = build_store.mutate_context_manifest(
+            tenant_id,
+            context_id,
+            _merge_metadata,
+            display_name=normalized_display,
+            dockerfile_path=normalized_dockerfile,
+            updated_by=actor,
+            clear_tar=bool(normalized_dockerfile),
+        )
+    else:
+        updated = build_store.update_context(
+            tenant_id,
+            context_id,
+            display_name=normalized_display,
+            dockerfile_path=normalized_dockerfile,
+            manifest=None,
+            updated_by=actor,
+            clear_tar=False,
+        )
     if updated is None:
         raise BuildContextError("NOT_FOUND", "Build context not found", 404)
     return updated

@@ -204,6 +204,8 @@ def mutate_context_manifest(
     context_id: str,
     mutator: Any,
     *,
+    display_name: str | None = None,
+    dockerfile_path: str | None = None,
     updated_by: str = "",
     clear_tar: bool = True,
 ) -> dict[str, Any] | None:
@@ -227,18 +229,25 @@ def mutate_context_manifest(
             if isinstance(current_manifest, str):
                 current_manifest = json.loads(current_manifest)
             next_manifest = mutator(dict(current_manifest or {}))
-            clear_sql = ", tar_oss_key = NULL, tar_sha256 = NULL, tar_size_bytes = NULL" if clear_tar else ""
+            fields = ["manifest = %s::jsonb", "updated_by = %s", "updated_at = NOW()"]
+            values: list[Any] = [json.dumps(next_manifest), updated_by]
+            if display_name is not None:
+                fields.append("display_name = %s")
+                values.append(display_name)
+            if dockerfile_path is not None:
+                fields.append("dockerfile_path = %s")
+                values.append(dockerfile_path)
+            if clear_tar:
+                fields.extend(["tar_oss_key = NULL", "tar_sha256 = NULL", "tar_size_bytes = NULL"])
+            values.extend([tenant_id, context_id])
             saved = conn.execute(
                 f"""
                 UPDATE console_sandbox_build_context
-                SET manifest = %s::jsonb,
-                    updated_by = %s,
-                    updated_at = NOW()
-                    {clear_sql}
+                SET {", ".join(fields)}
                 WHERE tenant_id = %s AND id = %s
                 RETURNING *
                 """,
-                (json.dumps(next_manifest), updated_by, tenant_id, context_id),
+                tuple(values),
             ).fetchone()
     return _row_api(saved) if saved is not None else None
 
