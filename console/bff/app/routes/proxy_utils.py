@@ -20,14 +20,18 @@ import httpx
 from fastapi.responses import JSONResponse, Response
 
 
-def upstream_error_response(resp: httpx.Response) -> JSONResponse:
+def upstream_error_body(resp: httpx.Response) -> Any:
     try:
         body = resp.json()
     except Exception:
-        body = {"code": "UPSTREAM_ERROR", "message": resp.text or resp.reason_phrase}
+        return {"code": "UPSTREAM_ERROR", "message": resp.text or resp.reason_phrase}
     if isinstance(body, dict) and "code" not in body and "message" not in body:
-        body = {"code": "UPSTREAM_ERROR", "message": str(body)}
-    return JSONResponse(status_code=resp.status_code, content=body)
+        return {"code": "UPSTREAM_ERROR", "message": str(body)}
+    return body
+
+
+def upstream_error_response(resp: httpx.Response) -> JSONResponse:
+    return JSONResponse(status_code=resp.status_code, content=upstream_error_body(resp))
 
 
 async def passthrough_json(resp: httpx.Response) -> Any:
