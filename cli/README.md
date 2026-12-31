@@ -548,6 +548,8 @@ The CLI resolves configuration in this order:
 3. config file, defaulting to `~/.opensandbox/config.toml`
 4. SDK defaults
 
+`OPEN_SANDBOX_REQUEST_TIMEOUT` must be a whole number; otherwise commands fail even when `--request-timeout` is set.
+
 Config commands:
 
 ```bash

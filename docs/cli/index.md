@@ -256,6 +256,8 @@ osb skills uninstall sandbox-troubleshooting --target claude --scope project
 3. TOML config file (`~/.opensandbox/config.toml`, containing `[connection]`, `[output]`, and `[defaults]` tables)
 4. Built-in SDK defaults (`http://localhost:8080`, 30s request timeout)
 
+`OPEN_SANDBOX_REQUEST_TIMEOUT` must be a whole number; otherwise commands fail even when `--request-timeout` is set.
+
 ### Output formats (`-o`)
 
 Pass `-o` per subcommand: `table` (default rich terminal UI), `json`, `yaml`, or `raw` (unformatted payload/stream output; check `<subcommand> --help` for supported formats).
