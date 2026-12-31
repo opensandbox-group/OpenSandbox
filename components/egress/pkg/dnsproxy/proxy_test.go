@@ -859,13 +859,8 @@ func TestStartLoopbackV6PartialBindFailureDoesNotLeakSocket(t *testing.T) {
 	})
 
 	t.Run("both free binds and shuts down cleanly", func(t *testing.T) {
-		pc, err := net.ListenPacket("udp6", "[::1]:0")
-		require.NoError(t, err)
-		ln, err := net.Listen("tcp6", pc.LocalAddr().String())
-		require.NoError(t, err)
-		addr := pc.LocalAddr().String()
+		pc, addr := reserveUDP6OnFreePair(t)
 		require.NoError(t, pc.Close())
-		require.NoError(t, ln.Close())
 
 		p := &Proxy{}
 		p.startLoopbackV6(addr, handler)
