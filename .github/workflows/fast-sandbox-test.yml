@@ -68,6 +68,101 @@ jobs:
       - name: Run verifier regression tests
         run: python -m unittest discover -v -s scripts/fast-sandbox-env/tests -p 'test_*.py'
 
+  fastpath-containerd:
+    name: FastPath Containerd E2E (ubuntu-latest)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      FSB_COMMIT_OVERRIDE: ${{ inputs.fsb_commit || github.event.client_payload.fsb_commit || '' }}
+      WORK_DIR: /tmp/fast-sandbox-containerd-e2e
+      KEEP_KIND_CLUSTER: "1"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.11'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install Kind and configure Docker / sysctls
+        env:
+          KIND_VERSION: v0.27.0
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          rm -f /tmp/kind
+          sudo sysctl -w fs.inotify.max_user_instances=8192 fs.inotify.max_user_watches=524288
+          if docker info --format '{{.DriverStatus}}' | grep -q 'containerd.snapshotter'; then
+            echo "Disabling Docker containerd-snapshotter for kind load compatibility"
+            tmp="$(mktemp)"
+            if [[ -f /etc/docker/daemon.json ]]; then
+              jq '.features = ((.features // {}) + {"containerd-snapshotter": false})' /etc/docker/daemon.json > "$tmp"
+            else
+              echo '{"features":{"containerd-snapshotter":false}}' > "$tmp"
+            fi
+            sudo cp "$tmp" /etc/docker/daemon.json
+            rm -f "$tmp"
+            sudo systemctl restart docker
+            for _ in $(seq 1 30); do
+              if docker info >/dev/null 2>&1; then break; fi
+              sleep 1
+            done
+          fi
+          kind version
+          kubectl version --client
+          helm version
+
+      - name: Run FastPath Containerd E2E gate
+        run: ./scripts/fast-sandbox-containerd-e2e.sh
+
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          set +e
+          mkdir -p diagnostics
+          export KUBECONFIG="${WORK_DIR}/kubeconfig"
+          kubectl get nodes -o wide > diagnostics/nodes.txt 2>&1
+          kubectl get pods -A -o wide > diagnostics/pods.txt 2>&1
+          kubectl get leases -n opensandbox-system -o yaml > diagnostics/leases.yaml 2>&1
+          kubectl get sandboxpools,sandboxes,sandboxtemplates -A -o yaml > diagnostics/fsb-crs.yaml 2>&1
+          kubectl get events -A --sort-by=.lastTimestamp > diagnostics/events.txt 2>&1
+          kubectl logs -n opensandbox-system -l app.kubernetes.io/name=opensandbox-server --all-containers --tail=300 > diagnostics/opensandbox-server.log 2>&1
+          kubectl logs -n opensandbox-system -l app.kubernetes.io/name=opensandbox-ingress-gateway --all-containers --tail=300 > diagnostics/opensandbox-ingress-gateway.log 2>&1
+          kubectl logs -n opensandbox-system -l app=fast-sandbox-controller --all-containers --tail=300 > diagnostics/fsb-controller.log 2>&1
+          kubectl logs -n opensandbox-system -l app=fast-sandbox-fastpath --all-containers --tail=300 > diagnostics/fsb-fastpath.log 2>&1
+          kubectl logs -n opensandbox-tenant-a -l app=sandbox-fastlet --all-containers --tail=300 > diagnostics/tenant-a-fastlet.log 2>&1
+          kubectl logs -n opensandbox-tenant-b -l app=sandbox-fastlet --all-containers --tail=300 > diagnostics/tenant-b-fastlet.log 2>&1
+          docker exec fsb-containerd-e2e-control-plane ctr -n k8s.io tasks list > diagnostics/ctr-tasks.txt 2>&1
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fast-sandbox-containerd-diagnostics-${{ github.run_attempt }}
+          path: diagnostics/
+          retention-days: 7
+
+      - name: Delete Kind cluster
+        if: always()
+        run: kind delete cluster --name fsb-containerd-e2e >/dev/null 2>&1 || true
+
   # Egress runs in the default (credential-bound) interception mode only.
   integration:
     name: Integration Env (self-hosted kvm)

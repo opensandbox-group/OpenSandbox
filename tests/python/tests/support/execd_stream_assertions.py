@@ -1,0 +1,286 @@
+# Copyright 2026 The OpenSandbox Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared WebSocket PTY and /metrics/watch SSE assertions for E2E suites."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import time
+from urllib.parse import urlsplit
+
+import httpx
+import pytest
+
+
+def endpoint_http_url(endpoint, path: str, *, protocol: str = "http") -> str:
+    base = endpoint.endpoint.rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        base = f"{protocol}://{base}"
+    return f"{base}{path}"
+
+
+def endpoint_ws_url(endpoint, path: str, *, protocol: str = "http") -> str:
+    http_url = endpoint_http_url(endpoint, path, protocol=protocol)
+    if http_url.startswith("https://"):
+        return "wss://" + http_url[len("https://") :]
+    return "ws://" + http_url[len("http://") :]
+
+
+def _ws_mask_frame(opcode: int, payload: bytes) -> bytes:
+    mask_key = os.urandom(4)
+    length = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if length < 126:
+        header.append(0x80 | length)
+    elif length < 65536:
+        header.append(0x80 | 126)
+        header.extend(length.to_bytes(2, "big"))
+    else:
+        header.append(0x80 | 127)
+        header.extend(length.to_bytes(8, "big"))
+    header.extend(mask_key)
+    masked = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return bytes(header) + masked
+
+
+async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    head = await reader.readexactly(2)
+    opcode = head[0] & 0x0F
+    masked = (head[1] & 0x80) != 0
+    length = head[1] & 0x7F
+    if length == 126:
+        length = int.from_bytes(await reader.readexactly(2), "big")
+    elif length == 127:
+        length = int.from_bytes(await reader.readexactly(8), "big")
+    mask_key = await reader.readexactly(4) if masked else b""
+    payload = await reader.readexactly(length) if length else b""
+    if masked:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+async def pty_websocket_roundtrip_async(
+    ws_url: str,
+    headers: dict[str, str],
+    marker: str,
+) -> str:
+    parsed = urlsplit(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    base_target = parsed.path or "/"
+    if parsed.query:
+        base_target = f"{base_target}?{parsed.query}"
+
+    last_err: Exception | None = None
+    for attempt in range(4):
+        target = base_target
+        if attempt > 0:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}takeover=1"
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=20.0,
+            )
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt < 3:
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        try:
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req_headers = {
+                "Host": parsed.netloc,
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": ws_key,
+                "Sec-WebSocket-Version": "13",
+            }
+            for k, v in headers.items():
+                if k.lower() not in {"host", "upgrade", "connection"}:
+                    req_headers[k] = v
+
+            lines = [f"GET {target} HTTP/1.1"] + [
+                f"{k}: {v}" for k, v in req_headers.items()
+            ]
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode())
+            await writer.drain()
+
+            status_line = (
+                await asyncio.wait_for(reader.readline(), timeout=20.0)
+            ).decode("latin-1")
+            assert " 101 " in status_line, (
+                f"Expected WebSocket 101 upgrade, got {status_line!r}"
+            )
+            while True:
+                hdr_line = await asyncio.wait_for(reader.readline(), timeout=20.0)
+                if hdr_line in (b"\r\n", b"\n", b""):
+                    break
+
+            resize_payload = json.dumps(
+                {"type": "resize", "cols": 100, "rows": 30}
+            ).encode()
+            writer.write(_ws_mask_frame(0x1, resize_payload))
+            stdin_payload = b"\x00" + f"echo {marker}\n".encode()
+            writer.write(_ws_mask_frame(0x2, stdin_payload))
+            await writer.drain()
+
+            collected: list[str] = []
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                opcode, payload = await asyncio.wait_for(
+                    _ws_read_frame(reader),
+                    timeout=max(0.5, deadline - time.monotonic()),
+                )
+                if opcode == 0x9:
+                    writer.write(_ws_mask_frame(0xA, payload))
+                    await writer.drain()
+                    continue
+                if opcode == 0x8:
+                    break
+                if opcode == 0x2 and payload:
+                    if payload[0] in (0x01, 0x02):
+                        collected.append(payload[1:].decode("utf-8", errors="replace"))
+                    elif payload[0] == 0x03 and len(payload) >= 9:
+                        collected.append(payload[9:].decode("utf-8", errors="replace"))
+                    joined = "".join(collected)
+                    if marker in joined:
+                        writer.write(_ws_mask_frame(0x8, b""))
+                        await writer.drain()
+                        return joined
+            pytest.fail(
+                f"Did not observe PTY stdout marker {marker!r}; collected={''.join(collected)!r}"
+            )
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt < 3:
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+    raise AssertionError(f"PTY WebSocket failed after retries: {last_err}")
+
+
+async def assert_pty_session_roundtrip_async(
+    execd_ep,
+    headers: dict[str, str],
+    *,
+    marker: str,
+    protocol: str = "http",
+    verify_unauthenticated_rejected: bool = True,
+) -> None:
+    if verify_unauthenticated_rejected:
+        unauth_headers = {
+            k: v
+            for k, v in headers.items()
+            if k.lower()
+            not in {"x-execd-access-token", "opensandbox-secure-access"}
+        }
+        async with httpx.AsyncClient(timeout=15.0, trust_env=False) as unauth_client:
+            unauth_resp = await unauth_client.post(
+                endpoint_http_url(execd_ep, "/pty", protocol=protocol),
+                headers=unauth_headers,
+                json={"cwd": "/tmp"},
+            )
+            assert unauth_resp.status_code in (401, 403), unauth_resp.text
+
+    async with httpx.AsyncClient(
+        headers=headers, timeout=20.0, trust_env=False
+    ) as client:
+        create_resp = await client.post(
+            endpoint_http_url(execd_ep, "/pty", protocol=protocol),
+            json={"cwd": "/tmp"},
+        )
+        assert create_resp.status_code in (200, 201), create_resp.text
+        session_id = create_resp.json()["session_id"]
+        assert session_id
+
+        try:
+            status_resp = await client.get(
+                endpoint_http_url(
+                    execd_ep, f"/pty/{session_id}", protocol=protocol
+                )
+            )
+            assert status_resp.status_code == 200, status_resp.text
+            assert status_resp.json()["running"] is True
+
+            ws_url = endpoint_ws_url(
+                execd_ep,
+                f"/pty/{session_id}/ws?since=0",
+                protocol=protocol,
+            )
+            output = await pty_websocket_roundtrip_async(ws_url, headers, marker)
+            assert marker in output
+        finally:
+            del_resp = await client.delete(
+                endpoint_http_url(
+                    execd_ep, f"/pty/{session_id}", protocol=protocol
+                )
+            )
+            assert del_resp.status_code in (200, 204, 404), del_resp.text
+
+
+async def assert_metrics_watch_sse_async(
+    execd_ep,
+    headers: dict[str, str],
+    *,
+    protocol: str = "http",
+    min_samples: int = 2,
+) -> list[dict[str, object]]:
+    samples: list[dict[str, object]] = []
+    async with httpx.AsyncClient(
+        headers={**headers, "Connection": "close"},
+        timeout=35.0,
+        trust_env=False,
+    ) as sse_client:
+        async with sse_client.stream(
+            "GET",
+            endpoint_http_url(execd_ep, "/metrics/watch", protocol=protocol),
+            headers={"Accept": "text/event-stream"},
+        ) as stream:
+            assert stream.status_code == 200
+            async for line in stream.aiter_lines():
+                text = line.strip()
+                if not text:
+                    continue
+                payload_text = (
+                    text[len("data:") :].strip()
+                    if text.startswith("data:")
+                    else text
+                )
+                if not payload_text.startswith("{"):
+                    continue
+                sample = json.loads(payload_text)
+                if "error" in sample and sample["error"]:
+                    pytest.fail(f"/metrics/watch emitted error event: {sample}")
+                assert float(sample["cpu_count"]) > 0
+                assert float(sample["mem_total_mib"]) > 0
+                assert int(sample["timestamp"]) > 0
+                samples.append(sample)
+                if len(samples) >= min_samples:
+                    break
+    assert len(samples) >= min_samples
+    for prev, curr in zip(samples, samples[1:], strict=False):
+        assert int(curr["timestamp"]) >= int(prev["timestamp"])
+    return samples
