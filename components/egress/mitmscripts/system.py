@@ -94,6 +94,9 @@ ACTIVE_VAULT_SUBJECT_HEADER = "X-OpenSandbox-Subject"
 ACTIVE_VAULT_TIMEOUT_MS_ENV = "OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS"
 DEFAULT_ACTIVE_VAULT_TIMEOUT_MS = 250
 ACTIVE_VAULT_TIMEOUT_MS_BOUNDS = (50, 30000)
+ACTIVE_VAULT_MAX_CONCURRENCY_ENV = "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_CONCURRENCY"
+DEFAULT_ACTIVE_VAULT_CONCURRENCY = 8
+ACTIVE_VAULT_CONCURRENCY_BOUNDS = (1, 1024)
 CREDENTIAL_RESOLVE_PATH = "/credential-vault/_resolve"
 # Mirrors the Go resolver timeout env (seconds, 1..120, default 2); the fixed
 # margin lets the egress deliver its own timeout classification first.
@@ -892,8 +895,13 @@ _active_vault_flights_state: (
 def _get_active_vault_executor() -> ThreadPoolExecutor:
     global _active_vault_executor
     if _active_vault_executor is None:
+        workers = _env_int_range(
+            ACTIVE_VAULT_MAX_CONCURRENCY_ENV,
+            DEFAULT_ACTIVE_VAULT_CONCURRENCY,
+            ACTIVE_VAULT_CONCURRENCY_BOUNDS,
+        )
         _active_vault_executor = ThreadPoolExecutor(
-            max_workers=8, thread_name_prefix="active-vault"
+            max_workers=workers, thread_name_prefix="active-vault"
         )
     return _active_vault_executor
 
@@ -1421,7 +1429,11 @@ def _env_int_range(name: str, default: int, bounds: tuple[int, int]) -> int:
     raw = os.environ.get(name, "").strip()
     if not raw or _ENV_INT_RE.fullmatch(raw) is None:
         return default
-    value = int(raw)
+    try:
+        value = int(raw)
+    except ValueError:
+        # Python may reject an integer string exceeding its digit limit.
+        return default
     if not bounds[0] <= value <= bounds[1]:
         return default
     return value

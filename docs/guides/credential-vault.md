@@ -224,6 +224,7 @@ On every matching request, egress calls `POST /resolve` on the resolver with `{s
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT` | `2` | Integer seconds (`1`–`120`) per exchange `POST /resolve` call. |
 | `OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY` | `32` | Process-wide concurrent exchange resolves (`1`–`1024`); Fast Sandbox automatically derives a per-sandbox cap of `max(1, limit/4)` when `limit > 1` (`8` by default). |
 | `OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS` | `250` | Integer milliseconds (`50`–`30000`) total wait budget per request for active-vault UDS lookups in classic pull mode (including requests coalesced behind an in-flight lookup); raise under heavy CPU contention to reduce fail-closed `503` spikes. |
+| `OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_CONCURRENCY` | `8` | Dedicated active-vault UDS worker limit (`1`–`1024`) in classic pull mode. Raising it allows more concurrent lookups across distinct Fast Sandbox IPs, but does not increase lookup concurrency in a single-sandbox sidecar, which uses one shared key. Threads are created on demand and remain in the pool until it shuts down. Set in the egress process environment before startup. Invalid values retain the default; the timeout and same-key serialization are unchanged. |
 
 ### Prepare for scoped-match enforcement
 

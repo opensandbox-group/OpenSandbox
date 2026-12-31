@@ -3437,6 +3437,116 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
         vault.subject = subject
         return vault
 
+    def test_env_int_range_oversized_integer_uses_default(self) -> None:
+        system = _load_system_module()
+        env = system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV
+        with mock.patch.dict(os.environ, {env: "9" * 5000}):
+            self.assertEqual(
+                system.DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+                system._env_int_range(
+                    env,
+                    system.DEFAULT_CREDENTIAL_RESOLVER_CONCURRENCY,
+                    system.CREDENTIAL_RESOLVER_CONCURRENCY_BOUNDS,
+                ),
+            )
+
+    def test_active_vault_executor_config_and_restart(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        env = "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_CONCURRENCY"
+        cases = (
+            (None, 8), ("", 8), ("8", 8), ("1", 1), ("1024", 1024),
+            ("0", 8), ("-1", 8), ("1025", 8), ("2.5", 8), ("bad", 8),
+            ("9" * 5000, 8),
+        )
+
+        for raw, expected in cases:
+            with self.subTest(value=(raw[:20] if raw else raw)):
+                with mock.patch.dict(os.environ), mock.patch.object(
+                    system, "ThreadPoolExecutor", wraps=concurrent.futures.ThreadPoolExecutor
+                ) as factory:
+                    os.environ.pop(env, None)
+                    if raw is not None:
+                        os.environ[env] = raw
+                    try:
+                        first = system._get_active_vault_executor()
+                        factory.assert_called_once_with(
+                            max_workers=expected, thread_name_prefix="active-vault"
+                        )
+
+                        # An existing pool is reused; the next one reads the new setting.
+                        os.environ[env] = "3"
+                        self.assertIs(first, system._get_active_vault_executor())
+                        factory.assert_called_once()
+                        system.done()
+                        self.assertIsNone(system._active_vault_executor)
+                        self.assertIsNot(first, system._get_active_vault_executor())
+                        self.assertEqual(
+                            mock.call(max_workers=3, thread_name_prefix="active-vault"),
+                            factory.call_args,
+                        )
+                    finally:
+                        system.done()
+
+    def test_configured_active_vault_workers_serve_distinct_ip_burst(self) -> None:
+        system = _load_system_module()
+        system._set_fast_sandbox_mode(True)
+        self.addCleanup(system.done)
+        ips = [f"10.0.0.{n}" for n in range(1, 13)]
+
+        async def scenario() -> None:
+            loop = asyncio.get_running_loop()
+            entered = set()
+            lock = threading.Lock()
+            all_entered = asyncio.Event()
+            release = threading.Event()
+
+            def gated_fetch(client_ip=None, _cached=None):
+                with lock:
+                    entered.add(client_ip)
+                    if len(entered) == len(ips):
+                        loop.call_soon_threadsafe(all_entered.set)
+                if not release.wait(timeout=15):
+                    raise RuntimeError("test did not release the vault lookup")
+                index = ips.index(client_ip)
+                return self._make_vault(system, index + 1, f"token-{index}", f"sbx-{index}")
+
+            system._fetch_active_vault = gated_fetch
+            flows = []
+            for ip in ips:
+                flow = _Flow()
+                flow.response = None
+                flow.client_conn = types.SimpleNamespace(peername=(ip, 5000), sni=flow.request.host)
+                flows.append(flow)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "OPENSANDBOX_EGRESS_ACTIVE_VAULT_MAX_CONCURRENCY": "12",
+                    system.ACTIVE_VAULT_TIMEOUT_MS_ENV: "10000",
+                },
+            ):
+                tasks = [
+                    asyncio.create_task(system._raw_requestheaders(flow)) for flow in flows
+                ]
+                try:
+                    # All 12 lookups must be admitted before any can return.
+                    await asyncio.wait_for(all_entered.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    self.fail(f"only {len(entered)} of {len(ips)} lookups entered the pool")
+                finally:
+                    release.set()
+                    await asyncio.gather(*tasks)
+
+            self.assertEqual(set(ips), entered)
+            for index, flow in enumerate(flows):
+                self.assertIsNone(flow.response)
+                self.assertEqual(f"token-{index}", flow.request.headers.get("Private-Token"))
+                self.assertEqual(f"sbx-{index}", flow.metadata[system.FLOW_SUBJECT_KEY])
+            self.assertEqual({}, system._active_vault_flights()._slots)
+
+        asyncio.run(scenario())
+
     def test_pull_requestheaders_does_not_block_event_loop(self) -> None:
         system = _load_system_module()
         vault = self._make_vault(system, 11, "async-secret")
@@ -3573,7 +3683,8 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
             self.assertEqual(2, counts["10.0.0.5"])
             self.assertEqual(1, counts["10.0.0.6"])
 
-        asyncio.run(scenario())
+        with mock.patch.dict(os.environ, {system.ACTIVE_VAULT_MAX_CONCURRENCY_ENV: "2"}):
+            asyncio.run(scenario())
 
     def test_active_vault_timeout_env_and_cancelled_leader(self) -> None:
         system = _load_system_module()
