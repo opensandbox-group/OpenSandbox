@@ -26,6 +26,7 @@ from app.history import reconcile
 from app.history.store import close_history_pool, init_history_pool
 from app.image_catalog import init_image_catalog
 from app.lifecycle import LifecycleClient, bind_http_client
+from app.origin import OriginCheckMiddleware
 from app.platform_settings import init_platform_settings
 from app.routes import admin, auth, history, images, platform, pools, sandboxes, shell, snapshots
 
@@ -83,6 +84,7 @@ async def version() -> dict:
 
 
 settings = get_settings()
+app.add_middleware(OriginCheckMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins_list,
