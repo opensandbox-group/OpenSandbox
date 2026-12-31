@@ -323,6 +323,26 @@ func TestHandlePolicy_AppliesNftAndUpdatesProxy(t *testing.T) {
 	require.Equal(t, policy.ActionDeny, proxy.updated.DefaultAction, "unexpected defaultAction")
 }
 
+func TestHandlePolicy_GetReturnsAnEmptyRuleList(t *testing.T) {
+	for _, body := range []string{``, `{}`, `{"defaultAction":"allow"}`} {
+		t.Run("POST "+body, func(t *testing.T) {
+			srv := &policyServer{proxy: &stubProxy{}, nft: &stubNft{}, enforcementMode: "dns+nft"}
+			w := httptest.NewRecorder()
+			srv.handlePolicy(w, httptest.NewRequest(http.MethodPost, "/policy", strings.NewReader(body)))
+			require.Equal(t, http.StatusOK, w.Code)
+
+			w = httptest.NewRecorder()
+			srv.handlePolicy(w, httptest.NewRequest(http.MethodGet, "/policy", nil))
+			require.Equal(t, http.StatusOK, w.Code)
+			var got struct {
+				Policy map[string]json.RawMessage `json:"policy"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+			require.Equal(t, `[]`, string(got.Policy["egress"]))
+		})
+	}
+}
+
 func TestHandlePolicy_NftFailureReturns500(t *testing.T) {
 	proxy := &stubProxy{}
 	nft := &stubNft{err: errors.New("boom")}
