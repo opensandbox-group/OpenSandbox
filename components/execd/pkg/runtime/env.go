@@ -15,9 +15,12 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/alibaba/opensandbox/execd/pkg/binding"
 	"github.com/alibaba/opensandbox/execd/pkg/isolation"
@@ -37,13 +40,32 @@ func loadExtraEnvFromFile() map[string]string {
 		return nil
 	}
 
-	data, err := os.ReadFile(resolvedPath)
+	data, err := readEnvFile(resolvedPath)
 	if err != nil {
 		log.Warn("EXECD_ENVS: failed to read file %s: %v", resolvedPath, err)
 		return nil
 	}
 
 	return parseEnvFile(string(data))
+}
+
+// readEnvFile reads the env file, which sandbox code can replace. Every
+// command, session and PTY start reads it, so O_NONBLOCK keeps a FIFO in its
+// place from blocking the open, and only a regular file is read.
+func readEnvFile(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	return io.ReadAll(f)
 }
 
 // parseEnvFile parses KEY=VALUE entries from an EXECD_ENVS file body.
