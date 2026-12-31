@@ -217,13 +217,16 @@ async def assert_pty_session_roundtrip_async(
         assert session_id
 
         try:
-            status_resp = await client.get(
+            # execd starts the PTY shell lazily on the first WebSocket attach,
+            # so running is False right after POST /pty and True after attach.
+            status_before = await client.get(
                 endpoint_http_url(
                     execd_ep, f"/pty/{session_id}", protocol=protocol
                 )
             )
-            assert status_resp.status_code == 200, status_resp.text
-            assert status_resp.json()["running"] is True
+            assert status_before.status_code == 200, status_before.text
+            assert status_before.json()["session_id"] == session_id
+            assert status_before.json()["running"] is False
 
             ws_url = endpoint_ws_url(
                 execd_ep,
@@ -232,6 +235,15 @@ async def assert_pty_session_roundtrip_async(
             )
             output = await pty_websocket_roundtrip_async(ws_url, headers, marker)
             assert marker in output
+
+            status_after = await client.get(
+                endpoint_http_url(
+                    execd_ep, f"/pty/{session_id}", protocol=protocol
+                )
+            )
+            assert status_after.status_code == 200, status_after.text
+            assert status_after.json()["running"] is True
+            assert int(status_after.json()["output_offset"]) > 0
         finally:
             del_resp = await client.delete(
                 endpoint_http_url(
@@ -239,6 +251,13 @@ async def assert_pty_session_roundtrip_async(
                 )
             )
             assert del_resp.status_code in (200, 204, 404), del_resp.text
+
+        gone_resp = await client.get(
+            endpoint_http_url(
+                execd_ep, f"/pty/{session_id}", protocol=protocol
+            )
+        )
+        assert gone_resp.status_code == 404, gone_resp.text
 
 
 async def assert_metrics_watch_sse_async(
