@@ -31,6 +31,21 @@ k8s_e2e_export_kubeconfig() {
   fi
 }
 
+# Resolve the Kind control-plane container IP when directly routable from the
+# runner host (Linux CI). Direct NodePort access avoids kubectl port-forward's
+# SPDY multiplexer wedging ("error creating error stream: Timeout occurred")
+# after half-closed SSE watch streams; macOS Docker Desktop falls back to
+# kubectl port-forward automatically.
+k8s_e2e_resolve_routable_kind_node_ip() {
+  local node_ip
+  node_ip="$(kubectl get node "${KIND_CLUSTER}-control-plane" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)"
+  if [ -n "${node_ip}" ] && curl -sk --connect-timeout 2 "https://${node_ip}:6443/livez" >/dev/null 2>&1; then
+    printf '%s' "${node_ip}"
+    return 0
+  fi
+  return 1
+}
+
 k8s_e2e_setup_kind_and_controller() {
   cd "${REPO_ROOT}/kubernetes"
   make setup-test-e2e KIND_CLUSTER="${KIND_CLUSTER}" KIND_K8S_VERSION="${KIND_K8S_VERSION}"
@@ -191,6 +206,9 @@ server:
     tag: "${SERVER_IMG_TAG}"
     pullPolicy: IfNotPresent
   replicaCount: 1
+  service:
+    type: NodePort
+    nodePort: ${SERVER_NODE_PORT:-30080}
   resources:
     limits:
       cpu: "1"
@@ -276,6 +294,10 @@ EOF
 gateway:
   dataplaneNamespace: "${E2E_NAMESPACE}"
   replicaCount: 1
+  service:
+    type: NodePort
+    port: 80
+    nodePort: ${GATEWAY_NODE_PORT:-30081}
   gatewayRouteMode: "${E2E_GATEWAY_ROUTE_MODE:-header}"
   image:
     repository: ${INGRESS_IMG_REPOSITORY}

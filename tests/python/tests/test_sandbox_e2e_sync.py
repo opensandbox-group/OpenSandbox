@@ -101,7 +101,7 @@ class TestSandboxE2ESync:
             image=SandboxImageSpec(get_sandbox_image()),
             resource=get_e2e_sandbox_resource(),
             connection_config=cls.connection_config,
-            timeout=timedelta(minutes=5),
+            timeout=timedelta(minutes=15),
             ready_timeout=timedelta(seconds=60),
             metadata={"tag": "sync-e2e", "drop_me": "initial"},
             env={"E2E_TEST": "true", "EXECD_API_GRACE_SHUTDOWN": "3s"},
@@ -215,6 +215,7 @@ class TestSandboxE2ESync:
             file_path, range_header="bytes=2-5"
         )
         assert partial == b"2345"
+        self.sandbox.files.delete_files([file_path])
 
         assert isinstance(self.sandbox.files, WatchFilesystemSync)
         watched_target = f"{work_dir}/event.txt"
@@ -228,9 +229,6 @@ class TestSandboxE2ESync:
                     matched = True
                     break
             assert matched
-
-        self.sandbox.files.delete_files([file_path, watched_target])
-        self.sandbox.files.delete_directories([work_dir])
 
     @pytest.mark.timeout(60)
     @pytest.mark.order(4)

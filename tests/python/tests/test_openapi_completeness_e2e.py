@@ -150,7 +150,7 @@ async def _pty_websocket_roundtrip(
         base_target = f"{base_target}?{parsed.query}"
 
     last_err: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(4):
         target = base_target
         if attempt > 0:
             sep = "&" if "?" in target else "?"
@@ -158,11 +158,11 @@ async def _pty_websocket_roundtrip(
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port),
-                timeout=15.0,
+                timeout=20.0,
             )
         except (TimeoutError, OSError) as exc:
             last_err = exc
-            if attempt == 0:
+            if attempt < 3:
                 await asyncio.sleep(1.0)
                 continue
             raise
@@ -186,13 +186,13 @@ async def _pty_websocket_roundtrip(
             await writer.drain()
 
             status_line = (
-                await asyncio.wait_for(reader.readline(), timeout=15.0)
+                await asyncio.wait_for(reader.readline(), timeout=20.0)
             ).decode("latin-1")
             assert " 101 " in status_line, (
                 f"Expected WebSocket 101 upgrade, got {status_line!r}"
             )
             while True:
-                hdr_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+                hdr_line = await asyncio.wait_for(reader.readline(), timeout=20.0)
                 if hdr_line in (b"\r\n", b"\n", b""):
                     break
 
@@ -234,7 +234,7 @@ async def _pty_websocket_roundtrip(
             )
         except (TimeoutError, OSError) as exc:
             last_err = exc
-            if attempt == 0:
+            if attempt < 3:
                 await asyncio.sleep(1.0)
                 continue
             raise
@@ -809,7 +809,7 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
             image=SandboxImageSpec(get_sandbox_image()),
             resource=get_e2e_sandbox_resource(),
             connection_config=cls.connection_config,
-            timeout=timedelta(minutes=5),
+            timeout=timedelta(minutes=15),
             ready_timeout=timedelta(seconds=90),
             lifecycle=lifecycle,
             secure_access=is_secure_access_verifiable(),
@@ -822,7 +822,55 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
                     await cls.sandbox.destroy()
                 except Exception:
                     pass
+            cls.sandbox = None
+            cls.connection_config = None
 
+    @pytest.mark.order(1)
+    async def test_pty_session_http_and_websocket_smoke(self) -> None:
+        """Exercise out-of-spec /pty HTTP + WebSocket routes before any SSE watch streams."""
+        assert self.sandbox is not None
+        execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
+        headers = execd_ep.build_request_headers(self.connection_config)
+
+        async with httpx.AsyncClient(
+            headers=headers,
+            timeout=30.0,
+            trust_env=False,
+            transport=non_closing_async_transport(
+                self.sandbox.connection_config.transport
+            ),
+        ) as pty_client:
+            create_pty = await pty_client.post(
+                _endpoint_url(execd_ep, "/pty"),
+                json={"cwd": "/tmp"},
+            )
+            assert create_pty.status_code == 201, create_pty.text
+            session_id = create_pty.json()["session_id"]
+            assert isinstance(session_id, str) and session_id
+
+            try:
+                status_before = await pty_client.get(
+                    _endpoint_url(execd_ep, f"/pty/{session_id}")
+                )
+                assert status_before.status_code == 200
+                assert status_before.json()["session_id"] == session_id
+
+                ws_url = _endpoint_url(execd_ep, f"/pty/{session_id}/ws")
+                marker = f"pty-ws-ok-{uuid4().hex[:8]}"
+                output = await _pty_websocket_roundtrip(ws_url, headers, marker)
+                assert marker in output
+            finally:
+                del_pty = await pty_client.delete(
+                    _endpoint_url(execd_ep, f"/pty/{session_id}")
+                )
+                assert del_pty.status_code in (200, 204)
+
+            after_del = await pty_client.get(
+                _endpoint_url(execd_ep, f"/pty/{session_id}")
+            )
+            assert after_del.status_code == 404
+
+    @pytest.mark.order(2)
     async def test_lifecycle_hooks_and_status_endpoint(self) -> None:
         assert self.sandbox is not None
         execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
@@ -869,6 +917,7 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
                 == "tick"
             )
 
+    @pytest.mark.order(3)
     async def test_command_argv_uid_gid_timeout_request_id_and_cursor_logs(self) -> None:
         assert self.sandbox is not None
         execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
@@ -956,6 +1005,7 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
         )
         assert empty_tail.content == ""
 
+    @pytest.mark.order(4)
     async def test_standard_directory_list_and_download_conditional_semantics(
         self,
     ) -> None:
@@ -1060,6 +1110,7 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
         finally:
             await self.sandbox.commands.run(f"rm -rf {base_dir} {outside_dir}")
 
+    @pytest.mark.order(5)
     async def test_identity_scoped_filesystem_all_twelve_endpoints(self) -> None:
         """Exercise all 12 /v1/filesystem/{uid}/{gid}/* endpoints and OS permission enforcement."""
         assert self.sandbox is not None
@@ -1170,55 +1221,13 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
         )
         assert after_dir_del == []
 
-    async def test_metrics_watch_sse_and_pty_session_smoke(self) -> None:
-        """Exercise out-of-spec /pty HTTP + WebSocket routes and GET /metrics/watch SSE stream."""
+    @pytest.mark.order(6)
+    async def test_metrics_watch_sse_stream(self) -> None:
+        """Exercise GET /metrics/watch SSE stream right before class teardown."""
         assert self.sandbox is not None
         execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
         headers = execd_ep.build_request_headers(self.connection_config)
 
-        # 1. Out-of-spec /pty HTTP + WebSocket lifecycle smoke first, reusing the
-        # sandbox's retry-enabled keep-alive transport so kubectl port-forward
-        # does not stall opening new SPDY streams after an aborted SSE stream.
-        async with httpx.AsyncClient(
-            headers=headers,
-            timeout=30.0,
-            trust_env=False,
-            transport=non_closing_async_transport(
-                self.sandbox.connection_config.transport
-            ),
-        ) as pty_client:
-            create_pty = await pty_client.post(
-                _endpoint_url(execd_ep, "/pty"),
-                json={"cwd": "/tmp"},
-            )
-            assert create_pty.status_code == 201, create_pty.text
-            session_id = create_pty.json()["session_id"]
-            assert isinstance(session_id, str) and session_id
-
-            try:
-                status_before = await pty_client.get(
-                    _endpoint_url(execd_ep, f"/pty/{session_id}")
-                )
-                assert status_before.status_code == 200
-                assert status_before.json()["session_id"] == session_id
-
-                ws_url = _endpoint_url(execd_ep, f"/pty/{session_id}/ws")
-                marker = f"pty-ws-ok-{uuid4().hex[:8]}"
-                output = await _pty_websocket_roundtrip(ws_url, headers, marker)
-                assert marker in output
-            finally:
-                del_pty = await pty_client.delete(
-                    _endpoint_url(execd_ep, f"/pty/{session_id}")
-                )
-                assert del_pty.status_code in (200, 204)
-
-            after_del = await pty_client.get(
-                _endpoint_url(execd_ep, f"/pty/{session_id}")
-            )
-            assert after_del.status_code == 404
-
-        # 2. GET /metrics/watch SSE stream (1-second cadence), run last right
-        # before class teardown destroys the sandbox.
         samples: list[dict[str, object]] = []
         async with httpx.AsyncClient(
             headers={**headers, "Connection": "close"},

@@ -201,7 +201,11 @@ def assert_secure_access_sync(
     tampered_ep, tampered_headers = tamper_signed_endpoint(signed_ep)
     tampered_ping_url = endpoint_url(tampered_ep, "/ping", protocol)
 
-    with httpx.Client(trust_env=False, timeout=30) as client:
+    with httpx.Client(
+        trust_env=False,
+        timeout=30,
+        limits=httpx.Limits(max_keepalive_connections=0),
+    ) as client:
         # Static header enforcement on gateway /ping
         missing = client.get(
             ping_url, headers=strip_headers(ep_execd.headers, SECURE_ACCESS_HEADER)
@@ -306,7 +310,10 @@ def assert_secure_access_sync(
         sleep_for = short_exp + SHORT_SIGNED_EXPIRY_GRACE_SECONDS - time.time()
         if sleep_for > 0:
             time.sleep(sleep_for)
-        after_exp = client.get(short_url, headers=short_headers)
+        try:
+            after_exp = client.get(short_url, headers=short_headers)
+        except httpx.TransportError:
+            after_exp = client.get(short_url, headers=short_headers)
         assert after_exp.status_code == 401, (
             f"expired signed endpoint must return 401, got {after_exp.status_code}"
         )
@@ -338,7 +345,11 @@ async def assert_secure_access_async(
     tampered_ep, tampered_headers = tamper_signed_endpoint(signed_ep)
     tampered_ping_url = endpoint_url(tampered_ep, "/ping", protocol)
 
-    async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+    async with httpx.AsyncClient(
+        trust_env=False,
+        timeout=30,
+        limits=httpx.Limits(max_keepalive_connections=0),
+    ) as client:
         missing = await client.get(
             ping_url, headers=strip_headers(ep_execd.headers, SECURE_ACCESS_HEADER)
         )
