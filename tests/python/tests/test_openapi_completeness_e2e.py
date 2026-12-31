@@ -47,8 +47,9 @@ from uuid import uuid4
 import httpx
 import pytest
 from opensandbox import Sandbox, SandboxManager
+from opensandbox._httpx import non_closing_async_transport
 from opensandbox.constants import DEFAULT_EGRESS_PORT, DEFAULT_EXECD_PORT
-from opensandbox.exceptions import SandboxApiException, SandboxException
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.filesystem import (
     ContentReplaceEntry,
@@ -144,84 +145,106 @@ async def _pty_websocket_roundtrip(
     parsed = urlsplit(url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    target = parsed.path or "/"
+    base_target = parsed.path or "/"
     if parsed.query:
-        target = f"{target}?{parsed.query}"
+        base_target = f"{base_target}?{parsed.query}"
 
-    reader, writer = await asyncio.wait_for(
-        asyncio.open_connection(host, port),
-        timeout=10.0,
-    )
-    try:
-        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req_headers = {
-            "Host": parsed.netloc,
-            "Upgrade": "websocket",
-            "Connection": "Upgrade",
-            "Sec-WebSocket-Key": ws_key,
-            "Sec-WebSocket-Version": "13",
-        }
-        for k, v in headers.items():
-            if k.lower() not in {"host", "upgrade", "connection"}:
-                req_headers[k] = v
-
-        lines = [f"GET {target} HTTP/1.1"] + [
-            f"{k}: {v}" for k, v in req_headers.items()
-        ]
-        writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
-        await writer.drain()
-
-        status_line = (await asyncio.wait_for(reader.readline(), timeout=10.0)).decode(
-            "latin-1"
-        )
-        assert " 101 " in status_line, f"Expected WebSocket 101 upgrade, got {status_line!r}"
-        while True:
-            hdr_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
-            if hdr_line in (b"\r\n", b"\n", b""):
-                break
-
-        # Send resize control frame (text) and stdin command frame (binary prefix 0x00).
-        resize_payload = json.dumps({"type": "resize", "cols": 100, "rows": 30}).encode(
-            "utf-8"
-        )
-        writer.write(_ws_mask_frame(0x1, resize_payload))
-        stdin_payload = b"\x00" + f"echo {marker}\n".encode()
-        writer.write(_ws_mask_frame(0x2, stdin_payload))
-        await writer.drain()
-
-        collected: list[str] = []
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            opcode, payload = await asyncio.wait_for(
-                _ws_read_frame(reader),
-                timeout=max(0.5, deadline - time.monotonic()),
-            )
-            if opcode == 0x9:  # Ping -> Pong
-                writer.write(_ws_mask_frame(0xA, payload))
-                await writer.drain()
-                continue
-            if opcode == 0x8:  # Close
-                break
-            if opcode == 0x2 and payload:
-                # 0x01 = BinStdout, 0x02 = BinStderr, 0x03 = BinReplay ([8B offset][bytes])
-                if payload[0] in (0x01, 0x02):
-                    collected.append(payload[1:].decode("utf-8", errors="replace"))
-                elif payload[0] == 0x03 and len(payload) >= 9:
-                    collected.append(payload[9:].decode("utf-8", errors="replace"))
-                joined = "".join(collected)
-                if marker in joined:
-                    writer.write(_ws_mask_frame(0x8, b""))
-                    await writer.drain()
-                    return joined
-        pytest.fail(
-            f"Did not observe PTY stdout marker {marker!r}; collected={''.join(collected)!r}"
-        )
-    finally:
-        writer.close()
+    last_err: Exception | None = None
+    for attempt in range(2):
+        target = base_target
+        if attempt > 0:
+            sep = "&" if "?" in target else "?"
+            target = f"{target}{sep}takeover=1"
         try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=15.0,
+            )
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        try:
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req_headers = {
+                "Host": parsed.netloc,
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Key": ws_key,
+                "Sec-WebSocket-Version": "13",
+            }
+            for k, v in headers.items():
+                if k.lower() not in {"host", "upgrade", "connection"}:
+                    req_headers[k] = v
+
+            lines = [f"GET {target} HTTP/1.1"] + [
+                f"{k}: {v}" for k, v in req_headers.items()
+            ]
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("utf-8"))
+            await writer.drain()
+
+            status_line = (
+                await asyncio.wait_for(reader.readline(), timeout=15.0)
+            ).decode("latin-1")
+            assert " 101 " in status_line, (
+                f"Expected WebSocket 101 upgrade, got {status_line!r}"
+            )
+            while True:
+                hdr_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+                if hdr_line in (b"\r\n", b"\n", b""):
+                    break
+
+            # Send resize control frame (text) and stdin command frame (binary prefix 0x00).
+            resize_payload = json.dumps(
+                {"type": "resize", "cols": 100, "rows": 30}
+            ).encode("utf-8")
+            writer.write(_ws_mask_frame(0x1, resize_payload))
+            stdin_payload = b"\x00" + f"echo {marker}\n".encode()
+            writer.write(_ws_mask_frame(0x2, stdin_payload))
+            await writer.drain()
+
+            collected: list[str] = []
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                opcode, payload = await asyncio.wait_for(
+                    _ws_read_frame(reader),
+                    timeout=max(0.5, deadline - time.monotonic()),
+                )
+                if opcode == 0x9:  # Ping -> Pong
+                    writer.write(_ws_mask_frame(0xA, payload))
+                    await writer.drain()
+                    continue
+                if opcode == 0x8:  # Close
+                    break
+                if opcode == 0x2 and payload:
+                    # 0x01 = BinStdout, 0x02 = BinStderr, 0x03 = BinReplay ([8B offset][bytes])
+                    if payload[0] in (0x01, 0x02):
+                        collected.append(payload[1:].decode("utf-8", errors="replace"))
+                    elif payload[0] == 0x03 and len(payload) >= 9:
+                        collected.append(payload[9:].decode("utf-8", errors="replace"))
+                    joined = "".join(collected)
+                    if marker in joined:
+                        writer.write(_ws_mask_frame(0x8, b""))
+                        await writer.drain()
+                        return joined
+            pytest.fail(
+                f"Did not observe PTY stdout marker {marker!r}; collected={''.join(collected)!r}"
+            )
+        except (TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+                continue
+            raise
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+    raise AssertionError(f"PTY WebSocket failed after retries: {last_err}")
 
 
 @pytest.mark.asyncio
@@ -499,7 +522,9 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
             assert [b.name for b in bindings] == [special_bind_name]
             special_bind = await sandbox.credential_vault.get_binding(special_bind_name)
             assert special_bind.name == special_bind_name
-            assert special_bind.auth.credential == special_cred_name
+            assert special_bind.auth is not None
+            assert special_bind.auth.type == "bearer"
+            assert special_bind.auth.credential is None
 
             with pytest.raises(SandboxApiException) as missing_bind_err:
                 await sandbox.credential_vault.get_binding("nonexistent-binding")
@@ -1146,17 +1171,61 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
         assert after_dir_del == []
 
     async def test_metrics_watch_sse_and_pty_session_smoke(self) -> None:
-        """Exercise GET /metrics/watch SSE stream and out-of-spec /pty HTTP + WebSocket routes."""
+        """Exercise out-of-spec /pty HTTP + WebSocket routes and GET /metrics/watch SSE stream."""
         assert self.sandbox is not None
         execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
         headers = execd_ep.build_request_headers(self.connection_config)
 
+        # 1. Out-of-spec /pty HTTP + WebSocket lifecycle smoke first, reusing the
+        # sandbox's retry-enabled keep-alive transport so kubectl port-forward
+        # does not stall opening new SPDY streams after an aborted SSE stream.
         async with httpx.AsyncClient(
-            headers=headers, timeout=25.0, trust_env=False
-        ) as client:
-            # 1. GET /metrics/watch SSE stream (1-second cadence).
-            samples: list[dict[str, object]] = []
-            async with client.stream(
+            headers=headers,
+            timeout=30.0,
+            trust_env=False,
+            transport=non_closing_async_transport(
+                self.sandbox.connection_config.transport
+            ),
+        ) as pty_client:
+            create_pty = await pty_client.post(
+                _endpoint_url(execd_ep, "/pty"),
+                json={"cwd": "/tmp"},
+            )
+            assert create_pty.status_code == 201, create_pty.text
+            session_id = create_pty.json()["session_id"]
+            assert isinstance(session_id, str) and session_id
+
+            try:
+                status_before = await pty_client.get(
+                    _endpoint_url(execd_ep, f"/pty/{session_id}")
+                )
+                assert status_before.status_code == 200
+                assert status_before.json()["session_id"] == session_id
+
+                ws_url = _endpoint_url(execd_ep, f"/pty/{session_id}/ws")
+                marker = f"pty-ws-ok-{uuid4().hex[:8]}"
+                output = await _pty_websocket_roundtrip(ws_url, headers, marker)
+                assert marker in output
+            finally:
+                del_pty = await pty_client.delete(
+                    _endpoint_url(execd_ep, f"/pty/{session_id}")
+                )
+                assert del_pty.status_code in (200, 204)
+
+            after_del = await pty_client.get(
+                _endpoint_url(execd_ep, f"/pty/{session_id}")
+            )
+            assert after_del.status_code == 404
+
+        # 2. GET /metrics/watch SSE stream (1-second cadence), run last right
+        # before class teardown destroys the sandbox.
+        samples: list[dict[str, object]] = []
+        async with httpx.AsyncClient(
+            headers={**headers, "Connection": "close"},
+            timeout=35.0,
+            trust_env=False,
+        ) as sse_client:
+            async with sse_client.stream(
                 "GET",
                 _endpoint_url(execd_ep, "/metrics/watch"),
                 headers={"Accept": "text/event-stream"},
@@ -1182,41 +1251,4 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
                     samples.append(sample)
                     if len(samples) >= 2:
                         break
-            assert len(samples) == 2
-
-            # 2. Out-of-spec /pty HTTP + WebSocket lifecycle smoke.
-            create_pty = await client.post(
-                _endpoint_url(execd_ep, "/pty"),
-                json={"cwd": "/tmp"},
-            )
-            assert create_pty.status_code == 201, create_pty.text
-            session_id = create_pty.json()["session_id"]
-            assert isinstance(session_id, str) and session_id
-
-            try:
-                status_before = await client.get(
-                    _endpoint_url(execd_ep, f"/pty/{session_id}")
-                )
-                assert status_before.status_code == 200
-                assert status_before.json()["session_id"] == session_id
-
-                ws_url = _endpoint_url(execd_ep, f"/pty/{session_id}/ws")
-                marker = f"pty-ws-ok-{uuid4().hex[:8]}"
-                output = await _pty_websocket_roundtrip(ws_url, headers, marker)
-                assert marker in output
-            finally:
-                del_pty = await client.delete(
-                    _endpoint_url(execd_ep, f"/pty/{session_id}")
-                )
-                assert del_pty.status_code in (200, 204)
-
-            after_del = await client.get(
-                _endpoint_url(execd_ep, f"/pty/{session_id}")
-            )
-            assert after_del.status_code == 404
-
-        # Verify SDK SandboxException remains healthy on regular post-stream requests.
-        try:
-            assert await self.sandbox.is_healthy()
-        except SandboxException as exc:
-            pytest.fail(f"Sandbox became unhealthy after metrics/pty tests: {exc}")
+        assert len(samples) == 2

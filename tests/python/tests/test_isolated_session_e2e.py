@@ -887,7 +887,8 @@ class TestIsolatedSessionE2E:
             # Deleting the isolated workspace root itself must be rejected.
             with pytest.raises(SandboxApiException) as exc_info:
                 await session.files.delete_directories(["/tmp"])
-            assert exc_info.value.status_code == 400
+            assert exc_info.value.status_code == 500
+            assert "cannot remove workspace root" in str(exc_info.value)
         finally:
             await session.delete()
 

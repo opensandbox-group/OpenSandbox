@@ -46,10 +46,10 @@ from tests.base_e2e_test import (
     TEST_API_KEY,
     TEST_DOMAIN,
     TEST_PROTOCOL,
-    create_connection_config_sync,
     get_e2e_sandbox_resource,
     get_sandbox_image,
     is_secure_access_verifiable,
+    should_use_server_proxy,
 )
 from tests.support.secure_access_assertions import assert_secure_access_sync
 
@@ -80,12 +80,23 @@ class TestSandboxE2ESync:
             cfg = request.cls.connection_config
             if cfg is not None:
                 cfg.close_transport_if_owned()
+            request.cls.sandbox = None
+            request.cls.connection_config = None
+            request.cls._setup_done = False
 
     @classmethod
     def _ensure_sandbox_created(cls) -> None:
         if cls._setup_done:
             return
-        cls.connection_config = create_connection_config_sync()
+        # Leave transport unset so SandboxSync builds the default RetrySyncTransport
+        # stack (resilient to transient kubectl port-forward connection resets).
+        cls.connection_config = ConnectionConfigSync(
+            domain=TEST_DOMAIN,
+            api_key=TEST_API_KEY,
+            request_timeout=timedelta(minutes=3),
+            protocol=TEST_PROTOCOL,
+            use_server_proxy=should_use_server_proxy(),
+        )
         cls.sandbox = SandboxSync.create(
             image=SandboxImageSpec(get_sandbox_image()),
             resource=get_e2e_sandbox_resource(),
@@ -113,7 +124,11 @@ class TestSandboxE2ESync:
         endpoint = self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
         assert endpoint.endpoint
         if is_secure_access_verifiable():
-            assert_secure_access_sync(self.sandbox, self.connection_config)
+            assert_secure_access_sync(
+                self.sandbox,
+                protocol=TEST_PROTOCOL,
+                expect_execd_token=True,
+            )
 
         patched = self.sandbox.patch_metadata({"sync_key": "v1", "drop_me": None})
         assert patched.metadata == {"tag": "sync-e2e", "sync_key": "v1"}
