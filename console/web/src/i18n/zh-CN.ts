@@ -112,6 +112,7 @@ export const zhCN: Messages = {
   'sandboxCreate.namePlaceholder': '名称',
 
   // Sandbox detail page.
+  'sandboxDetail.statusTimeout': '状态更新超时，请刷新查看沙箱的最新状态。',
   'sandboxDetail.loadFailed': '加载失败',
   'sandboxDetail.adminTenantWarning': '管理员必须提供 tenant= URL 参数才能查看详情',
   'sandboxDetail.deleteTitle': '删除此沙箱？',
