@@ -335,7 +335,8 @@ func TestFilesystemControllerSearchFiles(t *testing.T) {
 	require.Equal(t, "file", files[0].Type)
 }
 
-func TestFilesystemControllerSearchFilesSlashPattern(t *testing.T) {
+// The Windows CI job runs only tests with "_Windows" in the name.
+func TestSearchFiles_WindowsSlashPattern(t *testing.T) {
 	tmpDir := t.TempDir()
 	top := filepath.Join(tmpDir, "top.py")
 	deep := filepath.Join(tmpDir, "src", "deep.py")
@@ -344,19 +345,27 @@ func TestFilesystemControllerSearchFilesSlashPattern(t *testing.T) {
 		require.NoError(t, os.WriteFile(file, nil, 0o644))
 	}
 
-	rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape("**/*.py"))
-	ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
+	for pattern, want := range map[string][]string{
+		"**/*.py":   {top, deep},
+		"src/":      {},
+		"[t/]op.py": {top},
+	} {
+		t.Run(pattern, func(t *testing.T) {
+			rawURL := fmt.Sprintf("/files/search?path=%s&pattern=%s", url.QueryEscape(tmpDir), url.QueryEscape(pattern))
+			ctrl, rec := newFilesystemController(t, http.MethodGet, rawURL, nil)
 
-	ctrl.SearchFiles()
+			ctrl.SearchFiles()
 
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	var files []model.FileInfo
-	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
-	paths := make([]string, 0, len(files))
-	for _, file := range files {
-		paths = append(paths, file.Path)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var files []model.FileInfo
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+			paths := make([]string, 0, len(files))
+			for _, file := range files {
+				paths = append(paths, file.Path)
+			}
+			require.ElementsMatch(t, want, paths)
+		})
 	}
-	require.ElementsMatch(t, []string{top, deep}, paths)
 }
 
 func TestFilesystemControllerSearchFilesRejectsInvalidPattern(t *testing.T) {
