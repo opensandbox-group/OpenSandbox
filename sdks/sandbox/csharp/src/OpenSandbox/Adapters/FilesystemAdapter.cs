@@ -146,7 +146,7 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         using var form = new MultipartFormDataContent();
         foreach (var entry in entryList)
         {
-            var fileName = GetFileName(entry.Path);
+            var fileName = EscapeMultipartFileName(GetFileName(entry.Path));
             var metadata = new FileMetadata
             {
                 Path = entry.Path,
@@ -533,6 +533,16 @@ internal sealed class FilesystemAdapter : IIdentitySandboxFiles, IDownloadSandbo
         var parts = trimmed.Split('/', '\\');
         var fileName = parts.Length > 0 ? parts[^1] : string.Empty;
         return string.IsNullOrEmpty(fileName) ? "file" : fileName;
+    }
+
+    // MultipartFormDataContent rejects a file name with a quote or a line break. Execd writes to
+    // the path in the metadata part, so escaping the name here does not change the target file.
+    private static string EscapeMultipartFileName(string fileName)
+    {
+        return fileName
+            .Replace("\r", "%0D")
+            .Replace("\n", "%0A")
+            .Replace("\"", "%22");
     }
 
     private static string BuildRepeatedPathQuery(string route, string key, IEnumerable<string> values)
