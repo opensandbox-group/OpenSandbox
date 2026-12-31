@@ -79,10 +79,7 @@ class TestSandboxE2ESync:
                     pass
             cfg = request.cls.connection_config
             if cfg is not None:
-                try:
-                    cfg.transport.close()
-                except Exception:
-                    pass
+                cfg.close_transport_if_owned()
 
     @classmethod
     def _ensure_sandbox_created(cls) -> None:
@@ -194,7 +191,7 @@ class TestSandboxE2ESync:
         assert self.sandbox is not None
         work_dir = f"/tmp/sync-fs-{int(time.time() * 1000)}"
         file_path = f"{work_dir}/payload.txt"
-        self.sandbox.files.create_directories({work_dir: 755})
+        self.sandbox.files.create_directories([WriteEntry(path=work_dir, mode=755)])
         self.sandbox.files.write_files(
             [WriteEntry(path=file_path, data="0123456789", mode=644)]
         )
@@ -242,4 +239,4 @@ class TestSandboxE2ESync:
                     missing.close()
             assert exc_info.value.request_id == req_id
         finally:
-            cfg.transport.close()
+            cfg.close_transport_if_owned()

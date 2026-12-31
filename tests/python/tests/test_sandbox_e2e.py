@@ -1880,7 +1880,10 @@ class TestSandboxE2E:
 
         # Resuming an already Running sandbox must return 409 Conflict.
         with pytest.raises(SandboxApiException) as conflict_err:
-            await sandbox.resume()
+            await Sandbox.resume(
+                sandbox_id=sandbox.id,
+                connection_config=TestSandboxE2E.connection_config,
+            )
         assert conflict_err.value.status_code == 409
 
         elapsed_time = (time.time() - start_time) * 1000

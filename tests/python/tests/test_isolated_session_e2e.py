@@ -866,7 +866,9 @@ class TestIsolatedSessionE2E:
 
         session = await self._create_session(mode="rw", path="/tmp")
         try:
-            await session.files.create_directories({nested_dir: 755})
+            await session.files.create_directories(
+                [WriteEntry(path=nested_dir, mode=755)]
+            )
             await session.files.write_files(
                 [WriteEntry(path=f"{nested_dir}/item.txt", data="delete-me", mode=644)]
             )

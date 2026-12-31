@@ -82,7 +82,6 @@ from tests.base_e2e_test import (
     get_sandbox_image,
     is_kubernetes_runtime,
     is_secure_access_verifiable,
-    should_use_server_proxy,
 )
 
 pytestmark = [pytest.mark.e2e]
@@ -259,13 +258,21 @@ class TestLifecycleMetadataAuthAndJwksE2E:
                     assert wrong_key.status_code == 401
                     assert wrong_key.headers.get("x-request-id") == "req-wrong-key-e2e"
 
-                # 2. Public GET /v1/credential-vault/jwks/{kid}: valid-grammar unknown kid
+                # 2. Public GET /v1/credential-vault/jwks/{kid}: valid-grammar unknown kids
                 # must bypass AuthMiddleware (never 401) and return 404.
-                unknown_kid = f"e2e-missing-kid-{uuid4().hex[:8]}"
+                unknown_sidecar_kid = (
+                    f"sbx.docker.missing-{uuid4().hex[:8]}.{uuid4().hex[:12]}"
+                )
                 jwks_resp = await raw_client.get(
-                    f"/v1/credential-vault/jwks/{unknown_kid}"
+                    f"/v1/credential-vault/jwks/{unknown_sidecar_kid}"
                 )
                 assert jwks_resp.status_code == 404, jwks_resp.text
+
+                unknown_pool_kid = f"pool.missing-{uuid4().hex[:8]}.v1"
+                pool_jwks_resp = await raw_client.get(
+                    f"/v1/credential-vault/jwks/{unknown_pool_kid}"
+                )
+                assert pool_jwks_resp.status_code == 404, pool_jwks_resp.text
 
                 # Off-grammar kid must NOT match the public JWKS auth exemption.
                 bad_kid_resp = await raw_client.get(
@@ -362,7 +369,7 @@ class TestLifecycleMetadataAuthAndJwksE2E:
             deadline = time.monotonic() + 30.0
             leaked_ids: list[str] = []
             while time.monotonic() < deadline:
-                listed = await manager.list_sandboxes(
+                listed = await manager.list_sandbox_infos(
                     SandboxFilter(metadata={"abort_tag": abort_tag}, page=1, page_size=20)
                 )
                 active = [
@@ -417,13 +424,26 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
             secure_access=is_secure_access_verifiable(),
         )
 
-        special_cred_name = "team/api:token-v1"
-        special_bind_name = "team/bind:api-v1"
+        special_cred_name = "team:api.token_v1"
+        special_bind_name = "team:bind.api_v1"
         secret_alpha = "super-secret-alpha-material"
         secret_beta = "super-secret-beta-material"
 
         try:
             # --- Part A: Sidecar Credential Vault complete surface (egress-api.yaml) ---
+            # Names containing '/' must be rejected with HTTP 400.
+            with pytest.raises(SandboxApiException) as slash_err:
+                await sandbox.credential_vault.create(
+                    credentials=[
+                        Credential(
+                            name="team/invalid-slash",
+                            source={"value": secret_alpha},
+                        )
+                    ],
+                    bindings=[],
+                )
+            assert slash_err.value.status_code == 400
+
             created = await sandbox.credential_vault.create(
                 credentials=[
                     Credential(name="primary", source={"value": secret_alpha}),
@@ -489,7 +509,7 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
             patched_vault = await sandbox.credential_vault.patch(
                 expected_revision=1,
                 credentials=CredentialMutationSet(
-                    upsert=[Credential(name="added", source={"value": "added-secret"})]
+                    add=[Credential(name="added", source={"value": "added-secret"})]
                 ),
             )
             assert patched_vault.revision == 2
@@ -501,11 +521,11 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
                 )
             assert stale_rev_err.value.status_code in (409, 412)
 
-            # DELETE /credential-vault
+            # DELETE /credential-vault -> subsequent GET returns 404 Not Found
             await sandbox.credential_vault.delete()
-            cleared_vault = await sandbox.credential_vault.get()
-            assert cleared_vault.credentials == []
-            assert cleared_vault.bindings == []
+            with pytest.raises(SandboxApiException) as deleted_vault_err:
+                await sandbox.credential_vault.get()
+            assert deleted_vault_err.value.status_code == 404
 
             # Sidecar ?dropEstablished=true on PATCH /policy & DELETE /policy
             egress_ep = await sandbox.get_endpoint(DEFAULT_EGRESS_PORT)
@@ -598,9 +618,9 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
 
                 cp_list_creds = await cp_http.get(f"{cp_vault_base}/credentials")
                 assert cp_list_creds.status_code == 200
-                assert [item["name"] for item in cp_list_creds.json()["items"]] == [
-                    special_cred_name
-                ]
+                assert [
+                    item["name"] for item in cp_list_creds.json()["credentials"]
+                ] == [special_cred_name]
 
                 encoded_cred = quote(special_cred_name, safe="")
                 cp_get_cred = await cp_http.get(
@@ -616,9 +636,9 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
 
                 cp_list_binds = await cp_http.get(f"{cp_vault_base}/bindings")
                 assert cp_list_binds.status_code == 200
-                assert [item["name"] for item in cp_list_binds.json()["items"]] == [
-                    special_bind_name
-                ]
+                assert [
+                    item["name"] for item in cp_list_binds.json()["bindings"]
+                ] == [special_bind_name]
 
                 encoded_bind = quote(special_bind_name, safe="")
                 cp_get_bind = await cp_http.get(
@@ -637,7 +657,7 @@ class TestControlPlaneAndSidecarEgressVaultE2E:
                     json={
                         "expectedRevision": cp_rev,
                         "credentials": {
-                            "upsert": [
+                            "add": [
                                 {
                                     "name": "cp-extra",
                                     "source": {"type": "inline", "value": secret_beta},
@@ -915,99 +935,105 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
         self,
     ) -> None:
         assert self.sandbox is not None
-        base_dir = f"/tmp/dirlist-{uuid4().hex[:8]}"
+        suffix = uuid4().hex[:8]
+        base_dir = f"/tmp/dirlist-{suffix}"
+        outside_dir = f"/tmp/dirlist-outside-{suffix}"
         setup = await self.sandbox.commands.run(
-            f"mkdir -p {base_dir}/a_dir/deep {base_dir}/b_dir {base_dir}/outside && "
+            f"mkdir -p {base_dir}/a_dir/deep {base_dir}/b_dir {outside_dir} && "
             f"printf 'hello' > {base_dir}/a_dir/deep/leaf.txt && "
             f"printf '0123456789' > {base_dir}/sample.bin && "
-            f"printf 'secret' > {base_dir}/outside/hidden.txt && "
-            f"ln -s {base_dir}/outside {base_dir}/z_link"
+            f"printf 'secret' > {outside_dir}/hidden.txt && "
+            f"ln -s {outside_dir} {base_dir}/z_link"
         )
         assert setup.error is None
 
-        # 1. Standard GET /directories/list depth=1 vs depth=2 and symlink handling.
-        depth1 = await self.sandbox.files.list_directory(
-            DirectoryListEntry(path=base_dir, depth=1)
-        )
-        d1_paths = [entry.path for entry in depth1]
-        assert d1_paths == sorted(d1_paths), "Directory entries must be lexically sorted"
-        assert f"{base_dir}/a_dir/deep" not in d1_paths
-        link_entries = [e for e in depth1 if e.path == f"{base_dir}/z_link"]
-        assert len(link_entries) == 1
-        assert link_entries[0].entry_type == "symlink"
-
-        depth2 = await self.sandbox.files.list_directory(
-            DirectoryListEntry(path=base_dir, depth=2)
-        )
-        d2_paths = [entry.path for entry in depth2]
-        assert f"{base_dir}/a_dir/deep" in d2_paths
-        assert not any("hidden.txt" in p for p in d2_paths), (
-            "list_directory must not traverse symlinked directories"
-        )
-
-        # Listing a path that is itself a symlink must fail with 400.
-        with pytest.raises(SandboxApiException) as symlink_err:
-            await self.sandbox.files.list_directory(
-                DirectoryListEntry(path=f"{base_dir}/z_link", depth=1)
+        try:
+            # 1. Standard GET /directories/list depth=1 vs depth=2 and symlink handling.
+            depth1 = await self.sandbox.files.list_directory(
+                DirectoryListEntry(path=base_dir, depth=1)
             )
-        assert symlink_err.value.status_code == 400
+            d1_paths = [entry.path for entry in depth1]
+            assert d1_paths == sorted(d1_paths), "Directory entries must be lexically sorted"
+            assert f"{base_dir}/a_dir/deep" not in d1_paths
+            link_entries = [e for e in depth1 if e.path == f"{base_dir}/z_link"]
+            assert len(link_entries) == 1
+            assert link_entries[0].entry_type == "symlink"
 
-        # 2. GET /files/download HTTP conditional & range edge cases.
-        execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
-        headers = execd_ep.build_request_headers(self.connection_config)
-        download_url = _endpoint_url(execd_ep, "/files/download")
-        sample_path = f"{base_dir}/sample.bin"
+            depth2 = await self.sandbox.files.list_directory(
+                DirectoryListEntry(path=base_dir, depth=2)
+            )
+            d2_paths = [entry.path for entry in depth2]
+            assert f"{base_dir}/a_dir/deep" in d2_paths
+            assert not any(
+                "hidden.txt" in p or p.startswith(f"{base_dir}/z_link/")
+                for p in d2_paths
+            ), "list_directory must not traverse symlinked directories"
 
-        async with httpx.AsyncClient(
-            headers=headers, timeout=20.0, trust_env=False
-        ) as client:
-            # Simultaneous Range header + offset query parameter -> 400.
-            conflict = await client.get(
-                download_url,
-                params={"path": sample_path, "offset": 1},
-                headers={"Range": "bytes=0-3"},
-            )
-            assert conflict.status_code == 400
+            # Listing a path that is itself a symlink must fail with 400.
+            with pytest.raises(SandboxApiException) as symlink_err:
+                await self.sandbox.files.list_directory(
+                    DirectoryListEntry(path=f"{base_dir}/z_link", depth=1)
+                )
+            assert symlink_err.value.status_code == 400
 
-            # Unsatisfiable Range -> 416 with Content-Range: bytes */10.
-            unsatisfiable = await client.get(
-                download_url,
-                params={"path": sample_path},
-                headers={"Range": "bytes=99-150"},
-            )
-            assert unsatisfiable.status_code == 416
-            assert unsatisfiable.headers.get("content-range") == "bytes */10"
+            # 2. GET /files/download HTTP conditional & range edge cases.
+            execd_ep = await self.sandbox.get_endpoint(DEFAULT_EXECD_PORT)
+            headers = execd_ep.build_request_headers(self.connection_config)
+            download_url = _endpoint_url(execd_ep, "/files/download")
+            sample_path = f"{base_dir}/sample.bin"
 
-            # Stale If-Range -> 200 full body instead of 206 partial content.
-            stale_if_range = await client.get(
-                download_url,
-                params={"path": sample_path},
-                headers={"Range": "bytes=0-3", "If-Range": '"stale-etag"'},
-            )
-            assert stale_if_range.status_code == 200
-            assert stale_if_range.content == b"0123456789"
+            async with httpx.AsyncClient(
+                headers=headers, timeout=20.0, trust_env=False
+            ) as client:
+                # Simultaneous Range header + offset query parameter -> 400.
+                conflict = await client.get(
+                    download_url,
+                    params={"path": sample_path, "offset": 1},
+                    headers={"Range": "bytes=0-3"},
+                )
+                assert conflict.status_code == 400
 
-            # Future If-Modified-Since -> 304 Not Modified.
-            future_http_date = format_datetime(
-                datetime.now(timezone.utc) + timedelta(hours=1), usegmt=True
-            )
-            not_modified = await client.get(
-                download_url,
-                params={"path": sample_path},
-                headers={"If-Modified-Since": future_http_date},
-            )
-            assert not_modified.status_code == 304
+                # Unsatisfiable Range -> 416 with Content-Range: bytes */10.
+                unsatisfiable = await client.get(
+                    download_url,
+                    params={"path": sample_path},
+                    headers={"Range": "bytes=99-150"},
+                )
+                assert unsatisfiable.status_code == 416
+                assert unsatisfiable.headers.get("content-range") == "bytes */10"
 
-            # Past If-Unmodified-Since -> 412 Precondition Failed.
-            past_http_date = format_datetime(
-                datetime(2000, 1, 1, tzinfo=timezone.utc), usegmt=True
-            )
-            precond_failed = await client.get(
-                download_url,
-                params={"path": sample_path},
-                headers={"If-Unmodified-Since": past_http_date},
-            )
-            assert precond_failed.status_code == 412
+                # Stale If-Range -> 200 full body instead of 206 partial content.
+                stale_if_range = await client.get(
+                    download_url,
+                    params={"path": sample_path},
+                    headers={"Range": "bytes=0-3", "If-Range": '"stale-etag"'},
+                )
+                assert stale_if_range.status_code == 200
+                assert stale_if_range.content == b"0123456789"
+
+                # Future If-Modified-Since -> 304 Not Modified.
+                future_http_date = format_datetime(
+                    datetime.now(timezone.utc) + timedelta(hours=1), usegmt=True
+                )
+                not_modified = await client.get(
+                    download_url,
+                    params={"path": sample_path},
+                    headers={"If-Modified-Since": future_http_date},
+                )
+                assert not_modified.status_code == 304
+
+                # Past If-Unmodified-Since -> 412 Precondition Failed.
+                past_http_date = format_datetime(
+                    datetime(2000, 1, 1, tzinfo=timezone.utc), usegmt=True
+                )
+                precond_failed = await client.get(
+                    download_url,
+                    params={"path": sample_path},
+                    headers={"If-Unmodified-Since": past_http_date},
+                )
+                assert precond_failed.status_code == 412
+        finally:
+            await self.sandbox.commands.run(f"rm -rf {base_dir} {outside_dir}")
 
     async def test_identity_scoped_filesystem_all_twelve_endpoints(self) -> None:
         """Exercise all 12 /v1/filesystem/{uid}/{gid}/* endpoints and OS permission enforcement."""
@@ -1029,7 +1055,7 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
 
         # 1. POST /v1/filesystem/{uid}/{gid}/directories
         sub_dir = f"{user_workspace}/nested"
-        await fs1000.create_directories({sub_dir: 755})
+        await fs1000.create_directories([WriteEntry(path=sub_dir, mode=755)])
 
         # 2. POST /v1/filesystem/{uid}/{gid}/files/upload
         file_a = f"{sub_dir}/alpha.txt"
@@ -1151,7 +1177,7 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
                     if "error" in sample and sample["error"]:
                         pytest.fail(f"/metrics/watch emitted error event: {sample}")
                     assert float(sample["cpu_count"]) > 0
-                    assert float(sample["memory_total_in_mib"]) > 0
+                    assert float(sample["mem_total_mib"]) > 0
                     assert int(sample["timestamp"]) > 0
                     samples.append(sample)
                     if len(samples) >= 2:
@@ -1175,17 +1201,9 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
                 assert status_before.json()["session_id"] == session_id
 
                 ws_url = _endpoint_url(execd_ep, f"/pty/{session_id}/ws")
-                if should_use_server_proxy():
-                    # Server HTTP proxy intentionally rejects WebSocket upgrades with 400.
-                    ws_reject = await client.get(
-                        ws_url,
-                        headers={"Upgrade": "websocket", "Connection": "Upgrade"},
-                    )
-                    assert ws_reject.status_code == 400
-                else:
-                    marker = f"pty-ws-ok-{uuid4().hex[:8]}"
-                    output = await _pty_websocket_roundtrip(ws_url, headers, marker)
-                    assert marker in output
+                marker = f"pty-ws-ok-{uuid4().hex[:8]}"
+                output = await _pty_websocket_roundtrip(ws_url, headers, marker)
+                assert marker in output
             finally:
                 del_pty = await client.delete(
                     _endpoint_url(execd_ep, f"/pty/{session_id}")

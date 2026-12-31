@@ -589,7 +589,7 @@ class TestCodeInterpreterE2E:
             assert simple_result.id is not None and simple_result.id.strip()
             assert len(simple_result.result) > 0
             assert simple_result.result[0].text == "4"
-            assert simple_result.exit_code is None
+            assert simple_result.exit_code == 0
             assert simple_result.complete is not None
 
             _assert_terminal_event_contract(
@@ -624,7 +624,7 @@ class TestCodeInterpreterE2E:
             assert var_result.id is not None
             assert len(var_result.result) > 0
             assert var_result.result[0].text == "4"
-            assert var_result.exit_code is None
+            assert var_result.exit_code == 0
             assert var_result.complete is not None
             logger.info("✓ Java variables and state persistence work correctly")
 

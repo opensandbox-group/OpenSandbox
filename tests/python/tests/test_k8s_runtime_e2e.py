@@ -172,7 +172,7 @@ async def test_k8s_dynamic_managed_pvc_lifecycle_and_ownership_guard() -> None:
             _kubectl("get", "pvc", claim_name, "-n", E2E_NAMESPACE, "-o", "json").stdout
         )
         labels = (pvc_json.get("metadata") or {}).get("labels") or {}
-        assert labels.get("opensandbox.io/managed-volumes") == "server"
+        assert labels.get("opensandbox.io/volume-managed-by") == "server"
         assert labels.get("opensandbox.io/id") == owner_sandbox.id
 
         await owner_sandbox.files.write_file(f"{mount_path}/marker.txt", "managed-pvc-ok")
@@ -295,7 +295,7 @@ async def test_k8s_server_pools_http_crud() -> None:
 
             list_resp = await client.get("/v1/pools")
             assert list_resp.status_code == 200
-            pool_names = [item["name"] for item in list_resp.json().get("pools", [])]
+            pool_names = [item["name"] for item in list_resp.json().get("items", [])]
             assert pool_name in pool_names
 
             get_resp = await client.get(f"/v1/pools/{pool_name}")

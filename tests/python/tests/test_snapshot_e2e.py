@@ -110,10 +110,10 @@ async def test_snapshot_lifecycle_filters_restore_and_negative_paths() -> None:
         )
         assert await source.is_healthy()
 
-        # Docker commits full images only; rootfsOnly must fast-fail with 400.
+        # Docker commits full images only; rootfsOnly must fast-fail in preflight with 409.
         with pytest.raises(SandboxApiException) as mode_err:
             await source.create_snapshot(name=f"{tag}-rootfs", mode="rootfsOnly")
-        assert mode_err.value.status_code == 400
+        assert mode_err.value.status_code == 409
 
         write_exec = await source.commands.run(
             f"mkdir -p {SNAPSHOT_DIR} && printf '%s' '{marker}' > {SNAPSHOT_FILE}"

@@ -56,7 +56,8 @@ k8s_e2e_build_runtime_images() {
   docker build -f components/egress/Dockerfile -t "${EGRESS_IMG}" "${REPO_ROOT}"
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
     docker build -f components/ingress/Dockerfile -t "${INGRESS_IMG}" "${REPO_ROOT}"
-    docker pull "${RENEW_REDIS_IMAGE:-redis:7-alpine}"
+    printf 'FROM %s\nLABEL opensandbox.e2e="renew-redis"\n' "${RENEW_REDIS_IMAGE:-redis:7-alpine}" \
+      | docker build -t "${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}" -
   fi
   docker pull "${SANDBOX_TEST_IMAGE}"
 }
@@ -67,7 +68,7 @@ k8s_e2e_kind_load_runtime_images() {
   kind load docker-image --name "${KIND_CLUSTER}" "${EGRESS_IMG}"
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
     kind load docker-image --name "${KIND_CLUSTER}" "${INGRESS_IMG}"
-    docker save "${RENEW_REDIS_IMAGE:-redis:7-alpine}" | docker exec --privileged -i "${KIND_CLUSTER}-control-plane" ctr --namespace=k8s.io images import --digests --snapshotter=overlayfs -
+    kind load docker-image --name "${KIND_CLUSTER}" "${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}"
   fi
   # Load the multi-arch test image without kind load: it runs
   # "ctr images import --all-platforms", which fails with "content digest ...
@@ -362,7 +363,7 @@ spec:
     spec:
       containers:
         - name: redis
-          image: ${RENEW_REDIS_IMAGE:-redis:7-alpine}
+          image: ${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 6379
