@@ -80,23 +80,26 @@ public class ProtectedRedirectHandlerTests
     }
 
     [Theory]
-    [InlineData(300, "POST", false)]
-    [InlineData(300, "POST", true)]
-    [InlineData(301, "POST", false)]
-    [InlineData(301, "POST", true)]
-    [InlineData(302, "POST", false)]
-    [InlineData(302, "POST", true)]
-    [InlineData(303, "POST", false)]
-    [InlineData(303, "POST", true)]
-    [InlineData(303, "PUT", false)]
-    [InlineData(303, "PUT", true)]
-    [InlineData(303, "PATCH", false)]
-    [InlineData(303, "PATCH", true)]
-    [InlineData(303, "DELETE", false)]
-    [InlineData(303, "DELETE", true)]
-    public async Task DeclinesRedirectsThatWouldDowngradeNonGetOrHeadToGet(int status, string method, bool crossOrigin)
+    [InlineData(300, "POST", false, true)]
+    [InlineData(300, "POST", true, true)]
+    [InlineData(301, "POST", false, true)]
+    [InlineData(301, "POST", true, true)]
+    [InlineData(302, "POST", false, true)]
+    [InlineData(302, "POST", true, true)]
+    [InlineData(302, "POST", false, false)]
+    [InlineData(303, "POST", false, true)]
+    [InlineData(303, "POST", true, true)]
+    [InlineData(303, "PUT", false, true)]
+    [InlineData(303, "PUT", true, true)]
+    [InlineData(303, "PATCH", false, true)]
+    [InlineData(303, "PATCH", true, true)]
+    [InlineData(303, "DELETE", false, false)]
+    [InlineData(303, "DELETE", true, false)]
+    [InlineData(303, "DELETE", false, true)]
+    [InlineData(303, "DELETE", true, true)]
+    public async Task DeclinesRedirectsThatWouldDowngradeNonGetOrHeadToGet(int status, string method, bool crossOrigin, bool withBody)
     {
-        using var body = method == "DELETE" ? null : new StringContent("synthetic body");
+        using var body = withBody ? new StringContent("synthetic body") : null;
         using var redirectBody = new TrackingContent();
         var calls = 0;
         var location = crossOrigin ? "http://other.test/final" : "/final";

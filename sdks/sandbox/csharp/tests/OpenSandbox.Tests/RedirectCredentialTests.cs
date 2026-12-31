@@ -194,6 +194,63 @@ public class RedirectCredentialTests
     }
 
     [Theory]
+    [InlineData(302, false)]
+    [InlineData(302, true)]
+    [InlineData(303, false)]
+    [InlineData(303, true)]
+    public async Task LifecycleCreateSandbox_307ThenDowngradingRedirect_ReachesFirstHopButNeverSecond(
+        int secondStatus, bool crossOriginSecondHop)
+    {
+        var finalHits = 0;
+        await using var finalTarget = new LoopbackServer(_ =>
+        {
+            Interlocked.Increment(ref finalHits);
+            return OkJson;
+        });
+        var hop1Hits = 0;
+        await using var hop1 = new LoopbackServer(request =>
+        {
+            Interlocked.Increment(ref hop1Hits);
+            return request.Path == "/hop1"
+                ? RedirectWithStatus(secondStatus, crossOriginSecondHop ? finalTarget.Url + "/final" : "/final")
+                : OkJson;
+        });
+        var sourceHits = 0;
+        await using var source = new LoopbackServer(request =>
+        {
+            Interlocked.Increment(ref sourceHits);
+            return request.Path == "/v1/sandboxes"
+                ? Redirect(hop1.Url + "/hop1")
+                : OkJson;
+        });
+        var config = Config(source.Url);
+        using var client = config.CreateHttpClient();
+        var adapter = new SandboxesAdapter(new HttpClientWrapper(client, config.GetBaseUrl()));
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.CreateSandboxAsync(
+            new CreateSandboxRequest
+            {
+                Image = new ImageSpec { Uri = "python:3.11" },
+                Entrypoint = new[] { "tail", "-f", "/dev/null" }
+            }));
+
+        Assert.Equal(secondStatus, ex.StatusCode);
+        Assert.Equal(1, sourceHits);
+        Assert.Equal(1, hop1Hits);
+        Assert.Equal(0, finalHits);
+        var first = Assert.Single(await source.Captured);
+        var second = Assert.Single(await hop1.Captured);
+        Assert.Equal("POST", first.Method);
+        Assert.Equal("POST", second.Method);
+        Assert.Equal(first.Body, second.Body);
+        Assert.Contains("python:3.11", second.Body);
+        Assert.DoesNotContain(second.Headers.Keys, name =>
+            name.StartsWith("OPEN-SANDBOX-", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("OPENSANDBOX-", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("X-API-Key", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task LifecycleDeleteSandbox_303Redirect_FailsAndNeverReachesTarget(bool crossOrigin)

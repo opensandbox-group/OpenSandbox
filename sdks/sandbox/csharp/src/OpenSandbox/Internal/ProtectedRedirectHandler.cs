@@ -58,7 +58,8 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
             if (WouldDowngradeToGet(status, request.Method))
             {
                 // Refuse redirects that .NET's native handler would resend as a GET without the
-                // request body: otherwise a 2xx from the target would mask a lost write.
+                // request body (300/301/302 for POST, and 303 for any non-GET/HEAD method):
+                // otherwise a 2xx from the target would mask a lost or unexpected write outcome.
                 return response;
             }
 
@@ -88,6 +89,9 @@ internal sealed class ProtectedRedirectHandler : DelegatingHandler
         return response;
     }
 
+    // Mirrors .NET's native redirect-to-GET rules: 300/301/302 downgrade only POST to GET
+    // (other methods such as PUT/PATCH/DELETE keep their method and body), while 303
+    // downgrades every method except GET and HEAD.
     private static bool WouldDowngradeToGet(int status, HttpMethod method) =>
         (status is 300 or 301 or 302 && method == HttpMethod.Post) ||
         (status == 303 && method != HttpMethod.Get && method != HttpMethod.Head);
