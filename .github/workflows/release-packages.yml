@@ -216,7 +216,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v6
         with:
-          node-version: "20"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
       - name: Set up pnpm
@@ -245,10 +245,10 @@ jobs:
           pack_one sandbox           sdks/sandbox/javascript
           pack_one code-interpreter  sdks/code-interpreter/javascript
 
+      # Both npm packages must trust the calling workflow, release-umbrella.yml.
       - name: Publish npm packages
         if: ${{ inputs.publish }}
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
@@ -261,7 +261,7 @@ jobs:
               return 0
             fi
             echo "::group::npm publish ${package} (dist-tag: ${DIST_TAG})"
-            pnpm publish "$tarball" --access public --no-git-checks --tag "$DIST_TAG"
+            npm publish "./$tarball" --access public --tag "$DIST_TAG"
             echo "::endgroup::"
           }
           publish_one "packs/sandbox/$(ls packs/sandbox | grep '\.tgz$' | head -1)" \

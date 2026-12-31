@@ -15,6 +15,7 @@
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -51,8 +52,10 @@ from opensandbox_server.services.snapshot_models import (
     SnapshotStatusRecord,
 )
 from opensandbox_server.services import snapshot_service as snapshot_service_module
+from opensandbox_server.services.snapshot_repository import SnapshotListQuery, SnapshotListResult
 from opensandbox_server.services.snapshot_runtime import (
     SNAPSHOT_CREATE_CONFLICT_REASON,
+    SNAPSHOT_PUBLISHING_REASON,
     NoopSnapshotRuntime,
     SnapshotRuntimeStatus,
     SnapshotRuntimeUnsupportedError,
@@ -901,7 +904,11 @@ def test_background_sync_ignores_rows_that_are_not_creating(tmp_path) -> None:
     assert stored.restore_config.image == "registry/keep:1"
 
 
-def test_start_background_sync_watches_only_active_namespaces(tmp_path) -> None:
+@pytest.mark.parametrize("complete_first", [False, True])
+def test_start_background_sync_watches_only_active_namespaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, complete_first: bool
+) -> None:
+    monkeypatch.setattr(snapshot_service_module, "SNAPSHOT_RECOVERY_PAGE_SIZE", 2)
     repo = SQLiteSnapshotRepository(tmp_path / "snapshots.db")
     runtime = WatchableStubSnapshotRuntime()
     service = PersistedSnapshotService(
@@ -911,16 +918,38 @@ def test_start_background_sync_watches_only_active_namespaces(tmp_path) -> None:
         snapshot_executor=CapturingExecutor(),
         recover_unfinished_snapshots=False,
     )
-    creating = _snapshot_record("snap-ns-creating", SnapshotState.CREATING)
-    creating.namespace = "tenant-a"
-    ready = _snapshot_record("snap-ns-ready", SnapshotState.READY)
-    ready.namespace = "tenant-b"
-    repo.create(creating)
-    repo.create(ready)
+    created_at = datetime.now(timezone.utc)
+    for snapshot_id, state, namespace in (
+        ("snap-3", SnapshotState.CREATING, "tenant-a"),
+        ("snap-2", SnapshotState.CREATING, "tenant-a"),
+        # Keep tenant-b's only row on page two so completing snap-3 makes offset 2 skip it.
+        ("snap-1", SnapshotState.DELETING, "tenant-b"),
+        ("snap-4", SnapshotState.READY, "tenant-c"),
+        ("snap-5", SnapshotState.READY, "tenant-d"),
+    ):
+        record = _snapshot_record(snapshot_id, state)
+        record.created_at = created_at
+        record.namespace = namespace
+        if snapshot_id == "snap-4":
+            record.status.reason = SNAPSHOT_PUBLISHING_REASON
+        repo.create(record)
 
+    list_snapshots = repo.list
+
+    def list_and_complete(query: SnapshotListQuery) -> SnapshotListResult:
+        result = list_snapshots(query)
+        if complete_first and result.items and result.items[0].id == "snap-3":
+            done = repo.get("snap-3")
+            assert done is not None
+            done.status = SnapshotStatusRecord(state=SnapshotState.READY)
+            repo.update(done)
+        return result
+
+    monkeypatch.setattr(repo, "list", list_and_complete)
     service.start_background_sync()
 
-    assert runtime.watched_namespaces == [["tenant-a"]]
+    assert len(runtime.watched_namespaces) == 1
+    assert sorted(runtime.watched_namespaces[0]) == ["tenant-a", "tenant-b", "tenant-c"]
 
 
 def test_start_background_sync_without_watch_support_is_noop(tmp_path) -> None:

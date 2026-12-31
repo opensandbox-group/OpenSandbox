@@ -26,9 +26,10 @@ import (
 	"strings"
 )
 
-// VaultFileVersion is the persisted vault file schema version. Version 2 is
-// reserved for retired experimental strict-writer files and rejected as
-// ErrUnsupportedFileVersion.
+// VaultFileVersion is the plaintext persisted vault file schema version.
+// Version 2 with "format": "opensandbox.vault.sealed.v1" is the OSEP-0040
+// AEAD-sealed outer envelope; bare version 2+ files without "format" remain
+// rejected as ErrUnsupportedFileVersion.
 const VaultFileVersion = 1
 
 // MaxEncodedVaultFileBytes bounds one encoded vault file: a relay body up to

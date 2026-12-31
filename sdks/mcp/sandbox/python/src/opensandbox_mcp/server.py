@@ -65,6 +65,8 @@ class ServerState:
         default_factory=dict
     )
     kill_epochs: dict[str, int] = field(default_factory=dict)
+    # What advanced kill_epochs last, for the error an interrupted connect reports.
+    epoch_reasons: dict[str, str] = field(default_factory=dict)
 
     async def add(self, sandbox: Sandbox) -> None:
         async with self.lock:
@@ -100,10 +102,9 @@ def _discard_connecting(
         state.connecting.pop(sandbox_id)
 
 
-def _killed_while_connecting_error(sandbox_id: str) -> ToolError:
-    return ToolError(
-        f"Sandbox {sandbox_id} was killed while connection was in progress"
-    )
+def _connect_interrupted_error(state: ServerState, sandbox_id: str) -> ToolError:
+    reason = state.epoch_reasons.get(sandbox_id, "killed")
+    return ToolError(f"Sandbox {sandbox_id} was {reason} while connection was in progress")
 
 
 class StatusResponse(BaseModel):
@@ -126,6 +127,16 @@ class SandboxHealthResponse(BaseModel):
 class FileReadResponse(BaseModel):
     path: str = Field(description="File path.")
     content: str = Field(description="File content.")
+
+
+def _validate_text_encoding(encoding: str) -> None:
+    try:
+        codec = codecs.lookup(encoding)
+    except LookupError as exc:
+        raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+    # CPython checks this flag in str.encode and bytes.decode to reject binary codecs.
+    if not getattr(codec, "_is_text_encoding", True):
+        raise ToolError(f"Unsupported text encoding: {encoding!r}")
 
 
 def _borrowed_config(state: ServerState) -> ConnectionConfig:
@@ -179,18 +190,16 @@ def register_tools(
         except Exception as exc:
             return exc
         old: Sandbox | None = None
-        killed_while_connecting = False
+        interrupted_while_connecting = False
         async with state.lock:
             if state.kill_epochs.get(sandbox_id, 0) != expected_epoch:
-                killed_while_connecting = True
+                interrupted_while_connecting = True
             else:
                 old = state.sandboxes.get(sandbox.id)
                 state.sandboxes[sandbox.id] = sandbox
-        if killed_while_connecting:
+        if interrupted_while_connecting:
             await sandbox.close()
-            return ToolError(
-                f"Sandbox {sandbox_id} was killed while connection was in progress"
-            )
+            return _connect_interrupted_error(state, sandbox_id)
         if old is not None and old is not sandbox:
             await old.close()
         return sandbox
@@ -228,6 +237,57 @@ def register_tools(
         if isinstance(result, Exception):
             raise result
         return result
+
+    async def _validate_and_register(
+        sandbox: Sandbox, sandbox_id: str, expected_epoch: int
+    ) -> SandboxInfoResponse:
+        """Validate a handle obtained for sandbox_id, then register it.
+
+        Every await is followed by a look at the kill epoch: a sandbox_kill
+        or sandbox_pause that ran meanwhile must not end with the sandbox
+        registered again.
+        """
+        # Check 1 (before validation): a sandbox killed or paused while its
+        # handle was being obtained must not issue get_info() through the
+        # handle or touch the registry.
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _connect_interrupted_error(state, sandbox_id)
+        # Validate the new handle before it replaces, and closes, a previously
+        # registered one: a failed get_info() must leave the existing entry
+        # usable instead of emptying the registry.
+        try:
+            info = await sandbox.get_info()
+        except BaseException as exc:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            # Check 2: a kill or pause can make get_info() itself fail; it
+            # still deserves the interrupted error rather than the API failure.
+            async with state.lock:
+                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if killed:
+                raise _connect_interrupted_error(state, sandbox_id) from exc
+            raise
+        # Check 3: a kill or pause between validation and registration. One
+        # after registration is covered by sandbox_kill and sandbox_pause
+        # popping the entry.
+        old: Sandbox | None = None
+        async with state.lock:
+            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
+            if not killed:
+                old = state.sandboxes.get(sandbox.id)
+                state.sandboxes[sandbox.id] = sandbox
+        if killed:
+            with contextlib.suppress(Exception):
+                await sandbox.close()
+            raise _connect_interrupted_error(state, sandbox_id)
+        if old is not None and old is not sandbox:
+            with contextlib.suppress(Exception):
+                await old.close()
+        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
 
     @tool()
     async def sandbox_create(
@@ -432,46 +492,79 @@ def register_tools(
             ),
             skip_health_check=skip_health_check,
         )
-        # Kill check 1 (before validation): a connect killed while
-        # Sandbox.connect() was in flight must not issue get_info() through the
-        # handle or touch the registry.
+        return await _validate_and_register(sandbox, sandbox_id, expected_epoch)
+
+    @tool()
+    async def sandbox_pause(
+        sandbox_id: str,
+    ) -> StatusResponse:
+        """Pause a running sandbox and forget its local handle.
+
+        The sandbox keeps its state but stops running; call sandbox_resume to
+        use it again. Whether a sandbox can be paused is left to the server.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+
+        Returns:
+            {"status": "paused"} when successful.
+
+        Example:
+            result = await sandbox_pause(sandbox_id="sbx_123")
+        """
+        sandbox = await state.get(sandbox_id)
+        if sandbox is None:
+            manager = await SandboxManager.create(
+                connection_config=_borrowed_config(state)
+            )
+            try:
+                await manager.pause_sandbox(sandbox_id)
+            finally:
+                await manager.close()
+        else:
+            await sandbox.pause()
+        # A paused sandbox has no reachable endpoint, so its handle is not
+        # kept. Advancing the epoch also fences out connections that started
+        # before the pause: left alone, one would register a handle to the
+        # endpoint that just went away.
         async with state.lock:
-            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-        if killed:
+            state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
+            state.epoch_reasons[sandbox_id] = "paused"
+            state.connecting.pop(sandbox_id, None)
+            paused = state.sandboxes.pop(sandbox_id, None)
+        if paused is not None:
             with contextlib.suppress(Exception):
-                await sandbox.close()
-            raise _killed_while_connecting_error(sandbox_id)
-        # Validate the new handle before it replaces, and closes, a previously
-        # registered one: a failed get_info() must leave the existing entry
-        # usable instead of emptying the registry.
-        try:
-            info = await sandbox.get_info()
-        except BaseException as exc:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            # Kill check 2: a kill can make get_info() itself fail; it still
-            # deserves the killed error rather than the API failure.
-            async with state.lock:
-                killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            if killed:
-                raise _killed_while_connecting_error(sandbox_id) from exc
-            raise
-        # Kill check 3: a kill between validation and registration. A kill
-        # after registration is covered by sandbox_kill popping the entry.
-        old: Sandbox | None = None
+                await paused.close()
+        return StatusResponse(status="paused")
+
+    @tool()
+    async def sandbox_resume(
+        sandbox_id: str,
+    ) -> SandboxInfoResponse:
+        """Resume a paused sandbox and register it in this session.
+
+        Waits until the sandbox is ready, so its sandbox_id can be used with
+        the other tools right away. A sandbox already registered under the
+        same ID is replaced.
+
+        Parameters:
+            sandbox_id: Paused sandbox identifier.
+
+        Returns:
+            SandboxInfoResponse with:
+                sandbox_id: The sandbox identifier.
+                info: Sandbox info payload from the SDK.
+
+        Example:
+            result = await sandbox_resume(sandbox_id="sbx_123")
+        """
         async with state.lock:
-            killed = state.kill_epochs.get(sandbox_id, 0) != expected_epoch
-            if not killed:
-                old = state.sandboxes.get(sandbox.id)
-                state.sandboxes[sandbox.id] = sandbox
-        if killed:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
-            raise _killed_while_connecting_error(sandbox_id)
-        if old is not None and old is not sandbox:
-            with contextlib.suppress(Exception):
-                await old.close()
-        return SandboxInfoResponse(sandbox_id=sandbox.id, info=info)
+            expected_epoch = state.kill_epochs.get(sandbox_id, 0)
+        sandbox = await Sandbox.resume(
+            sandbox_id,
+            connection_config=_borrowed_config(state),
+        )
+        return await _validate_and_register(sandbox, sandbox_id, expected_epoch)
 
     @tool()
     async def sandbox_kill(
@@ -487,6 +580,7 @@ def register_tools(
         """
         async with state.lock:
             state.kill_epochs[sandbox_id] = state.kill_epochs.get(sandbox_id, 0) + 1
+            state.epoch_reasons[sandbox_id] = "killed"
             state.connecting.pop(sandbox_id, None)
             sandbox = state.sandboxes.pop(sandbox_id, None)
         if sandbox is None:
@@ -643,6 +737,7 @@ def register_tools(
         *,
         background: bool = False,
         working_directory: str | None = None,
+        timeout_seconds: float | None = None,
         connect_if_missing: bool = False,
     ) -> Execution:
         """Run a command inside a sandbox.
@@ -651,6 +746,8 @@ def register_tools(
             command: Shell command to execute (supports pipes/redirects).
             background: If True, run asynchronously and return immediately.
             working_directory: Working directory for the command.
+            timeout_seconds: Maximum run time in seconds (at least 0.001); the
+                server terminates the command when it is reached. Omit for no limit.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
@@ -660,6 +757,9 @@ def register_tools(
         Example:
             result = await command_run("sbx_123", "ls -la", working_directory="/")
         """
+        # execd counts the timeout in whole milliseconds and treats 0 as no limit.
+        if timeout_seconds is not None and not timeout_seconds >= 0.001:
+            raise ToolError("timeout_seconds must be at least 0.001")
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
@@ -667,6 +767,11 @@ def register_tools(
         opts = RunCommandOpts(
             background=background,
             working_directory=working_directory,
+            timeout=(
+                timedelta(seconds=timeout_seconds)
+                if timeout_seconds is not None
+                else None
+            ),
         )
         execution = await sandbox.commands.run(command, opts=opts)
         return execution
@@ -788,32 +893,28 @@ def register_tools(
             path: File path to read.
             encoding: Text encoding.
             range_header: Optional byte range header (e.g., "bytes=0-1023").
+                Bytes that do not decode, such as a character cut at the edge
+                of the range, are returned as U+FFFD.
             connect_if_missing: Connect if sandbox not in local registry.
 
         Returns:
             {"path": "...", "content": "..."}.
 
         """
-        # Match what the SDK does with this value: it decodes the response
-        # body with bytes.decode(encoding) (see
-        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
-        # which raises LookupError both for an unknown codec and for non-text
-        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
-        # The tool wrapper does not map LookupError to ToolError, so reject
-        # unsupported encodings here, before contacting the sandbox.
-        try:
-            codec = codecs.lookup(encoding)
-        except LookupError as exc:
-            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
-        if not getattr(codec, "_is_text_encoding", True):
-            raise ToolError(f"Unsupported text encoding: {encoding!r}")
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
         )
-        content = await sandbox.files.read_file(
-            path, encoding=encoding, range_header=range_header
-        )
+        if range_header is None:
+            content = await sandbox.files.read_file(path, encoding=encoding)
+        else:
+            data = await sandbox.files.read_bytes(path, range_header=range_header)
+            try:
+                content = data.decode(encoding)
+            except UnicodeDecodeError:
+                # A byte range can start or end inside a multi-byte character.
+                content = data.decode(encoding, errors="replace")
         return FileReadResponse(path=path, content=content)
 
     @tool()
@@ -843,6 +944,7 @@ def register_tools(
         Returns:
             {"status": "written"} when successful.
         """
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,

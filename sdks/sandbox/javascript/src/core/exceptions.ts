@@ -166,11 +166,12 @@ export class SandboxWakeTimeoutException extends SandboxApiException {
     waitedMs?: number;
     requestId?: string;
     rawBody?: unknown;
+    statusCode?: number;
   }) {
     super({
       message: opts.message,
       cause: opts.cause,
-      statusCode: 503,
+      statusCode: opts.statusCode ?? 503,
       error: new SandboxError(SandboxError.WAKE_TIMEOUT, opts.message),
       requestId: opts.requestId,
       rawBody: opts.rawBody,

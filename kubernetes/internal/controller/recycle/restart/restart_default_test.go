@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/stretchr/testify/assert"
@@ -405,6 +406,51 @@ func TestTryRestart(t *testing.T) {
 			wantExecd: 1,
 		},
 		{
+			// A pod reused by a new sandbox keeps the previous attempt's timestamp, so
+			// the new sandbox cannot bypass retryInterval with an immediate `kill 1`.
+			name: "StaleRecord_DifferentID_HonorsRetryInterval",
+			pod: podWithRecord(
+				newRunningPod("pod1", "docker://old"),
+				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
+					Containers:    map[string]string{"c0": "docker://old"},
+					RetryCount:    1,
+					LastRetryTime: time.Now().Format(time.RFC3339)},
+			),
+			wantState: StateRestarting,
+			wantExecd: 0,
+		},
+		{
+			// A pod reused by a new sandbox inherits the retry budget: once it is
+			// exhausted the handler reports failure so the recycler deletes the pod
+			// instead of restarting the same containers forever.
+			name: "StaleRecord_DifferentID_PreservesRetryBudget",
+			pod: podWithRecord(
+				newRunningPod("pod1", "docker://old"),
+				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
+					Containers:    map[string]string{"c0": "docker://old"},
+					RetryCount:    int(DefaultMaxRetries),
+					LastRetryTime: time.Now().Add(-2 * DefaultRetryInterval).Format(time.RFC3339)},
+			),
+			wantState: StateFailed,
+			wantExecd: 0,
+		},
+		{
+			// A previous restart that already completed (container ID changed) must not
+			// charge its retry count or timestamp to the next sandbox: otherwise healthy
+			// pods would eventually fail once the accumulated count reaches maxRetries,
+			// and a release within the old interval would be delayed.
+			name: "StaleRecord_DifferentID_CompletedRestartStartsFresh",
+			pod: podWithRecord(
+				newRunningPod("pod1", "docker://new"),
+				&restartInfo{ID: "other-sbx", StartTime: "2026-01-01T00:00:00Z",
+					Containers:    map[string]string{"c0": "docker://old"},
+					RetryCount:    int(DefaultMaxRetries),
+					LastRetryTime: time.Now().Format(time.RFC3339)},
+			),
+			wantState: StateRestarting,
+			wantExecd: 1,
+		},
+		{
 			// Retry interval has elapsed after a previous failed attempt: handler execs again.
 			name: "RetryIntervalElapsed_Retries",
 			pod: podWithRecord(
@@ -434,4 +480,52 @@ func TestTryRestart(t *testing.T) {
 			assert.Len(t, stub.called, tt.wantExecd)
 		})
 	}
+}
+
+func TestTryRestartUnknownIDContinuesExistingRecord(t *testing.T) {
+	const recordedID = "first-uid"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "c0", ContainerID: "docker://new",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
+	}
+	raw, err := json.Marshal(&restartInfo{ID: recordedID, StartTime: "2026-01-01T00:00:00Z",
+		Containers: map[string]string{"c0": "docker://old"}})
+	require.NoError(t, err)
+	pod.Annotations = map[string]string{annoRestartRecordKey: string(raw)}
+
+	h, stub := newTestHandler(t, pod)
+	status, err := h.TryRestart(context.Background(), &sandboxv1alpha1.Pool{}, pod, &Spec{ID: ""})
+	require.NoError(t, err)
+	assert.Equal(t, StateSucceeded, status.State, "the completed record must be continued, not restarted")
+	assert.Empty(t, stub.called)
+	loaded, err := h.loadInfo(pod)
+	require.NoError(t, err)
+	assert.Equal(t, recordedID, loaded.ID, "the recorded identity must be preserved")
+}
+
+func TestTryRestartKnownIDReplacesUnknownRecord(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "c0", ContainerID: "docker://new",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
+	}
+	raw, err := json.Marshal(&restartInfo{ID: "", StartTime: "2026-01-01T00:00:00Z",
+		Containers: map[string]string{"c0": "docker://old"}})
+	require.NoError(t, err)
+	pod.Annotations = map[string]string{annoRestartRecordKey: string(raw)}
+
+	h, stub := newTestHandler(t, pod)
+	status, err := h.TryRestart(context.Background(), &sandboxv1alpha1.Pool{}, pod, &Spec{ID: "second-uid"})
+	require.NoError(t, err)
+	assert.Equal(t, StateRestarting, status.State, "a record with no identity must not satisfy a known sandbox")
+	assert.Len(t, stub.called, 1)
+	require.NoError(t, h.client.Get(context.Background(), client.ObjectKeyFromObject(pod), pod))
+	loaded, err := h.loadInfo(pod)
+	require.NoError(t, err)
+	assert.Equal(t, "second-uid", loaded.ID)
 }

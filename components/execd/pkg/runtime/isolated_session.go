@@ -138,6 +138,7 @@ type isolatedSession struct {
 	// Immutable after allocation.
 	tmpDir    string
 	overlays  []sessionOverlay
+	account   *isolation.PreparedAccount
 	createdAt time.Time
 	lastRunAt time.Time
 	isolator  isolation.Isolator
@@ -197,13 +198,8 @@ func newIsolatedSession(
 	}
 }
 
-// start launches bwrap and the preferred shell inside a namespace.
-func (s *isolatedSession) start() error {
-	shell, args := shellCommand()
-	cmd := exec.Command(shell, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	s.cmd = cmd
-
+// wrapOptions converts the session's resolved configuration into isolation.WrapOptions.
+func (s *isolatedSession) wrapOptions() (isolation.WrapOptions, error) {
 	wrapOpts := isolation.WrapOptions{
 		ExtraWritable: s.opts.ExtraWritable,
 		Binds:         s.opts.Binds,
@@ -219,7 +215,7 @@ func (s *isolatedSession) start() error {
 	case string(isolation.ProfileStrict), "":
 		wrapOpts.Profile = isolation.ProfileStrict
 	default:
-		return fmt.Errorf("unknown isolation profile %q", s.opts.Profile)
+		return isolation.WrapOptions{}, fmt.Errorf("unknown isolation profile %q", s.opts.Profile)
 	}
 
 	// One mount segment per resolved overlay.
@@ -247,6 +243,23 @@ func (s *isolatedSession) start() error {
 	if s.opts.UidMode != "" {
 		wrapOpts.UidMode = isolation.UidMode(s.opts.UidMode)
 	}
+	return wrapOpts, nil
+}
+
+// start launches bwrap and the preferred shell inside a namespace.
+func (s *isolatedSession) start() error {
+	shell, args := shellCommand()
+	cmd := exec.Command(shell, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	s.cmd = cmd
+
+	wrapOpts, err := s.wrapOptions()
+	if err != nil {
+		return err
+	}
+	account := &isolation.PreparedAccount{}
+	wrapOpts.Account = account
+	s.account = account
 
 	lifecycleIsolator, ok := s.isolator.(isolation.LifecycleIsolator)
 	if !ok {
@@ -375,12 +388,21 @@ func (s *isolatedSession) start() error {
 	return nil
 }
 
+// errBwrapExitedEarly is a session whose process ended before its shell was ready.
+var errBwrapExitedEarly = errors.New("bwrap process exited immediately after start")
+
 // waitForShell installs the interrupt trap in the new shell and waits until the
 // shell confirms it, so that cancelling the first run cannot kill the shell. It
 // fails as soon as the output, the process or the lifecycle ends.
 func (s *isolatedSession) waitForShell(stdout *os.File, lifecycle isolation.WorkloadLifecycle) error {
 	if _, err := io.WriteString(s.stdin, interruptTrapScript+"echo "+shellReadyMarker+"\n"); err != nil {
-		return fmt.Errorf("write to isolated session shell: %w", err)
+		if !errors.Is(err, syscall.EPIPE) {
+			return fmt.Errorf("write to isolated session shell: %w", err)
+		}
+		// Nothing read the script: the shell's end of the pipe is closed, so the
+		// session has ended. Report that rather than the write, since the exit
+		// may not be observed yet for start to name it instead.
+		return errBwrapExitedEarly
 	}
 	if err := stdout.SetReadDeadline(time.Now().Add(isolatedSessionStartupTimeout)); err != nil {
 		return fmt.Errorf("set isolated session startup deadline: %w", err)
@@ -422,7 +444,7 @@ func (s *isolatedSession) waitForShell(stdout *os.File, lifecycle isolation.Work
 		return fmt.Errorf("wait for isolated session shell: %w", err)
 	}
 	if !ready {
-		return errors.New("bwrap process exited immediately after start")
+		return errBwrapExitedEarly
 	}
 	if output := bytes.TrimSuffix(s.startupOutput, []byte(shellReadyMarker)); len(output) > 0 {
 		log.Warn("isolated session %s: output during startup: %s", s.id, output)
@@ -479,7 +501,7 @@ func (s *isolatedSession) startupTerminalError(
 ) error {
 	select {
 	case <-s.processWaited:
-		return fmt.Errorf("bwrap process exited immediately after start")
+		return errBwrapExitedEarly
 	default:
 	}
 	return lifecycleStartupError(lifecycle)

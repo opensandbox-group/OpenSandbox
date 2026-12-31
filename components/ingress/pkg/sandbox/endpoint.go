@@ -47,10 +47,16 @@ type EndpointInfo struct {
 	SecureAccessRequired bool
 
 	// SecureAccessKeyID identifies the signing key used to derive the static token
-	// for Fast Sandbox endpoints.
+	// for stateless secure-access endpoints.
 	SecureAccessKeyID string
 
-	// SandboxUID is the immutable sandbox UID returned by FastPath.
+	// SandboxNamespace is the Kubernetes namespace of the resolved CR.
+	SandboxNamespace string
+
+	// SandboxName is the Kubernetes metadata.name of the resolved CR.
+	SandboxName string
+
+	// SandboxUID is the immutable sandbox CR UID.
 	SandboxUID string
 
 	// FromCache reports whether this endpoint was served from a local provider

@@ -181,4 +181,14 @@ The RustFS migration replaces the previous `MINIO_*` and `MC_IMAGE` overrides. B
 | `RUSTFS_AK` / `RUSTFS_SK` | `integration-env` / `integration-env-secret` | local S3 credentials |
 | `RUSTFS_ENDPOINT` | auto-discovered kind-network IP on port `9000` | endpoint used by the fast-sandbox and OpenSandbox components |
 | `XFS_STATEROOT` / `XFS_SIZE` | `1` / `48G` | reflink StateRoot on/off, virtual size |
+| `VOLUME_STORE` / `VOLUME_STORE_DRIVER` | `0` / `auto` | OSEP-0037 shared-filesystem `virtio-blk` volumeStore (`posix`, `nfs4`, `juicefs`, `cephfs`, or `all` in-place matrix) |
+| `VOLUME_STORE_NFS_WORKER_NETNS` / `VOLUME_STORE_NFS_WORKER_HOST_IP` / `VOLUME_STORE_NFS_WORKER_CLIENT_IP` / `VOLUME_STORE_NFS_WORKER_CLIENT_ID` | `fsb-nfs4-worker` / `198.18.37.1` / `198.18.37.2` / `fast-sandbox-env-worker` | self-hosted NFSv4 worker client isolation overrides (point-to-point `/30` veth `fsb-nfs4-h` <-> `fsb-nfs4-w` and per-netns NFSv4 client identifier) |
 | `OSB_PACKAGE` / `OSB_BIN` | `$OSB_ROOT/cli` / — | CLI source or package to install for verification, or a preinstalled `osb` binary |
+
+### Self-hosted NFSv4 host state and prerequisites
+
+When `VOLUME_STORE=1` runs the self-hosted Tier 2 NFSv4 profile (`VOLUME_STORE_DRIVER=nfs4` or `all`) on a multi-node Kind cluster, `control-plane` mounts `127.0.0.1` in the host netns while `worker` mounts `198.18.37.1` through a dedicated network namespace so `nfsd` registers two distinct NFSv4 client IDs (required for NFSv4.1+ `CB_RECALL` delegation semantics; `-o nosharecache` alone in one netns shares a single `nfs_client`).
+
+- **Prerequisites**: `ip` (`iproute2`), `nsenter` (`util-linux`), NFSv4 server/client packages (`nfs-kernel-server` + `nfs-common` or `nfs-utils`), and a Linux 5.3+ kernel exposing writable per-netns `/sys/fs/nfs/net/nfs_client/identifier`.
+- **Host-side state created**: netns `fsb-nfs4-worker`, veth pair `fsb-nfs4-h` (`198.18.37.1/30`) <-> `fsb-nfs4-w` (`198.18.37.2/30`), `/etc/exports.d/fast-sandbox-env.exports`, runtime-only `firewalld` `trusted` zone membership on `fsb-nfs4-h` (when `firewalld` is active), and scoped `iptables` `INPUT`/`OUTPUT` `ACCEPT` rules between `198.18.37.1` and `198.18.37.2` on `fsb-nfs4-h`.
+- **Cleanup**: removed by `./scripts/fast-sandbox-env/integration-env.sh down` (only after Kind deletion and confirming no active `198.18.37.1:` mount remains). An interrupted run has no `EXIT`/`INT` trap to `down`, so run `integration-env.sh down` (or `up --auto-clean`) to clean up any leftover netns, veth, or firewall rules.

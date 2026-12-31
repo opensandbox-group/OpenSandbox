@@ -18,11 +18,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/alibaba/opensandbox/execd/pkg/util/glob"
 	"github.com/alibaba/opensandbox/execd/pkg/vfs"
 )
 
@@ -147,15 +149,27 @@ func (m *MultiMergedView) route(path string) (*overlayRoute, string, error) {
 		if m.relativeBase == nil {
 			return nil, "", fmt.Errorf("%w: %s", ErrPathOutsideOverlays, path)
 		}
-		// Relative paths only ever reach non-rewritten workspace views;
-		// bind views are never marked RelativeBase.
+		// Relative paths resolve against RelativeBase, except when a deeper
+		// submount (such as a synthesized /etc/passwd override inside an /etc
+		// or / workspace) shadows that target inside the namespace.
 		for i := range m.routes {
 			if m.routes[i].fs == m.relativeBase {
-				return &m.routes[i], cleaned, nil
+				base := &m.routes[i]
+				if cleaned != ".." && !strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+					abs := filepath.Join(base.prefix, cleaned)
+					if rt, rewritten, err := m.routeAbs(abs); err == nil && rt != base {
+						return rt, rewritten, nil
+					}
+				}
+				return base, cleaned, nil
 			}
 		}
 		return &overlayRoute{fs: m.relativeBase}, cleaned, nil
 	}
+	return m.routeAbs(cleaned)
+}
+
+func (m *MultiMergedView) routeAbs(cleaned string) (*overlayRoute, string, error) {
 	for i := range m.routes {
 		r := &m.routes[i]
 		// r.prefix+"/" would be "//" for a "/" prefix, which no cleaned
@@ -169,7 +183,40 @@ func (m *MultiMergedView) route(path string) (*overlayRoute, string, error) {
 			return r, filepath.Join(r.root, rel), nil
 		}
 	}
-	return nil, "", fmt.Errorf("%w: %s", ErrPathOutsideOverlays, path)
+	return nil, "", fmt.Errorf("%w: %s", ErrPathOutsideOverlays, cleaned)
+}
+
+func (m *MultiMergedView) namespaceAbsPath(path string) (string, bool) {
+	cleaned := filepath.Clean(path)
+	if filepath.IsAbs(cleaned) {
+		return cleaned, true
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	for i := range m.routes {
+		if m.routes[i].fs == m.relativeBase {
+			return filepath.Join(m.routes[i].prefix, cleaned), true
+		}
+	}
+	return "", false
+}
+
+func (m *MultiMergedView) rejectAncestorOfStaticMount(path string) error {
+	abs, ok := m.namespaceAbsPath(path)
+	if !ok {
+		return nil
+	}
+	for i := range m.routes {
+		if _, isStatic := m.routes[i].fs.(*StaticFileView); !isStatic {
+			continue
+		}
+		if (abs == "/" && m.routes[i].prefix != "/") ||
+			strings.HasPrefix(m.routes[i].prefix, abs+"/") {
+			return fmt.Errorf("cannot modify ancestor of read-only mount %q", m.routes[i].prefix)
+		}
+	}
+	return nil
 }
 
 func (m *MultiMergedView) Stat(path string) (os.FileInfo, error) {
@@ -209,7 +256,10 @@ func (m *MultiMergedView) Remove(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectMountRootRemoval(rt, path); err != nil {
+	if err := m.rejectMountRootRemoval(rt, path); err != nil {
+		return err
+	}
+	if err := m.rejectAncestorOfStaticMount(path); err != nil {
 		return err
 	}
 	return rt.fs.Remove(p)
@@ -220,17 +270,26 @@ func (m *MultiMergedView) RemoveAll(path string) error {
 	if err != nil {
 		return err
 	}
-	if err := rejectMountRootRemoval(rt, path); err != nil {
+	if err := m.rejectMountRootRemoval(rt, path); err != nil {
+		return err
+	}
+	if err := m.rejectAncestorOfStaticMount(path); err != nil {
 		return err
 	}
 	return rt.fs.RemoveAll(p)
 }
 
 // rejectMountRootRemoval mirrors mountpoint semantics: a bind-style mount
-// root (caller bind, hosted /tmp) must not be unlinked under a live mount.
-// Overlay views keep their historical behavior.
-func rejectMountRootRemoval(rt *overlayRoute, path string) error {
-	if rt.root != "" && rt.root != rt.prefix && filepath.Clean(path) == rt.prefix {
+// root (caller bind, hosted /tmp) must not be unlinked under a live mount,
+// whether addressed by an absolute path or a path relative to RelativeBase.
+// Workspace routes are served by a MergedView, which refuses its own root in
+// removablePath.
+func (m *MultiMergedView) rejectMountRootRemoval(rt *overlayRoute, path string) error {
+	abs, ok := m.namespaceAbsPath(path)
+	if !ok {
+		abs = filepath.Clean(path)
+	}
+	if rt.root != "" && rt.root != rt.prefix && abs == rt.prefix {
 		return fmt.Errorf("cannot remove mount root %q", rt.prefix)
 	}
 	return nil
@@ -259,6 +318,12 @@ func (m *MultiMergedView) Rename(oldPath, newPath string) error {
 	if dstRT.fs != rt.fs {
 		return fmt.Errorf("rename across mounts is not supported: %s -> %s", oldPath, newPath)
 	}
+	if err := m.rejectAncestorOfStaticMount(oldPath); err != nil {
+		return err
+	}
+	if err := m.rejectAncestorOfStaticMount(newPath); err != nil {
+		return err
+	}
 	return rt.fs.Rename(oldP, newP)
 }
 
@@ -275,7 +340,44 @@ func (m *MultiMergedView) ReadDir(path string) ([]os.DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return rt.fs.ReadDir(p)
+	entries, err := rt.fs.ReadDir(p)
+	if err != nil {
+		return nil, err
+	}
+	return m.mergeStaticDirEntries(path, entries), nil
+}
+
+func (m *MultiMergedView) mergeStaticDirEntries(path string, entries []os.DirEntry) []os.DirEntry {
+	absDir, ok := m.namespaceAbsPath(path)
+	if !ok {
+		return entries
+	}
+	var overrides []os.DirEntry
+	for i := range m.routes {
+		sf, isStatic := m.routes[i].fs.(*StaticFileView)
+		if !isStatic || filepath.Dir(m.routes[i].prefix) != absDir {
+			continue
+		}
+		if rt, _, err := m.routeAbs(m.routes[i].prefix); err == nil && rt == &m.routes[i] {
+			overrides = append(overrides, fs.FileInfoToDirEntry(sf.fileInfo()))
+		}
+	}
+	if len(overrides) == 0 {
+		return entries
+	}
+	byName := make(map[string]os.DirEntry, len(entries)+len(overrides))
+	for _, e := range entries {
+		byName[e.Name()] = e
+	}
+	for _, e := range overrides {
+		byName[e.Name()] = e
+	}
+	merged := make([]os.DirEntry, 0, len(byName))
+	for _, e := range byName {
+		merged = append(merged, e)
+	}
+	sort.Slice(merged, func(i, j int) bool { return merged[i].Name() < merged[j].Name() })
+	return merged
 }
 
 func (m *MultiMergedView) Open(path string) (*os.File, error) {
@@ -297,14 +399,66 @@ func (m *MultiMergedView) Search(root, pattern string) ([]string, error) {
 		return nil, err
 	}
 	results, err := rt.fs.Search(p, pattern)
-	if err != nil || rt.fs == m.relativeBase {
-		return results, err
+	if err != nil {
+		return nil, err
 	}
-	rebased := make([]string, 0, len(results))
-	for _, rel := range results {
-		rebased = append(rebased, filepath.Join(rt.prefix, rel))
+	if rt.fs != m.relativeBase {
+		rebased := make([]string, 0, len(results))
+		for _, rel := range results {
+			rebased = append(rebased, filepath.Join(rt.prefix, rel))
+		}
+		results = rebased
 	}
-	return rebased, nil
+	return m.mergeStaticSearchResults(root, pattern, rt, results), nil
+}
+
+func (m *MultiMergedView) mergeStaticSearchResults(
+	root, pattern string,
+	rt *overlayRoute,
+	results []string,
+) []string {
+	absRoot, ok := m.namespaceAbsPath(root)
+	if !ok {
+		return results
+	}
+	var extras []string
+	for i := range m.routes {
+		if _, isStatic := m.routes[i].fs.(*StaticFileView); !isStatic {
+			continue
+		}
+		prefix := m.routes[i].prefix
+		if prefix != absRoot && absRoot != "/" && !strings.HasPrefix(prefix, absRoot+"/") {
+			continue
+		}
+		if win, _, err := m.routeAbs(prefix); err != nil || win != &m.routes[i] {
+			continue
+		}
+		if matched, _ := glob.PathMatch(pattern, filepath.Base(prefix)); !matched {
+			continue
+		}
+		entry := prefix
+		if rt.fs == m.relativeBase && rt.prefix != "" {
+			if rel, err := filepath.Rel(rt.prefix, prefix); err == nil {
+				entry = rel
+			}
+		}
+		extras = append(extras, entry)
+	}
+	if len(extras) == 0 {
+		return results
+	}
+	seen := make(map[string]struct{}, len(results)+len(extras))
+	for _, r := range results {
+		seen[r] = struct{}{}
+	}
+	for _, e := range extras {
+		if _, dup := seen[e]; !dup {
+			seen[e] = struct{}{}
+			results = append(results, e)
+		}
+	}
+	sort.Strings(results)
+	return results
 }
 
 func (m *MultiMergedView) ReplaceContent(path, old, newStr string) error {

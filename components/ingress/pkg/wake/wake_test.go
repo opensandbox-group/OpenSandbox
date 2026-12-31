@@ -503,6 +503,59 @@ func TestWakeEndsImmediatelyOnPermanentRejection(t *testing.T) {
 	require.Equal(t, 1, resumeCalls) // no retry churn
 }
 
+func TestWakeEndsImmediatelyOnReprobePermanentRejection(t *testing.T) {
+	// Permanent rejections surfaced during a resume re-probe (after a fence
+	// conflict or ambiguous empty-fence join) must also terminate the flight
+	// immediately instead of burning the park budget and restore permit.
+	cases := []struct {
+		name       string
+		checkpoint string
+		outcome    sandbox.ResumeOutcome
+	}{
+		{
+			name:       "resume conflict",
+			checkpoint: "ckpt-1",
+			outcome:    sandbox.ResumeConflict,
+		},
+		{
+			name:       "ambiguous empty-fence already running",
+			checkpoint: "",
+			outcome:    sandbox.ResumeAlreadyRunning,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rejected := fmt.Errorf("%w: PermissionDenied", sandbox.ErrSandboxLifecycleRejected)
+			lifecycle := &scriptedLifecycle{
+				probes:     []probeCall{pausedProbe(tc.checkpoint), {err: rejected}},
+				resumeOut:  []sandbox.ResumeOutcome{tc.outcome},
+				resumeErrs: []error{nil},
+			}
+			waker, scripted := newTestWaker(t, Config{
+				ParkBudget:        200 * time.Millisecond,
+				MaxFlightLifetime: time.Second,
+				ParkMax:           8,
+				RestoreMax:        1,
+				RetryInterval:     5 * time.Millisecond,
+			}, lifecycle)
+
+			err := waker.Wake(context.Background(), wakeTarget)
+			require.ErrorIs(t, err, sandbox.ErrSandboxLifecycleRejected)
+
+			resumeCalls, _ := scripted.snapshot()
+			scripted.mu.Lock()
+			probeCalls := scripted.probeCalls
+			scripted.mu.Unlock()
+			require.Equal(t, 1, resumeCalls)
+			require.Equal(t, 2, probeCalls)
+			require.Eventually(t, func() bool {
+				return len(waker.permits) == 0
+			}, 100*time.Millisecond, time.Millisecond)
+		})
+	}
+}
+
 func TestWakeJoinerSharesRemainingBudget(t *testing.T) {
 	ownerStart := time.Now()
 	ownerReleased := make(chan struct{})
@@ -1159,6 +1212,46 @@ func TestWakeActivityWrittenWhenFlightObservesReady(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, []string{"tenant-a/sb-1"}, recorded)
+}
+
+func TestWakeReprobeActivityAfterClientDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		checkpoint string
+		outcome    sandbox.ResumeOutcome
+		reprobe    probeCall
+		wantWrites int32
+	}{
+		{"checkpoint conflict", "ckpt-1", sandbox.ResumeConflict, readyProbe(), 1},
+		{"already running with empty checkpoint", "", sandbox.ResumeAlreadyRunning, readyProbe(), 1},
+		{"sandbox gone", "ckpt-1", sandbox.ResumeConflict, probeCall{err: sandbox.ErrSandboxNotFound}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			release := make(chan struct{})
+			lifecycle := &scriptedLifecycle{
+				probes:     []probeCall{pausedProbe(tc.checkpoint), tc.reprobe},
+				resumeOut:  []sandbox.ResumeOutcome{tc.outcome},
+				resumeErrs: []error{nil},
+				resumeHook: func() {
+					cancel()
+					<-release
+				},
+			}
+			var writes atomic.Int32
+			recorder := recorderFunc(func(string, string) { writes.Add(1) })
+			waker, err := NewWaker(Config{}, lifecycle, recorder, AllowAll())
+			require.NoError(t, err)
+
+			// Let the flight re-probe only after the caller has left.
+			err = waker.Wake(ctx, wakeTarget)
+			close(release)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Eventually(t, func() bool { return len(waker.permits) == 0 }, time.Second, time.Millisecond)
+			require.Equal(t, tc.wantWrites, writes.Load())
+		})
+	}
 }
 
 func TestWakeConvergingRunningSandboxAndTimeout(t *testing.T) {

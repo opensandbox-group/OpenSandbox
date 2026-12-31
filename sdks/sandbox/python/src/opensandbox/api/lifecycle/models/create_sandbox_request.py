@@ -216,8 +216,8 @@ class CreateSandboxRequest:
             secure_access (bool | Unset): Opts the sandbox into secured access for endpoint access.
                 Supported for Kubernetes pod sandboxes and Fast Sandbox (`fsb-`)
                 sandboxes (image, template, and snapshot creates) exposed through
-                ingress gateway mode (Fast Sandbox also requires `[ingress.secure_access]`
-                signing keys). When enabled, the server provisions
+                ingress gateway mode with `[ingress.secure_access]` signing keys
+                configured. When enabled, the server provisions
                 the required request headers and returns them with
                 endpoint responses. Clients must include those endpoint headers when
                 calling the sandbox. When omitted or false, endpoints remain

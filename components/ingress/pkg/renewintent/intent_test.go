@@ -39,7 +39,7 @@ func TestNewIntent(t *testing.T) {
 }
 
 func shouldSendIntent(p *RedisPublisher, namespace, sandboxID string) bool {
-	ok, _ := p.reserveIntentSlot(namespace, sandboxID)
+	ok, _ := p.reserveIntentSlot(namespace, sandboxID, time.Now())
 	return ok
 }
 

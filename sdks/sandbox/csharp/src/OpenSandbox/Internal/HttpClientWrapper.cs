@@ -518,17 +518,20 @@ internal sealed class HttpClientWrapper
     /// <summary>
     /// Whether the response is the OSEP-0024 wake-timeout answer.
     /// <para>
-    /// Recognition is header-only on a 503: the gateway strips
+    /// Recognition is header-only on a 503 or 429: the gateway strips
     /// <c>OpenSandbox-Wake</c> from every upstream response, so a matching
     /// marker proves the gateway parked the request and never forwarded it.
-    /// The JSON <c>code</c> in the body is documentation for humans, not a
-    /// recognition signal — a forged body without the header follows the
-    /// SDK's existing (bare 503) rules untouched.
+    /// HTTP 429 is accepted alongside 503 for deployments behind L7 gateways
+    /// that intercept or rewrite upstream 503 responses. The JSON <c>code</c>
+    /// in the body is documentation for humans, not a recognition signal — a
+    /// forged body without the header follows the SDK's existing (bare
+    /// 503/429) rules untouched.
     /// </para>
     /// </summary>
     private static bool IsWakeTimeoutResponse(HttpResponseMessage response)
     {
-        return (int)response.StatusCode == 503 &&
+        var statusCode = (int)response.StatusCode;
+        return (statusCode == 503 || statusCode == 429) &&
                response.Headers.TryGetValues(Constants.WakeMarkerHeader, out var values) &&
                string.Equals(values.FirstOrDefault(), Constants.WakeMarkerExpired, StringComparison.Ordinal);
     }
@@ -587,7 +590,11 @@ internal sealed class HttpClientWrapper
     /// always safe), until the sandbox is <c>Running</c> or the policy budget is exhausted;
     /// exhaustion throws <see cref="SandboxWakeTimeoutException"/> while the
     /// server-side resume continues in the background. Every other response —
-    /// including a bare 503 — is returned untouched. <paramref name="sender"/>
+    /// including a bare 503 — is returned untouched. That also holds for a
+    /// marked answer received after a redirect, for every method including
+    /// GET and HEAD: the marker only covers the last hop, and an earlier one
+    /// may already have run the request.
+    /// <paramref name="sender"/>
     /// selects the transport per attempt: the shared client by default, or
     /// <see cref="SendTransferAsync"/> so downloads are not capped by the
     /// connection request timeout.
@@ -611,7 +618,10 @@ internal sealed class HttpClientWrapper
         {
             using var request = requestFactory();
             var response = await sender(request, cancellationToken).ConfigureAwait(false);
-            if (!IsWakeTimeoutResponse(response))
+            // ProtectedRedirectHandler follows a redirect by retargeting the same request and
+            // marks it. Comparing URIs would miss a redirect that ends on a URI equal to the
+            // one the request was built with.
+            if (!IsWakeTimeoutResponse(response) || ProtectedRedirectHandler.WasRedirected(request))
             {
                 return response;
             }
@@ -639,6 +649,7 @@ internal sealed class HttpClientWrapper
                     throw new SandboxWakeTimeoutException(
                         attempts,
                         elapsed,
+                        (int)response.StatusCode,
                         requestId: requestId,
                         rawBody: content);
                 }
@@ -651,7 +662,8 @@ internal sealed class HttpClientWrapper
             }
 
             _logger.LogInformation(
-                "Wake retry: marked 503 received; restore still in progress (attempt={Attempt}, retryAfter={RetryAfterMs}ms)",
+                "Wake retry: marked {StatusCode} received; restore still in progress (attempt={Attempt}, retryAfter={RetryAfterMs}ms)",
+                (int)response.StatusCode,
                 attempts,
                 retryAfter.TotalMilliseconds);
             response.Dispose();

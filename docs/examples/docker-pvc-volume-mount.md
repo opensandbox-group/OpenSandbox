@@ -36,6 +36,8 @@ docker volume rm opensandbox-pvc-demo
 
 ## SDK Usage
 
+`subPath` is optional. On the Docker runtime it requires Docker Engine 26.0+ (API 1.45+), a volume that uses the `local` driver, and a subdirectory that already exists in the volume. Auto-creating the volume does not create the subdirectory.
+
 ::: code-group
 
 ```python [Python]
@@ -50,7 +52,7 @@ sandbox = await Sandbox.create(
             pvc=PVC(claimName="my-named-volume"),
             mountPath="/mnt/data",
             readOnly=False,
-            subPath="datasets/train",  # optional (requires Docker `local` volume driver)
+            subPath="datasets/train",
         ),
     ],
 )
