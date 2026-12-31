@@ -38,7 +38,13 @@ _CONTROL_PLANE_TAINTS = frozenset(
 # Pull-only probe: image layers are fetched; a missing command yields a benign start failure.
 PULL_PROBE_COMMAND = ["/.opensandbox-console-preheat-probe-not-present"]
 ACTIVE_DEADLINE_SECONDS = 1200
-PULL_FAILURE_REASONS = {"ErrImagePull", "ImagePullBackOff"}
+PULL_FAILURE_REASONS = {
+    "ErrImagePull",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "CreateContainerConfigError",
+}
+_TENANT_FORBIDDEN_TAINT_EFFECTS = frozenset({"NoSchedule", "NoExecute"})
 # These reasons are produced after the image is already on the node. The noop
 # command is expected to fail here, so they mean the pull succeeded.
 POST_PULL_REASONS = {"StartError", "CreateContainerError", "RunContainerError"}
@@ -104,11 +110,23 @@ def _is_control_plane_node(node: dict[str, Any]) -> bool:
     return False
 
 
-def schedulable_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _has_tenant_forbidden_taint(node: dict[str, Any]) -> bool:
+    for taint in node.get("taints") or []:
+        if not isinstance(taint, dict):
+            continue
+        if str(taint.get("effect") or "").strip() in _TENANT_FORBIDDEN_TAINT_EFFECTS:
+            return True
+    return False
+
+
+def schedulable_nodes(nodes: list[dict[str, Any]], *, allow_tainted: bool = True) -> list[dict[str, Any]]:
     return [
         node
         for node in nodes
-        if node.get("ready") and not node.get("unschedulable") and not _is_control_plane_node(node)
+        if node.get("ready")
+        and not node.get("unschedulable")
+        and not _is_control_plane_node(node)
+        and (allow_tainted or not _has_tenant_forbidden_taint(node))
     ]
 
 
@@ -240,6 +258,7 @@ def interpret_pod(pod: dict[str, Any]) -> dict[str, str]:
             return {"state": "succeeded", "message": ""}
         waiting_reason = str(probe.get("waitingReason") or "")
         terminated_reason = str(probe.get("terminatedReason") or "")
+        exit_code = probe.get("exitCode")
         message = str(probe.get("waitingMessage") or "") or str(probe.get("terminatedMessage") or "")
         if waiting_reason in PULL_FAILURE_REASONS or terminated_reason in PULL_FAILURE_REASONS:
             reason = waiting_reason or terminated_reason
@@ -247,9 +266,15 @@ def interpret_pod(pod: dict[str, Any]) -> dict[str, str]:
         if (
             waiting_reason in POST_PULL_REASONS
             or terminated_reason in POST_PULL_REASONS
-            or probe.get("exitCode") == 127
+            or exit_code == 127
         ):
             return {"state": "succeeded", "message": ""}
+        if terminated_reason or (exit_code is not None and exit_code != 0):
+            return {"state": "failed", "message": message or terminated_reason or f"exitCode={exit_code}"}
+        if pod.get("phase") == "Failed":
+            reason = waiting_reason or terminated_reason or str(pod.get("podReason") or "")
+            return {"state": "failed", "message": message or reason or "拉取未完成"}
+        return {"state": "pulling", "message": ""}
     if str(pod.get("imageId") or "").strip():
         return {"state": "succeeded", "message": ""}
     waiting_reason = str(pod.get("waitingReason") or "")
@@ -266,10 +291,19 @@ def interpret_pod(pod: dict[str, Any]) -> dict[str, str]:
     return {"state": "pulling", "message": ""}
 
 
-def _catalog_image(image_id: str) -> dict[str, Any]:
+def _catalog_image(image_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     item = get_image(image_id)
     if item is None:
         raise ImagePreheatError(404, "IMAGE_NOT_FOUND", "镜像不在目录中")
+    if (
+        payload is not None
+        and payload.get("role") == "tenant"
+        and item.get("listed", True) is False
+    ):
+        owner = str(item.get("ownerTenant") or "").strip()
+        tenant = str(payload.get("tenant") or "").strip()
+        if owner and owner != tenant:
+            raise ImagePreheatError(403, "FORBIDDEN", "无权预热其他租户的私有快照镜像")
     return item
 
 
@@ -302,9 +336,10 @@ class ImagePreheatService:
         self._history = history if history is not None else PostgresPreheatHistory()
 
     def list_nodes(self, payload: dict[str, Any], image_id: str, requested_tenant: str | None) -> dict[str, Any]:
-        _catalog_image(image_id)
+        _catalog_image(image_id, payload)
         tenant, namespace = resolve_preheat_tenant(payload, self._settings.tenants_toml_path, requested_tenant)
-        nodes = schedulable_nodes(self._client.list_nodes())
+        allow_tainted = payload.get("role") == "admin"
+        nodes = schedulable_nodes(self._client.list_nodes(), allow_tainted=allow_tainted)
         return {
             "tenant": tenant,
             "namespace": namespace,
@@ -317,7 +352,7 @@ class ImagePreheatService:
             self._settings.tenants_toml_path,
             body.get("tenant") if isinstance(body.get("tenant"), str) else None,
         )
-        image = _catalog_image(image_id)
+        image = _catalog_image(image_id, payload)
         node_names = _node_names(body)
         if len(node_names) > MAX_PREHEAT_NODES:
             raise ImagePreheatError(
@@ -325,10 +360,29 @@ class ImagePreheatService:
                 "TOO_MANY_NODES",
                 f"单次最多预热 {MAX_PREHEAT_NODES} 个节点",
             )
-        allowed = {str(node.get("name")) for node in schedulable_nodes(self._client.list_nodes())}
+        allow_tainted = payload.get("role") == "admin"
+        allowed = {
+            str(node.get("name"))
+            for node in schedulable_nodes(self._client.list_nodes(), allow_tainted=allow_tainted)
+        }
         rejected = [name for name in node_names if name not in allowed]
         if rejected:
             raise ImagePreheatError(400, "NODE_NOT_SCHEDULABLE", f"节点不可调度: {', '.join(rejected)}")
+        existing_pods = self._client.list_pods(namespace, f"{PREHEAT_LABEL}=true")
+        active_pods = 0
+        for pod in existing_pods:
+            state = interpret_pod(pod)["state"]
+            if state in _TERMINAL:
+                if not self._history.available():
+                    self._delete_pod(namespace, str(pod.get("name") or ""))
+                continue
+            active_pods += 1
+        if active_pods + len(node_names) > MAX_PREHEAT_NODES:
+            raise ImagePreheatError(
+                429,
+                "TOO_MANY_ACTIVE_PREHEATS",
+                f"当前并发预热任务过多，单租户最多同时运行 {MAX_PREHEAT_NODES} 个预热 Pod",
+            )
         secrets = self._client.service_account_pull_secrets(namespace)
         preheat_id = str(uuid.uuid4())
         pause_image = self._settings.bff_preheat_pause_image or PAUSE_IMAGE

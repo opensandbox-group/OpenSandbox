@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -50,7 +51,11 @@ async def list_snapshots(
     )
     data = await passthrough_json(resp)
     if isinstance(data, dict):
-        return enrich_snapshot_response(data, namespace=tenant_namespace_for_session(payload))
+        return await asyncio.to_thread(
+            enrich_snapshot_response,
+            data,
+            namespace=tenant_namespace_for_session(payload),
+        )
     return data
 
 
@@ -64,7 +69,11 @@ async def get_snapshot(
     resp = await client.request(tenant_api_key(payload), "GET", f"/snapshots/{snapshot_id}")
     data = await passthrough_json(resp)
     if isinstance(data, dict):
-        return enrich_snapshot_response(data, namespace=tenant_namespace_for_session(payload))
+        return await asyncio.to_thread(
+            enrich_snapshot_response,
+            data,
+            namespace=tenant_namespace_for_session(payload),
+        )
     return data
 
 
@@ -79,9 +88,14 @@ async def snapshot_catalog_image(
     data = await passthrough_json(resp)
     if not isinstance(data, dict):
         return data
-    enriched = enrich_snapshot_response(data, namespace=tenant_namespace_for_session(payload))
+    enriched = await asyncio.to_thread(
+        enrich_snapshot_response,
+        data,
+        namespace=tenant_namespace_for_session(payload),
+    )
     try:
-        return catalog_image_for_ready_snapshot(
+        return await asyncio.to_thread(
+            catalog_image_for_ready_snapshot,
             enriched,
             actor=actor_label(payload),
             maintainer=str(payload.get("tenant") or ""),
@@ -99,5 +113,5 @@ async def delete_snapshot(
     client = LifecycleClient(get_settings())
     resp = await client.request(tenant_api_key(payload), "DELETE", f"/snapshots/{snapshot_id}")
     data = await passthrough_json(resp)
-    forget_snapshot_if_deleted(snapshot_id, data)
+    await asyncio.to_thread(forget_snapshot_if_deleted, snapshot_id, data)
     return data

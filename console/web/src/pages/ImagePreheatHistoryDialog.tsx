@@ -18,12 +18,13 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 
 import { imageCatalogApi } from '../api/client';
 import type { PreheatHistoryItem, SandboxImageCatalogItem } from '../api/types';
+import { useI18n, type MessageKey } from '../i18n';
 import { formatDateTime } from '../utils/format';
 
-const STATE_LABEL: Record<PreheatHistoryItem['state'], { text: string; color: string }> = {
-  pulling: { text: '拉取中', color: 'processing' },
-  succeeded: { text: '成功', color: 'success' },
-  failed: { text: '失败', color: 'error' },
+const STATE_LABEL: Record<PreheatHistoryItem['state'], { key: MessageKey; color: string }> = {
+  pulling: { key: 'preheat.state.pulling', color: 'processing' },
+  succeeded: { key: 'preheat.state.succeeded', color: 'success' },
+  failed: { key: 'preheat.state.failed', color: 'error' },
 };
 
 const MESSAGE_CELL_STYLE: CSSProperties = {
@@ -58,6 +59,7 @@ export function ImagePreheatHistoryDialog({
   open: boolean;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [items, setItems] = useState<PreheatHistoryItem[]>([]);
   const [persisted, setPersisted] = useState(true);
   const [loading, setLoading] = useState(false);
@@ -78,7 +80,7 @@ export function ImagePreheatHistoryDialog({
         setPersisted(data.persisted !== false);
         setItems(data.items ?? []);
       } catch (error) {
-        if (!quiet && !stopped) message.error(error instanceof Error ? error.message : '加载预热历史失败');
+        if (!quiet && !stopped) message.error(error instanceof Error ? error.message : t('preheat.historyLoadFailed'));
       } finally {
         inFlight = false;
         if (!quiet && !stopped) setLoading(false);
@@ -95,20 +97,20 @@ export function ImagePreheatHistoryDialog({
   }, [open, image]);
 
   const columns: ColumnsType<PreheatHistoryItem> = [
-    { title: '开始时间', dataIndex: 'createdAt', width: 184, render: (value?: string) => formatDateTime(value) },
-    { title: '租户', dataIndex: 'tenant', width: 120, ellipsis: true },
-    { title: '节点', dataIndex: 'nodeName', width: 188, ellipsis: true },
+    { title: t('preheat.col.startedAt'), dataIndex: 'createdAt', width: 184, render: (value?: string) => formatDateTime(value) },
+    { title: t('preheat.col.tenant'), dataIndex: 'tenant', width: 120, ellipsis: true },
+    { title: t('preheat.col.node'), dataIndex: 'nodeName', width: 188, ellipsis: true },
     {
-      title: '状态',
+      title: t('preheat.col.state'),
       dataIndex: 'state',
       width: 100,
       render: (state: PreheatHistoryItem['state']) => {
         const label = STATE_LABEL[state];
-        return <Tag color={label.color}>{label.text}</Tag>;
+        return <Tag color={label.color}>{t(label.key)}</Tag>;
       },
     },
     {
-      title: '说明',
+      title: t('preheat.col.message'),
       dataIndex: 'message',
       onCell: () => ({ style: { overflow: 'hidden', wordBreak: 'break-all' } }),
       render: (value?: string) => <PreheatMessage value={value} />,
@@ -117,7 +119,7 @@ export function ImagePreheatHistoryDialog({
 
   return (
     <Modal
-      title={image ? `预热历史 · ${image.displayName}` : '预热历史'}
+      title={image ? t('preheat.historyTitleWithImage', { name: image.displayName }) : t('preheat.historyTitle')}
       open={open}
       width={860}
       footer={null}
@@ -130,8 +132,8 @@ export function ImagePreheatHistoryDialog({
           type="warning"
           showIcon
           style={{ marginBottom: 12 }}
-          message="预热历史不可用"
-          description="启用 BFF 历史库后，才能查看节点预热是否成功。"
+          message={t('preheat.historyUnavailable')}
+          description={t('preheat.historyUnavailableDesc')}
         />
       )}
       <Table<PreheatHistoryItem>
@@ -142,7 +144,7 @@ export function ImagePreheatHistoryDialog({
         columns={columns}
         dataSource={items}
         pagination={{ pageSize: 10, hideOnSinglePage: true }}
-        locale={{ emptyText: persisted ? '还没有预热记录' : '历史库未启用' }}
+        locale={{ emptyText: persisted ? t('preheat.historyEmpty') : t('preheat.historyDisabled') }}
       />
     </Modal>
   );

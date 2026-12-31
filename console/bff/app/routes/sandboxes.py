@@ -14,9 +14,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.config import get_settings
 from app.deps import get_session_payload, require_tenant_session
@@ -28,6 +29,7 @@ from app.history import tasks as history_tasks
 from app.history.sanitize import sanitize_create_request_for_history
 from app.routes.proxy_utils import passthrough_json
 from app.routes.session_keys import tenant_api_key, tenant_namespace_for_session
+from app.snapshot_records import SnapshotRecordError, remember_created_snapshot, split_snapshot_create_body
 from app.snapshot_records import remember_created_snapshot, split_snapshot_create_body
 
 router = APIRouter(prefix="/sandboxes", tags=["sandboxes"])
@@ -176,7 +178,13 @@ async def create_snapshot(
     payload: dict = Depends(get_session_payload),
 ) -> Any:
     require_tenant_session(payload)
-    upstream_body, description = split_snapshot_create_body(body)
+    try:
+        upstream_body, description = split_snapshot_create_body(body)
+    except SnapshotRecordError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     client = LifecycleClient(get_settings())
     resp = await client.request(
         tenant_api_key(payload),
@@ -187,7 +195,8 @@ async def create_snapshot(
     data = await passthrough_json(resp)
     if isinstance(data, dict):
         ns = tenant_namespace_for_session(payload)
-        return remember_created_snapshot(
+        return await asyncio.to_thread(
+            remember_created_snapshot,
             data,
             tenant_name=str(payload.get("tenant") or ""),
             namespace=ns,

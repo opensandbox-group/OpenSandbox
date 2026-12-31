@@ -23,6 +23,7 @@ import type { SandboxImageCatalogItem } from '../api/types';
 import { ImagePreheatDialog } from './ImagePreheatDialog';
 import { ImagePreheatHistoryDialog } from './ImagePreheatHistoryDialog';
 import { useAuth } from '../auth/AuthContext';
+import { useI18n } from '../i18n';
 import { YamlCodeEditor } from '../components/YamlCodeEditor';
 import { formatDateTime } from '../utils/format';
 import { imageCatalogYamlTemplate, parseImageCatalogYaml } from '../utils/imageCatalogYaml';
@@ -44,6 +45,8 @@ function PackageList({ items, color }: { items?: string[]; color: string }) {
 export function SandboxImageListPage() {
   const navigate = useNavigate();
   const { user } = useAuth();
+  const { t } = useI18n();
+  const isAdmin = user?.role === 'admin';
   const [items, setItems] = useState<SandboxImageCatalogItem[]>([]);
   const [persisted, setPersisted] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -65,7 +68,7 @@ export function SandboxImageListPage() {
       setItems(data.items ?? []);
       setPersisted(data.persisted !== false);
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '加载镜像目录失败');
+      message.error(error instanceof Error ? error.message : t('imageCatalog.loadFailed'));
     } finally {
       setLoading(false);
     }
@@ -113,22 +116,22 @@ export function SandboxImageListPage() {
       values = parseImageCatalogYaml(yamlText);
       setYamlError(null);
     } catch (error) {
-      setYamlError(error instanceof Error ? error.message : 'YAML 无法解析');
+      setYamlError(error instanceof Error ? error.message : t('imageCatalog.yamlParseFailed'));
       return;
     }
     setSaving(true);
     try {
       if (editing) {
         await imageCatalogApi.update(editing.id, values);
-        message.success('已更新镜像');
+        message.success(t('imageCatalog.updated'));
       } else {
         await imageCatalogApi.create(values);
-        message.success('已录入镜像');
+        message.success(t('imageCatalog.created'));
       }
       setOpen(false);
       await load();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '保存失败');
+      message.error(error instanceof Error ? error.message : t('imageCatalog.saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -137,21 +140,21 @@ export function SandboxImageListPage() {
   const onDelete = async (row: SandboxImageCatalogItem) => {
     try {
       await imageCatalogApi.remove(row.id);
-      message.success('已删除');
+      message.success(t('imageCatalog.deleted'));
       await load();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '删除失败');
+      message.error(error instanceof Error ? error.message : t('imageCatalog.deleteFailed'));
     }
   };
 
   const columns: ColumnsType<SandboxImageCatalogItem> = [
       {
-        title: '名称',
+        title: t('imageCatalog.col.name'),
         dataIndex: 'displayName',
         width: 160,
       },
       {
-        title: '镜像地址',
+        title: t('imageCatalog.col.uri'),
         dataIndex: 'imageUri',
         onCell: () => ({ style: { whiteSpace: 'nowrap' } }),
         render: (uri: string) => (
@@ -161,50 +164,50 @@ export function SandboxImageListPage() {
         ),
       },
       {
-        title: '使用场景',
+        title: t('imageCatalog.col.scenarios'),
         dataIndex: 'scenarios',
         width: 240,
         render: (scenarios?: string[]) => <PackageList items={scenarios} color="blue" />,
       },
       {
-        title: '系统包',
+        title: t('imageCatalog.col.systemPackages'),
         dataIndex: 'systemPackages',
         width: 240,
         render: (packages?: string[]) => <PackageList items={packages} color="orange" />,
       },
       {
-        title: '内置软件 / 语言生态',
+        title: t('imageCatalog.col.runtimePackages'),
         dataIndex: 'runtimePackages',
         width: 260,
         render: (packages?: string[]) => <PackageList items={packages} color="green" />,
       },
       {
-        title: '来源',
+        title: t('imageCatalog.col.maintainer'),
         dataIndex: 'maintainer',
         width: 120,
       },
       {
-        title: '更新时间',
+        title: t('imageCatalog.col.updatedAt'),
         dataIndex: 'updatedAt',
         width: 180,
         render: (value?: string) => formatDateTime(value),
       },
       {
-        title: '操作',
+        title: t('imageCatalog.col.actions'),
         key: 'actions',
         width: 220,
         fixed: 'right',
         render: (_value, row) => (
           <Space size="small">
             <Button type="link" size="small" onClick={() => setPreheatImage(row)}>
-              节点预热
+              {t('imageCatalog.preheat')}
             </Button>
             <Button
               type="link"
               size="small"
               onClick={() => navigate(`/sandboxes/new?image=${encodeURIComponent(row.imageUri)}`)}
             >
-              创建沙箱
+              {t('imageCatalog.createSandbox')}
             </Button>
             <Dropdown
               trigger={['click']}
@@ -212,36 +215,40 @@ export function SandboxImageListPage() {
                 items: [
                   {
                     key: 'history',
-                    label: '预热历史',
+                    label: t('imageCatalog.preheatHistory'),
                     onClick: () => setHistoryImage(row),
                   },
-                  {
-                    key: 'edit',
-                    label: '编辑',
-                    disabled: !persisted,
-                    onClick: () => openEdit(row),
-                  },
-                  {
-                    key: 'delete',
-                    label: '删除',
-                    danger: true,
-                    disabled: !persisted,
-                    onClick: () => {
-                      Modal.confirm({
-                        title: '删除这张镜像？',
-                        content: '已创建的沙箱不受影响。',
-                        okText: '删除',
-                        okButtonProps: { danger: true },
-                        cancelText: '取消',
-                        onOk: () => onDelete(row),
-                      });
-                    },
-                  },
+                  ...(isAdmin
+                    ? [
+                        {
+                          key: 'edit',
+                          label: t('imageCatalog.edit'),
+                          disabled: !persisted,
+                          onClick: () => openEdit(row),
+                        },
+                        {
+                          key: 'delete',
+                          label: t('imageCatalog.delete'),
+                          danger: true,
+                          disabled: !persisted,
+                          onClick: () => {
+                            Modal.confirm({
+                              title: t('imageCatalog.deleteTitle'),
+                              content: t('imageCatalog.deleteContent'),
+                              okText: t('imageCatalog.delete'),
+                              okButtonProps: { danger: true },
+                              cancelText: t('imageCatalog.cancel'),
+                              onOk: () => onDelete(row),
+                            });
+                          },
+                        },
+                      ]
+                    : []),
                 ],
               }}
             >
               <Button type="link" size="small">
-                更多
+                {t('imageCatalog.more')}
               </Button>
             </Dropdown>
           </Space>
@@ -254,15 +261,17 @@ export function SandboxImageListPage() {
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start' }}>
         <div>
           <Typography.Title level={4} style={{ marginTop: 0 }}>
-            沙箱镜像列表
+            {t('imageCatalog.title')}
           </Typography.Title>
           <Typography.Paragraph type="secondary">
-            录入平台共用的沙箱基础镜像。各租户研发创建沙箱时可以从这里选用，镜像地址可直接复制。
+            {t('imageCatalog.subtitle')}
           </Typography.Paragraph>
         </div>
-        <Button type="primary" icon={<PlusOutlined />} disabled={!persisted} onClick={openCreate}>
-          录入镜像
-        </Button>
+        {isAdmin && (
+          <Button type="primary" icon={<PlusOutlined />} disabled={!persisted} onClick={openCreate}>
+            {t('imageCatalog.create')}
+          </Button>
+        )}
       </div>
 
       {!persisted && (
@@ -270,14 +279,14 @@ export function SandboxImageListPage() {
           type="warning"
           showIcon
           style={{ marginBottom: 16 }}
-          message="目录只读"
-          description="启用 BFF 历史库，或配置 BFF_IMAGE_CATALOG_PATH 后，才能录入镜像。"
+          message={t('imageCatalog.readOnlyTitle')}
+          description={t('imageCatalog.readOnlyDesc')}
         />
       )}
 
       <Input.Search
         allowClear
-        placeholder="搜索名称、镜像地址、场景或软件包"
+        placeholder={t('imageCatalog.searchPlaceholder')}
         style={{ maxWidth: 420, marginBottom: 16 }}
         value={keyword}
         onChange={(event) => setKeyword(event.target.value)}
@@ -294,7 +303,7 @@ export function SandboxImageListPage() {
       />
 
       <Modal
-        title={editing ? '编辑镜像' : '录入镜像'}
+        title={editing ? t('imageCatalog.modalEdit') : t('imageCatalog.modalCreate')}
         open={open}
         confirmLoading={saving}
         onOk={() => void onSubmit()}

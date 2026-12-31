@@ -50,14 +50,14 @@ def preheat_backend() -> ImagePreheatService:
 @router.get("")
 async def get_catalog(payload: dict = Depends(get_session_payload)) -> dict[str, Any]:
     del payload
-    return list_images()
+    return await asyncio.to_thread(list_images)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def post_catalog(body: dict[str, Any], payload: dict = Depends(get_session_payload)) -> dict[str, Any]:
     require_admin_session(payload)
     try:
-        return create_image(body, actor_label(payload))
+        return await asyncio.to_thread(create_image, body, actor_label(payload))
     except ImageCatalogError as exc:
         raise _catalog_error(exc) from exc
 
@@ -70,7 +70,7 @@ async def patch_catalog(
 ) -> dict[str, Any]:
     require_admin_session(payload)
     try:
-        return update_image(image_id, body, actor_label(payload))
+        return await asyncio.to_thread(update_image, image_id, body, actor_label(payload))
     except ImageCatalogError as exc:
         raise _catalog_error(exc) from exc
 
@@ -79,7 +79,7 @@ async def patch_catalog(
 async def delete_catalog(image_id: str, payload: dict = Depends(get_session_payload)) -> Response:
     require_admin_session(payload)
     try:
-        delete_image(image_id)
+        await asyncio.to_thread(delete_image, image_id)
     except ImageCatalogError as exc:
         raise _catalog_error(exc) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)

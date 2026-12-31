@@ -484,3 +484,164 @@ def test_history_retries_deleting_a_finished_pod(tmp_path):
     assert listed["items"][0]["state"] == "succeeded"
     assert len(client.deleted) == 1
     assert client.created == []
+
+
+def test_interpret_pod_handles_init_container_errors_and_invalid_image():
+    # Non-zero exit / OOMKilled in initContainer must not fall through to main container PodInitializing
+    pod_oom = {
+        "phase": "Pending",
+        "waitingReason": "PodInitializing",
+        "initContainerStatuses": [
+            {
+                "imageId": "",
+                "waitingReason": "",
+                "terminatedReason": "OOMKilled",
+                "terminatedMessage": "Init container OOM",
+                "exitCode": 137,
+            }
+        ],
+    }
+    assert interpret_pod(pod_oom) == {"state": "failed", "message": "Init container OOM"}
+
+    # InvalidImageName / CreateContainerConfigError must fail immediately
+    pod_invalid = {
+        "phase": "Pending",
+        "initContainerStatuses": [
+            {
+                "imageId": "",
+                "waitingReason": "InvalidImageName",
+                "waitingMessage": "Failed to apply default image tag",
+            }
+        ],
+    }
+    assert interpret_pod(pod_invalid) == {
+        "state": "failed",
+        "message": "Failed to apply default image tag",
+    }
+
+    # Benign PodInitializing in initContainer stays pulling
+    pod_pulling = {
+        "phase": "Pending",
+        "initContainerStatuses": [
+            {
+                "imageId": "",
+                "waitingReason": "PodInitializing",
+            }
+        ],
+    }
+    assert interpret_pod(pod_pulling) == {"state": "pulling", "message": ""}
+
+
+def test_tenant_cannot_schedule_on_tainted_nodes_or_exceed_active_cap(tmp_path):
+    _write_tenants(tmp_path)
+    settings = _settings(tmp_path)
+    init_image_catalog(settings)
+    image = create_image({"displayName": "Python", "imageUri": "hub.example.com/python:3.12"}, "admin")
+    client = FakePreheatClient(
+        [
+            {"name": "node-general", "ready": True, "unschedulable": False, "taints": []},
+            {
+                "name": "node-gpu",
+                "ready": True,
+                "unschedulable": False,
+                "taints": [{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}],
+            },
+        ]
+    )
+    service = ImagePreheatService(settings, client, MemoryPreheatHistory())
+    tenant_nodes = service.list_nodes({"role": "tenant", "tenant": "acme", "namespace": "acme-ns"}, image["id"], None)
+    assert [n["name"] for n in tenant_nodes["nodes"]] == ["node-general"]
+    admin_nodes = service.list_nodes({"role": "admin"}, image["id"], "acme")
+    assert [n["name"] for n in admin_nodes["nodes"]] == ["node-general", "node-gpu"]
+
+    with pytest.raises(ImagePreheatError) as exc:
+        service.start(
+            {"role": "tenant", "tenant": "acme", "namespace": "acme-ns"},
+            image["id"],
+            {"nodeNames": ["node-gpu"]},
+        )
+    assert exc.value.code == "NODE_NOT_SCHEDULABLE"
+
+    # Active pod cap enforcement (MAX_PREHEAT_NODES = 20)
+    from app.image_preheat import PREHEAT_LABEL
+
+    for i in range(20):
+        client.create_pod(
+            "acme-ns",
+            {
+                "metadata": {"name": f"preheat-{i}", "labels": {PREHEAT_LABEL: "true"}},
+                "spec": {"nodeName": "node-general"},
+            },
+        )
+    with pytest.raises(ImagePreheatError) as cap_exc:
+        service.start(
+            {"role": "tenant", "tenant": "acme", "namespace": "acme-ns"},
+            image["id"],
+            {"nodeNames": ["node-general"]},
+        )
+    assert cap_exc.value.status_code == 429
+    assert cap_exc.value.code == "TOO_MANY_ACTIVE_PREHEATS"
+
+
+def test_unlisted_snapshot_image_is_scoped_to_owner_tenant(tmp_path):
+    from app.image_catalog import ensure_unlisted_image
+
+    _write_tenants(tmp_path)
+    with open(tmp_path / "tenants.toml", "a", encoding="utf-8") as fh:
+        fh.write('\n[[tenants]]\nname = "beta"\napi_key = "k2"\nnamespace = "beta-ns"\n')
+    settings = _settings(tmp_path)
+    init_image_catalog(settings)
+    hidden = ensure_unlisted_image(
+        "hub.example.com/snapshots:acme-sbx",
+        "sbx",
+        "acme",
+        "acme",
+        owner_tenant="acme",
+    )
+    client = FakePreheatClient([{"name": "node-a", "ready": True, "unschedulable": False}])
+    service = ImagePreheatService(settings, client, MemoryPreheatHistory())
+    with pytest.raises(ImagePreheatError) as exc:
+        service.list_nodes({"role": "tenant", "tenant": "beta", "namespace": "beta-ns"}, hidden["id"], None)
+    assert exc.value.status_code == 403
+
+
+def test_postgres_preheat_row_converter_with_stub_pool(monkeypatch):
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from app.history import store
+
+    now = datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc)
+    fake_row = {
+        "id": "ph-1",
+        "preheat_id": "pid-1",
+        "image_id": "img-1",
+        "image_uri": "python:3.12",
+        "tenant_name": "acme",
+        "namespace": "acme-ns",
+        "node_name": "node-a",
+        "pod_name": "preheat-abc",
+        "state": "pulling",
+        "message": "",
+        "created_by": "acme",
+        "created_at": now,
+        "finished_at": None,
+    }
+
+    class FakeResult:
+        def fetchall(self):
+            return [fake_row]
+
+    class FakeConn:
+        def execute(self, *_args, **_kwargs):
+            return FakeResult()
+
+    class FakePool:
+        @contextmanager
+        def connection(self):
+            yield FakeConn()
+
+    monkeypatch.setattr(store, "_pool", FakePool())
+    rows = store.list_image_preheats("img-1", "acme")
+    assert len(rows) == 1
+    assert rows[0]["createdAt"] == "2026-12-31T00:00:00Z"
+    assert rows[0]["finishedAt"] == ""

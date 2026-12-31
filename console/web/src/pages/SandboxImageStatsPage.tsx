@@ -23,6 +23,7 @@ import { ApiError, historyApi } from '../api/client';
 import { AdminTenantSelect, ALL_TENANTS, tenantFilterToQuery } from '../components/AdminTenantSelect';
 import type { ImageStatsRow } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
+import { useI18n } from '../i18n';
 import { formatDateTime } from '../utils/format';
 import { currentMonthRangeUtc, monthRangeToUsageQuery } from '../utils/usagePeriod';
 
@@ -32,6 +33,7 @@ type RangeMode = 'all' | 'month';
 
 export function SandboxImageStatsPage() {
   const { user } = useAuth();
+  const { t } = useI18n();
   const isAdmin = user?.role === 'admin';
   const [tenantFilter, setTenantFilter] = useState(ALL_TENANTS);
   const [rangeMode, setRangeMode] = useState<RangeMode>('all');
@@ -72,7 +74,7 @@ export function SandboxImageStatsPage() {
         setHistoryOff(true);
         return;
       }
-      setError(e instanceof Error ? e.message : '加载失败');
+      setError(e instanceof Error ? e.message : t('imageStats.loadFailed'));
     } finally {
       setLoading(false);
     }
@@ -85,7 +87,7 @@ export function SandboxImageStatsPage() {
   const columns: ColumnsType<ImageStatsRow> = useMemo(
     () => [
       {
-        title: '基础镜像',
+        title: t('imageStats.col.uri'),
         dataIndex: 'imageUri',
         ellipsis: true,
         render: (uri: string) => (
@@ -95,40 +97,40 @@ export function SandboxImageStatsPage() {
         ),
       },
       {
-        title: '申请次数',
+        title: t('imageStats.col.count'),
         dataIndex: 'sandboxCount',
         width: 100,
         sorter: (a, b) => a.sandboxCount - b.sandboxCount,
         defaultSortOrder: 'descend',
       },
       {
-        title: '占比',
+        title: t('imageStats.col.share'),
         dataIndex: 'sharePercent',
         width: 88,
         render: (v: number) => `${v}%`,
       },
       {
-        title: '进行中',
+        title: t('imageStats.col.active'),
         dataIndex: 'activeCount',
         width: 88,
       },
       ...(isAdmin && !tenantFilterToQuery(tenantFilter)
         ? [
             {
-              title: '租户数',
+              title: t('imageStats.col.tenants'),
               dataIndex: 'tenantCount',
               width: 88,
             } as ColumnsType<ImageStatsRow>[number],
           ]
         : []),
       {
-        title: '最近使用',
+        title: t('imageStats.col.lastUsed'),
         dataIndex: 'lastUsedAt',
         width: 200,
         render: (v: string | undefined) => formatDateTime(v),
       },
     ],
-    [isAdmin, tenantFilter],
+    [isAdmin, t, tenantFilter],
   );
 
   return (
@@ -136,10 +138,10 @@ export function SandboxImageStatsPage() {
       <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 16 }} align="start">
         <div>
           <Typography.Title level={4} style={{ margin: 0 }}>
-            镜像运行统计
+            {t('imageStats.title')}
           </Typography.Title>
           <Typography.Paragraph type="secondary" style={{ marginBottom: 0, marginTop: 4 }}>
-            按 Console 历史库中的 <code>image_uri</code> 汇总，反映各租户曾使用的沙箱基础镜像（与实时 Lifecycle 列表互补）。
+            {t('imageStats.subtitle')}
           </Typography.Paragraph>
         </div>
         {isAdmin && <AdminTenantSelect value={tenantFilter} onChange={setTenantFilter} width={220} />}
@@ -150,8 +152,8 @@ export function SandboxImageStatsPage() {
           type="warning"
           showIcon
           style={{ marginBottom: 16 }}
-          message="历史统计未启用"
-          description="需配置 BFF_HISTORY_ENABLED 与 BFF_HISTORY_DATABASE_URL。"
+          message={t('imageStats.disabledTitle')}
+          description={t('imageStats.disabledDesc')}
         />
       )}
       {error && <Alert type="error" message={error} style={{ marginBottom: 16 }} />}
@@ -159,10 +161,10 @@ export function SandboxImageStatsPage() {
       <Card style={{ marginBottom: 16 }}>
         <Space wrap>
           <Button type={rangeMode === 'all' ? 'primary' : 'default'} onClick={() => setRangeMode('all')}>
-            全部时间
+            {t('imageStats.allTime')}
           </Button>
           <Button type={rangeMode === 'month' ? 'primary' : 'default'} onClick={() => setRangeMode('month')}>
-            按月份
+            {t('imageStats.byMonth')}
           </Button>
           {rangeMode === 'month' && (
             <DatePicker.RangePicker
@@ -175,20 +177,20 @@ export function SandboxImageStatsPage() {
               }}
             />
           )}
-          <Button onClick={() => void load()}>刷新</Button>
-          <Link to="/history/sandboxes">查看申请历史 →</Link>
+          <Button onClick={() => void load()}>{t('imageStats.refresh')}</Button>
+          <Link to="/history/sandboxes">{t('imageStats.viewHistory')}</Link>
         </Space>
       </Card>
 
       <Row gutter={16} style={{ marginBottom: 16 }}>
         <Col xs={12} sm={8}>
           <Card>
-            <Statistic title="历史记录数" value={totals.totalRecords} loading={loading} />
+            <Statistic title={t('imageStats.totalRecords')} value={totals.totalRecords} loading={loading} />
           </Card>
         </Col>
         <Col xs={12} sm={8}>
           <Card>
-            <Statistic title="不同镜像数" value={totals.distinctImages} loading={loading} />
+            <Statistic title={t('imageStats.distinctImages')} value={totals.distinctImages} loading={loading} />
           </Card>
         </Col>
       </Row>

@@ -339,7 +339,13 @@ async def admin_create_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    upstream_body, description = split_snapshot_create_body(body)
+    try:
+        upstream_body, description = split_snapshot_create_body(body)
+    except SnapshotRecordError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
     data = await admin_lifecycle_request(
         tenant,
         "POST",
@@ -349,7 +355,8 @@ async def admin_create_snapshot(
     )
     if isinstance(data, dict):
         ns = tenant_namespace_for_name(tenant)
-        return remember_created_snapshot(
+        return await asyncio.to_thread(
+            remember_created_snapshot,
             data,
             tenant_name=tenant,
             namespace=ns,
@@ -392,7 +399,11 @@ async def admin_list_snapshots(
         if not isinstance(batch, list):
             batch = []
         rows: list[dict[str, Any]] = []
-        enriched = enrich_snapshot_response({"items": batch}, namespace=tenant.namespace)
+        enriched = await asyncio.to_thread(
+            enrich_snapshot_response,
+            {"items": batch},
+            namespace=tenant.namespace,
+        )
         for item in enriched.get("items") or []:
             if isinstance(item, dict):
                 row = dict(item)
@@ -434,7 +445,11 @@ async def admin_get_snapshot(
     tenant = _require_tenant_query(request)
     data = await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
     if isinstance(data, dict):
-        return enrich_snapshot_response(data, namespace=tenant_namespace_for_name(tenant))
+        return await asyncio.to_thread(
+            enrich_snapshot_response,
+            data,
+            namespace=tenant_namespace_for_name(tenant),
+        )
     return data
 
 
@@ -449,9 +464,14 @@ async def admin_snapshot_catalog_image(
     data = await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
     if not isinstance(data, dict):
         return data
-    enriched = enrich_snapshot_response(data, namespace=tenant_namespace_for_name(tenant))
+    enriched = await asyncio.to_thread(
+        enrich_snapshot_response,
+        data,
+        namespace=tenant_namespace_for_name(tenant),
+    )
     try:
-        return catalog_image_for_ready_snapshot(
+        return await asyncio.to_thread(
+            catalog_image_for_ready_snapshot,
             enriched,
             actor=actor_label(payload),
             maintainer=tenant,
@@ -469,7 +489,7 @@ async def admin_delete_snapshot(
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
     data = await admin_lifecycle_request(tenant, "DELETE", f"/snapshots/{snapshot_id}", request=request)
-    forget_snapshot_if_deleted(snapshot_id, data)
+    await asyncio.to_thread(forget_snapshot_if_deleted, snapshot_id, data)
     return data
 
 

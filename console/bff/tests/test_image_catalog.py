@@ -126,3 +126,84 @@ def test_readonly_without_store():
     with pytest.raises(ImageCatalogError) as exc:
         create_image({"displayName": "x", "imageUri": "python:3.12"}, "tenant-b")
     assert exc.value.status_code == 503
+
+
+def test_admin_create_promotes_unlisted_snapshot_image(tmp_path):
+    init_image_catalog(_settings(str(tmp_path / "catalog.json")))
+    hidden = ensure_unlisted_image(
+        "hub.example.com/snapshots:tenant-a-sbx1",
+        "sbx1",
+        "tenant-a",
+        "tenant-a",
+        owner_tenant="tenant-a",
+    )
+    assert get_image(hidden["id"])["ownerTenant"] == "tenant-a"
+    promoted = create_image(
+        {
+            "displayName": "Published Snapshot",
+            "imageUri": "hub.example.com/snapshots:tenant-a-sbx1",
+            "scenarios": ["ML"],
+        },
+        "admin",
+    )
+    assert promoted["id"] == hidden["id"]
+    listed = list_images()["items"]
+    assert len(listed) == 1
+    assert listed[0]["displayName"] == "Published Snapshot"
+
+
+def test_postgres_catalog_row_converters_work_with_stub_pool(monkeypatch):
+    from datetime import datetime, timezone
+    from contextlib import contextmanager
+    from app.history import store
+
+    now = datetime(2026, 12, 31, 0, 0, tzinfo=timezone.utc)
+    fake_row = {
+        "id": "img-1",
+        "display_name": "Python",
+        "image_uri": "python:3.12",
+        "scenarios": '["general"]',
+        "system_packages": ["curl"],
+        "runtime_packages": ["numpy"],
+        "maintainer": "admin",
+        "owner_tenant": "",
+        "created_by": "admin",
+        "updated_by": "admin",
+        "created_at": now,
+        "updated_at": now,
+        "listed": True,
+    }
+
+    class FakeResult:
+        def fetchone(self):
+            return fake_row
+
+        def fetchall(self):
+            return [fake_row]
+
+    class FakeConn:
+        def execute(self, *_args, **_kwargs):
+            return FakeResult()
+
+    class FakePool:
+        @contextmanager
+        def connection(self):
+            yield FakeConn()
+
+    monkeypatch.setattr(store, "_pool", FakePool())
+    inserted = store.insert_sandbox_image(
+        {
+            "id": "img-1",
+            "displayName": "Python",
+            "imageUri": "python:3.12",
+            "scenarios": ["general"],
+            "systemPackages": ["curl"],
+            "runtimePackages": ["numpy"],
+            "maintainer": "admin",
+            "createdBy": "admin",
+            "updatedBy": "admin",
+        }
+    )
+    assert inserted["scenarios"] == ["general"]
+    assert inserted["createdAt"] == "2026-12-31T00:00:00Z"
+    assert store.list_sandbox_images()[0]["imageUri"] == "python:3.12"

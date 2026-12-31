@@ -358,6 +358,12 @@ def catalog_image_for_ready_snapshot(snapshot: dict[str, Any], *, actor: str, ma
         raise SnapshotRecordError("这张快照还没有镜像地址", 400, "SNAPSHOT_IMAGE_MISSING")
     tag = image.rsplit(":", 1)[-1] if ":" in image else image
     try:
-        return ensure_unlisted_image(image, (tag or "快照镜像")[:80], maintainer, actor)
+        return ensure_unlisted_image(
+            image,
+            (tag or "快照镜像")[:80],
+            maintainer,
+            actor,
+            owner_tenant=maintainer,
+        )
     except ImageCatalogError as exc:
         raise SnapshotRecordError(exc.message, exc.status_code, exc.code) from exc

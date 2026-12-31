@@ -279,6 +279,12 @@ def _ensure_schema(pool: ConnectionPool) -> None:
         )
         conn.execute(
             """
+            ALTER TABLE console_sandbox_image_catalog
+            ADD COLUMN IF NOT EXISTS owner_tenant TEXT NOT NULL DEFAULT ''
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS console_image_preheat (
                 id TEXT PRIMARY KEY,
                 preheat_id TEXT NOT NULL,
@@ -335,6 +341,28 @@ def history_connection():
         yield conn
 
 
+def _json_list(raw: Any) -> list[str]:
+    if isinstance(raw, list):
+        return [str(item) for item in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(parsed, list):
+            return [str(item) for item in parsed]
+    return []
+
+
+def _iso_timestamp(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(value)
+
+
 def _image_catalog_api(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -344,6 +372,7 @@ def _image_catalog_api(row: dict[str, Any]) -> dict[str, Any]:
         "systemPackages": _json_list(row.get("system_packages")),
         "runtimePackages": _json_list(row.get("runtime_packages")),
         "maintainer": row.get("maintainer") or "",
+        "ownerTenant": row.get("owner_tenant") or "",
         "createdBy": row.get("created_by") or "",
         "updatedBy": row.get("updated_by") or "",
         "createdAt": _iso_timestamp(row.get("created_at")),
@@ -462,9 +491,9 @@ def insert_sandbox_image(row: dict[str, Any]) -> dict[str, Any]:
             """
             INSERT INTO console_sandbox_image_catalog (
                 id, display_name, image_uri, scenarios, system_packages, runtime_packages,
-                maintainer, created_by, updated_by, listed
+                maintainer, owner_tenant, created_by, updated_by, listed
             )
-            VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb, %s, %s, %s, %s, %s)
             RETURNING *
             """,
             (
@@ -475,6 +504,7 @@ def insert_sandbox_image(row: dict[str, Any]) -> dict[str, Any]:
                 json.dumps(row["systemPackages"]),
                 json.dumps(row["runtimePackages"]),
                 row["maintainer"],
+                row.get("ownerTenant") or "",
                 row["createdBy"],
                 row["updatedBy"],
                 row.get("listed", True) is not False,
@@ -496,6 +526,8 @@ def update_sandbox_image(image_id: str, row: dict[str, Any]) -> dict[str, Any] |
                 system_packages = %s::jsonb,
                 runtime_packages = %s::jsonb,
                 maintainer = %s,
+                owner_tenant = %s,
+                listed = %s,
                 updated_by = %s,
                 updated_at = NOW()
             WHERE id = %s
@@ -508,6 +540,8 @@ def update_sandbox_image(image_id: str, row: dict[str, Any]) -> dict[str, Any] |
                 json.dumps(row["systemPackages"]),
                 json.dumps(row["runtimePackages"]),
                 row["maintainer"],
+                row.get("ownerTenant") or "",
+                row.get("listed", True) is not False,
                 row["updatedBy"],
                 image_id,
             ),

@@ -17,6 +17,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import { adminApi, imageCatalogApi } from '../api/client';
 import type { PreheatNode, PreheatNodeTaint, SandboxImageCatalogItem } from '../api/types';
+import { useI18n } from '../i18n';
 
 function taintLabel(taint: PreheatNodeTaint) {
   const value = taint.value?.trim();
@@ -52,6 +53,7 @@ export function ImagePreheatDialog({
   lockedTenant?: string;
   onClose: () => void;
 }) {
+  const { t } = useI18n();
   const [tenants, setTenants] = useState<{ name: string; namespace?: string }[]>([]);
   const [tenant, setTenant] = useState<string | undefined>();
   const [nodeOptions, setNodeOptions] = useState<PreheatNode[]>([]);
@@ -71,12 +73,12 @@ export function ImagePreheatDialog({
         setNodeOptions(data.nodes ?? []);
       } catch (error) {
         setNodeOptions([]);
-        setLoadError(error instanceof Error ? error.message : '加载节点失败');
+        setLoadError(error instanceof Error ? error.message : t('preheat.loadNodesFailed'));
       } finally {
         setLoadingNodes(false);
       }
     },
-    [image],
+    [image, t],
   );
 
   const fixedTenant = isAdmin ? lockedTenant?.trim() : undefined;
@@ -92,7 +94,7 @@ export function ImagePreheatDialog({
         .listTenants()
         .then((data) => setTenants(data.items ?? []))
         .catch((error: unknown) => {
-          setLoadError(error instanceof Error ? error.message : '加载租户失败');
+          setLoadError(error instanceof Error ? error.message : t('preheat.loadTenantsFailed'));
         });
       return;
     }
@@ -104,10 +106,10 @@ export function ImagePreheatDialog({
     setStarting(true);
     try {
       await imageCatalogApi.startPreheat(image.id, selected, fixedTenant || (isAdmin ? tenant : undefined));
-      message.success('已开始预热，可在预热历史里查看结果');
+      message.success(t('preheat.started'));
       onClose();
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '发起预热失败');
+      message.error(error instanceof Error ? error.message : t('preheat.startFailed'));
     } finally {
       setStarting(false);
     }
@@ -115,28 +117,28 @@ export function ImagePreheatDialog({
 
   return (
     <Modal
-      title={image ? `节点预热 · ${image.displayName}` : '节点预热'}
+      title={image ? t('preheat.titleWithImage', { name: image.displayName }) : t('preheat.title')}
       open={open}
       width={860}
       maskClosable={false}
       onCancel={onClose}
-      okText="开始预热"
-      cancelText="取消"
+      okText={t('preheat.start')}
+      cancelText={t('preheat.cancel')}
       confirmLoading={starting}
       okButtonProps={{ disabled: selected.length === 0 }}
       onOk={() => void start()}
     >
       <Typography.Paragraph type="secondary" style={{ marginTop: 0 }}>
-        把这张镜像拉到勾选的节点上。提交后可以关掉窗口，到「预热历史」看每台节点是否成功。不会创建沙箱。
+        {t('preheat.desc')}
         {image ? ` ${image.imageUri}` : ''}
       </Typography.Paragraph>
       {fixedTenant && (
-        <Typography.Paragraph style={{ marginTop: 0 }}>租户：{fixedTenant}</Typography.Paragraph>
+        <Typography.Paragraph style={{ marginTop: 0 }}>{t('preheat.tenantLabel', { tenant: fixedTenant })}</Typography.Paragraph>
       )}
       {isAdmin && !fixedTenant && (
         <Select
           showSearch
-          placeholder="选择租户"
+          placeholder={t('preheat.selectTenant')}
           style={{ width: '100%', marginBottom: 12 }}
           disabled={starting}
           value={tenant}
@@ -157,23 +159,23 @@ export function ImagePreheatDialog({
         loading={loadingNodes}
         pagination={false}
         dataSource={nodeOptions}
-        locale={{ emptyText: isAdmin && !fixedTenant && !tenant ? '先选择租户' : '没有可调度的节点' }}
+        locale={{ emptyText: isAdmin && !fixedTenant && !tenant ? t('preheat.selectTenantEmpty') : t('preheat.noNodes') }}
         rowSelection={{
           selectedRowKeys: selected,
           onChange: (keys) => setSelected(keys.map(String)),
         }}
         columns={[
           {
-            title: '节点',
+            title: t('preheat.col.node'),
             dataIndex: 'name',
             width: 220,
           },
           {
-            title: '污点',
+            title: t('preheat.col.taints'),
             render: (_, row) => {
               const taints = row.taints ?? [];
               if (taints.length === 0) {
-                return <Typography.Text type="secondary">无污点</Typography.Text>;
+                return <Typography.Text type="secondary">{t('preheat.noTaints')}</Typography.Text>;
               }
               return (
                 <Space size={[8, 8]} wrap>

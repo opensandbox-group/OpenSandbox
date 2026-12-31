@@ -198,3 +198,53 @@ def test_catalog_image_requires_ready_snapshot(tmp_path):
     assert stored is not None
     assert stored["listed"] is False
     assert stored["imageUri"] == image
+
+
+def test_create_snapshot_returns_400_on_invalid_description():
+    import asyncio
+    from fastapi import HTTPException
+    from app.routes.sandboxes import create_snapshot
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            create_snapshot(
+                "sbx-1",
+                body={"description": 123},
+                payload={"role": "tenant", "tenant": "acme", "namespace": "acme-ns"},
+            )
+        )
+    assert exc.value.status_code == 400
+    assert exc.value.detail["code"] == "INVALID_SNAPSHOT"
+
+
+def test_load_lifecycle_snapshot_images_reads_restore_config(monkeypatch):
+    from contextlib import contextmanager
+    from app import snapshot_records
+    from app.history import store
+
+    executed_sql: list[str] = []
+
+    class FakeResult:
+        def fetchall(self):
+            return [
+                {
+                    "id": "snap-1",
+                    "restore_config": '{"image":"hub.example/snapshots:ns-sbx"}',
+                }
+            ]
+
+    class FakeConn:
+        def execute(self, sql, *_args, **_kwargs):
+            executed_sql.append(sql)
+            return FakeResult()
+
+    class FakePool:
+        @contextmanager
+        def connection(self):
+            yield FakeConn()
+
+    monkeypatch.setattr(store, "_pool", FakePool())
+    mapping = snapshot_records.load_snapshot_restore_images(["snap-1"])
+    assert mapping == {"snap-1": "hub.example/snapshots:ns-sbx"}
+    assert "FROM snapshots" in executed_sql[0]
+    assert "restore_config" in executed_sql[0]

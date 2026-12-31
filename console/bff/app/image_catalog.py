@@ -102,7 +102,14 @@ def get_image(image_id: str) -> dict[str, Any] | None:
     return _find(image_id)
 
 
-def ensure_unlisted_image(image_uri: str, display_name: str, maintainer: str, actor: str) -> dict[str, Any]:
+def ensure_unlisted_image(
+    image_uri: str,
+    display_name: str,
+    maintainer: str,
+    actor: str,
+    *,
+    owner_tenant: str = "",
+) -> dict[str, Any]:
     """Find or create a catalog row that preheat can use without showing it in the image list."""
     _require_writable()
     fields = _normalize_body(
@@ -130,6 +137,7 @@ def ensure_unlisted_image(image_uri: str, display_name: str, maintainer: str, ac
         "systemPackages": fields["systemPackages"],
         "runtimePackages": fields["runtimePackages"],
         "maintainer": fields["maintainer"],
+        "ownerTenant": owner_tenant.strip() or maintainer.strip(),
         "createdBy": actor,
         "updatedBy": actor,
         "createdAt": now,
@@ -152,6 +160,21 @@ def create_image(body: dict[str, Any], actor: str) -> dict[str, Any]:
     _require_writable()
     fields = _normalize_body(body, partial=False, actor=actor)
     now = _now()
+    existing = _find_by_uri(fields["imageUri"])
+    if existing is not None:
+        if existing.get("listed", True) is False:
+            promoted = {
+                **existing,
+                **fields,
+                "ownerTenant": "",
+                "listed": True,
+                "updatedBy": actor,
+                "updatedAt": now,
+            }
+            saved = _update(existing["id"], promoted)
+            if saved is not None:
+                return _public_catalog_item(saved)
+        raise ImageCatalogError("DUPLICATE_IMAGE", "该镜像地址已在目录中", 409)
     row = {
         "id": str(uuid.uuid4()),
         "displayName": fields["displayName"],
@@ -160,13 +183,13 @@ def create_image(body: dict[str, Any], actor: str) -> dict[str, Any]:
         "systemPackages": fields["systemPackages"],
         "runtimePackages": fields["runtimePackages"],
         "maintainer": fields["maintainer"],
+        "ownerTenant": "",
         "createdBy": actor,
         "updatedBy": actor,
         "createdAt": now,
         "updatedAt": now,
         "listed": True,
     }
-    _assert_unique_uri(row["imageUri"])
     return _public_catalog_item(_insert(row))
 
 
