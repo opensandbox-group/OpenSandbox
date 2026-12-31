@@ -24,7 +24,7 @@ from datetime import timedelta
 from time import monotonic, sleep
 
 import click
-from opensandbox.exceptions import SandboxInternalException, SandboxTimeoutException
+from opensandbox.exceptions import SandboxException, SandboxInternalException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -392,14 +392,14 @@ def command_wait(
     status = None
     completed = None
     try:
-        sandbox = obj.connect_sandbox(sandbox_id)
+        sandbox = obj.connect_sandbox(sandbox_id, deadline=deadline)
         while deadline is None or monotonic() < deadline:
             if status is None or status.running:
                 status = sandbox.commands.get_command_status(execution_id)
-                if status.running is None:
-                    raise click.ClickException("Command running state is unknown.")
                 if deadline is not None and monotonic() >= deadline:
                     break
+                if status.running is None:
+                    raise click.ClickException("Command running state is unknown.")
 
             page = sandbox.commands.get_background_command_logs(execution_id, cursor=cursor)
             if deadline is not None and monotonic() >= deadline:
@@ -426,7 +426,7 @@ def command_wait(
                 delay = 0.5 if deadline is None else min(0.5, deadline - monotonic())
                 if delay > 0:
                     sleep(delay)
-    except SandboxTimeoutException:
+    except SandboxException:
         if deadline is None or monotonic() < deadline:
             raise
     except KeyboardInterrupt:

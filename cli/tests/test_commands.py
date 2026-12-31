@@ -18,9 +18,12 @@ import asyncio
 import json
 import os
 import sys
+import time
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from typing import Literal
 from unittest.mock import MagicMock, patch
 
@@ -2933,6 +2936,109 @@ class TestCommandLogs:
 
 
 class TestCommandWait:
+    @pytest.mark.parametrize(
+        ("delay", "status", "request_timeout", "exit_code"),
+        [
+            ("", 200, 10, 0),
+            ("", 404, 10, 1),
+            ("endpoint", 200, 10, 124),
+            ("status", 200, 10, 124),
+            ("status", 404, 10, 124),
+            ("logs", 200, 10, 124),
+            ("status", 200, 1, 0),
+            ("status", 404, 1, 1),
+        ],
+    )
+    def test_http_deadline(
+        self,
+        runner: CliRunner,
+        delay: str,
+        status: int,
+        request_timeout: int,
+        exit_code: int,
+    ) -> None:
+        requests: list[str] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                code = 200
+                if "/endpoints/" in self.path:
+                    stage = "endpoint"
+                    body = json.dumps({"endpoint": domain}).encode()
+                elif self.path == "/command/status/cmd":
+                    stage = "status"
+                    code = status
+                    body = (
+                        b'{"running":false,"exit_code":0}'
+                        if code == 200
+                        else (
+                            b'{"code":"COMMAND_NOT_FOUND","message":"Command unknown."}'
+                        )
+                    )
+                else:
+                    stage = "logs"
+                    body = b""
+                requests.append(stage)
+                if stage == delay and requests.count(stage) == 1:
+                    time.sleep(2.5)
+                try:
+                    self.send_response(code)
+                    self.send_header("EXECD-COMMANDS-TAIL-CURSOR", "0")
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The client stopped waiting.
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            domain = f"127.0.0.1:{server.server_port}"
+            thread = Thread(target=server.serve_forever, args=(0.01,))
+            thread.start()
+            try:
+                start = time.monotonic()
+                result = runner.invoke(
+                    cli,
+                    [
+                        "--domain",
+                        domain,
+                        "--protocol",
+                        "http",
+                        "--request-timeout",
+                        str(request_timeout),
+                        "command",
+                        "wait",
+                        "sb",
+                        "cmd",
+                        "--timeout",
+                        "1s" if request_timeout == 10 else "5s",
+                        "-o",
+                        "json",
+                    ],
+                )
+                elapsed = time.monotonic() - start
+            finally:
+                server.shutdown()
+                thread.join()
+
+        assert result.exit_code == exit_code, result.output
+        if request_timeout == 1:
+            # The first attempt times out, but the SDK still has time to retry.
+            assert requests.count("status") == 2
+        assert elapsed < 2
+        if exit_code == 124:
+            assert elapsed >= 0.9
+            assert requests.count(delay) == 1
+            final = json.loads(result.stdout)
+            assert final["timed_out"] is True
+            assert final["cursor"] == 0
+        elif exit_code == 1:
+            assert not result.stdout
+            assert result.stderr
+        else:
+            assert json.loads(result.stdout)["exit_code"] == 0
+
     def test_resumes_and_drains_after_exit(self, runner: CliRunner) -> None:
         sandbox = MagicMock()
         commands = sandbox.commands
@@ -3011,11 +3117,16 @@ class TestCommandWait:
         sandbox.commands.interrupt.assert_not_called()
         sandbox.close.assert_called_once()
 
-    def test_timeout_during_status_does_not_start_log_request(self, runner: CliRunner) -> None:
+    @pytest.mark.parametrize("late_error", [False, True])
+    def test_timeout_during_status_does_not_start_log_request(
+        self, runner: CliRunner, late_error: bool
+    ) -> None:
         sandbox = MagicMock()
         with patch("opensandbox_cli.commands.command.monotonic", return_value=0) as now:
             def slow_status(execution_id: str) -> CommandStatus:
                 now.return_value = 1
+                if late_error:
+                    raise SandboxInternalException("Late status error")
                 return CommandStatus(running=True)
 
             sandbox.commands.get_command_status.side_effect = slow_status
