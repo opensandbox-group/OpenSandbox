@@ -881,7 +881,8 @@ class TestExecdIdentityFilesystemMetricsLifecycleAndPtyE2E:
         ) as client:
             if not self.execd_init_enabled:
                 resp = await client.get(_endpoint_url(execd_ep, "/v1/lifecycle/status"))
-                assert resp.status_code == 503
+                assert resp.status_code == 200, resp.text
+                assert resp.json().get("startup") == {"state": "succeeded"}
                 return
 
             assert (
