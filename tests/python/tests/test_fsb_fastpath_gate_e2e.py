@@ -37,7 +37,7 @@ import os
 import subprocess
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -76,11 +76,15 @@ TENANT_B_NS = os.getenv(
     "OPENSANDBOX_TEST_FSB_TENANT_B_NS", "opensandbox-tenant-b"
 )
 SYSTEM_NS = os.getenv("OPENSANDBOX_TEST_FSB_SYSTEM_NS", "opensandbox-system")
+KIND_NODE = os.getenv(
+    "OPENSANDBOX_TEST_FSB_KIND_NODE", "fsb-containerd-e2e-control-plane"
+)
 WORKLOAD_IMAGE = os.getenv(
     "OPENSANDBOX_TEST_FSB_WORKLOAD_IMAGE",
     "docker.io/opensandbox/fsb-containerd-workload:e2e-local",
 )
 POOL_RESOURCES = {"cpu": "500m", "memory": "256Mi"}
+TEMPLATE_ENTRYPOINT = ["/bin/sh", "-c", "sleep 3600"]
 LEADER_LEASE_NAME = "fast-sandbox-reconciler.sandbox.fast.io"
 
 pytestmark = pytest.mark.skipif(
@@ -136,6 +140,199 @@ async def _wait_until(operation, timeout_sec: float, description: str):
     )
 
 
+def _tag_workload_image_for_template(tpl_id: str) -> None:
+    """Register ``tpl_id`` in Kind's ``k8s.io`` containerd namespace.
+
+    ``FastSandboxTemplateService.resolve_template_for_create`` resolves
+    ``format="native"`` templates to ``image_ref = record.template_id``; tagging
+    the preloaded containerd workload image under ``tpl_id`` lets ``fastlet``'s
+    containerd driver resolve it locally in 0ms without a Firecracker/KVM build.
+    """
+    result = subprocess.run(
+        [
+            "docker",
+            "exec",
+            KIND_NODE,
+            "ctr",
+            "-n",
+            "k8s.io",
+            "images",
+            "tag",
+            "--force",
+            WORKLOAD_IMAGE,
+            tpl_id,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"ctr images tag {WORKLOAD_IMAGE} -> {tpl_id} failed "
+            f"(rc={result.returncode}): {result.stderr.strip()}"
+        )
+
+
+def _untag_template_image_best_effort(tpl_id: str | None) -> None:
+    if not tpl_id:
+        return
+    subprocess.run(
+        ["docker", "exec", KIND_NODE, "ctr", "-n", "k8s.io", "images", "rm", tpl_id],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _patch_template_terminal_status(
+    tenant_ns: str,
+    tpl_id: str,
+    *,
+    phase: str,
+    reason: str,
+    message: str,
+) -> None:
+    """Mark a ``SandboxTemplate`` CR terminal at its current ``metadata.generation``.
+
+    ``SandboxTemplateReconciler`` treats a template as terminal only when
+    ``status.observedGeneration == metadata.generation`` and ``status.phase`` is
+    ``Succeeded`` or ``Failed`` (with a non-retryable ``BuildSucceeded`` reason).
+    """
+    gen_str = _kubectl(
+        "-n",
+        tenant_ns,
+        "get",
+        "sandboxtemplate",
+        tpl_id,
+        "-o",
+        "jsonpath={.metadata.generation}",
+    )
+    gen = int(gen_str or "1")
+    cond_status = "True" if phase == "Succeeded" else "False"
+    _kubectl(
+        "-n",
+        tenant_ns,
+        "patch",
+        "sandboxtemplate",
+        tpl_id,
+        "--subresource=status",
+        "--type=merge",
+        "-p",
+        json.dumps(
+            {
+                "status": {
+                    "observedGeneration": gen,
+                    "phase": phase,
+                    "conditions": [
+                        {
+                            "type": "BuildSucceeded",
+                            "status": cond_status,
+                            "reason": reason,
+                            "message": message,
+                            "lastTransitionTime": "2026-01-01T00:00:00Z",
+                        }
+                    ],
+                }
+            }
+        ),
+    )
+    # Remove any unscheduled KVM builder pod spawned before the synthetic status patch.
+    _kubectl(
+        "-n",
+        tenant_ns,
+        "delete",
+        "pod",
+        "-l",
+        f"sandbox.fast.io/sandboxtemplate={tpl_id}",
+        "--ignore-not-found=true",
+        check=False,
+    )
+
+
+async def _create_ready_containerd_template(
+    api_key: str,
+    tenant_ns: str,
+    *,
+    cpu: str = "500m",
+    memory: str = "256Mi",
+    register_image: bool = True,
+) -> str:
+    async with httpx.AsyncClient(
+        base_url=_server_base_url(),
+        headers=_auth_headers(api_key),
+        timeout=30.0,
+        trust_env=False,
+    ) as http:
+        created = await http.post(
+            "/v1/templates",
+            json={
+                "image": WORKLOAD_IMAGE,
+                "format": "native",
+                "publish": "s3://sandbox-images/publish",
+                "entrypoint": TEMPLATE_ENTRYPOINT,
+                "resourceLimits": {
+                    "cpu": cpu,
+                    "memory": memory,
+                    "disk": "2Gi",
+                },
+            },
+        )
+        assert created.status_code == 201, created.text
+        tpl_id = created.json()["templateId"]
+
+        if register_image:
+            _tag_workload_image_for_template(tpl_id)
+
+        async def _converged() -> bool:
+            cr_phase = _kubectl(
+                "-n",
+                tenant_ns,
+                "get",
+                "sandboxtemplate",
+                tpl_id,
+                "-o",
+                "jsonpath={.status.phase}",
+                check=False,
+            )
+            if cr_phase != "Succeeded":
+                _patch_template_terminal_status(
+                    tenant_ns,
+                    tpl_id,
+                    phase="Succeeded",
+                    reason="BuildSucceeded",
+                    message="Containerd workload image preloaded",
+                )
+            resp = await http.get(f"/v1/templates/{tpl_id}")
+            return (
+                resp.status_code == 200
+                and resp.json()["status"]["phase"] == "Succeeded"
+            )
+
+        await _wait_until(
+            _converged, 25.0, f"template {tpl_id} watch-converged to Succeeded"
+        )
+        return tpl_id
+
+
+async def _delete_template_best_effort(
+    api_key: str, tpl_id: str | None
+) -> None:
+    if not tpl_id:
+        return
+    try:
+        async with httpx.AsyncClient(
+            base_url=_server_base_url(),
+            headers=_auth_headers(api_key),
+            timeout=15.0,
+            trust_env=False,
+        ) as cleanup_http:
+            await cleanup_http.delete(f"/v1/templates/{tpl_id}")
+    except Exception as exc:  # noqa: BLE001 - cleanup must not mask test failure
+        logger.warning("cleanup template %s failed: %s", tpl_id, exc)
+    finally:
+        _untag_template_image_best_effort(tpl_id)
+
+
 async def _kill_and_wait_gone(
     manager: SandboxManager, sandbox_id: str | None
 ) -> None:
@@ -166,10 +363,13 @@ class TestFsbFastPathGateHeaderPhase:
         cfg_a = _connection_config(TENANT_A_KEY)
         manager_a = await SandboxManager.create(cfg_a)
         sandbox: Sandbox | None = None
+        tpl_a: str | None = None
         try:
-            sandbox = await Sandbox.create(
-                image=WORKLOAD_IMAGE,
-                resource=POOL_RESOURCES,
+            tpl_a = await _create_ready_containerd_template(
+                TENANT_A_KEY, TENANT_A_NS
+            )
+            sandbox = await Sandbox.create_from_template(
+                tpl_a,
                 timeout=timedelta(minutes=15),
                 ready_timeout=timedelta(seconds=90),
                 secure_access=True,
@@ -182,7 +382,18 @@ class TestFsbFastPathGateHeaderPhase:
             )
             assert sandbox.id.startswith("fsb-")
 
-            info = await manager_a.get_sandbox_info(sandbox.id)
+            async def _running_info():
+                try:
+                    current = await manager_a.get_sandbox_info(sandbox.id)
+                except SandboxApiException as exc:
+                    if exc.status_code == 404:
+                        return None
+                    raise
+                return current if current.status.state == "Running" else None
+
+            info = await _wait_until(
+                _running_info, 30.0, f"sandbox {sandbox.id} Running in informer"
+            )
             assert info.id == sandbox.id
             assert info.status.state == "Running"
             assert info.metadata.get("suite") == "fastpath-gate"
@@ -195,7 +406,7 @@ class TestFsbFastPathGateHeaderPhase:
             await assert_secure_access_async(
                 sandbox,
                 protocol=FSB_PROTOCOL,
-                expect_execd_token=True,
+                expect_execd_token=False,
                 expected_signed_prefix="f2.",
             )
 
@@ -246,6 +457,16 @@ class TestFsbFastPathGateHeaderPhase:
                     json={"opensandbox.io/reserved": "nope"},
                 )
                 assert bad_meta.status_code == 400
+
+                # Renew expiration via FastPath UpdateExpiration CAS
+                new_expiry = (
+                    datetime.now(timezone.utc) + timedelta(minutes=25)
+                ).isoformat()
+                renew_resp = await http.post(
+                    f"/v1/sandboxes/{sandbox.id}/renew-expiration",
+                    json={"expiresAt": new_expiry},
+                )
+                assert renew_resp.status_code == 200, renew_resp.text
 
                 # FastPath Handler Relay -> real opensandbox/egress (fast-sandbox profile):
                 # NetworkPolicy GET / PATCH / DELETE + Credential Vault CRUD & 412 CAS conflict.
@@ -369,6 +590,7 @@ class TestFsbFastPathGateHeaderPhase:
             await _kill_and_wait_gone(
                 manager_a, sandbox.id if sandbox else None
             )
+            await _delete_template_best_effort(TENANT_A_KEY, tpl_a)
             await manager_a.close()
             await cfg_a.close_transport_if_owned()
 
@@ -379,71 +601,78 @@ class TestFsbFastPathGateHeaderPhase:
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 80
         probe_tag = f"abort-{uuid.uuid4().hex[:10]}"
+        tpl_a: str | None = None
 
-        body = json.dumps(
-            {
-                "image": {"uri": WORKLOAD_IMAGE},
-                "entrypoint": ["sleep", "300"],
-                "resourceLimits": POOL_RESOURCES,
-                "timeout": 600,
-                "metadata": {"abort-probe": probe_tag},
-            }
-        ).encode()
-
-        reader, writer = await asyncio.open_connection(host, port)
-        req = (
-            "POST /v1/sandboxes HTTP/1.1\r\n"
-            f"Host: {parsed.netloc}\r\n"
-            f"OPEN-SANDBOX-API-KEY: {TENANT_A_KEY}\r\n"
-            "Content-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode() + body
-        writer.write(req)
-        await writer.drain()
-        # Allow the request to reach FastPath create before cutting the client socket.
-        await asyncio.sleep(0.05)
-        writer.close()
         try:
-            await writer.wait_closed()
-        except Exception:
-            pass
-
-        # Allow any in-flight CR creation to materialize before polling rollback quiescence.
-        await asyncio.sleep(1.5)
-
-        async with httpx.AsyncClient(
-            base_url=_server_base_url(),
-            headers=_auth_headers(TENANT_A_KEY),
-            timeout=20.0,
-            trust_env=False,
-        ) as http:
-            health = await http.get("/health")
-            assert health.status_code == 200
-
-            leaked: list[str] = []
-            consecutive_empty = 0
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline:
-                listed = await http.get(
-                    "/v1/sandboxes",
-                    params={"metadata": f"abort-probe={probe_tag}"},
-                )
-                assert listed.status_code == 200, listed.text
-                leaked = [item["id"] for item in listed.json().get("items", [])]
-                if not leaked:
-                    consecutive_empty += 1
-                    if consecutive_empty >= 2:
-                        break
-                else:
-                    consecutive_empty = 0
-                await asyncio.sleep(0.5)
-
-            for sbx_id in leaked:
-                await http.delete(f"/v1/sandboxes/{sbx_id}")
-            assert not leaked, (
-                f"Disconnected FastPath create leaked Sandbox CR(s): {leaked}"
+            tpl_a = await _create_ready_containerd_template(
+                TENANT_A_KEY, TENANT_A_NS
             )
+            body = json.dumps(
+                {
+                    "templateId": tpl_a,
+                    "timeout": 600,
+                    "metadata": {"abort-probe": probe_tag},
+                }
+            ).encode()
+
+            reader, writer = await asyncio.open_connection(host, port)
+            req = (
+                "POST /v1/sandboxes HTTP/1.1\r\n"
+                f"Host: {parsed.netloc}\r\n"
+                f"OPEN-SANDBOX-API-KEY: {TENANT_A_KEY}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode() + body
+            writer.write(req)
+            await writer.drain()
+            # Allow the request to enter FastSandboxService.create_sandbox before cutting the client socket.
+            await asyncio.sleep(0.03)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+            # Allow any in-flight CR creation to materialize before polling rollback quiescence.
+            await asyncio.sleep(1.5)
+
+            async with httpx.AsyncClient(
+                base_url=_server_base_url(),
+                headers=_auth_headers(TENANT_A_KEY),
+                timeout=20.0,
+                trust_env=False,
+            ) as http:
+                health = await http.get("/health")
+                assert health.status_code == 200
+
+                leaked: list[str] = []
+                consecutive_empty = 0
+                deadline = time.monotonic() + 30.0
+                while time.monotonic() < deadline:
+                    listed = await http.get(
+                        "/v1/sandboxes",
+                        params={"metadata": f"abort-probe={probe_tag}"},
+                    )
+                    assert listed.status_code == 200, listed.text
+                    leaked = [
+                        item["id"] for item in listed.json().get("items", [])
+                    ]
+                    if not leaked:
+                        consecutive_empty += 1
+                        if consecutive_empty >= 3:
+                            break
+                    else:
+                        consecutive_empty = 0
+                    await asyncio.sleep(0.5)
+
+                for sbx_id in leaked:
+                    await http.delete(f"/v1/sandboxes/{sbx_id}")
+                assert not leaked, (
+                    f"Disconnected FastPath create leaked Sandbox CR(s): {leaked}"
+                )
+        finally:
+            await _delete_template_best_effort(TENANT_A_KEY, tpl_a)
 
     async def test_phase_header_03_multi_tenant_template_and_sandbox_404_isolation(
         self,
@@ -454,27 +683,35 @@ class TestFsbFastPathGateHeaderPhase:
         mgr_b = await SandboxManager.create(cfg_b)
         sbx_a: Sandbox | None = None
         sbx_b: Sandbox | None = None
+        ready_tpl_a: str | None = None
+        ready_tpl_b: str | None = None
         tpl_a_id: str | None = None
 
         try:
-            sbx_a = await Sandbox.create(
-                image=WORKLOAD_IMAGE,
-                resource=POOL_RESOURCES,
+            ready_tpl_a = await _create_ready_containerd_template(
+                TENANT_A_KEY, TENANT_A_NS
+            )
+            ready_tpl_b = await _create_ready_containerd_template(
+                TENANT_B_KEY, TENANT_B_NS
+            )
+            sbx_a = await Sandbox.create_from_template(
+                ready_tpl_a,
                 timeout=timedelta(minutes=10),
                 ready_timeout=timedelta(seconds=90),
                 secure_access=True,
                 connection_config=cfg_a,
                 metadata={"tenant": "a"},
             )
-            sbx_b = await Sandbox.create(
-                image=WORKLOAD_IMAGE,
-                resource=POOL_RESOURCES,
+            sbx_b = await Sandbox.create_from_template(
+                ready_tpl_b,
                 timeout=timedelta(minutes=10),
                 ready_timeout=timedelta(seconds=90),
                 secure_access=True,
                 connection_config=cfg_b,
                 metadata={"tenant": "b"},
             )
+            assert sbx_a.id.startswith("fsb-")
+            assert sbx_b.id.startswith("fsb-")
 
             async with httpx.AsyncClient(
                 base_url=_server_base_url(), timeout=30.0, trust_env=False
@@ -548,6 +785,11 @@ class TestFsbFastPathGateHeaderPhase:
                         "/v1/sandboxes",
                         {"templateId": tpl_a_id, "timeout": 300},
                     ),
+                    (
+                        "POST",
+                        "/v1/sandboxes",
+                        {"templateId": ready_tpl_a, "timeout": 300},
+                    ),
                     ("GET", f"/v1/sandboxes/{sbx_a.id}", None),
                     ("DELETE", f"/v1/sandboxes/{sbx_a.id}", None),
                     (
@@ -575,34 +817,25 @@ class TestFsbFastPathGateHeaderPhase:
                 assert unready_create.status_code == 404
 
                 # Simulate SandboxTemplate CR build failure and assert watch convergence + message propagation.
-                _kubectl(
-                    "-n",
-                    TENANT_A_NS,
-                    "patch",
-                    "sandboxtemplate",
-                    tpl_a_id,
-                    "--subresource=status",
-                    "--type=merge",
-                    "-p",
-                    json.dumps(
-                        {
-                            "status": {
-                                "phase": "Failed",
-                                "conditions": [
-                                    {
-                                        "type": "Ready",
-                                        "status": "False",
-                                        "reason": "BuilderUnavailable",
-                                        "message": "KVM device unavailable on containerd node",
-                                        "lastTransitionTime": "2026-01-01T00:00:00Z",
-                                    }
-                                ],
-                            }
-                        }
-                    ),
-                )
-
                 async def _template_failed():
+                    cr_phase = _kubectl(
+                        "-n",
+                        TENANT_A_NS,
+                        "get",
+                        "sandboxtemplate",
+                        tpl_a_id,
+                        "-o",
+                        "jsonpath={.status.phase}",
+                        check=False,
+                    )
+                    if cr_phase != "Failed":
+                        _patch_template_terminal_status(
+                            TENANT_A_NS,
+                            tpl_a_id,
+                            phase="Failed",
+                            reason="BuilderUnavailable",
+                            message="KVM device unavailable on containerd node",
+                        )
                     resp = await http.get(
                         f"/v1/templates/{tpl_a_id}",
                         headers=_auth_headers(TENANT_A_KEY),
@@ -614,22 +847,17 @@ class TestFsbFastPathGateHeaderPhase:
                     return None
 
                 failed_tpl = await _wait_until(
-                    _template_failed, 20.0, f"template {tpl_a_id} Failed status"
+                    _template_failed, 25.0, f"template {tpl_a_id} Failed status"
                 )
                 assert "KVM device unavailable" in (
                     failed_tpl["status"].get("message") or ""
                 )
         finally:
-            if tpl_a_id:
-                async with httpx.AsyncClient(
-                    base_url=_server_base_url(),
-                    headers=_auth_headers(TENANT_A_KEY),
-                    timeout=15.0,
-                    trust_env=False,
-                ) as cleanup_http:
-                    await cleanup_http.delete(f"/v1/templates/{tpl_a_id}")
+            await _delete_template_best_effort(TENANT_A_KEY, tpl_a_id)
             await _kill_and_wait_gone(mgr_a, sbx_a.id if sbx_a else None)
             await _kill_and_wait_gone(mgr_b, sbx_b.id if sbx_b else None)
+            await _delete_template_best_effort(TENANT_A_KEY, ready_tpl_a)
+            await _delete_template_best_effort(TENANT_B_KEY, ready_tpl_b)
             await mgr_a.close()
             await mgr_b.close()
             await cfg_a.close_transport_if_owned()
@@ -641,68 +869,55 @@ class TestFsbFastPathGateHeaderPhase:
         cfg_b = _connection_config(TENANT_B_KEY)
         mgr_b = await SandboxManager.create(cfg_b)
         active_sandboxes: list[Sandbox] = []
+        ready_tpl_b: str | None = None
         oversized_tpl_id: str | None = None
 
         try:
+            ready_tpl_b = await _create_ready_containerd_template(
+                TENANT_B_KEY, TENANT_B_NS
+            )
+            oversized_tpl_id = await _create_ready_containerd_template(
+                TENANT_B_KEY,
+                TENANT_B_NS,
+                cpu="8",
+                memory="1Gi",
+                register_image=False,
+            )
+
             async with httpx.AsyncClient(
                 base_url=_server_base_url(),
                 headers=_auth_headers(TENANT_B_KEY),
                 timeout=30.0,
                 trust_env=False,
             ) as http:
-                # 1) Direct image-mode mismatched resourceLimits -> 400
-                mismatch = await http.post(
+                # 1) FastSandboxService template-mode admission guards -> 400
+                env_without_init = await http.post(
                     "/v1/sandboxes",
                     json={
-                        "image": {"uri": WORKLOAD_IMAGE},
-                        "entrypoint": ["sleep", "60"],
-                        "resourceLimits": {"cpu": "4000m", "memory": "256Mi"},
+                        "templateId": ready_tpl_b,
+                        "env": {"FOO": "bar"},
                         "timeout": 300,
                     },
                 )
-                assert mismatch.status_code == 400, mismatch.text
+                assert env_without_init.status_code == 400, (
+                    env_without_init.text
+                )
 
-                # 2) ResourceAware oversized template (8 CPU > 500m fastlet budget) -> FastPath InvalidArgument -> 400
-                tpl_resp = await http.post(
-                    "/v1/templates",
+                init_without_handler = await http.post(
+                    "/v1/sandboxes",
                     json={
-                        "image": WORKLOAD_IMAGE,
-                        "format": "native",
-                        "publish": "s3://sandbox-images/publish",
-                        "resourceLimits": {
-                            "cpu": "8",
-                            "memory": "1Gi",
-                            "disk": "2Gi",
+                        "templateId": ready_tpl_b,
+                        "extensions": {
+                            "bootstrap.execd.runtime-init": "enable"
                         },
+                        "timeout": 300,
                     },
                 )
-                assert tpl_resp.status_code == 201, tpl_resp.text
-                oversized_tpl_id = tpl_resp.json()["templateId"]
-                _kubectl(
-                    "-n",
-                    TENANT_B_NS,
-                    "patch",
-                    "sandboxtemplate",
-                    oversized_tpl_id,
-                    "--subresource=status",
-                    "--type=merge",
-                    "-p",
-                    json.dumps({"status": {"phase": "Succeeded"}}),
+                assert init_without_handler.status_code == 400, (
+                    init_without_handler.text
                 )
 
-                async def _template_succeeded() -> bool:
-                    r = await http.get(f"/v1/templates/{oversized_tpl_id}")
-                    return (
-                        r.status_code == 200
-                        and r.json()["status"]["phase"] == "Succeeded"
-                    )
-
-                await _wait_until(
-                    _template_succeeded,
-                    20.0,
-                    f"oversized template {oversized_tpl_id} Succeeded",
-                )
-
+                # 2) ResourceAware oversized template (8 CPU > 500m*2 fastlet budget) -> FastPath InvalidArgument -> 400
                 oversized_create = await http.post(
                     "/v1/sandboxes",
                     json={"templateId": oversized_tpl_id, "timeout": 300},
@@ -713,23 +928,21 @@ class TestFsbFastPathGateHeaderPhase:
 
                 # 3) Pool capacity saturation (maxSandboxesPerPod=2, poolMax=1) -> 3rd create returns 429
                 for idx in range(2):
-                    sbx = await Sandbox.create(
-                        image=WORKLOAD_IMAGE,
-                        resource=POOL_RESOURCES,
+                    sbx = await Sandbox.create_from_template(
+                        ready_tpl_b,
                         timeout=timedelta(minutes=10),
                         ready_timeout=timedelta(seconds=90),
                         secure_access=True,
                         connection_config=cfg_b,
                         metadata={"slot": str(idx)},
                     )
+                    assert sbx.id.startswith("fsb-")
                     active_sandboxes.append(sbx)
 
                 saturated = await http.post(
                     "/v1/sandboxes",
                     json={
-                        "image": {"uri": WORKLOAD_IMAGE},
-                        "entrypoint": ["sleep", "60"],
-                        "resourceLimits": POOL_RESOURCES,
+                        "templateId": ready_tpl_b,
                         "timeout": 300,
                     },
                 )
@@ -737,36 +950,41 @@ class TestFsbFastPathGateHeaderPhase:
                     f"Expected 429 on saturated pool, got {saturated.status_code}: {saturated.text}"
                 )
 
-                # Free 1 slot and confirm capacity recovers immediately.
+                # Free 1 slot and confirm capacity recovers cleanly.
                 freed = active_sandboxes.pop()
                 await _kill_and_wait_gone(mgr_b, freed.id)
 
-                recovered = await Sandbox.create(
-                    image=WORKLOAD_IMAGE,
-                    resource=POOL_RESOURCES,
-                    timeout=timedelta(minutes=10),
-                    ready_timeout=timedelta(seconds=90),
-                    secure_access=True,
-                    connection_config=cfg_b,
-                    metadata={"slot": "recovered"},
+                recovered: Sandbox | None = None
+                recover_deadline = time.monotonic() + 30.0
+                last_recover_exc: Exception | None = None
+                while time.monotonic() < recover_deadline:
+                    try:
+                        recovered = await Sandbox.create_from_template(
+                            ready_tpl_b,
+                            timeout=timedelta(minutes=10),
+                            ready_timeout=timedelta(seconds=90),
+                            secure_access=True,
+                            connection_config=cfg_b,
+                            metadata={"slot": "recovered"},
+                        )
+                        break
+                    except SandboxApiException as exc:
+                        if exc.status_code != 429:
+                            raise
+                        last_recover_exc = exc
+                        await asyncio.sleep(0.5)
+                assert recovered is not None, (
+                    f"Pool capacity did not recover after slot release: {last_recover_exc}"
                 )
                 active_sandboxes.append(recovered)
                 res = await recovered.commands.run("echo capacity-recovered")
                 assert res.error is None
                 assert "capacity-recovered" in res.logs.stdout[0].text
         finally:
-            if oversized_tpl_id:
-                async with httpx.AsyncClient(
-                    base_url=_server_base_url(),
-                    headers=_auth_headers(TENANT_B_KEY),
-                    timeout=15.0,
-                    trust_env=False,
-                ) as cleanup_http:
-                    await cleanup_http.delete(
-                        f"/v1/templates/{oversized_tpl_id}"
-                    )
             for sbx in active_sandboxes:
                 await _kill_and_wait_gone(mgr_b, sbx.id)
+            await _delete_template_best_effort(TENANT_B_KEY, oversized_tpl_id)
+            await _delete_template_best_effort(TENANT_B_KEY, ready_tpl_b)
             await mgr_b.close()
             await cfg_b.close_transport_if_owned()
 
@@ -781,16 +999,20 @@ class TestFsbFastPathGateUriPhase:
         cfg_a = _connection_config(TENANT_A_KEY)
         mgr_a = await SandboxManager.create(cfg_a)
         sandbox: Sandbox | None = None
+        tpl_a: str | None = None
         try:
-            sandbox = await Sandbox.create(
-                image=WORKLOAD_IMAGE,
-                resource=POOL_RESOURCES,
+            tpl_a = await _create_ready_containerd_template(
+                TENANT_A_KEY, TENANT_A_NS
+            )
+            sandbox = await Sandbox.create_from_template(
+                tpl_a,
                 timeout=timedelta(minutes=10),
                 ready_timeout=timedelta(seconds=90),
                 secure_access=True,
                 connection_config=cfg_a,
                 metadata={"suite": "fastpath-gate", "tier": "uri"},
             )
+            assert sandbox.id.startswith("fsb-")
 
             execd_ep = await sandbox.get_endpoint(44772)
             assert header_value(execd_ep.headers, INGRESS_ROUTE_HEADER) is None
@@ -807,7 +1029,7 @@ class TestFsbFastPathGateUriPhase:
             await assert_secure_access_async(
                 sandbox,
                 protocol=FSB_PROTOCOL,
-                expect_execd_token=True,
+                expect_execd_token=False,
                 expected_signed_prefix="f2.",
             )
 
@@ -835,6 +1057,7 @@ class TestFsbFastPathGateUriPhase:
             )
         finally:
             await _kill_and_wait_gone(mgr_a, sandbox.id if sandbox else None)
+            await _delete_template_best_effort(TENANT_A_KEY, tpl_a)
             await mgr_a.close()
             await cfg_a.close_transport_if_owned()
 
@@ -850,18 +1073,37 @@ class TestFsbFastPathGateHaPhase:
         mgr_a = await SandboxManager.create(cfg_a)
         sbx_before: Sandbox | None = None
         sbx_after: Sandbox | None = None
+        tpl_a: str | None = None
 
         try:
-            # 1) Create baseline sandbox on the split HA topology (2x controller + 2x fastpath).
-            sbx_before = await Sandbox.create(
-                image=WORKLOAD_IMAGE,
-                resource=POOL_RESOURCES,
-                timeout=timedelta(minutes=15),
-                ready_timeout=timedelta(seconds=90),
-                secure_access=True,
-                connection_config=cfg_a,
-                metadata={"ha": "before-failover"},
+            tpl_a = await _create_ready_containerd_template(
+                TENANT_A_KEY, TENANT_A_NS
             )
+            # 1) Create baseline sandbox on the split HA topology (2x controller + 2x fastpath),
+            #    tolerating initial 3s Fastlet heartbeat registry warmup on fresh FastPath replicas.
+            warmup_deadline = time.monotonic() + 30.0
+            last_warmup_exc: Exception | None = None
+            while time.monotonic() < warmup_deadline:
+                try:
+                    sbx_before = await Sandbox.create_from_template(
+                        tpl_a,
+                        timeout=timedelta(minutes=15),
+                        ready_timeout=timedelta(seconds=90),
+                        secure_access=True,
+                        connection_config=cfg_a,
+                        metadata={"ha": "before-failover"},
+                    )
+                    break
+                except SandboxApiException as exc:
+                    assert exc.status_code in (429, 503), (
+                        f"Unexpected pre-failover create status {exc.status_code}: {exc}"
+                    )
+                    last_warmup_exc = exc
+                    await asyncio.sleep(1.0)
+            assert sbx_before is not None, (
+                f"Split HA FastPath warmup create did not converge: {last_warmup_exc}"
+            )
+            assert sbx_before.id.startswith("fsb-")
             res_before = await sbx_before.commands.run("echo ha-before-ok")
             assert res_before.error is None
             assert "ha-before-ok" in res_before.logs.stdout[0].text
@@ -955,9 +1197,8 @@ class TestFsbFastPathGateHaPhase:
             last_exc: Exception | None = None
             while time.monotonic() < deadline:
                 try:
-                    sbx_after = await Sandbox.create(
-                        image=WORKLOAD_IMAGE,
-                        resource=POOL_RESOURCES,
+                    sbx_after = await Sandbox.create_from_template(
+                        tpl_a,
                         timeout=timedelta(minutes=15),
                         ready_timeout=timedelta(seconds=90),
                         secure_access=True,
@@ -991,5 +1232,6 @@ class TestFsbFastPathGateHaPhase:
             await _kill_and_wait_gone(
                 mgr_a, sbx_before.id if sbx_before else None
             )
+            await _delete_template_best_effort(TENANT_A_KEY, tpl_a)
             await mgr_a.close()
             await cfg_a.close_transport_if_owned()

@@ -617,6 +617,7 @@ EOF
     --namespace "${SYSTEM_NS}" \
     --set server.image.repository="opensandbox/server" \
     --set server.image.tag="e2e-local" \
+    --set server.strategy.type=Recreate \
     --set server.service.type=NodePort \
     --set server.service.nodePort="${SERVER_NODEPORT}" \
     --set server.terminationGracePeriodSeconds=5 \
@@ -894,6 +895,7 @@ run_pytest_phase() {
   export OPENSANDBOX_TEST_FSB_TENANT_A_NS="${TENANT_A_NS}"
   export OPENSANDBOX_TEST_FSB_TENANT_B_NS="${TENANT_B_NS}"
   export OPENSANDBOX_TEST_FSB_SYSTEM_NS="${SYSTEM_NS}"
+  export OPENSANDBOX_TEST_FSB_KIND_NODE="${KIND_NODE}"
   export OPENSANDBOX_TEST_FSB_WORKLOAD_IMAGE="docker.io/${IMG_WORKLOAD}"
   export KUBECONFIG="${KUBECONFIG_PATH}"
 
