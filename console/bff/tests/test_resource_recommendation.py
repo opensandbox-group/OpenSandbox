@@ -12,10 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import threading
+import time as time_module
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
+from starlette.requests import Request
 
+from app import resource_recommendation as rr
 from app.history.store import _overlap_seconds_in_period, effective_lifecycle_interval
 from app.platform_settings import apply_recommendation_save, merge_resource_recommendation
 from app.recommendation_defaults import (
@@ -32,6 +38,7 @@ from app.resource_recommendation import (
     aggregate_sandbox_recommendations,
     build_requests_limits,
     classify_sandbox_metrics,
+    compute_resource_recommendations,
     format_cpu_cores,
     format_memory_bytes,
     iter_prom_range_chunks,
@@ -41,8 +48,10 @@ from app.resource_recommendation import (
     recommendation_pod_names,
     sandbox_usage_summary,
     substitute_promql,
+    validate_recommendation_period,
     window_to_period,
 )
+from app.routes import history as history_routes
 
 
 def test_substitute_promql():
@@ -544,3 +553,211 @@ def test_classify_sandbox_metrics_picks_primary_then_legacy_and_names_gaps():
         end,
     )
     assert partial == {"excluded": "partial_metrics"}
+
+
+def _stub_recommendation_store(monkeypatch, rows, interval):
+    cfg, _ = merge_resource_recommendation(None)
+    cfg = {**cfg, "enabled": True, "prometheusUrl": "http://prometheus.example.com:9090"}
+    monkeypatch.setattr(rr, "get_resource_recommendation_runtime", lambda _settings: (cfg, []))
+    monkeypatch.setattr(rr, "validate_prometheus_base_url", lambda raw, *, allow_internal: raw)
+    monkeypatch.setattr(rr.history_store, "history_pool_available", lambda: True)
+    monkeypatch.setattr(
+        rr.history_store,
+        "list_recommendation_candidates",
+        lambda _settings, **_kwargs: rows,
+    )
+    interval_for = interval if callable(interval) else (lambda _row: interval)
+    monkeypatch.setattr(
+        rr.history_store,
+        "effective_lifecycle_interval",
+        lambda row, **_kwargs: interval_for(row),
+    )
+    return SimpleNamespace(bff_prometheus_allow_internal=True)
+
+
+def test_validate_recommendation_period_bounds_span():
+    end = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    validate_recommendation_period(end - timedelta(days=366), end)
+    with pytest.raises(RecommendationError) as too_wide:
+        validate_recommendation_period(end - timedelta(days=366, seconds=1), end)
+    assert too_wide.value.code == "INVALID_PERIOD"
+    assert too_wide.value.message == "from and to must span at most 366 days"
+    with pytest.raises(RecommendationError) as empty:
+        validate_recommendation_period(end, end)
+    assert empty.value.message == "from must be before to"
+
+
+def test_recommendation_period_filter_rejects_oversized_custom_span():
+    request = Request(
+        {"type": "http", "query_string": b"from=2020-01-01T00:00:00Z&to=2026-01-01T00:00:00Z"}
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        history_routes._recommendation_period_and_filters(request)
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {
+        "code": "INVALID_PERIOD",
+        "message": "from and to must span at most 366 days",
+    }
+
+
+def test_recommendation_period_filter_accepts_bounded_custom_span_and_window():
+    request = Request(
+        {
+            "type": "http",
+            "query_string": b"from=2025-12-01T00:00:00Z&to=2026-12-02T00:00:00Z&label=env%3Ddev",
+        }
+    )
+    period_from, period_to, label, sandbox_id, window_label = (
+        history_routes._recommendation_period_and_filters(request)
+    )
+    assert period_to - period_from == timedelta(days=366)
+    assert (label, sandbox_id, window_label) == ("env=dev", None, None)
+
+    window_request = Request({"type": "http", "query_string": b"window=15d"})
+    period_from, period_to, _, _, window_label = (
+        history_routes._recommendation_period_and_filters(window_request)
+    )
+    assert window_label == "15d"
+    assert period_to - period_from == timedelta(days=15)
+
+
+def test_raise_recommendation_error_maps_invalid_period_to_400():
+    with pytest.raises(HTTPException) as exc_info:
+        history_routes._raise_recommendation_error(RecommendationError("INVALID_PERIOD", "too wide"))
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == {"code": "INVALID_PERIOD", "message": "too wide"}
+
+
+def test_compute_rejects_period_outside_span_limit_before_touching_history():
+    with pytest.raises(RecommendationError) as exc_info:
+        compute_resource_recommendations(
+            None,
+            tenant_name=None,
+            period_from=datetime(1970, 1, 1, tzinfo=timezone.utc),
+            period_to=datetime(2100, 1, 1, tzinfo=timezone.utc),
+        )
+    assert exc_info.value.code == "INVALID_PERIOD"
+
+
+def test_compute_queries_prometheus_only_over_batch_effective_intervals(monkeypatch):
+    period_from = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    period_to = datetime(2026, 1, 31, tzinfo=timezone.utc)
+    active_start = datetime(2026, 1, 10, 0, 0, 30, tzinfo=timezone.utc)
+    active_end = datetime(2026, 1, 12, 0, 0, 30, tzinfo=timezone.utc)
+    settings = _stub_recommendation_store(
+        monkeypatch,
+        [{"sandbox_id": "sbx-1", "namespace": "default"}],
+        (active_start, active_end),
+    )
+    recorded: list[tuple[datetime, datetime]] = []
+    lock = threading.Lock()
+
+    def fake_query_range(_client, _base_url, _query, start, end, *, step=rr._PROM_STEP):
+        with lock:
+            recorded.append((start, end))
+        points = [(active_start.timestamp() + i * 60, 0.5 + i) for i in range(5)]
+        return {"sbx-1-0": points}
+
+    monkeypatch.setattr(rr, "_prometheus_query_range_by_pod", fake_query_range)
+
+    result = compute_resource_recommendations(
+        settings,
+        tenant_name=None,
+        period_from=period_from,
+        period_to=period_to,
+        sandbox_id="sbx-1",
+    )
+
+    assert result["sandboxCountWithMetrics"] == 1
+    assert len(recorded) == 3  # memory, CPU, CPU peak for the single 2-day chunk
+    aligned_start = datetime(2026, 1, 10, 0, 0, tzinfo=timezone.utc)
+    assert all(start == aligned_start and end == active_end for start, end in recorded)
+
+
+def test_compute_keeps_period_step_grid_for_unaligned_sandbox_starts(monkeypatch):
+    period_from = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    period_to = datetime(2026, 1, 1, 1, 0, tzinfo=timezone.utc)
+
+    def at(minute: int, second: int = 0) -> datetime:
+        return period_from + timedelta(minutes=minute, seconds=second)
+
+    intervals = {
+        "sbx-a": (at(0, 30), at(4, 10)),
+        "sbx-b": (at(2), at(4, 10)),
+        "sbx-c": (at(2), at(5, 10)),
+        "sbx-d": (at(2, 30), at(5, 10)),
+        "sbx-e": (at(2), at(4, 10)),
+    }
+    rows = [{"sandbox_id": sid, "namespace": "default"} for sid in intervals]
+    settings = _stub_recommendation_store(
+        monkeypatch,
+        rows,
+        lambda row, **_kwargs: intervals[row["sandbox_id"]],
+    )
+    pods = [name for sid in intervals for name in recommendation_pod_names(sid)]
+    recorded: list[tuple[datetime, datetime]] = []
+    lock = threading.Lock()
+
+    def gridded_query_range(_client, _base_url, _query, start, end, *, step=rr._PROM_STEP):
+        with lock:
+            recorded.append((start, end))
+        step_seconds = float(step.rstrip("s"))
+        points: list[tuple[float, float]] = []
+        timestamp = start.timestamp()
+        while timestamp <= end.timestamp():
+            points.append((timestamp, 1.0))
+            timestamp += step_seconds
+        return {pod: list(points) for pod in pods}
+
+    monkeypatch.setattr(rr, "_prometheus_query_range_by_pod", gridded_query_range)
+
+    result = compute_resource_recommendations(
+        settings,
+        tenant_name=None,
+        period_from=period_from,
+        period_to=period_to,
+    )
+
+    assert len(recorded) == 3
+    assert all(start == period_from and end == at(5, 10) for start, end in recorded)
+    assert result["sandboxCountWithMetrics"] == 5
+    counts = {row["sandboxId"]: row["cpuSampleCount"] for row in result["perSandbox"]}
+    assert counts == {"sbx-a": 4, "sbx-b": 3, "sbx-c": 4, "sbx-d": 3, "sbx-e": 3}
+
+
+def test_compute_timeout_stops_fetch_workers_without_waiting_for_all_chunks(monkeypatch):
+    period_from = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    period_to = period_from + timedelta(days=63)  # nine 7-day chunks
+    settings = _stub_recommendation_store(
+        monkeypatch,
+        [{"sandbox_id": "sbx-1", "namespace": "default"}],
+        (period_from, period_to),
+    )
+    recorded: list[tuple[datetime, datetime]] = []
+    lock = threading.Lock()
+
+    def slow_query_range(_client, _base_url, _query, start, end, *, step=rr._PROM_STEP):
+        with lock:
+            recorded.append((start, end))
+        time_module.sleep(0.5)
+        return {}
+
+    monkeypatch.setattr(rr, "_COMPUTE_DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(rr, "_prometheus_query_range_by_pod", slow_query_range)
+
+    started = time_module.monotonic()
+    with pytest.raises(RecommendationError) as exc_info:
+        compute_resource_recommendations(
+            settings,
+            tenant_name=None,
+            period_from=period_from,
+            period_to=period_to,
+            sandbox_id="sbx-1",
+        )
+    elapsed = time_module.monotonic() - started
+
+    assert exc_info.value.code == "COMPUTE_TIMEOUT"
+    # Without bounded waiting this would block for all nine chunks (~4.5s).
+    assert elapsed < 2.0
+    time_module.sleep(0.8)  # let the cancelled worker observe the event and exit
+    assert len(recorded) <= 3  # only the in-flight first chunk was queried

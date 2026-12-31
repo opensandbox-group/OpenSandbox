@@ -25,7 +25,12 @@ from app.deps import get_session_payload, require_admin_session, require_tenant_
 from app.history import reconcile, store
 from app.history.recommendation_jobs import execute_recommendation_run
 from app.query_params import parse_query_int
-from app.resource_recommendation import RecommendationError, compute_resource_recommendations, window_to_period
+from app.resource_recommendation import (
+    RecommendationError,
+    compute_resource_recommendations,
+    validate_recommendation_period,
+    window_to_period,
+)
 
 router = APIRouter(prefix="/history", tags=["history"])
 
@@ -355,11 +360,6 @@ def _recommendation_period_and_filters(
     if raw_from and raw_to:
         period_from = _parse_period_param(raw_from, "from")
         period_to = _parse_period_param(raw_to, "to")
-        if period_from >= period_to:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail={"code": "INVALID_PERIOD", "message": "from must be before to"},
-            )
     else:
         window_label = (request.query_params.get("window") or "7d").strip()
         try:
@@ -369,6 +369,13 @@ def _recommendation_period_and_filters(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail={"code": exc.code, "message": exc.message},
             ) from exc
+    try:
+        validate_recommendation_period(period_from, period_to)
+    except RecommendationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
 
     label = (request.query_params.get("label") or "").strip()
     if len(label) > 200:
@@ -403,6 +410,7 @@ def _raise_recommendation_error(exc: RecommendationError) -> None:
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     if exc.code in (
         "INVALID_WINDOW",
+        "INVALID_PERIOD",
         "SANDBOX_LIMIT_EXCEEDED",
         "INVALID_PROMQL_LABEL",
         "PROMETHEUS_URL_INVALID",
