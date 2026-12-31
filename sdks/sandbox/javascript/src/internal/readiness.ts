@@ -33,6 +33,16 @@ export function validatePollingInterval(interval: number): void {
   }
 }
 
+export function validateReadyTimeout(seconds?: number): void {
+  // Endpoint lookup needs a usable budget even when health checks are skipped.
+  // setTimeout() also runs a NaN or infinite delay almost immediately.
+  if (seconds != null && (!Number.isFinite(seconds) || seconds <= 0)) {
+    throw new InvalidArgumentException({
+      message: `Ready timeout must be positive and finite, got: ${seconds}`,
+    });
+  }
+}
+
 export class ReadinessBudget {
   private readonly deadline: number;
   private lastError: unknown;
