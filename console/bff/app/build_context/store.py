@@ -199,6 +199,50 @@ def update_context(
     return _row_api(saved)
 
 
+def mutate_context_manifest(
+    tenant_id: str,
+    context_id: str,
+    mutator: Any,
+    *,
+    updated_by: str = "",
+    clear_tar: bool = True,
+) -> dict[str, Any] | None:
+    """Atomically read-modify-write ``manifest`` under a ``FOR UPDATE`` row lock."""
+    pool = history_store._pool
+    if pool is None:
+        raise RuntimeError("History pool not initialized")
+    with pool.connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                SELECT * FROM console_sandbox_build_context
+                WHERE tenant_id = %s AND id = %s
+                FOR UPDATE
+                """,
+                (tenant_id, context_id),
+            ).fetchone()
+            if row is None:
+                return None
+            current_manifest = row.get("manifest")
+            if isinstance(current_manifest, str):
+                current_manifest = json.loads(current_manifest)
+            next_manifest = mutator(dict(current_manifest or {}))
+            clear_sql = ", tar_oss_key = NULL, tar_sha256 = NULL, tar_size_bytes = NULL" if clear_tar else ""
+            saved = conn.execute(
+                f"""
+                UPDATE console_sandbox_build_context
+                SET manifest = %s::jsonb,
+                    updated_by = %s,
+                    updated_at = NOW()
+                    {clear_sql}
+                WHERE tenant_id = %s AND id = %s
+                RETURNING *
+                """,
+                (json.dumps(next_manifest), updated_by, tenant_id, context_id),
+            ).fetchone()
+    return _row_api(saved) if saved is not None else None
+
+
 def _job_api(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "taskId": row["task_id"],

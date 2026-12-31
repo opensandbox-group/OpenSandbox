@@ -79,3 +79,90 @@ def test_decode_rejects_invalid_base64():
     with pytest.raises(BuildContextError) as exc:
         _decode_file_body({"encoding": "base64", "content": "not-base64!!!"})
     assert exc.value.code == "INVALID_BASE64"
+
+
+def test_concurrent_put_file_merges_both_paths_without_dropping(monkeypatch):
+    import threading
+    from app.build_context import service as build_service
+    from app.build_context import store as build_store
+
+    state_lock = threading.Lock()
+    stored_row = {
+        "id": "ctx-1",
+        "tenantId": "acme",
+        "displayName": "demo",
+        "dockerfilePath": "Dockerfile",
+        "manifest": {"dockerfile": "Dockerfile", "files": {}},
+    }
+
+    class FakeOss:
+        prefix = "console/image-build"
+
+        def __init__(self, _settings):
+            pass
+
+        def put_bytes(self, key, data, **_kwargs):
+            if key.endswith("/a.txt"):
+                a_uploaded.set()
+                b_committed.wait(timeout=2)
+
+        def delete_object(self, _key):
+            pass
+
+    a_uploaded = threading.Event()
+    b_committed = threading.Event()
+
+    monkeypatch.setattr(build_service, "is_enabled", lambda _s: True)
+    monkeypatch.setattr(build_service, "BuildContextOss", FakeOss)
+    monkeypatch.setattr(
+        build_store,
+        "get_context",
+        lambda _t, _c: {
+            **stored_row,
+            "manifest": {
+                "dockerfile": "Dockerfile",
+                "files": dict(stored_row["manifest"]["files"]),
+            },
+        },
+    )
+
+    def fake_mutate(tenant_id, context_id, mutator, **_kwargs):
+        with state_lock:
+            stored_row["manifest"] = mutator(dict(stored_row["manifest"]))
+            return dict(stored_row)
+
+    monkeypatch.setattr(build_store, "mutate_context_manifest", fake_mutate)
+
+    settings = _settings()
+    errors: list[Exception] = []
+
+    def upload_a():
+        try:
+            build_service.put_file(
+                settings, "acme", "ctx-1", "a.txt", {"encoding": "utf-8", "content": "aaa"}, "alice"
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    def upload_b():
+        try:
+            a_uploaded.wait(timeout=2)
+            build_service.put_file(
+                settings, "acme", "ctx-1", "b.txt", {"encoding": "utf-8", "content": "bbb"}, "alice"
+            )
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            b_committed.set()
+
+    t1 = threading.Thread(target=upload_a)
+    t2 = threading.Thread(target=upload_b)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+
+    assert not errors
+    files = stored_row["manifest"]["files"]
+    assert "a.txt" in files
+    assert "b.txt" in files

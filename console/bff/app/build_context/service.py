@@ -245,21 +245,39 @@ def put_file(
     content_type = "text/plain; charset=utf-8" if encoding == "utf-8" else "application/octet-stream"
     oss.put_bytes(key, data, content_type=content_type, sha256_hex=digest, tenant_id=tenant_id)
 
-    files_meta[relative_path] = {
+    entry = {
         "encoding": encoding,
         "size": len(data),
         "sha256": digest,
         "ossKey": key,
     }
-    manifest["files"] = files_meta
-    updated = build_store.update_context(
-        tenant_id,
-        context_id,
-        manifest=manifest,
-        updated_by=actor,
-        clear_tar=True,
-    )
+
+    def _merge_file(latest_manifest: dict[str, Any]) -> dict[str, Any]:
+        latest_files: dict[str, Any] = dict(latest_manifest.get("files") or {})
+        latest_files[relative_path] = entry
+        _check_limits(settings, latest_files, len(data))
+        latest_manifest["files"] = latest_files
+        return latest_manifest
+
+    try:
+        updated = build_store.mutate_context_manifest(
+            tenant_id,
+            context_id,
+            _merge_file,
+            updated_by=actor,
+            clear_tar=True,
+        )
+    except Exception:
+        try:
+            oss.delete_object(key)
+        except Exception:
+            pass
+        raise
     if updated is None:
+        try:
+            oss.delete_object(key)
+        except Exception:
+            pass
         raise BuildContextError("NOT_FOUND", "Build context not found", 404)
     return {"path": relative_path, "sha256": digest, "size": len(data)}
 
@@ -312,20 +330,28 @@ def delete_file(
     if existing is None:
         raise BuildContextError("NOT_FOUND", "Build context not found", 404)
 
-    manifest = dict(existing["manifest"])
-    files_meta: dict[str, Any] = dict(manifest.get("files") or {})
-    meta = files_meta.pop(relative_path, None)
-    if meta and meta.get("ossKey"):
-        oss = BuildContextOss(settings)
-        oss.delete_object(str(meta["ossKey"]))
-    manifest["files"] = files_meta
-    build_store.update_context(
+    removed_meta: dict[str, Any] = {}
+
+    def _remove_file(latest_manifest: dict[str, Any]) -> dict[str, Any]:
+        latest_files: dict[str, Any] = dict(latest_manifest.get("files") or {})
+        meta = latest_files.pop(relative_path, None)
+        if isinstance(meta, dict):
+            removed_meta.update(meta)
+        latest_manifest["files"] = latest_files
+        return latest_manifest
+
+    updated = build_store.mutate_context_manifest(
         tenant_id,
         context_id,
-        manifest=manifest,
+        _remove_file,
         updated_by=actor,
         clear_tar=True,
     )
+    if updated is None:
+        raise BuildContextError("NOT_FOUND", "Build context not found", 404)
+    if removed_meta.get("ossKey"):
+        oss = BuildContextOss(settings)
+        oss.delete_object(str(removed_meta["ossKey"]))
 
 
 def pack_context_tar(files: dict[str, bytes]) -> bytes:
