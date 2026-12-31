@@ -234,7 +234,7 @@ func TestGRPCStreamEndsWhenServerFinishesFirst(t *testing.T) {
 		t.Fatalf("receive the reply: %v", err)
 	}
 	if err := stream.RecvMsg(&healthpb.HealthCheckResponse{}); !errors.Is(err, io.EOF) {
-		t.Fatalf("after the server finished: %v, want EOF", err)
+		t.Fatalf("the stream did not end after the server finished: got %v, want EOF", err)
 	}
 }
 

@@ -45,6 +45,7 @@ func isGRPCRequest(r *http.Request) bool {
 // send. Closing the response then waits for the transport to stop reading the
 // request, and ReverseProxy in Go 1.26 keeps the transport from closing it
 // (golang/go#78973), so the stream would stay open until the client ends it.
+// Go 1.27 no longer does that; remove this when the ingress is built with it.
 func closeRequestWithResponse(r *http.Request, response *http.Response) {
 	upstream := response.Body
 	response.Body = bodyWithClose{Reader: upstream, closeFn: func() error {

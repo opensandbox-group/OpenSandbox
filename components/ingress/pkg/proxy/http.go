@@ -57,6 +57,7 @@ func (hp *httpProxy) newReverseProxy(targetURL *url.URL, r *http.Request) *httpu
 		proxy.Transport = hp.transport
 	}
 	proxy.ModifyResponse = func(response *http.Response) error {
+		// Before the observers, because one of them may close the body.
 		if isGRPCRequest(r) {
 			closeRequestWithResponse(r, response)
 		}
