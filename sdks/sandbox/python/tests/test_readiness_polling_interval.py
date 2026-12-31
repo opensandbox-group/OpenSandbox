@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-"""Negative readiness polling intervals are rejected before any request."""
+"""Non-positive readiness polling intervals are rejected before any request."""
 
 from datetime import timedelta
 
@@ -22,12 +22,12 @@ import pytest
 
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
-from opensandbox.exceptions import InvalidArgumentException, SandboxApiException
+from opensandbox.exceptions import InvalidArgumentException
 from opensandbox.internal.readiness import ReadinessBudget
 from opensandbox.sandbox import Sandbox
 from opensandbox.sync.sandbox import SandboxSync
 
-INTERVALS = [timedelta(milliseconds=-1), timedelta(microseconds=-1)]
+INTERVALS = [timedelta(0), timedelta(milliseconds=-1), timedelta(microseconds=-1)]
 
 
 def _recording_transport(calls: list[str]) -> httpx.MockTransport:
@@ -43,7 +43,7 @@ def _recording_transport(calls: list[str]) -> httpx.MockTransport:
 
 
 @pytest.mark.parametrize("interval", INTERVALS)
-def test_budget_rejects_negative_interval(interval: timedelta) -> None:
+def test_budget_rejects_non_positive_interval(interval: timedelta) -> None:
     with pytest.raises(InvalidArgumentException):
         ReadinessBudget(timedelta(seconds=1), interval)
 
@@ -51,7 +51,7 @@ def test_budget_rejects_negative_interval(interval: timedelta) -> None:
 @pytest.mark.parametrize("interval", INTERVALS)
 @pytest.mark.parametrize("method", ["create", "connect", "resume"])
 @pytest.mark.asyncio
-async def test_async_rejects_negative_interval_before_requests(
+async def test_async_rejects_non_positive_interval_before_requests(
     method: str, interval: timedelta
 ) -> None:
     calls: list[str] = []
@@ -78,7 +78,7 @@ async def test_async_rejects_negative_interval_before_requests(
 
 @pytest.mark.parametrize("interval", INTERVALS)
 @pytest.mark.parametrize("method", ["create", "connect", "resume"])
-def test_sync_rejects_negative_interval_before_requests(
+def test_sync_rejects_non_positive_interval_before_requests(
     method: str, interval: timedelta
 ) -> None:
     calls: list[str] = []
@@ -102,19 +102,52 @@ def test_sync_rejects_negative_interval_before_requests(
 
 
 @pytest.mark.parametrize("interval", INTERVALS)
-def test_create_skipping_health_check_does_not_validate_interval(
-    interval: timedelta,
+@pytest.mark.parametrize("method", ["create", "create_from_template"])
+@pytest.mark.asyncio
+async def test_async_create_skipping_health_check_still_validates_interval(
+    method: str, interval: timedelta
+) -> None:
+    # Endpoint publication is awaited even when health checks are skipped,
+    # so the interval must be validated before the remote sandbox exists;
+    # otherwise _launch creates it and then kills it on the late error.
+    calls: list[str] = []
+    config = ConnectionConfig(
+        domain="localhost:8080", transport=_recording_transport(calls)
+    )
+    options = {
+        "connection_config": config,
+        "health_check_polling_interval": interval,
+        "skip_health_check": True,
+    }
+    with pytest.raises(InvalidArgumentException):
+        if method == "create":
+            await Sandbox.create("python:3.11", **options)
+        else:
+            await Sandbox.create_from_template(
+                "tpl-1", timeout=timedelta(minutes=10), **options
+            )
+    assert calls == []
+
+
+@pytest.mark.parametrize("interval", INTERVALS)
+@pytest.mark.parametrize("method", ["create", "create_from_template"])
+def test_sync_create_skipping_health_check_still_validates_interval(
+    method: str, interval: timedelta
 ) -> None:
     calls: list[str] = []
     config = ConnectionConfigSync(
         domain="localhost:8080", transport=_recording_transport(calls)
     )
-    # The mock create response is not a valid sandbox; reaching the server is enough.
-    with pytest.raises(SandboxApiException):
-        SandboxSync.create(
-            "python:3.11",
-            connection_config=config,
-            health_check_polling_interval=interval,
-            skip_health_check=True,
-        )
-    assert calls[0].startswith("POST ")
+    options = {
+        "connection_config": config,
+        "health_check_polling_interval": interval,
+        "skip_health_check": True,
+    }
+    with pytest.raises(InvalidArgumentException):
+        if method == "create":
+            SandboxSync.create("python:3.11", **options)
+        else:
+            SandboxSync.create_from_template(
+                "tpl-1", timeout=timedelta(minutes=10), **options
+            )
+    assert calls == []

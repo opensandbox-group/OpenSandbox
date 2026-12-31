@@ -549,7 +549,7 @@ class SandboxSync:
             volumes: Optional list of volumes to mount in the sandbox.
             connection_config: Connection configuration
             health_check: Custom sync health check function
-            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
+            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health. Must be positive.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
             lifecycle: Optional pre-start and periodic lifecycle hooks.
 
@@ -568,8 +568,7 @@ class SandboxSync:
             raise InvalidArgumentException(
                 "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
-        if not skip_health_check:
-            validate_polling_interval(health_check_polling_interval)
+        validate_polling_interval(health_check_polling_interval)
         if inherit_snapshot_resources and not snapshot_id:
             raise InvalidArgumentException("inherit_snapshot_resources requires a snapshot ID")
 
@@ -673,7 +672,7 @@ class SandboxSync:
             secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom sync health check function
-            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
+            health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health. Must be positive.
             skip_health_check: Skip health checks; endpoint publication is still awaited.
 
         Returns:
@@ -685,8 +684,7 @@ class SandboxSync:
         """
         if not template_id or not template_id.strip():
             raise InvalidArgumentException("Template ID must be specified")
-        if not skip_health_check:
-            validate_polling_interval(health_check_polling_interval)
+        validate_polling_interval(health_check_polling_interval)
 
         config = (
             connection_config or ConnectionConfigSync()
