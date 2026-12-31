@@ -24,7 +24,7 @@ from app.config import Settings
 from app.grafana_monitor import build_sandbox_monitor
 from app.history import store as history_store
 from app.lifecycle import LifecycleClient
-from app.routes.proxy_utils import passthrough_json
+from app.routes.proxy_utils import passthrough_json, upstream_error_body
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
 
 
@@ -35,10 +35,10 @@ async def _fetch_sandbox(settings: Settings, tenant_name: str, sandbox_id: str) 
     if resp.status_code == 404:
         return None
     if resp.status_code >= 400:
-        body = await passthrough_json(resp)
+        body = upstream_error_body(resp)
         raise HTTPException(
             status_code=resp.status_code,
-            detail=body if isinstance(body, dict) else {"code": "UPSTREAM", "message": str(body)},
+            detail=body if isinstance(body, dict) else {"code": "UPSTREAM_ERROR", "message": str(body)},
         )
     data = await passthrough_json(resp)
     return data if isinstance(data, dict) else None
