@@ -72,6 +72,13 @@ spec:
             #   value: "http://prometheus.monitoring.svc.cluster.local:9090"
             # - name: BFF_PROMETHEUS_ALLOW_INTERNAL
             #   value: "true"
+            # Optional image catalog & node preheat
+            # - name: BFF_IMAGE_CATALOG_PATH
+            #   value: "/tmp/image-catalog.json"
+            # - name: BFF_SNAPSHOT_IMAGE_REGISTRY
+            #   value: ""
+            # - name: BFF_PREHEAT_PAUSE_IMAGE
+            #   value: "registry.k8s.io/pause:3.9"
           envFrom:
             - secretRef:
                 name: opensandbox-console-bff

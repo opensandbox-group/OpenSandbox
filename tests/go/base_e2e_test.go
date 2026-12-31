@@ -55,10 +55,6 @@ func getConnectionConfig(t *testing.T) opensandbox.ConnectionConfig {
 		UseServerProxy: useProxy,
 	}
 
-	if useProxy {
-		config.AuthHeader = "X-API-Key"
-	}
-
 	return config
 }
 

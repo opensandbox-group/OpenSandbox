@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/stretchr/testify/assert"
@@ -479,4 +480,52 @@ func TestTryRestart(t *testing.T) {
 			assert.Len(t, stub.called, tt.wantExecd)
 		})
 	}
+}
+
+func TestTryRestartUnknownIDContinuesExistingRecord(t *testing.T) {
+	const recordedID = "first-uid"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "c0", ContainerID: "docker://new",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
+	}
+	raw, err := json.Marshal(&restartInfo{ID: recordedID, StartTime: "2026-01-01T00:00:00Z",
+		Containers: map[string]string{"c0": "docker://old"}})
+	require.NoError(t, err)
+	pod.Annotations = map[string]string{annoRestartRecordKey: string(raw)}
+
+	h, stub := newTestHandler(t, pod)
+	status, err := h.TryRestart(context.Background(), &sandboxv1alpha1.Pool{}, pod, &Spec{ID: ""})
+	require.NoError(t, err)
+	assert.Equal(t, StateSucceeded, status.State, "the completed record must be continued, not restarted")
+	assert.Empty(t, stub.called)
+	loaded, err := h.loadInfo(pod)
+	require.NoError(t, err)
+	assert.Equal(t, recordedID, loaded.ID, "the recorded identity must be preserved")
+}
+
+func TestTryRestartKnownIDReplacesUnknownRecord(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: "default"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "c0", ContainerID: "docker://new",
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}},
+	}
+	raw, err := json.Marshal(&restartInfo{ID: "", StartTime: "2026-01-01T00:00:00Z",
+		Containers: map[string]string{"c0": "docker://old"}})
+	require.NoError(t, err)
+	pod.Annotations = map[string]string{annoRestartRecordKey: string(raw)}
+
+	h, stub := newTestHandler(t, pod)
+	status, err := h.TryRestart(context.Background(), &sandboxv1alpha1.Pool{}, pod, &Spec{ID: "second-uid"})
+	require.NoError(t, err)
+	assert.Equal(t, StateRestarting, status.State, "a record with no identity must not satisfy a known sandbox")
+	assert.Len(t, stub.called, 1)
+	require.NoError(t, h.client.Get(context.Background(), client.ObjectKeyFromObject(pod), pod))
+	loaded, err := h.loadInfo(pod)
+	require.NoError(t, err)
+	assert.Equal(t, "second-uid", loaded.ID)
 }

@@ -110,6 +110,14 @@ export function buildRouteBreadcrumbs(
 
   const imageGroup = { title: t('nav.imageMenu') };
 
+  if (pathname === '/images/list') {
+    return [home, imageGroup, { title: t('nav.imageCatalog') }];
+  }
+
+  if (pathname === '/history/images') {
+    return [home, imageGroup, { title: t('nav.imageRunStats') }];
+  }
+
   if (pathname === '/history/mirror-accel') {
     return [home, imageGroup, { title: t('nav.mirrorAccel') }];
   }

@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from docker.errors import DockerException, NotFound as DockerNotFound
 from fastapi import HTTPException, status
+from requests.exceptions import RequestException
 
 from opensandbox_server.extensions.keys import (
     BOOTSTRAP_EXECD_ISOLATION_KEY,
@@ -425,7 +426,7 @@ class DockerVolumesMixin:
                 self.docker_client.api.remove_volume(volume_name)
         except DockerNotFound:
             return
-        except DockerException as exc:
+        except (DockerException, RequestException) as exc:
             logger.warning(
                 f"sandbox={sandbox_id} | failed to remove windows OEM "
                 f"volume {volume_name}: {exc}"
@@ -459,7 +460,7 @@ class DockerVolumesMixin:
                 logger.debug(
                     f"sandbox={sandbox_id} | managed volume '{name}' already removed"
                 )
-            except DockerException as exc:
+            except (DockerException, RequestException) as exc:
                 logger.warning(
                     f"sandbox={sandbox_id} | failed to remove managed volume '{name}': {exc}"
                 )

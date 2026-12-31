@@ -120,6 +120,8 @@ Basic:
 osb sandbox create --image python:3.12
 ```
 
+Set `--timeout` or `defaults.timeout` to at least 60 seconds (for example, `1m`) for automatic expiration. Use `none` for manual cleanup where supported.
+
 Private image:
 
 ```bash
@@ -186,7 +188,7 @@ To inherit the snapshot's resource limits on a backend that supports it:
 osb sandbox create --snapshot-id <snapshot-id> --inherit-snapshot-resources -o json
 ```
 
-`--image`, `--template`, and `--snapshot-id` are mutually exclusive.
+`--image`, `--template`, and `--snapshot-id` are mutually exclusive. To use `defaults.image`, omit all three options. The CLI rejects empty or whitespace-only template and snapshot IDs.
 
 Create from a request file (`-f`, like `kubectl apply -f`):
 
@@ -209,7 +211,8 @@ osb sandbox create -f sandbox-request.json -o json
 }
 ```
 
-- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool); `timeout` is integer seconds, or `null` for manual cleanup.
+- Exactly one of `image` (string or `{ "uri": ..., "auth": { "username": ..., "password": ... } }`), `templateId`, or `snapshotId` is required (unless `extensions.poolRef` selects a pool).
+- Set `timeout` to an integer of at least 60 seconds or `null` for manual cleanup. If omitted, the CLI uses `defaults.timeout` when configured.
 - Supported fields: `image`, `templateId`, `snapshotId`, `platform`, `timeout`, `resourceLimits`, `resourceRequests`, `env`, `metadata`, `extensions`, `entrypoint`, `networkPolicy`, `credentialProxy`, `secureAccess`, `volumes`, `lifecycle`.
 - `-f` cannot be combined with request-building flags; `--skip-health-check`, `--ready-timeout`, and `-o` still apply. In template mode the file may only set `timeout`, `env`, `metadata`, `extensions`, `networkPolicy`, and `lifecycle.idlePolicy` alongside `templateId` (a finite `timeout` is required). Non-empty `env` requires `extensions["bootstrap.execd.runtime-init"] = "enable"` and has the same runtime override semantics as `--env`; an empty object is accepted without the extension.
 
@@ -291,6 +294,8 @@ Foreground streaming:
 ```bash
 osb command run <sandbox-id> -o raw -- sh -lc 'echo ready'
 ```
+
+Foreground `command run` and `command session run` exit with the remote command's exit code. They exit 1 when there is no usable code, for example when the command could not start, was stopped by `--timeout`, or its output stream ended early. A command killed by a signal exits 1, or 128 plus the signal number (137 for `SIGKILL`) when a shell in the sandbox reports it, as `command session run` usually does. In scripts, treat any non-zero code as a failure instead of checking for exactly 1, which earlier releases returned for every failure.
 
 Tracked background execution:
 

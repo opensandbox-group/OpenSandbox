@@ -44,9 +44,10 @@ public sealed class E2ETestFixture : IAsyncLifetime
             ?? Environment.GetEnvironmentVariable("SANDBOX_DOMAIN")
             ?? "localhost:8080";
 
-        var apiKey =
+        var rawApiKey =
             Environment.GetEnvironmentVariable("OPENSANDBOX_TEST_API_KEY")
             ?? Environment.GetEnvironmentVariable("SANDBOX_API_KEY");
+        var apiKey = string.IsNullOrEmpty(rawApiKey) ? "e2e-test" : rawApiKey;
 
         var protocolRaw =
             Environment.GetEnvironmentVariable("OPENSANDBOX_TEST_PROTOCOL")

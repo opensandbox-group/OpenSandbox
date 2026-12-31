@@ -1766,10 +1766,9 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(6)
     async def test_05_sandbox_pause(self):
-        pytest.skip("skip pause/resume e2e test")
-        """Test sandbox pause operation."""
+        """Test sandbox pause operation and duplicate-pause conflict handling."""
         if is_kubernetes_runtime():
-            pytest.skip("Pause is not supported by the Kubernetes runtime")
+            pytest.skip("Pause is not supported by the default Kubernetes runtime setup")
 
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
@@ -1807,11 +1806,12 @@ class TestSandboxE2E:
         assert final_status is not None, "Failed to get final status after pause operation"
         assert final_status.state == "Paused", "Sandbox should be in Paused state"
 
+        # Pausing an already paused sandbox must return 409 Conflict.
+        with pytest.raises(SandboxApiException) as conflict_err:
+            await sandbox.pause()
+        assert conflict_err.value.status_code == 409
+
         # Verify pause semantics: execd should be unreachable.
-        # The global HTTP request_timeout is 3 min, so we wrap the single
-        # is_healthy() call in a short asyncio timeout.  A paused container's
-        # frozen process will never reply, causing either a timeout (good) or
-        # an immediate connection refusal (also good).
         try:
             healthy = await asyncio.wait_for(sandbox.is_healthy(), timeout=15)
         except asyncio.TimeoutError:
@@ -1824,10 +1824,9 @@ class TestSandboxE2E:
     @pytest.mark.timeout(120)
     @pytest.mark.order(7)
     async def test_06_sandbox_resume(self):
-        pytest.skip("skip pause/resume e2e test")
-        """Test sandbox resume operation."""
+        """Test sandbox resume operation and duplicate-resume conflict handling."""
         if is_kubernetes_runtime():
-            pytest.skip("Resume is not supported by the Kubernetes runtime")
+            pytest.skip("Resume is not supported by the default Kubernetes runtime setup")
 
         await self._ensure_sandbox_created()
         sandbox = TestSandboxE2E.sandbox
@@ -1878,6 +1877,14 @@ class TestSandboxE2E:
         assert echo.error is None
         assert len(echo.logs.stdout) == 1
         assert echo.logs.stdout[0].text == "resume-ok\n"
+
+        # Resuming an already Running sandbox must return 409 Conflict.
+        with pytest.raises(SandboxApiException) as conflict_err:
+            await Sandbox.resume(
+                sandbox_id=sandbox.id,
+                connection_config=TestSandboxE2E.connection_config,
+            )
+        assert conflict_err.value.status_code == 409
 
         elapsed_time = (time.time() - start_time) * 1000
         logger.info(f"✓ Sandbox resume completed in {elapsed_time:.2f} ms")

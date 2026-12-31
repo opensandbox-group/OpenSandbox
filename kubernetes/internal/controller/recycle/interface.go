@@ -33,6 +33,12 @@ const (
 
 // Spec describes the sandbox being recycled.
 type Spec struct {
+	// ID identifies the sandbox instance driving the recycle (the BatchSandbox
+	// UID when available, otherwise its name). Handlers use it to correlate
+	// per-sandbox recycle state stored on the Pod, so a recreated sandbox with
+	// the same name does not inherit a previous instance's completed recycle.
+	// An empty ID means the sandbox object is already gone and the instance is
+	// unknown; handlers should continue any state already stored on the Pod.
 	ID string
 }
 

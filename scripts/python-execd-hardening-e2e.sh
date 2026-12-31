@@ -101,7 +101,7 @@ seccomp_profile = \"unconfined\""
 [server]
 host = "127.0.0.1"
 port = 8080
-api_key = ""
+api_key = "e2e-test"
 [log]
 level = "INFO"
 [runtime]

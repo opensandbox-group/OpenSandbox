@@ -29,6 +29,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -65,6 +66,27 @@ class CodesAdapterTest {
     fun tearDown() {
         mockWebServer.shutdown()
         httpClientProvider.close()
+    }
+
+    @Test
+    fun `ping should rethrow auth rejection`() {
+        listOf(401, 403).forEach { status ->
+            mockWebServer.enqueue(MockResponse().setResponseCode(status))
+
+            val error =
+                assertThrows(SandboxApiException::class.java) {
+                    codesAdapter.ping()
+                }
+
+            assertEquals(status, error.statusCode)
+        }
+    }
+
+    @Test
+    fun `ping should report non-auth failures as false`() {
+        mockWebServer.enqueue(MockResponse().setResponseCode(503))
+
+        assertFalse(codesAdapter.ping())
     }
 
     @Test

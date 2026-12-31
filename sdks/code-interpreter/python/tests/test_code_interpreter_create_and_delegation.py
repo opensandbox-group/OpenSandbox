@@ -17,14 +17,16 @@ import asyncio
 import time
 from datetime import timedelta
 
+import httpx
 import pytest
-from opensandbox.config import ConnectionConfig
+from opensandbox.config import ConnectionConfig, ConnectionConfigSync
 from opensandbox.exceptions import (
     InvalidArgumentException,
     SandboxReadyTimeoutException,
 )
 from opensandbox.models.execd import Execution
 from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.sync.sandbox import SandboxSync
 
 from code_interpreter import CodeInterpreter
 from code_interpreter.adapters.code_adapter import CodesAdapter
@@ -347,6 +349,61 @@ class _FakeSyncSandbox:
 class _HealthyCodesSync:
     def ping(self) -> bool:
         return True
+
+
+def test_sync_create_shares_ready_timeout_between_ping_and_runtime(monkeypatch) -> None:
+    elapsed = 0.0
+    clock = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: clock() + elapsed)
+    probes = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal elapsed
+        path = request.url.path
+        if path not in ("/ping", "/command"):
+            return httpx.Response(200, json={"endpoint": "localhost:44772"})
+
+        probes.append((path, request.extensions["timeout"]["read"]))
+        if path == "/ping":
+            elapsed += 2
+            return httpx.Response(200)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            content='data: {"type":"execution_complete","timestamp":1}\n\n',
+        )
+
+    config = ConnectionConfigSync(
+        domain="localhost:8080",
+        request_timeout=timedelta(seconds=60),
+        transport=httpx.MockTransport(respond),
+    )
+    with SandboxSync.connect("sb", config, skip_health_check=True) as sandbox:
+        with CodeInterpreterSync.create(
+            sandbox, ready_timeout=timedelta(seconds=5)
+        ) as interpreter:
+            assert interpreter.is_healthy()
+
+    assert [path for path, _ in probes] == ["/ping", "/command"] * 2
+    assert 0 < probes[0][1] <= 5
+    assert 0 < probes[1][1] <= 3
+    # A standalone check must still use the configured request timeout.
+    assert probes[2:] == [("/ping", 60), ("/command", 60)]
+
+
+def test_sync_check_ready_rejects_late_success(monkeypatch) -> None:
+    sandbox = _FakeSyncSandbox(exit_code=0)
+    sandbox.id = "sb"
+    ci = CodeInterpreterSync(sandbox, _HealthyCodesSync())  # type: ignore[arg-type]
+    clock = time.monotonic
+
+    def late_success() -> bool:
+        monkeypatch.setattr(time, "monotonic", lambda: clock() + 10)
+        return True
+
+    monkeypatch.setattr(ci, "is_healthy", late_success)
+    with pytest.raises(SandboxReadyTimeoutException, match="skip_health_check=True"):
+        ci.check_ready(timedelta(seconds=5), timedelta(milliseconds=10))
 
 
 @pytest.mark.parametrize(("exit_code", "healthy"), [(0, True), (None, False)])

@@ -465,6 +465,18 @@ class OSSFSMixin:
             # validated, so a rejected request leaves no host directories behind.
             os.makedirs(backend_path, exist_ok=True)
             self._run_ossfs_mount_command(cmd, volume.name)
+        except subprocess.TimeoutExpired as exc:
+            self._detach_timed_out_mount(backend_path)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail={
+                    "code": SandboxErrorCodes.OSSFS_MOUNT_FAILED,
+                    "message": (
+                        f"Volume '{volume.name}': ossfs mount command timed out "
+                        f"after {exc.timeout}s"
+                    ),
+                },
+            ) from exc
         except OSError as exc:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -629,6 +641,23 @@ class OSSFSMixin:
                 "message": f"Failed to unmount OSSFS path '{mount_key}': {'; '.join(errors)}",
             },
         )
+
+    def _detach_timed_out_mount(self, backend_path: str) -> None:
+        """Detach a mount left behind by a mount helper killed on timeout.
+
+        The path has no reference yet, so nothing else would unmount it, and the
+        next create would reuse it even with different credentials.
+        """
+        # A FUSE mount whose process is gone cannot be stat'ed: lexists() and
+        # ismount() are both False, but the mount still blocks later creates.
+        if os.path.lexists(backend_path) and not os.path.ismount(backend_path):
+            return
+        try:
+            self._unmount_ossfs_path(backend_path)
+        except HTTPException as exc:
+            logger.warning(
+                f"Failed to detach OSSFS mount {backend_path} after mount timeout: {exc.detail}"
+            )
 
     def _release_ossfs_mounts(self, mount_keys: list[str]) -> None:
         for key in mount_keys:

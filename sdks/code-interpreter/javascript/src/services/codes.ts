@@ -62,6 +62,9 @@ export interface Codes {
    * Implemented by the default adapter; custom adapters may omit it, in which
    * case the interpreter falls back to probing execd `/ping` directly from the
    * sandbox connection config.
+   *
+   * Throws `SandboxApiException` when execd rejects the credentials with HTTP
+   * 401 or 403. `isHealthy` reports that as false; readiness checks rethrow it.
    */
   ping?(signal?: AbortSignal): Promise<boolean>;
 }

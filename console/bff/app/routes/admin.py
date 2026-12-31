@@ -30,9 +30,18 @@ from app.monitor_context import sandbox_monitor_response
 from app.nodeagent_archive import fetch_archive_logs
 from app.query_params import forwarded_query_params, parse_archive_max_bytes, parse_query_int
 from app.history import tasks as history_tasks
+from app.image_catalog import actor_label
 from app.routes.proxy_utils import passthrough_json
 from app.routes.admin_proxy import admin_get_sandbox, admin_lifecycle_request
 from app.routes.session_keys import api_key_for_tenant_name, tenant_namespace_for_name
+from app.snapshot_records import (
+    SnapshotRecordError,
+    catalog_image_for_ready_snapshot,
+    enrich_snapshot_response,
+    forget_snapshot_if_deleted,
+    remember_created_snapshot,
+    split_snapshot_create_body,
+)
 from app.runtime import aggregate_runtime_stats, attach_runtime_summary
 from app.tenants import load_tenants
 
@@ -330,13 +339,31 @@ async def admin_create_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(
+    try:
+        upstream_body, description = split_snapshot_create_body(body)
+    except SnapshotRecordError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    data = await admin_lifecycle_request(
         tenant,
         "POST",
         f"/sandboxes/{sandbox_id}/snapshots",
         request=request,
-        json_body=body,
+        json_body=upstream_body,
     )
+    if isinstance(data, dict):
+        ns = tenant_namespace_for_name(tenant)
+        return await asyncio.to_thread(
+            remember_created_snapshot,
+            data,
+            tenant_name=tenant,
+            namespace=ns,
+            sandbox_id=sandbox_id,
+            description=description,
+        )
+    return data
 
 @router.get("/snapshots")
 async def admin_list_snapshots(
@@ -372,7 +399,12 @@ async def admin_list_snapshots(
         if not isinstance(batch, list):
             batch = []
         rows: list[dict[str, Any]] = []
-        for item in batch or []:
+        enriched = await asyncio.to_thread(
+            enrich_snapshot_response,
+            {"items": batch},
+            namespace=tenant.namespace,
+        )
+        for item in enriched.get("items") or []:
             if isinstance(item, dict):
                 row = dict(item)
                 row["tenant"] = tenant.name
@@ -411,7 +443,41 @@ async def admin_get_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
+    data = await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
+    if isinstance(data, dict):
+        return await asyncio.to_thread(
+            enrich_snapshot_response,
+            data,
+            namespace=tenant_namespace_for_name(tenant),
+        )
+    return data
+
+
+@router.post("/snapshots/{snapshot_id}/catalog-image")
+async def admin_snapshot_catalog_image(
+    snapshot_id: str,
+    request: Request,
+    payload: dict = Depends(get_session_payload),
+):
+    require_admin_session(payload)
+    tenant = _require_tenant_query(request)
+    data = await admin_lifecycle_request(tenant, "GET", f"/snapshots/{snapshot_id}", request=request)
+    if not isinstance(data, dict):
+        return data
+    enriched = await asyncio.to_thread(
+        enrich_snapshot_response,
+        data,
+        namespace=tenant_namespace_for_name(tenant),
+    )
+    try:
+        return await asyncio.to_thread(
+            catalog_image_for_ready_snapshot,
+            enriched,
+            actor=actor_label(payload),
+            maintainer=tenant,
+        )
+    except SnapshotRecordError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
 
 
 @router.delete("/snapshots/{snapshot_id}")
@@ -422,7 +488,9 @@ async def admin_delete_snapshot(
 ):
     require_admin_session(payload)
     tenant = _require_tenant_query(request)
-    return await admin_lifecycle_request(tenant, "DELETE", f"/snapshots/{snapshot_id}", request=request)
+    data = await admin_lifecycle_request(tenant, "DELETE", f"/snapshots/{snapshot_id}", request=request)
+    await asyncio.to_thread(forget_snapshot_if_deleted, snapshot_id, data)
+    return data
 
 
 @router.get("/k8s/workloads")
