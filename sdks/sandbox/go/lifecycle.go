@@ -491,6 +491,12 @@ func (c *LifecycleClient) getEndpointFromServer(ctx context.Context, sandboxID s
 	}); err != nil {
 		return nil, err
 	}
+	// An incomplete endpoint response (for example 204 No Content or a body
+	// without an address) must not be cached: a cached empty endpoint would
+	// shadow the real one for the whole TTL even after the upstream recovers.
+	if strings.TrimSpace(resp.Endpoint) == "" {
+		return nil, fmt.Errorf("opensandbox: empty endpoint address in response for sandbox %s port %d", sandboxID, port)
+	}
 	return &resp, nil
 }
 

@@ -159,7 +159,9 @@ func blackHoleAfterReuseServer(t *testing.T) (addr string, cleanup func()) {
 						_, _ = io.Copy(io.Discard, req.Body)
 						_ = req.Body.Close()
 						// First request on this connection: serve OK, keep alive.
-						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}"))
+						// The body must carry an endpoint address: GetEndpoint rejects
+						// incomplete endpoint responses (issue #4428).
+						_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 36\r\nConnection: keep-alive\r\n\r\n{\"endpoint\":\"stale-conn.test:44772\"}"))
 						continue
 					}
 					// Reused connection: black-hole. Read the request but never
