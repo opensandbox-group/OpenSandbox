@@ -304,6 +304,38 @@ func TestIsolationGetRunLogs_InvalidHeaderFallsBack(t *testing.T) {
 	require.Equal(t, int64(8), nextCursor)
 }
 
+func TestIsolationGetRunLogs_RejectsUnexpectedStatus(t *testing.T) {
+	for _, status := range []int{http.StatusAccepted, http.StatusNoContent, http.StatusFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("X-Request-Id", "req-logs")
+				if status == http.StatusFound {
+					http.Redirect(w, r, "/elsewhere", status)
+					return
+				}
+				w.Header().Set(execdIsolatedTailCursorHeader, "99")
+				w.WriteHeader(status)
+				if status == http.StatusAccepted {
+					_, _ = io.WriteString(w, "pending")
+				}
+			}))
+			defer srv.Close()
+
+			execd := NewExecdClient(srv.URL, "test-key", WithHTTPClient(&http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}))
+			session := newIsolationSessionForTest(&Sandbox{execd: execd}, "sess-1")
+			text, next, err := session.GetRunLogs(context.Background(), "run-1", 4)
+			var apiErr *APIError
+			require.ErrorAs(t, err, &apiErr, "got log text %q and cursor %d", text, next)
+			require.Equal(t, status, apiErr.StatusCode)
+			require.Equal(t, "req-logs", apiErr.RequestID)
+			require.Equal(t, "", text)
+			require.Equal(t, int64(0), next)
+		})
+	}
+}
+
 func TestIsolationGetRunLogs_NotFound(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

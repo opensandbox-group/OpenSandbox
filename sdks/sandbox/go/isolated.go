@@ -363,7 +363,7 @@ func (e *ExecdClient) IsolatedRunLogs(ctx context.Context, sessionID, runID stri
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode >= 400 {
+		if resp.StatusCode != http.StatusOK {
 			return handleError(resp)
 		}
 
