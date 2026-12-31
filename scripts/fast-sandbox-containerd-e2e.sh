@@ -78,7 +78,6 @@ GATEWAY_PF_PID=""
 SERVER_ACCESS_HOST=""
 GATEWAY_ACCESS_HOST=""
 SIGNING_KEY=""
-EXECD_PINNED_REF=""
 
 log() { printf '\033[1;34m[fsb-containerd-e2e]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[fsb-containerd-e2e] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -200,7 +199,7 @@ build_images() {
   make -C "${FSB_SRC_DIR}" images COMPONENT=fastlet REGISTRY=opensandbox FASTLET_IMAGE="${IMG_FSB_FASTLET}"
   make -C "${FSB_SRC_DIR}" images COMPONENT=fastlet-proxy REGISTRY=opensandbox FASTLET_PROXY_IMAGE="${IMG_FSB_FASTLET_PROXY}"
 
-  log "Building OpenSandbox server, execd, egress, ingress, and workload images in parallel"
+  log "Building OpenSandbox server, execd, egress, and ingress images in parallel"
   local pid_server pid_execd pid_egress pid_ingress
   build_logged_bg "${WORK_DIR}/build-logs/server.log" \
     docker build -f "${REPO_ROOT}/server/Dockerfile" -t "${IMG_SERVER}" "${REPO_ROOT}/server" &
@@ -215,9 +214,6 @@ build_images() {
     docker build -f "${REPO_ROOT}/components/ingress/Dockerfile" -t "${IMG_INGRESS}" "${REPO_ROOT}" &
   pid_ingress=$!
 
-  printf 'FROM alpine:3.20\nLABEL opensandbox.e2e="fsb-containerd-workload"\n' \
-    | docker build -t "${IMG_WORKLOAD}" - >/dev/null
-
   local pair pid name
   for pair in "${pid_server}:server" "${pid_execd}:execd" "${pid_egress}:egress" "${pid_ingress}:ingress"; do
     pid="${pair%%:*}"
@@ -227,6 +223,17 @@ build_images() {
       die "Docker build failed for ${name}"
     fi
   done
+
+  log "Building containerd template workload image with baked execd"
+  cat <<EOF | docker build -t "${IMG_WORKLOAD}" - >/dev/null
+FROM ${IMG_EXECD} AS execd
+FROM alpine:3.20
+RUN apk add --no-cache bash curl
+COPY --from=execd /execd /opt/opensandbox/execd
+COPY --from=execd /bootstrap.sh /opt/opensandbox/bootstrap.sh
+ENV EXECD=/opt/opensandbox/execd
+LABEL opensandbox.e2e="fsb-containerd-workload"
+EOF
 }
 
 setup_kind_cluster() {
@@ -274,31 +281,20 @@ EOF
     "${IMG_FSB_FASTLET}" \
     "${IMG_FSB_FASTLET_PROXY}" \
     "${IMG_SERVER}" \
+    "${IMG_EXECD}" \
     "${IMG_EGRESS}" \
     "${IMG_INGRESS}"; do
     kind load docker-image --name "${KIND_CLUSTER}" "${img}"
   done
 
-  # Import execd and the workload image with digests preserved so fastlet's
-  # containerd OCI resolver satisfies digest-pinned InfraComponent lookups and
-  # warmImages locally without contacting external registries.
+  # Import the workload image with digests preserved into Kind's k8s.io
+  # containerd namespace so fastlet's containerd runtime resolves warmImages and
+  # template IDs locally without contacting external registries.
   # Capture `ctr images ls` output before running awk to avoid SIGPIPE (141)
   # under `set -o pipefail`.
-  docker save "${IMG_EXECD}" \
-    | docker exec --privileged -i "${KIND_NODE}" ctr -n k8s.io images import --digests --snapshotter=overlayfs - >/dev/null
-  local ctr_images execd_ctr_ref execd_digest
-  ctr_images="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls)"
-  execd_ctr_ref="$(awk '!found && $1 ~ /(^|\/)opensandbox\/execd:e2e-local$/ {print $1; found=1}' <<<"${ctr_images}")"
-  execd_digest="$(awk '!found && $1 ~ /(^|\/)opensandbox\/execd:e2e-local$/ {print $3; found=1}' <<<"${ctr_images}")"
-  [[ "${execd_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] \
-    || die "Failed to resolve digest for ${IMG_EXECD} in Kind containerd"
-  EXECD_PINNED_REF="docker.io/opensandbox/execd@${execd_digest}"
-  docker exec "${KIND_NODE}" ctr -n k8s.io images tag --force "${execd_ctr_ref}" "${EXECD_PINNED_REF}" >/dev/null
-  log "Pinned local execd InfraComponent artifact: ${EXECD_PINNED_REF}"
-
   docker save "${IMG_WORKLOAD}" \
     | docker exec --privileged -i "${KIND_NODE}" ctr -n k8s.io images import --digests --snapshotter=overlayfs - >/dev/null
-  local wl_ctr_ref
+  local ctr_images wl_ctr_ref
   ctr_images="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls)"
   wl_ctr_ref="$(awk '!found && $1 ~ /(^|\/)opensandbox\/fsb-containerd-workload:e2e-local$/ {print $1; found=1}' <<<"${ctr_images}")"
   [[ -n "${wl_ctr_ref}" ]] \
@@ -427,25 +423,6 @@ spec:
   maxSandboxesPerPod: 2
   warmImages:
   - docker.io/${IMG_WORKLOAD}
-  infraComponents:
-  - name: execd
-    artifact:
-      source:
-        image:
-          reference: ${EXECD_PINNED_REF}
-      mappings:
-      - sourcePath: /execd
-        targetPath: /.fast/components/execd/execd
-    process:
-      command: ["/.fast/components/execd/execd"]
-      restartPolicy: OnFailure
-      healthCheck:
-        httpGet:
-          path: /ping
-        timeoutSeconds: 10
-    endpoint:
-      protocol: HTTP
-      port: 44772
   actionHandlers:
   - name: egress
     targetHTTPPort: 18080

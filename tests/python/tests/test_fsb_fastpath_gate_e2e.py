@@ -84,7 +84,7 @@ WORKLOAD_IMAGE = os.getenv(
     "docker.io/opensandbox/fsb-containerd-workload:e2e-local",
 )
 POOL_RESOURCES = {"cpu": "500m", "memory": "256Mi"}
-TEMPLATE_ENTRYPOINT = ["/bin/sh", "-c", "sleep 3600"]
+TEMPLATE_ENTRYPOINT = ["/opt/opensandbox/bootstrap.sh", "sleep", "3600"]
 LEADER_LEASE_NAME = "fast-sandbox-reconciler.sandbox.fast.io"
 
 pytestmark = pytest.mark.skipif(

@@ -71,7 +71,11 @@ jobs:
   fastpath-containerd:
     name: FastPath Containerd E2E (ubuntu-latest)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.relevant == 'true'
+    if: >-
+      github.event_name != 'pull_request' ||
+      ( needs.changes.outputs.relevant == 'true' &&
+      ( github.event.action != 'labeled' ||
+      github.event.label.name == 'ok-to-test' ) )
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
