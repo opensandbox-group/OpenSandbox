@@ -186,6 +186,24 @@ function normalizeDomainBase(input: string): {
   return { domainBase: stripV1Suffix(input) };
 }
 
+interface UndiciModule {
+  Agent?: new (...args: any[]) => unknown;
+}
+
+let undiciPromise: Promise<UndiciModule | undefined> | null = null;
+
+/**
+ * Load undici once and share the outcome across transports, including a failed
+ * load. The CommonJS build loads it through `require`, and Node re-evaluates a
+ * module that threw on every later `require`; retrying for each new transport
+ * would keep recompiling (and retaining) the failing module.
+ */
+function loadUndici(): Promise<UndiciModule | undefined> {
+  const undiciModule = "undici";
+  undiciPromise ??= import(/* @vite-ignore */ undiciModule).catch(() => undefined);
+  return undiciPromise;
+}
+
 function createNodeFetch(opts: {
   /**
    * Response-header deadline (ms) for the upload dispatcher; 0 disables it.
@@ -219,9 +237,7 @@ function createNodeFetch(opts: {
   const ensureDispatchers = (): Promise<void> => {
     dispatcherPromise ??= (async () => {
       try {
-        const undiciModule = "undici";
-        const mod = await import(/* @vite-ignore */ undiciModule);
-        const Agent = (mod as { Agent?: new (...args: any[]) => unknown }).Agent;
+        const Agent = (await loadUndici())?.Agent;
         if (!Agent) {
           return;
         }

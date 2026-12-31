@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import click
@@ -176,6 +177,46 @@ class TestResolveConfig:
         monkeypatch.setenv(var_name, raw)
         with pytest.raises(click.ClickException, match=match):
             resolve_config(config_path=cfg)
+
+    def test_cli_flags_override_invalid_env_vars(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv("OPEN_SANDBOX_REQUEST_TIMEOUT", "bad")
+        monkeypatch.setenv("OPEN_SANDBOX_USE_SERVER_PROXY", "bad")
+
+        result = resolve_config(
+            cli_timeout=45, cli_use_server_proxy=False, config_path=cfg
+        )
+        assert result["request_timeout"] == 45
+        assert result["use_server_proxy"] is False
+
+    @pytest.mark.parametrize(
+        ("var_name", "flag", "key", "expected"),
+        [
+            ("OPEN_SANDBOX_REQUEST_TIMEOUT", ["--request-timeout", "45"], "request_timeout", 45),
+            ("OPEN_SANDBOX_USE_SERVER_PROXY", ["--no-use-server-proxy"], "use_server_proxy", False),
+        ],
+    )
+    def test_config_show_cli_flag_overrides_invalid_env_var(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        var_name: str,
+        flag: list[str],
+        key: str,
+        expected: object,
+    ) -> None:
+        cfg = tmp_path / "empty.toml"
+        cfg.write_text("", encoding="utf-8")
+        monkeypatch.setenv(var_name, "bad")
+        result = CliRunner().invoke(
+            cli_main.cli,
+            ["--config", str(cfg), *flag, "config", "show", "-o", "json"],
+        )
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)[key] == expected
 
 
 class TestInitConfigFile:

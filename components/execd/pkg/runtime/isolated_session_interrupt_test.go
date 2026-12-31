@@ -262,6 +262,33 @@ func TestWaitForShell_StartupOutput(t *testing.T) {
 	}
 }
 
+// TestWaitForShell_ReportsTheExitABrokenPipeProves verifies that a shell which
+// exited before its setup was written is reported like one whose output ends
+// early. The exit may not be observed yet when the write fails, so start
+// cannot swap the write error for the cause.
+func TestWaitForShell_ReportsTheExitABrokenPipeProves(t *testing.T) {
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The shell's end of the pipe is gone, so the script is never read.
+	_ = stdinR.Close()
+	defer stdinW.Close()
+	// The output stays open, as it does while another process holds it.
+	stdout, shell, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdout.Close()
+	defer shell.Close()
+
+	s := &isolatedSession{stdin: stdinW, processWaited: make(chan struct{})}
+	err = s.waitForShell(stdout, newLifecycleHarness())
+	if err == nil || !strings.Contains(err.Error(), "bwrap process exited") {
+		t.Fatalf("waitForShell error = %v, want the process exit", err)
+	}
+}
+
 // TestRunInIsolatedSession_InterruptedRunEndsIdlePeriod verifies that a run
 // counts as activity however it ends: a run cut short after the idle timeout
 // must not leave the session to the next idle collection.

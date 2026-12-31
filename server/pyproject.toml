@@ -55,6 +55,7 @@ dependencies = [
     "pydantic",
     "psycopg[binary,pool]>=3.2,<4",
     "redis>=5",
+    "requests",
     "pyyaml",
     "tomli; python_version < \"3.11\"",
     "uvicorn[standard]",

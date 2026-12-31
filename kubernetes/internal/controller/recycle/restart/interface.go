@@ -48,7 +48,11 @@ type Status struct {
 
 // Spec contains options for the restart operation.
 type Spec struct {
-	// ID is the sandbox identifier used to correlate restart records.
+	// ID identifies the sandbox instance used to correlate restart records, so a
+	// recreated sandbox that reuses the name and Pod of an earlier sandbox starts
+	// from a fresh record instead of inheriting its completed restart. An empty
+	// ID means the instance is unknown (the sandbox object is gone) and an
+	// existing record on the Pod should be continued unchanged.
 	ID string
 }
 

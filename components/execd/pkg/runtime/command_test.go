@@ -122,12 +122,57 @@ func TestCommandOutputTail_FlushesTrailingLine(t *testing.T) {
 	assert.Equal(t, int64(len(content)), tail.offset)
 	assert.Equal(t, []string{"line1\n"}, lines)
 
-	tail.read(file, onExecute, true)
+	require.NoError(t, tail.read(file, onExecute, true))
 	assert.Equal(t, []string{"line1\n", "lastline-without-newline"}, lines)
 	assert.Equal(t, string(content), strings.Join(lines, ""))
-	tail.read(file, onExecute, true)
+	require.NoError(t, tail.read(file, onExecute, true))
 	assert.Len(t, lines, 2, "final flush must not duplicate output")
 	assert.Zero(t, tail.pending.Cap())
+}
+
+func TestCommandOutputTail_FinalOpenFailureFlushesPending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stdout.log")
+	require.NoError(t, os.WriteFile(path, []byte("partial"), 0o600))
+	var tail commandOutputTail
+	var got []string
+	emit := func(s string) { got = append(got, s) }
+	require.NoError(t, tail.read(path, emit, false))
+	require.Empty(t, got)
+
+	require.NoError(t, os.Remove(path))
+	require.ErrorIs(t, tail.read(path, emit, true), os.ErrNotExist)
+	require.Equal(t, []string{"partial"}, got)
+	require.Zero(t, tail.pending.Len())
+}
+
+func TestCommandOutputTail_FinalReadDoesNotRetryPanickingCallback(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "stdout.log")
+	require.NoError(t, os.WriteFile(path, []byte("hello\n"), 0o600))
+	var tail commandOutputTail
+	var got []string
+	require.PanicsWithValue(t, "callback failed", func() {
+		_ = tail.read(path, func(text string) {
+			got = append(got, text)
+			panic("callback failed")
+		}, true)
+	})
+	require.Equal(t, []string{"hello\n"}, got)
+}
+
+func TestCommandOutputTail_SeekAndReadErrors(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("uses Linux directory read and seek errors")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stdout.log")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	emit := func(string) { t.Fatal("unexpected output") }
+	stdout := commandOutputTail{offset: -1}
+	var stderr commandOutputTail
+	seekErr := stdout.read(path, emit, true)
+	readErr := stderr.read(dir, emit, true)
+	require.Equal(t, []string{"failed to seek stdout", "failed to read stderr"},
+		commandOutputErrors("test", seekErr, readErr))
 }
 
 func TestCommandOutputTail_PreservesBlankLines(t *testing.T) {
@@ -218,7 +263,7 @@ func TestCommandOutputTail_RetainsGrowingLine(t *testing.T) {
 		}
 	}
 	// A failed open must leave the unfinished output intact.
-	tail.read(path+".missing", emit, false)
+	require.ErrorIs(t, tail.read(path+".missing", emit, false), os.ErrNotExist)
 	require.Equal(t, int64(4*len(chunk)), tail.offset)
 	require.Equal(t, strings.Repeat(chunk, 4), tail.pending.String())
 

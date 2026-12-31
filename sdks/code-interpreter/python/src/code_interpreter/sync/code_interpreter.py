@@ -29,7 +29,7 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
-from opensandbox.internal.readiness import validate_polling_interval
+from opensandbox.internal.readiness import ReadinessBudget, validate_polling_interval
 from opensandbox.sync.sandbox import SandboxSync
 from opensandbox.sync.services import CommandsSync, FilesystemSync, MetricsSync
 
@@ -198,22 +198,27 @@ class CodeInterpreterSync:
             f"(timeout: {timeout.total_seconds()}s)"
         )
 
-        deadline = time.monotonic() + timeout.total_seconds()
+        budget = ReadinessBudget(timeout, polling_interval)
         attempt = 0
 
-        while time.monotonic() < deadline:
+        while time.monotonic() < budget.deadline:
             attempt += 1
-            if self.is_healthy():
+            try:
+                # Both the execd ping and the runtime command share this deadline.
+                healthy = budget.run_sync(self.is_healthy)
+            except SandboxReadyTimeoutException:
+                break
+            if healthy:
                 logger.info(
                     f"Code interpreter {self.id} passed health check "
                     f"after {attempt} attempts"
                 )
                 return
 
-            remaining = deadline - time.monotonic()
+            remaining = budget.deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(polling_interval.total_seconds(), remaining))
+            time.sleep(min(budget.interval, remaining))
 
         raise SandboxReadyTimeoutException(
             f"Code interpreter {self.id} health check timed out after "

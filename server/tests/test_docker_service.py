@@ -25,6 +25,7 @@ from docker.models.containers import ContainerCollection
 import pytest
 from fastapi import HTTPException, status
 from pydantic import SecretStr, ValidationError
+from requests.exceptions import ConnectionError as RequestsConnectionError, ReadTimeout
 
 from opensandbox_server.config import (
     AppConfig,
@@ -8143,6 +8144,65 @@ async def test_create_sandbox_rolls_back_when_response_construction_fails(
         timer.assert_not_called()
     assert sandbox_id not in service._expiration_timers
     assert sandbox_id not in service._sandbox_expirations
+
+
+@pytest.mark.parametrize("error_type", [ReadTimeout, RequestsConnectionError])
+@pytest.mark.parametrize(
+    "failure_at", ["list_sidecars", "inspect_runtime", "remove_oem", "inspect_volume", "remove_volume"]
+)
+def test_delete_continues_cleanup_after_docker_transport_error(failure_at, error_type):
+    client = MagicMock()
+    client.containers.list.return_value = []
+    with patch("docker.from_env", return_value=client):
+        service = DockerSandboxService(config=_app_config())
+    sandbox_id = "cleanup-transport-error"
+    runtime = f"opensandbox-runtime-{sandbox_id}"
+    oem = f"opensandbox-win-oem-{sandbox_id}"
+    labels = {
+        SANDBOX_ID_LABEL: sandbox_id,
+        SANDBOX_PLATFORM_OS_LABEL: "windows" if failure_at == "remove_oem" else "linux",
+        SANDBOX_MANAGED_VOLUMES_LABEL: json.dumps(["first", "second"]),
+        SANDBOX_OSSFS_MOUNTS_LABEL: json.dumps(["mount"]),
+    }
+    application = client.containers.get.return_value
+    application.attrs = {"Config": {"Labels": labels}}
+    service._metadata_store.set_expiration(sandbox_id, datetime.now(timezone.utc) + timedelta(hours=1))
+    sidecar = _lifecycle_container("sidecar-id", running=True, paused=False)
+    if failure_at == "list_sidecars":
+        client.containers.list.side_effect = error_type(failure_at)
+    else:
+        client.containers.list.return_value = [sidecar]
+
+    def inspect_volume(name):
+        if (failure_at, name) in {("inspect_runtime", runtime), ("inspect_volume", "first")}:
+            raise error_type(failure_at)
+        return {"Labels": {SANDBOX_MANAGED_VOLUMES_LABEL: "server", SANDBOX_ID_LABEL: sandbox_id}}
+
+    def remove_volume(name):
+        if (failure_at, name) in {("remove_oem", oem), ("remove_volume", "first")}:
+            raise error_type(failure_at)
+
+    client.api.inspect_volume.side_effect = inspect_volume
+    client.api.remove_volume.side_effect = remove_volume
+    with patch.object(service, "_release_ossfs_mounts") as release:
+        service.delete_sandbox(sandbox_id)
+
+    application.remove.assert_called_once_with(force=True)
+    if failure_at != "list_sidecars":
+        sidecar.stop.assert_called_once_with(timeout=9)
+        sidecar.remove.assert_called_once_with(force=True)
+    release.assert_called_once_with(["mount"])
+    client.api.inspect_volume.assert_has_calls([call(runtime), call("first"), call("second")], any_order=True)
+    # Continue with the other volumes, but skip removal if ownership could not be checked.
+    expected = [runtime, "first", "second"]
+    if failure_at == "remove_oem":
+        expected.insert(1, oem)
+    elif failure_at == "inspect_runtime":
+        expected.remove(runtime)
+    elif failure_at == "inspect_volume":
+        expected.remove("first")
+    assert client.api.remove_volume.call_args_list == [call(name) for name in expected]
+    assert service._metadata_store.get_expiration(sandbox_id) is None
 
 
 @pytest.mark.parametrize("failed_operation", [None, "kill", "remove"])

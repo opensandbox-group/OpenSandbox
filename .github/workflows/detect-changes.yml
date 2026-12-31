@@ -98,6 +98,8 @@ jobs:
                 path.startsWith("components/internal/"),
               "kubernetes-mini-e2e": (path) =>
                 workflowChanged(path, "kubernetes-nightly-build.yml") ||
+                (path.startsWith("kubernetes/") &&
+                  !path.startsWith("kubernetes/docs/")) ||
                 path === "scripts/python-k8s-e2e.sh" ||
                 path === "scripts/python-k8s-e2e-ingress.sh" ||
                 path === "scripts/common/kubernetes-e2e.sh" ||
