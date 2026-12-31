@@ -840,3 +840,50 @@ func TestPTYSession_CloseStopsBackgroundJobsWhenShellIgnoresSIGHUP(t *testing.T)
 	assert.Eventually(t, func() bool { return processReaped(shellPid) }, 3*time.Second, 25*time.Millisecond,
 		"killed PTY shell %d remained unreaped zombie after close()", shellPid)
 }
+
+func TestPTYSession_PTYExitThenPipeRestartClearsStalePTMX(t *testing.T) {
+	requireBash(t)
+
+	dir := t.TempDir()
+	s := newPTYSession(uuidString(), dir, "")
+	require.NoError(t, s.StartPTY())
+	t.Cleanup(func() { s.close() })
+
+	stdoutR1, _, detach1 := s.AttachOutput()
+	defer detach1()
+	safego.Go(func() { _, _ = io.Copy(io.Discard, stdoutR1) }) //nolint:errcheck
+
+	_, err := s.WriteStdin([]byte("exit 0\n"))
+	require.NoError(t, err)
+
+	select {
+	case <-s.Done():
+	case <-time.After(ptyDrainTimeout + 5*time.Second):
+		t.Fatal("PTY shell did not exit")
+	}
+
+	// After the PTY shell exits and its master fd is closed, ResizePTY must not
+	// call ioctl on the stale closed s.ptmx handle.
+	assert.NoError(t, s.ResizePTY(100, 40), "ResizePTY after PTY exit should be a no-op")
+
+	// Restart the same session in pipe mode (e.g. WS reconnect with ?pty=0).
+	require.NoError(t, s.StartPipe())
+	stdoutR2, _, detach2 := s.AttachOutput()
+	defer detach2()
+	safego.Go(func() { _, _ = io.Copy(io.Discard, stdoutR2) }) //nolint:errcheck
+
+	// In pipe mode, ResizePTY is documented as a no-op.
+	assert.NoError(t, s.ResizePTY(120, 30), "ResizePTY in pipe mode after PTY restart should be a no-op")
+
+	// Capture the pipe stdin writer before close(); close() must close it
+	// rather than taking the stale `if ptmx != nil` branch and leaking stdin.
+	s.mu.Lock()
+	pipeStdin := s.stdin
+	s.mu.Unlock()
+	require.NotNil(t, pipeStdin)
+
+	s.close()
+
+	_, err = pipeStdin.Write([]byte("x"))
+	assert.ErrorIs(t, err, os.ErrClosed, "close() must close pipe stdin writer after PTY-to-pipe restart")
+}

@@ -431,6 +431,7 @@ func (s *ptySession) StartPipe() error {
 	_ = stderrW.Close()
 
 	s.isPTY = false
+	s.ptmx = nil
 	s.pid = cmd.Process.Pid
 	s.proc = mp
 	s.doneCh = make(chan struct{})
@@ -581,6 +582,9 @@ func (s *ptySession) recordExitLocked(exitCode int, canHoldReap, hasResidual boo
 		s.viewer = nil
 	}
 	s.pid = 0
+	if isPTY {
+		s.ptmx = nil
+	}
 	doneCh = s.doneCh
 	// Hold the WNOWAIT reap barrier only when either (a) live background jobs
 	// remain to be cleaned up on close()/restart, or (b) close() is actively
@@ -792,8 +796,9 @@ func parseSignalName(name string) syscall.Signal {
 func (s *ptySession) ResizePTY(cols, rows uint16) error {
 	s.mu.Lock()
 	ptmx := s.ptmx
+	isPTY := s.isPTY
 	s.mu.Unlock()
-	if ptmx == nil {
+	if ptmx == nil || !isPTY {
 		return nil // pipe mode or not started
 	}
 	return pty.Setsize(ptmx, &pty.Winsize{Cols: cols, Rows: rows})
