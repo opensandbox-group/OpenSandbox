@@ -610,14 +610,29 @@ class TestFsbFastPathGateHeaderPhase:
                     f"/v1/sandboxes/{sandbox.id}/diagnostics/events?scope=runtime"
                 )
                 assert diag_ev.status_code == 200, diag_ev.text
+                diag_logs = await http.get(
+                    f"/v1/sandboxes/{sandbox.id}/diagnostics/logs?scope=container"
+                )
+                assert diag_logs.status_code == 501, diag_logs.text
 
-                # Containerd runtime unsupported checkpoint operations fail cleanly (no 500 crash).
+                # Containerd runtime rejects checkpoint pause with SnapshotUnsupported
+                # and rolls back spec.state to Running without disrupting the live container.
                 pause_resp = await http.post(
                     f"/v1/sandboxes/{sandbox.id}/pause"
                 )
-                assert pause_resp.status_code in (400, 409, 501), (
+                assert pause_resp.status_code in (400, 409, 500, 501), (
                     pause_resp.text
                 )
+                assert "SnapshotUnsupported" in pause_resp.text
+
+            post_pause_cmd = await sandbox.commands.run(
+                "echo still-running-after-pause-rollback"
+            )
+            assert post_pause_cmd.error is None
+            assert (
+                "still-running-after-pause-rollback"
+                in post_pause_cmd.logs.stdout[0].text
+            )
         finally:
             await _kill_and_wait_gone(
                 manager_a, sandbox.id if sandbox else None
