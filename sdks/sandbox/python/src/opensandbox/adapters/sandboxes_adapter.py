@@ -687,6 +687,7 @@ class SandboxesAdapter(Sandboxes):
             )
 
             handle_api_error(response_obj, f"Pause sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
 
             logger.info(f"Initiated pause for sandbox: {sandbox_id}")
 
@@ -780,6 +781,7 @@ class SandboxesAdapter(Sandboxes):
             )
 
             handle_api_error(response_obj, f"Kill sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
 
             logger.info(f"Sandbox deletion accepted: {sandbox_id}")
 
