@@ -262,6 +262,23 @@ func TestCodeInterpreter_ExecuteEntryPoints_TextJoinsStreamFragments(t *testing.
 	}
 }
 
+func TestCodeInterpreter_ShellExitCode(t *testing.T) {
+	srv := newFragmentServer(t, "/code", "stdout", nil)
+	ci := newTestCodeInterpreter(t, srv.URL)
+	ctx := context.Background()
+
+	background, err := ci.Execute(ctx, "background-command", "sleep 30", nil)
+	require.NoError(t, err)
+	require.Equal(t, "exec-fragments", background.ID)
+	require.NotNil(t, background.Complete)
+	require.True(t, background.ExitCode == nil, "startup does not establish a process exit code")
+
+	foreground, err := ci.Execute(ctx, "command", "true", nil)
+	require.NoError(t, err)
+	require.NotNil(t, foreground.ExitCode)
+	require.Equal(t, 0, *foreground.ExitCode)
+}
+
 func TestCodeInterpreter_ShellModesKeepLineSeparators(t *testing.T) {
 	ctx := context.Background()
 	tests := []struct {
