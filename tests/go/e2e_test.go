@@ -200,32 +200,6 @@ func hasPortScopedRule(rules []opensandbox.NetworkRule, action, target string, p
 	})
 }
 
-func commandSucceeded(ctx context.Context, sb *opensandbox.Sandbox, cmd string) bool {
-	exec, err := sb.RunCommand(ctx, cmd, nil)
-	return err == nil && exec != nil && exec.Error == nil && (exec.ExitCode == nil || *exec.ExitCode == 0)
-}
-
-func requireEgressAllowed(t *testing.T, ctx context.Context, sb *opensandbox.Sandbox, url string) {
-	t.Helper()
-	cmd := fmt.Sprintf("curl -fsSI --max-time 10 %s >/dev/null", url)
-	require.Eventually(t, func() bool {
-		return commandSucceeded(ctx, sb, cmd)
-	}, 45*time.Second, 2*time.Second, "expected %s to be allowed", url)
-}
-
-func requireEgressBlocked(t *testing.T, ctx context.Context, sb *opensandbox.Sandbox, url string) {
-	t.Helper()
-	cmd := fmt.Sprintf("curl -fsSI --max-time 8 %s >/dev/null", url)
-	require.Eventually(t, func() bool {
-		return !commandSucceeded(ctx, sb, cmd)
-	}, 45*time.Second, 2*time.Second, "expected %s to be blocked", url)
-}
-
-func tcpConnectsInSandbox(ctx context.Context, sb *opensandbox.Sandbox, host string, port int) bool {
-	cmd := fmt.Sprintf("timeout 5 bash -c 'echo > /dev/tcp/%s/%d' 2>/dev/null", host, port)
-	return commandSucceeded(ctx, sb, cmd)
-}
-
 func createEgressSandbox(
 	t *testing.T,
 	ctx context.Context,

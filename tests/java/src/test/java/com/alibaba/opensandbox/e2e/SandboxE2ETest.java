@@ -1259,39 +1259,4 @@ public class SandboxE2ETest extends BaseE2ETest {
         }
         return result;
     }
-
-    /**
-     * Polls the sandbox running curl until the given URL is blocked by the network policy. Returns
-     * once curl reports an error (egress active), or fails the test if the timeout elapses.
-     */
-    private void waitUntilEgressBlocks(Sandbox sandbox, String url, Duration timeout) {
-        long deadline = System.currentTimeMillis() + timeout.toMillis();
-        Execution last = null;
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                last =
-                        sandbox.commands()
-                                .run(RunCommandRequest.builder().command("curl -I " + url).build());
-                if (last != null && last.getError() != null) {
-                    return;
-                }
-            } catch (Exception ignored) {
-                // Transient SDK/SSE errors during sidecar warmup — keep polling.
-            }
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-        }
-        fail(
-                "Egress policy did not block "
-                        + url
-                        + " within "
-                        + timeout
-                        + " (last execution error="
-                        + (last == null ? "null" : last.getError())
-                        + ")");
-    }
 }

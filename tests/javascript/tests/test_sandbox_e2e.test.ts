@@ -19,7 +19,6 @@ import {
   SandboxApiException,
   Sandbox,
   DEFAULT_EXECD_PORT,
-  DEFAULT_EGRESS_PORT,
   SandboxManager,
   type ExecutionHandlers,
   type FilesystemEvent,

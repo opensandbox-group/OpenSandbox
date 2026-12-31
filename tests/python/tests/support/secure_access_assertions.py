@@ -447,7 +447,10 @@ async def assert_secure_access_async(
         sleep_for = short_exp + SHORT_SIGNED_EXPIRY_GRACE_SECONDS - time.time()
         if sleep_for > 0:
             await asyncio.sleep(sleep_for)
-        after_exp = await client.get(short_url, headers=short_headers)
+        try:
+            after_exp = await client.get(short_url, headers=short_headers)
+        except httpx.TransportError:
+            after_exp = await client.get(short_url, headers=short_headers)
         assert after_exp.status_code == 401, (
             f"expired signed endpoint must return 401, got {after_exp.status_code}"
         )

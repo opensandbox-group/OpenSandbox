@@ -850,30 +850,6 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
         }
     }
 
-    private static async Task<SandboxInfo> WaitForStateAsync(
-        Sandbox sandbox,
-        string expectedState,
-        TimeSpan timeout)
-    {
-        var deadline = DateTime.UtcNow + timeout;
-        SandboxInfo info;
-        while (true)
-        {
-            info = await sandbox.GetInfoAsync();
-            if (info.Status.State == expectedState)
-            {
-                return info;
-            }
-
-            if (DateTime.UtcNow > deadline)
-            {
-                throw new TimeoutException($"Timed out waiting for state={expectedState}, last_state={info.Status.State}");
-            }
-
-            await Task.Delay(1000);
-        }
-    }
-
     private static async Task<Execution> RunWithRetryAsync(Sandbox sandbox, string command, int maxAttempts = 5, int delayMs = 500)
     {
         Execution? result = null;
@@ -886,35 +862,6 @@ public class SandboxE2ETests : IClassFixture<SandboxE2ETestFixture>
                 await Task.Delay(delayMs);
         }
         return result!;
-    }
-
-    /// <summary>
-    /// Polls curl against <paramref name="url"/> until the egress sidecar blocks
-    /// it (Execution.Error becomes non-null), or the timeout elapses. NetworkPolicy
-    /// sidecars sometimes accept connections before iptables/proxy rules apply,
-    /// so a fixed sleep is flaky.
-    /// </summary>
-    private static async Task WaitUntilEgressBlocksAsync(Sandbox sandbox, string url, TimeSpan timeout)
-    {
-        var deadline = DateTime.UtcNow + timeout;
-        Execution? last = null;
-        while (DateTime.UtcNow < deadline)
-        {
-            try
-            {
-                last = await sandbox.Commands.RunAsync($"curl -I {url}");
-                if (last?.Error != null)
-                {
-                    return;
-                }
-            }
-            catch
-            {
-                // Transient SDK/SSE errors during sidecar warmup — keep polling.
-            }
-            await Task.Delay(500);
-        }
-        Assert.Fail($"Egress policy did not block {url} within {timeout} (last error={last?.Error?.ToString() ?? "null"})");
     }
 }
 

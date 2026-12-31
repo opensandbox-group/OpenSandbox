@@ -366,6 +366,8 @@ class TestLifecycleMetadataAuthAndJwksE2E:
         config = create_connection_config()
         manager = await SandboxManager.create(connection_config=config)
         try:
+            aborted = False
+            committed_id: str | None = None
             async with httpx.AsyncClient(
                 base_url=_server_base_url(),
                 headers=_server_auth_headers(),
@@ -373,7 +375,7 @@ class TestLifecycleMetadataAuthAndJwksE2E:
                 trust_env=False,
             ) as short_client:
                 try:
-                    await short_client.post(
+                    created = await short_client.post(
                         "/v1/sandboxes",
                         json={
                             "image": {"uri": get_sandbox_image()},
@@ -383,35 +385,54 @@ class TestLifecycleMetadataAuthAndJwksE2E:
                             "metadata": {"abort_tag": abort_tag},
                         },
                     )
+                    if created.status_code in {200, 201, 202}:
+                        committed_id = created.json().get("id")
                 except httpx.TimeoutException:
-                    pass
+                    aborted = True
 
-            # Give the server's disconnect rollback window time to clean up any late container/workload.
-            from opensandbox.models.sandboxes import SandboxFilter
-
-            deadline = time.monotonic() + 30.0
-            leaked_ids: list[str] = []
-            while time.monotonic() < deadline:
-                listed = await manager.list_sandbox_infos(
-                    SandboxFilter(metadata={"abort_tag": abort_tag}, page=1, page_size=20)
-                )
-                active = [
-                    s.id
-                    for s in listed.sandbox_infos
-                    if s.status.state not in {"Stopping", "Terminated", "Failed"}
-                ]
-                if not active:
-                    leaked_ids = []
-                    break
-                leaked_ids = active
-                await asyncio.sleep(1.0)
-
-            # Best-effort cleanup if the request had already committed before the 10ms client read timeout fired.
-            for leaked_id in leaked_ids:
+            if committed_id:
                 try:
-                    await manager.kill_sandbox(leaked_id)
+                    await manager.kill_sandbox(committed_id)
                 except Exception:
                     pass
+
+            if aborted:
+                # Allow any in-flight container/workload creation to materialize before
+                # confirming disconnect-rollback quiescence across consecutive polls.
+                from opensandbox.models.sandboxes import SandboxFilter
+
+                await asyncio.sleep(1.5)
+                deadline = time.monotonic() + 30.0
+                leaked_ids: list[str] = []
+                consecutive_empty = 0
+                while time.monotonic() < deadline:
+                    listed = await manager.list_sandbox_infos(
+                        SandboxFilter(metadata={"abort_tag": abort_tag}, page=1, page_size=20)
+                    )
+                    active = [
+                        s.id
+                        for s in listed.sandbox_infos
+                        if s.status.state not in {"Stopping", "Terminated", "Failed"}
+                    ]
+                    if not active:
+                        leaked_ids = []
+                        consecutive_empty += 1
+                        if consecutive_empty >= 2:
+                            break
+                        await asyncio.sleep(0.5)
+                        continue
+                    consecutive_empty = 0
+                    leaked_ids = active
+                    await asyncio.sleep(1.0)
+
+                for leaked_id in leaked_ids:
+                    try:
+                        await manager.kill_sandbox(leaked_id)
+                    except Exception:
+                        pass
+                assert not leaked_ids, (
+                    f"aborted create leaked active sandboxes after rollback window: {leaked_ids}"
+                )
 
             async with httpx.AsyncClient(
                 base_url=_server_base_url(), timeout=10.0, trust_env=False
