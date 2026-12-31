@@ -424,6 +424,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 body=SandboxModelConverter.to_api_resume_request(timeout),
             )
             handle_api_error(response_obj, f"Resume sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
         except Exception as e:
             logger.warning(f"Failed to resume sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e

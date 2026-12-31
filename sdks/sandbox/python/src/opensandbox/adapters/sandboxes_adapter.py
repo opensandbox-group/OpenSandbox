@@ -714,6 +714,7 @@ class SandboxesAdapter(Sandboxes):
             )
 
             handle_api_error(response_obj, f"Resume sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
 
             logger.info(f"Initiated resume for sandbox: {sandbox_id}")
 
