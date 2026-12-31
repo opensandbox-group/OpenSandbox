@@ -28,6 +28,36 @@ namespace OpenSandbox.CodeInterpreter.Tests;
 
 public class CodesAdapterTests
 {
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, 401)]
+    [InlineData(HttpStatusCode.Forbidden, 403)]
+    public async Task PingAsync_RethrowsReadinessAuthErrors(HttpStatusCode statusCode, int expectedStatus)
+    {
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(statusCode)
+            {
+                Content = new StringContent(
+                    "{\"code\":\"UNAUTHORIZED\",\"message\":\"denied\"}",
+                    Encoding.UTF8,
+                    "application/json")
+            })),
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+
+        var ex = await Assert.ThrowsAsync<SandboxApiException>(() => adapter.PingAsync());
+
+        Assert.Equal(expectedStatus, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task PingAsync_ReturnsFalseOnNonAuthHttpError()
+    {
+        var adapter = CreateAdapter(
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))),
+            new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+
+        Assert.False(await adapter.PingAsync());
+    }
+
     [Fact]
     public async Task ListContextsAsync_ThrowsOnEmptyLanguage()
     {

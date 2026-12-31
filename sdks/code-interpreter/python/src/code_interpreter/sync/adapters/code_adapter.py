@@ -38,7 +38,10 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import iter_sse_events
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import InvalidArgumentException
-from opensandbox.internal.readiness import constrain_readiness_request
+from opensandbox.internal.readiness import (
+    constrain_readiness_request,
+    is_readiness_auth_error,
+)
 from opensandbox.models.execd import Execution
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.models.sandboxes import SandboxEndpoint
@@ -365,6 +368,9 @@ class CodesAdapterSync(CodesSync):
 
         Uses the shared generated API client so the ping exercises the same
         HTTP client and endpoint that serve code execution requests.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         try:
             from opensandbox.api.execd.api.health import ping as ping_api
@@ -373,5 +379,7 @@ class CodesAdapterSync(CodesSync):
             handle_api_error(response_obj, "Ping code interpreter")
             return True
         except Exception as e:
+            if is_readiness_auth_error(e):
+                raise
             logger.debug(f"Code interpreter ping failed: {e}")
             return False

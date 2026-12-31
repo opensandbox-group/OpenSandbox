@@ -45,6 +45,7 @@ from opensandbox.adapters.converter.response_handler import (
 from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.internal.readiness import is_readiness_auth_error
 from opensandbox.models.execd import Execution, ExecutionHandlers
 from opensandbox.models.sandboxes import SandboxEndpoint
 from opensandbox.transport import sse_timeout, streaming_transport
@@ -389,6 +390,9 @@ class CodesAdapter(Codes):
 
         Uses the shared generated API client so the ping exercises the same
         HTTP client and endpoint that serve code execution requests.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
         """
         try:
             from opensandbox.api.execd.api.health import ping as ping_api
@@ -400,5 +404,7 @@ class CodesAdapter(Codes):
             return True
 
         except Exception as e:
+            if is_readiness_auth_error(e):
+                raise
             logger.debug(f"Code interpreter ping failed: {e}")
             return False
