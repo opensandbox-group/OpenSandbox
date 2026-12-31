@@ -96,7 +96,7 @@ ACTIVE_VAULT_TIMEOUT_MS_ENV = "OPENSANDBOX_EGRESS_ACTIVE_VAULT_TIMEOUT_MS"
 DEFAULT_ACTIVE_VAULT_TIMEOUT_MS = 2000
 ACTIVE_VAULT_TIMEOUT_MS_BOUNDS = (50, 30000)
 _ACTIVE_VAULT_MAX_HEADER_BYTES = 64 * 1024
-_ACTIVE_VAULT_MAX_BODY_BYTES = 8 * 1024 * 1024
+_ACTIVE_VAULT_OFFLOAD_PARSE_BYTES = 16 * 1024
 _ACTIVE_VAULT_MAX_IDLE_CONNS = 16
 CREDENTIAL_RESOLVE_PATH = "/credential-vault/_resolve"
 # Mirrors the Go resolver timeout env (seconds, 1..120, default 2); the fixed
@@ -1068,12 +1068,15 @@ class _AsyncUnixHTTPPool:
     async def _read_body(
         reader: asyncio.StreamReader, status: int, headers: dict[str, str]
     ) -> tuple[bytes, bool]:
-        if status in (204, 304) or 100 <= status < 200:
+        if status in (204, 304):
             return b"", True
+        if 100 <= status < 200:
+            # Never pool a socket after an unexpected interim response whose
+            # follow-up final response may still sit unread on the stream.
+            return b"", False
         transfer_encoding = headers.get("transfer-encoding", "").lower()
         if "chunked" in transfer_encoding:
             chunks: list[bytes] = []
-            total = 0
             while True:
                 size_line = await reader.readuntil(b"\r\n")
                 size_token = size_line[:-2].split(b";", 1)[0].strip()
@@ -1083,8 +1086,10 @@ class _AsyncUnixHTTPPool:
                     raise ActiveVaultLookupError(
                         "active vault response has an invalid chunk size"
                     ) from exc
-                if size < 0 or total + size > _ACTIVE_VAULT_MAX_BODY_BYTES:
-                    raise ActiveVaultLookupError("active vault response exceeds maximum size")
+                if size < 0:
+                    raise ActiveVaultLookupError(
+                        "active vault response has an invalid chunk size"
+                    )
                 if size == 0:
                     while True:
                         trailer = await reader.readuntil(b"\r\n")
@@ -1098,7 +1103,6 @@ class _AsyncUnixHTTPPool:
                         "active vault response has an invalid chunk terminator"
                     )
                 chunks.append(data)
-                total += size
             return b"".join(chunks), True
         if "content-length" in headers:
             try:
@@ -1107,16 +1111,15 @@ class _AsyncUnixHTTPPool:
                 raise ActiveVaultLookupError(
                     "active vault response has an invalid Content-Length"
                 ) from exc
-            if length < 0 or length > _ACTIVE_VAULT_MAX_BODY_BYTES:
-                raise ActiveVaultLookupError("active vault response exceeds maximum size")
+            if length < 0:
+                raise ActiveVaultLookupError(
+                    "active vault response has an invalid Content-Length"
+                )
             if length == 0:
                 return b"", True
             return await reader.readexactly(length), True
 
-        body = await reader.read(_ACTIVE_VAULT_MAX_BODY_BYTES + 1)
-        if len(body) > _ACTIVE_VAULT_MAX_BODY_BYTES:
-            raise ActiveVaultLookupError("active vault response exceeds maximum size")
-        return body, False
+        return await reader.read(-1), False
 
     @staticmethod
     def _connection_reusable(version: str, headers: dict[str, str]) -> bool:
@@ -1132,8 +1135,9 @@ class _AsyncUnixHTTPPool:
         return version == "HTTP/1.1"
 
 
-# Dedicated lazy pool used only when tests monkey-patch synchronous
-# _fetch_active_vault; the default async path uses native asyncio UDS I/O.
+# Dedicated lazy pool used for large 200 OK snapshot parsing (off-loop) and
+# synchronous monkey-patch test fallbacks; 304/404 and small snapshots stay
+# entirely on the native asyncio UDS path without creating worker threads.
 _active_vault_executor: ThreadPoolExecutor | None = None
 _active_vault_flights_state: (
     tuple[asyncio.AbstractEventLoop, _ActiveVaultFlights] | None
@@ -1173,10 +1177,28 @@ class _ActiveVaultFlights:
             status, headers, body = await self._pool.get(
                 socket_path, path, if_none_match
             )
+            etag_header = headers.get("etag")
+            subject_header = headers.get(ACTIVE_VAULT_SUBJECT_HEADER.lower())
+            if status == 200 and len(body) >= _ACTIVE_VAULT_OFFLOAD_PARSE_BYTES:
+                # Offload large full-snapshot JSON decoding and validation so
+                # unrelated flows and asyncio timeout timers stay responsive.
+                parse_fut = self._loop.run_in_executor(
+                    _get_active_vault_executor(),
+                    _parse_active_vault_response,
+                    status,
+                    etag_header,
+                    subject_header,
+                    body,
+                    cached,
+                )
+                parse_fut.add_done_callback(
+                    lambda f: None if f.cancelled() else f.exception()
+                )
+                return await parse_fut
             return _parse_active_vault_response(
                 status,
-                headers.get("etag"),
-                headers.get(ACTIVE_VAULT_SUBJECT_HEADER.lower()),
+                etag_header,
+                subject_header,
                 body,
                 cached,
             )
@@ -1400,6 +1422,7 @@ def _parse_active_vault(payload: Any) -> ActiveVault:
         raise ActiveVaultLookupError("active vault redactions must be non-empty strings")
 
     redaction_set = set(redactions)
+    verified_substitution_values: set[str] = set()
     normalized_bindings: list[dict[str, Any]] = []
     for index, binding in enumerate(bindings):
         unexpected_fields = set(binding) - _ACTIVE_VAULT_BINDING_FIELDS
@@ -1545,14 +1568,16 @@ def _parse_active_vault(payload: Any) -> ActiveVault:
                     f"active vault binding {index} substitution {substitution_index} "
                     "contains an unsupported surface"
                 )
-            missing_redactions = (
-                _active_snapshot_substitution_redaction_variants(value) - redaction_set
-            )
-            if missing_redactions:
-                raise ActiveVaultLookupError(
-                    f"active vault binding {index} substitution {substitution_index} "
-                    "value representations are missing from redactions"
+            if value not in verified_substitution_values:
+                missing_redactions = (
+                    _active_snapshot_substitution_redaction_variants(value) - redaction_set
                 )
+                if missing_redactions:
+                    raise ActiveVaultLookupError(
+                        f"active vault binding {index} substitution {substitution_index} "
+                        "value representations are missing from redactions"
+                    )
+                verified_substitution_values.add(value)
             if placeholder not in redaction_set:
                 raise ActiveVaultLookupError(
                     f"active vault binding {index} substitution {substitution_index} "

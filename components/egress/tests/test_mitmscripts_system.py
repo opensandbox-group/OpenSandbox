@@ -4208,3 +4208,169 @@ class SystemAddonAsyncPullModeTest(unittest.TestCase):
                     await server.wait_closed()
 
         asyncio.run(scenario())
+
+    def test_native_async_uds_mid_checkout_stale_retry_and_1xx_closes(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        payload = _vault_payload(35, "mid-checkout-secret")
+        stats = {"accepts": 0, "conn1_reqs": 0}
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            stats["accepts"] += 1
+            conn_num = stats["accepts"]
+            try:
+                if conn_num == 1:
+                    await reader.readuntil(b"\r\n\r\n")
+                    stats["conn1_reqs"] += 1
+                    resp = (
+                        b"HTTP/1.1 200 OK\r\n"
+                        b'ETag: "35"\r\n'
+                        + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                        + b"Connection: keep-alive\r\n\r\n"
+                        + payload
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+                    # Keep the socket open so _pop_idle() checks it out as healthy,
+                    # then close immediately after receiving the second request head
+                    # to exercise the mid-checkout stale-retry branch.
+                    await reader.readuntil(b"\r\n\r\n")
+                    stats["conn1_reqs"] += 1
+                    return
+                if conn_num == 2:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    self.assertIn(b'If-None-Match: "35"', head)
+                    resp = (
+                        b"HTTP/1.1 304 Not Modified\r\n"
+                        b'ETag: "35"\r\n'
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    writer.write(resp)
+                    await writer.drain()
+                    # Next request receives an unexpected 1xx interim status and must
+                    # fail closed without returning the socket to the idle pool.
+                    await reader.readuntil(b"\r\n\r\n")
+                    writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-race-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ, {system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path}
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        f1 = _Flow()
+                        f1.response = None
+                        await system._raw_requestheaders(f1)
+                        self.assertEqual("mid-checkout-secret", f1.request.headers.get("Private-Token"))
+
+                        f2 = _Flow()
+                        f2.response = None
+                        await system._raw_requestheaders(f2)
+                        self.assertIsNone(f2.response)
+                        self.assertEqual("mid-checkout-secret", f2.request.headers.get("Private-Token"))
+                        self.assertEqual(2, stats["conn1_reqs"])
+                        self.assertEqual(2, stats["accepts"])
+
+                        f3 = _Flow()
+                        f3.response = None
+                        f3.request.headers["Content-Length"] = "0"
+                        await system._raw_requestheaders(f3)
+                        self.assertEqual(503, f3.response.status_code)
+                        self.assertEqual({}, system._active_vault_flights()._pool._idle)
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())
+
+    def test_native_async_uds_large_snapshot_over_8mib_offloads_and_dedups_variants(self) -> None:
+        system = _load_system_module()
+        self.addCleanup(system.done)
+        shared_secret = "k" * 4096
+        bindings = [
+            {
+                "name": f"b-{i}",
+                "match": {
+                    "schemes": ["https"],
+                    "hosts": [f"svc-{i}.example.com"],
+                    "methods": ["GET"],
+                    "paths": ["/*"],
+                },
+                "substitutions": [
+                    {
+                        "placeholder": f"__PLACEHOLDER_{i}__",
+                        "value": shared_secret,
+                        "in": ["header"],
+                    }
+                ],
+            }
+            for i in range(2150)
+        ]
+        redactions = sorted(
+            system._active_snapshot_substitution_redaction_variants(shared_secret)
+            | {f"__PLACEHOLDER_{i}__" for i in range(2150)}
+        )
+        large_payload = json.dumps(
+            {"revision": 36, "bindings": bindings, "redactions": redactions}
+        ).encode("utf-8")
+        self.assertGreater(len(large_payload), 8 * 1024 * 1024)
+
+        async def handle_client(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b'ETag: "36"\r\n'
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(large_payload)}\r\n".encode("ascii")
+                    + b"Connection: keep-alive\r\n\r\n"
+                    + large_payload
+                )
+                writer.write(resp)
+                await writer.drain()
+            finally:
+                writer.close()
+
+        async def scenario() -> None:
+            with tempfile.TemporaryDirectory(prefix="opensandbox-large-") as tmp_dir:
+                socket_path = str(Path(tmp_dir) / "active.sock")
+                server = await asyncio.start_unix_server(handle_client, path=socket_path)
+                try:
+                    with mock.patch.dict(
+                        os.environ, {system.CREDENTIAL_PROXY_SOCKET_ENV: socket_path}
+                    ):
+                        os.environ.pop("OPENSANDBOX_EGRESS_PROFILE", None)
+                        system._set_fast_sandbox_mode_from_env()
+                        system._vault_cache = None
+
+                        started = time.monotonic()
+                        flow = _Flow()
+                        flow.response = None
+                        await system._raw_requestheaders(flow)
+                        elapsed = time.monotonic() - started
+                        self.assertIsNone(flow.response)
+                        self.assertIsNotNone(system._vault_cache)
+                        self.assertEqual(36, system._vault_cache.revision)
+                        self.assertEqual(2150, len(system._vault_cache.bindings))
+                        self.assertIsNotNone(system._active_vault_executor)
+                        self.assertLess(elapsed, 2.0)
+                finally:
+                    system.done()
+                    server.close()
+                    await server.wait_closed()
+
+        asyncio.run(scenario())
