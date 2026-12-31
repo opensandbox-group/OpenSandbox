@@ -400,7 +400,7 @@ async def _connect_and_stream(
                 error_write=error_write,
                 send_lock=send_lock,
             )
-        except (_LocalDisconnect, asyncio.QueueFull):
+        except (_LocalDisconnect, _TerminalHeartbeatTimeout, asyncio.QueueFull):
             # Do not wait for a close handshake on an unresponsive peer.
             ws.transport.abort()
             raise

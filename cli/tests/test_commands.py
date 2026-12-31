@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import sys
@@ -3831,6 +3833,7 @@ class TestTerminal:
         assert "Terminal connection timed out waiting for the sandbox." in result.output
         assert "The PTY session was kept on the sandbox: sess-1" in result.output
         assert ws.probes >= 1
+        ws.transport.abort.assert_called_once()
         delete.assert_not_called()
 
     @pytest.mark.parametrize("reply", ['{"type":"pong"}', b"\x01hello"])
@@ -3973,6 +3976,87 @@ class TestTerminal:
                 finally:
                     os.close(master)
                     os.close(slave)
+
+        asyncio.run(scenario())
+
+    def test_heartbeat_timeout_aborts_transport_without_close_handshake(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_INTERVAL", 0.02
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_HEARTBEAT_TIMEOUT", 0.05
+        )
+        monkeypatch.setattr(
+            "opensandbox_cli.commands.terminal.PTY_CLOSE_TIMEOUT", 0.6
+        )
+
+        async def scenario() -> None:
+            stop = asyncio.Event()
+            writers: list[asyncio.StreamWriter] = []
+
+            async def handle_blackhole(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                writers.append(writer)
+                try:
+                    req = await reader.readuntil(b"\r\n\r\n")
+                    lines = req.decode("latin1").split("\r\n")
+                    key = next(
+                        line.split(":", 1)[1].strip()
+                        for line in lines
+                        if line.lower().startswith("sec-websocket-key:")
+                    )
+                    accept = base64.b64encode(
+                        hashlib.sha1(
+                            (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(
+                                "ascii"
+                            )
+                        ).digest()
+                    ).decode("ascii")
+                    writer.write(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    await writer.drain()
+                    await stop.wait()
+                finally:
+                    writer.close()
+
+            async def stdin_read() -> bytes:
+                await asyncio.Future()
+                return b""
+
+            server = await asyncio.start_server(handle_blackhole, "127.0.0.1", 0)
+            try:
+                port = server.sockets[0].getsockname()[1]
+                started = time.monotonic()
+                with pytest.raises(_TerminalHeartbeatTimeout):
+                    await asyncio.wait_for(
+                        _connect_and_stream(
+                            f"ws://127.0.0.1:{port}",
+                            {},
+                            stdin_read=stdin_read,
+                            stdout_write=lambda _: None,
+                            get_size=lambda: (80, 24),
+                        ),
+                        timeout=2,
+                    )
+                elapsed = time.monotonic() - started
+                # Must abort the transport immediately instead of waiting out
+                # PTY_CLOSE_TIMEOUT (0.6s) on an unresponsive peer.
+                assert elapsed < 0.4, f"close handshake stalled teardown ({elapsed:.3f}s)"
+            finally:
+                stop.set()
+                for writer in writers:
+                    writer.close()
+                server.close()
+                await server.wait_closed()
 
         asyncio.run(scenario())
 
