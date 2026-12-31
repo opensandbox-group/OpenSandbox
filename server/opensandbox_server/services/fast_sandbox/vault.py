@@ -255,11 +255,26 @@ def merge_mutation(
 
     Existing records round-trip verbatim (values included — the merge runs in
     server memory only); replaced/added records are re-serialized from the
-    validated request shapes. The composed PUT is always revision-fenced:
-    the client's ``expectedRevision`` when provided, otherwise the revision
-    just read — an unfenced full replace would let two replicas race a
+    validated request shapes. The client's ``expectedRevision`` is checked
+    against the read revision before applying record mutations (matching
+    egress ``Store.Patch`` so stale optimistic-concurrency writes fail with
+    412 instead of 400). The composed PUT is always revision-fenced: the
+    client's ``expectedRevision`` when provided, otherwise the revision just
+    read — an unfenced full replace would let two replicas race a
     GET-merge-PUT and silently drop one side's mutations.
     """
+    current_revision = full.get("revision")
+    if (
+        mutation.expected_revision is not None
+        and isinstance(current_revision, int)
+        and not isinstance(current_revision, bool)
+        and mutation.expected_revision != current_revision
+    ):
+        raise vault_relay_error(
+            status.HTTP_412_PRECONDITION_FAILED,
+            f"expectedRevision {mutation.expected_revision} does not match current revision {current_revision}",
+        )
+
     credentials = _index_records(full.get("credentials"))
     bindings = _index_records(full.get("bindings"))
 
