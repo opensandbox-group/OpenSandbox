@@ -327,6 +327,7 @@ export class SandboxesAdapter implements Sandboxes {
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Delete sandbox failed");
+    this.invalidateEndpointCache(sandboxId);
   }
 
   async pauseSandbox(sandboxId: SandboxId): Promise<void> {
@@ -337,6 +338,7 @@ export class SandboxesAdapter implements Sandboxes {
       parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
+    this.invalidateEndpointCache(sandboxId);
   }
 
   async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void> {
