@@ -187,24 +187,53 @@ prepare_fast_sandbox_checkout() {
   log "fast-sandbox ready @ $(git -C "${FSB_SRC_DIR}" rev-parse --short HEAD)"
 }
 
+build_logged_bg() {
+  local log_file="$1"
+  shift
+  "$@" >"${log_file}" 2>&1
+}
+
 build_images() {
+  mkdir -p "${WORK_DIR}/build-logs"
   log "Building fast-sandbox core containerd images (controller, fastlet, fastlet-proxy)"
   make -C "${FSB_SRC_DIR}" images COMPONENT=controller REGISTRY=opensandbox CONTROLLER_IMAGE="${IMG_FSB_CONTROLLER}"
   make -C "${FSB_SRC_DIR}" images COMPONENT=fastlet REGISTRY=opensandbox FASTLET_IMAGE="${IMG_FSB_FASTLET}"
   make -C "${FSB_SRC_DIR}" images COMPONENT=fastlet-proxy REGISTRY=opensandbox FASTLET_PROXY_IMAGE="${IMG_FSB_FASTLET_PROXY}"
 
-  log "Building OpenSandbox server, execd, egress, ingress, and workload images"
-  docker build -f "${REPO_ROOT}/server/Dockerfile" -t "${IMG_SERVER}" "${REPO_ROOT}/server"
-  docker build -f "${REPO_ROOT}/components/execd/Dockerfile" -t "${IMG_EXECD}" "${REPO_ROOT}"
-  docker build -f "${REPO_ROOT}/components/egress/Dockerfile" -t "${IMG_EGRESS}" "${REPO_ROOT}"
-  docker build -f "${REPO_ROOT}/components/ingress/Dockerfile" -t "${IMG_INGRESS}" "${REPO_ROOT}"
+  log "Building OpenSandbox server, execd, egress, ingress, and workload images in parallel"
+  local pid_server pid_execd pid_egress pid_ingress
+  build_logged_bg "${WORK_DIR}/build-logs/server.log" \
+    docker build -f "${REPO_ROOT}/server/Dockerfile" -t "${IMG_SERVER}" "${REPO_ROOT}/server" &
+  pid_server=$!
+  build_logged_bg "${WORK_DIR}/build-logs/execd.log" \
+    docker build -f "${REPO_ROOT}/components/execd/Dockerfile" -t "${IMG_EXECD}" "${REPO_ROOT}" &
+  pid_execd=$!
+  build_logged_bg "${WORK_DIR}/build-logs/egress.log" \
+    docker build -f "${REPO_ROOT}/components/egress/Dockerfile" -t "${IMG_EGRESS}" "${REPO_ROOT}" &
+  pid_egress=$!
+  build_logged_bg "${WORK_DIR}/build-logs/ingress.log" \
+    docker build -f "${REPO_ROOT}/components/ingress/Dockerfile" -t "${IMG_INGRESS}" "${REPO_ROOT}" &
+  pid_ingress=$!
+
   printf 'FROM alpine:3.20\nLABEL opensandbox.e2e="fsb-containerd-workload"\n' \
-    | docker build -t "${IMG_WORKLOAD}" -
+    | docker build -t "${IMG_WORKLOAD}" - >/dev/null
+
+  local pair pid name
+  for pair in "${pid_server}:server" "${pid_execd}:execd" "${pid_egress}:egress" "${pid_ingress}:ingress"; do
+    pid="${pair%%:*}"
+    name="${pair##*:}"
+    if ! wait "${pid}"; then
+      cat "${WORK_DIR}/build-logs/${name}.log" >&2 || true
+      die "Docker build failed for ${name}"
+    fi
+  done
 }
 
 setup_kind_cluster() {
   mkdir -p "${WORK_DIR}" "${GEN_DIR}"
-  if kind get clusters 2>/dev/null | grep -qx "${KIND_CLUSTER}"; then
+  local existing_clusters
+  existing_clusters="$(kind get clusters 2>/dev/null || true)"
+  if grep -qx "${KIND_CLUSTER}" <<<"${existing_clusters}"; then
     log "Deleting pre-existing Kind cluster ${KIND_CLUSTER}"
     kind delete cluster --name "${KIND_CLUSTER}"
   fi
@@ -253,11 +282,14 @@ EOF
   # Import execd and the workload image with digests preserved so fastlet's
   # containerd OCI resolver satisfies digest-pinned InfraComponent lookups and
   # warmImages locally without contacting external registries.
+  # Capture `ctr images ls` output before running awk to avoid SIGPIPE (141)
+  # under `set -o pipefail`.
   docker save "${IMG_EXECD}" \
     | docker exec --privileged -i "${KIND_NODE}" ctr -n k8s.io images import --digests --snapshotter=overlayfs - >/dev/null
-  local execd_ctr_ref execd_digest
-  execd_ctr_ref="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls | awk '$1 ~ /(^|\/)opensandbox\/execd:e2e-local$/ {print $1; exit}')"
-  execd_digest="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls | awk '$1 ~ /(^|\/)opensandbox\/execd:e2e-local$/ {print $3; exit}')"
+  local ctr_images execd_ctr_ref execd_digest
+  ctr_images="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls)"
+  execd_ctr_ref="$(awk '!found && $1 ~ /(^|\/)opensandbox\/execd:e2e-local$/ {print $1; found=1}' <<<"${ctr_images}")"
+  execd_digest="$(awk '!found && $1 ~ /(^|\/)opensandbox\/execd:e2e-local$/ {print $3; found=1}' <<<"${ctr_images}")"
   [[ "${execd_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] \
     || die "Failed to resolve digest for ${IMG_EXECD} in Kind containerd"
   EXECD_PINNED_REF="docker.io/opensandbox/execd@${execd_digest}"
@@ -267,7 +299,10 @@ EOF
   docker save "${IMG_WORKLOAD}" \
     | docker exec --privileged -i "${KIND_NODE}" ctr -n k8s.io images import --digests --snapshotter=overlayfs - >/dev/null
   local wl_ctr_ref
-  wl_ctr_ref="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls | awk '$1 ~ /(^|\/)opensandbox\/fsb-containerd-workload:e2e-local$/ {print $1; exit}')"
+  ctr_images="$(docker exec "${KIND_NODE}" ctr -n k8s.io images ls)"
+  wl_ctr_ref="$(awk '!found && $1 ~ /(^|\/)opensandbox\/fsb-containerd-workload:e2e-local$/ {print $1; found=1}' <<<"${ctr_images}")"
+  [[ -n "${wl_ctr_ref}" ]] \
+    || die "Failed to locate ${IMG_WORKLOAD} in Kind containerd"
   docker exec "${KIND_NODE}" ctr -n k8s.io images tag --force "${wl_ctr_ref}" "docker.io/${IMG_WORKLOAD}" >/dev/null
 }
 
