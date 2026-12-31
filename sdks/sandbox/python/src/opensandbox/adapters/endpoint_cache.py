@@ -118,7 +118,7 @@ class EndpointCache:
                     self._put_locked(key, endpoint)
             inf.result = endpoint
             return endpoint.model_copy(deep=True)
-        except Exception as e:
+        except BaseException as e:
             inf.error = e
             raise
         finally:
@@ -134,7 +134,7 @@ class _InflightEntry:
     def __init__(self) -> None:
         self.event = threading.Event()
         self.result: SandboxEndpoint | None = None
-        self.error: Exception | None = None
+        self.error: BaseException | None = None
         self.owner: bool = False
 
 

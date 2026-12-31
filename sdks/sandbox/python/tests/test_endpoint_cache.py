@@ -351,6 +351,72 @@ class TestEndpointCacheSync:
             if second_thread is not None:
                 second_thread.join(timeout=2)
 
+    def test_get_or_fetch_propagates_base_exception_to_waiters(self):
+        class _AbortSignal(BaseException):
+            pass
+
+        c = EndpointCache(maxsize=10, ttl=60.0)
+        key = ("sb-1", 8080, False)
+        owner_started = threading.Event()
+        waiter_waiting = threading.Event()
+        release_owner = threading.Event()
+        owner_error: list[BaseException] = []
+        waiter_error: list[BaseException] = []
+
+        def fetch() -> SandboxEndpoint:
+            owner_started.set()
+            assert release_owner.wait(timeout=2)
+            raise _AbortSignal("owner aborted")
+
+        def run_owner() -> None:
+            try:
+                c.get_or_fetch(key, fetch)
+            except BaseException as exc:
+                owner_error.append(exc)
+
+        def run_waiter() -> None:
+            try:
+                c.get_or_fetch(key, fetch)
+            except BaseException as exc:
+                waiter_error.append(exc)
+
+        owner_thread = threading.Thread(target=run_owner)
+        waiter_thread = threading.Thread(target=run_waiter)
+        try:
+            owner_thread.start()
+            assert owner_started.wait(timeout=2)
+
+            with c._lock:
+                inf = c._inflight[key]
+                orig_wait = inf.event.wait
+
+                def _signaled_wait(timeout: float | None = None) -> bool:
+                    waiter_waiting.set()
+                    return orig_wait(timeout)
+
+                inf.event.wait = _signaled_wait  # type: ignore[method-assign]
+
+            waiter_thread.start()
+            assert waiter_waiting.wait(timeout=2)
+
+            release_owner.set()
+            owner_thread.join(timeout=2)
+            waiter_thread.join(timeout=2)
+            assert not owner_thread.is_alive()
+            assert not waiter_thread.is_alive()
+        finally:
+            release_owner.set()
+            owner_thread.join(timeout=2)
+            if waiter_thread.is_alive():
+                waiter_thread.join(timeout=2)
+
+        assert len(owner_error) == 1
+        assert isinstance(owner_error[0], _AbortSignal)
+        assert len(waiter_error) == 1
+        assert waiter_error[0] is owner_error[0]
+        assert c.get(key) is None
+        assert c.get_or_fetch(key, lambda: _ep("recovered")) == _ep("recovered")
+
 
 class TestAsyncEndpointCache:
     @pytest.mark.asyncio
