@@ -30,6 +30,7 @@ import websockets
 import yaml
 from click.testing import CliRunner, Result
 from opensandbox.adapters.converter.event_node import EventNode
+from opensandbox.config import ConnectionConfigSync
 from opensandbox.exceptions import (
     SandboxError,
     SandboxInternalException,
@@ -58,6 +59,7 @@ from opensandbox.models.templates import (
     TemplateInfo,
     TemplateStatus,
 )
+from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.sync.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcherSync,
 )
@@ -2600,7 +2602,7 @@ class TestCommandRun:
         [
             ("complete_with_newline", 0, "ok\n", None),
             ("complete_without_newline", 0, "ok\n", None),
-            ("execution_error", 1, "partial\n", "CommandExecError: exit status 7"),
+            ("execution_error", 7, "partial\n", "CommandExecError: exit status 7"),
             ("stream_incomplete_exception", 1, "partial\n", "The output stream ended before the command finished"),
             ("missing_complete_event", 1, "partial\n", "The output stream ended before the command finished"),
         ],
@@ -2641,6 +2643,7 @@ class TestCommandRun:
                     timestamp=3,
                     exit_code=7,
                 )
+                execution.exit_code = 7
                 return execution
             if outcome == "stream_incomplete_exception":
                 raise SandboxInternalException(
@@ -2664,6 +2667,59 @@ class TestCommandRun:
             combined = result.stdout + result.stderr
             assert expected_panel in combined
         mock_sb.close.assert_called_once()
+
+    @pytest.mark.parametrize("session", [False, True])
+    @pytest.mark.parametrize(
+        ("exit_code", "evalue", "expected"),
+        [
+            pytest.param(7, "7", 7, id="exited-7"),
+            pytest.param(127, "127", 127, id="not-found"),
+            pytest.param(137, "137", 137, id="signal-reported-by-shell"),
+            pytest.param(255, "255", 255, id="highest"),
+            pytest.param(None, "7", 7, id="execd-without-exit-code-field"),
+            pytest.param(None, "fork/exec: no such file", 1, id="never-started"),
+            pytest.param(-1, "-1", 1, id="killed-by-signal"),
+            pytest.param(256, "256", 1, id="too-large-for-a-shell"),
+            pytest.param(0, "0", 1, id="zero-despite-error"),
+        ],
+    )
+    def test_failed_foreground_run_exits_with_remote_code(
+        self,
+        runner: CliRunner,
+        session: bool,
+        exit_code: int | None,
+        evalue: str,
+        expected: int,
+    ) -> None:
+        """Replay execd's stream through the real SDK so its exit code handling is covered too."""
+        error = {"ename": "CommandExecError", "evalue": evalue, "traceback": [f"exit status {evalue}"]}
+        if exit_code is not None:
+            error["exit_code"] = exit_code
+        events = [
+            {"type": "init", "text": "exec-1", "timestamp": 1},
+            {"type": "stdout", "text": "partial\n", "timestamp": 2},
+            {"type": "error", "timestamp": 3, "error": error},
+        ]
+        stream = "".join(f"{json.dumps(event)}\n\n" for event in events)
+        paths: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+
+        sandbox = MagicMock()
+        sandbox.commands = CommandsAdapterSync(
+            ConnectionConfigSync(protocol="http", transport=httpx.MockTransport(respond)),
+            SandboxEndpoint(endpoint="execd.test:44772"),
+        )
+        args = ["session", "run", "sb-1", "sess-1"] if session else ["run", "sb-1"]
+        result = _invoke(runner, ["command", *args, "-o", "raw", "--", "false"], sandbox=sandbox)
+
+        assert result.exit_code == expected
+        assert result.stdout == "partial\n"
+        assert f"CommandExecError: {evalue}" in result.stderr
+        assert paths == ["/session/sess-1/run" if session else "/command"]
+        sandbox.close.assert_called_once()
 
 
 class TestCommandLogs:
@@ -3045,6 +3101,16 @@ class TestCommandWait:
         result = _invoke(runner, ["command", "wait", "sb-1", "exec-1"], sandbox=sandbox)
         assert result.exit_code == 1
         assert "exit code" in result.stderr
+
+    def test_error_with_zero_exit_code_is_not_success(self, runner: CliRunner) -> None:
+        sandbox = MagicMock()
+        sandbox.commands.get_command_status.return_value = CommandStatus(
+            running=False, exit_code=0, error="output copy failed"
+        )
+        sandbox.commands.get_background_command_logs.return_value = CommandLogs(content="", cursor=0)
+        result = _invoke(runner, ["command", "wait", "sb-1", "exec-1"], sandbox=sandbox)
+        assert result.exit_code == 1
+        assert "output copy failed" in result.stderr
 
 
 class TestCommandInterrupt:
