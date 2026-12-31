@@ -254,6 +254,12 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 			wantColumns: []string{"affected_rows"},
 			affected:    2,
 		},
+		{code: `WITH u AS (SELECT '\' AS s) SELECT ')UPDATE' AS s`, wantColumns: []string{"name"}},
+		{code: `WITH u AS (SELECT "\" AS s), v AS (SELECT s FROM u) (SELECT ")DELETE" AS name)`, wantColumns: []string{"name"}},
+		{code: `WITH u AS (SELECT 'it\'s )UPDATE' AS name) SELECT name FROM u`, wantColumns: []string{"name"}},
+		{code: `WITH u AS (SELECT '\' AS s) DELETE FROM logs`, wantColumns: []string{"affected_rows"}, affected: 2},
+		// With backslash escapes, the # is inside the string and SELECT is the outer statement.
+		{code: `WITH u AS (SELECT '\' AS s) UPDATE users SET id = 1 # ' AS s) SELECT s FROM u`, wantColumns: []string{"name"}},
 		{code: "WITH u AS (SELECT 1--2)DELETE FROM logs", wantColumns: []string{"affected_rows"}, affected: 2},
 		{code: "WITH u AS (SELECT ') DELETE' AS name) SELECT name FROM u FOR UPDATE", wantColumns: []string{"name"}},
 		{code: "(WITH u AS (SELECT name FROM users) SELECT * FROM u)", wantColumns: []string{"name"}},

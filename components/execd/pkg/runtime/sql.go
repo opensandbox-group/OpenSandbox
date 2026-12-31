@@ -183,13 +183,14 @@ var rowReturningStatements = map[string]bool{
 
 // returnsRows reports whether to read a result set instead of an affected-row count.
 func returnsRows(query string) bool {
-	token, query := nextSQLToken(query)
+	lex := sqlLexer{}
+	token, query := lex.nextToken(query)
 	if strings.EqualFold(token, "WITH") {
 		return withReturnsRows(query)
 	}
 	// Only a query can be wrapped in parentheses.
 	for token == "(" {
-		token, query = nextSQLToken(query)
+		token, query = lex.nextToken(query)
 	}
 	return rowReturningStatements[strings.ToUpper(token)]
 }
@@ -197,37 +198,61 @@ func returnsRows(query string) bool {
 // MySQL permits WITH before SELECT, UPDATE and DELETE. Keep the query path
 // unless the token immediately after the CTE list identifies a write.
 func withReturnsRows(query string) bool {
-	name, query := nextSQLToken(query)
+	// The session may use NO_BACKSLASH_ESCAPES. A query in either mode
+	// takes precedence, but an incomplete CTE in one mode does not rule
+	// out a clear UPDATE or DELETE in the other.
+	write := false
+	for _, lex := range [...]sqlLexer{{}, {noBackslashEscapes: true}} {
+		if lex.noBackslashEscapes && !strings.Contains(query, `\`) {
+			break
+		}
+		token := strings.ToUpper(lex.statementAfterWith(query))
+		if token == "(" || rowReturningStatements[token] {
+			return true
+		}
+		if token == "UPDATE" || token == "DELETE" {
+			write = true
+		}
+	}
+	return !write
+}
+
+type sqlLexer struct {
+	noBackslashEscapes bool
+}
+
+func (lex sqlLexer) statementAfterWith(query string) string {
+	name, query := lex.nextToken(query)
 	if strings.EqualFold(name, "RECURSIVE") {
-		name, query = nextSQLToken(query)
+		name, query = lex.nextToken(query)
 	}
 	for {
 		if name == "" || !(isSQLIdentifierByte(name[0]) || name[0] == '`' || name[0] == '"') {
-			return true
+			return ""
 		}
-		token, rest := nextSQLToken(query)
+		token, rest := lex.nextToken(query)
 		if token == "(" { // optional column list
-			token, rest = tokenAfterSQLGroup(rest)
+			token, rest = lex.tokenAfterGroup(rest)
 		}
 		if !strings.EqualFold(token, "AS") {
-			return true
+			return ""
 		}
-		token, rest = nextSQLToken(rest)
+		token, rest = lex.nextToken(rest)
 		if token != "(" {
-			return true
+			return ""
 		}
-		token, rest = tokenAfterSQLGroup(rest)
+		token, rest = lex.tokenAfterGroup(rest)
 		if token != "," {
-			return !strings.EqualFold(token, "UPDATE") && !strings.EqualFold(token, "DELETE")
+			return token
 		}
-		name, query = nextSQLToken(rest)
+		name, query = lex.nextToken(rest)
 	}
 }
 
 // The opening parenthesis has already been consumed.
-func tokenAfterSQLGroup(query string) (string, string) {
+func (lex sqlLexer) tokenAfterGroup(query string) (string, string) {
 	for depth := 1; depth > 0; {
-		token, rest := nextSQLToken(query)
+		token, rest := lex.nextToken(query)
 		query = rest
 		switch token {
 		case "":
@@ -238,14 +263,14 @@ func tokenAfterSQLGroup(query string) (string, string) {
 			depth--
 		}
 	}
-	return nextSQLToken(query)
+	return lex.nextToken(query)
 }
 
 const sqlWhitespace = " \t\n\r\v\f"
 
-// nextSQLToken skips ordinary comments and keeps quoted text opaque so
+// nextToken skips ordinary comments and keeps quoted text opaque so
 // parentheses and keywords inside it cannot affect statement routing.
-func nextSQLToken(query string) (string, string) {
+func (lex sqlLexer) nextToken(query string) (string, string) {
 	for {
 		query = strings.TrimLeft(query, sqlWhitespace)
 		switch {
@@ -275,7 +300,7 @@ func nextSQLToken(query string) (string, string) {
 			}
 			return query[:end], query[end:]
 		case query[0] == '\'', query[0] == '"', query[0] == '`':
-			end := sqlQuotedEnd(query)
+			end := lex.quotedEnd(query)
 			return query[:end], query[end:]
 		default:
 			return query[:1], query[1:]
@@ -283,11 +308,11 @@ func nextSQLToken(query string) (string, string) {
 	}
 }
 
-func sqlQuotedEnd(query string) int {
+func (lex sqlLexer) quotedEnd(query string) int {
 	quote := query[0]
 	for i := 1; i < len(query); i++ {
 		switch {
-		case query[i] == '\\' && quote != '`':
+		case query[i] == '\\' && quote != '`' && !lex.noBackslashEscapes:
 			i++
 		case query[i] == quote:
 			if i+1 < len(query) && query[i+1] == quote {
