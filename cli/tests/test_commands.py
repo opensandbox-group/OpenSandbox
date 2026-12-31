@@ -127,7 +127,7 @@ def _invoke(
     manager: MagicMock | None = None,
     sandbox: MagicMock | None = None,
     output_format: str = "json",
-    input: str | None = None,
+    input: str | bytes | None = None,
 ) -> Result:
     """Invoke CLI with mocked ClientContext."""
     mock_ctx = _build_mock_client_context(
@@ -1892,6 +1892,62 @@ class TestFileWrite:
             "/tmp/test.txt", "content here", encoding="utf-8", mode=expected
         )
 
+    @pytest.mark.parametrize(
+        "data", ["café 中文 😀\n".encode(), b"a\r\nb\rc\n", b"\x89PNG\r\n\x1a\n\xff"]
+    )
+    def test_write_keeps_piped_bytes(self, data: bytes) -> None:
+        mock_sb = MagicMock()
+        # The Windows ANSI code page of a Chinese system.
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["file", "write", "sb-1", "/tmp/test.txt"],
+            sandbox=mock_sb,
+            input=data,
+        )
+        assert result.exit_code == 0
+        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="utf-8")
+
+    @pytest.mark.parametrize("source", ["gbk", "utf-8"])
+    def test_write_does_not_convert_piped_bytes_to_encoding(self, source: str) -> None:
+        mock_sb = MagicMock()
+        data = "中文\r\n".encode(source)
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "gbk"],
+            sandbox=mock_sb,
+            input=data,
+        )
+        assert result.exit_code == 0
+        assert "--encoding does not convert piped input" in result.stderr
+        mock_sb.files.write_file.assert_called_once_with("/tmp/test.txt", data, encoding="gbk")
+
+    @pytest.mark.parametrize("encoding", ["UTF-8", "utf8"])
+    def test_write_does_not_warn_for_utf8_aliases(self, encoding: str) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            CliRunner(),
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", encoding],
+            sandbox=mock_sb,
+            input=b"data",
+        )
+        assert result.exit_code == 0
+        assert "--encoding" not in result.stderr
+        mock_sb.files.write_file.assert_called_once_with(
+            "/tmp/test.txt", b"data", encoding=encoding
+        )
+
+    def test_write_rejects_unknown_encoding_for_piped_input(self, runner: CliRunner) -> None:
+        mock_sb = MagicMock()
+        result = _invoke(
+            runner,
+            ["file", "write", "sb-1", "/tmp/test.txt", "--encoding", "nope"],
+            sandbox=mock_sb,
+            input=b"data",
+        )
+        assert result.exit_code == 1
+        assert "unknown encoding: nope" in result.output
+        mock_sb.files.write_file.assert_not_called()
+
 
 class TestFileTransfer:
     def test_upload_streams_file_object(self, runner: CliRunner, tmp_path: Path) -> None:
@@ -2397,6 +2453,34 @@ bindings: []
         assert "runtime-secret" not in result.output
         data = json.loads(result.output)
         assert data["revision"] == 2
+
+    @pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"])
+    def test_create_decodes_stdin_as_utf8(self, bom: bytes) -> None:
+        mock_sb = MagicMock()
+        mock_sb.credential_vault.create.return_value.model_dump.return_value = {"revision": 1}
+        credentials = [{"name": "token", "source": {"value": "pässword"}}]
+        payload = json.dumps({"credentials": credentials, "bindings": []}, ensure_ascii=False)
+
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["credential-vault", "create", "sb-1", "--file", "-", "-o", "json"],
+            sandbox=mock_sb,
+            input=bom + payload.encode(),
+        )
+
+        assert result.exit_code == 0
+        mock_sb.credential_vault.create.assert_called_once_with(
+            credentials=credentials, bindings=[]
+        )
+
+    def test_create_rejects_stdin_that_is_not_utf8(self) -> None:
+        result = _invoke(
+            CliRunner(charset="cp936"),
+            ["credential-vault", "create", "sb-1", "--file", "-", "-o", "json"],
+            input="名称: 值\n".encode("gbk"),
+        )
+        assert result.exit_code == 1
+        assert "Failed to read credential vault payload from -" in result.output
 
     def test_delete_calls_sdk(self, runner: CliRunner) -> None:
         mock_sb = MagicMock()
