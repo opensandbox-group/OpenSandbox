@@ -129,6 +129,16 @@ class FileReadResponse(BaseModel):
     content: str = Field(description="File content.")
 
 
+def _validate_text_encoding(encoding: str) -> None:
+    try:
+        codec = codecs.lookup(encoding)
+    except LookupError as exc:
+        raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
+    # CPython checks this flag in str.encode and bytes.decode to reject binary codecs.
+    if not getattr(codec, "_is_text_encoding", True):
+        raise ToolError(f"Unsupported text encoding: {encoding!r}")
+
+
 def _borrowed_config(state: ServerState) -> ConnectionConfig:
     """Borrow the shared transport so per-call cleanup cannot close other sandboxes' connections."""
     config = state.connection_config.model_copy()
@@ -891,19 +901,7 @@ def register_tools(
             {"path": "...", "content": "..."}.
 
         """
-        # Match what the SDK does with this value: it decodes the response
-        # body with bytes.decode(encoding) (see
-        # sdks/sandbox/python/src/opensandbox/adapters/filesystem_adapter.py:216-217),
-        # which raises LookupError both for an unknown codec and for non-text
-        # codecs such as "hex" or "base64" (codecs.lookup() accepts those).
-        # The tool wrapper does not map LookupError to ToolError, so reject
-        # unsupported encodings here, before contacting the sandbox.
-        try:
-            codec = codecs.lookup(encoding)
-        except LookupError as exc:
-            raise ToolError(f"Unsupported text encoding: {encoding!r}") from exc
-        if not getattr(codec, "_is_text_encoding", True):
-            raise ToolError(f"Unsupported text encoding: {encoding!r}")
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
@@ -946,6 +944,7 @@ def register_tools(
         Returns:
             {"status": "written"} when successful.
         """
+        _validate_text_encoding(encoding)
         sandbox = await _get_or_connect_sandbox(
             sandbox_id,
             connect_if_missing=connect_if_missing,
