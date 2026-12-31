@@ -163,6 +163,10 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
             await _client.GetAsync("/ping", cancellationToken: cancellationToken).ConfigureAwait(false);
             return true;
         }
+        catch (SandboxApiException ex) when (ReadinessBudget.IsReadinessAuthError(ex))
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Code interpreter ping failed");
@@ -235,7 +239,8 @@ internal sealed class CodesAdapter : ICodes, IExecdHealth
         var request = new RunCodeRequest
         {
             Code = code,
-            Context = context
+            Context = context,
+            CancelOnDisconnect = options?.CancelOnDisconnect == true
         };
 
         var execution = new Execution();

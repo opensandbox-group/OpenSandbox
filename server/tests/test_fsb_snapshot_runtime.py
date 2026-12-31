@@ -486,6 +486,138 @@ def test_invalid_action_bindings_fail_before_snapshot_rpc(bindings) -> None:
     assert fastpath.create_requests == []
 
 
+@pytest.mark.parametrize("mode", ["full", "rootfsOnly"])
+def test_create_captures_spec_envs_execd_access_token_without_replaying_startup_envs(mode) -> None:
+    runtime, fastpath, k8s = _runtime()
+    source = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "APP_MODE", "value": "prod"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:secret-verifier-digest"},
+        ],
+    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID, mode=mode)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {}
+    serialized = json.dumps(asdict(status)) + str(fastpath.create_requests[0])
+    assert "EXECD_ACCESS_TOKEN" not in serialized
+    assert "secret-verifier-digest" not in serialized
+
+
+def test_create_preserves_runtime_init_envs_and_spec_execd_auth() -> None:
+    runtime, _fastpath, k8s = _runtime()
+    source = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "SPEC_ONLY", "value": "yes"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:spec-verifier"},
+        ],
+        actionBindings=[
+            {
+                "handler": "runtime-init",
+                "input": json.dumps({"envs": {"INIT_ONLY": "1"}}),
+            }
+        ],
+    )
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = source
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+
+    assert status.state == SnapshotState.CREATING
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {"INIT_ONLY": "1"}
+
+
+@pytest.mark.parametrize(
+    "envs",
+    [
+        None,
+        {},
+        "invalid",
+        ["not-a-dict"],
+        [{}],
+        [{"name": "", "value": "x"}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": 123}],
+        [{"name": "EXECD_ACCESS_TOKEN", "value": None}],
+        [{"name": "EXECD_ACCESS_TOKEN", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}],
+    ],
+)
+def test_invalid_spec_envs_fail_before_snapshot_rpc(envs) -> None:
+    runtime, fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)]["spec"]["envs"] = envs
+
+    assert runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID).state == SnapshotState.FAILED
+    assert fastpath.create_requests == []
+
+
+def test_snapshot_of_image_secure_access_sandbox_with_startup_envs_restores_with_runtime_init() -> None:
+    from opensandbox_server.api.schema import ImageSpec
+    from opensandbox_server.services.fast_sandbox.create_mapping import (
+        UnsupportedFieldError,
+        map_create_request,
+    )
+
+    runtime, _fastpath, k8s = _runtime()
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "alpine:3.19",
+        envs=[
+            {"name": "APP", "value": "1"},
+            {"name": "EXECD_ENVS", "value": "/etc/sandbox-init.env"},
+            {"name": "EXECD_ACCESS_TOKEN", "value": "sha256:v1:source-verifier"},
+        ],
+    )
+
+    status = runtime.create_snapshot(SNAPSHOT_ID, SANDBOX_ID)
+    assert status.execd_auth_enabled is True
+    assert status.runtime_envs == {}
+
+    restore_without_init = CreateSandboxRequest.model_validate(
+        {"snapshotId": SNAPSHOT_ID, "timeout": 600, "entrypoint": ["/bin/sh"]}
+    )
+    restore_without_init.image = ImageSpec(uri="snapshot-image")
+    restore_without_init._resolved_snapshot_runtime_envs = status.runtime_envs
+    restore_without_init._resolved_snapshot_execd_auth_enabled = status.execd_auth_enabled
+    with pytest.raises(UnsupportedFieldError, match="rebind execd credentials"):
+        map_create_request(
+            restore_without_init,
+            sandbox_id="fsb-restored-1",
+            namespace="default",
+            fastpath_resource_pool="default-pool",
+        )
+
+    restore_with_init = CreateSandboxRequest.model_validate(
+        {
+            "snapshotId": SNAPSHOT_ID,
+            "timeout": 600,
+            "entrypoint": ["/bin/sh"],
+            "env": {"EXTRA": "2"},
+            "extensions": {"bootstrap.execd.runtime-init": "enable"},
+        }
+    )
+    restore_with_init.image = ImageSpec(uri="snapshot-image")
+    restore_with_init._resolved_snapshot_runtime_envs = status.runtime_envs
+    restore_with_init._resolved_snapshot_execd_auth_enabled = status.execd_auth_enabled
+    mapped = map_create_request(
+        restore_with_init,
+        sandbox_id="fsb-restored-2",
+        namespace="default",
+        fastpath_resource_pool="default-pool",
+        execd_access_token_verifier="sha256:v1:fresh-verifier",
+    )
+    runtime_init = next(b for b in mapped.action_bindings if b.handler == "runtime-init")
+    payload = json.loads(runtime_init.input)
+    assert payload["envs"] == {"EXTRA": "2"}
+    assert payload["accessTokenVerifier"] == "sha256:v1:fresh-verifier"
+    assert "source-verifier" not in runtime_init.input
+    assert "EXECD_ENVS" not in runtime_init.input
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("snapshot_request", "live_read_error"),
@@ -1532,6 +1664,32 @@ def test_sync_failed_response_cleans_up_or_falls_back_to_persisted_row() -> None
     assert fallback.state == SnapshotState.CREATING and fallback.reason == "snapshot_runtime_submitted"
 
 
+@pytest.mark.parametrize("old_peer", [True, False])
+def test_oci_snapshot_rolls_back_when_metadata_insert_fails(
+    snapshot_stack: _SnapshotStack, monkeypatch: pytest.MonkeyPatch, old_peer: bool
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base", poolRef="pool-oci"
+    )
+    manifest_ref = "oci://registry.example.com/snapshots@sha256:" + "a" * 64
+    fastpath.create_response = _Response(
+        _Info(pb2.SNAPSHOT_PHASE_SUCCEEDED, manifest_ref=manifest_ref, snapshot_id="pair-1")
+    )
+    fastpath.manifest_delete_unimplemented = old_peer
+    monkeypatch.setattr(repo, "create", Mock(side_effect=sqlite3.OperationalError("insert failed")))
+
+    with pytest.raises(sqlite3.OperationalError, match="insert failed"):
+        service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="rollback"))
+
+    snapshot_name = fastpath.create_requests[0].request_id
+    if old_peer:
+        assert fastpath.deleted == [("default", snapshot_name)]
+    else:
+        assert fastpath.deleted_manifests == [("default", "pool-oci", manifest_ref, "pair-1", "")]
+        assert fastpath.deleted == []
+
+
 def test_rootfs_only_snapshot_requires_uid_and_fences_recreated_sandbox(
     snapshot_stack: _SnapshotStack,
 ) -> None:
@@ -1936,7 +2094,55 @@ def test_retire_cr_edge_cases_and_manifest_delete_generic_errors() -> None:
         )
 
 
-def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and_falls_back(
+@pytest.mark.parametrize("image_only", [False, True], ids=["manifest-ref", "image-fallback"])
+def test_oci_delete_after_cr_retirement_keeps_manifest_for_retry(
+    snapshot_stack: _SnapshotStack,
+    image_only: bool,
+) -> None:
+    service, repo, fastpath, k8s = snapshot_stack
+    digest = "c" * 64
+    manifest_ref = f"oci://registry.example.com/sandbox/snapshots@sha256:{digest}"
+    k8s.sandbox_crs[("default", SANDBOX_ID)] = _sandbox_cr(
+        "oci://registry.example.com/templates/base@sha256:" + "1" * 64, poolRef="pool-oci"
+    )
+    created = service.create_snapshot(SANDBOX_ID, CreateSnapshotRequest(name="retired-cr"))
+    creating = repo.get(created.id)
+    assert creating is not None
+    service._complete_snapshot(
+        creating,
+        SnapshotRuntimeStatus(
+            state=SnapshotState.READY,
+            image=manifest_ref,
+            manifest_ref=None if image_only else manifest_ref,
+            artifact_digest=digest,
+            fsb_snapshot_id="pair-1",
+        ),
+    )
+    assert service.get_snapshot(created.id).status.state == SnapshotState.READY.value
+    assert fastpath.retired_crs == [("default", build_public_snapshot_name(created.id))]
+    fastpath.manifest_delete_unimplemented = True
+
+    with pytest.raises(HTTPException) as exc:
+        service.delete_snapshot(created.id)
+    assert exc.value.status_code == 500
+    assert cast(dict[str, str], exc.value.detail)["code"] == "SNAPSHOT::UNSUPPORTED_RUNTIME"
+    pending = repo.get(created.id)
+    assert pending is not None and pending.status.state == SnapshotState.DELETING
+
+    # A watch that read the Creating row can finish after the failed delete.
+    service._converge_from_runtime(creating)
+    service.recover_unfinished_snapshots()
+    assert repo.get(created.id) == pending
+    assert fastpath.deleted == []
+    assert fastpath.deleted_manifests == []
+
+    fastpath.manifest_delete_unimplemented = False
+    service.delete_snapshot(created.id)
+    assert fastpath.deleted_manifests == [("default", "pool-oci", manifest_ref, "pair-1", digest)]
+    assert repo.get(created.id) is None
+
+
+def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and_retries(
     tmp_path: Path,
 ) -> None:
     digest = "f" * 64
@@ -1973,11 +2179,14 @@ def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and
         assert fastpath.retired_crs == []
         assert fastpath.deleted == []
 
-        # Delete falls back cleanly to legacy DeleteSandboxSnapshot(retain_artifact=False).
-        service.delete_snapshot(created.id)
-        assert repo.get(created.id) is None
+        # An existing CR also cannot confirm synchronous manifest deletion.
+        with pytest.raises(HTTPException) as exc:
+            service.delete_snapshot(created.id)
+        assert exc.value.status_code == 500
+        pending = repo.get(created.id)
+        assert pending is not None and pending.status.state == SnapshotState.DELETING
         assert fastpath.deleted_manifests == []
-        assert fastpath.deleted == [("default", snap_name)]
+        assert fastpath.deleted == []
 
         # Once FastPath upgrades and the negative cache expires, CR retirement activates.
         fastpath.manifest_delete_unimplemented = False
@@ -1997,6 +2206,12 @@ def test_old_fastpath_peer_without_manifest_delete_skips_early_cr_retirement_and
         )
         assert service.get_snapshot(created_after.id).status.state == SnapshotState.READY.value
         assert fastpath.retired_crs == [("default", snap_name_after)]
+
+        service.recover_unfinished_snapshots()
+        assert repo.get(created.id) is None
+        assert fastpath.deleted_manifests == [
+            ("default", "pool-oci", manifest_ref, "pair-old-peer", digest)
+        ]
     finally:
         service.close()
 

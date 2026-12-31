@@ -22,15 +22,10 @@ import com.alibaba.opensandbox.sandbox.Sandbox;
 import com.alibaba.opensandbox.sandbox.SandboxManager;
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException;
 import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxException;
-import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution;
-import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunCommandRequest;
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.PagedSnapshotInfos;
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotFilter;
 import com.alibaba.opensandbox.sandbox.domain.models.sandboxes.SnapshotInfo;
 import java.time.Duration;
-import java.time.OffsetDateTime;
-import java.util.Arrays;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -39,172 +34,90 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+/**
+ * Thin Java/Kotlin SDK Snapshot model round-trip test. Full snapshot filesystem restore and filter
+ * matrices run in tests/python/tests/test_snapshot_e2e.py.
+ */
 @Tag("e2e")
-@DisplayName("Snapshot E2E Tests (Java SDK)")
+@DisplayName("Snapshot SDK Contract Test (Java SDK)")
 public class SnapshotE2ETest extends BaseE2ETest {
 
-    private static final Duration SNAPSHOT_TIMEOUT = Duration.ofMinutes(5);
-    private static final Duration DELETE_TIMEOUT = Duration.ofMinutes(3);
-    private static final String SNAPSHOT_DIR = "/tmp/opensandbox-snapshot-e2e";
-    private static final String SNAPSHOT_FILE = SNAPSHOT_DIR + "/marker.txt";
-
     @Test
-    @DisplayName("snapshot create, poll, list, restore, and delete")
-    @Timeout(value = 10, unit = TimeUnit.MINUTES)
-    void testSnapshotLifecycleEndToEnd() throws InterruptedException {
+    @DisplayName("snapshot create, poll Ready, list, and delete SDK contract")
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    void testSnapshotCreateListAndDeleteContract() throws InterruptedException {
         SandboxManager manager =
                 SandboxManager.builder().connectionConfig(sharedConnectionConfig).build();
         Sandbox source = null;
-        Sandbox restored = null;
-        String readySnapshotId = null;
-        String tag = "snapshot-e2e-" + UUID.randomUUID().toString().substring(0, 8);
-        String marker = "snapshot-marker-" + UUID.randomUUID();
+        String snapshotId = null;
+        String tag = "snapshot-java-" + UUID.randomUUID().toString().substring(0, 8);
 
         try {
             source =
                     Sandbox.builder()
                             .connectionConfig(sharedConnectionConfig)
                             .image(getSandboxImage())
-                            .timeout(Duration.ofMinutes(5))
+                            .timeout(Duration.ofMinutes(4))
                             .readyTimeout(Duration.ofSeconds(60))
-                            .metadata(Map.of("tag", tag, "role", "source"))
-                            .env("E2E_TEST", "true")
-                            .healthCheckPollingInterval(Duration.ofMillis(500))
+                            .metadata(Map.of("tag", tag))
                             .build();
-            assertTrue(source.isHealthy(), "source sandbox should be healthy");
+            assertTrue(source.isHealthy());
 
-            runOk(
-                    source,
-                    "mkdir -p "
-                            + SNAPSHOT_DIR
-                            + " && printf '%s' '"
-                            + marker
-                            + "' > "
-                            + SNAPSHOT_FILE);
+            SnapshotInfo accepted = source.createSnapshot(tag + "-snap");
+            snapshotId = accepted.getId();
+            assertEquals(source.getId(), accepted.getSandboxId());
+            assertEquals("full", accepted.getMode());
 
-            SnapshotInfo accepted = source.createSnapshot(tag + "-ready");
-            readySnapshotId = accepted.getId();
-            assertSnapshotFields(
-                    accepted,
-                    readySnapshotId,
-                    source.getId(),
-                    tag + "-ready",
-                    "Creating",
-                    "snapshot_accepted",
-                    "Snapshot creation accepted.",
-                    null);
+            SnapshotInfo ready = waitForSnapshotReady(manager, snapshotId, Duration.ofMinutes(3));
+            assertEquals("Ready", ready.getStatus().getState());
 
-            SnapshotInfo ready =
-                    waitForSnapshotState(manager, readySnapshotId, "Ready", SNAPSHOT_TIMEOUT);
-            assertSnapshotFields(
-                    ready,
-                    readySnapshotId,
-                    source.getId(),
-                    tag + "-ready",
-                    "Ready",
-                    null,
-                    null,
-                    accepted.getCreatedAt());
-            assertFalse(
-                    ready.getStatus()
-                            .getLastTransitionAt()
-                            .isBefore(accepted.getStatus().getLastTransitionAt()),
-                    "Ready transition timestamp should not be earlier than Creating");
-
-            PagedSnapshotInfos allSnapshots =
+            PagedSnapshotInfos listed =
                     manager.listSnapshots(
                             SnapshotFilter.builder()
                                     .sandboxId(source.getId())
-                                    .page(1)
-                                    .pageSize(50)
-                                    .build());
-            assertSnapshotList(allSnapshots, 1, 50, ready);
-
-            PagedSnapshotInfos readySnapshots =
-                    manager.listSnapshots(
-                            SnapshotFilter.builder()
-                                    .sandboxId(source.getId())
-                                    .page(1)
                                     .states("Ready")
-                                    .pageSize(50)
-                                    .build());
-            assertSnapshotList(readySnapshots, 1, 50, ready);
-
-            restored =
-                    Sandbox.builder()
-                            .connectionConfig(sharedConnectionConfig)
-                            .snapshotId(readySnapshotId)
-                            .timeout(Duration.ofMinutes(5))
-                            .readyTimeout(Duration.ofSeconds(60))
-                            .metadata(Map.of("tag", tag, "role", "restored"))
-                            .env("E2E_TEST", "true")
-                            .healthCheckPollingInterval(Duration.ofMillis(500))
-                            .build();
-            assertTrue(restored.isHealthy(), "restored sandbox should be healthy");
-            Execution restoredRead =
-                    runOk(restored, "test -f " + SNAPSHOT_FILE + " && cat " + SNAPSHOT_FILE);
-            assertEquals(1, restoredRead.getLogs().getStdout().size());
-            assertEquals(marker, restoredRead.getLogs().getStdout().get(0).getText());
-
-            closeSandbox(restored);
-            restored = null;
-
-            manager.deleteSnapshot(readySnapshotId);
-            waitForSnapshotDeleted(manager, readySnapshotId, DELETE_TIMEOUT);
-            readySnapshotId = null;
-
-            PagedSnapshotInfos readySnapshotsAfterDelete =
-                    manager.listSnapshots(
-                            SnapshotFilter.builder()
-                                    .sandboxId(source.getId())
                                     .page(1)
-                                    .states("Ready")
-                                    .pageSize(50)
+                                    .pageSize(20)
                                     .build());
-            assertSnapshotList(readySnapshotsAfterDelete, 1, 50);
+            assertEquals(1, listed.getSnapshotInfos().size());
+            assertEquals(snapshotId, listed.getSnapshotInfos().get(0).getId());
+
+            manager.deleteSnapshot(snapshotId);
+            waitForSnapshotDeleted(manager, snapshotId, Duration.ofMinutes(2));
+            snapshotId = null;
         } finally {
-            closeSandbox(restored);
-            closeSandbox(source);
-            deleteSnapshotIfExists(manager, readySnapshotId);
+            if (source != null) {
+                try {
+                    source.kill();
+                } catch (Exception ignored) {
+                }
+                source.close();
+            }
+            if (snapshotId != null) {
+                try {
+                    manager.deleteSnapshot(snapshotId);
+                } catch (SandboxException ignored) {
+                }
+            }
             manager.close();
         }
     }
 
-    private static Execution runOk(Sandbox sandbox, String command) {
-        Execution execution =
-                sandbox.commands().run(RunCommandRequest.builder().command(command).build());
-        assertNotNull(execution);
-        assertNull(execution.getError(), "command failed: " + command);
-        return execution;
-    }
-
-    private static SnapshotInfo waitForSnapshotState(
-            SandboxManager manager, String snapshotId, String expectedState, Duration timeout)
+    private static SnapshotInfo waitForSnapshotReady(
+            SandboxManager manager, String snapshotId, Duration timeout)
             throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
-        SnapshotInfo last = null;
         while (System.nanoTime() < deadline) {
-            last = manager.getSnapshot(snapshotId);
-            String state = last.getStatus().getState();
-            if (expectedState.equals(state)) {
-                return last;
+            SnapshotInfo current = manager.getSnapshot(snapshotId);
+            if ("Ready".equals(current.getStatus().getState())) {
+                return current;
             }
-            if ("Failed".equals(state)) {
-                fail(
-                        "snapshot failed: reason="
-                                + last.getStatus().getReason()
-                                + " message="
-                                + last.getStatus().getMessage());
+            if ("Failed".equals(current.getStatus().getState())) {
+                fail("snapshot failed: " + current.getStatus().getMessage());
             }
             Thread.sleep(1000);
         }
-        fail(
-                "snapshot did not become "
-                        + expectedState
-                        + " within "
-                        + timeout
-                        + ", lastState="
-                        + (last == null ? "<none>" : last.getStatus().getState()));
+        fail("snapshot did not become Ready within " + timeout);
         throw new IllegalStateException("unreachable");
     }
 
@@ -215,136 +128,14 @@ public class SnapshotE2ETest extends BaseE2ETest {
         while (System.nanoTime() < deadline) {
             try {
                 manager.getSnapshot(snapshotId);
-            } catch (SandboxApiException exception) {
-                if (Integer.valueOf(404).equals(exception.getStatusCode())) {
+            } catch (SandboxApiException ex) {
+                if (Integer.valueOf(404).equals(ex.getStatusCode())) {
                     return;
                 }
-                throw exception;
+                throw ex;
             }
             Thread.sleep(1000);
         }
-        fail("snapshot was not deleted within " + timeout + ": " + snapshotId);
-    }
-
-    private static void deleteSnapshotIfExists(SandboxManager manager, String snapshotId) {
-        if (snapshotId == null) {
-            return;
-        }
-        try {
-            manager.deleteSnapshot(snapshotId);
-        } catch (SandboxException ignored) {
-        }
-    }
-
-    private static void assertSnapshotFields(
-            SnapshotInfo snapshot,
-            String expectedId,
-            String expectedSandboxId,
-            String expectedName,
-            String expectedState,
-            String expectedReason,
-            String expectedMessage,
-            OffsetDateTime expectedCreatedAt) {
-        assertNotNull(snapshot);
-        assertEquals(expectedId, snapshot.getId());
-        assertEquals(expectedSandboxId, snapshot.getSandboxId());
-        assertEquals(expectedName, snapshot.getName());
-        // Every snapshot in this suite uses the default mode; the SDK must
-        // report it (responses predating the field read back as "full").
-        assertEquals("full", snapshot.getMode());
-        assertNotNull(snapshot.getStatus());
-        assertEquals(expectedState, snapshot.getStatus().getState());
-        assertNotNull(snapshot.getCreatedAt(), "snapshot.createdAt should be present");
-        assertNotNull(
-                snapshot.getStatus().getLastTransitionAt(),
-                "snapshot.status.lastTransitionAt should be present");
-        assertFalse(
-                snapshot.getStatus().getLastTransitionAt().isBefore(snapshot.getCreatedAt()),
-                "snapshot.status.lastTransitionAt should not be earlier than createdAt");
-
-        if (expectedCreatedAt != null) {
-            assertEquals(expectedCreatedAt, snapshot.getCreatedAt());
-        }
-
-        if (expectedReason != null) {
-            assertEquals(expectedReason, snapshot.getStatus().getReason());
-        } else {
-            assertNotNull(
-                    snapshot.getStatus().getReason(), "snapshot.status.reason should be present");
-            assertFalse(
-                    snapshot.getStatus().getReason().isBlank(),
-                    "snapshot.status.reason should not be blank");
-        }
-
-        if (expectedMessage != null) {
-            assertEquals(expectedMessage, snapshot.getStatus().getMessage());
-        } else {
-            assertNotNull(
-                    snapshot.getStatus().getMessage(), "snapshot.status.message should be present");
-            assertFalse(
-                    snapshot.getStatus().getMessage().isBlank(),
-                    "snapshot.status.message should not be blank");
-        }
-    }
-
-    private static void assertSnapshotList(
-            PagedSnapshotInfos snapshotPage,
-            int expectedPage,
-            int expectedPageSize,
-            SnapshotInfo... expected) {
-        assertNotNull(snapshotPage);
-        assertNotNull(snapshotPage.getSnapshotInfos());
-        assertNotNull(snapshotPage.getPagination());
-        assertEquals(expectedPage, snapshotPage.getPagination().getPage());
-        assertEquals(expectedPageSize, snapshotPage.getPagination().getPageSize());
-        assertEquals(expected.length, snapshotPage.getSnapshotInfos().size());
-        assertEquals(expected.length, snapshotPage.getPagination().getTotalItems());
-        assertEquals(expected.length == 0 ? 0 : 1, snapshotPage.getPagination().getTotalPages());
-        assertFalse(snapshotPage.getPagination().getHasNextPage());
-
-        List<SnapshotInfo> expectedSnapshots = Arrays.asList(expected);
-        for (SnapshotInfo expectedSnapshot : expectedSnapshots) {
-            SnapshotInfo listedSnapshot =
-                    snapshotPage.getSnapshotInfos().stream()
-                            .filter(snapshot -> expectedSnapshot.getId().equals(snapshot.getId()))
-                            .findFirst()
-                            .orElseThrow(
-                                    () ->
-                                            new AssertionError(
-                                                    "snapshot "
-                                                            + expectedSnapshot.getId()
-                                                            + " missing from listSnapshots response"));
-            assertSnapshotEquals(expectedSnapshot, listedSnapshot);
-        }
-    }
-
-    private static void assertSnapshotEquals(SnapshotInfo expected, SnapshotInfo actual) {
-        assertNotNull(expected);
-        assertNotNull(actual);
-        assertEquals(expected.getId(), actual.getId());
-        assertEquals(expected.getSandboxId(), actual.getSandboxId());
-        assertEquals(expected.getName(), actual.getName());
-        assertEquals(expected.getCreatedAt(), actual.getCreatedAt());
-        assertNotNull(actual.getStatus());
-        assertEquals(expected.getStatus().getState(), actual.getStatus().getState());
-        assertEquals(expected.getStatus().getReason(), actual.getStatus().getReason());
-        assertEquals(expected.getStatus().getMessage(), actual.getStatus().getMessage());
-        assertEquals(
-                expected.getStatus().getLastTransitionAt(),
-                actual.getStatus().getLastTransitionAt());
-    }
-
-    private static void closeSandbox(Sandbox sandbox) {
-        if (sandbox == null) {
-            return;
-        }
-        try {
-            sandbox.kill();
-        } catch (Exception ignored) {
-        }
-        try {
-            sandbox.close();
-        } catch (Exception ignored) {
-        }
+        fail("snapshot was not deleted within " + timeout);
     }
 }

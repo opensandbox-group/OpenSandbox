@@ -17,6 +17,7 @@ package opensandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -53,6 +54,16 @@ var healthPingTimeout = 5 * time.Second
 // Ping verifies that the Execd server is running and responsive.
 func (e *ExecdClient) Ping(ctx context.Context) error {
 	return e.client.withTimeoutCap(healthPingTimeout).doRequest(ctx, http.MethodGet, "/ping", nil, nil)
+}
+
+// GetLifecycleStatus returns the current execd startup state and hook results.
+// Older execd versions return an [APIError] with status 404.
+func (e *ExecdClient) GetLifecycleStatus(ctx context.Context) (*LifecycleStatus, error) {
+	var result LifecycleStatus
+	if err := e.client.doRequest(ctx, http.MethodGet, "/v1/lifecycle/status", nil, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
 }
 
 // ListContexts returns all active code execution contexts for the given language.
@@ -143,30 +154,58 @@ func (e *ExecdClient) DeleteSession(ctx context.Context, sessionID string) error
 	return e.client.doRequest(ctx, http.MethodDelete, path, nil, nil)
 }
 
+var errCommandStreamComplete = errors.New("opensandbox: command stream complete")
+
 // RunCommand executes a shell command and streams output events via SSE.
+// For foreground commands, the handler receives the terminal event carrying
+// the exit status, but no subsequent frames. Without an explicit exit status,
+// RunCommand keeps reading through EOF to preserve output from older servers.
+// Background commands return on the startup acknowledgement.
 func (e *ExecdClient) RunCommand(ctx context.Context, req RunCommandRequest, handler EventHandler) error {
-	if !req.Background {
-		return e.client.doStreamRequest(ctx, http.MethodPost, "/command", req, handler)
-	}
-	// Returning a private sentinel closes the response without masking callback errors.
-	complete := fmt.Errorf("background command started")
 	err := e.client.doStreamRequest(ctx, http.MethodPost, "/command", req, func(event StreamEvent) error {
 		if err := handler(event); err != nil {
 			return err
 		}
-		if event.Event == "execution_complete" {
-			return complete
-		}
-		var payload struct{ Type string }
-		if event.Event == "" && json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete" {
-			return complete
+		if commandStreamComplete(event, req.Background) {
+			return errCommandStreamComplete
 		}
 		return nil
 	})
-	if err == complete {
+	if errors.Is(err, errCommandStreamComplete) {
 		return nil
 	}
 	return err
+}
+
+func commandStreamComplete(event StreamEvent, background bool) bool {
+	if background {
+		if event.Event != "" {
+			return event.Event == "execution_complete"
+		}
+		var payload struct{ Type string }
+		return json.Unmarshal([]byte(event.Data), &payload) == nil && payload.Type == "execution_complete"
+	}
+
+	if event.Event != "" && event.Event != "execution_complete" && event.Event != "error" {
+		return false
+	}
+	var payload sseEvent
+	if json.Unmarshal([]byte(event.Data), &payload) != nil {
+		return false
+	}
+	if payload.Type == "" {
+		payload.Type = event.Event
+	}
+	switch payload.Type {
+	case "execution_complete":
+		return payload.ExitCode != nil
+	case "error":
+		// execd reports a nonzero exit as a terminal error event. No
+		// execution_complete follows when error.exit_code is present.
+		return payload.Error != nil && payload.Error.ExitCode != nil
+	default:
+		return false
+	}
 }
 
 // InterruptCommand interrupts the currently running command execution.
@@ -226,7 +265,7 @@ func (e *ExecdClient) GetCommandLogs(ctx context.Context, commandID string, curs
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode >= 400 {
+		if resp.StatusCode != http.StatusOK {
 			return handleError(resp)
 		}
 
@@ -647,10 +686,14 @@ func (e *ExecdClient) DownloadFileResponse(ctx context.Context, remotePath strin
 // CreateDirectory creates a directory at the given path with the specified mode.
 // Parent directories are created as needed (like mkdir -p).
 // Mode is specified as octal digits in decimal form (e.g. 755 for rwxr-xr-x).
+// A zero mode is omitted so the server uses its default creation mode.
 // Use OctalMode() to convert Go os.FileMode to the expected format.
 func (e *ExecdClient) CreateDirectory(ctx context.Context, path string, mode int) error {
 	body := map[string]map[string]int{
-		path: {"mode": mode},
+		path: {},
+	}
+	if mode != 0 {
+		body[path]["mode"] = mode
 	}
 	return e.client.doRequest(ctx, http.MethodPost, "/directories", body, nil)
 }

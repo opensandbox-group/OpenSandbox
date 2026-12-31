@@ -19,14 +19,30 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import httpx
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.sync.manager import SandboxManagerSync
 from opensandbox.sync.sandbox import SandboxSync
+from opensandbox.transport._deadline_sync import DEADLINE_EXTENSION
 
 from opensandbox_cli.output import OutputFormatter
+
+
+class _WaitTransport(httpx.BaseTransport):
+    def __init__(self, inner: httpx.BaseTransport, deadline: float) -> None:
+        self.inner = inner
+        self.deadline = deadline
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        # The SDK enforces this absolute deadline across retries and socket reads.
+        request.extensions[DEADLINE_EXTENSION] = min(
+            self.deadline,
+            request.extensions.get(DEADLINE_EXTENSION, self.deadline),
+        )
+        return self.inner.handle_request(request)
 
 
 @dataclass
@@ -79,11 +95,27 @@ class ClientContext:
         return self._manager
 
     def connect_sandbox(
-        self, sandbox_id: str, *, skip_health_check: bool = True
+        self,
+        sandbox_id: str,
+        *,
+        skip_health_check: bool = True,
+        deadline: float | None = None,
     ) -> SandboxSync:
+        config = self.connection_config
+        if deadline is not None:
+            assert config.transport is not None
+            transport = _WaitTransport(config.transport, deadline)
+            return SandboxSync.connect(
+                sandbox_id,
+                connection_config=config.model_copy(update={"transport": transport}),
+                skip_health_check=skip_health_check,
+                connect_timeout=timedelta(
+                    seconds=min(30, max(0, deadline - monotonic()))
+                ),
+            )
         return SandboxSync.connect(
             sandbox_id,
-            connection_config=self.connection_config,
+            connection_config=config,
             skip_health_check=skip_health_check,
         )
 

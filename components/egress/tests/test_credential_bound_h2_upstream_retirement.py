@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -282,6 +283,44 @@ class H2UpstreamRetirementHarnessTests(unittest.TestCase):
         self.assertEqual(len(h.runtime.finished), 2)
         self.assertTrue(h.adapter.goaway_sent and not h.adapter.failed)
 
+    def test_client_disconnect_emits_close_connection_across_idle_active_and_retiring_states(self):
+        for mode in ("bound", "stock"):
+            for upstream in ("h1", "h2"):
+                with self.subTest(mode=mode, upstream=upstream, phase="idle_after_ok"):
+                    h = _make_harness(mode, upstream=upstream)
+                    h.headers(1, end=True)
+                    h.response(ours=1, body=b"ok")
+                    self.assertEqual(_statuses(h, 1), [b"200"])
+                    self.assertEqual(_client_closes(h), [])
+                    h.close_event(h.client)
+                    self.assertEqual(len(_client_closes(h)), 1)
+                    self.assertTrue(h.adapter.client_closed)
+                    if mode == "stock":
+                        # Trailing ConnectionClosed after close must not emit a duplicate CloseConnection.
+                        h.close_event(h.client)
+                        self.assertEqual(len(_client_closes(h)), 1)
+
+                with self.subTest(mode=mode, upstream=upstream, phase="active_stream"):
+                    h = _make_harness(mode, upstream=upstream)
+                    h.headers(1, end=False)
+                    if upstream == "h2":
+                        h.from_origin()
+                    h.close_event(h.client)
+                    self.assertEqual(len(_client_closes(h)), 1)
+                    self.assertFalse(h.adapter.streams)
+                    self.assertFalse(h.root.streams)
+
+                with self.subTest(mode=mode, upstream=upstream, phase="mid_retirement_drain"):
+                    h = _make_harness(mode, upstream=upstream, downstream_window=0)
+                    h.headers(1, end=True)
+                    h.close_event(h.upstream_conn)
+                    self.assertTrue(h.adapter.retirement_notice_sent and not h.adapter.goaway_sent)
+                    self.assertEqual(_client_closes(h), [])
+                    h.close_event(h.client)
+                    self.assertEqual(len(_client_closes(h)), 1)
+                    self.assertFalse(h.adapter.streams)
+                    self.assertFalse(h.adapter._retired_refused_streams)
+
 
 class StockNextLayerTests(unittest.TestCase):
     def setUp(self):
@@ -332,6 +371,78 @@ def _free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+_LINUX_TCP_STATES = {
+    "01": "ESTABLISHED",
+    "02": "SYN_SENT",
+    "03": "SYN_RECV",
+    "04": "FIN_WAIT1",
+    "05": "FIN_WAIT2",
+    "06": "TIME_WAIT",
+    "07": "CLOSE",
+    "08": "CLOSE_WAIT",
+    "09": "LAST_ACK",
+    "0A": "LISTEN",
+    "0B": "CLOSING",
+}
+
+
+def _inspect_process_tcp_and_fds(pid: int) -> tuple[list[tuple[int, int, str]], int] | None:
+    """Return ([(local_port, remote_port, tcp_state), ...], open_fd_count) for pid."""
+    proc_fd = Path(f"/proc/{pid}/fd")
+    if proc_fd.is_dir():
+        inodes: set[str] = set()
+        entries = os.listdir(proc_fd)
+        for name in entries:
+            try:
+                target = os.readlink(proc_fd / name)
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+        sockets: list[tuple[int, int, str]] = []
+        for table in (f"/proc/{pid}/net/tcp", f"/proc/{pid}/net/tcp6"):
+            try:
+                lines = Path(table).read_text(encoding="utf-8").splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                parts = line.split()
+                if len(parts) > 9 and parts[9] in inodes:
+                    lport = int(parts[1].split(":")[1], 16)
+                    rport = int(parts[2].split(":")[1], 16)
+                    state = _LINUX_TCP_STATES.get(parts[3].upper(), parts[3])
+                    sockets.append((lport, rport, state))
+        return sockets, len(entries)
+
+    lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else None)
+    if not lsof:
+        return None
+    res = subprocess.run([lsof, "-Pan", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    if res.returncode != 0:
+        return None
+    fd_count = 0
+    sockets = []
+    tcp_re = re.compile(r"\bTCP\s+(\S+)\s+\(([A-Z_]+)\)\s*$")
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or not parts[3][0].isdigit():
+            continue
+        fd_count += 1
+        match = tcp_re.search(line)
+        if not match:
+            continue
+        endpoints, state = match.group(1), match.group(2)
+        if "->" in endpoints:
+            local_ep, remote_ep = endpoints.split("->", 1)
+            lport = int(local_ep.rsplit(":", 1)[1])
+            rport = int(remote_ep.rsplit(":", 1)[1])
+        else:
+            lport = int(endpoints.rsplit(":", 1)[1])
+            rport = 0
+        sockets.append((lport, rport, state))
+    return sockets, fd_count
 
 
 class _TinyServer:
@@ -587,6 +698,122 @@ class RealMitmdumpH2UpstreamRetirementTests(unittest.TestCase):
         )
         self.assertEqual((status2, body2), (200, b"upstream-ok"))
         self.assertEqual((receipts.get("first-post-key"), receipts.get("second-post-key")), (1, 1))
+
+    def test_real_mitmdump_h2_client_disconnect_closes_client_and_h2_upstream_sockets(self):
+        target = _free_port()
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(str(FIXTURE_CERT), str(FIXTURE_KEY))
+        sctx.set_alpn_protocols(["h2"])
+        disconnect_events: list[threading.Event] = []
+        lock = threading.Lock()
+
+        def handle_h2_upstream(raw):
+            eof_seen = threading.Event()
+            with lock:
+                disconnect_events.append(eof_seen)
+            tls = None
+            try:
+                raw.settimeout(10)
+                tls = sctx.wrap_socket(raw, server_side=True)
+                if tls.selected_alpn_protocol() != "h2":
+                    return
+                conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+                conn.initiate_connection()
+                tls.sendall(conn.data_to_send())
+                while True:
+                    chunk = tls.recv(65535)
+                    if not chunk:
+                        eof_seen.set()
+                        return
+                    for ev in conn.receive_data(chunk):
+                        if isinstance(ev, h2.events.DataReceived) and ev.flow_controlled_length:
+                            conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                        elif isinstance(ev, h2.events.StreamEnded):
+                            body = b"h2-upstream-ok"
+                            conn.send_headers(
+                                ev.stream_id,
+                                [(":status", "200"), ("content-length", str(len(body)))],
+                                end_stream=False,
+                            )
+                            conn.send_data(ev.stream_id, body, end_stream=True)
+                    out = conn.data_to_send()
+                    if out:
+                        tls.sendall(out)
+            except OSError:
+                eof_seen.set()
+            finally:
+                for s in (tls, raw):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+
+        srv = _TinyServer(socket.AF_INET, ("127.0.0.1", target), handle_h2_upstream)
+        self.addCleanup(srv.stop)
+
+        def wait_mitmdump_drained(max_fds: int | None = None):
+            deadline = time.monotonic() + 5.0
+            last_snapshot = None
+            while time.monotonic() < deadline:
+                snap = _inspect_process_tcp_and_fds(self._proc.pid)
+                if snap is None:
+                    return None
+                socks, fds = snap
+                downstream = [s for s in socks if s[0] == self._proxy_port and s[2] != "LISTEN"]
+                upstream = [s for s in socks if s[1] == target]
+                last_snapshot = (downstream, upstream, fds)
+                if not downstream and not upstream and (max_fds is None or fds <= max_fds):
+                    return last_snapshot
+                time.sleep(0.05)
+            return last_snapshot
+
+        # Warm up one full H2 cycle so lazy runtime imports/caches settle before FD baseline.
+        status0, body0, _, _ = _h2_request(self._proxy_port, target, path="/warmup")
+        self.assertEqual((status0, body0), (200, b"h2-upstream-ok"))
+        with lock:
+            self.assertEqual(len(disconnect_events), 1)
+            warmup_eof = disconnect_events[-1]
+        self.assertTrue(warmup_eof.wait(timeout=5.0), "warmup H2 upstream connection did not close")
+        warmup_snap = wait_mitmdump_drained()
+        baseline_fds = None
+        if warmup_snap is not None:
+            self.assertEqual(warmup_snap[0], [], f"leaked downstream client sockets after warmup: {warmup_snap[0]}")
+            self.assertEqual(warmup_snap[1], [], f"leaked upstream H2 sockets after warmup: {warmup_snap[1]}")
+            baseline_fds = warmup_snap[2]
+
+        rounds = 6
+        for i in range(rounds):
+            status, body, _, _ = _h2_request(self._proxy_port, target, path=f"/ok/{i}")
+            self.assertEqual((status, body), (200, b"h2-upstream-ok"))
+            with lock:
+                self.assertEqual(len(disconnect_events), i + 2)
+                latest_eof = disconnect_events[-1]
+            self.assertTrue(
+                latest_eof.wait(timeout=5.0),
+                f"mitmdump leaked H2 upstream connection #{i + 1} after normal client disconnect",
+            )
+
+        final_snap = wait_mitmdump_drained(max_fds=baseline_fds)
+        if sys.platform.startswith("linux"):
+            self.assertIsNotNone(final_snap, "Linux /proc socket and FD inspection must succeed")
+        if final_snap is not None:
+            downstream_leaks, upstream_leaks, final_fds = final_snap
+            self.assertEqual(
+                downstream_leaks,
+                [],
+                f"mitmdump leaked client-side CLOSE_WAIT/active sockets on proxy port: {downstream_leaks}",
+            )
+            self.assertEqual(
+                upstream_leaks,
+                [],
+                f"mitmdump leaked upstream H2 sockets to target port: {upstream_leaks}",
+            )
+            self.assertLessEqual(
+                final_fds,
+                baseline_fds,
+                f"mitmdump open FD count grew across {rounds} closed H2 sessions ({baseline_fds} -> {final_fds})",
+            )
 
 
 if __name__ == "__main__":

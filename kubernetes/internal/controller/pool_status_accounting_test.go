@@ -136,17 +136,41 @@ func TestPoolScheduleFailurePreservesLastKnownStatus(t *testing.T) {
 			pool.Status.Total = 1
 			tc.change(pool, pod)
 			sandbox := &sandboxv1alpha1.BatchSandbox{
-				ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: pool.Namespace, Annotations: map[string]string{annoAllocReleaseKey: "{"}},
+				ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: pool.Namespace},
 				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name},
 			}
 			r := newRecycleGuardTestReconciler(pool, sandbox, pod)
+			allocator := r.Allocator.(*defaultAllocator)
+			scheduleErr := errors.New("release read failed")
+			allocator.syncer = failingReleaseSyncer{allocationSyncer: allocator.syncer, err: scheduleErr}
 			_, err := r.reconcilePool(ctx, pool, []*sandboxv1alpha1.BatchSandbox{sandbox}, []*corev1.Pod{pod}, 1)
-			require.Error(t, err)
+			require.ErrorIs(t, err, scheduleErr)
 			latest := &sandboxv1alpha1.Pool{}
 			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pool), latest))
 			require.Equal(t, pool.Status, latest.Status)
 		})
 	}
+}
+
+func TestPoolScheduleFailurePreservesStatusAfterReservationLoss(t *testing.T) {
+	ctx := t.Context()
+	pool := stabilityTestPool(intstr.FromInt(1))
+	pod := recycleGuardTestPod(t, pool, "held")
+	pool.Status = sandboxv1alpha1.PoolStatus{Revision: pod.Labels[labelPoolRevision], Total: 1, Allocated: 1, Updated: 1}
+	sandbox := terminatingPoolSandbox("tenant", pool.Name, nil)
+	setSandboxAllocation(sandbox, sandboxAllocation{Pods: []string{pod.Name}, PoolRef: pool.Name})
+	sandbox.Annotations[annoAllocReleaseKey] = "{"
+	r := newRecycleGuardTestReconciler(pool, sandbox, pod)
+	recovered, err := r.Allocator.GetPoolAllocation(ctx, pool)
+	require.NoError(t, err)
+	require.Equal(t, sandbox.Name, recovered[pod.Name])
+	r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, []string{pod.Name})
+
+	_, err = r.reconcilePool(ctx, pool, []*sandboxv1alpha1.BatchSandbox{sandbox}, []*corev1.Pod{pod}, 1)
+	require.ErrorContains(t, err, "cannot verify reservation")
+	latest := &sandboxv1alpha1.Pool{}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pool), latest))
+	require.Equal(t, pool.Status, latest.Status, "a missing reservation must not turn a held Pod into available capacity")
 }
 
 func TestPoolScheduleFailureStatusConflictDoesNotReplayScheduling(t *testing.T) {

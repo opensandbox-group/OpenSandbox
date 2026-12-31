@@ -163,7 +163,13 @@ class K8sEventTimeTests(unittest.TestCase):
         row = _event_row(ev, "acme", "ns")
         self.assertEqual(row["firstTimestamp"], occurred.isoformat())
         self.assertEqual(row["lastTimestamp"], observed.isoformat())
+        self.assertEqual(row["count"], 7)
         self.assertEqual(_event_sort_key(ev), observed)
+
+    def test_event_row_preserves_explicit_zero_count_and_none_without_series(self):
+        legacy_zero = _event(count=0)
+        self.assertEqual(_event_row(legacy_zero, "acme", "ns")["count"], 0)
+        self.assertIsNone(_event_row(_event(count=None, series=None), "acme", "ns")["count"])
 
 
 if __name__ == "__main__":

@@ -281,6 +281,7 @@ func TestAcknowledgeRecordsDropForEveryPendingSpan(t *testing.T) {
 		revision:  1,
 		persisted: state.SourceStream{StreamRef: "stream", Resource: testFrozenResourceState(), Revision: 1},
 	}
+	runtime.pendingByToken = map[string][]*pendingSpan{"record": {runtime.pending[0], runtime.pending[1]}}
 	source := &containerLogSource{state: newTestCheckpointStore(t, db), streams: map[string]*streamRuntime{"stream": runtime}}
 	combined := first
 	combined.EndOffset = second.EndOffset
@@ -373,6 +374,7 @@ func TestAcknowledgeCommitsSameStreamBatchAtomically(t *testing.T) {
 		revision:  1,
 		persisted: state.SourceStream{StreamRef: "stream", Resource: testFrozenResourceState(), Revision: 1},
 	}
+	runtime.pendingByToken = map[string][]*pendingSpan{"old-record": {runtime.pending[0]}, "new-record": {runtime.pending[1]}}
 	checkpoints := &countingCheckpointStore{checkpointStore: newTestCheckpointStore(t, db), failCommitCall: 2}
 	source := &containerLogSource{state: checkpoints, streams: map[string]*streamRuntime{"stream": runtime}}
 	resultFor := func(tokenID string, span sourceSpan) api.AckResult {
@@ -417,6 +419,7 @@ func TestAcknowledgeFailsClosedOnSupersededCheckpoint(t *testing.T) {
 		revision:  1,
 		persisted: state.SourceStream{StreamRef: "stream", Resource: testFrozenResourceState(), Revision: 1},
 	}
+	runtime.pendingByToken = map[string][]*pendingSpan{"record": {runtime.pending[0]}}
 	source := &containerLogSource{state: newTestCheckpointStore(t, db), streams: map[string]*streamRuntime{"stream": runtime}}
 	value, err := json.Marshal(tokenValue{Spans: []sourceSpan{span}, Revision: runtime.revision})
 	if err != nil {
@@ -3000,7 +3003,7 @@ func TestUnobservedCreateDeleteEventPersistsCoverageGap(t *testing.T) {
 	}
 }
 
-func TestCoveredCompressedWatchRemovalUsesUncompressedCheckpoint(t *testing.T) {
+func TestCoveredCompressionWatchEventsDoNotCreateGaps(t *testing.T) {
 	db, err := state.Open(t.TempDir(), "target", 1<<20)
 	if err != nil {
 		t.Fatal(err)
@@ -3022,9 +3025,14 @@ func TestCoveredCompressedWatchRemovalUsesUncompressedCheckpoint(t *testing.T) {
 	log, _ := logger.New(logger.Config{OutputPaths: []string{"stdout"}})
 	source := newTestSource(t, sourceConfig{ReconcileInterval: time.Hour}, &fakeView{changes: make(chan struct{}, 1)}, db, log, nil)
 	source.streams[ref] = runtimeFromState(source.cfg, resource, persisted)
-	compressed := uncompressed + ".gz"
-	for _, op := range []fsnotify.Op{fsnotify.Remove, fsnotify.Rename} {
-		if err := source.recordUnobservedWatchEvent(fsnotify.Event{Name: compressed, Op: op}); err != nil {
+	// Kubelet renames the temporary file on success and removes it on failure.
+	for _, event := range []fsnotify.Event{
+		{Name: uncompressed + ".tmp", Op: fsnotify.Rename},
+		{Name: uncompressed + ".tmp", Op: fsnotify.Remove},
+		{Name: uncompressed + ".gz", Op: fsnotify.Remove},
+		{Name: uncompressed + ".gz", Op: fsnotify.Rename},
+	} {
+		if err := source.recordUnobservedWatchEvent(event); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -18,6 +18,7 @@ package com.alibaba.opensandbox.codeinterpreter.domain.services
 
 import com.alibaba.opensandbox.codeinterpreter.domain.models.execd.executions.CodeContext
 import com.alibaba.opensandbox.codeinterpreter.domain.models.execd.executions.RunCodeRequest
+import com.alibaba.opensandbox.sandbox.domain.exceptions.SandboxApiException
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.ExecutionHandlers
 
@@ -169,6 +170,7 @@ interface Codes {
      * responsive.
      *
      * @return `true` if the code execution service is responsive
+     * @throws SandboxApiException if execd rejects the credentials with HTTP 401 or 403
      */
     fun ping(): Boolean
 }

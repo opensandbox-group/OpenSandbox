@@ -108,6 +108,7 @@ jobs:
           sudo apt-get install -y nftables iproute2 util-linux
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/nftables \
             TestDynamicElementRenewal \
+            TestNftDynamicNetlinkLeases \
             TestNftDomainAnswerDoesNotShortenSharedLease \
             TestNftPolicyReplacementKeepsOnlySurvivingDomainLeases \
             TestNftSharedIPTeardownCountsOnlyDroppedLeases \
@@ -121,7 +122,8 @@ jobs:
             TestNftRemovedSingletonPortAtOptIn \
             TestNftEstablishedDropKernelRuleOrder \
             TestNftOrdinaryPortDenyPreservesLiveDNSStream \
-            TestNftPreInboundReplySurvivesColdStartDeny
+            TestNftPreInboundReplySurvivesColdStartDeny \
+            TestNftResolverAllowedOnDNSPortOnly
           bash scripts/ci-nft-go-test.sh ./pkg/firewall/fastsandboxnft \
             TestResolvedIPRenewalExtendsKernelExpiry \
             TestNetlinkFastPathMitmKernelPrivateNS \
@@ -132,6 +134,7 @@ jobs:
             TestRevisionNftEffectsRealFileAndKernel
           bash scripts/ci-nft-go-test.sh ./internal/fastsandbox \
             TestTransitionRealNftChangedIPKernelRules
+          bash scripts/ci-nft-go-test.sh ./internal/forward TestForwardGatewayDialKernelPrivateNS
 
       - name: Run privileged drop telemetry regressions
         working-directory: components/egress

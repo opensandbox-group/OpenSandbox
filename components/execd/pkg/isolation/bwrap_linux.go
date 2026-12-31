@@ -151,13 +151,22 @@ func (b *bwrapImpl) Wrap(cmd *exec.Cmd, opts WrapOptions) error {
 		return fmt.Errorf("bwrap: binary not found")
 	}
 
+	if err := validateWrapOptions(opts); err != nil {
+		return fmt.Errorf("bwrap: %w", err)
+	}
+
 	firstAddedFile := len(cmd.ExtraFiles)
 	seccompFd, err := appendSeccompFile(cmd)
 	if err != nil {
 		return err
 	}
+	accountArgv, err := prepareBwrapAccount(cmd, opts)
+	if err != nil {
+		closeExtraFilesFrom(cmd, firstAddedFile)
+		return err
+	}
 
-	argv, err := buildArgv(opts, seccompFd)
+	argv, err := buildArgvFull(opts, seccompFd, nil, accountArgv)
 	if err != nil {
 		closeExtraFilesFrom(cmd, firstAddedFile)
 		return fmt.Errorf("bwrap: %w", err)
@@ -194,6 +203,10 @@ func (b *bwrapImpl) WrapWithLifecycle(
 	}()
 
 	seccompFD, err := appendSeccompFile(cmd)
+	if err != nil {
+		return nil, err
+	}
+	accountArgv, err := prepareBwrapAccount(cmd, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -241,7 +254,7 @@ func (b *bwrapImpl) WrapWithLifecycle(
 		return nil, fmt.Errorf("bwrap: parse native workload gate descriptor: %w", err)
 	}
 
-	argv, err := buildArgvWithLifecycle(
+	argv, err := buildArgvFull(
 		opts,
 		seccompFD,
 		&bwrapLifecycleArgv{
@@ -250,6 +263,7 @@ func (b *bwrapImpl) WrapWithLifecycle(
 			blockFD:    setupFD,
 			statusFD:   statusFD,
 		},
+		accountArgv,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("bwrap: %w", err)
@@ -270,17 +284,66 @@ func (b *bwrapImpl) WrapWithLifecycle(
 }
 
 func appendSeccompFile(cmd *exec.Cmd) (string, error) {
-	if len(seccompBPF) == 0 {
+	return appendMemfdFile(cmd, "seccomp", seccompBPF)
+}
+
+func prepareBwrapAccount(cmd *exec.Cmd, opts WrapOptions) (*bwrapAccountArgv, error) {
+	if opts.Account.Resolved() {
+		return appendAccountFiles(cmd, opts.Account.spec)
+	}
+	uid, gid := currentProcessIDs()
+	spec, err := resolveAccount(accountResolveInput{
+		processUID: uid,
+		processGID: gid,
+		opts:       opts,
+		shellPath:  cmd.Path,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("bwrap: %w", err)
+	}
+	opts.Account.setSpec(spec)
+	return appendAccountFiles(cmd, spec)
+}
+
+func appendAccountFiles(cmd *exec.Cmd, spec accountSpec) (*bwrapAccountArgv, error) {
+	passwdFD, err := appendMemfdFile(cmd, "passwd", spec.passwdData)
+	if err != nil {
+		return nil, err
+	}
+	groupFD, err := appendMemfdFile(cmd, "group", spec.groupData)
+	if err != nil {
+		return nil, err
+	}
+	if passwdFD == "" && groupFD == "" && !spec.createRunHome && !spec.setIdentityEnv {
+		return nil, nil //nolint:nilnil
+	}
+	return &bwrapAccountArgv{
+		passwdFD: passwdFD,
+		groupFD:  groupFD,
+		spec:     spec,
+	}, nil
+}
+
+func appendMemfdFile(cmd *exec.Cmd, name string, data []byte) (string, error) {
+	if len(data) == 0 {
 		return "", nil
 	}
-	fd, err := createMemfdWithData(seccompBPF)
+	fd, err := unix.MemfdCreate(name, unix.MFD_CLOEXEC)
 	if err != nil {
-		return "", fmt.Errorf("bwrap: seccomp memfd: %w", err)
+		return "", fmt.Errorf("bwrap: %s memfd: memfd_create: %w", name, err)
 	}
-	file := os.NewFile(uintptr(fd), "seccomp")
+	file := os.NewFile(uintptr(fd), name)
 	if file == nil {
 		_ = unix.Close(fd)
-		return "", fmt.Errorf("bwrap: seccomp memfd: invalid descriptor")
+		return "", fmt.Errorf("bwrap: %s memfd: invalid descriptor", name)
+	}
+	if _, err := file.Write(data); err != nil {
+		_ = file.Close()
+		return "", fmt.Errorf("bwrap: %s memfd: write: %w", name, err)
+	}
+	if _, err := file.Seek(0, 0); err != nil {
+		_ = file.Close()
+		return "", fmt.Errorf("bwrap: %s memfd: seek: %w", name, err)
 	}
 	return appendExtraFile(cmd, file), nil
 }
@@ -297,26 +360,6 @@ func closeExtraFilesFrom(cmd *exec.Cmd, first int) {
 		_ = file.Close()
 	}
 	cmd.ExtraFiles = cmd.ExtraFiles[:first]
-}
-
-// createMemfdWithData creates an anonymous memfd, writes data to it, and
-// seeks back to the beginning. The returned fd is ready to be passed to bwrap
-// via ExtraFiles.
-func createMemfdWithData(data []byte) (int, error) {
-	fd, err := unix.MemfdCreate("seccomp", 0)
-	if err != nil {
-		return -1, fmt.Errorf("memfd_create: %w", err)
-	}
-	// Write data and seek back to 0 so bwrap reads from the start.
-	if _, err := unix.Write(fd, data); err != nil {
-		unix.Close(fd)
-		return -1, fmt.Errorf("write seccomp BPF: %w", err)
-	}
-	if _, err := unix.Seek(fd, 0, 0); err != nil {
-		unix.Close(fd)
-		return -1, fmt.Errorf("seek seccomp BPF: %w", err)
-	}
-	return fd, nil
 }
 
 // Ensure bwrapImpl satisfies Isolator.

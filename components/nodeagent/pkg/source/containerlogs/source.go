@@ -145,6 +145,10 @@ type streamRuntime struct {
 	stableEOF   int
 	outcome     api.SourceOutcome
 	persisted   state.SourceStream
+
+	// Only emitted spans are indexed, in their order in pending. Both
+	// structures are protected by mu and advanced after a successful commit.
+	pendingByToken map[string][]*pendingSpan
 }
 
 type streamResource struct {
@@ -282,17 +286,18 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 		}
 		runtime.mu.Lock()
 		oldGuarantee := runtime.persisted.Guarantee
-		oldComplete := make([]bool, len(runtime.pending))
-		oldReasons := make([][]string, len(runtime.pending))
-		for index, pending := range runtime.pending {
-			oldComplete[index] = pending.complete
-			oldReasons[index] = append([]string(nil), pending.dropReasons...)
+		type spanUndo struct {
+			complete    bool
+			dropReasons []string
 		}
+		// Save each touched span once. A blocked prefix can leave many already
+		// acknowledged spans unrelated to this group in pending.
+		undo := make(map[*pendingSpan]spanUndo)
 		rollback := func() {
 			runtime.persisted.Guarantee = oldGuarantee
-			for index, pending := range runtime.pending {
-				pending.complete = oldComplete[index]
-				pending.dropReasons = oldReasons[index]
+			for pending, old := range undo {
+				pending.complete = old.complete
+				pending.dropReasons = old.dropReasons
 			}
 		}
 		for _, item := range group.items {
@@ -307,7 +312,7 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 				runtime.mu.Unlock()
 				return api.Permanent(fmt.Errorf("stream guarantee changed from %q to %q", runtime.persisted.Guarantee, result.Guarantee))
 			}
-			indices, err := runtime.pendingForToken(result.Token.ID, value.Spans)
+			spans, err := runtime.pendingForToken(result.Token.ID, value.Spans)
 			if err != nil {
 				if runtime.allCommitted(value.Spans) {
 					continue
@@ -316,17 +321,20 @@ func (s *containerLogSource) Acknowledge(_ context.Context, results []api.AckRes
 				runtime.mu.Unlock()
 				return api.Permanent(err)
 			}
-			for _, index := range indices {
-				runtime.pending[index].complete = true
+			for _, pending := range spans {
+				if _, saved := undo[pending]; !saved {
+					undo[pending] = spanUndo{complete: pending.complete, dropReasons: append([]string(nil), pending.dropReasons...)}
+				}
+				pending.complete = true
 				for _, reason := range value.DropReasons {
-					runtime.pending[index].dropReasons = api.AddLossReason(runtime.pending[index].dropReasons, reason)
+					pending.dropReasons = api.AddLossReason(pending.dropReasons, reason)
 				}
 				if result.Disposition == api.AckIntentionalDrop {
 					reason := result.Reason
 					if reason == "" {
 						reason = "pipeline-policy-drop"
 					}
-					runtime.pending[index].dropReasons = api.AddLossReason(runtime.pending[index].dropReasons, reason)
+					pending.dropReasons = api.AddLossReason(pending.dropReasons, reason)
 				}
 			}
 			if runtime.persisted.Guarantee == "" {
@@ -432,16 +440,19 @@ func (s *containerLogSource) acknowledgedEndState(current state.SourceStream, re
 	return next, true, nil
 }
 
-func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]int, error) {
-	var indices []int
-	for index, pending := range r.pending {
-		if pending.tokenID == tokenID {
-			indices = append(indices, index)
-		}
+func (r *streamRuntime) assignPendingToken(pending *pendingSpan, tokenID string) {
+	pending.tokenID = tokenID
+	if r.pendingByToken == nil {
+		r.pendingByToken = make(map[string][]*pendingSpan)
 	}
+	r.pendingByToken[tokenID] = append(r.pendingByToken[tokenID], pending)
+}
+
+func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]*pendingSpan, error) {
+	indexed := r.pendingByToken[tokenID]
 	var pendingSpans []sourceSpan
-	for _, index := range indices {
-		pendingSpans = appendSourceSpan(pendingSpans, r.pending[index].span)
+	for _, pending := range indexed {
+		pendingSpans = appendSourceSpan(pendingSpans, pending.span)
 	}
 	if len(pendingSpans) != len(spans) {
 		return nil, errors.New("ack token does not match pending source spans")
@@ -451,7 +462,7 @@ func (r *streamRuntime) pendingForToken(tokenID string, spans []sourceSpan) ([]i
 			return nil, errors.New("ack token source span identity mismatch")
 		}
 	}
-	return indices, nil
+	return indexed, nil
 }
 
 func (r *streamRuntime) allCommitted(spans []sourceSpan) bool {
@@ -602,6 +613,23 @@ func (s *containerLogSource) commitCompletedLocked(runtime *streamRuntime) error
 	}
 	runtime.persisted = next
 	runtime.outcome = outcomeFromState(next)
+	// The committed prefix is also a prefix of each affected token's
+	// index. Retire each span once, including partially committed tokens.
+	for _, pending := range runtime.pending[:count] {
+		if pending.tokenID == "" {
+			continue
+		}
+		indexed := runtime.pendingByToken[pending.tokenID]
+		indexed[0] = nil
+		if len(indexed) == 1 {
+			delete(runtime.pendingByToken, pending.tokenID)
+		} else {
+			runtime.pendingByToken[pending.tokenID] = indexed[1:]
+		}
+	}
+	if len(runtime.pendingByToken) == 0 {
+		runtime.pendingByToken = nil
+	}
 	clear(runtime.pending[:count])
 	runtime.pending = runtime.pending[count:]
 	return nil
@@ -791,6 +819,10 @@ func (s *containerLogSource) recordUnobservedWatchEvent(event fsnotify.Event) er
 }
 
 func isRecognizedLogArtifact(path string) bool {
+	// Like discoverDirectory, ignore kubelet's temporary files during compression.
+	if strings.HasSuffix(path, ".tmp") {
+		return false
+	}
 	name := strings.TrimSuffix(filepath.Base(path), ".gz")
 	return logNamePattern.MatchString(name)
 }
@@ -1705,7 +1737,7 @@ func (s *containerLogSource) emit(ctx context.Context, streamRef api.StreamRef, 
 		}
 		for _, span := range record.spans {
 			if pending.span.FileID == span.FileID && pending.span.Path == span.Path && pending.span.StartOffset >= span.StartOffset && pending.span.EndOffset <= span.EndOffset {
-				pending.tokenID = recordID
+				runtime.assignPendingToken(pending, recordID)
 				assigned++
 				break
 			}

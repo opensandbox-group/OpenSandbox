@@ -52,6 +52,8 @@ from opensandbox_cli.utils import (
     validation_message,
 )
 
+_MIN_CREATE_TIMEOUT_SECONDS = 60
+
 
 @click.group("sandbox", invoke_without_command=True)
 @click.pass_context
@@ -72,12 +74,22 @@ def _supports_kwarg(func: Any, name: str) -> bool:
     )
 
 
+def _parse_create_timeout(raw: str) -> timedelta | None:
+    timeout = parse_nullable_duration(raw)
+    if timeout is not None and timeout.total_seconds() < _MIN_CREATE_TIMEOUT_SECONDS:
+        raise click.BadParameter(
+            f"Sandbox lifetime must be at least {_MIN_CREATE_TIMEOUT_SECONDS} seconds.",
+            param_hint="--timeout",
+        )
+    return timeout
+
+
 def _parse_default_timeout(raw: str) -> timedelta | None:
     try:
-        return parse_nullable_duration(raw)
+        return _parse_create_timeout(raw)
     except click.BadParameter as exc:
         raise click.ClickException(
-            f"Invalid defaults.timeout '{raw}' in CLI config: {exc.format_message()}"
+            f"Invalid defaults.timeout '{raw}' in CLI config: {exc.message}"
         ) from exc
 
 
@@ -127,7 +139,10 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     "-t",
     "timeout_raw",
     default=None,
-    help="Sandbox lifetime (e.g. 10m, 1h), 'none' for manual cleanup, or omit to use defaults.timeout / SDK default TTL.",
+    help=(
+        f"Sandbox lifetime of at least {_MIN_CREATE_TIMEOUT_SECONDS} seconds (e.g. 10m, 1h). "
+        "Use 'none' for manual cleanup or omit to use defaults.timeout / SDK default TTL."
+    ),
 )
 @click.option("--env", "-e", "envs", multiple=True, type=KEY_VALUE, help="Environment variable (KEY=VALUE). Repeatable. With --template, requires --extension bootstrap.execd.runtime-init=enable and overrides env for new standard commands/sessions without restarting the entrypoint.")
 @click.option("--metadata", "-m", "metadata_kv", multiple=True, type=KEY_VALUE, help="Metadata (KEY=VALUE). Repeatable.")
@@ -151,8 +166,8 @@ def _parse_default_timeout(raw: str) -> timedelta | None:
     is_flag=True,
     default=False,
     help=(
-        "Enable secured access for sandbox endpoints (on-demand Kubernetes "
-        "gateway mode only; not supported for Fast Sandbox, Docker, or poolRef)."
+        "Enable secured access for sandbox endpoints (gateway mode; supported for "
+        "on-demand Kubernetes and Fast Sandbox; not supported for Docker or poolRef)."
     ),
 )
 @click.option("--volumes-file", type=click.Path(exists=True, dir_okay=False), default=None, help="Volumes JSON file (list of volume objects).")
@@ -195,9 +210,9 @@ def sandbox_create(
             file_conflicts.append("--image")
         if image_auth_username or image_auth_password:
             file_conflicts.append("--image-auth-username/--image-auth-password")
-        if template:
+        if template is not None:
             file_conflicts.append("--template")
-        if snapshot_id:
+        if snapshot_id is not None:
             file_conflicts.append("--snapshot-id")
         if inherit_snapshot_resources:
             file_conflicts.append("--inherit-snapshot-resources")
@@ -260,6 +275,10 @@ def sandbox_create(
         secure_access = file_req["secure_access"]
         lifecycle = file_req["lifecycle"]
     else:
+        for option, value in (("--template", template), ("--snapshot-id", snapshot_id)):
+            if value is not None and not value.strip():
+                raise click.ClickException(f"{option} must not be blank.")
+
         if inherit_snapshot_resources and not snapshot_id:
             raise click.ClickException("--inherit-snapshot-resources requires --snapshot-id.")
         if inherit_snapshot_resources and resources_kv:
@@ -279,8 +298,6 @@ def sandbox_create(
                 conflicts.append("--entrypoint")
             if credential_proxy:
                 conflicts.append("--credential-proxy")
-            if secure_access:
-                conflicts.append("--secure-access")
             if conflicts:
                 raise click.ClickException(
                     "Template mode fixes the workload shape on the server; "
@@ -317,7 +334,7 @@ def sandbox_create(
 
         timeout_is_set = False
         if timeout_raw is not None:
-            timeout = parse_nullable_duration(timeout_raw)
+            timeout = _parse_create_timeout(timeout_raw)
             timeout_is_set = True
         else:
             timeout = None
@@ -392,6 +409,14 @@ def sandbox_create(
                     template_kwargs["network_policy"] = network_policy
                 if volumes is not None:
                     template_kwargs["volumes"] = volumes
+                if secure_access:
+                    if not _supports_kwarg(SandboxSync.create_from_template, "secure_access"):
+                        raise click.ClickException(
+                            "The installed 'opensandbox' SDK does not support template 'secure_access'. "
+                            "Upgrade 'opensandbox' to a version that accepts "
+                            "SandboxSync.create_from_template(..., secure_access=...)."
+                        )
+                    template_kwargs["secure_access"] = True
                 if lifecycle is not None and lifecycle.idle_policy is not None:
                     template_kwargs["idle_policy"] = lifecycle.idle_policy
                 sandbox = SandboxSync.create_from_template(
@@ -516,15 +541,14 @@ _SANDBOX_REQUEST_FILE_FIELDS = (
 )
 
 # Rejected alongside templateId: template mode fixes the workload shape on
-# the server (env, metadata, extensions, networkPolicy, lifecycle.idlePolicy and
-# timeout stay allowed).
+# the server (env, metadata, extensions, networkPolicy, lifecycle.idlePolicy,
+# secureAccess, volumes and timeout stay allowed).
 _TEMPLATE_MODE_FORBIDDEN_FILE_FIELDS = (
     "resourceLimits",
     "resourceRequests",
     "entrypoint",
     "platform",
     "credentialProxy",
-    "secureAccess",
 )
 
 
@@ -663,18 +687,22 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
         if raw_timeout is None:
             req["timeout"] = None
             req["timeout_is_set"] = True
-        elif isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool):
-            if raw_timeout <= 0:
+        elif (
+            isinstance(raw_timeout, int)
+            and not isinstance(raw_timeout, bool)
+            and raw_timeout >= _MIN_CREATE_TIMEOUT_SECONDS
+        ):
+            try:
+                req["timeout"] = timedelta(seconds=raw_timeout)
+            except OverflowError as exc:
                 raise click.ClickException(
-                    f"Request file field 'timeout' in '{path}' must be a positive integer "
-                    "of seconds, or null for manual cleanup."
-                )
-            req["timeout"] = timedelta(seconds=raw_timeout)
+                    f"Request file field 'timeout' in '{path}' is out of range."
+                ) from exc
             req["timeout_is_set"] = True
         else:
             raise click.ClickException(
-                f"Request file field 'timeout' in '{path}' must be a positive integer of "
-                "seconds, or null for manual cleanup."
+                f"Request file field 'timeout' in '{path}' must be an integer of "
+                f"at least {_MIN_CREATE_TIMEOUT_SECONDS} seconds, or null for manual cleanup."
             )
 
     req["env"] = _file_str_dict(data, "env", path)
@@ -731,8 +759,6 @@ def _parse_sandbox_request_file(path: str) -> dict[str, Any]:
     if req["template"] is not None:
         def _is_set(name: str) -> bool:
             # Explicit disabled defaults stay allowed alongside templateId.
-            if name == "secureAccess":
-                return req["secure_access"] is True
             if name == "credentialProxy":
                 return (
                     req["credential_proxy"] is not None

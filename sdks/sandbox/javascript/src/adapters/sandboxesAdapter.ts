@@ -257,6 +257,7 @@ export class SandboxesAdapter implements Sandboxes {
       ...(req.idlePolicy == null
         ? {}
         : { lifecycle: { idlePolicy: req.idlePolicy } }),
+      ...(req.secureAccess === undefined ? {} : { secureAccess: req.secureAccess }),
     } as unknown as ApiCreateSandboxRequest;
     const { data, error, response } = await this.client.POST("/sandboxes", {
       body,
@@ -326,13 +327,18 @@ export class SandboxesAdapter implements Sandboxes {
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Delete sandbox failed");
+    this.invalidateEndpointCache(sandboxId);
   }
 
   async pauseSandbox(sandboxId: SandboxId): Promise<void> {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/pause", {
       params: { path: { sandboxId } },
+      // Pause and resume return bodyless 202s. Without Content-Length,
+      // openapi-fetch would otherwise try to parse the empty body as JSON.
+      parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
+    this.invalidateEndpointCache(sandboxId);
   }
 
   async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void> {
@@ -342,6 +348,8 @@ export class SandboxesAdapter implements Sandboxes {
     const { error, response } = await this.client.POST("/sandboxes/{sandboxId}/resume", {
       params: { path: { sandboxId } },
       ...(timeoutSeconds === undefined ? {} : { body: { timeout: timeoutSeconds } }),
+      // Like pause, resume has no success payload to decode.
+      parseAs: "text",
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Resume sandbox failed");

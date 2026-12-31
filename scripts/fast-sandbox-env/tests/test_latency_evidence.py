@@ -102,6 +102,46 @@ class LatencyEvidenceTest(unittest.TestCase):
         self.assertEqual(shell_function("dump_latency_evidence"),
                          shell_function("dump_latency_evidence", SANDBOX_SH))
 
+    def test_pause_and_resume_timing_excludes_probes(self):
+        definitions = r'''
+TEMPLATE_ID=template
+GEN_DIR="$WORK"
+clock=0
+now_ms() { printf '%d' "$((clock * 1000000))"; }
+osb_api() {
+    case "$1 $2" in
+        "sandbox create") printf '{"id":"example"}' ;;
+        "sandbox pause") echo pause >> "$CALLS"; clock=$((clock + 20)) ;;
+        "sandbox resume") clock=$((clock + 30)) ;;
+    esac
+}
+wait_for() {
+    case "$3" in
+        sandbox_paused) clock=$((clock + 4)) ;;
+        sandbox_running) clock=$((clock + 5)) ;;
+    esac
+}
+runtime_auth_verify() { clock=$((clock + 100)); }
+execd_ping_ok() { clock=$((clock + 200)); return 1; }
+runtime_token() { echo token; }
+runtime_state_seed() { echo session; }
+runtime_state_verify() { :; }
+prune_artifact_store() { :; }
+kubectl_get() { echo uid; }
+server_api() { :; }
+pause_bundle_revision() { wc -l < "$CALLS"; }
+'''
+        for path in (ENV_SH, ENV_DIR / "verify" / "pause-resume.sh"):
+            with self.subTest(path=path):
+                stage = shell_function("pause_resume_verify", path)
+                proc = self.run_shell("pause_resume_verify", definitions + stage)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("create->Running 5ms", proc.stderr)
+                self.assertIn("pause->Paused (resumable) 24ms", proc.stderr)
+                self.assertIn("resume->Running (checkpoint restored) 35ms", proc.stderr)
+                if path == ENV_SH:
+                    self.assertIn("pause->Paused 24ms, resume->Running 35ms", proc.stdout)
+
     def test_scoped_logs_include_cli_details_and_exclude_other_sandboxes(self):
         proc = self.run_shell('dump_latency_evidence restored "rootfs-only overlaybd cold boot"')
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -331,6 +371,52 @@ trap 'on_error test' ERR
                     self.assertIn("pause on the cold-booted descendant: full checkpoint durable", proc.stdout)
                 else:
                     self.assertIn("recorded no durable checkpoint (manifestRef: oci-provisional://", proc.stderr)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is required for the P2P verifier")
+    def test_preheat_counts_wire_bytes_for_coalesced_reads(self):
+        definitions = r'''
+RUSTFS_BUCKET=images
+TEMPLATE_ID=test
+fail() { echo "$*" >&2; exit 1; }
+osb_api() { echo '{"status":{"manifest_ref":"s3://images/publish/manifest.json"}}'; }
+rc() {
+    case "$3" in
+        */rootfs.ext4) echo '{"size_bytes":4294967296}' ;;
+        */memory.snap) echo '{"size_bytes":536870912}' ;;
+        */vmstate.snap) echo '{"size_bytes":15271}' ;;
+    esac
+}
+runtime_pods() { echo "$PODS"; }
+kubectl() {
+    if [[ "$4" == a ]]; then
+        echo 'dart_block_source_total{source="origin"} 1209'
+        echo "dart_bytes_total{direction=\"origin_in\"} $FIRST"
+    else
+        echo 'dart_block_source_total{source="origin"} 815'
+        echo "dart_bytes_total{direction=\"origin_in\"} $SECOND"
+    fi
+    echo 'dart_bytes_total{direction="client"} 4831853479'
+    echo "dart_bytes_total{direction=\"peer_in\"} $PEER"
+}
+'''
+        definitions += shell_function("dart_byte_counters") + "\n" + shell_function("p2p_evidence")
+        for pods, first, second, peer, error in (
+            ("a", "4831853479", "", "0", None),
+            ("a b", "2684369831", "2147483648", "2147483648", None),
+            ("a b", "4831853479", "4831853479", "0", "origin amplified"),
+            ("a b", "2684369831", "2147483647", "2147483648", "cluster origin"),
+            ("a b", "2684369831", "2147483648", "0", "no peer traffic"),
+            ("a b", "4831853479", "", "2147483648", "missing DART transfer counters"),
+        ):
+            with self.subTest(pods=pods, second=second, peer=peer):
+                proc = self.run_shell("p2p_evidence preheat", definitions, PODS=pods,
+                                      FIRST=first, SECOND=second, PEER=peer)
+                if error:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(error, proc.stderr)
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("origin=4831853479/4831853479 bytes", proc.stdout)
 
 
 if __name__ == "__main__":

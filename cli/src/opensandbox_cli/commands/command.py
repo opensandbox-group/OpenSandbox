@@ -16,13 +16,15 @@
 
 from __future__ import annotations
 
+import json
 import shlex
 import sys
 from collections.abc import Callable
 from datetime import timedelta
+from time import monotonic, sleep
 
 import click
-from opensandbox.exceptions import SandboxInternalException
+from opensandbox.exceptions import SandboxException, SandboxInternalException
 from opensandbox.models.execd import Execution, OutputMessage, RunCommandOpts
 from opensandbox.models.execd_sync import ExecutionHandlersSync
 from opensandbox.sync.sandbox import SandboxSync
@@ -137,16 +139,24 @@ def _run_command(
         sandbox.close()
 
 
+def _local_exit_code(remote: int | None, *, failed: bool) -> int:
+    """Return the remote exit code, or 1 when it is missing, not 0-255, or 0 despite a failure."""
+    # execd reports -1 for a command killed by a signal or its timeout (specs/execd-api.yaml).
+    if remote is None or not 0 <= remote <= 255 or (failed and remote == 0):
+        return 1
+    return remote
+
+
 def _handle_execution_error(
     obj: ClientContext, execution: Execution | None, *, background: bool = False
 ) -> None:
-    """Exit non-zero on execution errors or missing completion/startup confirmation."""
+    """Exit with the remote code on execution errors, or 1 without completion/startup confirmation."""
     if execution is not None and execution.error:
         obj.output.error_panel(
             f"{execution.error.name}: {execution.error.value}",
             title="Execution Error",
         )
-        sys.exit(1)
+        sys.exit(_local_exit_code(execution.exit_code, failed=True))
     if execution is None or execution.complete is None:
         confirmation = (
             "background command startup was confirmed" if background else "the command finished"
@@ -160,7 +170,10 @@ def _handle_execution_error(
 
 @command_group.command(
     "run",
-    help="Run a command in a sandbox. Use `--` before the sandbox command payload.",
+    help=(
+        "Run a command in a sandbox. Use `--` before the sandbox command payload.\n\n"
+        "Foreground runs exit with the command's exit code, or 1 when there is none."
+    ),
     epilog=(
         "Separator rule: use `--` before the sandbox command payload.\n\n"
         "By default each payload word is quoted as a single shell token and "
@@ -262,7 +275,8 @@ def _drain_background_logs(
         logs = sandbox.commands.get_background_command_logs(
             execution_id, cursor=requested
         )
-        next_cursor = logs.cursor if logs.cursor is not None else requested
+        # A missing cursor ends pagination but does not invalidate this page.
+        next_cursor = logs.cursor
         if requested is not None and next_cursor == requested:
             # No page beyond what was already returned; stop without
             # duplicating the content of the last read.
@@ -272,16 +286,24 @@ def _drain_background_logs(
                 emit(logs.content)
             else:
                 pages.append(logs.content)
-        if not logs.content or logs.cursor is None or not drain:
+        if not logs.content or next_cursor is None or not drain:
             break
         requested = next_cursor
     return "".join(pages), next_cursor
 
 
+_cursor_option = click.option(
+    "--cursor",
+    type=click.IntRange(min=0, max=2**63 - 1),
+    default=None,
+    help="Byte offset for incremental reads.",
+)
+
+
 @command_group.command("logs")
 @click.argument("sandbox_id")
 @click.argument("execution_id")
-@click.option("--cursor", type=int, default=None, help="Cursor for incremental reads.")
+@_cursor_option
 @output_option("table", "json", "yaml", "raw")
 @click.pass_obj
 @handle_errors
@@ -330,6 +352,111 @@ def command_logs(
             obj.output.panel(content, title="Content")
     finally:
         sandbox.close()
+
+
+def _print_wait_record(obj: ClientContext, record: dict) -> None:
+    if obj.output.fmt == "json":
+        click.echo(json.dumps(record))
+    else:
+        obj.output.print_dict(record, yaml_document_start=True)
+
+
+@command_group.command("wait")
+@click.argument("sandbox_id")
+@click.argument("execution_id")
+@_cursor_option
+@click.option("-t", "--timeout", type=DURATION, help="Limit the local wait (e.g. 30s, 5m).")
+@output_option(
+    "raw", "json", "yaml", default="raw", help_text="Stream text, JSON lines or YAML documents."
+)
+@click.pass_obj
+@handle_errors
+def command_wait(
+    obj: ClientContext,
+    sandbox_id: str,
+    execution_id: str,
+    cursor: int | None,
+    timeout: timedelta | None,
+    output_format: str,
+) -> None:
+    """Follow a background command's logs and exit with its exit code.
+
+    Timeout (124) and Ctrl+C (130) stop waiting without interrupting the command.
+    """
+    if timeout is not None and timeout <= timedelta(0):
+        raise click.BadParameter("Must be positive.", param_hint="--timeout")
+    prepare_output(obj, output_format, allowed=("raw", "json", "yaml"), fallback="raw")
+    cursor = cursor or 0
+    deadline = monotonic() + timeout.total_seconds() if timeout is not None else None
+    sandbox = None
+    status = None
+    completed = None
+    try:
+        sandbox = obj.connect_sandbox(sandbox_id, deadline=deadline)
+        while deadline is None or monotonic() < deadline:
+            if status is None or status.running:
+                status = sandbox.commands.get_command_status(execution_id)
+                if deadline is not None and monotonic() >= deadline:
+                    break
+                if status.running is None:
+                    raise click.ClickException("Command running state is unknown.")
+
+            page = sandbox.commands.get_background_command_logs(execution_id, cursor=cursor)
+            if deadline is not None and monotonic() >= deadline:
+                break
+            if (
+                page.cursor is None
+                or page.cursor < cursor
+                or (page.content and page.cursor == cursor)
+            ):
+                raise click.ClickException(f"Invalid command log cursor at byte {cursor}.")
+            if page.content:
+                if obj.output.fmt == "raw":
+                    sys.stdout.write(page.content)
+                    sys.stdout.flush()
+                else:
+                    _print_wait_record(obj, page.model_dump())
+                cursor = page.cursor
+
+            # Only an empty page read after a terminal status proves we drained the tail.
+            if not status.running and not page.content:
+                completed = status
+                break
+            if status.running:
+                delay = 0.5 if deadline is None else min(0.5, deadline - monotonic())
+                if delay > 0:
+                    sleep(delay)
+    except SandboxException:
+        if deadline is None or monotonic() < deadline:
+            raise
+    except KeyboardInterrupt:
+        click.echo(f"Stopped waiting. Resume with --cursor {cursor}.", err=True)
+        sys.exit(130)
+    finally:
+        if sandbox is not None:
+            sandbox.close()
+
+    if completed is None:
+        exit_code = None
+        error = f"Timed out waiting for command. Resume with --cursor {cursor}."
+    else:
+        exit_code = completed.exit_code
+        error = completed.error
+        if exit_code is None and not error:
+            error = "Command finished without an exit code."
+    if obj.output.fmt == "raw":
+        if error:
+            obj.output.error(error)
+    else:
+        _print_wait_record(obj, {
+            "cursor": cursor,
+            "exit_code": exit_code,
+            "error": error,
+            "timed_out": completed is None,
+        })
+    if completed is None:
+        sys.exit(124)
+    sys.exit(_local_exit_code(exit_code, failed=bool(error)))
 
 
 @command_group.command("interrupt")
@@ -393,7 +520,10 @@ def session_create(
 
 @session_group.command(
     "run",
-    help="Run a command in an existing bash session. Use `--` before the sandbox command payload.",
+    help=(
+        "Run a command in an existing bash session. Use `--` before the sandbox command payload.\n\n"
+        "Exits with the command's exit code, or 1 when there is none."
+    ),
     epilog="Separator rule: use `--` before the sandbox command payload.",
 )
 @click.argument("sandbox_id")

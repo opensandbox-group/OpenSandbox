@@ -62,7 +62,7 @@ await sandbox.isolation.withSession(
   {
     profile: "strict",
     workspace: { path: "/workspace", mode: "overlay" },
-    idleTimeoutSeconds: 300,
+    idle_timeout_seconds: 300,
   },
   async (session) => {
     await session.run("export STAGE=test");

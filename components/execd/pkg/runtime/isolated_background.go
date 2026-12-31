@@ -207,16 +207,20 @@ func (r *IsolatedRunner) RunInIsolatedSessionBackground(
 	// marker cannot be lost that way. The outer >/dev/null discards residual
 	// diagnostics so nothing leaks into the session stdout that the next
 	// foreground run's end-marker scan consumes.
+	//
+	// Caller envs are exported only in the subshell that execs the code, so
+	// they cannot change the wrapper's D and code variables. set -- captures
+	// the script path before an export of D could change it.
 	shell := getShell()
-	script := "{ " + backgroundRunDirScript(paths) + "; "
-	if len(envs) > 0 {
-		for k, v := range envs {
-			script += "export " + shellescape(k) + "=" + shellescape(v) + "; "
-		}
+	var exports strings.Builder
+	for k, v := range envs {
+		exports.WriteString("export " + shellescape(k) + "=" + shellescape(v) + "; ")
 	}
+	script := "{ " + backgroundRunDirScript(paths) + "; "
 	scriptFile := "\"$D/" + runID + ".sh\""
 	script += "if printf '%s' " + shellescape(code) + " >" + scriptFile + "; then " +
-		shell + " " + scriptFile + " </dev/null >\"$D/" + runID + ".log\" 2>&1; code=$?" +
+		"( set -- " + scriptFile + "; " + exports.String() + "exec " + shell + " \"$1\" )" +
+		" </dev/null >\"$D/" + runID + ".log\" 2>&1; code=$?" +
 		"\nelse code=126; fi; rm -f " + scriptFile + "; mkdir -p \"$D\" 2>/dev/null && [ -w \"$D\" ] || D=" +
 		shellescape(paths.nsWorkspace)
 	script += "\necho \"$code\" >\"$D/" + runID + ".code\"; } >/dev/null 2>&1 &\n"
@@ -612,6 +616,7 @@ func (s *isolatedSession) backgroundRunPaths() (backgroundRunPaths, error) {
 // a regular file. The workspace is writable by sandbox code, which could
 // otherwise replace a control file with a symlink and have host-side execd
 // read, truncate, or remove an arbitrary host file through it.
+// O_NONBLOCK keeps a FIFO in its place from blocking the open.
 func openIsolatedControlFile(root *os.Root, rel string, flag int) (*os.File, error) {
 	fi, err := root.Lstat(rel)
 	if err != nil {
@@ -620,7 +625,7 @@ func openIsolatedControlFile(root *os.Root, rel string, flag int) (*os.File, err
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("control file %s is a symlink", rel)
 	}
-	f, err := root.OpenFile(rel, flag, 0)
+	f, err := root.OpenFile(rel, flag|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

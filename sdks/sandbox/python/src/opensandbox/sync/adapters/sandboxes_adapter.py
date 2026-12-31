@@ -198,6 +198,7 @@ class SandboxesAdapterSync(SandboxesSync):
         idle_policy: IdlePolicy | None = None,
         env: dict[str, str] | None = None,
         volumes: list[Volume] | None = None,
+        secure_access: bool = False,
     ) -> SandboxCreateResponse:
         try:
             from opensandbox.api.lifecycle.api.sandboxes import post_sandboxes
@@ -214,6 +215,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 idle_policy=idle_policy,
                 env=env,
                 volumes=volumes,
+                secure_access=secure_access,
             )
             response_obj = post_sandboxes.sync_detailed(
                 client=self._get_client(), body=create_request
@@ -404,6 +406,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 client=self._get_client(), sandbox_id=sandbox_id
             )
             handle_api_error(response_obj, f"Pause sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
         except Exception as e:
             logger.warning(f"Failed to pause sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -465,6 +468,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 client=self._get_client(), sandbox_id=sandbox_id
             )
             handle_api_error(response_obj, f"Kill sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
         except Exception as e:
             logger.warning(f"Failed to kill sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e

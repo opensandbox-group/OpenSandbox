@@ -223,13 +223,16 @@ def _event_row(ev: Any, tenant: str, namespace: str) -> dict[str, Any]:
     obj = ev.involved_object
     first = ev.first_timestamp or ev.event_time
     last = _event_last_time(ev)
+    count = ev.count
+    if count is None and ev.series is not None:
+        count = ev.series.count
     return {
         "tenant": tenant,
         "namespace": namespace,
         "type": ev.type,
         "reason": ev.reason,
         "message": ev.message,
-        "count": ev.count,
+        "count": count,
         "firstTimestamp": first.isoformat() if first else None,
         "lastTimestamp": last.isoformat() if last else None,
         "involvedObject": {

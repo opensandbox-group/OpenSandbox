@@ -154,7 +154,15 @@ func PTYSessionWebSocket(ctx *gin.Context) {
 	}()
 
 	cancelCh := make(chan struct{})
-	cancelOnce := sync.OnceFunc(func() { close(cancelCh) })
+	// The hijacked conn is ours to close. Closing it on every exit path also unblocks
+	// the read loop when a pump or ping write fails, so the WS lock is released at once.
+	// This defer must stay registered after the cleanup defer above so it runs first
+	// (LIFO): the close unblocks a pump stuck in WriteMessage before pumpWg.Wait().
+	cancelOnce := sync.OnceFunc(func() {
+		close(cancelCh)
+		_ = conn.Close()
+	})
+	defer cancelOnce()
 
 	// connMu serialises all writes to conn (gorilla/websocket requires single-writer).
 	var connMu sync.Mutex
@@ -281,7 +289,12 @@ func ptyViewerWebSocket(ctx *gin.Context, session runtime.PTYSession, id string)
 	// A viewer cannot start a shell because doing so would race the exclusive
 	// holder and leave nobody able to drive the new process. Connect a normal
 	// read/write client first, then attach viewers.
-	if !session.IsRunning() {
+	if source, ok := session.(interface{ ViewerSession() runtime.PTYSession }); ok {
+		session = source.ViewerSession()
+	} else if !session.IsRunning() {
+		session = nil
+	}
+	if session == nil {
 		ctx.JSON(http.StatusConflict, model.ErrorResponse{
 			Code:    model.WSErrCodeViewerNotRunning,
 			Message: "pty session " + id + " must be running before a viewer can attach",

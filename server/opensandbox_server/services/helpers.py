@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 from contextvars import copy_context
 from datetime import datetime, timezone
-from decimal import ROUND_CEILING, Decimal, localcontext
+from decimal import ROUND_CEILING, Decimal, DecimalException, localcontext
 from functools import partial
 import inspect
 import logging
@@ -127,11 +127,13 @@ def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
     if not value:
         return None
     cpu_str = value.strip().lower()
+    is_millicpu = cpu_str.endswith("m")
+    amount = cpu_str[:-1] if is_millicpu else cpu_str
     try:
-        if cpu_str.endswith("m"):
-            cpus = float(cpu_str[:-1]) / 1000
-        else:
-            cpus = float(cpu_str)
+        # Retain the accepted input grammar and positivity checks of float.
+        cpus = float(amount)
+        if is_millicpu:
+            cpus /= 1000
     except ValueError:
         logger.warning(f"Invalid CPU limit format '{value}'; ignoring.")
         return None
@@ -141,15 +143,21 @@ def parse_nano_cpus(value: Optional[str]) -> Optional[int]:
     if cpus <= 0:
         logger.warning(f"CPU limit must be positive. Got '{value}'. Ignoring.")
         return None
-    nano_cpus = cpus * 1_000_000_000
-    if not math.isfinite(nano_cpus):
-        logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
+    try:
+        quantity = Decimal(amount)
+        sign, digits, exponent = quantity.as_tuple()
+        if not isinstance(exponent, int):
+            return None
+        # Scaling the exponent directly is exact, even with a small Decimal
+        # context precision. Check the bound before converting to an int.
+        nano_cpus = Decimal((sign, digits, exponent + (6 if is_millicpu else 9)))
+        if nano_cpus >= (1 << 63):
+            logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
+            return None
+        return int(nano_cpus)
+    except (DecimalException, ValueError):
+        logger.warning(f"Invalid CPU limit format '{value}'; ignoring.")
         return None
-    nano_cpus = int(nano_cpus)
-    if nano_cpus > (1 << 63) - 1:
-        logger.warning(f"CPU limit is too large. Got '{value}'. Ignoring.")
-        return None
-    return nano_cpus
 
 
 def parse_gpu_request(value: Optional[str]) -> Optional[int]:
@@ -561,7 +569,7 @@ async def run_create_with_disconnect_rollback(
     service: Any,
     create_fn: Callable[[], Coroutine[Any, Any, CreateSandboxResponse]],
 ) -> CreateSandboxResponse | Response:
-    """Cancel in-flight sandbox creation on client disconnect and roll back any undelivered sandboxId."""
+    """Roll back undelivered sandboxes on client disconnect or request cancellation."""
     if http_request is None:
         return await create_fn()
     from opensandbox_server.middleware.date_header import RAW_RECEIVE_SCOPE_KEY
@@ -582,44 +590,49 @@ async def run_create_with_disconnect_rollback(
 
     disconnect_task = asyncio.create_task(_wait_disconnect())
     work_task: asyncio.Task[tuple[CreateSandboxResponse, Any]] | None = None
-    try:
-        await asyncio.sleep(0)
-        if disconnect_task.done():
-            return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
-        work_task = asyncio.create_task(_create_with_audit_shape())
-        done, _ = await asyncio.wait({work_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
-        if work_task in done and not disconnect_task.done():
-            response, audit_shape = work_task.result()
-            await asyncio.sleep(0)
-            if not disconnect_task.done():
-                if audit_shape is not None:
-                    publish_lifecycle_history_shape(
-                        image_uri=audit_shape.image_uri,
-                        resource_limits=audit_shape.resource_limits,
-                        artifact_refs=audit_shape.artifact_refs,
-                    )
-                return response
-            await _rollback_undelivered_sandbox(service, response.id)
-            return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
-        if not work_task.done():
-            work_task.cancel()
+
+    async def _cancel_and_rollback() -> None:
+        if work_task is None:
+            return
+        # Creation may have succeeded just before cancellation reached the request.
+        work_task.cancel()
         try:
-            response, _ = await work_task
-        except (asyncio.CancelledError, Exception):
-            pass
-        else:
+            result = await await_shielded(work_task)
+        except Exception:
+            return
+        if result is not None:
+            response, _ = result
             await _rollback_undelivered_sandbox(service, response.id)
-        return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
-    finally:
-        if not disconnect_task.done():
+
+    try:
+        try:
+            await asyncio.sleep(0)
+            if disconnect_task.done():
+                return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+            work_task = asyncio.create_task(_create_with_audit_shape())
+            await asyncio.wait({work_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+            if not disconnect_task.done():
+                await asyncio.sleep(0)
+            disconnected = disconnect_task.done()
+        finally:
             disconnect_task.cancel()
-        await asyncio.gather(disconnect_task, return_exceptions=True)
-        if work_task is not None and not work_task.done():
-            work_task.cancel()
-            try:
-                await await_shielded(work_task)
-            except (asyncio.CancelledError, Exception):
-                pass
+            await asyncio.gather(disconnect_task, return_exceptions=True)
+    except asyncio.CancelledError:
+        await _cancel_and_rollback()
+        raise
+
+    if disconnected:
+        await _cancel_and_rollback()
+        return Response(status_code=status.HTTP_408_REQUEST_TIMEOUT)
+
+    response, audit_shape = work_task.result()
+    if audit_shape is not None:
+        publish_lifecycle_history_shape(
+            image_uri=audit_shape.image_uri,
+            resource_limits=audit_shape.resource_limits,
+            artifact_refs=audit_shape.artifact_refs,
+        )
+    return response
 
 
 __all__ = [

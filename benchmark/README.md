@@ -10,6 +10,7 @@ Standalone benchmark harness (`opensandbox-bench`), reference profiles, and arch
 | [`release-1.3.0` — Firecracker + OverlayBD on Bare-Metal Kubernetes](./reports/release-1.3.0-d3791ea/summary.md) | 6-suite Firecracker + OverlayBD baseline on 2× bare-metal Kubernetes nodes · [Interactive charts](https://open-sandbox.ai/benchmarks/release-1.3.0-d3791ea/) | `100%` burst create across `c=4..512` (`1,536/1,536`, `65.8 ms` P50 at `c=4`, `131.2 RPS` peak at `c=128`), `100%` sustained churn (`9.98 RPS`, `63.4 ms` P50), **1,994** live soak sandboxes (`2.69x`, `0` OOM, `10.57 MiB` FC PSS), `778` live MicroVMs per Fastlet |
 | [Firecracker Free-Page Reporting (FPR)](./FPR-report.md) | Native vs. OCI/OverlayBD memory reclamation (`virtio-balloon`), admission recovery, snapshots, and OOM boundaries | `93.7%–93.9%` idle PSS reduction after 3 GiB anonymous bursts; `43.5%–45.0%` after Maven heap bursts |
 | [Egress Credential-Bound Interception](./egress-credential-bound-interception-report.md) | Fast Sandbox `credential-bound` vs. `all` TLS interception mode | `54%–57%` lower egress CPU and `~75%` lower per-connection memory at 5% bound traffic |
+| [Fast Sandbox VirtIO-BLK Shared Volumes (JuiceFS)](./virtio-blk-juicefs-report.md) | Shared-filesystem `virtio-blk` volumes (`fsb-blk` / `fsb-blk-sync`) on JuiceFS CE (OSS + Redis): lifecycle, data-plane I/O, 256-way ROX fanout, 1,000-VM density, 2h mixed soak, and fault recovery | `+188.2 ms` cold / `+95.1 ms` warm `1 GiB` Ready P50, `78.1k` 4K read IOPS, `6,202 TPS` SQLite WAL, `256/256` ROX fanout (`99.998%` byte cache hit), `1,000/1,000` live MicroVMs (`3.15 ms` ping P50), `43,026` soak ops (`0` errors) |
 
 See [`reports/README.md`](./reports/README.md) for the `<tag-or-date>-<short-commit>/` archive layout (`report.json`, `summary.md`, and sampled OTel `traces/`).
 
@@ -232,7 +233,7 @@ opensandbox-bench trace ./traces-dump --trace-id <trace_id> --json
 
 ## Reference ACK Environment
 
-Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`):
+Archived `fast-sandbox` OverlayBD baselines run on a standardized two-node ACK bare-metal environment (`2× ecs.ebmg9ae.48xlarge`, 192 vCPU / ~755 GiB RAM, Lifsea 3, KVM + `ublk_drv.ublks_max=65535`, kubelet `podPidsLimit >= 65536` or `-1`):
 
 ```mermaid
 flowchart TB
@@ -270,5 +271,6 @@ flowchart TB
     Fastlet --> FCAgent -->|"Plain HTTP OCI"| Reg
 ```
 
+- **Kubelet `podPidsLimit` (`>= 65536` or `-1`)**: All Firecracker MicroVM sub-cgroups (`<pod-slice>/fast-sandbox/fsb-*`) and Fastlet sidecars (`fastlet`, `fastlet-proxy`, `egress`) share the parent Fastlet Pod slice's cgroup v2 `pids.max`. ACK bare-metal nodes default to `podPidsLimit: 16384` (`/var/lib/kubelet/ack-managed-config.yaml`), which exhausts the Pod PID ceiling at `500–1,000` MicroVMs per Fastlet (`cgroup: fork rejected by pids controller`, `EAGAIN` / `fatal error: newosproc`, and stalled burst teardown). Raise `podPidsLimit` to `>= 65536` (or `-1` / unlimited) and verify `<pod-slice>/pids.max` on each runtime node — see [ACK Deployment](../docs/deployment/ack.md#2-sandbox-workload-node-pools). `opensandbox-bench preflight` records each candidate node's `pod_pids_max` and emits a warning when `pids.max <= 16384` while `maxSandboxesPerPod >= 500`.
 - **Guest network CIDR**: `FAST_SANDBOX_NETWORK_CIDR` uses a `/20` block (4,094 IPs) propagated by `fast-sandbox-controller` to remove the default `/24` ceiling; each Fastlet `fsb0` bridge remains bounded by Linux `BR_MAX_PORTS=1024` (max 1,023 sandboxes/pod).
 - **Local registry & warm caches**: In-cluster `registry:2` (`plainHTTP: true`) keeps template/snapshot pulls on the cluster network, paired with pre-warmed `overlaybd-ublkd` device pools, OCI blob caches, and `WarmupRuns=2` before timed measurements. See each report's methodology card and [`tools/Makefile`](./tools/Makefile) for exact parameters and build targets.

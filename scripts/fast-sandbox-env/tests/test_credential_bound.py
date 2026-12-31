@@ -570,23 +570,29 @@ class StageGateTest(ShellCase):
         self.assertFalse(any("rootfs_only_verify" in l for l in off))
         self.assertFalse(any("rootfs-only snapshot verify (native template" in l for l in off))
 
-    def test_credential_bound_registers_both_lanes_and_runs_exchange(self):
+    def test_credential_bound_registers_once_and_runs_exchange(self):
         off = self.lanes("all")
         cb = self.lanes("credential-bound")
         cb_runs = [l for l in cb if "credential_bound_verify" in l]
+        # storage-independent: proven once on the overlaybd lane
         self.assertEqual(cb_runs, [
-            "RUN|credential-bound interception verify (native template, OSEP-0023)|credential_bound_verify|tpl-native",
             "RUN|credential-bound interception verify (overlaybd template, OSEP-0023)|credential_bound_verify|tpl-oci",
         ])
-        # the one real implementation is sourced for each lane; no placeholder
+        # the one real implementation is sourced once; no placeholder
         self.assertEqual([l for l in cb if l.startswith("SOURCE|")],
-                         ["SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh"] * 2)
+                         ["SOURCE|<SCRIPT_DIR>/verify/credential-bound.sh"])
         self.assertEqual([l for l in cb if l.startswith(("BEGIN|", "UNVERIFIED|"))], ["UNVERIFIED|"])
         self.assertTrue(any("exchange_resolver_verify" in l for l in cb))
         self.assertFalse(any("NOT_RUN" in l for l in cb))
         # every other off-mode stage is still registered, in order
         kept = [l for l in cb if l.startswith("RUN|") and "credential_bound_verify" not in l]
         self.assertEqual(kept, [l for l in off if l.startswith("RUN|")])
+
+    def test_credential_bound_falls_back_to_native_without_the_oci_stack(self):
+        cb = self.lanes("credential-bound", oci_stack="0")
+        self.assertEqual([l for l in cb if "credential_bound_verify" in l], [
+            "RUN|credential-bound interception verify (native template, OSEP-0023)|credential_bound_verify|tpl-native",
+        ])
 
     def test_verify_credential_bound_delta_requires_mode_and_covers_egress_stages(self):
         delta_body = r'''
@@ -866,71 +872,27 @@ cat "$LOGS_DIR"/failure-mode-*.txt
 
 
 class WorkflowBaselineTest(ShellCase):
-    def test_egress_modes_collapse_and_delta_gating(self):
+    def test_single_default_egress_mode(self):
         import yaml
         with open(os.path.join(REPO, ".github/workflows/fast-sandbox-test.yml")) as handle:
             wf = yaml.safe_load(handle)
-        resolve = wf["jobs"]["egress-modes"]["steps"][0]["run"]
-        for event_name, requested, want_matrix, want_delta in (
-            ("pull_request", "", '[""]', "true"),
-            ("workflow_dispatch", "default,all", '[""]', "true"),
-            ("workflow_dispatch", "default,credential-bound", '[""]', "false"),
-            ("workflow_dispatch", "all", '["all"]', "false"),
-            ("workflow_dispatch", "credential-bound,all", '["credential-bound"]', "true"),
-            ("workflow_dispatch", "all,default,credential-bound,all", '[""]', "true"),
-            ("workflow_dispatch", "default", '[""]', "false"),
-            ("workflow_dispatch", "credential-bound", '["credential-bound"]', "false"),
-        ):
-            with self.subTest(event_name=event_name, requested=requested):
-                gh_out = os.path.join(self.tmp, "gh_output")
-                open(gh_out, "w").close()
-                env = dict(os.environ, EVENT_NAME=event_name, REQUESTED=requested, GITHUB_OUTPUT=gh_out)
-                proc = subprocess.run([BASH, "-c", resolve], cwd=REPO, env=env, capture_output=True, text=True)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                with open(gh_out) as fh:
-                    kv = dict(line.strip().split("=", 1) for line in fh if "=" in line)
-                self.assertEqual(kv["matrix"], want_matrix)
-                self.assertEqual(kv["run_all_delta"], want_delta)
-
+        self.assertNotIn("egress-modes", wf["jobs"])
+        self.assertNotIn("egress_modes", wf[True]["workflow_dispatch"]["inputs"])
         caller_job = wf["jobs"]["integration"]
         self.assertEqual(caller_job.get("uses"), "./.github/workflows/fast-sandbox-e2e.yml")
-        self.assertEqual(
-            caller_job["with"]["run_all_delta"],
-            "${{ needs.egress-modes.outputs.run_all_delta == 'true' }}",
-        )
-        self.assertEqual(
-            caller_job["with"]["egress_interception_mode"],
-            "${{ matrix.egress_interception_mode }}",
-        )
+        self.assertNotIn("strategy", caller_job)
+        self.assertNotIn("egress_interception_mode", caller_job["with"])
+        self.assertNotIn("run_all_delta", caller_job["with"])
         with open(os.path.join(REPO, ".github/workflows/fast-sandbox-e2e.yml")) as handle:
             reusable = yaml.safe_load(handle)
-        steps = reusable["jobs"]["e2e"]["steps"]
-        delta_steps = [s for s in steps if s.get("name") in (
-            "Run all fallback egress verify (OSEP-0023)",
-            "Run all fallback SDK egress e2e (OSEP-0023)",
-        )]
-        self.assertEqual(len(delta_steps), 2)
-        for step in delta_steps:
-            self.assertEqual(
-                step.get("if"),
-                "inputs.run_all_delta && inputs.egress_interception_mode != 'all'",
-            )
-        for step in delta_steps:
-            self.assertIn("EGRESS_INTERCEPTION_MODE=all", step["run"])
-        self.assertIn("verify-egress-mode", delta_steps[0]["run"])
-        unknown = subprocess.run([BASH, "-c", resolve], cwd=REPO,
-                                 env=dict(os.environ, EVENT_NAME="workflow_dispatch", REQUESTED="unknown",
-                                          GITHUB_OUTPUT=os.path.join(self.tmp, "unknown")),
-                                 capture_output=True, text=True)
-        self.assertNotEqual(unknown.returncode, 0)
-        self.assertIn("unknown egress mode", unknown.stdout)
-        sdk_step = next(s for s in delta_steps if "SDK egress" in s["name"])
-        for test_name in (
-            "test_02_sandbox_surface_and_egress_methods",
-            "test_02b_network_policy_port_scoped_contract",
-            "test_02c_network_policy_port_scoped_enforcement",
-        ):
-            self.assertIn(test_name, sdk_step["run"])
+        inputs = reusable[True]["workflow_call"]["inputs"]
+        self.assertNotIn("egress_interception_mode", inputs)
+        self.assertNotIn("run_all_delta", inputs)
+        job = reusable["jobs"]["e2e"]
+        self.assertNotIn("EGRESS_INTERCEPTION_MODE", job["env"])
+        for step in job["steps"]:
+            self.assertNotIn("EGRESS_INTERCEPTION_MODE=all", step.get("run", ""))
+            self.assertNotIn("verify-egress-mode", step.get("run", ""))
 
 
 class SourcingTest(ShellCase):

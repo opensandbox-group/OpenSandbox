@@ -21,14 +21,20 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/alibaba/opensandbox/egress/pkg/constants"
+	"github.com/alibaba/opensandbox/egress/pkg/log"
 	"github.com/alibaba/opensandbox/egress/pkg/mitm/passthrough"
 	"github.com/alibaba/opensandbox/egress/pkg/policy"
-	"github.com/stretchr/testify/require"
+	slogger "github.com/alibaba/opensandbox/internal/logger"
 )
 
 type countingCredentialSource struct {
@@ -378,6 +384,117 @@ func TestCredentialVaultKeepsCompatibilityDefaultsWhenScopedMatchEnforcementIsOf
 	require.Equal(t, []string{"/*"}, state.Bindings[0].Match.Paths)
 }
 
+type scopeWarningLogger struct {
+	slogger.Logger
+	warnings []string
+}
+
+func (l *scopeWarningLogger) Warnf(format string, args ...any) {
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func setupScopeWarningTest(t *testing.T) (*Store, *policy.NetworkPolicy, *scopeWarningLogger) {
+	t.Helper()
+	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "false")
+	logger := &scopeWarningLogger{Logger: log.Logger}
+	log.Logger = logger
+	t.Cleanup(func() { log.Logger = logger.Logger })
+	pol := testCredentialPolicy(t, `{"defaultAction":"deny","egress":[{"action":"allow","target":"code.example.com"}]}`)
+	return NewSubjectStore(), pol, logger
+}
+
+func TestCredentialVaultScopeWarnings(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := testCredentialVaultRequest()
+	req.Bindings[0].Match.Methods = nil
+	_, err := store.Create(req, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], "implicit methods=1, implicit paths=0, explicit /*=0")
+
+	// A patch checks only submitted bindings, including both add and replace.
+	replacement := testCredentialVaultRequest().Bindings[0]
+	replacement.Match.Paths = []string{}
+	added := testCredentialVaultRequest().Bindings[0]
+	added.Name = "other-binding"
+	added.Match.Methods = []string{"POST"}
+	added.Match.Paths = []string{"/private/*", " /* "}
+	patch := MutationRequest{Bindings: &BindingMutationSet{Add: []Binding{added}, Replace: []Binding{replacement}}}
+	_, err = store.Patch(patch, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 2)
+	require.Contains(t, logger.warnings[1], "implicit methods=0, implicit paths=1, explicit /*=1")
+	for _, warning := range logger.warnings {
+		require.Contains(t, warning, constants.EnvCredentialVaultRequireScopedMatch)
+		for _, private := range []string{"gitlab", "other-binding", "code.example.com", "/private/", "/api/v8/", "secret-token"} {
+			require.NotContains(t, warning, private)
+		}
+	}
+
+	_, err = store.Patch(patch, pol)
+	require.Error(t, err, "duplicate add")
+	_, err = store.Patch(MutationRequest{Credentials: &CredentialMutationSet{Replace: req.Credentials}}, pol)
+	require.NoError(t, err)
+	_, _, err = store.Replace(ReplaceRequest{CreateRequest: testCredentialVaultRequest()}, pol)
+	require.NoError(t, err)
+	require.NoError(t, store.Reload(4, req, pol))
+	t.Setenv(constants.EnvCredentialVaultRequireScopedMatch, "true")
+	_, err = NewSubjectStore().Create(req, pol)
+	require.ErrorContains(t, err, "match.methods must be explicit")
+	require.Len(t, logger.warnings, 2)
+}
+
+func TestCredentialVaultScopeWarningsOnReplace(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := ReplaceRequest{CreateRequest: testCredentialVaultRequest()}
+	req.Bindings[0].Match.Paths = []string{"/*"}
+	_, _, err := store.Replace(req, pol)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], "explicit /*=1")
+
+	candidate, err := store.PrepareReplace(req, pol)
+	require.NoError(t, err)
+	// Counts must reflect the prepared input even if the caller reuses its request.
+	req.Bindings[0].Match.Paths[0] = "/v1/*"
+	_, err = candidate.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	_, err = store.CommitCandidate(candidate)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 2)
+	require.Equal(t, logger.warnings[0], logger.warnings[1])
+}
+
+func TestCredentialVaultScopeWarningsOnlyOnCommit(t *testing.T) {
+	store, pol, logger := setupScopeWarningTest(t)
+	req := testCredentialVaultRequest()
+	req.Bindings[0].Match.Paths = nil
+	create, err := store.PrepareCreate(req, pol)
+	require.NoError(t, err)
+	_, err = create.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, logger.warnings)
+	_, err = store.CommitCandidate(create)
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+
+	patch, err := store.PreparePatch(MutationRequest{Bindings: &BindingMutationSet{Replace: req.Bindings}}, pol)
+	require.NoError(t, err)
+	_, err = patch.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	replace, err := store.PrepareReplace(ReplaceRequest{CreateRequest: req}, pol)
+	require.NoError(t, err)
+	_, err = replace.ActiveSnapshot(t.Context())
+	require.NoError(t, err)
+	require.Len(t, logger.warnings, 1)
+	_, err = store.CommitCandidate(patch)
+	require.NoError(t, err)
+	_, err = store.CommitCandidate(replace)
+	require.ErrorIs(t, err, ErrStaleCandidate)
+	require.Len(t, logger.warnings, 2)
+}
+
 func TestCredentialVaultDefaultAllowRespectsExplicitDenyRule(t *testing.T) {
 	store := NewStore(nil, func() bool { return true })
 	pol := testCredentialPolicy(t, `{"defaultAction":"allow","egress":[{"action":"deny","target":"code.example.com"}]}`)
@@ -592,21 +709,298 @@ func TestCredentialVaultRejectsUnknownSubstitutionCredential(t *testing.T) {
 	require.ErrorContains(t, err, "references unknown credential")
 }
 
+func parsedIgnoreHosts(t *testing.T, config string) []string {
+	t.Helper()
+	hosts, err := parseMitmproxyIgnoreHosts(config)
+	require.NoError(t, err)
+	return hosts
+}
+
 func TestParseMitmproxyIgnoreHosts(t *testing.T) {
-	require.Equal(t, []string{`^example\.com$`, `.*\.internal$`}, parseMitmproxyIgnoreHosts(`
+	require.Equal(t, []string{`^example\.com$`, `.*\.internal$`}, parsedIgnoreHosts(t, `
 mode:
   - transparent
 ignore_hosts:
   - '^example\.com$'
-  - ".*\.internal$"
+  - ".*\\.internal$"
 listen_host: 127.0.0.1
 `))
 
-	require.Equal(t, []string{`^example\.com$`, `.*\.internal$`}, parseMitmproxyIgnoreHosts(`
-ignore_hosts: ['^example\.com$', ".*\.internal$"]
+	require.Equal(t, []string{`^example\.com$`, `.*\.internal$`}, parsedIgnoreHosts(t, `
+ignore_hosts: ['^example\.com$', ".*\\.internal$"]
 `))
 
-	require.Nil(t, parseMitmproxyIgnoreHosts("ignore_hosts: []"))
+	require.Nil(t, parsedIgnoreHosts(t, "ignore_hosts: []"))
+}
+
+func TestParseMitmproxyIgnoreHostsTrailingComments(t *testing.T) {
+	require.Equal(t, []string{`^bank\.example\.com:443$`, `.*\.internal$`}, parsedIgnoreHosts(t, `
+ignore_hosts:
+  - '^bank\.example\.com:443$'  # pinned certificate
+  - .*\.internal$ # internal services
+`))
+
+	require.Equal(t, []string{`^bank\.example\.com$`}, parsedIgnoreHosts(t, `
+ignore_hosts: ['^bank\.example\.com$'] # TLS pass-through
+`))
+}
+
+func TestParseMitmproxyIgnoreHostsFallbackDecodesValues(t *testing.T) {
+	hosts, err := parseMitmproxyIgnoreHosts(`listen_host: 127.0.0.1
+ignore_hosts:
+  - ^api[0-9]{1,3}\.example\.com$ # comma in a plain scalar
+  - ".*\\.internal$" # double-quoted escape
+listen_host: 127.0.0.1
+`)
+	require.Error(t, err)
+	require.Equal(t, []string{`^api[0-9]{1,3}\.example\.com$`, `.*\.internal$`}, hosts)
+}
+
+func TestParseMitmproxyIgnoreHostsFallbackYAMLForms(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		want   []string
+	}{
+		{
+			name: "block scalar sequence item",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  - |-
+    ^bank\.example\.com$
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "bare dash with scalar on next line",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  -
+    '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "anchor before block sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: &hosts
+  - '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "tag before block sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: !!seq
+  - '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+		{
+			name: "multi-line flow sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  [
+    '^bank\.example\.com$'
+  ]
+listen_host: 127.0.0.1
+`,
+			want: []string{`^bank\.example\.com$`},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hosts, err := parseMitmproxyIgnoreHosts(tc.config)
+			require.Error(t, err)
+			require.Equal(t, tc.want, hosts)
+		})
+	}
+}
+
+func TestParseMitmproxyIgnoreHostsFallbackFailsClosed(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+	}{
+		{
+			name: "malformed flow sequence",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: ['^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+		},
+		{
+			name: "non-string sequence item",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  - '^bank\.example\.com$'
+  - 42
+listen_host: 127.0.0.1
+`,
+		},
+		{
+			name: "non-list mapping value",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  bank: '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+		},
+		{
+			name: "non-string scalar value",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: 42
+listen_host: 127.0.0.1
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hosts, err := parseMitmproxyIgnoreHosts(tc.config)
+			require.Error(t, err)
+			require.Equal(t, []string{".*"}, hosts)
+		})
+	}
+}
+
+func TestCompiledIgnoreHostsMatchesCommentedEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("ignore_hosts:\n  - '^api\\.example\\.com$'  # pinned\n"), 0o600))
+
+	compiled := compiledIgnoreHosts(path)
+	require.Len(t, compiled, 1)
+	require.True(t, compiled[0].MatchString("api.example.com"))
+}
+
+func captureIgnoreHostsWarnings(t *testing.T) *scopeWarningLogger {
+	t.Helper()
+	logger := &scopeWarningLogger{Logger: log.Logger}
+	log.Logger = logger
+	t.Cleanup(func() { log.Logger = logger.Logger })
+	return logger
+}
+
+func writeIgnoreHostsConfig(t *testing.T, config string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	return path
+}
+
+func requireIgnoreHostsMatch(t *testing.T, compiled []*regexp.Regexp, host string) {
+	t.Helper()
+	for _, re := range compiled {
+		if re.MatchString(host) {
+			return
+		}
+	}
+	t.Fatalf("no ignore_hosts pattern matches %q (patterns: %v)", host, compiled)
+}
+
+func TestCompiledIgnoreHostsKeepsEntriesWhenYAMLDecodeFails(t *testing.T) {
+	cases := []struct {
+		name   string
+		config string
+		hosts  []string
+	}{
+		{
+			name: "unrelated invalid escape",
+			config: `ignore_hosts:
+  - '^bank\.example\.com$'
+ssl_verify_upstream_trusted_confdir: "C:\certs"
+`,
+			hosts: []string{"bank.example.com"},
+		},
+		{
+			name: "duplicate unrelated key",
+			config: `listen_host: 127.0.0.1
+ignore_hosts:
+  - '^bank\.example\.com$'
+listen_host: 127.0.0.1
+`,
+			hosts: []string{"bank.example.com"},
+		},
+		{
+			name: "trailing comments and double-quoted escapes",
+			config: `ignore_hosts:
+  - '^bank\.example\.com$'  # pinned certificate
+  - ".*\\.internal$" # internal services
+ssl_verify_upstream_trusted_confdir: "C:\certs"
+`,
+			hosts: []string{"bank.example.com", "svc.internal"},
+		},
+		{
+			name: "inline list with trailing comment and comma regex",
+			config: `listen_host: 127.0.0.1
+ignore_hosts: ['^bank\.example\.com$', "^api[0-9]{1,3}\\.example\\.com$"] # TLS pass-through
+listen_host: 127.0.0.1
+`,
+			hosts: []string{"bank.example.com", "api12.example.com"},
+		},
+		{
+			name: "scalar with trailing comment",
+			config: `ignore_hosts: '^bank\.example\.com$' # pinned certificate
+ssl_verify_upstream_trusted_confdir: "C:\certs"
+`,
+			hosts: []string{"bank.example.com"},
+		},
+		{
+			name: "indentless block sequence",
+			config: `ignore_hosts:
+- '^bank\.example\.com$' # pinned certificate
+listen_host: 127.0.0.1
+listen_host: 127.0.0.1
+`,
+			hosts: []string{"bank.example.com"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := captureIgnoreHostsWarnings(t)
+			path := writeIgnoreHostsConfig(t, tc.config)
+
+			compiled := compiledIgnoreHosts(path)
+			for _, host := range tc.hosts {
+				requireIgnoreHostsMatch(t, compiled, host)
+			}
+			require.Len(t, logger.warnings, 1)
+			require.Contains(t, logger.warnings[0], path)
+			require.Contains(t, logger.warnings[0], "decoding ignore_hosts blocks separately")
+		})
+	}
+}
+
+func TestCompiledIgnoreHostsDuplicateIgnoreHostsKeyKeepsAllEntries(t *testing.T) {
+	captureIgnoreHostsWarnings(t)
+	path := writeIgnoreHostsConfig(t, `ignore_hosts:
+  - '^first\.example\.com$'
+ignore_hosts: ['^second\.example\.com$']
+`)
+
+	compiled := compiledIgnoreHosts(path)
+	requireIgnoreHostsMatch(t, compiled, "first.example.com")
+	requireIgnoreHostsMatch(t, compiled, "second.example.com")
+}
+
+func TestCompiledIgnoreHostsYAML12Directive(t *testing.T) {
+	logger := captureIgnoreHostsWarnings(t)
+	path := writeIgnoreHostsConfig(t, "%YAML 1.2\n---\nignore_hosts: ['^bank\\.example\\.com$'] # pinned certificate\n")
+
+	requireIgnoreHostsMatch(t, compiledIgnoreHosts(path), "bank.example.com")
+	require.Empty(t, logger.warnings)
+}
+
+func TestCompiledIgnoreHostsWarnsWhenConfigUnreadable(t *testing.T) {
+	logger := captureIgnoreHostsWarnings(t)
+	path := t.TempDir() // a directory: stat succeeds, read fails
+
+	require.Empty(t, compiledIgnoreHosts(path))
+	require.Len(t, logger.warnings, 1)
+	require.Contains(t, logger.warnings[0], path)
 }
 
 func testExchangeCredential(name string) Credential {

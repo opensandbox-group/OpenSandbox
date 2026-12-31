@@ -11,8 +11,13 @@ test:
 
 test-kubernetes-mini:
 	uv run pytest \
-		tests/test_sandbox_e2e_sync.py \
-		tests/test_sandbox_manager_e2e_sync.py
+		tests/test_sandbox_e2e.py \
+		tests/test_sandbox_manager_e2e.py \
+		tests/test_diagnostics_e2e.py \
+		tests/test_openapi_completeness_e2e.py \
+		tests/test_k8s_runtime_e2e.py \
+		tests/test_k8s_task_cleanup_e2e.py \
+		tests/test_sandbox_e2e_sync.py
 
 test-sandbox:
 	uv run pytest tests/test_sandbox_e2e.py

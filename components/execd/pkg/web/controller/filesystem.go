@@ -20,6 +20,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -172,27 +173,6 @@ func (c *FilesystemController) RenameFiles() {
 			return
 		}
 		if err := RenameFile(renameItem); err != nil {
-			c.handleFileError(err)
-			return
-		}
-	}
-
-	c.RespondSuccess(nil)
-}
-
-func (c *FilesystemController) MakeDirs() {
-	var request map[string]model.Permission
-	if err := c.bindJSON(&request); err != nil {
-		c.RespondError(
-			http.StatusBadRequest,
-			model.ErrorCodeInvalidRequest,
-			fmt.Sprintf("error parsing request, MAYBE invalid body format. %v", err),
-		)
-		return
-	}
-
-	for dir, perm := range request {
-		if err := MakeDir(dir, perm); err != nil {
 			c.handleFileError(err)
 			return
 		}
@@ -498,35 +478,33 @@ func (c *FilesystemController) ReplaceContent() {
 			return
 		}
 
-		info, err := os.Stat(file)
+		handle, _, err := openRegularFileNonBlocking(file, os.O_RDWR, 0)
 		if err != nil {
-			c.handleFileError(err)
-			return
-		}
-		if !info.Mode().IsRegular() {
-			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
-				fmt.Sprintf("path is not a regular file: %s", file))
-			return
-		}
-
-		content, err := os.ReadFile(file)
-		if err != nil {
+			if errors.Is(err, errNotRegularFile) {
+				c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest,
+					fmt.Sprintf("path is not a regular file: %s", file))
+				return
+			}
 			c.handleFileError(err)
 			return
 		}
 
-		fileInfo, err := os.Stat(file)
+		content, err := io.ReadAll(handle)
 		if err != nil {
+			_ = handle.Close()
 			c.handleFileError(err)
 			return
 		}
-		mode := fileInfo.Mode()
 
 		contentStr := string(content)
 		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
 
-		err = os.WriteFile(file, []byte(newContent), mode)
-		if err != nil {
+		if err := overwriteOpenFile(handle, []byte(newContent)); err != nil {
+			_ = handle.Close()
+			c.handleFileError(err)
+			return
+		}
+		if err := handle.Close(); err != nil {
 			c.handleFileError(err)
 			return
 		}

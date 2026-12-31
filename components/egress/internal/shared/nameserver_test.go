@@ -23,54 +23,51 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/alibaba/opensandbox/egress/pkg/constants"
 )
 
-func TestAllowIPsForNft_EmptyResolv(t *testing.T) {
-	dir := t.TempDir()
-	resolv := filepath.Join(dir, "resolv.conf")
-	require.NoError(t, os.WriteFile(resolv, []byte("# empty\n"), 0644))
-	ips := AllowIPsForNft(resolv)
-	require.Len(t, ips, 1, "expected 1 IP (127.0.0.1)")
-	require.Equal(t, netip.MustParseAddr("127.0.0.1"), ips[0])
-}
-
-func TestAllowIPsForNft_ValidNameservers(t *testing.T) {
-	dir := t.TempDir()
-	resolv := filepath.Join(dir, "resolv.conf")
-	content := "nameserver 192.168.65.7\nnameserver 10.0.0.1\n"
+func writeResolv(t *testing.T, content string) string {
+	t.Helper()
+	resolv := filepath.Join(t.TempDir(), "resolv.conf")
 	require.NoError(t, os.WriteFile(resolv, []byte(content), 0644))
-	ips := AllowIPsForNft(resolv)
-	require.Len(t, ips, 3, "expected 3 IPs (127.0.0.1 + 2 nameservers)")
-	require.Equal(t, netip.MustParseAddr("127.0.0.1"), ips[0], "expected first 127.0.0.1")
-	require.Equal(t, netip.MustParseAddr("192.168.65.7"), ips[1], "expected 192.168.65.7")
-	require.Equal(t, netip.MustParseAddr("10.0.0.1"), ips[2], "expected 10.0.0.1")
+	return resolv
 }
 
-func TestAllowIPsForNft_FiltersInvalid(t *testing.T) {
-	dir := t.TempDir()
-	resolv := filepath.Join(dir, "resolv.conf")
-	content := "nameserver 0.0.0.0\nnameserver 192.168.1.1\nnameserver 127.0.0.11\n"
-	require.NoError(t, os.WriteFile(resolv, []byte(content), 0644))
-	ips := AllowIPsForNft(resolv)
-	require.Len(t, ips, 2, "expected 2 IPs (127.0.0.1 + 192.168.1.1)")
-	require.Equal(t, netip.MustParseAddr("127.0.0.1"), ips[0], "expected first 127.0.0.1")
-	require.Equal(t, netip.MustParseAddr("192.168.1.1"), ips[1], "expected 192.168.1.1")
+func TestNameserverResolvers_EmptyResolv(t *testing.T) {
+	require.Empty(t, nameserverResolvers(writeResolv(t, "# empty\n")))
 }
 
-func TestAllowIPsForNft_Cap(t *testing.T) {
-	dir := t.TempDir()
-	resolv := filepath.Join(dir, "resolv.conf")
+func TestNameserverResolvers_ValidNameservers(t *testing.T) {
+	got := nameserverResolvers(writeResolv(t, "nameserver 192.168.65.7\nnameserver 2001:db8::1\n"))
+	require.Equal(t, []netip.AddrPort{
+		netip.MustParseAddrPort("192.168.65.7:53"),
+		netip.MustParseAddrPort("[2001:db8::1]:53"),
+	}, got)
+}
+
+func TestNameserverResolvers_FiltersInvalid(t *testing.T) {
+	got := nameserverResolvers(writeResolv(t, "nameserver 0.0.0.0\nnameserver 192.168.1.1\nnameserver 127.0.0.11\n"))
+	require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("192.168.1.1:53")}, got)
+}
+
+func TestNameserverResolvers_Cap(t *testing.T) {
 	var lines []string
 	for i := 1; i <= 11; i++ {
 		lines = append(lines, fmt.Sprintf("nameserver 10.0.0.%d", i))
 	}
-	content := strings.Join(lines, "\n") + "\n"
-	require.NoError(t, os.WriteFile(resolv, []byte(content), 0644))
+	got := nameserverResolvers(writeResolv(t, strings.Join(lines, "\n")+"\n"))
+	require.Len(t, got, 10)
+	require.Equal(t, netip.MustParseAddrPort("10.0.0.1:53"), got[0], "expected first nameserver to be 10.0.0.1")
+	require.Equal(t, netip.MustParseAddrPort("10.0.0.10:53"), got[9], "expected tenth nameserver to be 10.0.0.10")
+}
 
-	ips := AllowIPsForNft(resolv)
-	require.Len(t, ips, 11, "expected 11 IPs (127.0.0.1 + 10 from resolv)")
-	require.Equal(t, netip.MustParseAddr("10.0.0.1"), ips[1], "expected first nameserver to be 10.0.0.1")
-	require.Equal(t, netip.MustParseAddr("10.0.0.10"), ips[10], "expected tenth nameserver to be 10.0.0.10")
+func TestAllowResolvers_KeepsConfiguredUpstreamPort(t *testing.T) {
+	t.Setenv(constants.EnvDNSUpstream, "192.0.2.53,192.0.2.54:5353")
+	got := AllowResolvers()
+	require.Contains(t, got, netip.MustParseAddrPort("192.0.2.53:53"))
+	require.Contains(t, got, netip.MustParseAddrPort("192.0.2.54:5353"))
+	require.NotContains(t, got, netip.MustParseAddrPort("192.0.2.54:53"))
 }
 
 func TestIsValidNameserverIP(t *testing.T) {

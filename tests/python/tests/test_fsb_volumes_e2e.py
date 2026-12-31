@@ -73,6 +73,10 @@ SMALL_FILE_COUNT = int(os.getenv("OPENSANDBOX_TEST_FSB_VOLUME_SMALL_FILE_COUNT",
 FSB_DOMAIN = os.getenv("OPENSANDBOX_TEST_DOMAIN", "127.0.0.1:18080")
 FSB_PROTOCOL = os.getenv("OPENSANDBOX_TEST_PROTOCOL", "http")
 FSB_API_KEY = os.getenv("OPENSANDBOX_TEST_API_KEY", "fast-sandbox-env")
+FSB_SECURE_ACCESS = (
+    os.getenv("OPENSANDBOX_TEST_FSB_SECURE_ACCESS", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 
 PRIMARY_PCI_TEMPLATE_ID = OVERLAYBD_TEMPLATE_ID or NATIVE_TEMPLATE_ID
 SECONDARY_PCI_TEMPLATE_ID = (
@@ -266,6 +270,66 @@ def _read_claim_meta(claim_name: str) -> dict | None:
         return None
 
 
+def _log_claim_recovery_diagnostics(
+    claim_name: str,
+    *,
+    previous_sandbox_id: str,
+    fastlet_pod: str,
+) -> None:
+    """Capture claim meta.json and owning fastlet logs immediately on failure.
+
+    Later tests (e.g. test_12 fastlet crash recovery) may terminate the fastlet
+    Pod before the end-of-suite dump runs, erasing the quiesce log line that
+    explained why ``needsRecovery`` was set.
+    """
+    logger.error(
+        "[diag] claim=%s meta.json=%r (prev_sandbox=%s fastlet_pod=%s)",
+        claim_name,
+        _read_claim_meta(claim_name),
+        previous_sandbox_id,
+        fastlet_pod or "<unknown>",
+    )
+    if not fastlet_pod or not _kubectl_available():
+        return
+    proc = _kubectl(
+        "-n",
+        VOLUME_KUBE_NS,
+        "logs",
+        fastlet_pod,
+        "-c",
+        "fastlet",
+        "--tail=300",
+        check=False,
+    )
+    if proc.returncode != 0:
+        logger.error(
+            "[diag] failed to fetch logs for fastlet pod %s (rc=%d): %s",
+            fastlet_pod,
+            proc.returncode,
+            proc.stderr.strip(),
+        )
+        return
+    needles = (
+        previous_sandbox_id,
+        claim_name,
+        "quiesce",
+        "NeedsRecovery",
+        "busyMounts",
+        "lifecycle.go",
+    )
+    lines = proc.stdout.splitlines()
+    matched = [line for line in lines if any(needle and needle in line for needle in needles)]
+    excerpt = matched[-40:] if matched else lines[-30:]
+    if excerpt:
+        logger.error(
+            "[diag] fastlet pod %s relevant log lines (%d/%d):\n%s",
+            fastlet_pod,
+            len(excerpt),
+            len(lines),
+            "\n".join(excerpt),
+        )
+
+
 def _assert_api_error(exc: SandboxApiException, *, status_code: int, code: str) -> None:
     assert exc.status_code == status_code, (
         f"expected HTTP {status_code}, got {exc.status_code} ({exc})"
@@ -304,6 +368,7 @@ class TestFsbVolumesE2E:
         sbx = await Sandbox.create_from_template(
             LEGACY_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             metadata={"origin": "fsb-volumes-e2e-legacy-ok"},
@@ -321,6 +386,7 @@ class TestFsbVolumesE2E:
             await Sandbox.create_from_template(
                 LEGACY_TEMPLATE_ID,
                 timeout=timedelta(minutes=15),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -358,6 +424,7 @@ class TestFsbVolumesE2E:
         writer = await Sandbox.create_from_template(
             template_id,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -401,6 +468,7 @@ class TestFsbVolumesE2E:
         reader = await Sandbox.create_from_template(
             template_id,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -489,6 +557,7 @@ PY
         writer = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -500,7 +569,10 @@ PY
             ],
             metadata={"origin": "fsb-volumes-e2e-5k-write"},
         )
+        writer_fastlet = ""
         try:
+            if _kubectl_available():
+                _, writer_fastlet = _sandbox_node_and_fastlet(writer.id)
             write_out = (await _run_ok(writer, write_script)).strip().splitlines()[-1]
             write_stats = json.loads(write_out)
             logger.info(
@@ -516,21 +588,30 @@ PY
 
         _maybe_e2fsck_claim(claim)
 
-        verifier = await Sandbox.create_from_template(
-            SECONDARY_PCI_TEMPLATE_ID,
-            timeout=timedelta(minutes=30),
-            ready_timeout=WARM_READY_TIMEOUT,
-            connection_config=connection_config,
-            volumes=[
-                Volume(
-                    name="bench",
-                    pvc=PVC(claim_name=claim, create_if_not_exists=False),
-                    mount_path="/mnt/bench",
-                    read_only=True,
-                )
-            ],
-            metadata={"origin": "fsb-volumes-e2e-5k-verify"},
-        )
+        try:
+            verifier = await Sandbox.create_from_template(
+                SECONDARY_PCI_TEMPLATE_ID,
+                timeout=timedelta(minutes=30),
+                secure_access=FSB_SECURE_ACCESS,
+                ready_timeout=WARM_READY_TIMEOUT,
+                connection_config=connection_config,
+                volumes=[
+                    Volume(
+                        name="bench",
+                        pvc=PVC(claim_name=claim, create_if_not_exists=False),
+                        mount_path="/mnt/bench",
+                        read_only=True,
+                    )
+                ],
+                metadata={"origin": "fsb-volumes-e2e-5k-verify"},
+            )
+        except SandboxApiException:
+            _log_claim_recovery_diagnostics(
+                claim,
+                previous_sandbox_id=writer.id,
+                fastlet_pod=writer_fastlet,
+            )
+            raise
         try:
             verify_out = (await _run_ok(verifier, verify_script)).strip().splitlines()[-1]
             verify_stats = json.loads(verify_out)
@@ -553,6 +634,7 @@ PY
         seeder = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -573,6 +655,7 @@ PY
         seeder_rw = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -598,6 +681,7 @@ PY
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -694,6 +778,7 @@ PY""",
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -852,6 +937,7 @@ PY""",
         seeder = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -875,6 +961,7 @@ PY""",
         source = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(hours=1),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -931,6 +1018,7 @@ PY""",
             cold = await Sandbox.create(
                 snapshot_id=snapshot_id,
                 timeout=timedelta(minutes=30),
+                secure_access=FSB_SECURE_ACCESS,
                 resource={"cpu": "1", "memory": "512Mi", "pids": "128"},
                 volumes=[
                     Volume(
@@ -1014,6 +1102,7 @@ PY""",
         writer = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=COLD_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1036,6 +1125,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1053,6 +1143,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1088,6 +1179,7 @@ PY""",
         r1 = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=rox_vol,
@@ -1098,6 +1190,7 @@ PY""",
             r2 = await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=30),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=rox_vol,
@@ -1125,6 +1218,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1153,6 +1247,7 @@ PY""",
             sbx = await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=20),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -1197,6 +1292,7 @@ PY""",
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1216,6 +1312,7 @@ PY""",
                 unexpected = await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1247,6 +1344,7 @@ PY""",
         sbx = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1312,6 +1410,7 @@ PY""",
         sbx_a = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1336,6 +1435,7 @@ PY""",
             await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=15),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -1353,6 +1453,7 @@ PY""",
         creator = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1378,6 +1479,7 @@ PY""",
         r1 = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1401,6 +1503,7 @@ PY""",
             r2 = await Sandbox.create_from_template(
                 PRIMARY_PCI_TEMPLATE_ID,
                 timeout=timedelta(minutes=20),
+                secure_access=FSB_SECURE_ACCESS,
                 ready_timeout=WARM_READY_TIMEOUT,
                 connection_config=connection_config,
                 volumes=[
@@ -1431,6 +1534,7 @@ PY""",
         verifier = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1459,6 +1563,7 @@ PY""",
         sbx_p = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1484,6 +1589,7 @@ PY""",
         reattached = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1509,6 +1615,7 @@ PY""",
         victim = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=30),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1553,6 +1660,7 @@ PY""",
                 await Sandbox.create_from_template(
                     PRIMARY_PCI_TEMPLATE_ID,
                     timeout=timedelta(minutes=15),
+                    secure_access=FSB_SECURE_ACCESS,
                     ready_timeout=WARM_READY_TIMEOUT,
                     connection_config=connection_config,
                     volumes=[
@@ -1574,6 +1682,7 @@ PY""",
         recovered = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[
@@ -1594,6 +1703,7 @@ PY""",
         rox_after = await Sandbox.create_from_template(
             PRIMARY_PCI_TEMPLATE_ID,
             timeout=timedelta(minutes=20),
+            secure_access=FSB_SECURE_ACCESS,
             ready_timeout=WARM_READY_TIMEOUT,
             connection_config=connection_config,
             volumes=[

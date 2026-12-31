@@ -64,7 +64,7 @@ pnpm install
 
 pnpm -C ../../sdks install --frozen-lockfile
 
-export OPENSANDBOX_TEST_API_KEY=""
+export OPENSANDBOX_TEST_API_KEY="${OPENSANDBOX_TEST_API_KEY:-e2e-test}"
 export OPENSANDBOX_SANDBOX_DEFAULT_IMAGE="opensandbox/code-interpreter:${TAG}"
 
 if [ "${RUN_CODE_INTERPRETER_E2E}" = "true" ]; then

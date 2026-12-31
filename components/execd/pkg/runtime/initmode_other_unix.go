@@ -71,6 +71,10 @@ func withPreReap(fn func()) launchOption {
 	return func(*managedProcess) {}
 }
 
+func withBeforeReap(fn func()) launchOption {
+	return func(*managedProcess) {}
+}
+
 // withoutHardening is a no-op off Linux (the floor never applies there).
 func withoutHardening() launchOption {
 	return func(*managedProcess) {}

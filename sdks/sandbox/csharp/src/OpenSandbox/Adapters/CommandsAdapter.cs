@@ -373,6 +373,12 @@ internal sealed class CommandsAdapter : IExecdCommands
         return string.Join("\n",
             $"if [ -z \"${{EXECD_ENVS:-}}\" ]; then printf '%s\\n' 'EXECD_ENVS is not set; cannot persist environment variable {key}' >&2; exit 1; fi",
             "mkdir -p \"$(dirname \"$EXECD_ENVS\")\"",
+            // Command substitution strips LF. If tail fails, execd ignores extra blank lines.
+            "if [ -s \"$EXECD_ENVS\" ]; then",
+            "  if ! last=$(tail -c 1 2>/dev/null < \"$EXECD_ENVS\") || [ -n \"$last\" ]; then",
+            "    printf '\\n' >> \"$EXECD_ENVS\" || exit 1",
+            "  fi",
+            "fi",
             $"printf '%s\\n' {ShellQuote(entry)} >> \"$EXECD_ENVS\"");
     }
 
@@ -405,6 +411,7 @@ internal sealed class CommandsAdapter : IExecdCommands
             Command = command,
             Cwd = options?.WorkingDirectory,
             Background = options?.Background,
+            CancelOnDisconnect = options?.CancelOnDisconnect == true,
             Timeout = options?.TimeoutSeconds.HasValue == true ? options.TimeoutSeconds.Value * 1000L : null,
             Uid = options?.Uid,
             Gid = options?.Gid,

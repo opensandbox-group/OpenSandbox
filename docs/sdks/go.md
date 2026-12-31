@@ -169,6 +169,10 @@ for {
 }
 ```
 
+Set `CancelOnDisconnect: true` on `RunCommandRequest` to cancel a foreground command when the HTTP/SSE client disconnects (background commands stay detached). Only foreground `/command` and `/code` executions honor the flag; `/session/run` and isolated `/run` ignore it, older execd versions ignore the unknown field, and the disconnect must reach execd (an intermediate proxy may keep the stream open). Canceling `ctx` alone only closes the local SSE stream; the remote execution keeps running unless `CancelOnDisconnect` is set.
+
+`CodeInterpreter.Execute` and `ExecuteInContext` do not take request options. To cancel a foreground code run on disconnect, call `ExecuteCode` on the embedded sandbox with `RunCodeRequest{..., CancelOnDisconnect: true}`.
+
 For mount- and user-namespace isolation inside a sandbox, see [Isolation Sessions](/guides/isolation-sessions).
 
 ### File Operations
@@ -293,6 +297,8 @@ fsb, err := opensandbox.CreateSandboxFromTemplate(ctx, config, "tpl-go-agent", o
 })
 ```
 
+For a sandbox with lifecycle hooks, call `status, err := sandbox.GetLifecycleStatus(ctx)` to [check hook status](/guides/lifecycle-hooks#check-hook-status). After checking `err`, compare `status.Startup.State` with `opensandbox.LifecycleStartupSucceeded` to see whether startup completed successfully. The default readiness check can pass while `preStart` is still running.
+
 When `ConnectionConfig.Retry` (or `WithRetry`) is enabled, requests to auto-paused sandboxes automatically retry `503` responses carrying `OpenSandbox-Wake: expired` + `Retry-After` (default 5 attempts / 60s across HTTP and SSE stream startups), returning `*SandboxWakeTimeoutError` if the wake budget expires.
 
 ### Network Policy & Credential Vault
@@ -356,6 +362,8 @@ config := opensandbox.ConnectionConfig{
 ### Redirects and TLS Hardening
 
 SDK-created HTTP clients enforce NIST 2030 minimum certificate key lengths by default (override via `TransportConfig.AllowWeakServerCertKeyLengths`) and strip OpenSandbox authentication headers automatically on cross-origin redirects (including file transfers and SSE streams).
+
+Redirects that would change a non-`GET`/`HEAD` method to `GET` are rejected. Because Go's `net/http` rewrites every non-`GET`/`HEAD` method to `GET` after `301`/`302`/`303`, those redirects are refused for writes in both same-origin and cross-origin cases; `307`/`308` preserve the method and body when the body is replayable.
 
 ### Low-Level Protocol Clients
 

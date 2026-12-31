@@ -44,6 +44,7 @@ import (
 	"github.com/alibaba/opensandbox/egress/pkg/policy/hostselector"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -322,6 +323,8 @@ func NewStoreWithRegistry(mitmGate *mitmproxy.HealthGate, requireToken func() bo
 }
 
 func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.exists {
@@ -333,6 +336,7 @@ func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, err
 		return State{}, err
 	}
 	v.publishLocked(true, 1, credentials, bindings)
+	warnings.collect(req.Bindings)
 	return v.sanitizedLocked(), nil
 }
 
@@ -342,6 +346,8 @@ func (v *Store) Create(req CreateRequest, pol *policy.NetworkPolicy) (State, err
 // create-or-replace precondition (ErrRevisionConflict on mismatch, including
 // a missing vault). Returns the sanitized state and whether it created.
 func (v *Store) Replace(req ReplaceRequest, pol *policy.NetworkPolicy) (State, bool, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	expected, err := req.precondition()
@@ -361,10 +367,13 @@ func (v *Store) Replace(req ReplaceRequest, pol *policy.NetworkPolicy) (State, b
 		return State{}, false, err
 	}
 	v.publishLocked(true, next, credentials, bindings)
+	warnings.collect(req.Bindings)
 	return v.sanitizedLocked(), created, nil
 }
 
 func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, error) {
+	var warnings scopeWarnings
+	defer warnings.log()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.exists {
@@ -380,6 +389,7 @@ func (v *Store) Patch(req MutationRequest, pol *policy.NetworkPolicy) (State, er
 		return State{}, err
 	}
 	v.publishLocked(true, nextRevision, credentials, bindings)
+	warnings.collectPatch(req.Bindings)
 	return v.sanitizedLocked(), nil
 }
 
@@ -661,6 +671,45 @@ func normalizeBinding(b Binding) (Binding, error) {
 		return Binding{}, fmt.Errorf("binding %q: typeless exchange auth only supports https scheme", b.Name)
 	}
 	return b, nil
+}
+
+// normalizeBinding works on a clone, so the submitted bindings still distinguish
+// omitted methods and paths from explicit values after validation.
+type scopeWarnings struct {
+	implicitMethods int
+	implicitPaths   int
+	hostWidePaths   int
+}
+
+func (w *scopeWarnings) collect(bindings []Binding) {
+	for _, binding := range bindings {
+		if len(binding.Match.Methods) == 0 {
+			w.implicitMethods++
+		}
+		if len(binding.Match.Paths) == 0 {
+			w.implicitPaths++
+		} else if slices.ContainsFunc(binding.Match.Paths, func(path string) bool {
+			// Strict mode compares paths after normalizeMatch trims them.
+			return strings.TrimSpace(path) == "/*"
+		}) {
+			w.hostWidePaths++
+		}
+	}
+}
+
+func (w *scopeWarnings) collectPatch(changes *BindingMutationSet) {
+	if changes != nil {
+		w.collect(changes.Add)
+		w.collect(changes.Replace)
+	}
+}
+
+// Deferred before locking so the log sink runs after the store is unlocked.
+func (w *scopeWarnings) log() {
+	if *w != (scopeWarnings{}) {
+		log.Warnf("credential vault: scoped-match enforcement would reject this write (implicit methods=%d, implicit paths=%d, explicit /*=%d). Set match.methods and narrow match.paths before enabling %s",
+			w.implicitMethods, w.implicitPaths, w.hostWidePaths, constants.EnvCredentialVaultRequireScopedMatch)
+	}
 }
 
 func (v *Store) normalizeBinding(b Binding) (Binding, error) {
@@ -1419,7 +1468,10 @@ func compiledIgnoreHosts(path string) []*regexp.Regexp {
 	if ignoreHostsCache.path == path && sameFileSnapshot(ignoreHostsCache.info, info) {
 		return ignoreHostsCache.compiled
 	}
-	patterns := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	patterns, err := parseMitmproxyIgnoreHosts(readMitmproxyConfig(path))
+	if err != nil {
+		log.Warnf("credential vault: cannot decode mitmproxy config %s as YAML (%v); decoding ignore_hosts blocks separately instead", path, err)
+	}
 	compiled := make([]*regexp.Regexp, 0, len(patterns))
 	for _, part := range patterns {
 		part = strings.TrimSpace(part)
@@ -1458,78 +1510,158 @@ func bindingHostMatchesIgnoreHosts(host string) bool {
 func readMitmproxyConfig(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("credential vault: cannot read mitmproxy config %s (%v); ignore_hosts check skipped", path, err)
+		}
 		return ""
 	}
 	return string(data)
 }
 
-func parseMitmproxyIgnoreHosts(config string) []string {
-	lines := strings.Split(config, "\n")
-	for i, line := range lines {
+// yamlVersionDirective matches a %YAML 1.x directive. yaml.v3 only accepts
+// "%YAML 1.1" and rejects others such as "%YAML 1.2", so it is rewritten.
+var yamlVersionDirective = regexp.MustCompile(`(?m)^%YAML[ \t]+1\.[0-9]+[ \t]*$`)
+
+// parseMitmproxyIgnoreHosts reads ignore_hosts with a YAML decoder, as
+// mitmproxy does, so quoting, escapes and trailing comments match what
+// mitmproxy itself sees. If the document cannot be decoded (for example a
+// duplicate key, which yaml.v3 rejects), it falls back to decoding the
+// individual ignore_hosts values with YAML and returns the decode error
+// alongside them, so the ignore_hosts check does not silently turn off.
+func parseMitmproxyIgnoreHosts(config string) ([]string, error) {
+	var options struct {
+		IgnoreHosts any `yaml:"ignore_hosts"`
+	}
+	doc := yamlVersionDirective.ReplaceAllString(config, "%YAML 1.1")
+	if err := yaml.Unmarshal([]byte(doc), &options); err != nil {
+		return scanMitmproxyIgnoreHosts(config), err
+	}
+	return ignoreHostsFromYAML(options.IgnoreHosts), nil
+}
+
+func ignoreHostsFromYAML(value any) []string {
+	switch hosts := value.(type) {
+	case string:
+		return []string{hosts}
+	case []any:
+		var out []string
+		for _, item := range hosts {
+			s, ok := item.(string)
+			if !ok {
+				log.Debugf("credential vault: skipping non-string mitmproxy ignore_hosts entry %v", item)
+				continue
+			}
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// scanMitmproxyIgnoreHosts decodes every ignore_hosts block separately when
+// the full document cannot be decoded. Collecting the complete YAML block
+// keeps anchors, tags, block scalars, bare sequence dashes and multi-line flow
+// sequences intact instead of line-splitting them. Any block that cannot be
+// decoded or does not contain a string or a list of strings fails closed with
+// a catch-all pattern, so the ignore_hosts check does not silently turn off.
+func scanMitmproxyIgnoreHosts(config string) []string {
+	lines := strings.Split(strings.ReplaceAll(config, "\r\n", "\n"), "\n")
+	var out []string
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		key, value, ok := strings.Cut(trimmed, ":")
+		key, _, ok := strings.Cut(trimmed, ":")
 		if !ok || strings.TrimSpace(key) != "ignore_hosts" {
 			continue
 		}
-		value = strings.TrimSpace(value)
-		if value != "" {
-			return parseMitmproxyInlineList(value)
-		}
-		var out []string
-		for _, itemLine := range lines[i+1:] {
-			itemTrimmed := strings.TrimSpace(itemLine)
-			if itemTrimmed == "" || strings.HasPrefix(itemTrimmed, "#") {
+		keyIndent := yamlLineIndent(line)
+		block := []string{line}
+		end := i + 1
+		for ; end < len(lines); end++ {
+			next := lines[end]
+			nextTrimmed := strings.TrimSpace(next)
+			if nextTrimmed == "" || strings.HasPrefix(nextTrimmed, "#") {
+				block = append(block, next)
 				continue
 			}
-			if !strings.HasPrefix(itemLine, " ") && !strings.HasPrefix(itemLine, "\t") {
+			nextIndent := yamlLineIndent(next)
+			if nextIndent < keyIndent {
 				break
 			}
-			if !strings.HasPrefix(itemTrimmed, "-") {
-				continue
+			if nextIndent == keyIndent && !isYAMLBlockSequenceItem(nextTrimmed) {
+				break
 			}
-			item := strings.TrimSpace(strings.TrimPrefix(itemTrimmed, "-"))
-			if item != "" {
-				out = append(out, trimYAMLScalar(item))
-			}
+			block = append(block, next)
 		}
-		return out
-	}
-	return nil
-}
-
-func parseMitmproxyInlineList(value string) []string {
-	value = strings.TrimSpace(value)
-	if value == "" || value == "[]" {
-		return nil
-	}
-	if !strings.HasPrefix(value, "[") || !strings.HasSuffix(value, "]") {
-		return []string{trimYAMLScalar(value)}
-	}
-	value = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(value, "["), "]"))
-	if value == "" {
-		return nil
-	}
-	var out []string
-	for _, part := range strings.Split(value, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			out = append(out, trimYAMLScalar(part))
+		hosts, ok := decodeIgnoreHostsBlock(block, keyIndent)
+		if !ok {
+			return []string{".*"}
 		}
+		out = append(out, hosts...)
+		i = end - 1
 	}
 	return out
 }
 
-func trimYAMLScalar(value string) string {
-	value = strings.TrimSpace(value)
-	if len(value) >= 2 {
-		if (value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"') {
-			return value[1 : len(value)-1]
-		}
+func yamlLineIndent(line string) int {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
 	}
-	return value
+	return i
+}
+
+func dedentYAMLBlock(lines []string, indent int) string {
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		remove := 0
+		for remove < indent && remove < len(line) && (line[remove] == ' ' || line[remove] == '\t') {
+			remove++
+		}
+		out[i] = line[remove:]
+	}
+	return strings.Join(out, "\n")
+}
+
+func decodeIgnoreHostsBlock(lines []string, indent int) ([]string, bool) {
+	var parsed struct {
+		IgnoreHosts any `yaml:"ignore_hosts"`
+	}
+	if err := yaml.Unmarshal([]byte(dedentYAMLBlock(lines, indent)), &parsed); err != nil {
+		return nil, false
+	}
+	return strictIgnoreHostsFromYAML(parsed.IgnoreHosts)
+}
+
+func strictIgnoreHostsFromYAML(value any) ([]string, bool) {
+	switch hosts := value.(type) {
+	case string:
+		return []string{hosts}, true
+	case []any:
+		out := make([]string, 0, len(hosts))
+		for _, item := range hosts {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			if s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func isYAMLBlockSequenceItem(trimmed string) bool {
+	return trimmed == "-" || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\t")
 }
 
 func validateBindingAmbiguity(bindings map[string]Binding) error {

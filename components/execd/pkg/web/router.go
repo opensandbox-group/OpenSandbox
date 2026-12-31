@@ -32,18 +32,21 @@ import (
 )
 
 const internalInitPath = "/internal/init"
+const lifecycleStatusPath = "/v1/lifecycle/status"
 const admittedRevisionKey = "admittedBindingRevision"
 
 // preInitPaths must pass the runtime-init gate before the RuntimeBinding is
-// applied: liveness, readiness, and the internal runtime-init call.
+// applied: liveness, readiness, lifecycle startup progress, and the internal
+// runtime-init call.
 //
 // /internal/init is an internal control-plane protocol: it is not part of
 // the public execd API surface and carries no external compatibility
 // guarantee.
 var preInitPaths = map[string]struct{}{
-	"/ping":          {},
-	"/ready":         {},
-	internalInitPath: {},
+	"/ping":             {},
+	"/ready":            {},
+	lifecycleStatusPath: {},
+	internalInitPath:    {},
 }
 
 // unauthenticatedPaths are always reachable without an API access token.
@@ -55,10 +58,23 @@ var unauthenticatedPaths = map[string]struct{}{
 	"/ready": {},
 }
 
+// recoveryMiddleware answers a panic with a 500, like gin.Recovery. It passes
+// http.ErrAbortHandler on to the server: the proxy panics with it when the
+// upstream breaks off a response, and the server then cuts the connection
+// instead of ending the response as if it were complete.
+func recoveryMiddleware() gin.HandlerFunc {
+	return gin.CustomRecovery(func(c *gin.Context, recovered any) {
+		if recovered == http.ErrAbortHandler { //nolint:errorlint // the panic value is never wrapped
+			panic(recovered)
+		}
+		c.AbortWithStatus(http.StatusInternalServerError)
+	})
+}
+
 func NewRouter(accessToken string) *gin.Engine {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
-	r.Use(gin.Recovery())
+	r.Use(recoveryMiddleware())
 	// The runtime-init gate runs before auth: pre-init business APIs answer
 	// a uniform 503 regardless of credentials, and the access-token check
 	// only sees requests that passed the gate.
@@ -67,6 +83,7 @@ func NewRouter(accessToken string) *gin.Engine {
 	r.GET("/ping", controller.PingHandler)
 	r.POST(internalInitPath, withInit(func(c *controller.InitController) { c.Init() }))
 	r.GET("/ready", withInit(func(c *controller.InitController) { c.Ready() }))
+	r.GET(lifecycleStatusPath, controller.LifecycleStatusHandler)
 
 	registerFilesystemRoutes(r.Group(""))
 	registerFilesystemRoutes(r.Group("/v1/filesystem/:uid/:gid", filesystemIdentityMiddleware()))
