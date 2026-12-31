@@ -39,6 +39,7 @@ import pytest
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
 from opensandbox.manager import SandboxManager
+from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.sandboxes import (
     ActivityProbe,
     IdlePolicy,
@@ -254,16 +255,26 @@ class TestFsbIdlePauseE2E:
         )
         try:
             probe_script = (
-                "import json, time\n"
-                "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
-                f"STARTED = time.monotonic()\n"
+                "import json, os, time\n"
+                "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+                "class ReusableServer(ThreadingHTTPServer):\n"
+                "    allow_reuse_address = True\n"
                 f"HOLD = {hold_active_seconds}\n"
+                "STARTED = time.monotonic()\n"
                 "class H(BaseHTTPRequestHandler):\n"
                 "    def do_GET(self):\n"
+                "        if self.path == '/healthz':\n"
+                "            self.send_response(200)\n"
+                "            self.send_header('Content-Length', '2')\n"
+                "            self.end_headers()\n"
+                "            self.wfile.write(b'ok')\n"
+                "            return\n"
                 "        active = (time.monotonic() - STARTED) < HOLD\n"
                 "        skip = self.headers.get('OpenSandbox-Skip-Activity', '')\n"
                 "        with open('/tmp/idle-probe-hits.log', 'a', encoding='utf-8') as f:\n"
                 "            f.write(f'{active}:{skip}\\n')\n"
+                "            f.flush()\n"
+                "            os.fsync(f.fileno())\n"
                 "        body = json.dumps({'active': active, 'message': 'busy' if active else 'drained'}).encode()\n"
                 "        self.send_response(200)\n"
                 "        self.send_header('Content-Type', 'application/json')\n"
@@ -272,13 +283,17 @@ class TestFsbIdlePauseE2E:
                 "        self.wfile.write(body)\n"
                 "    def log_message(self, *args):\n"
                 "        pass\n"
-                f"HTTPServer(('0.0.0.0', {probe_port}), H).serve_forever()\n"
+                f"ReusableServer(('0.0.0.0', {probe_port}), H).serve_forever()\n"
             )
             await sandbox.files.write_file("/tmp/idle_probe_srv.py", probe_script)
+            bg_res = await sandbox.commands.run(
+                "exec python3 /tmp/idle_probe_srv.py",
+                opts=RunCommandOpts(background=True),
+            )
+            assert bg_res.error is None, bg_res.logs
             start_res = await sandbox.commands.run(
-                f"nohup python3 /tmp/idle_probe_srv.py >/tmp/idle_probe_srv.err 2>&1 & "
                 f"for _ in $(seq 1 30); do "
-                f"curl -fsS http://127.0.0.1:{probe_port}{probe_path} >/dev/null 2>&1 && exit 0; "
+                f"curl -fsS http://127.0.0.1:{probe_port}/healthz >/dev/null 2>&1 && exit 0; "
                 f"sleep 0.2; done; exit 1"
             )
             assert start_res.error is None, start_res.logs
@@ -306,11 +321,11 @@ class TestFsbIdlePauseE2E:
                 sandbox.id, connection_config=connection_config
             )
             hits_log = await reattached.files.read_file("/tmp/idle-probe-hits.log")
-            assert "True:" in hits_log, (
-                f"Expected sweeper activeProbe hits while busy, got {hits_log!r}"
+            assert "True:\n" in hits_log, (
+                f"Expected sweeper activeProbe busy hit with stripped sentinel, got {hits_log!r}"
             )
-            assert "False:" in hits_log, (
-                f"Expected sweeper activeProbe hit before pause, got {hits_log!r}"
+            assert "False:\n" in hits_log, (
+                f"Expected sweeper activeProbe idle hit with stripped sentinel before pause, got {hits_log!r}"
             )
         finally:
             await _kill_and_wait_gone(manager, sandbox.id)

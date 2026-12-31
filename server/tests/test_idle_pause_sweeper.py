@@ -829,6 +829,45 @@ def test_prober_build_signs_short_lived_f2_endpoint_per_probe(route_mode, monkey
     assert int(parts2[4], 36) == 1_700_000_180
 
 
+@pytest.mark.parametrize(
+    ("route_mode", "probe_gw", "expected_prefix"),
+    [
+        (
+            "header",
+            "opensandbox-ingress-gateway.opensandbox-system.svc.cluster.local:80",
+            "http://opensandbox-ingress-gateway.opensandbox-system.svc.cluster.local:80/idle-probe",
+        ),
+        (
+            "uri",
+            "https://internal-gw.opensandbox-system.svc:8443",
+            "https://internal-gw.opensandbox-system.svc:8443/f2.",
+        ),
+    ],
+)
+def test_prober_build_uses_probe_gateway_address_override_without_mutating_public_ingress(
+    route_mode, probe_gw, expected_prefix
+):
+    from opensandbox_server.integrations.idle_pause.probe import _probe_target_url
+
+    ingress = _ingress(route_mode)
+    app_config = SimpleNamespace(
+        ingress=ingress,
+        automation=SimpleNamespace(
+            idle_pause=SimpleNamespace(probe_gateway_address=probe_gw)
+        ),
+    )
+    prober = _build_activity_prober(app_config)  # type: ignore[arg-type]
+    assert prober is not None
+
+    ep = prober._endpoint_builder("tenant-a", "fsb-123", 18099)
+    target_url = _probe_target_url(ep, "/idle-probe")
+    assert target_url.startswith(expected_prefix)
+    if route_mode == "uri":
+        assert target_url.endswith("/idle-probe")
+    assert ingress.gateway is not None
+    assert ingress.gateway.address == "gw.example.com"
+
+
 @pytest.mark.asyncio
 async def test_stop_leaves_injected_prober_open():
     class _OwnedTrackingProber(_StubProber):
