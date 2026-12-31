@@ -129,6 +129,11 @@ class FileReadResponse(BaseModel):
     content: str = Field(description="File content.")
 
 
+class CommandSessionResponse(BaseModel):
+    sandbox_id: str = Field(description="Sandbox identifier.")
+    session_id: str = Field(description="Bash session identifier.")
+
+
 def _borrowed_config(state: ServerState) -> ConnectionConfig:
     """Borrow the shared transport so per-call cleanup cannot close other sandboxes' connections."""
     config = state.connection_config.model_copy()
@@ -868,6 +873,130 @@ def register_tools(
         )
 
     @tool()
+    async def command_session_create(
+        sandbox_id: str,
+        *,
+        working_directory: str | None = None,
+        connect_if_missing: bool = False,
+    ) -> CommandSessionResponse:
+        """Create a persistent bash session inside a sandbox.
+
+        command_run starts from a fresh shell on every call. A command run
+        with command_session_run starts in the working directory and with the
+        exported environment variables that the previous run in the same
+        session left behind, so a `cd`, an `export`, or an activated
+        virtualenv carries over. Unexported variables, functions, and aliases
+        do not.
+
+        The session is held in memory by execd inside the sandbox. It ends
+        with the sandbox, and whether it survives sandbox_pause and
+        sandbox_resume depends on the runtime, so create a new one if the
+        old session is not found after a resume.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+            working_directory: Initial working directory for the session.
+            connect_if_missing: Connect if sandbox not in local registry.
+
+        Returns:
+            {"sandbox_id": "...", "session_id": "..."}. Pass session_id to
+            command_session_run, and to command_session_delete when done.
+
+        Example:
+            session = await command_session_create("sbx_123", working_directory="/app")
+        """
+        sandbox = await _get_or_connect_sandbox(
+            sandbox_id,
+            connect_if_missing=connect_if_missing,
+        )
+        session_id = await sandbox.commands.create_session(
+            working_directory=working_directory
+        )
+        return CommandSessionResponse(sandbox_id=sandbox_id, session_id=session_id)
+
+    @tool()
+    async def command_session_run(
+        sandbox_id: str,
+        session_id: str,
+        command: str,
+        *,
+        working_directory: str | None = None,
+        timeout_seconds: float | None = None,
+        connect_if_missing: bool = False,
+    ) -> Execution:
+        """Run a command in a bash session created by command_session_create.
+
+        The command starts in the directory and with the exported environment
+        the previous run in this session ended with, and leaves its own for
+        the next one. A run that times out, or that ends the shell itself
+        (`exit`, or a failing command under `set -e`), leaves the session as
+        it was before that run. Output written to stderr arrives in the
+        stdout logs. The command always runs in the foreground; use
+        command_run with background=True for long-running work.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+            session_id: Session identifier returned by command_session_create.
+            command: Shell command to execute (supports pipes/redirects).
+            working_directory: Directory to change to before the command runs.
+                Later runs continue from wherever the command ends.
+            timeout_seconds: Maximum run time in seconds (at least 0.001); the
+                server terminates the command when it is reached. Omit for
+                the session default of 24 hours.
+            connect_if_missing: Connect if sandbox not in local registry.
+
+        Returns:
+            Execution result with exit code and streamed logs, in the same
+            shape as command_run.
+
+        Example:
+            await command_session_run("sbx_123", "sess_abc", "cd /app && export ENV=ci")
+            result = await command_session_run("sbx_123", "sess_abc", "pwd; echo $ENV")
+        """
+        # Same floor as command_run. For a session, execd reads 0 as its
+        # 24 h default.
+        if timeout_seconds is not None and not timeout_seconds >= 0.001:
+            raise ToolError("timeout_seconds must be at least 0.001")
+        sandbox = await _get_or_connect_sandbox(
+            sandbox_id,
+            connect_if_missing=connect_if_missing,
+        )
+        return await sandbox.commands.run_in_session(
+            session_id,
+            command,
+            working_directory=working_directory,
+            timeout=(
+                timedelta(seconds=timeout_seconds)
+                if timeout_seconds is not None
+                else None
+            ),
+        )
+
+    @tool()
+    async def command_session_delete(
+        sandbox_id: str,
+        session_id: str,
+        *,
+        connect_if_missing: bool = False,
+    ) -> StatusResponse:
+        """Delete a bash session and release its resources.
+
+        Parameters:
+            sandbox_id: Target sandbox identifier.
+            session_id: Session identifier returned by command_session_create.
+            connect_if_missing: Connect if sandbox not in local registry.
+
+        Returns:
+            {"status": "deleted"} when successful.
+        """
+        sandbox = await _get_or_connect_sandbox(
+            sandbox_id,
+            connect_if_missing=connect_if_missing,
+        )
+        await sandbox.commands.delete_session(session_id)
+        return StatusResponse(status="deleted")
+
+    @tool()
     async def file_read(
         sandbox_id: str,
         path: str,
@@ -1149,7 +1278,10 @@ def create_server(connection_config: ConnectionConfig | None = None) -> MCPServe
             "expose sandbox ports; for large files, prefer range reads. "
             "For command_run with background=True, poll command_get_status and read "
             "new output with command_get_logs, passing back the returned cursor; "
-            "once the status reports running=false, read the logs one last time."
+            "once the status reports running=false, read the logs one last time. "
+            "When commands depend on an earlier cd or export, create a bash session "
+            "with command_session_create and run all of them, the cd or export "
+            "included, with command_session_run."
         ),
         lifespan=_lifespan,
     )

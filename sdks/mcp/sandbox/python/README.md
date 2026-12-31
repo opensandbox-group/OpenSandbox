@@ -127,6 +127,9 @@ Notes:
 - `command_get_status`: get a command's running state, exit code, and error
 - `command_get_logs`: read combined stdout/stderr of a background command, with an optional `cursor` for incremental reads
 - `command_interrupt`: interrupt a running command
+- `command_session_create`: create a persistent bash session
+- `command_session_run`: run a command in a session, starting from the working directory and exported variables the previous run left
+- `command_session_delete`: delete a session
 
 ### Filesystem
 
@@ -156,6 +159,16 @@ Notes:
 5. `command_interrupt` to stop a command early.
 
 The `cursor` is a server-side position: pass back the returned value instead of computing it from the content length. Empty `content` does not mean the command finished.
+
+### Bash Sessions
+
+`command_run` starts from a fresh shell on every call, so a `cd` or `export` in one call is gone in the next. When later commands depend on earlier ones:
+
+1. `command_session_create` -> keep the `session_id`.
+2. `command_session_run` for each command; the working directory and exported variables carry over between runs.
+3. `command_session_delete` when finished.
+
+A session is held in memory by execd inside the sandbox. It ends with the sandbox, and whether it survives `sandbox_pause` and `sandbox_resume` depends on the runtime, so create a new session if the old one is not found after a resume.
 
 ## 6. Usage Examples
 

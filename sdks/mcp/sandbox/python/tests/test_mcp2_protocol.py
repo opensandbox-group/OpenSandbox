@@ -29,12 +29,12 @@ from mcp.shared.memory import create_client_server_memory_streams
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_HANDSHAKE_VERSION
 from opensandbox import Sandbox
 from opensandbox.exceptions import SandboxApiException
-from opensandbox.models.execd import CommandLogs, CommandStatus
+from opensandbox.models.execd import CommandLogs, CommandStatus, Execution
 from opensandbox.models.sandboxes import SandboxImageAuth, SandboxImageSpec, SandboxInfo
 
 from opensandbox_mcp.server import create_server
 
-_EXPECTED_TOOL_COUNT = 23
+_EXPECTED_TOOL_COUNT = 26
 _EXPECTED_NEGOTIATED_VERSION = LATEST_HANDSHAKE_VERSION
 
 
@@ -73,6 +73,21 @@ class _FakeCommands:
         self, execution_id: str, cursor: int | None = None
     ) -> CommandLogs:
         return CommandLogs(content="第2步\n", cursor=(cursor or 0) + 8)
+
+    async def create_session(self, *, working_directory: str | None = None) -> str:
+        return "sess-1"
+
+    async def run_in_session(
+        self, session_id, command, *, working_directory=None, timeout=None
+    ) -> Execution:
+        if session_id == "sess-missing":
+            raise SandboxApiException(
+                f"session {session_id} not found", status_code=404
+            )
+        return Execution(id=session_id, exit_code=0)
+
+    async def delete_session(self, session_id: str) -> None:
+        return None
 
 
 class _FakeSandbox:
@@ -143,6 +158,9 @@ async def test_mcp2_initialize_and_list_tools() -> None:
         "command_run",
         "command_get_status",
         "command_get_logs",
+        "command_session_create",
+        "command_session_run",
+        "command_session_delete",
         "file_read",
         "file_write",
     } <= names
@@ -479,6 +497,44 @@ async def test_mcp2_command_status_errors_keep_actionable_message(
 
     assert result.is_error is True
     assert "command not found: cmd-missing" in _text_content(result)
+
+
+async def test_mcp2_command_session_round_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("opensandbox_mcp.server.Sandbox", _FakeSandboxModule)
+
+    async with _client_session() as mcp_session:
+        await mcp_session.initialize()
+        created = await mcp_session.call_tool(
+            "command_session_create",
+            {"sandbox_id": "sbx-1", "connect_if_missing": True},
+        )
+        ran = await mcp_session.call_tool(
+            "command_session_run",
+            {"sandbox_id": "sbx-1", "session_id": "sess-1", "command": "pwd"},
+        )
+        missing = await mcp_session.call_tool(
+            "command_session_run",
+            {"sandbox_id": "sbx-1", "session_id": "sess-missing", "command": "pwd"},
+        )
+        deleted = await mcp_session.call_tool(
+            "command_session_delete",
+            {"sandbox_id": "sbx-1", "session_id": "sess-1"},
+        )
+
+    assert created.is_error is False
+    assert created.structured_content == {
+        "sandbox_id": "sbx-1",
+        "session_id": "sess-1",
+    }
+    assert ran.is_error is False
+    assert ran.structured_content is not None
+    assert ran.structured_content["exit_code"] == 0
+    assert missing.is_error is True
+    assert "session sess-missing not found" in _text_content(missing)
+    assert deleted.is_error is False
+    assert deleted.structured_content == {"status": "deleted"}
 
 
 async def test_mcp2_unknown_tool_is_an_error_result() -> None:
