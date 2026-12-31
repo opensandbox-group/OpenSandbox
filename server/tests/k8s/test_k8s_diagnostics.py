@@ -521,3 +521,57 @@ def test_get_sandbox_events_maps_kubernetes_api_errors(
     assert typed_detail["code"] == expected_code
     assert "pod-1" in typed_detail["message"]
     assert api_exc.body in typed_detail["message"]
+
+
+def test_get_sandbox_events_handles_missing_event_type() -> None:
+    service = _DiagnosticsService([_pod()])
+    service.core_v1.list_namespaced_event.return_value = SimpleNamespace(
+        items=[
+            SimpleNamespace(
+                last_timestamp="2026-01-01T00:00:00Z",
+                event_time=None,
+                first_timestamp=None,
+                type=None,
+                reason="Observed",
+                message="pod status updated",
+            ),
+        ]
+    )
+
+    output = service.get_sandbox_events("sbx-1", limit=10)
+
+    assert output == "[2026-01-01T00:00:00Z] N/A      Observed             pod status updated"
+
+
+def test_get_sandbox_event_diagnostics_normalizes_multiline_event_messages() -> None:
+    service = _DiagnosticsService([_pod()])
+    multiline_msg = "\r\n".join(f"detail-{i}" for i in range(60))
+    service.core_v1.list_namespaced_event.return_value = SimpleNamespace(
+        items=[
+            SimpleNamespace(
+                last_timestamp="2026-01-01T00:00:00Z",
+                event_time=None,
+                first_timestamp=None,
+                type="Warning",
+                reason="FailedScheduling",
+                message=multiline_msg,
+            ),
+            SimpleNamespace(
+                last_timestamp="2026-01-01T00:00:01Z",
+                event_time=None,
+                first_timestamp=None,
+                type="Normal",
+                reason="Scheduled",
+                message="second-event",
+            ),
+        ]
+    )
+
+    result = service.get_sandbox_event_diagnostics("sbx-1", scope="runtime")
+    lines = result.content.splitlines()
+
+    assert result.truncated is False
+    assert len(lines) == 2
+    assert "detail-0 detail-1" in lines[0]
+    assert "\r" not in result.content
+    assert lines[1].endswith("second-event")

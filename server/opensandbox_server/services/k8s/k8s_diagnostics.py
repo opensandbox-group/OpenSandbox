@@ -312,8 +312,11 @@ class K8sDiagnosticsMixin:
         lines: list[str] = []
         for ev in events[:limit]:
             ts = ev.last_timestamp or ev.event_time or ev.first_timestamp or "N/A"
+            ev_type = ev.type or "N/A"
+            ev_reason = ev.reason or "N/A"
+            ev_message = _single_line_text(ev.message)
             lines.append(
-                f"[{ts}] {ev.type:8s} {ev.reason or 'N/A':20s} {ev.message or ''}"
+                f"[{ts}] {ev_type:8s} {ev_reason:20s} {ev_message}"
             )
         return "\n".join(lines)
 
@@ -322,6 +325,13 @@ _STARTUP_DETAIL_MAX_PODS = 3
 _STARTUP_DETAIL_MAX_EVENTS = 5
 _STARTUP_DETAIL_MAX_ITEM_CHARS = 300
 _STARTUP_DETAIL_MAX_CHARS = 1500
+
+
+def _single_line_text(text: Any) -> str:
+    """Collapse line-break characters so each Kubernetes event occupies one line."""
+    if not text:
+        return ""
+    return " ".join(str(text).splitlines())
 
 
 def _clip(text: Any, limit: int = _STARTUP_DETAIL_MAX_ITEM_CHARS) -> str:
