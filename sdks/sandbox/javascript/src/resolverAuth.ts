@@ -398,6 +398,11 @@ export interface JWKSClientOptions {
   readonly maxConcurrentFetches?: number;
 }
 
+interface SlotWaiter {
+  readonly grant: () => void;
+  readonly cancel: () => void;
+}
+
 /** Bounded-caching RFC 7517 JWKS client backed by `jose`. */
 export class JWKSClient {
   private readonly config: NormalizedVerifierConfig;
@@ -410,7 +415,7 @@ export class JWKSClient {
   private readonly keys: BoundedLruMap<string, { jwk: Record<string, unknown>; importedKey: ImportedVerifyKey; fetchedAt: number }>;
   private readonly misses: BoundedLruMap<string, number>;
   private readonly inflight = new Map<string, Promise<{ jwk: Record<string, unknown>; importedKey: ImportedVerifyKey } | null>>();
-  private readonly waiters: (() => void)[] = [];
+  private readonly waiters: SlotWaiter[] = [];
   private activeFetches = 0;
   private totalFetches = 0;
   private dispatcher: { close(): Promise<void> } | undefined;
@@ -456,6 +461,10 @@ export class JWKSClient {
 
   async close(): Promise<void> {
     this.closedGeneration += 1;
+    const queued = this.waiters.splice(0);
+    for (const waiter of queued) {
+      waiter.cancel();
+    }
     const pending = this.dispatcherPromise;
     const active = this.dispatcher;
     this.dispatcher = undefined;
@@ -569,36 +578,61 @@ export class JWKSClient {
       this.activeFetches += 1;
       return true;
     }
+    const generation = this.closedGeneration;
     return await new Promise<boolean>((resolve) => {
       let settled = false;
-      const grant = () => {
-        if (settled) {
-          this.releaseSlot();
-          return;
-        }
-        settled = true;
-        clearTimeout(timer);
-        resolve(true);
+      const waiter: SlotWaiter = {
+        grant: () => {
+          if (settled) {
+            this.releaseSlot();
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          if (generation !== this.closedGeneration) {
+            this.releaseSlot();
+            resolve(false);
+            return;
+          }
+          resolve(true);
+        },
+        cancel: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        },
       };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
-        const idx = this.waiters.indexOf(grant);
+        const idx = this.waiters.indexOf(waiter);
         if (idx !== -1) this.waiters.splice(idx, 1);
         resolve(false);
       }, this.fetchTimeoutMs);
-      this.waiters.push(grant);
+      this.waiters.push(waiter);
     });
   }
 
   private releaseSlot(): void {
     const next = this.waiters.shift();
-    if (next) next();
+    if (next) next.grant();
     else this.activeFetches -= 1;
   }
 
   private async fetchKey(kid: string): Promise<{ jwk: Record<string, unknown>; importedKey: ImportedVerifyKey } | null> {
-    if (!(await this.acquireSlot())) throw new JWKSFetchError("JWKS fetch concurrency budget exhausted");
+    const generation = this.closedGeneration;
+    if (!(await this.acquireSlot())) {
+      throw new JWKSFetchError(
+        generation !== this.closedGeneration
+          ? "JWKS client closed while waiting for fetch slot"
+          : "JWKS fetch concurrency budget exhausted",
+      );
+    }
+    if (generation !== this.closedGeneration) {
+      this.releaseSlot();
+      throw new JWKSFetchError("JWKS client closed while waiting for fetch slot");
+    }
     let response: JWKSTransportResponse;
     try {
       const base = this.config.jwksBase.replace(/\/+$/, "");
