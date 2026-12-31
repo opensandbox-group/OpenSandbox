@@ -201,15 +201,27 @@ func loopbackV6Addr(listenAddr string) string {
 }
 
 func (p *Proxy) startLoopbackV6(addr string, handler dns.Handler) {
-	udpServer := &dns.Server{Addr: addr, Net: "udp6", Handler: handler}
-	tcpServer := &dns.Server{Addr: addr, Net: "tcp6", Handler: handler}
+	udpConn, err := net.ListenPacket("udp6", addr)
+	if err != nil {
+		log.Warnf("[dns] IPv6 loopback listener %s unavailable, IPv6 nameservers will not be proxied: %v", addr, err)
+		return
+	}
+	tcpLn, err := net.Listen("tcp6", udpConn.LocalAddr().String())
+	if err != nil {
+		_ = udpConn.Close()
+		log.Warnf("[dns] IPv6 loopback listener %s unavailable, IPv6 nameservers will not be proxied: %v", addr, err)
+		return
+	}
+
+	udpServer := &dns.Server{PacketConn: udpConn, Handler: handler}
+	tcpServer := &dns.Server{Listener: tcpLn, Handler: handler}
 	readyCh := make(chan struct{}, 2)
 	errCh := make(chan error, 2)
 	for _, srv := range []*dns.Server{udpServer, tcpServer} {
 		s := srv
 		s.NotifyStartedFunc = func() { readyCh <- struct{}{} }
 		safego.Go(func() {
-			if err := s.ListenAndServe(); err != nil {
+			if err := s.ActivateAndServe(); err != nil {
 				errCh <- err
 			}
 		})
@@ -220,6 +232,8 @@ func (p *Proxy) startLoopbackV6(addr string, handler dns.Handler) {
 			log.Warnf("[dns] IPv6 loopback listener %s unavailable, IPv6 nameservers will not be proxied: %v", addr, err)
 			_ = udpServer.Shutdown()
 			_ = tcpServer.Shutdown()
+			_ = udpConn.Close()
+			_ = tcpLn.Close()
 			return
 		case <-readyCh:
 		}
