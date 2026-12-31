@@ -43,7 +43,7 @@ func TestSubjectLaunchDisabledGolden(t *testing.T) {
 		require.Equal(t, []string{"/custom.py"}, cfg.ScriptPaths)
 		base := []string{"PATH=/bin", revisionIPCSocketEnv + "=stale", revisionIPCTokenEnv + "=stale", subjectRevisionEnvPrefix + "MODE=inherited"}
 		// Literal baseline: the new handoff names are not filtered on the old path.
-		require.Equal(t, []string{"PATH=/bin", subjectRevisionEnvPrefix + "MODE=inherited", "HOME=/home/mitmproxy"}, buildMitmdumpChildEnv(base, "/home/mitmproxy", cfg))
+		require.Equal(t, []string{"PATH=/bin", subjectRevisionEnvPrefix + "MODE=inherited", "HOME=/home/mitmproxy", "PYTHONUNBUFFERED=1"}, buildMitmdumpChildEnv(base, "/home/mitmproxy", cfg))
 	}
 	// A sidecar v1/live config still delegates to its unchanged environment builder.
 	cfg := Config{RevisionIPC: &RevisionIPCConfig{SocketPath: "/p/s", SessionToken: strings.Repeat("a", 32), ControlGeneration: "c", SubjectGeneration: "s", MaxSnapshotBytes: 42}}
@@ -63,7 +63,7 @@ func TestSubjectLaunchHandoff(t *testing.T) {
 	require.Equal(t, []string{"/custom.py", SubjectRevisionScriptPath}, cfg.ScriptPaths)
 	require.Nil(t, cfg.RevisionIPC)
 	env := buildMitmdumpChildEnv([]string{revisionIPCSocketEnv + "=stale", subjectRevisionEnvPrefix + "TOKEN=stale", subjectRevisionEnvPrefix + "UNKNOWN=stale", "PATH=/bin"}, "/home", cfg)
-	require.Equal(t, []string{"PATH=/bin", "HOME=/home",
+	require.Equal(t, []string{"PATH=/bin", "HOME=/home", "PYTHONUNBUFFERED=1",
 		subjectRevisionEnvPrefix + "MODE=subject-v2", subjectRevisionEnvPrefix + "SOCKET=/private/receiver.sock",
 		subjectRevisionEnvPrefix + "TOKEN=" + strings.Repeat("a", 32), subjectRevisionEnvPrefix + "CONTROL_GENERATION=control",
 		subjectRevisionEnvPrefix + "MAX_SUBJECTS=4096", subjectRevisionEnvPrefix + "MAX_SNAPSHOT_BYTES=8388608",
