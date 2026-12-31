@@ -652,7 +652,7 @@ func (e *ExecdClient) DownloadFileResponse(ctx context.Context, remotePath strin
 		if err != nil {
 			return fmt.Errorf("opensandbox: do request: %w", err)
 		}
-		if r.StatusCode >= 400 {
+		if r.StatusCode != http.StatusOK && r.StatusCode != http.StatusPartialContent && r.StatusCode != http.StatusNotModified {
 			defer r.Body.Close()
 			return handleError(r)
 		}
