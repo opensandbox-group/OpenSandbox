@@ -286,6 +286,11 @@ func (e *ExecdClient) DeleteFiles(ctx context.Context, paths []string) error {
 
 // SetPermissions changes permissions, owner, and group for the specified files.
 func (e *ExecdClient) SetPermissions(ctx context.Context, req PermissionsRequest) error {
+	for _, permission := range req {
+		if permission.Mode == unsupportedZeroMode {
+			return zeroModeError()
+		}
+	}
 	return e.client.doRequest(ctx, http.MethodPost, "/files/permissions", req, nil)
 }
 
@@ -408,6 +413,9 @@ func (e *ExecdClient) newUploadFilesRequest(ctx context.Context, entries []Uploa
 	for i, entry := range entries {
 		if entry.File == nil {
 			return nil, nil, &InvalidArgumentError{Field: fmt.Sprintf("entries[%d].file", i), Message: "file reader is required"}
+		}
+		if entry.Options.Metadata.Mode == unsupportedZeroMode {
+			return nil, nil, zeroModeError()
 		}
 		if entry.Options.Metadata.Path == "" {
 			return nil, nil, &InvalidArgumentError{Field: fmt.Sprintf("entries[%d].metadata.path", i), Message: "path is required"}
@@ -660,6 +668,9 @@ func (e *ExecdClient) DownloadFileResponse(ctx context.Context, remotePath strin
 // A zero mode is omitted so the server uses its default creation mode.
 // Use OctalMode() to convert Go os.FileMode to the expected format.
 func (e *ExecdClient) CreateDirectory(ctx context.Context, path string, mode int) error {
+	if mode == unsupportedZeroMode {
+		return zeroModeError()
+	}
 	body := map[string]map[string]int{
 		path: {},
 	}
@@ -669,10 +680,21 @@ func (e *ExecdClient) CreateDirectory(ctx context.Context, path string, mode int
 	return e.client.doRequest(ctx, http.MethodPost, "/directories", body, nil)
 }
 
+const unsupportedZeroMode = -1
+
+func zeroModeError() error {
+	return &InvalidArgumentError{Field: "mode", Message: "explicit 0000 cannot be represented by this SDK operation"}
+}
+
 // OctalMode converts a Go os.FileMode to the octal-digits-as-int format
 // expected by the OpenSandbox server (e.g. os.FileMode(0755) -> 755).
 // File type bits from FileInfo.Mode (such as os.ModeDir) are not part of the mode digits.
+// A type-only mode (e.g. os.ModeDir with permissions 0000) returns -1 so
+// SDK operations reject it instead of silently omitting the mode.
 func OctalMode(m os.FileMode) int {
+	if m != 0 && m&^os.ModeType == 0 {
+		return unsupportedZeroMode
+	}
 	v, _ := strconv.Atoi(fmt.Sprintf("%o", m&^os.ModeType))
 	return v
 }

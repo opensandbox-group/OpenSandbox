@@ -3413,3 +3413,15 @@ func TestDownloadFileResponse_LineReads(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectoryModeWithoutPermissionBits(t *testing.T) {
+	_, client := newExecdServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to %s for unrepresentable mode", r.URL.Path)
+	})
+	ctx := context.Background()
+	mode := OctalMode(os.ModeDir)
+	err := client.CreateDirectory(ctx, "/sandbox/empty", mode)
+	require.Error(t, err)
+	err = client.SetPermissions(ctx, PermissionsRequest{"/sandbox/existing": {Mode: mode}})
+	require.Error(t, err)
+}
