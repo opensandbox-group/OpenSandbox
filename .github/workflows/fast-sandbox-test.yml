@@ -143,10 +143,10 @@ jobs:
           kubectl get leases -n opensandbox-system -o yaml > diagnostics/leases.yaml 2>&1
           kubectl get sandboxpools,sandboxes,sandboxtemplates -A -o yaml > diagnostics/fsb-crs.yaml 2>&1
           kubectl get events -A --sort-by=.lastTimestamp > diagnostics/events.txt 2>&1
-          kubectl logs -n opensandbox-system -l app.kubernetes.io/name=opensandbox-server --all-containers --tail=300 > diagnostics/opensandbox-server.log 2>&1
-          kubectl logs -n opensandbox-system -l app.kubernetes.io/name=opensandbox-ingress-gateway --all-containers --tail=300 > diagnostics/opensandbox-ingress-gateway.log 2>&1
-          kubectl logs -n opensandbox-system -l app=fast-sandbox-controller --all-containers --tail=300 > diagnostics/fsb-controller.log 2>&1
-          kubectl logs -n opensandbox-system -l app=fast-sandbox-fastpath --all-containers --tail=300 > diagnostics/fsb-fastpath.log 2>&1
+          kubectl logs -n opensandbox-system deploy/opensandbox-server --all-containers --tail=300 > diagnostics/opensandbox-server.log 2>&1
+          kubectl logs -n opensandbox-system deploy/opensandbox-ingress-gateway --all-containers --tail=300 > diagnostics/opensandbox-ingress-gateway.log 2>&1
+          kubectl logs -n opensandbox-system deploy/fast-sandbox-controller --all-containers --tail=300 > diagnostics/fsb-controller.log 2>&1
+          kubectl logs -n opensandbox-system deploy/fast-sandbox-fastpath --all-containers --tail=300 > diagnostics/fsb-fastpath.log 2>&1
           kubectl logs -n opensandbox-tenant-a -l app=sandbox-fastlet --all-containers --tail=300 > diagnostics/tenant-a-fastlet.log 2>&1
           kubectl logs -n opensandbox-tenant-b -l app=sandbox-fastlet --all-containers --tail=300 > diagnostics/tenant-b-fastlet.log 2>&1
           docker exec fsb-containerd-e2e-control-plane ctr -n k8s.io tasks list > diagnostics/ctr-tasks.txt 2>&1

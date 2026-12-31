@@ -123,9 +123,9 @@ dump_diagnostics() {
     echo "=== Events (${ns}) ==="
     kubectl get events -n "${ns}" --sort-by=.lastTimestamp | tail -n 40 || true
   done
-  for sel in "app.kubernetes.io/component=controller" "app=fast-sandbox-controller" "app=fast-sandbox-fastpath" "app.kubernetes.io/name=opensandbox-server" "app.kubernetes.io/name=opensandbox-ingress-gateway"; do
-    echo "=== Logs (${SYSTEM_NS} -l ${sel}) ==="
-    kubectl logs -n "${SYSTEM_NS}" -l "${sel}" --all-containers --tail=100 2>&1 || true
+  for res in "deploy/fast-sandbox-controller" "deploy/fast-sandbox-fastpath" "deploy/opensandbox-server" "deploy/opensandbox-ingress-gateway"; do
+    echo "=== Logs (${SYSTEM_NS} ${res}) ==="
+    kubectl logs -n "${SYSTEM_NS}" "${res}" --all-containers --tail=120 2>&1 || true
   done
   for ns in "${TENANT_A_NS}" "${TENANT_B_NS}"; do
     echo "=== Fastlet & Egress Logs (${ns}) ==="
@@ -466,13 +466,6 @@ spec:
       - name: fastlet
         image: ${IMG_FSB_FASTLET}
         imagePullPolicy: IfNotPresent
-        resources:
-          requests:
-            cpu: 100m
-            memory: 128Mi
-          limits:
-            cpu: "1"
-            memory: 512Mi
       - name: egress
         image: ${IMG_EGRESS}
         imagePullPolicy: IfNotPresent
@@ -536,10 +529,14 @@ EOF
     log "Waiting for ready Fastlet Pod in ${tenant_ns}/${POOL_NAME}"
     local deadline=$((SECONDS + 180))
     while (( SECONDS < deadline )); do
-      local ready_pods
+      local ready_pods invalid_msg
       ready_pods="$(kubectl -n "${tenant_ns}" get sandboxpool "${POOL_NAME}" -o jsonpath='{.status.readyPods}' 2>/dev/null || echo 0)"
       if [[ "${ready_pods:-0}" -ge 1 ]]; then
         break
+      fi
+      invalid_msg="$(kubectl -n "${tenant_ns}" get sandboxpool "${POOL_NAME}" -o jsonpath='{.status.conditions[?(@.type=="RuntimeReady")].message}' 2>/dev/null || true)"
+      if [[ "${invalid_msg}" == *"Invalid"* || "${invalid_msg}" == *"must not"* || "${invalid_msg}" == *"unsupported"* ]]; then
+        die "SandboxPool ${tenant_ns}/${POOL_NAME} rejected: ${invalid_msg}"
       fi
       sleep 2
     done
