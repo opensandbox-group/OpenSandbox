@@ -450,6 +450,8 @@ export class SandboxPool {
             sandboxId: result.sandboxId,
             connectionConfig: this.options.connectionConfig,
             adapterFactory: this.options.creationSpec.adapterFactory,
+            readyTimeoutSeconds: this.options.acquireReadyTimeoutSeconds,
+            healthCheckPollingInterval: this.options.acquireHealthCheckPollingIntervalMillis,
             skipHealthCheck: true,
             signal: options.signal,
           });
@@ -876,20 +878,22 @@ export class SandboxPool {
     const createConnectionConfig = injectTraceContext
       ? this.tracer.createConnectionConfig(baseCreateConfig)
       : baseCreateConfig;
+    const readyTimeoutSeconds =
+      reason === PooledSandboxCreateReason.WARMUP
+        ? this.options.warmupReadyTimeoutSeconds
+        : this.options.acquireReadyTimeoutSeconds;
+    const healthCheckPollingIntervalMillis =
+      reason === PooledSandboxCreateReason.WARMUP
+        ? this.options.warmupHealthCheckPollingIntervalMillis
+        : this.options.acquireHealthCheckPollingIntervalMillis;
     if (this.options.sandboxCreator) {
       return await this.options.sandboxCreator({
         poolName: this.options.poolName,
         ownerId: this.options.ownerId,
         idleTimeoutSeconds: this.options.idleTimeoutSeconds,
         reason,
-        readyTimeoutSeconds:
-          reason === PooledSandboxCreateReason.WARMUP
-            ? this.options.warmupReadyTimeoutSeconds
-            : this.options.acquireReadyTimeoutSeconds,
-        healthCheckPollingIntervalMillis:
-          reason === PooledSandboxCreateReason.WARMUP
-            ? this.options.warmupHealthCheckPollingIntervalMillis
-            : this.options.acquireHealthCheckPollingIntervalMillis,
+        readyTimeoutSeconds,
+        healthCheckPollingIntervalMillis,
         skipHealthCheck: true,
         healthCheck:
           reason === PooledSandboxCreateReason.WARMUP
@@ -905,6 +909,8 @@ export class SandboxPool {
       ...this.options.creationSpec,
       connectionConfig: createConnectionConfig,
       timeoutSeconds: this.options.idleTimeoutSeconds,
+      readyTimeoutSeconds,
+      healthCheckPollingInterval: healthCheckPollingIntervalMillis,
       skipHealthCheck: true,
       signal,
     });

@@ -268,6 +268,37 @@ for (const creator of ["SDK instance", "custom object"]) {
   });
 }
 
+for (const source of ["idle acquire", "direct create", "warmup"]) {
+  test(`pool ready timeout bounds the endpoint lookup (${source})`, async (t) => {
+    const fixture = createPoolFixture();
+    const endpoint = deferred();
+    fixture.sandboxes.getSandboxEndpoint = () => endpoint.promise;
+    const store = new InMemoryPoolStateStore();
+    const pool = SandboxPool.create({
+      poolName: "endpoint-timeout-pool",
+      maxIdle: source === "warmup" ? 1 : 0,
+      stateStore: store,
+      connectionConfig: fixture.connectionConfig,
+      creationSpec: { image: "ubuntu", adapterFactory: fixture.adapterFactory },
+      ...(source === "warmup" ? { warmupReadyTimeoutSeconds: 0.02 } : { acquireReadyTimeoutSeconds: 0.02 }),
+    });
+    t.after(() => pool.shutdown(false));
+    await pool.start();
+
+    if (source === "idle acquire") {
+      await store.putIdle("endpoint-timeout-pool", "idle-1");
+      await assert.rejects(
+        within(pool.acquire({ policy: AcquirePolicy.FAIL_FAST })),
+        error => error instanceof PoolAcquireFailedException && error.cause instanceof SandboxReadyTimeoutException,
+      );
+    } else if (source === "direct create") {
+      await assert.rejects(within(pool.acquire()), SandboxReadyTimeoutException);
+    }
+    const sandboxId = source === "idle acquire" ? "idle-1" : "direct-1";
+    await eventually(() => fixture.calls.some(call => call.method === "kill" && call.sandboxId === sandboxId));
+  });
+}
+
 test("InMemoryPoolStateStore atomically takes idle entries in FIFO order", async () => {
   const store = new InMemoryPoolStateStore();
   await store.setIdleEntryTtl("pool", 60);
