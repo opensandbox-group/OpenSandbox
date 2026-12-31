@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -126,5 +127,91 @@ func TestPoolShutdownWaitCompletesNormally(t *testing.T) {
 	}
 	if err := pool.Shutdown(context.Background(), false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type delayedDestroyStateStore struct {
+	*InMemoryPoolStateStore
+	calls atomic.Int32
+
+	call2Entered chan struct{}
+	call3Entered chan struct{}
+	releaseCall3 chan struct{}
+	releaseOnce  sync.Once
+	once3        sync.Once
+}
+
+func (s *delayedDestroyStateStore) GetDestroyState(_ context.Context, _ string) (PoolDestroyState, error) {
+	switch s.calls.Add(1) {
+	case 1:
+		return PoolDestroyStateActive, nil
+	case 2:
+		close(s.call2Entered)
+		// Hold reconMu so the sibling reconcile goroutine wakes on the 1ms ticker
+		// and queues behind reconMu before stopAfterNamespaceDestroyed runs.
+		time.Sleep(50 * time.Millisecond)
+		return PoolDestroyStateDestroyed, nil
+	default:
+		s.once3.Do(func() { close(s.call3Entered) })
+		<-s.releaseCall3
+		return PoolDestroyStateDestroyed, nil
+	}
+}
+
+func (s *delayedDestroyStateStore) release() {
+	s.releaseOnce.Do(func() { close(s.releaseCall3) })
+}
+
+func TestPoolStopAfterNamespaceDestroyedWaitsForWorkers(t *testing.T) {
+	store := &delayedDestroyStateStore{
+		InMemoryPoolStateStore: NewInMemoryPoolStateStore(),
+		call2Entered:           make(chan struct{}),
+		call3Entered:           make(chan struct{}),
+		releaseCall3:           make(chan struct{}),
+	}
+	defer store.release()
+
+	pool := newTestPool(t, "http://unused.invalid", func(b *SandboxPoolBuilder) {
+		b.StateStore(store).MaxIdle(1).ReconcileInterval(time.Millisecond)
+	})
+	if err := pool.Start(context.Background()); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	t.Cleanup(func() {
+		store.release()
+		_ = pool.Shutdown(context.Background(), false)
+	})
+
+	select {
+	case <-store.call2Entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first reconcile tick")
+	}
+	select {
+	case <-store.call3Entered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for queued sibling reconcile goroutine")
+	}
+
+	shutdownResult := make(chan error, 1)
+	go func() {
+		shutdownResult <- pool.Shutdown(context.Background(), true)
+	}()
+
+	select {
+	case err := <-shutdownResult:
+		t.Fatalf("Shutdown returned before background reconcile worker exited (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	store.release()
+
+	select {
+	case err := <-shutdownResult:
+		if err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Shutdown did not complete after background worker exited")
 	}
 }

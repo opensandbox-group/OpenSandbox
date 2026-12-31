@@ -961,7 +961,8 @@ func (p *DefaultSandboxPool) ensureNamespaceActiveAfterCreate(ctx context.Contex
 }
 
 // stopAfterNamespaceDestroyed stops the pool once its namespace has been retired.
-// It runs on the reconcile goroutine, so unlike Shutdown it must not wait on p.wg.
+// It runs on the reconcile goroutine, so it closes shutdownDone asynchronously
+// after p.wg drains rather than blocking the reconcile goroutine on itself.
 func (p *DefaultSandboxPool) stopAfterNamespaceDestroyed(state PoolDestroyState) {
 	p.mu.Lock()
 	if p.lifecycleState == PoolLifecycleStopped || p.lifecycleState == PoolLifecycleDraining {
@@ -984,11 +985,10 @@ func (p *DefaultSandboxPool) stopAfterNamespaceDestroyed(state PoolDestroyState)
 		cancelFn()
 	}
 	if sdCh != nil {
-		select {
-		case <-sdCh:
-		default:
-			close(sdCh)
-		}
+		go func(ch chan struct{}) {
+			p.wg.Wait()
+			close(ch)
+		}(sdCh)
 	}
 	p.config.Logger.Info("pool stopped: namespace destroyed",
 		"pool_name", p.config.PoolName,
