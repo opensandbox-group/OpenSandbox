@@ -275,6 +275,80 @@ def test_mount_ossfs_backend_path_maps_makedirs_permission_error(tmp_path, versi
     mock_run.assert_not_called()
 
 
+@_posix_host_only
+def test_mount_timeout_does_not_leave_mount_for_next_create(tmp_path) -> None:
+    mounted: set[str] = set()
+    commands: list[str] = []
+
+    def run(cmd: list[str], **kwargs):
+        commands.append(cmd[0])
+        if cmd[0] == "ossfs2":
+            mounted.add(cmd[2])
+            if commands.count("ossfs2") == 1:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        else:
+            mounted.discard(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    first, second = _ossfs_volume("my-bucket"), _ossfs_volume("my-bucket")
+    assert second.ossfs is not None
+    second.ossfs.access_key_secret = "OTHERSECRET"
+    conf_dir = tmp_path / "confs"
+    conf_dir.mkdir()
+    with (
+        patch("docker.from_env"),
+        patch(
+            "opensandbox_server.services.docker.ossfs_mixin.tempfile.gettempdir",
+            return_value=str(conf_dir),
+        ),
+        patch("os.path.ismount", side_effect=lambda path: path in mounted),
+        patch("subprocess.run", side_effect=run),
+    ):
+        service = DockerSandboxService(config=_docker_config(str(tmp_path / "ossfs")))
+        with pytest.raises(HTTPException) as exc_info:
+            service._prepare_ossfs_mounts([first])
+
+        assert exc_info.value.status_code == 500
+        assert exc_info.value.detail["code"] == SandboxErrorCodes.OSSFS_MOUNT_FAILED
+        assert "timed out" in exc_info.value.detail["message"]
+        assert mounted == set()
+        assert service._ossfs_mount_ref_counts == {}
+        assert list(conf_dir.iterdir()) == []
+
+        service._prepare_ossfs_mounts([second])
+
+    # The second create mounts with its own credentials instead of reusing the first mount.
+    assert commands == ["ossfs2", "fusermount", "ossfs2"]
+
+
+@_posix_host_only
+@pytest.mark.parametrize(
+    ("reachable", "unmount_commands"),
+    [(True, []), (False, ["fusermount", "umount"])],
+    ids=["never-mounted", "dead-fuse-mount"],
+)
+def test_mount_timeout_unmounts_only_when_needed(tmp_path, reachable, unmount_commands) -> None:
+    def run(cmd: list[str], **kwargs):
+        if cmd[0] == "ossfs2":
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return subprocess.CompletedProcess(cmd, 1, stderr="busy")
+
+    with (
+        patch("docker.from_env"),
+        # ismount() is also False for a FUSE mount whose process is gone.
+        patch("os.path.ismount", return_value=False),
+        patch("os.path.lexists", return_value=reachable),
+        patch("subprocess.run", side_effect=run) as mock_run,
+    ):
+        service = DockerSandboxService(config=_docker_config(str(tmp_path / "ossfs")))
+        with pytest.raises(HTTPException) as exc_info:
+            service._prepare_ossfs_mounts([_ossfs_volume("my-bucket")])
+
+    # A failed cleanup must not replace the mount error.
+    assert exc_info.value.detail["code"] == SandboxErrorCodes.OSSFS_MOUNT_FAILED
+    assert [c.args[0][0] for c in mock_run.call_args_list] == ["ossfs2", *unmount_commands]
+
+
 def test_write_ossfs_private_config_file_writes_content(tmp_path) -> None:
     config_path = tmp_path / "ossfs.conf"
 
