@@ -58,12 +58,12 @@ from opensandbox.adapters.converter.execution_event_dispatcher import (
     ExecutionEventDispatcher,
 )
 from opensandbox.adapters.converter.response_handler import (
-    build_api_exception_from_httpx,
     handle_api_error,
+    raise_api_error_after_read_async,
 )
 from opensandbox.adapters.sse import aiter_sse_events
 from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import InvalidArgumentException
+from opensandbox.exceptions import InvalidArgumentException, SandboxException
 from opensandbox.models.execd import (
     CommandLogs,
     CommandStatus,
@@ -190,11 +190,7 @@ class CommandsAdapter(Commands):
 
         async with client.stream("POST", url, json=json_body) as response:
             if response.status_code != 200:
-                await response.aread()
-                logger.debug(
-                    f"{failure_message}. Status: {response.status_code}, Body: {response.text}"
-                )
-                raise build_api_exception_from_httpx(response, failure_message)
+                await raise_api_error_after_read_async(response, failure_message)
 
             dispatcher = ExecutionEventDispatcher(execution, handlers)
             async for event in aiter_sse_events(response):
@@ -257,6 +253,8 @@ class CommandsAdapter(Commands):
                 is_background=opts.background,
             )
 
+        except SandboxException:
+            raise
         except Exception as e:
             logger.debug("Failed to run command", exc_info=e)
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -264,11 +262,7 @@ class CommandsAdapter(Commands):
     async def set_env(self, key: str, value: str) -> None:
         """Persist an environment variable for future commands and sessions."""
         command = build_set_env_command(key, value)
-        try:
-            execution = await self._run_command(command, RunCommandOpts(), None)
-        except Exception as e:
-            logger.debug("Failed to run command", exc_info=e)
-            raise ExceptionConverter.to_sandbox_exception(e) from e
+        execution = await self._run_command(command, RunCommandOpts(), None)
         raise_for_set_env_failure(key, execution)
 
     async def interrupt(self, execution_id: str) -> None:
@@ -399,6 +393,8 @@ class CommandsAdapter(Commands):
                 infer_exit_code=True,
                 failure_message="run_in_session failed",
             )
+        except SandboxException:
+            raise
         except Exception as e:
             raise ExceptionConverter.to_sandbox_exception(e) from e
         require_command_terminal(execution)

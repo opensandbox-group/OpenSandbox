@@ -27,7 +27,9 @@ This eliminates the need to repeat response handling logic in each adapter metho
 import logging
 from datetime import timedelta
 from http import HTTPStatus
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
+
+import httpx
 
 from opensandbox.exceptions import (
     SandboxApiException,
@@ -173,11 +175,11 @@ def build_api_exception_from_httpx(
     status_code = _status_code_to_int(getattr(response, "status_code", 0))
     headers = getattr(response, "headers", None)
     request_id = extract_request_id(headers)
-    body_bytes = getattr(response, "content", None)
-    if not isinstance(body_bytes, (bytes, bytearray)):
+    try:
+        body_bytes = _raw_body_bytes(response)
+    except httpx.ResponseNotRead:
+        # HTTPX only exposes the body once the stream was fully read.
         body_bytes = None
-    else:
-        body_bytes = bytes(body_bytes)
 
     # Try to pull structured code/message from the JSON body.
     from opensandbox.adapters.converter.exception_converter import parse_sandbox_error
@@ -210,6 +212,26 @@ def build_api_exception_from_httpx(
         response_body=body_bytes,
         is_retryable=is_retryable,
     )
+
+
+def raise_api_error_after_read(response: httpx.Response, operation_name: str) -> NoReturn:
+    """Read a non-200 command response and raise its API error, even if the body fails."""
+    try:
+        response.read()
+    except Exception as exc:
+        raise build_api_exception_from_httpx(response, operation_name) from exc
+    raise build_api_exception_from_httpx(response, operation_name)
+
+
+async def raise_api_error_after_read_async(
+    response: httpx.Response, operation_name: str
+) -> NoReturn:
+    """Async counterpart of ``raise_api_error_after_read``."""
+    try:
+        await response.aread()
+    except Exception as exc:
+        raise build_api_exception_from_httpx(response, operation_name) from exc
+    raise build_api_exception_from_httpx(response, operation_name)
 
 
 def handle_api_error(response_obj: Any, operation_name: str = "API call") -> None:
