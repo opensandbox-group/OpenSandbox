@@ -58,7 +58,6 @@ func FuzzReturnsRows(f *testing.F) {
 		"WITH c AS (SELECT 1) (WITH d AS (SELECT 1) SELECT * FROM d)",
 		"WITH cte AS (SELECT ')') UPDATE users SET name = 'bob'",
 		"HANDLER t READ FIRST",
-		"CALL proc()",
 	} {
 		f.Add([]byte(seed))
 	}

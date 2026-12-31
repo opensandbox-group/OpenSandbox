@@ -230,8 +230,8 @@ func TestReturnsRowsUtilityAndMaintenanceStatements(t *testing.T) {
 		{"HANDLER READ", false},
 		{"HANDLER db. READ", false},
 		{"HANDLER users", false},
-		{"CALL proc()", true},
-		{"CALL db.proc(1, 'x')", true},
+		// CALL stays on the update path to match pre-classifier behavior (known limitation).
+		{"CALL proc()", false},
 		{"XA RECOVER", true},
 		{"xa recover", true},
 		{"XA START 'x'", false},

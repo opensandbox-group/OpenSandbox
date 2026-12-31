@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -215,139 +214,6 @@ func TestExecuteUpdateSQLQuery_Success(t *testing.T) {
 	require.Equal(t, float64(3), qr.Rows[0][0])
 }
 
-func TestExecuteSelectSQLQuery_MultiResultSetLifecycle(t *testing.T) {
-	tests := []struct {
-		name           string
-		driver         *stubDriver
-		wantErrName    string
-		wantErrContain string
-		wantColumns    []string
-		wantRows       [][]any
-		wantReadRows   int
-	}{
-		{
-			name: "late error after first result set reports error without result or completion",
-			driver: &stubDriver{
-				columns:          []string{"c"},
-				rows:             [][]driver.Value{{"row1"}},
-				nextResultSetErr: errors.New("Error 1644 (45000): boom"),
-			},
-			wantErrName:    "RowIterationError",
-			wantErrContain: "1644",
-			wantReadRows:   1,
-		},
-		{
-			name: "close error after result set reports error without result or completion",
-			driver: &stubDriver{
-				columns:  []string{"c"},
-				rows:     [][]driver.Value{{"row1"}},
-				closeErr: errors.New("close failed"),
-			},
-			wantErrContain: "close failed",
-			wantReadRows:   1,
-		},
-		{
-			name: "multiple result sets consume all sets and return the first",
-			driver: &stubDriver{
-				resultSets: []stubResultSet{
-					{columns: []string{"a"}, rows: [][]driver.Value{{"first"}}},
-					{columns: []string{"b"}, rows: [][]driver.Value{{"second1"}, {"second2"}}},
-				},
-			},
-			wantColumns:  []string{"a"},
-			wantRows:     [][]any{{"first"}},
-			wantReadRows: 3,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			db := newStubDB(t, tt.driver)
-			c := NewController("", "")
-			c.db = db
-
-			var (
-				gotResult map[string]any
-				gotError  *execute.ErrorOutput
-				completed bool
-			)
-			req := &ExecuteCodeRequest{
-				Code: "CALL p()",
-				Hooks: ExecuteResultHook{
-					OnExecuteResult: func(result map[string]any, _ int) {
-						gotResult = result
-					},
-					OnExecuteError: func(err *execute.ErrorOutput) {
-						gotError = err
-					},
-					OnExecuteComplete: func(time.Duration) {
-						completed = true
-					},
-				},
-			}
-
-			require.NoError(t, c.executeSelectSQLQuery(context.Background(), req))
-			require.Equal(t, tt.wantReadRows, tt.driver.rowsRead)
-			if tt.wantErrContain != "" {
-				require.NotNil(t, gotError)
-				require.Contains(t, gotError.EValue, tt.wantErrContain)
-				if tt.wantErrName != "" {
-					require.Equal(t, tt.wantErrName, gotError.EName)
-				}
-				require.Nil(t, gotResult)
-				require.False(t, completed)
-				return
-			}
-			require.Nil(t, gotError)
-			require.True(t, completed)
-			require.Positive(t, tt.driver.nextResultSetCalls)
-
-			var qr QueryResult
-			require.NoError(t, json.Unmarshal([]byte(gotResult["text/plain"].(string)), &qr))
-			require.Equal(t, tt.wantColumns, qr.Columns)
-			require.Equal(t, tt.wantRows, qr.Rows)
-		})
-	}
-}
-
-func TestRunSQLCallWithoutResultSetCompletesEmpty(t *testing.T) {
-	c := NewController("", "")
-	c.db = newStubDB(t, &stubDriver{})
-
-	var (
-		gotResult map[string]any
-		gotError  *execute.ErrorOutput
-		completed bool
-	)
-	req := &ExecuteCodeRequest{
-		Code: "CALL update_proc()",
-		Hooks: ExecuteResultHook{
-			OnExecuteInit: func(string) {},
-			OnExecuteResult: func(result map[string]any, _ int) {
-				gotResult = result
-			},
-			OnExecuteError: func(err *execute.ErrorOutput) {
-				gotError = err
-			},
-			OnExecuteComplete: func(time.Duration) {
-				completed = true
-			},
-		},
-	}
-
-	require.NoError(t, c.runSQL(context.Background(), req))
-	require.Nil(t, gotError)
-	require.True(t, completed)
-
-	raw, ok := gotResult["text/plain"]
-	require.True(t, ok, "expected text/plain payload")
-	require.Equal(t, "{}", raw)
-
-	var qr QueryResult
-	require.NoError(t, json.Unmarshal([]byte(raw.(string)), &qr))
-	require.Empty(t, qr.Columns)
-	require.Empty(t, qr.Rows)
-}
-
 func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 	tests := []struct {
 		code        string
@@ -392,7 +258,6 @@ func TestRunSQLReturnsRowsForEveryRowReturningStatement(t *testing.T) {
 		{code: "WITH u AS (SELECT name FROM users) SELECT * FROM u", wantColumns: []string{"name"}},
 		{code: "TABLE users", wantColumns: []string{"name"}},
 		{code: "VALUES ROW(1)", wantColumns: []string{"name"}},
-		{code: "CALL p()", wantColumns: []string{"name"}},
 		{code: "ANALYZE LOCAL TABLE users", wantColumns: []string{"name"}},
 		{code: "CACHE INDEX t IN k", wantColumns: []string{"name"}},
 		{code: "LOAD INDEX INTO CACHE t", wantColumns: []string{"name"}},

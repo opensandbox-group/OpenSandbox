@@ -70,8 +70,6 @@ func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *Execute
 		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "DBQueryError", EValue: err.Error()})
 		return nil
 	}
-	// Keep defer for early returns; database/sql Rows.Close is idempotent and
-	// the explicit Close below reports errors on the success path.
 	defer rows.Close()
 
 	columns, err := rows.Columns()
@@ -118,27 +116,6 @@ func (c *Controller) executeSelectSQLQuery(ctx context.Context, request *Execute
 		return nil
 	}
 
-	// Callable statements (CALL, and multi-statement queries) may return more
-	// result sets or a trailing error after the first result set. Consume the
-	// rest before reporting success; the response keeps the historical
-	// single-result-set shape and returns only the first result set.
-	for rows.NextResultSet() {
-		for rows.Next() {
-		}
-	}
-	if err := rows.Err(); err != nil {
-		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "RowIterationError", EValue: err.Error()})
-		return nil
-	}
-	if err := rows.Close(); err != nil {
-		request.Hooks.OnExecuteError(&execute.ErrorOutput{EName: "RowCloseError", EValue: err.Error()})
-		return nil
-	}
-
-	// A statement that produces no result set (for example a CALL that only runs
-	// DML) reaches QueryContext as an OK packet with zero columns. Complete
-	// normally with an empty QueryResult ({}) instead of reporting an error
-	// after the database has already executed and committed the statement.
 	queryResult := QueryResult{
 		Columns: columns,
 		Rows:    result,

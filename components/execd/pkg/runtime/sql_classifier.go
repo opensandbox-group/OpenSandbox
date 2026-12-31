@@ -130,11 +130,11 @@ func sqlKeywordReturnsRows(tokens []sqlToken, index int, keyword string) bool {
 	case "HANDLER":
 		return sqlHandlerReturnsRows(tokens, index+1)
 	case "CALL":
-		// A procedure may return zero, one, or more result sets. The query
-		// path returns the first result set, drains trailing result sets and
-		// errors, and completes with an empty result when the call produces no
-		// result set because QueryContext does not expose affected_rows.
-		return true
+		// A stored procedure may return zero, one, or multiple result sets, or
+		// fail after an initial result set. Keep it on the update path to
+		// preserve affected_rows and error reporting (matching pre-classifier
+		// behavior); CALL returning a result set is a known limitation.
+		return false
 	case "EXECUTE":
 		// A prepared statement may be DML, DDL, or SELECT, so statically it is
 		// not guaranteed to return rows. Keep it on the update path to preserve
