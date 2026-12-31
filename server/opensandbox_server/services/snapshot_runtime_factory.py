@@ -21,6 +21,7 @@ from __future__ import annotations
 from typing import Callable, Iterable, Optional
 
 from opensandbox_server.config import AppConfig, KubernetesRuntimeConfig, get_config
+from opensandbox_server.repositories.snapshots.factory import get_snapshot_repository
 from opensandbox_server.services.snapshot_models import (
     SnapshotCreateSource,
     SnapshotRestoreConfig,
@@ -257,6 +258,7 @@ def create_snapshot_runtime(
             fastpath_client,
             k8s_client,
             namespace=namespace,
+            lookup_snapshot=lambda snapshot_id: get_snapshot_repository().get(snapshot_id),
         )
         return CompositeSnapshotRuntime(kubernetes_runtime, fsb_runtime)
 

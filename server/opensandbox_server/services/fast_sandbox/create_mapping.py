@@ -54,6 +54,8 @@ DEFAULT_ALLOW_POLICY = {"defaultAction": "allow", "egress": []}
 
 SUPPORTED_EXTENSION_KEYS = frozenset({"poolRef", BOOTSTRAP_EXECD_RUNTIME_INIT_KEY})
 
+SOURCE_SNAPSHOT_ANNOTATION = "opensandbox.io/source-snapshot-id"
+
 MAX_RUNTIME_INIT_INPUT_BYTES = 64 * 1024
 # Keep aligned with execd's ExecdConfigEnvBlacklist and template init flags.
 RUNTIME_INIT_RESERVED_ENVS = frozenset({
@@ -274,6 +276,9 @@ def map_create_request(
         _set_resource_limits(create, snapshot_limits, "snapshotLimits")
 
     if request.snapshot_id:
+        if not request._resolved_rootfs_only:
+            # User metadata is projected to labels, never to this annotation.
+            create.annotations[SOURCE_SNAPSHOT_ANNOTATION] = request.snapshot_id
         if runtime_init_enabled:
             if request._resolved_snapshot_runtime_envs is None:
                 raise UnsupportedFieldError(
