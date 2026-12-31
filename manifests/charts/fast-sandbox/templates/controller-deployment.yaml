@@ -99,6 +99,9 @@ spec:
         {{- if gt (.Values.controller.kubeClientBurst | int) 0 }}
         - --kube-client-burst={{ .Values.controller.kubeClientBurst }}
         {{- end }}
+        {{- if gt (.Values.controller.sandboxReconcileWorkers | int) 0 }}
+        - --sandbox-reconcile-workers={{ .Values.controller.sandboxReconcileWorkers }}
+        {{- end }}
         env:
         - name: FAST_SANDBOX_ROUTE_SIGNING_PRIVATE_KEY
           valueFrom:

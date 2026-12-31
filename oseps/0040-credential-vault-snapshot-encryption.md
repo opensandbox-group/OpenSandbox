@@ -4,8 +4,8 @@ authors:
   - "@Pangjiping"
   - "@fengcone"
 creation-date: 2026-12-15
-last-updated: 2026-12-26
-status: draft
+last-updated: 2026-12-28
+status: implemented
 ---
 
 # OSEP-0040: Credential Vault At-Rest Encryption for Snapshot and Egress Persistence
@@ -288,7 +288,7 @@ To let Fastlet declare authoritative transfer scope on both export and import an
    }
    ```
    - In Egress `actionhandler.Envelope.Validate` (`components/egress/pkg/fastsandbox/actionhandler/actionhandler.go`), when `Snapshot.Scope != ""`, it must be `"checkpoint"` or `"template"`. On `VAULT_EXPORT` / `POLICY_EXPORT`, `Scope == "template"` requires `Seal != nil && !*Seal` and `Scope == "checkpoint"` rejects `Seal != nil && !*Seal` (rejecting both contradictory combinations—`scope="template"` + `seal=true` and `scope="checkpoint"` + `seal=false`—with HTTP `400`).
-   - **HTTP error & retry semantics**: On `VAULT_IMPORT` / `VAULT_EXPORT`, `ErrUnknownVaultKeyID` (after one immediate keyring refresh), `ErrVaultKeyringUnconfigured`, `ErrVaultDecryptFailed`, `ErrVaultScopeMismatch`, and `ErrUnsupportedVaultFormat` / `ErrUnsupportedFileVersion` return **HTTP `409 Conflict`** (deterministic failure; Fastlet fails closed without retrying endlessly). On relay `GET`/`PUT`/`PATCH` for a post-restart subject degraded by a preserved unreadable file, Egress returns **HTTP `503 Service Unavailable`** until the key is restored or the vault is explicitly deleted.
+   - **HTTP error & retry semantics**: On `VAULT_EXPORT`, `ErrUnknownVaultKeyID` (after one immediate keyring refresh), `ErrVaultKeyringUnconfigured`, `ErrVaultDecryptFailed`, `ErrVaultScopeMismatch`, and `ErrUnsupportedVaultFormat` / `ErrUnsupportedFileVersion` return **HTTP `409 Conflict`**. On `VAULT_IMPORT`, `ErrUnknownVaultKeyID` (after one immediate keyring refresh) and `ErrVaultKeyringUnconfigured` return **HTTP `409 Conflict`**, while `ErrVaultDecryptFailed`, `ErrVaultScopeMismatch`, and `ErrUnsupportedVaultFormat` / `ErrUnsupportedFileVersion` return **HTTP `400 Bad Request`** (all `4xx` responses are deterministic failures; Fastlet fails closed without retrying endlessly). On relay `GET`/`PUT`/`PATCH` for a post-restart subject degraded by a preserved unreadable file, Egress returns **HTTP `503 Service Unavailable`** until the key is restored or the vault is explicitly deleted.
    - In Fastlet `internal/fastlet/action/vault_transfer.go`, `invokeStateTransfer` and `invokeTemplateTransfer` already probe `m.caller.Status(...)` before `Invoke`. Fastlet populates `invocation.Snapshot.Scope = "checkpoint"` (in `invokeStateTransfer`) or `"template"` (in `invokeTemplateTransfer`) **if and only if `status.ScopedStateTransfer` is `true`**. Against older Egress builds (`ScopedStateTransfer == false`), `Scope` remains `""` (`omitempty`), producing the exact legacy wire payload.
 
 ### 5. Fail-closed VAULT_IMPORT and crash-recovery hardening in fast-sandbox

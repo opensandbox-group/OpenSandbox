@@ -106,12 +106,33 @@ class LifecycleClient:
             return self._base[: -len("/v1")]
         return self._base
 
+    def _decode_json_object(self, resp: httpx.Response) -> dict[str, Any]:
+        if not resp.is_success:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={
+                    "code": "UPSTREAM_UNAVAILABLE",
+                    "message": f"Lifecycle request failed with status {resp.status_code}",
+                },
+            )
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={"code": "UPSTREAM_UNAVAILABLE", "message": "Lifecycle returned invalid JSON"},
+            ) from exc
+        if not isinstance(data, dict):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail={"code": "UPSTREAM_UNAVAILABLE", "message": "Lifecycle returned unexpected payload"},
+            )
+        return data
+
     async def get_health(self) -> dict[str, Any]:
         resp = await self._send("GET", f"{self._server_root()}/health")
-        resp.raise_for_status()
-        return resp.json()
+        return self._decode_json_object(resp)
 
     async def get_version(self) -> dict[str, Any]:
         resp = await self._send("GET", f"{self._server_root()}/version")
-        resp.raise_for_status()
-        return resp.json()
+        return self._decode_json_object(resp)

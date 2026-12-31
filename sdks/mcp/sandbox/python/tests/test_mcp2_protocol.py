@@ -481,6 +481,53 @@ async def test_mcp2_command_status_errors_keep_actionable_message(
     assert "command not found: cmd-missing" in _text_content(result)
 
 
+async def test_file_write_rejects_unsupported_encoding_before_connecting(
+    monkeypatch: pytest.MonkeyPatch, invalid_encoding: str
+) -> None:
+    connect = AsyncMock(side_effect=AssertionError("unexpected connection"))
+    monkeypatch.setattr(Sandbox, "connect", connect)
+    async with _client_session() as session:
+        await session.initialize()
+        result = await session.call_tool(
+            "file_write",
+            {
+                "sandbox_id": "sbx-1",
+                "path": "/tmp/example.txt",
+                "content": "hello",
+                "encoding": invalid_encoding,
+                "connect_if_missing": True,
+            },
+        )
+
+    assert result.is_error is True
+    assert f"Unsupported text encoding: {invalid_encoding!r}" in _text_content(result)
+    connect.assert_not_awaited()
+
+
+async def test_file_write_passes_valid_text_encoding_to_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = AsyncMock(id="sbx-1")
+    monkeypatch.setattr(Sandbox, "connect", AsyncMock(return_value=sandbox))
+    async with _client_session() as session:
+        await session.initialize()
+        result = await session.call_tool(
+            "file_write",
+            {
+                "sandbox_id": "sbx-1",
+                "path": "/tmp/example.txt",
+                "content": "café",
+                "encoding": "latin-1",
+                "connect_if_missing": True,
+            },
+        )
+
+    assert result.structured_content == {"status": "written"}
+    sandbox.files.write_file.assert_awaited_once_with(
+        "/tmp/example.txt", "café", encoding="latin-1", mode=755, owner=None, group=None
+    )
+
+
 async def test_mcp2_unknown_tool_is_an_error_result() -> None:
     async with _client_session() as mcp_session:
         await mcp_session.initialize()

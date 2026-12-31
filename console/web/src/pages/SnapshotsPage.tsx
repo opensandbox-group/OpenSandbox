@@ -18,9 +18,10 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { SandboxStateTag } from '../components/SemanticTags';
 import { ApiError, adminApi, sandboxApi, snapshotApi } from '../api/client';
-import type { Snapshot } from '../api/types';
+import type { SandboxImageCatalogItem, Snapshot } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import { formatDateTime } from '../utils/format';
+import { ImagePreheatDialog } from './ImagePreheatDialog';
 
 function snapshotUnavailable(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 403 || error.status === 404 || error.status === 501);
@@ -99,6 +100,8 @@ export function SnapshotsPage() {
   const requestSeq = useRef(0);
   const appliedTenant = useRef<string | undefined>(undefined);
   const [tracking, setTracking] = useState<string[]>([]);
+  const [preheatImage, setPreheatImage] = useState<SandboxImageCatalogItem | null>(null);
+  const [catalogingId, setCatalogingId] = useState<string | null>(null);
   const scope = useRef(0);
   // A list request started before the detail GET can still return Creating.
   const completedDuringLoad = useRef(new Map<string, Snapshot>());
@@ -124,19 +127,32 @@ export function SnapshotsPage() {
     };
   }, [adminTenant, user?.role]);
 
+  const applyTenant = useCallback((next: string | undefined) => {
+    if (appliedTenant.current === next) return;
+    appliedTenant.current = next;
+    // Invalidate the previous tenant's in-flight request before the next load starts.
+    requestSeq.current += 1;
+    // Drop the previous tenant's rows right away so they are never shown under the new tenant.
+    setItems([]);
+    setTotal(0);
+    setUnavailable(false);
+    setLoading(true);
+    setAdminTenant(next);
+    setPage(1);
+  }, []);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      const next = tenantInput.trim() || undefined;
-      if (appliedTenant.current === next) return;
-      appliedTenant.current = next;
-      setAdminTenant(next);
-      setPage(1);
+      applyTenant(tenantInput.trim() || undefined);
     }, 300);
     return () => window.clearTimeout(timer);
-  }, [tenantInput]);
+  }, [applyTenant, tenantInput]);
 
   const load = useCallback(async () => {
     if (user?.role === 'admin' && !adminTenant) {
+      // Invalidate any in-flight request so a late response cannot repopulate the cleared list.
+      requestSeq.current += 1;
+      setLoading(false);
       setItems([]);
       setTotal(0);
       setUnavailable(false);
@@ -163,10 +179,10 @@ export function SnapshotsPage() {
       setTotal(data.pagination?.totalItems ?? data.items?.length ?? 0);
     } catch (e) {
       if (seq !== requestSeq.current) return;
+      setItems([]);
+      setTotal(0);
       if (snapshotUnavailable(e)) {
         setUnavailable(true);
-        setItems([]);
-        setTotal(0);
       } else {
         message.error(e instanceof Error ? e.message : 'Failed to load');
       }
@@ -203,14 +219,17 @@ export function SnapshotsPage() {
     });
   };
 
-  const onCreate = async (values: { sandboxId: string; name?: string }) => {
+  const onCreate = async (values: { sandboxId: string; name?: string; description?: string }) => {
     if (user?.role === 'admin' && !adminTenant) {
       message.warning('Select a tenant');
       return;
     }
     const target = scope.current;
     const sandboxId = values.sandboxId.trim();
-    const body = values.name ? { name: values.name } : undefined;
+    const payloadBody: { name?: string; description?: string } = {};
+    if (values.name?.trim()) payloadBody.name = values.name.trim();
+    if (values.description?.trim()) payloadBody.description = values.description.trim();
+    const body = Object.keys(payloadBody).length > 0 ? payloadBody : undefined;
     try {
       const snapshot = adminTenant
         ? await adminApi.createSnapshot(sandboxId, adminTenant, body)
@@ -228,9 +247,31 @@ export function SnapshotsPage() {
     }
   };
 
+  const onPreheat = async (row: Snapshot) => {
+    setCatalogingId(row.id);
+    try {
+      const item =
+        user?.role === 'admin' && adminTenant
+          ? await adminApi.snapshotCatalogImage(row.id, adminTenant)
+          : await snapshotApi.catalogImage(row.id);
+      setPreheatImage(item);
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : 'Failed to prepare image for preheat');
+    } finally {
+      setCatalogingId(null);
+    }
+  };
+
   const columns: ColumnsType<Snapshot> = [
     { title: 'ID', dataIndex: 'id' },
     { title: 'Name', dataIndex: 'name', render: (v) => v ?? '—' },
+    { title: 'Description', dataIndex: 'description', ellipsis: true, render: (v) => v || '—' },
+    {
+      title: 'Image',
+      dataIndex: 'image',
+      ellipsis: true,
+      render: (v: string | undefined) => (v ? <Typography.Text copyable>{v}</Typography.Text> : '—'),
+    },
     { title: 'Source Sandbox', dataIndex: 'sandboxId' satisfies keyof Snapshot },
     {
       title: 'Status',
@@ -244,9 +285,20 @@ export function SnapshotsPage() {
     {
       title: 'Actions',
       render: (_, r) => (
-        <Button danger size="small" onClick={() => onDelete(r.id)}>
-          Delete
-        </Button>
+        <Space size="small">
+          {r.status?.state === 'Ready' && (
+            <Button
+              size="small"
+              loading={catalogingId === r.id}
+              onClick={() => void onPreheat(r)}
+            >
+              Preheat
+            </Button>
+          )}
+          <Button danger size="small" onClick={() => onDelete(r.id)}>
+            Delete
+          </Button>
+        </Space>
       ),
     },
   ];
@@ -264,12 +316,7 @@ export function SnapshotsPage() {
               style={{ width: 160 }}
               value={tenantInput}
               onChange={(e) => setTenantInput(e.target.value)}
-              onPressEnter={() => {
-                const next = tenantInput.trim() || undefined;
-                appliedTenant.current = next;
-                setAdminTenant(next);
-                setPage(1);
-              }}
+              onPressEnter={() => applyTenant(tenantInput.trim() || undefined)}
             />
           )}
           {(user?.role === 'tenant' || (user?.role === 'admin' && adminTenant)) && (
@@ -319,11 +366,21 @@ export function SnapshotsPage() {
           <Form.Item name="name" label="Name (optional)">
             <Input />
           </Form.Item>
+          <Form.Item name="description" label="Description (optional)">
+            <Input.TextArea rows={2} maxLength={2000} />
+          </Form.Item>
           <Button type="primary" htmlType="submit" block>
             Create
           </Button>
         </Form>
       </Modal>
+      <ImagePreheatDialog
+        image={preheatImage}
+        open={preheatImage !== null}
+        isAdmin={user?.role === 'admin'}
+        lockedTenant={user?.role === 'admin' ? adminTenant : undefined}
+        onClose={() => setPreheatImage(null)}
+      />
     </div>
   );
 }

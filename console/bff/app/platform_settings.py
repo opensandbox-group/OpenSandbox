@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 from pathlib import Path
 from typing import Any, Literal
 
@@ -97,23 +99,26 @@ def persistence_available() -> bool:
     return _PERSIST_MODE in ("file", "db")
 
 
-def _grafana_defaults(_settings: Settings) -> dict[str, Any]:
-    """Grafana embed defaults (PR2 wires env + admin settings API)."""
+def _grafana_defaults(settings: Settings) -> dict[str, Any]:
+    """Grafana embed defaults from env (overridable in Admin platform settings)."""
+    mode = (settings.bff_grafana_embed_mode or "direct").strip().lower()
+    if mode not in ("direct", "proxy"):
+        mode = "direct"
     return {
-        "enabled": False,
-        "baseUrl": "",
-        "dashboardSlug": "opensandbox-pod-node",
-        "dashboardUid": "",
-        "refresh": "30s",
-        "embedMode": "direct",
-        "varNamespace": "var-namespace",
-        "varPod": "var-pod",
-        "varNode": "var-node",
-        "varDatasource": "var-DS_PROM",
-        "datasourceUid": "prometheus",
-        "authProxyEnabled": False,
-        "authProxyUserHeader": "X-WEBAUTH-USER",
-        "embedExpandRows": True,
+        "enabled": bool(settings.bff_grafana_enabled),
+        "baseUrl": (settings.bff_grafana_base_url or "").strip().rstrip("/"),
+        "dashboardSlug": (settings.bff_grafana_dashboard_slug or "opensandbox-pod-node").strip(),
+        "dashboardUid": (settings.bff_grafana_dashboard_uid or "").strip(),
+        "refresh": (settings.bff_grafana_refresh or "30s").strip(),
+        "embedMode": mode,
+        "varNamespace": (settings.bff_grafana_var_namespace or "var-namespace").strip(),
+        "varPod": (settings.bff_grafana_var_pod or "var-pod").strip(),
+        "varNode": (settings.bff_grafana_var_node or "var-node").strip(),
+        "varDatasource": (settings.bff_grafana_var_datasource or "var-DS_PROM").strip(),
+        "datasourceUid": (settings.bff_grafana_datasource_uid or "prometheus").strip(),
+        "authProxyEnabled": bool(settings.bff_grafana_auth_proxy_enabled),
+        "authProxyUserHeader": (settings.bff_grafana_auth_proxy_user_header or "X-WEBAUTH-USER").strip(),
+        "embedExpandRows": bool(settings.bff_grafana_embed_expand_rows),
     }
 
 
@@ -250,15 +255,21 @@ def get_platform_settings(settings: Settings) -> dict[str, Any]:
     }
 
 
-def _validate_grafana_patch(body: dict[str, Any]) -> dict[str, Any]:
+def _validate_grafana_patch(body: dict[str, Any], settings: Settings) -> dict[str, Any]:
     patch: dict[str, Any] = {}
     if "enabled" in body:
         patch["enabled"] = bool(body["enabled"])
     if "baseUrl" in body:
-        patch["baseUrl"] = validate_http_https_base_url(str(body["baseUrl"]), field_name="baseUrl")
+        raw_url = str(body["baseUrl"]).strip()
+        if raw_url:
+            # Apply the same SSRF guard (blocks loopback, link-local, IMDS, CGNAT).
+            patch["baseUrl"] = validate_prometheus_base_url(
+                raw_url,
+                allow_internal=settings.bff_prometheus_allow_internal,
+            )
+        else:
+            patch["baseUrl"] = ""
     for key in (
-        "dashboardSlug",
-        "dashboardUid",
         "refresh",
         "varNamespace",
         "varPod",
@@ -273,6 +284,9 @@ def _validate_grafana_patch(body: dict[str, Any]) -> dict[str, Any]:
             if not val:
                 raise ValueError(f"{key} must be non-empty when set")
             patch[key] = val
+    for key in ("dashboardSlug", "dashboardUid"):
+        if key in body:
+            patch[key] = str(body[key]).strip()
     if "datasourceUid" in body:
         patch["datasourceUid"] = str(body["datasourceUid"]).strip()
     if "embedMode" in body:
@@ -289,6 +303,14 @@ def _validate_grafana_patch(body: dict[str, Any]) -> dict[str, Any]:
         patch["authProxyUserHeader"] = header
     if "embedExpandRows" in body:
         patch["embedExpandRows"] = bool(body["embedExpandRows"])
+
+    effective = _grafana_defaults(settings)
+    effective.update({k: v for k, v in _OVERRIDES.items() if k in GRAFANA_SETTING_KEYS})
+    effective.update(patch)
+    if effective.get("enabled"):
+        for req_key in ("baseUrl", "dashboardSlug", "dashboardUid"):
+            if not str(effective.get(req_key) or "").strip():
+                raise ValueError(f"{req_key} must be non-empty when Grafana monitoring is enabled")
     return patch
 
 
@@ -363,29 +385,44 @@ def _validate_prometheus_url(raw: str, settings: Settings) -> str:
     return validate_prometheus_base_url(raw, allow_internal=settings.bff_prometheus_allow_internal)
 
 
+def _write_platform_settings_file(path: Path, overrides: dict[str, Any]) -> None:
+    """Replace the settings file atomically so a failed write keeps the old content."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(overrides, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def save_platform_settings(settings: Settings, body: dict[str, Any]) -> dict[str, Any]:
     global _OVERRIDES
     if not persistence_available():
         raise RuntimeError(
             "Platform settings are read-only: enable BFF history DB or set BFF_PLATFORM_SETTINGS_PATH",
         )
-    grafana_patch = _validate_grafana_patch(body)
-    _OVERRIDES = {**_OVERRIDES, **grafana_patch}
+    grafana_patch = _validate_grafana_patch(body, settings)
+    next_overrides = {**_OVERRIDES, **grafana_patch}
 
     if "resourceRecommendation" in body:
         rec_patch = _validate_resource_recommendation_patch(body["resourceRecommendation"], settings)
-        current = _OVERRIDES.get("resourceRecommendation")
+        current = next_overrides.get("resourceRecommendation")
         if not isinstance(current, dict):
             current = {}
-        _OVERRIDES["resourceRecommendation"] = apply_recommendation_save(current, rec_patch)
+        next_overrides["resourceRecommendation"] = apply_recommendation_save(current, rec_patch)
 
     if _PERSIST_MODE == "db":
         from app.history.store import save_platform_settings_to_db
 
-        save_platform_settings_to_db(_OVERRIDES)
+        save_platform_settings_to_db(next_overrides)
     elif _PERSIST_MODE == "file":
-        path = Path(settings.bff_platform_settings_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_OVERRIDES, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _write_platform_settings_file(Path(settings.bff_platform_settings_path), next_overrides)
 
+    _OVERRIDES = next_overrides
     return get_platform_settings(settings)

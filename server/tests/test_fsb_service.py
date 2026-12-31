@@ -4303,3 +4303,199 @@ def test_rootfs_http_legacy_pool_falls_back_to_standard_create_and_rejects_overr
     response = client.post("/v1/sandboxes", json=override, headers={"OPEN-SANDBOX-API-KEY": "x"})
     assert response.status_code == 400, response.text
     assert fake.rootfs_request is None
+
+
+@pytest.mark.asyncio
+async def test_fsb_post_create_and_lifecycle_endpoint_resolves_on_event_loop_before_status_converges(
+    http_fsb, tmp_path, monkeypatch, template_artifact
+):
+    from opensandbox_server.services.constants import OPEN_SANDBOX_SECURE_ACCESS_HEADER
+
+    client, fake, fsb = http_fsb
+    key_file = tmp_path / "execd-keys.json"
+    key_file.write_text(
+        json.dumps({"active": "v1", "keys": {"v1": base64.b64encode(b"a" * 32).decode()}})
+    )
+    fsb._app_config.execd = ExecdConfig(auth_signing_key_file=str(key_file))
+    fsb._execd_token_manager = ExecdTokenManager(fsb._app_config.execd)
+    fsb._app_config.ingress = _gateway_config("header")
+    fake.pools[_DEFAULT_POOL] = _pool_cr(handlers=("egress", "runtime-init"))
+
+    service = CompositeSandboxService(Mock(spec=KubernetesSandboxService), fsb)
+    monkeypatch.setattr(lifecycle, "sandbox_service", service)
+
+    # Sync the sandboxes informer before create (mirrors steady-state server operation).
+    informer = fsb._kubernetes_client()._get_informer(
+        "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+    )
+    assert informer._full_resync()
+    api = _annotation_api(fsb)
+
+    patch_seq = 0
+
+    def patch_cr(**kw):
+        nonlocal patch_seq
+        patch_seq += 1
+        patched = deepcopy(fake.crs[(kw["namespace"], kw["name"])])
+        patched["metadata"].setdefault("annotations", {}).update(
+            kw["body"]["metadata"]["annotations"]
+        )
+        patched["metadata"]["resourceVersion"] = f"2-idle-{patch_seq}"
+        fake.crs[(kw["namespace"], kw["name"])] = deepcopy(patched)
+        return patched
+
+    api.patch_namespaced_custom_object.side_effect = patch_cr
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client.app), base_url="http://test"
+    ) as session:
+        created = await session.post(
+            "/v1/sandboxes",
+            json={
+                **template_artifact,
+                "secureAccess": True,
+                "lifecycle": {"idlePolicy": {"idleTimeoutSeconds": 300, "onIdle": "pause"}},
+            },
+        )
+        assert created.status_code == 202, created.text
+        sandbox_id = created.json()["id"]
+
+        # Simulate WATCH delivering the initial spec-only ADDED CR before the
+        # fast-sandbox controller asynchronously patches /status Ready=True.
+        spec_only = deepcopy(fake.crs[("ns-1", sandbox_id)])
+        spec_only["status"] = {}
+        informer._handle_event({"type": "ADDED", "object": spec_only})
+        assert informer.get_if_synced(sandbox_id) is None
+
+        gets_before = api.get_namespaced_custom_object.call_count
+
+        # Exhaust the only worker token so any run_in_threadpool fallback would deadlock.
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        original = limiter.total_tokens
+        limiter.total_tokens = 1
+        try:
+            async with limiter:
+                execd_ep = await asyncio.wait_for(
+                    session.get(f"/v1/sandboxes/{sandbox_id}/endpoints/44772"), timeout=2
+                )
+                app_ep = await asyncio.wait_for(
+                    session.get(f"/v1/sandboxes/{sandbox_id}/endpoints/8080"), timeout=2
+                )
+        finally:
+            limiter.total_tokens = original
+
+        assert api.get_namespaced_custom_object.call_count == gets_before
+        assert execd_ep.status_code == 200
+        assert OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER in execd_ep.json()["headers"]
+        assert OPEN_SANDBOX_SECURE_ACCESS_HEADER in execd_ep.json()["headers"]
+        assert app_ep.status_code == 200
+        assert OPEN_SANDBOX_SECURE_ACCESS_HEADER in app_ep.json()["headers"]
+        assert OPEN_SANDBOX_EXECD_ACCESS_TOKEN_HEADER not in app_ep.json()["headers"]
+
+        # Pause also installs a /status confirmation barrier; endpoint lookup still hits cache.
+        paused = await session.post(f"/v1/sandboxes/{sandbox_id}/pause")
+        assert paused.status_code == 202
+        assert informer.get_if_synced(sandbox_id) is None
+        gets_before = api.get_namespaced_custom_object.call_count
+        paused_ep = await session.get(f"/v1/sandboxes/{sandbox_id}/endpoints/44772")
+        assert paused_ep.status_code == 200
+        assert api.get_namespaced_custom_object.call_count == gets_before
+
+        # Delete installs a non-immutable-preserving barrier so get_cached_endpoint falls back.
+        deleted = await session.delete(f"/v1/sandboxes/{sandbox_id}")
+        assert deleted.status_code == 204
+        assert fsb.get_cached_endpoint(sandbox_id, 44772) is None
+
+        # Verify linearizable 404 when only a concrete resourceVersion token is pending
+        # (e.g., after an idle-activity annotation patch) and the sandbox expires externally.
+        created2 = await session.post(
+            "/v1/sandboxes",
+            json={
+                **template_artifact,
+                "secureAccess": True,
+                "lifecycle": {"idlePolicy": {"idleTimeoutSeconds": 300, "onIdle": "pause"}},
+            },
+        )
+        assert created2.status_code == 202, created2.text
+        sandbox_id2 = created2.json()["id"]
+        ready_cr2 = deepcopy(fake.crs[("ns-1", sandbox_id2)])
+        informer._handle_event({"type": "ADDED", "object": ready_cr2})
+        assert informer.get_if_synced(sandbox_id2) is not None
+
+        patched_resp = await session.patch(
+            f"/v1/sandboxes/{sandbox_id2}/metadata", json={"env": "prod"}
+        )
+        assert patched_resp.status_code == 200, patched_resp.text
+        patched_cr2 = deepcopy(fake.crs[("ns-1", sandbox_id2)])
+        assert list(informer._pending_writes[sandbox_id2]) == [
+            patched_cr2["metadata"]["resourceVersion"]
+        ]
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}/endpoints/44772")).status_code == 200
+
+        # Sandbox expires externally while WATCH lags; live GET /v1/sandboxes/{id} sees 404,
+        # and subsequent endpoint lookup must also return 404 (even if delayed MODIFIED arrives).
+        fake.crs.pop(("ns-1", sandbox_id2))
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}")).status_code == 404
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}/endpoints/44772")).status_code == 404
+        informer._handle_event({"type": "MODIFIED", "object": patched_cr2})
+        assert (await session.get(f"/v1/sandboxes/{sandbox_id2}/endpoints/44772")).status_code == 404
+
+
+def test_fsb_standalone_service_shares_k8s_client_and_warms_sandbox_informer(
+    monkeypatch, fastpath_tls
+):
+    from opensandbox_server.api.schema import CreateSandboxRequest, ImageSpec, ResourceLimits
+
+    ca, key = fastpath_tls
+    fake = _FakeFastPathService()
+    grpc_server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    pb2_grpc.add_FastPathServiceServicer_to_server(fake, grpc_server)
+    port = grpc_server.add_secure_port(
+        "127.0.0.1:0", grpc.ssl_server_credentials([(key.read_bytes(), ca.read_bytes())])
+    )
+    grpc_server.start()
+    monkeypatch.setattr(WorkloadInformer, "start", lambda self: None)
+
+    api = Mock(spec=CustomObjectsApi)
+    fake.pools[_DEFAULT_POOL] = _pool_cr(handlers=("egress", "runtime-init"))
+    api.get_namespaced_custom_object.side_effect = lambda **kw: deepcopy(
+        (fake.pools if kw["plural"] == "sandboxpools" else fake.crs)[(kw["namespace"], kw["name"])]
+    )
+    api.list_namespaced_custom_object.return_value = {"metadata": {"resourceVersion": "1"}, "items": []}
+
+    monkeypatch.setattr(K8sClient, "_load_config", lambda self: None)
+    monkeypatch.setattr(
+        "opensandbox_server.services.k8s.client.client.CustomObjectsApi",
+        lambda *a, **kw: api,
+    )
+    config = AppConfig(
+        runtime=RuntimeConfig(type="kubernetes", execd_image="ghcr.io/opensandbox/execd:latest"),
+        kubernetes=KubernetesRuntimeConfig(
+            namespace="ns-1", fastpath_resource_pool=_DEFAULT_POOL[1]
+        ),
+    )
+    fastpath = FastPathClient(
+        endpoint=f"127.0.0.1:{port}",
+        token_source=Mock(token=lambda: "test-caller"),
+        tls_ca_file=str(ca),
+    )
+    service = FastSandboxService(config, fastpath_client=fastpath)
+    try:
+        req = CreateSandboxRequest(
+            image=ImageSpec(uri="python:3.11"),
+            entrypoint=["sleep", "60"],
+            timeout=600,
+            resourceLimits=ResourceLimits({"cpu": "500m", "memory": "512Mi"}),
+        )
+        asyncio.run(service.create_sandbox(req))
+        assert service._k8s_client is not None
+        assert service._cr_reader._ready_client() is service._k8s_client
+        assert (
+            service._k8s_client._lookup_informer(
+                "sandbox.fast.io", "v1alpha2", "sandboxes", "ns-1"
+            )
+            is not None
+        )
+    finally:
+        service.close()
+        grpc_server.stop(None)

@@ -27,6 +27,7 @@ function shortId(id: string, max = 12): string {
 }
 
 const PLATFORM_PATHS = [
+  '/platform/settings',
   '/platform/health',
   '/platform/version',
   '/platform/k8s/workloads',
@@ -35,6 +36,8 @@ const PLATFORM_PATHS = [
 
 function platformCrumbLabel(pathname: string, t: Translate): string | null {
   switch (pathname) {
+    case '/platform/settings':
+      return t('nav.systemSettings');
     case '/platform/health':
       return t('nav.componentHealth');
     case '/platform/version':
@@ -106,6 +109,14 @@ export function buildRouteBreadcrumbs(
   }
 
   const imageGroup = { title: t('nav.imageMenu') };
+
+  if (pathname === '/images/list') {
+    return [home, imageGroup, { title: t('nav.imageCatalog') }];
+  }
+
+  if (pathname === '/history/images') {
+    return [home, imageGroup, { title: t('nav.imageRunStats') }];
+  }
 
   if (pathname === '/history/mirror-accel') {
     return [home, imageGroup, { title: t('nav.mirrorAccel') }];

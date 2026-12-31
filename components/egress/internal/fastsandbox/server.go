@@ -86,6 +86,10 @@ type fastSandboxPolicyServer struct {
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
 	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
 	vaults          map[subject.Subject]vaultEntry
+	// vaultExportsInFlight tracks active VAULT_EXPORT executions per subject
+	// under s.mu so background key-rotation re-sealing never mutates a local
+	// vault file between VAULT_EXPORT Phase 1 and Phase 3.
+	vaultExportsInFlight map[subject.Subject]int
 	// subjAtt records the latest validated registration attempt, including
 	// failed enforcement, for same-fence comparison and old-IP cleanup.
 	subjAtt map[subject.Subject]actionhandler.NetworkAttachment
@@ -101,6 +105,12 @@ type fastSandboxPolicyServer struct {
 	// vaultFiles owns the per-subject vault files; nil keeps the vault
 	// memory-only (the default, and the sidecar posture).
 	vaultFiles *vaultPersistence
+	// vaultKeyring holds the optional hot-reloading KEK keyring for OSEP-0040
+	// at-rest vault sealing; stored atomically so /healthz stays lock-free.
+	vaultKeyring atomic.Pointer[credentialvault.KeyringWatcher]
+	// vaultResealMu serializes background re-sealing of live local vault files
+	// when activeKid rotates. Never acquired inside s.mu or policyCommitMu.
+	vaultResealMu sync.Mutex
 	// vaultRecovery is the sticky recovery latch: non-nil freezes vault
 	// writes until the process restarts (first reason wins; reads are
 	// lock-free so healthz never contends).
@@ -430,6 +440,9 @@ type healthzResponse struct {
 	// VaultHealthIssue is the non-empty vault-persistence reason (recovery
 	// latch; see fastsandbox_vault_persist.go). Status mirrors its class.
 	VaultHealthIssue string `json:"vaultHealthIssue,omitempty"`
+	// VaultKeyringReloadError surfaces a live keyring Secret hot-reload error
+	// while the last-known-good keyring remains active (OSEP-0040).
+	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`
 	// PolicyHealthIssue is the non-empty policy-persistence reason (recovery
 	// latch; see fastsandbox_policy_persist.go).
 	PolicyHealthIssue string `json:"policyHealthIssue,omitempty"`
@@ -441,54 +454,67 @@ type healthzResponse struct {
 // both; policy actions keep serving regardless. The vault recovery latch
 // reports 503 the same way.
 func (s *fastSandboxPolicyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	keyringReloadErr := s.vaultKeyringCachedReloadError()
 	if s.mitmGate != nil {
 		if reason, down := s.mitmGate.DownReason(); down {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:      "mitm-addon-down",
-				MitmCaDown:  true,
-				MitmCaError: reason,
+				Status:                  "mitm-addon-down",
+				MitmCaDown:              true,
+				MitmCaError:             reason,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if issue := s.vaultHealthIssue(); issue != "" {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:           "vault-unhealthy",
-				VaultHealthIssue: issue,
+				Status:                  "vault-unhealthy",
+				VaultHealthIssue:        issue,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if issue := s.policyHealthIssue(); issue != "" {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:            "policy-unhealthy",
-				PolicyHealthIssue: issue,
+				Status:                  "policy-unhealthy",
+				PolicyHealthIssue:       issue,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if s.mitmGate.MitmPending() {
-			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{Status: "mitmproxy-not-ready"})
+			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
+				Status:                  "mitmproxy-not-ready",
+				VaultKeyringReloadError: keyringReloadErr,
+			})
 			return
 		}
 		shared.WriteJSON(w, http.StatusOK, healthzResponse{
-			Status:            "ok",
-			MitmCaFingerprint: s.mitmGate.CAFingerprint(),
+			Status:                  "ok",
+			MitmCaFingerprint:       s.mitmGate.CAFingerprint(),
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
 	if issue := s.vaultHealthIssue(); issue != "" {
 		shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-			Status:           "vault-unhealthy",
-			VaultHealthIssue: issue,
+			Status:                  "vault-unhealthy",
+			VaultHealthIssue:        issue,
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
 	if issue := s.policyHealthIssue(); issue != "" {
 		shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-			Status:            "policy-unhealthy",
-			PolicyHealthIssue: issue,
+			Status:                  "policy-unhealthy",
+			PolicyHealthIssue:       issue,
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
-	shared.WriteJSON(w, http.StatusOK, healthzResponse{Status: "ok"})
+	shared.WriteJSON(w, http.StatusOK, healthzResponse{
+		Status:                  "ok",
+		VaultKeyringReloadError: keyringReloadErr,
+	})
 }
 
 const activeVaultSubjectHeader = constants.ActiveVaultSubjectHeader
@@ -599,7 +625,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	s.mu.RLock()
 	vp := s.vaultFiles
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -820,9 +846,21 @@ type vaultEntry struct {
 	degraded          string
 	sealed            bool
 	vaultStateUnknown bool
+	// allowLifecyclePurge is true when vaultStateUnknown was caused by a
+	// sealed-envelope decode failure (unknown kid, AEAD decrypt failure, or
+	// scope mismatch). Reads, writes, VAULT_EXPORT, and active interception
+	// still fail closed and the file stays preserved across restarts, while
+	// explicit DELETE /vault and lifecycle purges (REMOVE_BINDING,
+	// changed-fence rebind, stale-IP takeover) are permitted so broken or
+	// retired sealed files never wedge sandbox teardown or IP-slot reuse.
+	allowLifecyclePurge bool
 	// lazyVaultProbe limits retry-on-read to entries first created without a
 	// binding reload; ordinary reload failures still require SET_BINDING replay.
 	lazyVaultProbe bool
+	// localKeyID tracks the non-sensitive key ID (or "plaintext" for legacy v1)
+	// of this subject's committed local vault file so status can report
+	// vaultLocalKeyIds without per-poll disk reads.
+	localKeyID string
 }
 
 // vaultFor returns nil for absent or rebinding subjects. Otherwise the vault
@@ -846,7 +884,7 @@ func (s *fastSandboxPolicyServer) vaultFor(subj subject.Subject) *credentialvaul
 	vp := s.vaultFiles
 	s.mu.RUnlock()
 
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {

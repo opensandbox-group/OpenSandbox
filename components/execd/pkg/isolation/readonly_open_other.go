@@ -18,9 +18,11 @@ package isolation
 
 import "os"
 
-// readOnlyNonBlockingFlags is zero on platforms without a blocking FIFO open.
-const readOnlyNonBlockingFlags = 0
+// nonBlockingOpenFlag is zero on platforms without a blocking FIFO open.
+const nonBlockingOpenFlag = 0
+
+func isNonRegularOpenError(error) bool { return false }
 
 func openReadOnlyFile(name string) (*os.File, error) {
-	return os.OpenFile(name, os.O_RDONLY|readOnlyNonBlockingFlags, 0)
+	return os.OpenFile(name, os.O_RDONLY|nonBlockingOpenFlag, 0)
 }

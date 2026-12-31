@@ -406,6 +406,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 client=self._get_client(), sandbox_id=sandbox_id
             )
             handle_api_error(response_obj, f"Pause sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
         except Exception as e:
             logger.warning(f"Failed to pause sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e
@@ -467,6 +468,7 @@ class SandboxesAdapterSync(SandboxesSync):
                 client=self._get_client(), sandbox_id=sandbox_id
             )
             handle_api_error(response_obj, f"Kill sandbox {sandbox_id}")
+            self.invalidate_endpoint_cache(sandbox_id)
         except Exception as e:
             logger.warning(f"Failed to kill sandbox {sandbox_id}: {e}")
             raise ExceptionConverter.to_sandbox_exception(e) from e

@@ -858,6 +858,40 @@ class TestIsolatedSessionE2E:
         finally:
             await session.delete()
 
+    async def test_delete_directories_and_reject_workspace_root(self):
+        """Exercise DELETE /v1/isolated/session/{sessionId}/directories and root protection."""
+        ts = int(time.time() * 1000)
+        tree_root = f"/tmp/iso_del_dir_{ts}"
+        nested_dir = f"{tree_root}/nested"
+
+        session = await self._create_session(mode="rw", path="/tmp")
+        try:
+            await session.files.create_directories(
+                [WriteEntry(path=nested_dir, mode=755)]
+            )
+            await session.files.write_files(
+                [WriteEntry(path=f"{nested_dir}/item.txt", data="delete-me", mode=644)]
+            )
+
+            entries = await session.files.list_directory(
+                DirectoryListEntry(path=tree_root, depth=2)
+            )
+            assert any(e.path.endswith("item.txt") for e in entries)
+
+            await session.files.delete_directories([tree_root])
+            check = await session.run(
+                f"test -e {tree_root} && echo STILL_EXISTS || echo REMOVED"
+            )
+            assert "REMOVED" in check.text
+
+            # Deleting the isolated workspace root itself must be rejected.
+            with pytest.raises(SandboxApiException) as exc_info:
+                await session.files.delete_directories(["/tmp"])
+            assert exc_info.value.status_code == 500
+            assert "cannot remove workspace root" in str(exc_info.value)
+        finally:
+            await session.delete()
+
     async def test_background_run_exit_code(self):
         session = await self._create_session()
         try:

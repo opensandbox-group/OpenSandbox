@@ -107,6 +107,11 @@ jobs:
         run: |
           make test
 
+      - name: Run task-executor sidecar E2E tests
+        working-directory: kubernetes
+        run: |
+          go test ./test/e2e_task/ -v -ginkgo.v -timeout 10m
+
   required:
     name: Kubernetes CI
     if: always()

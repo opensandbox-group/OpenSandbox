@@ -4544,6 +4544,15 @@ spec:
 				g.Expect(output).To(Equal(poolMatchName))
 			}, 2*time.Minute).Should(Succeed())
 
+			By("verifying pods are allocated to the BatchSandbox")
+			Eventually(func(g Gomega) {
+				cmd := exec.Command("kubectl", "get", "batchsandbox", batchSandboxName, "-n", testNamespace,
+					"-o", "jsonpath={.status.allocated}")
+				output, err := utils.Run(cmd)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(output).To(Equal("1"))
+			}, 2*time.Minute).Should(Succeed())
+
 			By("cleaning up")
 			cmd = exec.Command("kubectl", "delete", "batchsandbox", batchSandboxName, "-n", testNamespace)
 			_, _ = utils.Run(cmd)

@@ -19,13 +19,21 @@ import type {
   K8sEventRow,
   K8sListResponse,
   K8sWorkloadRow,
+  PlatformGrafanaSettings,
   PlatformSummary,
+  PreheatHistoryResponse,
+  PreheatNodesResponse,
+  PreheatStatusResponse,
   PoolItem,
   PoolListResponse,
   PoolUpsertRequest,
   TenantListResponse,
   RuntimeStats,
   Sandbox,
+  SandboxImageCatalogInput,
+  SandboxImageCatalogItem,
+  SandboxImageCatalogResponse,
+  SandboxMonitorResponse,
   SessionUser,
   Snapshot,
   SnapshotListResponse,
@@ -43,6 +51,10 @@ export class ApiError extends Error {
 }
 
 let onUnauthorized: (() => void) | null = null;
+
+// Login endpoints return 401 for invalid credentials; surface the BFF error
+// message instead of treating them as an expired session redirect.
+const AUTH_LOGIN_PATHS = new Set(['/api/auth/tenant', '/api/auth/admin']);
 
 export function setUnauthorizedHandler(handler: () => void) {
   onUnauthorized = handler;
@@ -92,7 +104,7 @@ export async function apiRequest<T>(
     headers,
   });
 
-  if (res.status === 401) {
+  if (res.status === 401 && !AUTH_LOGIN_PATHS.has(path)) {
     onUnauthorized?.();
     throw new ApiError('UNAUTHORIZED', 'Session required', 401);
   }
@@ -264,6 +276,11 @@ export const adminApi = {
       `/api/admin/snapshots/${encodeURIComponent(snapshotId)}?tenant=${encodeURIComponent(tenant)}`,
       { method: 'DELETE' },
     ),
+  snapshotCatalogImage: (snapshotId: string, tenant: string) =>
+    apiRequest<SandboxImageCatalogItem>(
+      `/api/admin/snapshots/${encodeURIComponent(snapshotId)}/catalog-image?tenant=${encodeURIComponent(tenant)}`,
+      { method: 'POST' },
+    ),
   k8sWorkloads: (query: Record<string, string | undefined>) => {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([k, v]) => {
@@ -274,6 +291,10 @@ export const adminApi = {
       `/api/admin/k8s/workloads${qs ? `?${qs}` : ''}`,
     );
   },
+  sandboxMonitor: (sandboxId: string, tenant: string) =>
+    apiRequest<SandboxMonitorResponse>(
+      `/api/admin/sandboxes/${encodeURIComponent(sandboxId)}/monitor?tenant=${encodeURIComponent(tenant)}`,
+    ),
   k8sEvents: (query: Record<string, string | undefined>) => {
     const params = new URLSearchParams();
     Object.entries(query).forEach(([k, v]) => {
@@ -296,6 +317,10 @@ export const snapshotApi = {
   },
   remove: (id: string) =>
     apiRequest<void>(`/api/snapshots/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  catalogImage: (id: string) =>
+    apiRequest<SandboxImageCatalogItem>(`/api/snapshots/${encodeURIComponent(id)}/catalog-image`, {
+      method: 'POST',
+    }),
 };
 
 function poolPath(tenant: ConsoleTenant, name?: string) {
@@ -318,6 +343,59 @@ export const poolApi = {
 export const platformApi = {
   version: () => apiRequest<Record<string, unknown>>('/api/version'),
   bffHealth: () => apiRequest<{ status: string }>('/health'),
+};
+
+export const imageCatalogApi = {
+  list: () => apiRequest<SandboxImageCatalogResponse>('/api/images/catalog'),
+  create: (body: SandboxImageCatalogInput) =>
+    apiRequest<SandboxImageCatalogItem>('/api/images/catalog', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  update: (id: string, body: SandboxImageCatalogInput) =>
+    apiRequest<SandboxImageCatalogItem>(`/api/images/catalog/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  remove: (id: string) =>
+    apiRequest<void>(`/api/images/catalog/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  preheatNodes: (id: string, tenant?: string) => {
+    const params = new URLSearchParams();
+    if (tenant) params.set('tenant', tenant);
+    const qs = params.toString();
+    return apiRequest<PreheatNodesResponse>(
+      `/api/images/catalog/${encodeURIComponent(id)}/preheat/nodes${qs ? `?${qs}` : ''}`,
+    );
+  },
+  startPreheat: (id: string, nodeNames: string[], tenant?: string) =>
+    apiRequest<PreheatStatusResponse>(`/api/images/catalog/${encodeURIComponent(id)}/preheat`, {
+      method: 'POST',
+      body: JSON.stringify({ nodeNames, ...(tenant ? { tenant } : {}) }),
+    }),
+  preheatHistory: (id: string) =>
+    apiRequest<PreheatHistoryResponse>(`/api/images/catalog/${encodeURIComponent(id)}/preheats`),
+  getPreheat: (preheatId: string, tenant?: string) => {
+    const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : '';
+    return apiRequest<PreheatStatusResponse>(
+      `/api/images/catalog/preheats/${encodeURIComponent(preheatId)}${qs}`,
+    );
+  },
+};
+
+export const platformSettingsApi = {
+  get: () => apiRequest<PlatformGrafanaSettings>('/api/admin/platform/settings'),
+  update: (body: Partial<PlatformGrafanaSettings>) =>
+    apiRequest<PlatformGrafanaSettings>('/api/admin/platform/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+};
+
+export const monitorApi = {
+  getSandboxMonitor: (sandboxId: string) =>
+    apiRequest<SandboxMonitorResponse>(
+      `/api/sandboxes/${encodeURIComponent(sandboxId)}/monitor`,
+    ),
 };
 
 export const historyApi = {

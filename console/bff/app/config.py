@@ -69,6 +69,27 @@ class Settings(BaseSettings):
     bff_prometheus_url: str = ""
     # Optional JSON file when history DB is disabled (Admin PATCH persistence)
     bff_platform_settings_path: str = ""
+    # Optional Grafana embed defaults (overridable in Admin platform settings)
+    bff_grafana_enabled: bool = False
+    bff_grafana_base_url: str = ""
+    bff_grafana_dashboard_slug: str = "opensandbox-pod-node"
+    bff_grafana_dashboard_uid: str = ""
+    bff_grafana_refresh: str = "30s"
+    bff_grafana_embed_mode: str = "direct"
+    bff_grafana_var_namespace: str = "var-namespace"
+    bff_grafana_var_pod: str = "var-pod"
+    bff_grafana_var_node: str = "var-node"
+    bff_grafana_var_datasource: str = "var-DS_PROM"
+    bff_grafana_datasource_uid: str = "prometheus"
+    bff_grafana_auth_proxy_enabled: bool = False
+    bff_grafana_auth_proxy_user_header: str = "X-WEBAUTH-USER"
+    bff_grafana_embed_expand_rows: bool = True
+    # Optional JSON file for the sandbox image catalog when history DB is disabled
+    bff_image_catalog_path: str = ""
+    # Repository without a tag. Snapshot images are recorded as <registry>:<namespace>-<sandbox id>.
+    bff_snapshot_image_registry: str = ""
+    # Pause container image used by node image preheat pods (override in air-gapped clusters).
+    bff_preheat_pause_image: str = "registry.k8s.io/pause:3.9"
 
     @property
     def cors_origins_list(self) -> list[str]:

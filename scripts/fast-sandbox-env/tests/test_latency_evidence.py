@@ -372,6 +372,52 @@ trap 'on_error test' ERR
                 else:
                     self.assertIn("recorded no durable checkpoint (manifestRef: oci-provisional://", proc.stderr)
 
+    @unittest.skipUnless(shutil.which("jq"), "jq is required for the P2P verifier")
+    def test_preheat_counts_wire_bytes_for_coalesced_reads(self):
+        definitions = r'''
+RUSTFS_BUCKET=images
+TEMPLATE_ID=test
+fail() { echo "$*" >&2; exit 1; }
+osb_api() { echo '{"status":{"manifest_ref":"s3://images/publish/manifest.json"}}'; }
+rc() {
+    case "$3" in
+        */rootfs.ext4) echo '{"size_bytes":4294967296}' ;;
+        */memory.snap) echo '{"size_bytes":536870912}' ;;
+        */vmstate.snap) echo '{"size_bytes":15271}' ;;
+    esac
+}
+runtime_pods() { echo "$PODS"; }
+kubectl() {
+    if [[ "$4" == a ]]; then
+        echo 'dart_block_source_total{source="origin"} 1209'
+        echo "dart_bytes_total{direction=\"origin_in\"} $FIRST"
+    else
+        echo 'dart_block_source_total{source="origin"} 815'
+        echo "dart_bytes_total{direction=\"origin_in\"} $SECOND"
+    fi
+    echo 'dart_bytes_total{direction="client"} 4831853479'
+    echo "dart_bytes_total{direction=\"peer_in\"} $PEER"
+}
+'''
+        definitions += shell_function("dart_byte_counters") + "\n" + shell_function("p2p_evidence")
+        for pods, first, second, peer, error in (
+            ("a", "4831853479", "", "0", None),
+            ("a b", "2684369831", "2147483648", "2147483648", None),
+            ("a b", "4831853479", "4831853479", "0", "origin amplified"),
+            ("a b", "2684369831", "2147483647", "2147483648", "cluster origin"),
+            ("a b", "2684369831", "2147483648", "0", "no peer traffic"),
+            ("a b", "4831853479", "", "2147483648", "missing DART transfer counters"),
+        ):
+            with self.subTest(pods=pods, second=second, peer=peer):
+                proc = self.run_shell("p2p_evidence preheat", definitions, PODS=pods,
+                                      FIRST=first, SECOND=second, PEER=peer)
+                if error:
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(error, proc.stderr)
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertIn("origin=4831853479/4831853479 bytes", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -296,9 +296,47 @@ test("wake retry: non-503 errors are untouched", async () => {
 
 test("wake retry: isWakeTimeoutResponse follows header-only recognition", () => {
   assert.ok(isWakeTimeoutResponse(markedResponse()));
+  assert.ok(isWakeTimeoutResponse(markedResponse({ status: 429 })));
   assert.ok(!isWakeTimeoutResponse(markedResponse({ marker: "other" })));
   assert.ok(!isWakeTimeoutResponse(new Response(null, { status: 503 })));
+  assert.ok(!isWakeTimeoutResponse(new Response(null, { status: 429 })));
   assert.ok(!isWakeTimeoutResponse(markedResponse({ status: 500 })));
+});
+
+test("wake retry: marked 429 on POST retries and exhaustion preserves statusCode 429", async () => {
+  const { fetch, calls } = stubFetch([
+    markedResponse({ status: 429 }),
+    new Response("ok", { status: 200 }),
+  ]);
+  const wrapped = createWakeRetryFetch({ baseFetch: fetch, wakeRetry: POLICY });
+  const res = await wrapped("http://example/v1/x", { method: "POST", body: "x" });
+  assert.equal(res.status, 200);
+  assert.equal(calls.length, 2);
+
+  const { fetch: exhaustedFetch, calls: exhaustedCalls } = stubFetch([
+    markedResponse({ status: 429 }),
+    markedResponse({ status: 429 }),
+  ]);
+  const wrappedExhausted = createWakeRetryFetch({
+    baseFetch: exhaustedFetch,
+    wakeRetry: { enabled: true, maxAttempts: 2, overallDeadlineSeconds: 60 },
+  });
+  await assert.rejects(
+    () => wrappedExhausted("http://example/v1/x", { method: "POST", body: "x" }),
+    (err) =>
+      err instanceof SandboxWakeTimeoutException &&
+      err.statusCode === 429 &&
+      err.attempts === 2,
+  );
+  assert.equal(exhaustedCalls.length, 2);
+});
+
+test("wake retry: bare 429 on POST is returned untouched", async () => {
+  const { fetch, calls } = stubFetch([new Response("rate limited", { status: 429 })]);
+  const wrapped = createWakeRetryFetch({ baseFetch: fetch, wakeRetry: POLICY });
+  const res = await wrapped("http://example/v1/x", { method: "POST", body: "x" });
+  assert.equal(res.status, 429);
+  assert.equal(calls.length, 1);
 });
 
 test("parseRetryAfterMs handles delta-seconds, HTTP-dates, and junk", () => {

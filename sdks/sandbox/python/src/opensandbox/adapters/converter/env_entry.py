@@ -72,6 +72,12 @@ def build_set_env_command(key: str, value: str) -> str:
                 ">&2; exit 1; fi"
             ),
             'mkdir -p "$(dirname "$EXECD_ENVS")"',
+            # Command substitution strips LF. If tail fails, execd ignores extra blank lines.
+            'if [ -s "$EXECD_ENVS" ]; then',
+            '  if ! last=$(tail -c 1 2>/dev/null < "$EXECD_ENVS") || [ -n "$last" ]; then',
+            "    printf '\\n' >> \"$EXECD_ENVS\" || exit 1",
+            "  fi",
+            "fi",
             f"printf '%s\\n' {_shell_quote(entry)} >> \"$EXECD_ENVS\"",
         ]
     )

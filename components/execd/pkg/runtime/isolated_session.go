@@ -388,12 +388,21 @@ func (s *isolatedSession) start() error {
 	return nil
 }
 
+// errBwrapExitedEarly is a session whose process ended before its shell was ready.
+var errBwrapExitedEarly = errors.New("bwrap process exited immediately after start")
+
 // waitForShell installs the interrupt trap in the new shell and waits until the
 // shell confirms it, so that cancelling the first run cannot kill the shell. It
 // fails as soon as the output, the process or the lifecycle ends.
 func (s *isolatedSession) waitForShell(stdout *os.File, lifecycle isolation.WorkloadLifecycle) error {
 	if _, err := io.WriteString(s.stdin, interruptTrapScript+"echo "+shellReadyMarker+"\n"); err != nil {
-		return fmt.Errorf("write to isolated session shell: %w", err)
+		if !errors.Is(err, syscall.EPIPE) {
+			return fmt.Errorf("write to isolated session shell: %w", err)
+		}
+		// Nothing read the script: the shell's end of the pipe is closed, so the
+		// session has ended. Report that rather than the write, since the exit
+		// may not be observed yet for start to name it instead.
+		return errBwrapExitedEarly
 	}
 	if err := stdout.SetReadDeadline(time.Now().Add(isolatedSessionStartupTimeout)); err != nil {
 		return fmt.Errorf("set isolated session startup deadline: %w", err)
@@ -435,7 +444,7 @@ func (s *isolatedSession) waitForShell(stdout *os.File, lifecycle isolation.Work
 		return fmt.Errorf("wait for isolated session shell: %w", err)
 	}
 	if !ready {
-		return errors.New("bwrap process exited immediately after start")
+		return errBwrapExitedEarly
 	}
 	if output := bytes.TrimSuffix(s.startupOutput, []byte(shellReadyMarker)); len(output) > 0 {
 		log.Warn("isolated session %s: output during startup: %s", s.id, output)
@@ -492,7 +501,7 @@ func (s *isolatedSession) startupTerminalError(
 ) error {
 	select {
 	case <-s.processWaited:
-		return fmt.Errorf("bwrap process exited immediately after start")
+		return errBwrapExitedEarly
 	default:
 	}
 	return lifecycleStartupError(lifecycle)

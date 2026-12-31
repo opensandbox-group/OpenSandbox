@@ -28,6 +28,8 @@ import { PoolsPage } from './pages/PoolsPage';
 import { SandboxCreatePage } from './pages/SandboxCreatePage';
 import { SandboxDetailPage } from './pages/SandboxDetailPage';
 import { SandboxHistoryPage } from './pages/SandboxHistoryPage';
+import { SandboxImageListPage } from './pages/SandboxImageListPage';
+import { SandboxImageStatsPage } from './pages/SandboxImageStatsPage';
 import { SandboxListPage } from './pages/SandboxListPage';
 import { SandboxResourceRecommendationPage } from './pages/SandboxResourceRecommendationPage';
 import { SandboxShellPage } from './pages/SandboxShellPage';
@@ -36,6 +38,7 @@ import { TenantUsagePage } from './pages/TenantUsagePage';
 import { ComponentHealthPage } from './pages/platform/ComponentHealthPage';
 import { K8sEventsPage } from './pages/platform/K8sEventsPage';
 import { K8sWorkloadsPage } from './pages/platform/K8sWorkloadsPage';
+import { SystemSettingsPage } from './pages/platform/SystemSettingsPage';
 import { VersionPage } from './pages/platform/VersionPage';
 
 const consoleTheme = {
@@ -91,6 +94,8 @@ function ConsoleApp() {
                 element={<SandboxResourceRecommendationPage />}
               />
               <Route path="history/mirror-accel" element={<MirrorAccelPage />} />
+              <Route path="images/list" element={<SandboxImageListPage />} />
+              <Route path="history/images" element={<SandboxImageStatsPage />} />
               <Route path="history/usage" element={<TenantUsagePage />} />
               <Route path="sandboxes/:id" element={<SandboxDetailPage />} />
               <Route
@@ -113,6 +118,14 @@ function ConsoleApp() {
               <Route path="diagnostics" element={<DiagnosticsPage />} />
               <Route path="platform/health" element={<ComponentHealthPage />} />
               <Route path="platform/version" element={<VersionPage />} />
+              <Route
+                path="platform/settings"
+                element={
+                  <RequireAdmin>
+                    <SystemSettingsPage />
+                  </RequireAdmin>
+                }
+              />
               <Route
                 path="platform/k8s/workloads"
                 element={

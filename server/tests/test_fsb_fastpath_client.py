@@ -1028,7 +1028,7 @@ def test_fsb_create_cancellation_rollback_and_rejection_guard(cancellation_mode:
         invalidate=lambda ns: None,
         track_write=lambda ns, resp: None,
         track_delete=lambda ns, sid, resp=None: tracked_deletes.append((ns, sid)),
-        track_external_write=lambda ns, sid, *, expected_uid=None, confirm=None: tracked_writes.append(
+        track_external_write=lambda ns, sid, *, expected_uid=None, confirm=None, preserves_immutable=False: tracked_writes.append(
             (ns, sid, expected_uid)
         ),
         close=lambda: None,
