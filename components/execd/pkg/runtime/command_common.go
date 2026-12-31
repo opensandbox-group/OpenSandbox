@@ -50,7 +50,7 @@ func (c *Controller) newCommandID(request *ExecuteCodeRequest) string {
 }
 
 // tailStdPipe streams appended log data until the process finishes.
-func (c *Controller) tailStdPipe(file string, onExecute func(text string), done <-chan struct{}) error {
+func (c *Controller) tailStdPipe(file *os.File, onExecute func(text string), done <-chan struct{}) error {
 	var tail commandOutputTail
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
@@ -118,6 +118,22 @@ func (c *Controller) stdLogDescriptor(session string) (io.WriteCloser, io.WriteC
 		return nil, nil, err
 	}
 
+	return stdout, stderr, nil
+}
+
+// openStdLogReaders opens the files stdLogDescriptor created for reading. Call
+// it before the command starts: the command may remove them, and an open
+// descriptor still reads everything written.
+func (c *Controller) openStdLogReaders(session string) (stdout, stderr *os.File, err error) {
+	stdout, err = os.Open(c.stdoutFileName(session))
+	if err != nil {
+		return nil, nil, err
+	}
+	stderr, err = os.Open(c.stderrFileName(session))
+	if err != nil {
+		_ = stdout.Close()
+		return nil, nil, err
+	}
 	return stdout, stderr, nil
 }
 
@@ -312,8 +328,8 @@ type commandOutputTail struct {
 	pending bytes.Buffer
 }
 
-func (t *commandOutputTail) read(path string, onExecute func(string), flushIncomplete bool) error {
-	err := t.readAvailable(path, onExecute)
+func (t *commandOutputTail) read(file *os.File, onExecute func(string), flushIncomplete bool) error {
+	err := t.readAvailable(file, onExecute)
 	// Flush pending bytes even on I/O errors. A deferred flush would retry a panicking callback.
 	if flushIncomplete && t.pending.Len() > 0 {
 		onExecute(t.pending.String())
@@ -322,13 +338,7 @@ func (t *commandOutputTail) read(path string, onExecute func(string), flushIncom
 	return err
 }
 
-func (t *commandOutputTail) readAvailable(path string, onExecute func(string)) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
+func (t *commandOutputTail) readAvailable(file *os.File, onExecute func(string)) error {
 	if _, err := file.Seek(t.offset, io.SeekStart); err != nil {
 		return err
 	}

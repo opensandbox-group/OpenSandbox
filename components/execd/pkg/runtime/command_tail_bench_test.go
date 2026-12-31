@@ -29,8 +29,9 @@ func BenchmarkCommandOutputIdlePollAfterStatic1MiB(b *testing.B) {
 		b.Fatal(err)
 	}
 
+	output := openOutput(b, path)
 	var tail commandOutputTail
-	tail.read(path, func(string) {
+	tail.read(output, func(string) {
 		b.Fatal("unterminated output emitted without a flush")
 	}, false)
 	if tail.offset != int64(len(content)) {
@@ -40,7 +41,7 @@ func BenchmarkCommandOutputIdlePollAfterStatic1MiB(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tail.read(path, func(string) {
+		tail.read(output, func(string) {
 			b.Fatal("unterminated output emitted without a flush")
 		}, false)
 	}
@@ -59,6 +60,7 @@ func BenchmarkCommandOutputGrowing1MiBLine(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer file.Close()
+	output := openOutput(b, path)
 
 	const (
 		appendCount = 16
@@ -84,7 +86,7 @@ func BenchmarkCommandOutputGrowing1MiBLine(b *testing.B) {
 				b.Fatal(err)
 			}
 			b.StartTimer()
-			tail.read(path, func(s string) {
+			tail.read(output, func(s string) {
 				lines++
 				outputBytes += len(s)
 			}, false)
@@ -94,7 +96,7 @@ func BenchmarkCommandOutputGrowing1MiBLine(b *testing.B) {
 			b.Fatal(err)
 		}
 		b.StartTimer()
-		tail.read(path, func(s string) {
+		tail.read(output, func(s string) {
 			lines++
 			outputBytes += len(s)
 		}, false)
@@ -118,6 +120,7 @@ func BenchmarkCommandOutputShortLines100(b *testing.B) {
 		b.Fatal(err)
 	}
 
+	output := openOutput(b, path)
 	var pos int64
 	var lines, outputBytes int
 
@@ -126,7 +129,7 @@ func BenchmarkCommandOutputShortLines100(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		lines, outputBytes = 0, 0
 		var tail commandOutputTail
-		tail.read(path, func(s string) {
+		tail.read(output, func(s string) {
 			lines++
 			outputBytes += len(s)
 		}, false)

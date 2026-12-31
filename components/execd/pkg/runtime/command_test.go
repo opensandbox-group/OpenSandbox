@@ -30,6 +30,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func openOutput(tb testing.TB, path string) *os.File {
+	tb.Helper()
+	file, err := os.Open(path)
+	require.NoError(tb, err)
+	tb.Cleanup(func() { _ = file.Close() })
+	return file
+}
+
 func TestCommandOutputTail_PreservesCRAndLF(t *testing.T) {
 	tmp := t.TempDir()
 	logFile := filepath.Join(tmp, "stdout.log")
@@ -38,8 +46,9 @@ func TestCommandOutputTail_PreservesCRAndLF(t *testing.T) {
 	require.NoError(t, os.WriteFile(logFile, []byte(initial), 0o644))
 
 	var got []string
+	output := openOutput(t, logFile)
 	var tail commandOutputTail
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 
 	want := []string{"line1\n", "prog 10%\r", "prog 20%\r", "prog 30%\n", "last\n"}
 	require.Len(t, got, len(want))
@@ -56,7 +65,7 @@ func TestCommandOutputTail_PreservesCRAndLF(t *testing.T) {
 	_ = f.Close()
 
 	got = got[:0]
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 	want = []string{"tail1\r", "\n", "tail2\n"}
 	require.Len(t, got, len(want))
 	for i := range want {
@@ -74,8 +83,9 @@ func TestCommandOutputTail_LongLine(t *testing.T) {
 	require.NoError(t, os.WriteFile(logFile, []byte(longLine), 0o644))
 
 	var got []string
+	output := openOutput(t, logFile)
 	var tail commandOutputTail
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 
 	require.Len(t, got, 1, "expected one token")
 	require.Equal(t, longLine, got[0], "long line mismatch")
@@ -91,8 +101,9 @@ func TestCommandOutputTail_SplitsLineWithoutNewline(t *testing.T) {
 	require.NoError(t, os.WriteFile(logFile, []byte(content), 0o644))
 
 	var got []string
+	output := openOutput(t, logFile)
 	var tail commandOutputTail
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 
 	require.Len(t, got, 2, "expected the line to be delivered in bounded pieces")
 	for i, piece := range got {
@@ -101,7 +112,7 @@ func TestCommandOutputTail_SplitsLineWithoutNewline(t *testing.T) {
 	}
 	require.LessOrEqual(t, tail.pending.Len(), maxScanLineBytes, "unfinished output must stay bounded")
 
-	tail.read(logFile, func(s string) { got = append(got, s) }, true)
+	tail.read(output, func(s string) { got = append(got, s) }, true)
 	require.Equal(t, content, strings.Join(got, ""))
 }
 
@@ -112,35 +123,37 @@ func TestCommandOutputTail_FlushesTrailingLine(t *testing.T) {
 	err := os.WriteFile(file, content, 0o644)
 	assert.NoError(t, err)
 
+	output := openOutput(t, file)
 	var tail commandOutputTail
 	var lines []string
 	onExecute := func(text string) {
 		lines = append(lines, text)
 	}
 
-	tail.read(file, onExecute, false)
+	tail.read(output, onExecute, false)
 	assert.Equal(t, int64(len(content)), tail.offset)
 	assert.Equal(t, []string{"line1\n"}, lines)
 
-	require.NoError(t, tail.read(file, onExecute, true))
+	require.NoError(t, tail.read(output, onExecute, true))
 	assert.Equal(t, []string{"line1\n", "lastline-without-newline"}, lines)
 	assert.Equal(t, string(content), strings.Join(lines, ""))
-	require.NoError(t, tail.read(file, onExecute, true))
+	require.NoError(t, tail.read(output, onExecute, true))
 	assert.Len(t, lines, 2, "final flush must not duplicate output")
 	assert.Zero(t, tail.pending.Cap())
 }
 
-func TestCommandOutputTail_FinalOpenFailureFlushesPending(t *testing.T) {
+func TestCommandOutputTail_FinalReadFailureFlushesPending(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stdout.log")
 	require.NoError(t, os.WriteFile(path, []byte("partial"), 0o600))
+	output := openOutput(t, path)
 	var tail commandOutputTail
 	var got []string
 	emit := func(s string) { got = append(got, s) }
-	require.NoError(t, tail.read(path, emit, false))
+	require.NoError(t, tail.read(output, emit, false))
 	require.Empty(t, got)
 
-	require.NoError(t, os.Remove(path))
-	require.ErrorIs(t, tail.read(path, emit, true), os.ErrNotExist)
+	require.NoError(t, output.Close())
+	require.ErrorIs(t, tail.read(output, emit, true), os.ErrClosed)
 	require.Equal(t, []string{"partial"}, got)
 	require.Zero(t, tail.pending.Len())
 }
@@ -148,10 +161,11 @@ func TestCommandOutputTail_FinalOpenFailureFlushesPending(t *testing.T) {
 func TestCommandOutputTail_FinalReadDoesNotRetryPanickingCallback(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "stdout.log")
 	require.NoError(t, os.WriteFile(path, []byte("hello\n"), 0o600))
+	output := openOutput(t, path)
 	var tail commandOutputTail
 	var got []string
 	require.PanicsWithValue(t, "callback failed", func() {
-		_ = tail.read(path, func(text string) {
+		_ = tail.read(output, func(text string) {
 			got = append(got, text)
 			panic("callback failed")
 		}, true)
@@ -169,8 +183,8 @@ func TestCommandOutputTail_SeekAndReadErrors(t *testing.T) {
 	emit := func(string) { t.Fatal("unexpected output") }
 	stdout := commandOutputTail{offset: -1}
 	var stderr commandOutputTail
-	seekErr := stdout.read(path, emit, true)
-	readErr := stderr.read(dir, emit, true)
+	seekErr := stdout.read(openOutput(t, path), emit, true)
+	readErr := stderr.read(openOutput(t, dir), emit, true)
 	require.Equal(t, []string{"failed to seek stdout", "failed to read stderr"},
 		commandOutputErrors("test", seekErr, readErr))
 }
@@ -184,8 +198,9 @@ func TestCommandOutputTail_PreservesBlankLines(t *testing.T) {
 	require.NoError(t, os.WriteFile(logFile, []byte(initial), 0o644))
 
 	var got []string
+	output := openOutput(t, logFile)
 	var tail commandOutputTail
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 
 	want := []string{"a\n", "\n", "b\n", "\n", "\n", "c\n", "\r", "\n", "d\n"}
 	require.Equal(t, want, got)
@@ -201,10 +216,11 @@ func TestCommandOutputTail_PreservesCRLFAcrossPolls(t *testing.T) {
 	require.NoError(t, os.WriteFile(logFile, []byte("a\r"), 0o644))
 
 	var got []string
+	output := openOutput(t, logFile)
 	var tail commandOutputTail
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 	require.Equal(t, []string{"a\r"}, got)
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 	require.Equal(t, []string{"a\r"}, got)
 
 	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -213,7 +229,7 @@ func TestCommandOutputTail_PreservesCRLFAcrossPolls(t *testing.T) {
 	require.NoError(t, err)
 	_ = f.Close()
 
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 	require.Equal(t, []string{"a\r", "\n", "b\n"}, got)
 	require.Equal(t, "a\r\nb\n", strings.Join(got, ""))
 }
@@ -227,8 +243,9 @@ func TestCommandOutputTail_PreservesBlankCRLFAcrossPolls(t *testing.T) {
 	require.NoError(t, os.WriteFile(logFile, []byte("\r"), 0o644))
 
 	var got []string
+	output := openOutput(t, logFile)
 	var tail commandOutputTail
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 	require.Equal(t, []string{"\r"}, got)
 
 	f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -237,7 +254,7 @@ func TestCommandOutputTail_PreservesBlankCRLFAcrossPolls(t *testing.T) {
 	require.NoError(t, err)
 	_ = f.Close()
 
-	tail.read(logFile, func(s string) { got = append(got, s) }, false)
+	tail.read(output, func(s string) { got = append(got, s) }, false)
 	require.Equal(t, []string{"\r", "\n"}, got)
 	require.Equal(t, "\r\n", strings.Join(got, ""))
 }
@@ -248,6 +265,7 @@ func TestCommandOutputTail_RetainsGrowingLine(t *testing.T) {
 	require.NoError(t, err)
 	defer file.Close()
 
+	output := openOutput(t, path)
 	var tail commandOutputTail
 	var got []string
 	emit := func(s string) { got = append(got, s) }
@@ -256,23 +274,25 @@ func TestCommandOutputTail_RetainsGrowingLine(t *testing.T) {
 		_, err := file.WriteString(chunk)
 		require.NoError(t, err)
 		for poll := 0; poll < 3; poll++ {
-			tail.read(path, emit, false)
+			tail.read(output, emit, false)
 			require.Equal(t, int64(i*len(chunk)), tail.offset)
 			require.Equal(t, strings.Repeat(chunk, i), tail.pending.String())
 			require.Empty(t, got)
 		}
 	}
-	// A failed open must leave the unfinished output intact.
-	require.ErrorIs(t, tail.read(path+".missing", emit, false), os.ErrNotExist)
+	// A failed read must leave the unfinished output intact.
+	closed := openOutput(t, path)
+	require.NoError(t, closed.Close())
+	require.ErrorIs(t, tail.read(closed, emit, false), os.ErrClosed)
 	require.Equal(t, int64(4*len(chunk)), tail.offset)
 	require.Equal(t, strings.Repeat(chunk, 4), tail.pending.String())
 
 	_, err = file.WriteString("\nnext\n")
 	require.NoError(t, err)
-	tail.read(path, emit, false)
+	tail.read(output, emit, false)
 	require.Equal(t, []string{strings.Repeat(chunk, 4) + "\n", "next\n"}, got)
 	require.Zero(t, tail.pending.Cap())
-	tail.read(path, emit, true)
+	tail.read(output, emit, true)
 	require.Len(t, got, 2)
 }
 
@@ -281,22 +301,23 @@ func TestCommandOutputTail_ReleasesCompletedLineCapacity(t *testing.T) {
 	longLine := strings.Repeat("x", 1<<20)
 	require.NoError(t, os.WriteFile(path, []byte(longLine+"\nprompt"), 0o600))
 
+	output := openOutput(t, path)
 	var tail commandOutputTail
 	var got []string
 	emit := func(s string) { got = append(got, s) }
-	tail.read(path, emit, false)
+	tail.read(output, emit, false)
 	require.Equal(t, []string{longLine + "\n"}, got)
 	require.Equal(t, "prompt", tail.pending.String())
 	require.LessOrEqual(t, tail.pending.Cap(), 4096, "a short fragment must not retain the completed line's storage")
 
-	tail.read(path, emit, false)
+	tail.read(output, emit, false)
 	require.Len(t, got, 1)
 	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
 	require.NoError(t, err)
 	_, err = file.WriteString(" continued\n")
 	require.NoError(t, err)
 	require.NoError(t, file.Close())
-	tail.read(path, emit, true)
+	tail.read(output, emit, true)
 	require.Equal(t, []string{longLine + "\n", "prompt continued\n"}, got)
 	require.Equal(t, int64(len(longLine+"\nprompt continued\n")), tail.offset)
 	require.Zero(t, tail.pending.Cap())
