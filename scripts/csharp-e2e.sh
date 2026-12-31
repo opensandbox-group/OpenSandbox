@@ -56,7 +56,7 @@ e2e_start_server
 
 export OPENSANDBOX_TEST_DOMAIN="localhost:8080"
 export OPENSANDBOX_TEST_PROTOCOL="http"
-export OPENSANDBOX_TEST_API_KEY=""
+export OPENSANDBOX_TEST_API_KEY="${OPENSANDBOX_TEST_API_KEY:-e2e-test}"
 export OPENSANDBOX_SANDBOX_DEFAULT_IMAGE="opensandbox/code-interpreter:${TAG}"
 
 mkdir -p tests/csharp/build/test-results
