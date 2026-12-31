@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/auth"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
@@ -51,7 +52,12 @@ func WithToken(token string) ClientOption {
 	}
 }
 
+func normalizeBaseURL(baseURL string) string {
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
 func NewClient(baseURL string, options ...ClientOption) *Client {
+	baseURL = normalizeBaseURL(baseURL)
 	client := &Client{
 		BaseURL:    baseURL,
 		httpClient: http.DefaultClient,
@@ -125,13 +131,13 @@ func (c *Client) DeleteSession(sessionId string) error {
 }
 
 func (c *Client) ConnectToKernel(kernelId string) error {
-	parsedURL, err := url.Parse(c.BaseURL)
+	parsedURL, err := url.Parse(normalizeBaseURL(c.BaseURL))
 	if err != nil {
 		return fmt.Errorf("invalid base URL: %w", err)
 	}
 
 	scheme := "ws"
-	if parsedURL.Scheme == "https" {
+	if strings.EqualFold(parsedURL.Scheme, "https") || strings.EqualFold(parsedURL.Scheme, "wss") {
 		scheme = "wss"
 	}
 
@@ -139,16 +145,25 @@ func (c *Client) ConnectToKernel(kernelId string) error {
 	if sessionID := c.executeClient.SessionID(); sessionID != "" {
 		query.Set("session_id", sessionID)
 	}
-	if c.Auth.Token != "" {
+	if c.Auth != nil && c.Auth.Token != "" {
 		query.Set("token", c.Auth.Token)
 	}
 
-	wsURL := fmt.Sprintf("%s://%s/api/kernels/%s/channels", scheme, parsedURL.Host, kernelId)
-	if encoded := query.Encode(); encoded != "" {
-		wsURL = fmt.Sprintf("%s?%s", wsURL, encoded)
+	basePath := parsedURL.Path
+	baseEscapedPath := parsedURL.EscapedPath()
+	for strings.HasSuffix(baseEscapedPath, "/") {
+		baseEscapedPath = strings.TrimSuffix(baseEscapedPath, "/")
+		basePath = strings.TrimSuffix(basePath, "/")
+	}
+	wsURL := url.URL{
+		Scheme:   scheme,
+		Host:     parsedURL.Host,
+		Path:     basePath + "/api/kernels/" + kernelId + "/channels",
+		RawPath:  baseEscapedPath + "/api/kernels/" + url.PathEscape(kernelId) + "/channels",
+		RawQuery: query.Encode(),
 	}
 
-	return c.executeClient.Connect(wsURL)
+	return c.executeClient.Connect(wsURL.String())
 }
 
 func (c *Client) IsConnected() bool {
