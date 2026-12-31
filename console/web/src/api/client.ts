@@ -43,6 +43,10 @@ export class ApiError extends Error {
 
 let onUnauthorized: (() => void) | null = null;
 
+// Login endpoints return 401 for invalid credentials; surface the BFF error
+// message instead of treating them as an expired session redirect.
+const AUTH_LOGIN_PATHS = new Set(['/api/auth/tenant', '/api/auth/admin']);
+
 export function setUnauthorizedHandler(handler: () => void) {
   onUnauthorized = handler;
 }
@@ -91,7 +95,7 @@ export async function apiRequest<T>(
     headers,
   });
 
-  if (res.status === 401) {
+  if (res.status === 401 && !AUTH_LOGIN_PATHS.has(path)) {
     onUnauthorized?.();
     throw new ApiError('UNAUTHORIZED', 'Session required', 401);
   }
