@@ -78,14 +78,49 @@ func (e *fastPathResolutionError) Error() string        { return e.public.Error(
 func (e *fastPathResolutionError) Unwrap() error        { return e.public }
 func (e *fastPathResolutionError) InternalCause() error { return e.cause }
 
+type routeIdentity struct {
+	upstreamURL string
+	credential  string
+}
+
+func routeIdentityOf(info EndpointInfo) routeIdentity {
+	return routeIdentity{
+		upstreamURL: info.UpstreamURL,
+		credential:  info.UpstreamHeaders.Get(FastSandboxCredential),
+	}
+}
+
 type resolveFlight struct {
-	done        chan struct{}
-	cancel      context.CancelFunc
-	waiters     int
-	doneClosed  bool
-	invalidated bool
-	info        *EndpointInfo
-	err         error
+	done              chan struct{}
+	cancel            context.CancelFunc
+	waiters           int
+	doneClosed        bool
+	invalidated       bool
+	invalidatedRoutes []routeIdentity
+	info              *EndpointInfo
+	err               error
+}
+
+func (f *resolveFlight) markRouteInvalidated(route routeIdentity) {
+	for _, existing := range f.invalidatedRoutes {
+		if existing == route {
+			return
+		}
+	}
+	f.invalidatedRoutes = append(f.invalidatedRoutes, route)
+}
+
+func (f *resolveFlight) isRouteInvalidated(info *EndpointInfo) bool {
+	if len(f.invalidatedRoutes) == 0 {
+		return false
+	}
+	route := routeIdentityOf(*info)
+	for _, existing := range f.invalidatedRoutes {
+		if existing == route {
+			return true
+		}
+	}
+	return false
 }
 
 type FastSandboxProvider struct {
@@ -362,7 +397,7 @@ func (p *FastSandboxProvider) runResolveFlight(rpcCtx context.Context, target En
 	}
 
 	p.mu.Lock()
-	if err == nil && f.waiters > 0 && !f.invalidated {
+	if err == nil && f.waiters > 0 && !f.invalidated && !f.isRouteInvalidated(info) {
 		p.cache[target] = *info
 	}
 	if p.inflight[target] == f {
@@ -385,20 +420,20 @@ func (p *FastSandboxProvider) Invalidate(target EndpointTarget) {
 	p.mu.Unlock()
 }
 
-// InvalidateIfCurrent retires the cached route only when it still matches the
-// endpoint observed by the failed request.
+// InvalidateIfCurrent retires the matching route from both the cache and any
+// in-flight resolution so a concurrent RPC returning the same stale route
+// cannot repopulate the cache.
 func (p *FastSandboxProvider) InvalidateIfCurrent(target EndpointTarget, expected EndpointInfo) {
+	expectedRoute := routeIdentityOf(expected)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	current, ok := p.cache[target]
-	if ok && sameEndpointRoute(current, expected) {
+	if ok && routeIdentityOf(current) == expectedRoute {
 		delete(p.cache, target)
 	}
-}
-
-func sameEndpointRoute(current, expected EndpointInfo) bool {
-	return current.UpstreamURL == expected.UpstreamURL &&
-		current.UpstreamHeaders.Get(FastSandboxCredential) == expected.UpstreamHeaders.Get(FastSandboxCredential)
+	if f := p.inflight[target]; f != nil {
+		f.markRouteInvalidated(expectedRoute)
+	}
 }
 
 func (p *FastSandboxProvider) cached(target EndpointTarget) (EndpointInfo, bool) {
