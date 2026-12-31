@@ -493,7 +493,9 @@ class TestFsbFastPathGateHeaderPhase:
                 cred_name = "team:api.token_v1"
                 bind_name = "team:bind.api_v1"
                 secret_val = "fsb-super-secret-token"
-                v_create = await http.post(
+
+                # Disallowed host (example.com was deleted above) must fail closed with 400.
+                v_disallowed = await http.post(
                     vault_base,
                     json={
                         "credentials": [
@@ -508,6 +510,36 @@ class TestFsbFastPathGateHeaderPhase:
                                 "match": {
                                     "schemes": ["https"],
                                     "hosts": ["api.example.com"],
+                                    "methods": ["GET"],
+                                    "paths": ["/v1/*"],
+                                },
+                                "auth": {
+                                    "type": "bearer",
+                                    "credential": cred_name,
+                                },
+                            }
+                        ],
+                    },
+                )
+                assert v_disallowed.status_code == 400, v_disallowed.text
+                assert "not allowed by egress policy" in v_disallowed.text
+
+                # Allowed host (github.com added via PATCH /networkpolicy above) succeeds with 201.
+                v_create = await http.post(
+                    vault_base,
+                    json={
+                        "credentials": [
+                            {
+                                "name": cred_name,
+                                "source": {"type": "inline", "value": secret_val},
+                            }
+                        ],
+                        "bindings": [
+                            {
+                                "name": bind_name,
+                                "match": {
+                                    "schemes": ["https"],
+                                    "hosts": ["github.com"],
                                     "methods": ["GET"],
                                     "paths": ["/v1/*"],
                                 },
