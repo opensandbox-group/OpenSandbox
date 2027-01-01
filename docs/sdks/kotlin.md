@@ -399,3 +399,5 @@ When creating many `Sandbox` instances in one JVM, inject a shared OkHttp `Conne
 ### Automatic Retries
 
 By default, `RetryPolicy()` retries idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) up to 3 times on `429`, `502`, `503`, and pre-send network errors (`POST`/`PATCH` retry only pre-send connection failures; SSE streams disable generic replay). Disable SDK-level retries with `ConnectionConfig.builder().retryPolicy(RetryPolicy.disabled()).build()`.
+
+Retry attempts cap connect, read, and write timeouts independently at the smaller positive value of the client timeout and the retry limit (`perAttemptTimeout` or the remaining `overallDeadline`). A zero client timeout remains unlimited and receives the retry policy's bound.

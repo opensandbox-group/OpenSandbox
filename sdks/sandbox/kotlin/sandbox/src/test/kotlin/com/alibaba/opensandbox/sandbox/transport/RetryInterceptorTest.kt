@@ -86,6 +86,57 @@ class RetryInterceptorTest {
         client.newCall(req).execute().use { return it.code }
     }
 
+    @ParameterizedTest
+    @CsvSource(
+        "100, 200, 300, false",
+        "100, 200, 300, true",
+        "2000, 3000, 4000, false",
+        "2000, 3000, 4000, true",
+        "100, 3000, 300, false",
+        "100, 3000, 300, true",
+        "0, 0, 0, false",
+        "0, 0, 0, true",
+    )
+    fun `retry limits never increase phase timeouts`(
+        connectTimeout: Int,
+        readTimeout: Int,
+        writeTimeout: Int,
+        useOverallDeadline: Boolean,
+    ) {
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(200))
+        val limit = Duration.ofSeconds(1)
+        val policy =
+            RetryPolicy(
+                perAttemptTimeout = if (useOverallDeadline) null else limit,
+                overallDeadline = if (useOverallDeadline) limit else null,
+            )
+        var attempts = 0
+        val client =
+            OkHttpClient.Builder()
+                .connectTimeout(connectTimeout.toLong(), TimeUnit.MILLISECONDS)
+                .readTimeout(readTimeout.toLong(), TimeUnit.MILLISECONDS)
+                .writeTimeout(writeTimeout.toLong(), TimeUnit.MILLISECONDS)
+                .addInterceptor(RetryInterceptor(policy, sleeper = {}))
+                .addInterceptor { chain ->
+                    attempts++
+                    val actual = listOf(chain.connectTimeoutMillis(), chain.readTimeoutMillis(), chain.writeTimeoutMillis())
+                    val configured = listOf(connectTimeout, readTimeout, writeTimeout)
+                    actual.zip(configured).forEach { (timeout, original) ->
+                        if (original in 1 until limit.toMillis()) {
+                            assertEquals(original, timeout)
+                        } else {
+                            assertTrue(timeout in 1..limit.toMillis())
+                        }
+                    }
+                    chain.proceed(chain.request())
+                }
+                .build()
+
+        assertEquals(200, get(client))
+        assertEquals(2, attempts)
+    }
+
     @Test
     fun `GET retries 503 then succeeds`() {
         server.enqueue(MockResponse().setResponseCode(503))
