@@ -623,8 +623,8 @@ func ptyPingLoop(conn *websocket.Conn, connMu *sync.Mutex, cancelCh <-chan struc
 }
 
 func writeReplayFrame(conn *websocket.Conn, data []byte, offset int64) error {
-	// Keep the offset and snapshot in one binary message without
-	// copying the entire replay window into a second buffer.
+	// WriteMessage would need a contiguous copy of the header and snapshot.
+	// NextWriter keeps them in one binary message even across multiple frames.
 	writer, err := conn.NextWriter(websocket.BinaryMessage)
 	if err != nil {
 		return err

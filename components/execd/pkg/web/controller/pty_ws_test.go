@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1116,17 +1117,26 @@ func replayPair(tb testing.TB) (*websocket.Conn, *websocket.Conn) {
 func TestReplayMessageBoundaries(t *testing.T) {
 	server, client := replayPair(t)
 	const offset = int64(1<<33 + 17)
-	payload := strings.Repeat("界\x00", 256<<10)
+	// The nine-byte replay header shares the first buffer with the payload.
+	fit := wsUpgrader.WriteBufferSize - 9
+	payloads := []string{
+		"", "x", strings.Repeat("a", fit), strings.Repeat("b", fit+1),
+		strings.Repeat("界\x00", 256<<10), "next",
+	}
 	done := make(chan error, 1)
 	go func() {
-		err := writeReplayFrame(server, []byte(payload), offset)
-		if err == nil {
-			err = writeReplayFrame(server, []byte("next"), offset+int64(len(payload)))
+		pos := offset
+		for _, payload := range payloads {
+			if err := writeReplayFrame(server, []byte(payload), pos); err != nil {
+				done <- err
+				return
+			}
+			pos += int64(len(payload))
 		}
-		done <- err
+		done <- nil
 	}()
 	wantOffset := offset
-	for _, want := range []string{payload, "next"} {
+	for _, want := range payloads {
 		frame, err := ptyReadFrame(client, 5*time.Second)
 		require.NoError(t, err)
 		require.Equal(t, "replay", frame.Type)
@@ -1135,6 +1145,15 @@ func TestReplayMessageBoundaries(t *testing.T) {
 		wantOffset += int64(len(want))
 	}
 	require.NoError(t, <-done)
+}
+
+func TestReplayWriteDeadline(t *testing.T) {
+	// A buffered message fails on Close, a larger one during Write.
+	for _, size := range []int{1, wsUpgrader.WriteBufferSize} {
+		server, _ := replayPair(t)
+		require.NoError(t, server.SetWriteDeadline(time.Now().Add(-time.Second)))
+		require.ErrorIs(t, writeReplayFrame(server, make([]byte, size), 0), os.ErrDeadlineExceeded)
+	}
 }
 
 func BenchmarkPTYReplay(b *testing.B) {
