@@ -18,7 +18,7 @@ Every request identifies a `<sandbox-id, port>` pair through one of two addressi
 
 When [Secure Access](/guides/secure-access) is enabled, routes can carry a stateless cryptographic signature encoding the sandbox ID, port, expiration, and MAC.
 
-Once parsed, the gateway resolves the target upstream against live informer caches (`BatchSandbox` endpoint annotations or `agent-sandbox` service FQDNs) or via FastPath gRPC for [Fast Sandbox](/architecture/fast-sandbox/networking) `fsb-` routes. Before forwarding, it strips platform control headers (`OpenSandbox-*`), sets standard `X-Forwarded-*` headers, and streams upstream responses **verbatim** without following redirects.
+Once parsed, the gateway resolves the target upstream against live informer caches (`BatchSandbox` endpoint annotations or `agent-sandbox` service FQDNs) or via FastPath gRPC for [Fast Sandbox](/architecture/fast-sandbox/networking) `fsb-` routes. Before forwarding, it strips platform control headers (`OpenSandbox-*`), appends the client address to `X-Forwarded-For`, and streams upstream responses **verbatim** without following redirects.
 
 ## Deterministic Error Semantics
 
@@ -44,6 +44,8 @@ The Ingress Gateway speaks cleartext HTTP/1.1 (plus optional h2c) and delegates 
 ![Ingress behind TLS](../../public/images/ingress-tls-l7.svg)
 
 Because the gateway uses RFC 6455 HTTP/1.1 `Upgrade` handshakes and does **not** implement WebSocket-over-HTTP/2 (RFC 8441), your TLS terminator must deliver WebSocket upgrades to the gateway over **HTTP/1.1** (either by advertising `http/1.1` ALPN on browser-facing listeners, falling back to HTTP/1.1 for `Upgrade: websocket`, or translating RFC 8441 to RFC 6455).
+
+The gateway trusts the `X-Forwarded-Proto` header it receives and forwards it to the sandbox. Configure your TLS terminator to set this header itself instead of passing on a value sent by the client.
 
 ## Health and Lifecycle Hooks
 

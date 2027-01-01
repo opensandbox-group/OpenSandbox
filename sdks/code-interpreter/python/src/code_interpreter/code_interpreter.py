@@ -34,7 +34,10 @@ from opensandbox.exceptions import (
     SandboxInternalException,
     SandboxReadyTimeoutException,
 )
-from opensandbox.internal.readiness import validate_polling_interval
+from opensandbox.internal.readiness import (
+    is_readiness_auth_error,
+    validate_polling_interval,
+)
 from opensandbox.sandbox import Sandbox
 from opensandbox.services import Commands, Filesystem, Metrics
 
@@ -161,8 +164,19 @@ class CodeInterpreter:
         return self._code_service
 
     async def ping(self) -> bool:
-        """Probe execd, not the Jupyter runtime."""
+        """
+        Probe execd, not the Jupyter runtime.
+
+        Returns:
+            True if the code execution service is responsive, False otherwise.
+
+        Raises:
+            SandboxApiException: If execd rejects the credentials with HTTP 401 or 403.
+        """
         return await self._code_service.ping()
+
+    async def _probe_health(self) -> bool:
+        return await self.ping() and await self._is_runtime_process_alive()
 
     async def is_healthy(self) -> bool:
         """
@@ -181,7 +195,7 @@ class CodeInterpreter:
             True if healthy, False otherwise
         """
         try:
-            return await self.ping() and await self._is_runtime_process_alive()
+            return await self._probe_health()
         except Exception:
             return False
 
@@ -198,7 +212,9 @@ class CodeInterpreter:
                 RUNTIME_PROCESS_CHECK_COMMAND
             )
             return execution.error is None and execution.exit_code == 0
-        except Exception:
+        except Exception as error:
+            if is_readiness_auth_error(error):
+                raise
             return False
 
     async def check_ready(
@@ -210,6 +226,7 @@ class CodeInterpreter:
         Wait for the code interpreter to pass the strict health check with polling.
 
         Raises:
+            SandboxApiException: If the built-in execd ping or runtime check receives HTTP 401 or 403.
             SandboxReadyTimeoutException: if the health check doesn't pass within timeout
         """
         logger.info(
@@ -228,7 +245,7 @@ class CodeInterpreter:
             # ReadinessBudget.run, cancel an unfinished probe (late, or the
             # caller was cancelled) without waiting for it, so one that
             # suppresses the cancellation cannot hold the caller.
-            probe = asyncio.ensure_future(self.is_healthy())
+            probe = asyncio.ensure_future(self._probe_health())
             try:
                 done, _ = await asyncio.wait(
                     {probe}, timeout=max(deadline - time.monotonic(), 0)
@@ -240,7 +257,13 @@ class CodeInterpreter:
                     probe.add_done_callback(_observe_cancelled_probe)
             if not done:
                 break
-            if probe.result():
+            try:
+                healthy = probe.result()
+            except Exception as error:
+                if is_readiness_auth_error(error):
+                    raise
+                healthy = False
+            if healthy:
                 logger.info(
                     f"Code interpreter {self.id} passed health check "
                     f"after {attempt} attempts"
@@ -290,6 +313,7 @@ class CodeInterpreter:
 
         Raises:
             InvalidArgumentException: If sandbox is not provided
+            SandboxApiException: If the built-in readiness check receives HTTP 401 or 403.
             SandboxException: If creation fails
             SandboxReadyTimeoutException: If the code execution service health check
                 times out and ``skip_health_check`` is False

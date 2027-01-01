@@ -257,6 +257,7 @@ export class SandboxesAdapter implements Sandboxes {
       ...(req.idlePolicy == null
         ? {}
         : { lifecycle: { idlePolicy: req.idlePolicy } }),
+      ...(req.secureAccess === undefined ? {} : { secureAccess: req.secureAccess }),
     } as unknown as ApiCreateSandboxRequest;
     const { data, error, response } = await this.client.POST("/sandboxes", {
       body,
@@ -326,6 +327,7 @@ export class SandboxesAdapter implements Sandboxes {
       signal,
     });
     throwOnOpenApiFetchError({ error, response }, "Delete sandbox failed");
+    this.invalidateEndpointCache(sandboxId);
   }
 
   async pauseSandbox(sandboxId: SandboxId): Promise<void> {
@@ -336,6 +338,7 @@ export class SandboxesAdapter implements Sandboxes {
       parseAs: "text",
     });
     throwOnOpenApiFetchError({ error, response }, "Pause sandbox failed");
+    this.invalidateEndpointCache(sandboxId);
   }
 
   async resumeSandbox(sandboxId: SandboxId, signal?: AbortSignal, timeoutSeconds?: number): Promise<void> {

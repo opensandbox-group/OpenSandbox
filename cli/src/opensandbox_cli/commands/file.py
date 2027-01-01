@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import codecs
 import os
 import stat
 import sys
@@ -27,6 +28,8 @@ import click
 
 from opensandbox_cli.client import ClientContext
 from opensandbox_cli.utils import handle_errors, output_option, prepare_output
+
+_LINE_RANGE = click.IntRange(min=1, max=2**63 - 1)
 
 
 def _parse_permission_mode(mode: str) -> int:
@@ -61,6 +64,8 @@ def file_group(ctx: click.Context) -> None:
 @click.argument("sandbox_id")
 @click.argument("path")
 @click.option("--encoding", default="utf-8", help="File encoding.")
+@click.option("--offset", type=_LINE_RANGE, help="Starting line number (1-based).")
+@click.option("--limit", type=_LINE_RANGE, help="Maximum number of lines to read.")
 @output_option("raw", help_text="Output format: raw.")
 @click.pass_obj
 @handle_errors
@@ -69,13 +74,15 @@ def file_cat(
     sandbox_id: str,
     path: str,
     encoding: str,
+    offset: int | None,
+    limit: int | None,
     output_format: str | None,
 ) -> None:
     """Read a file from the sandbox."""
     prepare_output(obj, output_format, allowed=("raw",), fallback="raw")
     sandbox = obj.connect_sandbox(sandbox_id)
     try:
-        content = sandbox.files.read_file(path, encoding=encoding)
+        content = sandbox.files.read_file(path, encoding=encoding, offset=offset, limit=limit)
         click.echo(content, nl=False)
     finally:
         sandbox.close()
@@ -85,7 +92,11 @@ def file_cat(
 @click.argument("sandbox_id")
 @click.argument("path")
 @click.option("--content", "-c", default=None, help="Content to write. Reads from stdin if not provided.")
-@click.option("--encoding", default="utf-8", help="File encoding.")
+@click.option(
+    "--encoding",
+    default="utf-8",
+    help="Encoding for --content or typed input. Piped input is written unchanged.",
+)
 @_mode_option()
 @click.option("--owner", default=None, help="File owner.")
 @click.option("--group", default=None, help="File group.")
@@ -105,11 +116,18 @@ def file_write(
 ) -> None:
     """Write content to a file in the sandbox."""
     prepare_output(obj, output_format, allowed=("table", "json", "yaml"), fallback="table")
-    file_content = content
-    if file_content is None:
-        if sys.stdin.isatty():
-            click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
+    file_content: str | bytes
+    if content is not None:
+        file_content = content
+    elif sys.stdin.isatty():
+        click.echo("Reading from stdin (Ctrl+D to finish):", err=True)
         file_content = sys.stdin.read()
+    else:
+        # Text mode would decode the pipe with the ANSI code page on Windows
+        # and rewrite line endings, so keep the bytes.
+        if codecs.lookup(encoding).name != "utf-8":
+            obj.output.warning("--encoding does not convert piped input")
+        file_content = click.get_binary_stream("stdin").read()
 
     sandbox = obj.connect_sandbox(sandbox_id)
     try:

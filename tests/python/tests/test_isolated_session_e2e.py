@@ -36,6 +36,7 @@ from opensandbox.models.filesystem import (
 from opensandbox.models.isolated import (
     BindMount,
     CreateIsolatedSessionRequest,
+    EnvPassthroughSpec,
     IsolatedRunOpts,
     IsolatedRunStatus,
     IsolatedWorkspaceSpec,
@@ -857,6 +858,40 @@ class TestIsolatedSessionE2E:
         finally:
             await session.delete()
 
+    async def test_delete_directories_and_reject_workspace_root(self):
+        """Exercise DELETE /v1/isolated/session/{sessionId}/directories and root protection."""
+        ts = int(time.time() * 1000)
+        tree_root = f"/tmp/iso_del_dir_{ts}"
+        nested_dir = f"{tree_root}/nested"
+
+        session = await self._create_session(mode="rw", path="/tmp")
+        try:
+            await session.files.create_directories(
+                [WriteEntry(path=nested_dir, mode=755)]
+            )
+            await session.files.write_files(
+                [WriteEntry(path=f"{nested_dir}/item.txt", data="delete-me", mode=644)]
+            )
+
+            entries = await session.files.list_directory(
+                DirectoryListEntry(path=tree_root, depth=2)
+            )
+            assert any(e.path.endswith("item.txt") for e in entries)
+
+            await session.files.delete_directories([tree_root])
+            check = await session.run(
+                f"test -e {tree_root} && echo STILL_EXISTS || echo REMOVED"
+            )
+            assert "REMOVED" in check.text
+
+            # Deleting the isolated workspace root itself must be rejected.
+            with pytest.raises(SandboxApiException) as exc_info:
+                await session.files.delete_directories(["/tmp"])
+            assert exc_info.value.status_code == 500
+            assert "cannot remove workspace root" in str(exc_info.value)
+        finally:
+            await session.delete()
+
     async def test_background_run_exit_code(self):
         session = await self._create_session()
         try:
@@ -911,3 +946,75 @@ class TestIsolatedSessionE2E:
             assert exc_info.value.status_code == 404
         finally:
             await session.delete()
+
+    async def test_unmapped_uid_synthesizes_passwd_and_home(self):
+        caps = await self.sandbox.isolation.capabilities()
+        host_uid = (await self.sandbox.commands.run("id -u")).logs.stdout[0].text.strip()
+        uid, gid = 142424, 142425
+        ws_dir = f"/tmp/uid_e2e_{int(time.time() * 1000)}"
+
+        session = None
+        if host_uid == "0" and caps.setpriv_available:
+            probe = await self.sandbox.commands.run(
+                f"setpriv --reuid={uid} --regid={gid} --clear-groups true >/dev/null 2>&1 && echo OK || echo NO"
+            )
+            probe_out = "".join(m.text for m in probe.logs.stdout).strip()
+            if probe_out == "OK":
+                await self.sandbox.commands.run(
+                    f"mkdir -p {ws_dir} && chown {uid}:{gid} {ws_dir}"
+                )
+                try:
+                    session = await self.sandbox.isolation.create(
+                        CreateIsolatedSessionRequest(
+                            workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                            profile="strict",
+                            uid=uid,
+                            gid=gid,
+                            uid_mode="setpriv",
+                            env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+                        )
+                    )
+                except SandboxApiException as exc:
+                    if "cannot switch" not in str(exc):
+                        await self.sandbox.commands.run(f"rm -rf {ws_dir}")
+                        raise
+
+        if session is None:
+            if not caps.userns_available:
+                await self.sandbox.commands.run(f"rm -rf {ws_dir}")
+                pytest.skip("neither setpriv identity switch nor userns is available")
+            await self.sandbox.commands.run(f"rm -rf {ws_dir} && mkdir -p {ws_dir}")
+            session = await self.sandbox.isolation.create(
+                CreateIsolatedSessionRequest(
+                    workspace=IsolatedWorkspaceSpec(path=ws_dir, mode="rw"),
+                    profile="strict",
+                    uid=uid,
+                    gid=gid,
+                    uid_mode="userns",
+                    env_passthrough=EnvPassthroughSpec(mode="allow", keys=["PATH"]),
+                )
+            )
+        try:
+            result = await session.run(
+                "echo ID=$(id -u):$(id -g):$(id -un):$(id -gn) && "
+                "echo ENV=$USER:$LOGNAME:$HOME && "
+                "echo -n home-ok > \"$HOME/.toolrc\" && "
+                "if command -v python3 >/dev/null 2>&1; then "
+                "python3 -c 'import os, pwd, grp; p=pwd.getpwuid(os.getuid()); "
+                "g=grp.getgrgid(os.getgid()); print(\"PY=\"+p.pw_name+\":\"+p.pw_dir+\":\"+g.gr_name)'; "
+                "fi"
+            )
+            assert f"ID={uid}:{gid}:session_{uid}:session_{gid}" in result.text
+            assert f"ENV=session_{uid}:session_{uid}:/tmp/home" in result.text
+            if "PY=" in result.text:
+                assert f"PY=session_{uid}:/tmp/home:session_{gid}" in result.text
+            assert await session.files.read_bytes("/tmp/home/.toolrc") == b"home-ok"
+
+            host_passwd = await self.sandbox.commands.run(
+                f"grep -c '^session_{uid}:' /etc/passwd || true"
+            )
+            host_out = "".join(m.text for m in host_passwd.logs.stdout).strip()
+            assert host_out == "0"
+        finally:
+            await session.delete()
+            await self.sandbox.commands.run(f"rm -rf {ws_dir}")

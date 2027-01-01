@@ -55,6 +55,16 @@ def _wake_503(
     return httpx.Response(503, headers=headers, content=body or b"")
 
 
+def _wake_429(
+    retry_after: str | None = "1",
+    body: bytes | None = _WAKE_BODY,
+) -> httpx.Response:
+    headers = {"OpenSandbox-Wake": "expired"}
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return httpx.Response(429, headers=headers, content=body or b"")
+
+
 def _bare_503() -> httpx.Response:
     return httpx.Response(503)
 
@@ -114,6 +124,9 @@ class TestRecognition:
     def test_marker_on_503_recognized(self) -> None:
         assert is_wake_timeout_response(_wake_503())
 
+    def test_marker_on_429_recognized(self) -> None:
+        assert is_wake_timeout_response(_wake_429())
+
     def test_marker_without_503_not_recognized(self) -> None:
         resp = httpx.Response(
             200, headers={"OpenSandbox-Wake": "expired"}, text="hi"
@@ -127,6 +140,9 @@ class TestRecognition:
     def test_bare_503_not_recognized(self) -> None:
         assert not is_wake_timeout_response(_bare_503())
 
+    def test_bare_429_not_recognized(self) -> None:
+        assert not is_wake_timeout_response(httpx.Response(429))
+
 
 class TestSyncWakeRetry:
     def test_post_retried_on_marked_503_then_success(self) -> None:
@@ -139,6 +155,76 @@ class TestSyncWakeRetry:
         assert resp.status_code == 200
         assert inner.calls == 2
         assert inner.methods == ["POST", "POST"]
+
+    def test_post_retried_on_marked_429_and_exhaustion_preserves_status(self) -> None:
+        events: list[RetryEvent] = []
+        inner = _ScriptSync([_wake_429("0"), httpx.Response(200, text="ok")])
+        rt = RetrySyncTransport(
+            inner,
+            _wake_policy(on_retry=events.append),
+            rng=random.Random(0),
+        )
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            resp = client.post("/", json={"cmd": "ls"})
+        assert resp.status_code == 200
+        assert inner.calls == 2
+        assert len(events) == 1
+        assert events[0].cause == RetryCause.WAKE_TIMEOUT
+        assert events[0].status_code == 429
+
+        exhausted_inner = _ScriptSync([_wake_429("0"), _wake_429("0")])
+        exhausted_rt = RetrySyncTransport(
+            exhausted_inner,
+            _wake_policy(wake_max_attempts=2),
+            rng=random.Random(0),
+        )
+        with httpx.Client(transport=exhausted_rt, base_url="http://x") as client:
+            with pytest.raises(SandboxWakeTimeoutException) as exc_info:
+                client.post("/", json={"cmd": "ls"})
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.attempts == 2
+
+    def test_bare_429_on_post_not_wake_retried(self) -> None:
+        inner = _ScriptSync([httpx.Response(429)])
+        rt = RetrySyncTransport(
+            inner, _wake_policy(max_retries=3), rng=random.Random(0)
+        )
+        with httpx.Client(transport=rt, base_url="http://x") as client:
+            resp = client.post("/", json={"cmd": "ls"})
+        assert resp.status_code == 429
+        assert inner.calls == 1
+
+    def test_async_post_retried_on_marked_429_and_exhaustion_preserves_status(self) -> None:
+        async def _run() -> None:
+            events: list[RetryEvent] = []
+            inner = _ScriptAsync([_wake_429("0"), httpx.Response(200, text="ok")])
+            rt = RetryAsyncTransport(
+                inner,
+                _wake_policy(on_retry=events.append),
+                rng=random.Random(0),
+            )
+            async with httpx.AsyncClient(transport=rt, base_url="http://x") as client:
+                resp = await client.post("/", json={"cmd": "ls"})
+            assert resp.status_code == 200
+            assert inner.calls == 2
+            assert len(events) == 1
+            assert events[0].status_code == 429
+
+            exhausted_inner = _ScriptAsync([_wake_429("0"), _wake_429("0")])
+            exhausted_rt = RetryAsyncTransport(
+                exhausted_inner,
+                _wake_policy(wake_max_attempts=2),
+                rng=random.Random(0),
+            )
+            async with httpx.AsyncClient(
+                transport=exhausted_rt, base_url="http://x"
+            ) as client:
+                with pytest.raises(SandboxWakeTimeoutException) as exc_info:
+                    await client.post("/", json={"cmd": "ls"})
+            assert exc_info.value.status_code == 429
+            assert exc_info.value.attempts == 2
+
+        asyncio.run(_run())
 
     def test_exhaustion_raises_typed_error(self) -> None:
         inner = _ScriptSync([_wake_503() for _ in range(5)])

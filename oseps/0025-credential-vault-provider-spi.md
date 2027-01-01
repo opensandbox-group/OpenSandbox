@@ -3,8 +3,8 @@ title: Credential Vault Exchange and Delegated Header Resolution
 authors:
   - "@Pangjiping"
 creation-date: 2026-10-28
-last-updated: 2026-12-16
-status: implementing
+last-updated: 2026-12-26
+status: implemented
 ---
 
 # OSEP-0025: Credential Vault Exchange and Delegated Header Resolution

@@ -434,12 +434,26 @@ def _mime_sse_response(request: httpx.Request) -> httpx.Response:
             "timestamp": 2,
             "results": {
                 "text": "<Image>",
+                "text/plain": "alternate",
                 "image/png": "iVBORw0KGgo=",
                 "text/html": "<b>chart</b>",
                 "application/json": {"weekly": [2, 5]},
             },
         },
-        {"type": "execution_complete", "timestamp": 3, "execution_time": 1},
+        {"type": "result", "timestamp": 3, "results": {"text/plain": "4"}},
+        {
+            "type": "result",
+            "timestamp": 4,
+            "results": {"text": "", "text/plain": "hidden"},
+        },
+        {"type": "result", "timestamp": 5, "results": {"text/plain": ["line"]}},
+        {"type": "result", "timestamp": 6, "results": {"image/png": "iVBORw0KGgo="}},
+        {
+            "type": "result",
+            "timestamp": 7,
+            "results": {"text": None, "text/plain": "5"},
+        },
+        {"type": "execution_complete", "timestamp": 8, "execution_time": 1},
     ]
     return httpx.Response(
         200,
@@ -452,11 +466,22 @@ def _mime_sse_response(request: httpx.Request) -> httpx.Response:
 def _assert_mime_streaming_result(
     execution: Execution, seen: list[ExecutionResult]
 ) -> None:
-    assert len(execution.result) == 2
     assert seen == execution.result
-    assert execution.result[0].text == "'first'"
+    assert [result.text for result in seen] == [
+        "'first'",
+        "<Image>",
+        "4",
+        "",
+        "",
+        "",
+        "5",
+    ]
+    assert execution.text == "'first'\n<Image>\n4\n5"
     assert execution.result[0].extra_properties == {}
-    assert execution.result[1].text == "<Image>"
+    assert execution.result[1].extra_properties["text/plain"] == "alternate"
+    assert execution.result[2].extra_properties == {"text/plain": "4"}
+    assert execution.result[4].extra_properties["text/plain"] == '["line"]'
+    assert execution.result[5].extra_properties == {"image/png": "iVBORw0KGgo="}
     assert execution.result[1].extra_properties["image/png"] == "iVBORw0KGgo="
     assert execution.result[1].extra_properties["text/html"] == "<b>chart</b>"
     assert json.loads(execution.result[1].extra_properties["application/json"]) == {

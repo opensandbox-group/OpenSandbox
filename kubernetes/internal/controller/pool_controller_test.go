@@ -648,6 +648,43 @@ var _ = Describe("Pool allocate", func() {
 			Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed())
 		})
 
+		It("should allocate a pod to a BatchSandbox that auto-assigns the Pool with a template", func() {
+			bsbxNamespaceName := types.NamespacedName{
+				Name:      "batch-sandbox-auto-assign-" + rand.String(8),
+				Namespace: typeNamespacedName.Namespace,
+			}
+			batchSandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      bsbxNamespaceName.Name,
+					Namespace: bsbxNamespaceName.Namespace,
+				},
+				Spec: sandboxv1alpha1.BatchSandboxSpec{
+					Replicas: ptr.To(int32(1)),
+					PoolRef:  "*",
+					Template: &v1.PodTemplateSpec{
+						Spec: v1.PodSpec{
+							Containers: []v1.Container{{Name: "main", Image: "example.com"}},
+						},
+					},
+				},
+			}
+			Expect(k8sClient.Create(ctx, batchSandbox)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, batchSandbox)).To(Succeed()) })
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, bsbxNamespaceName, batchSandbox)).To(Succeed())
+				g.Expect(batchSandbox.Spec.PoolRef).To(Equal(typeNamespacedName.Name))
+				g.Expect(batchSandbox.Spec.Template).To(BeNil())
+			}, timeout, interval).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, bsbxNamespaceName, batchSandbox)).To(Succeed())
+				alloc, err := getSandboxAllocation(batchSandbox)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(alloc.Pods).To(HaveLen(1))
+			}, timeout, interval).Should(Succeed())
+		})
+
 		It("should keep the idle buffer within BufferMax after an allocated pod is deleted", func() {
 			batchSandbox := &sandboxv1alpha1.BatchSandbox{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1009,13 +1046,13 @@ var _ = Describe("Pool deletion and recreation", func() {
 					},
 				}
 				toRecycle := map[string][]string{oldSandbox.Name: {oldPod.Name}}
-				outcome, err := reconciler.doRecycle(ctx, newPool, nil, toRecycle)
+				outcome, err := reconciler.doRecycle(ctx, newPool, nil, toRecycle, nil)
 				Expect(err).To(MatchError(unavailable))
 				Expect(outcome.succeeded).To(BeEmpty())
 				Expect(outcome.toDelete).To(BeEmpty())
 
 				reconciler.APIReader = reader
-				outcome, err = reconciler.doRecycle(ctx, newPool, nil, toRecycle)
+				outcome, err = reconciler.doRecycle(ctx, newPool, nil, toRecycle, nil)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(outcome.succeeded).To(Equal(toRecycle))
 				Expect(outcome.toDelete).To(BeEmpty())

@@ -155,6 +155,9 @@ from opensandbox_server.repositories.lifecycle_history.factory import (  # noqa:
     close_lifecycle_history_repository,
 )
 from opensandbox_server.repositories.snapshots.factory import close_snapshot_repository  # noqa: E402
+from opensandbox_server.services.lifecycle_history import (  # noqa: E402
+    drain_lifecycle_history_renewals,
+)
 from opensandbox_server.services.constants import (  # noqa: E402
     OPEN_SANDBOX_ORIGIN_HEADER,
     SandboxErrorCodes,
@@ -202,6 +205,7 @@ async def _shutdown_lifespan_resources(app: FastAPI) -> None:
         await _run_step("sandbox_service.close", sandbox_service.close)
     await _run_step("snapshot_service.close", snapshot_service.close)
     await _run_step("close_snapshot_repository", close_snapshot_repository)
+    await _run_step("drain_lifecycle_history_renewals", drain_lifecycle_history_renewals)
     await _run_step("close_lifecycle_history_repository", close_lifecycle_history_repository)
     await _run_step("close_template_service", close_template_service)
     if tenant_provider is not None:
@@ -405,7 +409,7 @@ app.add_middleware(HttpMetricsMiddleware)
 # because proxy_router contains catch-all routes that would swallow diagnostics paths.
 app.include_router(router)
 app.include_router(diagnostics_router)
-app.include_router(pool_router)
+app.include_router(pool_router, include_in_schema=False)
 app.include_router(templates_router)
 app.include_router(proxy_router)
 app.include_router(policy_router)
@@ -413,7 +417,7 @@ app.include_router(credential_vault_router)
 app.include_router(jwks_router)
 app.include_router(router, prefix="/v1")
 app.include_router(diagnostics_router, prefix="/v1")
-app.include_router(pool_router, prefix="/v1")
+app.include_router(pool_router, prefix="/v1", include_in_schema=False)
 app.include_router(templates_router, prefix="/v1")
 app.include_router(metrics_router, prefix="/v1")
 app.include_router(proxy_router, prefix="/v1")

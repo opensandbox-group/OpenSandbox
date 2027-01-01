@@ -1037,3 +1037,58 @@ func TestPTYWS_HolderClosesConnWhenClientLeaves(t *testing.T) {
 	_, err := io.Copy(io.Discard, netConn)
 	require.NoError(t, err, "server did not close the holder connection")
 }
+
+func TestPTYWS_ViewerExitSurvivesShellRestart(t *testing.T) {
+	requireBash(t)
+	srv := newPTYTestServer(t)
+	defer srv.Close()
+	id := ptyCreateSession(t, srv)
+	defer func() { _ = codeRunner.DeletePTYSession(id) }()
+	session := codeRunner.GetPTYSession(id)
+	require.True(t, session.LockWS())
+	defer session.UnlockWS()
+	require.NoError(t, session.StartPipe())
+
+	// Leave the holder's pipe unread. The viewer sees replay immediately,
+	// but output cannot finish draining until we detach below.
+	_, _, detach := session.AttachOutput()
+	detach = sync.OnceFunc(detach)
+	defer detach()
+	var viewers [2]*websocket.Conn
+	for i := range viewers {
+		viewers[i] = wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "mode=viewer")
+		ptyWaitFrame(t, viewers[i], "connected", 5*time.Second)
+	}
+	run := func(command string) {
+		t.Helper()
+		done := session.Done()
+		_, err := session.WriteStdin([]byte(command + "\n"))
+		require.NoError(t, err)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("shell did not exit")
+		}
+	}
+	run("printf first_marker; exit 3")
+	for _, viewer := range viewers {
+		ptyOutputContains(t, viewer, "first_marker", 5*time.Second)
+	}
+	require.NoError(t, session.StartPipe())
+	// A new viewer can replay the first shell's output but tracks the second shell's exit.
+	newViewer := wsDialPTY(t, srv.URL, "/pty/"+id+"/ws", "mode=viewer&since=0")
+	replay := ptyWaitFrame(t, newViewer, "replay", 5*time.Second)
+	require.Contains(t, replay.Data, "first_marker")
+	run("exit 7")
+	require.Equal(t, 7, session.ExitCode())
+	detach()
+
+	newExit := ptyWaitFrame(t, newViewer, "exit", 5*time.Second)
+	require.NotNil(t, newExit.ExitCode)
+	require.Equal(t, 7, *newExit.ExitCode)
+	for _, viewer := range viewers {
+		frame := ptyWaitFrame(t, viewer, "exit", 5*time.Second)
+		require.NotNil(t, frame.ExitCode)
+		require.Equal(t, 3, *frame.ExitCode)
+	}
+}

@@ -1784,7 +1784,8 @@ func TestCompletePause_PooledModeClearsTaskScheduler(t *testing.T) {
 	assert.False(t, ok, "completePause should clear the stale in-memory task scheduler")
 }
 
-func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
+func newFailedPooledPause(t *testing.T) (*BatchSandboxReconciler, *sandboxv1alpha1.BatchSandbox, *corev1.Pod, *sandboxv1alpha1.SandboxSnapshot) {
+	t.Helper()
 	testEnvironment := &envtest.Environment{
 		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
 		ErrorIfCRDPathMissing: true,
@@ -1794,7 +1795,7 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, testEnvironment.Stop()) })
 
-	apiClient, err := client.New(config, client.Options{Scheme: testscheme})
+	apiClient, err := client.NewWithWatch(config, client.Options{Scheme: testscheme})
 	require.NoError(t, err)
 	ctx := context.Background()
 
@@ -1850,6 +1851,14 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 		Recorder:            record.NewFakeRecorder(10),
 		StatusRVExpectation: expectations.NewResourceVersionExpectation(),
 	}
+	t.Cleanup(func() { r.forgetBatchSandbox(client.ObjectKeyFromObject(bs)) })
+	return r, bs, poolPod, snapshot
+}
+
+func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
+	ctx := context.Background()
+	r, bs, poolPod, _ := newFailedPooledPause(t)
+	apiClient := r.Client
 	key := client.ObjectKeyFromObject(bs)
 	// The failed snapshot arrives after the pause attempt stopped the tasks.
 	// Recreate that in-memory state while using the API server for all objects.
@@ -1863,7 +1872,7 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 	})
 
 	req := ctrl.Request{NamespacedName: key}
-	_, err = r.Reconcile(ctx, req)
+	_, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 
 	updated := &sandboxv1alpha1.BatchSandbox{}
@@ -1886,6 +1895,78 @@ func TestReconcile_FailedPooledPauseDoesNotReleaseLivePod(t *testing.T) {
 	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(poolPod), livePod))
 	assert.Equal(t, poolPod.UID, livePod.UID)
 	assert.Nil(t, livePod.DeletionTimestamp)
+}
+
+func TestReconcile_PauseRetryAfterFailedConditionWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		transient   func(*sandboxv1alpha1.BatchSandbox) error
+		isTransient func(error) bool
+	}{
+		{
+			name: "ServiceUnavailable",
+			transient: func(*sandboxv1alpha1.BatchSandbox) error {
+				return apierrors.NewServiceUnavailable("failed to record PauseFailed")
+			},
+			isTransient: apierrors.IsServiceUnavailable,
+		},
+		{
+			name: "Conflict",
+			transient: func(bs *sandboxv1alpha1.BatchSandbox) error {
+				return apierrors.NewConflict(
+					sandboxv1alpha1.GroupVersion.WithResource("batchsandboxes").GroupResource(),
+					bs.Name,
+					fmt.Errorf("failed to record PauseFailed"),
+				)
+			},
+			isTransient: apierrors.IsConflict,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r, bs, _, snapshot := newFailedPooledPause(t)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(bs)}
+			apiClient := r.Client.(client.WithWatch)
+			r.Client = interceptor.NewClient(apiClient, interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, name string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if b, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && name == "status" &&
+						hasTrueBatchSandboxCondition(b.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed) {
+						return tc.transient(b)
+					}
+					return c.SubResource(name).Update(ctx, obj, opts...)
+				},
+			})
+			_, err := r.Reconcile(ctx, req)
+			require.True(t, tc.isTransient(err), "unexpected error: %v", err)
+			require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
+			require.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, bs.Status.Phase)
+
+			r.Client = apiClient
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
+			require.Equal(t, sandboxv1alpha1.BatchSandboxPhaseSucceed, bs.Status.Phase)
+			require.Equal(t, bs.Generation, bs.Status.PauseObservedGeneration)
+			require.True(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
+
+			// The server clears spec.pause before setting it again only when it sees PauseFailed.
+			bs.Spec.Pause = nil
+			require.NoError(t, apiClient.Update(ctx, bs))
+			bs.Spec.Pause = ptr.To(true)
+			require.NoError(t, apiClient.Update(ctx, bs))
+			// One pass deletes the failed snapshot, the next starts the new attempt.
+			for range 2 {
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+			replacement := &sandboxv1alpha1.SandboxSnapshot{}
+			require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(snapshot), replacement))
+			require.NotEqual(t, snapshot.UID, replacement.UID)
+			require.NoError(t, apiClient.Get(ctx, req.NamespacedName, bs))
+			assert.Equal(t, sandboxv1alpha1.BatchSandboxPhasePausing, bs.Status.Phase)
+			assert.False(t, hasTrueBatchSandboxCondition(bs.Status.Conditions, sandboxv1alpha1.BatchSandboxConditionPauseFailed))
+		})
+	}
 }
 
 func TestPersistRuntimeView_PreservesPauseFailedConditionFromLatestStatus(t *testing.T) {
@@ -4398,6 +4479,62 @@ func TestBuildRuntimeView_ImagePullProgressOnlyMovesUp(t *testing.T) {
 				Status:     *view.status,
 			}, []*corev1.Pod{pod})
 			assert.Equal(t, view.status.Conditions, again.status.Conditions)
+		})
+	}
+}
+
+func TestBatchSandboxResume_PreservesExcludedEgressSidecarImage(t *testing.T) {
+	ctx := context.Background()
+	for _, pooled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pooled=%t", pooled), func(t *testing.T) {
+			bs, pod, snapshot := snapshotFilterFixture("sandbox", "egress")
+			bs.Spec.Pause = ptr.To(true)
+			bs.Spec.Replicas = ptr.To(int32(1))
+			bs.Status.Phase = sandboxv1alpha1.BatchSandboxPhasePausing
+			bs.Status.PauseObservedGeneration = bs.Generation
+			egress := corev1.Container{
+				Name:  "egress",
+				Image: "registry.internal/egress@sha256:" + strings.Repeat("b", 64),
+				Env:   []corev1.EnvVar{{Name: "OPENSANDBOX_EGRESS_MODE", Value: "dns+nft"}},
+			}
+			bs.Spec.Template.Spec.Containers[1] = egress
+			pod.Spec.Containers = bs.Spec.Template.Spec.Containers
+			snapshot.Name = internalPauseSnapshotName(bs.Name)
+			snapshot.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: sandboxv1alpha1.SchemeBuilder.GroupVersion.String(),
+				Kind:       "BatchSandbox",
+				Name:       bs.Name,
+				UID:        bs.UID,
+				Controller: ptr.To(true),
+			}}
+			pod.OwnerReferences = snapshot.OwnerReferences
+			if pooled {
+				useSnapshotPool(bs, pod)
+			}
+
+			digest := "sha256:" + strings.Repeat("a", 64)
+			commitFilteredSnapshot(t, bs, pod, snapshot, digest)
+			r := newTestReconciler(bs, pod, snapshot)
+			require.NoError(t, r.completePause(ctx, bs))
+
+			key := client.ObjectKeyFromObject(bs)
+			resuming := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, key, resuming))
+			resuming.Spec.Pause = ptr.To(false)
+			require.NoError(t, r.Update(ctx, resuming))
+			_, err := r.handleResume(ctx, resuming)
+			require.NoError(t, err)
+			require.NoError(t, r.Get(ctx, key, resuming))
+			_, err = r.continueResume(ctx, resuming)
+			require.NoError(t, err)
+
+			updated := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, r.Get(ctx, key, updated))
+			assert.Empty(t, updated.Spec.PoolRef)
+			require.NotNil(t, updated.Spec.Template)
+			require.Len(t, updated.Spec.Template.Spec.Containers, 2)
+			assert.Equal(t, "registry.internal/snapshots/workload-sandbox@"+digest, updated.Spec.Template.Spec.Containers[0].Image)
+			assert.Equal(t, egress, updated.Spec.Template.Spec.Containers[1])
 		})
 	}
 }

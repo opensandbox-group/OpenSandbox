@@ -55,7 +55,7 @@ Useful unattended flags inside an OpenSandbox container:
 | `SANDBOX_IMAGE` | `sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/code-interpreter:v1.1.0` | Base sandbox image |
 | `OPENAI_API_KEY` | *(required)* | OpenAI API key (forwarded as `CODEX_API_KEY`) |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible API endpoint |
-| `OPENAI_MODEL` | `gpt-4o-mini` | Model identifier |
+| `OPENAI_MODEL` | `gpt-6-luna` | Model identifier |
 
 ## References
 

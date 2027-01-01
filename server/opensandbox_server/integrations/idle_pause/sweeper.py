@@ -748,14 +748,29 @@ async def start_idle_pause_sweeper(
         on_stop=lambda: fsb.set_activity_recorder(None),
     )
     sweeper.start()
+    probe_gateway = _resolve_probe_gateway_override(app_config)
+    probe_gateway_suffix = f" probe_gateway={probe_gateway}" if probe_gateway is not None else ""
     logger.info(
         f"idle_pause sweeper started namespaces={list(dict.fromkeys(namespace_resolver()))} "
         f"sweep_interval={ip.sweep_interval_seconds} "
         f"sweep_concurrency={ip.sweep_concurrency} "
         f"activity_ttl={ip.activity_ttl_seconds} "
-        f"prober={'enabled' if prober is not None else 'unavailable'}"
+        f"prober={'enabled' if prober is not None else 'unavailable'}{probe_gateway_suffix}"
     )
     return sweeper
+
+
+# Short TTL for signed activeProbe endpoints; must exceed PROBE_TIMEOUT_MAX_SECONDS (10s).
+_ACTIVITY_PROBE_ENDPOINT_TTL_SECONDS = 60
+
+
+def _resolve_probe_gateway_override(app_config: AppConfig) -> Optional[str]:
+    automation = getattr(app_config, "automation", None)
+    idle_pause = getattr(automation, "idle_pause", None)
+    override = getattr(idle_pause, "probe_gateway_address", None)
+    if isinstance(override, str) and override.strip():
+        return override.strip().rstrip("/")
+    return None
 
 
 def _build_activity_prober(app_config: AppConfig) -> Optional[ActivityProber]:
@@ -770,7 +785,26 @@ def _build_activity_prober(app_config: AppConfig) -> Optional[ActivityProber]:
     ):
         return None
 
+    probe_ingress = ingress
+    probe_gateway = _resolve_probe_gateway_override(app_config)
+    if probe_gateway is not None:
+        probe_ingress = ingress.model_copy(
+            update={
+                "gateway": ingress.gateway.model_copy(
+                    update={"address": probe_gateway}
+                )
+            }
+        )
+
     def build(namespace: str, sandbox_id: str, port: int) -> Endpoint:
-        return build_endpoint(ingress, namespace, sandbox_id, port)
+        now = int(time.time())
+        return build_endpoint(
+            probe_ingress,
+            namespace,
+            sandbox_id,
+            port,
+            expires=now + _ACTIVITY_PROBE_ENDPOINT_TTL_SECONDS,
+            now_unix=now,
+        )
 
     return ActivityProber(endpoint_builder=build)

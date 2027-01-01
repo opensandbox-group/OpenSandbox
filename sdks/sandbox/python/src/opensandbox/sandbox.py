@@ -37,6 +37,7 @@ from opensandbox.internal.lifecycle_metrics import report_sandbox_create_metric
 from opensandbox.internal.readiness import (
     ReadinessBudget,
     validate_polling_interval,
+    validate_ready_timeout,
 )
 from opensandbox.models.diagnostics import DiagnosticContent, DiagnosticContext
 from opensandbox.models.sandboxes import (
@@ -400,6 +401,7 @@ class Sandbox:
             SandboxException: if pause operation fails
         """
         logger.info(f"Pausing sandbox: {self.id}")
+        # Clear old routes now. On success the adapter invalidates overlapping lookups.
         self._sandbox_service.invalidate_endpoint_cache(self.id)
         await self._sandbox_service.pause_sandbox(self.id)
 
@@ -415,6 +417,7 @@ class Sandbox:
             SandboxException: if termination fails
         """
         logger.info(f"Killing sandbox: {self.id}")
+        # Clear old routes now. On success the adapter invalidates overlapping lookups.
         self._sandbox_service.invalidate_endpoint_cache(self.id)
         await self._sandbox_service.kill_sandbox(self.id)
 
@@ -556,7 +559,7 @@ class Sandbox:
         Args:
             image: Container image specification including image reference and optional auth
             timeout: Maximum sandbox lifetime. Pass None to require explicit cleanup.
-            ready_timeout: Total budget for endpoint publication and health checks.
+            ready_timeout: Positive budget for endpoint publication and health checks after creation.
             env: Environment variables for the sandbox
             metadata: Custom metadata for the sandbox
             resource: Resource limits (CPU, memory, etc.)
@@ -578,6 +581,7 @@ class Sandbox:
             Fully configured and ready Sandbox instance
 
         Raises:
+            InvalidArgumentException: if ready_timeout is not positive
             SandboxException: if sandbox creation or initialization fails
         """
         extensions = extensions or {}
@@ -589,6 +593,7 @@ class Sandbox:
             raise InvalidArgumentException(
                 "Specify exactly one of image or snapshot_id, or use extensions.poolRef for a pool allocation"
             )
+        validate_ready_timeout(ready_timeout)
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
         if inherit_snapshot_resources and not snapshot_id:
@@ -654,6 +659,7 @@ class Sandbox:
         extensions: dict[str, str] | None = None,
         idle_policy: IdlePolicy | None = None,
         volumes: list[Volume] | None = None,
+        secure_access: bool = False,
         connection_config: ConnectionConfig | None = None,
         health_check: Callable[["Sandbox"], Awaitable[bool]] | None = None,
         health_check_polling_interval: timedelta = timedelta(milliseconds=200),
@@ -663,11 +669,13 @@ class Sandbox:
         Create a new sandbox from a ``Succeeded`` fsb template.
 
         Template mode fixes the workload shape on the server: the entrypoint,
-        resources, volumes, platform and lifecycle hooks of the sandbox come
-        from the template's golden image and cannot be overridden here. Only
-        env, metadata, network policy, extensions and the control-plane
-        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``) may accompany the
-        template id, and the timeout is required. Without ``env`` or
+        resources, platform and lifecycle hooks of the sandbox come from the
+        template's golden image and cannot be overridden here. Only env,
+        metadata, network policy, extensions, the control-plane
+        ``idle_policy`` (OSEP-0024 ``lifecycle.idlePolicy``), and optional
+        ``Volume.pvc`` ``volumes`` (experimental, on volume-enabled VirtIO-PCI
+        Firecracker pools) may accompany the template id, and the timeout is
+        required. Without ``env`` or
         ``extensions["bootstrap.execd.runtime-init"] = "enable"``, template
         creates remain compatible with legacy pools. Passing ``env`` requires
         that opt-in extension on a runtime-init-capable pool.
@@ -676,7 +684,7 @@ class Sandbox:
             template_id: ID of a ``Succeeded`` fsb template (see
                 ``SandboxManager.create_template``)
             timeout: Maximum sandbox lifetime (required in template mode)
-            ready_timeout: Total budget for endpoint publication and health checks.
+            ready_timeout: Positive budget for endpoint publication and health checks after creation.
             env: Runtime environment overrides for new standard commands and
                 bash/PTY sessions (requires ``extensions={"bootstrap.execd.runtime-init": "enable"}``);
                 does not restart the entrypoint.
@@ -685,6 +693,9 @@ class Sandbox:
             extensions: Opaque extension parameters passed through to the server as-is.
                 Prefer namespaced keys (e.g. ``storage.id``).
             idle_policy: Optional idle behavior (OSEP-0024, fast-sandbox only).
+            volumes: Optional persistent ``Volume.pvc`` mounts (experimental,
+                requires a volume-enabled Firecracker pool and VirtIO-PCI template).
+            secure_access: Whether to enable secured access for sandbox endpoints.
             connection_config: Connection configuration
             health_check: Custom async health check function
             health_check_polling_interval: Polling interval used while waiting for endpoint publication and readiness/health.
@@ -694,11 +705,12 @@ class Sandbox:
             Fully configured and ready Sandbox instance
 
         Raises:
-            InvalidArgumentException: if template_id is blank
+            InvalidArgumentException: if template_id is blank or ready_timeout is not positive
             SandboxException: if sandbox creation or initialization fails
         """
         if not template_id or not template_id.strip():
             raise InvalidArgumentException("Template ID must be specified")
+        validate_ready_timeout(ready_timeout)
         if not skip_health_check:
             validate_polling_interval(health_check_polling_interval)
 
@@ -725,6 +737,7 @@ class Sandbox:
                 idle_policy=idle_policy,
                 env=env,
                 volumes=volumes,
+                secure_access=secure_access,
             ),
             origin=SandboxOrigin.TEMPLATE,
         )

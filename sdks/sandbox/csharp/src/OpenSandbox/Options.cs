@@ -220,6 +220,11 @@ public class SandboxCreateFromTemplateOptions
     public IdlePolicy? IdlePolicy { get; set; }
 
     /// <summary>
+    /// Gets or sets whether to enable secured access for sandbox endpoints.
+    /// </summary>
+    public bool SecureAccess { get; set; }
+
+    /// <summary>
     /// Gets or sets whether to skip health checks during creation.
     /// </summary>
     public bool SkipHealthCheck { get; set; }

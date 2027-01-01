@@ -28,6 +28,7 @@ import os
 import re
 import string
 import typing
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Dict, Final, Literal, Optional
@@ -332,6 +333,17 @@ class IdlePauseConfig(BaseModel):
             "--activity-ttl-seconds equal to this value."
         ),
     )
+    probe_gateway_address: Optional[str] = Field(
+        default=None,
+        description=(
+            "Optional in-cluster gateway target (host[:port] or http(s)://host[:port]) "
+            "used by the OSEP-0024 ActivityProber instead of ingress.gateway.address "
+            "when the client-facing gateway host is unreachable directly from the "
+            "server pod (for example behind a non-hairpin load balancer, HTTPS-only "
+            "edge, or Kind host loopback port mapping). Defaults to "
+            "ingress.gateway.address when unset."
+        ),
+    )
     redis: IdlePauseRedisConfig = Field(
         default_factory=IdlePauseRedisConfig,
         description=(
@@ -341,6 +353,39 @@ class IdlePauseConfig(BaseModel):
             "redis.lock_ttl_seconds (dotted keys)."
         ),
     )
+
+    @field_validator("probe_gateway_address")
+    @classmethod
+    def validate_probe_gateway_address(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            return None
+        if any(ch.isspace() or unicodedata.category(ch) == "Cc" for ch in normalized):
+            raise ValueError(
+                "[automation.idle_pause] probe_gateway_address must not contain "
+                "whitespace or control characters."
+            )
+        if "?" in normalized or "#" in normalized:
+            raise ValueError(
+                "[automation.idle_pause] probe_gateway_address must not include "
+                "query parameters or fragments."
+            )
+        if "://" in normalized:
+            parsed = urlsplit(normalized)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise ValueError(
+                    "[automation.idle_pause] probe_gateway_address scheme must be "
+                    "http or https with a non-empty host."
+                )
+            return normalized.rstrip("/")
+        trimmed = normalized.rstrip("/")
+        if not trimmed or trimmed.startswith("/"):
+            raise ValueError(
+                "[automation.idle_pause] probe_gateway_address must include a host."
+            )
+        return trimmed
 
     @model_validator(mode="after")
     def require_redis_dsn_when_enabled(self) -> "IdlePauseConfig":
@@ -475,12 +520,18 @@ class SecureAccessConfig(BaseModel):
         return self
 
     def get_active_secret_bytes(self) -> bytes:
+        secret = self.get_secret_bytes(self.active_key)
+        if secret is None:
+            raise RuntimeError(
+                f"active_key {self.active_key!r} not in keys list"
+            )
+        return secret
+
+    def get_secret_bytes(self, key_id: str) -> Optional[bytes]:
         for k in self.keys:
-            if k.key_id == self.active_key:
+            if k.key_id == key_id:
                 return k.get_secret_bytes()
-        raise RuntimeError(
-            f"active_key {self.active_key!r} not in keys list"
-        )
+        return None
 
 
 class GatewayRouteModeConfig(BaseModel):

@@ -257,6 +257,19 @@ class RuntimeConfigTest(ShellCase):
         self.assertEqual(config["execd"]["auth_signing_key_file"],
                          "/var/run/secrets/opensandbox/execd-signing/keys.json")
 
+    def test_rendered_idle_pause_probe_gateway_address(self):
+        try:
+            import tomllib
+        except ImportError:
+            self.skipTest("tomllib requires Python >= 3.11")
+        self.sourced("render_server_config", OCI_STACK="0", IDLE_PAUSE="1")
+        with open(os.path.join(self.work, "gen", "osb-server-config.toml"), "rb") as handle:
+            config = tomllib.load(handle)
+        self.assertEqual(
+            config["automation"]["idle_pause"]["probe_gateway_address"],
+            "opensandbox-ingress-gateway.opensandbox-system.svc.cluster.local:80",
+        )
+
 
 # Only external osb/curl boundaries are replaced. Guest commands really execute;
 # their absolute guest paths are mapped into a disposable local filesystem.

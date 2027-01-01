@@ -28,7 +28,7 @@ test("code-interpreter requests strip protected headers on cross-origin redirect
 
     if (new URL(request.url).origin === "http://sandbox.internal:3456") {
       return new Response(null, {
-        status: 302,
+        status: 307,
         headers: { location: "http://other.example/final" },
       });
     }
@@ -77,7 +77,7 @@ test("streaming run() strips protected headers on cross-origin redirects", async
 
     if (new URL(request.url).origin === "http://sandbox.internal:3456") {
       return new Response(null, {
-        status: 302,
+        status: 307,
         headers: { location: "http://other.example/stream" },
       });
     }
@@ -125,7 +125,7 @@ test("same-origin redirects preserve the credential", async () => {
 
     if (calls.length === 1) {
       return new Response(null, {
-        status: 302,
+        status: 307,
         headers: { location: "http://sandbox.internal:3456/code/context2" },
       });
     }
@@ -157,4 +157,20 @@ test("same-origin redirects preserve the credential", async () => {
   assert.equal(calls[1].url, "http://sandbox.internal:3456/code/context2");
   // Same-origin hop keeps the credential.
   assert.equal(calls[1].headers["open-sandbox-api-key"], "tenant-secret");
+});
+
+test("context creation and streaming refuse POST downgrades", async () => {
+  let attempts = 0;
+  const fetchImpl = async () => {
+    attempts++;
+    return new Response(null, { status: 302, headers: { location: "/final" } });
+  };
+  const codes = new DefaultAdapterFactory().createCodes({
+    sandbox: { connectionConfig: { headers: {}, fetch: fetchImpl, sseFetch: fetchImpl } },
+    execdBaseUrl: "http://sandbox.internal:3456",
+    endpointHeaders: {},
+  });
+  await assert.rejects(codes.createContext("python"), /302.*POST.*GET/);
+  await assert.rejects(codes.run("print(1)"), /302.*POST.*GET/);
+  assert.equal(attempts, 2);
 });

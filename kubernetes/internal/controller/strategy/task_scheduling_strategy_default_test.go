@@ -20,6 +20,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 
 	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
 	api "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/task-executor"
@@ -128,6 +129,140 @@ func TestDefaultTaskSchedulingStrategy_getTaskSpec(t *testing.T) {
 				Name: "test-bs-0",
 				Process: &api.Process{
 					Command: []string{"echo", "world"},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "task spec with shard patch setting timeoutSeconds",
+			args: args{
+				batchSbx: &sandboxv1alpha1.BatchSandbox{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-bs",
+						Namespace: "default",
+					},
+					Spec: sandboxv1alpha1.BatchSandboxSpec{
+						TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+							Spec: sandboxv1alpha1.TaskSpec{
+								Process: &sandboxv1alpha1.ProcessTask{
+									Command: []string{"sleep", "infinity"},
+								},
+							},
+						},
+						ShardTaskPatches: []runtime.RawExtension{
+							{
+								Raw: []byte(`{"spec":{"timeoutSeconds":30}}`),
+							},
+						},
+					},
+				},
+				idx: 0,
+			},
+			want: &api.Task{
+				Name: "test-bs-0",
+				Process: &api.Process{
+					Command:        []string{"sleep", "infinity"},
+					TimeoutSeconds: ptr.To(int64(30)),
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "task spec with shard patch overriding timeoutSeconds",
+			args: args{
+				batchSbx: &sandboxv1alpha1.BatchSandbox{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-bs",
+						Namespace: "default",
+					},
+					Spec: sandboxv1alpha1.BatchSandboxSpec{
+						TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+							Spec: sandboxv1alpha1.TaskSpec{
+								Process: &sandboxv1alpha1.ProcessTask{
+									Command: []string{"sleep", "infinity"},
+								},
+								TimeoutSeconds: ptr.To(int64(60)),
+							},
+						},
+						ShardTaskPatches: []runtime.RawExtension{
+							{
+								Raw: []byte(`{"spec":{"timeoutSeconds":5}}`),
+							},
+						},
+					},
+				},
+				idx: 0,
+			},
+			want: &api.Task{
+				Name: "test-bs-0",
+				Process: &api.Process{
+					Command:        []string{"sleep", "infinity"},
+					TimeoutSeconds: ptr.To(int64(5)),
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "task spec with shard patch inheriting template timeoutSeconds",
+			args: args{
+				batchSbx: &sandboxv1alpha1.BatchSandbox{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-bs",
+						Namespace: "default",
+					},
+					Spec: sandboxv1alpha1.BatchSandboxSpec{
+						TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+							Spec: sandboxv1alpha1.TaskSpec{
+								Process: &sandboxv1alpha1.ProcessTask{
+									Command: []string{"echo", "hello"},
+								},
+								TimeoutSeconds: ptr.To(int64(60)),
+							},
+						},
+						ShardTaskPatches: []runtime.RawExtension{
+							{
+								Raw: []byte(`{"spec":{"process":{"command":["echo","world"]}}}`),
+							},
+						},
+					},
+				},
+				idx: 0,
+			},
+			want: &api.Task{
+				Name: "test-bs-0",
+				Process: &api.Process{
+					Command:        []string{"echo", "world"},
+					TimeoutSeconds: ptr.To(int64(60)),
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "task spec without patches inherits template timeoutSeconds",
+			args: args{
+				batchSbx: &sandboxv1alpha1.BatchSandbox{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "test-bs",
+						Namespace: "default",
+					},
+					Spec: sandboxv1alpha1.BatchSandboxSpec{
+						TaskTemplate: &sandboxv1alpha1.TaskTemplateSpec{
+							Spec: sandboxv1alpha1.TaskSpec{
+								Process: &sandboxv1alpha1.ProcessTask{
+									Command: []string{"echo", "hello"},
+								},
+								TimeoutSeconds: ptr.To(int64(60)),
+							},
+						},
+					},
+				},
+				idx: 0,
+			},
+			want: &api.Task{
+				Name: "test-bs-0",
+				Process: &api.Process{
+					Command:        []string{"echo", "hello"},
+					TimeoutSeconds: ptr.To(int64(60)),
 				},
 			},
 			wantErr: false,

@@ -34,7 +34,7 @@ func TestFSBInterceptionDisabledLaunchUnchanged(t *testing.T) {
 		revisionIPCSocketEnv + "=/stale/socket", revisionIPCTokenEnv + "=stale-token",
 		subjectRevisionEnvPrefix + "MODE=stale-mode",
 	}
-	require.Equal(t, []string{"PATH=/fixture/bin", "BASE=unchanged", subjectRevisionEnvPrefix + "MODE=stale-mode", "HOME=/var/lib/mitmproxy"},
+	require.Equal(t, []string{"PATH=/fixture/bin", "BASE=unchanged", subjectRevisionEnvPrefix + "MODE=stale-mode", "HOME=/var/lib/mitmproxy", "PYTHONUNBUFFERED=1"},
 		buildMitmdumpChildEnv(base, "/var/lib/mitmproxy", cfg))
 	t.Logf("argv=%q", buildMitmdumpArgs(cfg))
 	t.Logf("env=%q", buildMitmdumpChildEnv(base, "/var/lib/mitmproxy", cfg))

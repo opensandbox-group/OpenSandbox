@@ -25,19 +25,23 @@ from threading import Thread
 
 import pytest
 
+from opensandbox.adapters.command_adapter import CommandsAdapter
 from opensandbox.adapters.filesystem_adapter import FilesystemAdapter
 from opensandbox.adapters.health_adapter import HealthAdapter
 from opensandbox.adapters.isolated_filesystem_adapter import IsolatedFilesystemAdapter
+from opensandbox.adapters.sandboxes_adapter import SandboxesAdapter
 from opensandbox.config import ConnectionConfig
 from opensandbox.config.connection_sync import ConnectionConfigSync
 from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.filesystem import WriteEntry
 from opensandbox.models.sandboxes import SandboxEndpoint
+from opensandbox.sync.adapters.command_adapter import CommandsAdapterSync
 from opensandbox.sync.adapters.filesystem_adapter import FilesystemAdapterSync
 from opensandbox.sync.adapters.health_adapter import HealthAdapterSync
 from opensandbox.sync.adapters.isolated_filesystem_adapter import (
     IsolatedFilesystemAdapterSync,
 )
+from opensandbox.sync.adapters.sandboxes_adapter import SandboxesAdapterSync
 
 _PAYLOAD = b"network-upload-payload-" * 4096
 _SESSION_ID = "12345678-1234-5678-1234-567812345678"
@@ -60,6 +64,7 @@ class _RecordedRequest:
 @dataclass
 class _ServerState:
     redirect_base_url: str | None = None
+    status: int = 307
     requests: list[_RecordedRequest] = field(default_factory=list)
 
 
@@ -99,6 +104,8 @@ def _make_handler(state: _ServerState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             self._handle_request()
 
+        do_HEAD = do_PUT = do_PATCH = do_DELETE = do_POST
+
         def _handle_request(self) -> None:
             body = _read_request_body(self)
             state.requests.append(
@@ -111,7 +118,7 @@ def _make_handler(state: _ServerState) -> type[BaseHTTPRequestHandler]:
             )
 
             if state.redirect_base_url is not None:
-                self.send_response(307)
+                self.send_response(state.status)
                 self.send_header(
                     "Location",
                     f"{state.redirect_base_url}{self.path}",
@@ -441,3 +448,57 @@ def test_sync_isolated_upload_is_not_replayed_over_network() -> None:
         assert "transfer-encoding" not in request.headers
         assert "content-length" in request.headers
         assert _PAYLOAD in request.body
+
+
+@pytest.mark.asyncio
+async def test_real_write_redirects() -> None:
+    with _redirect_servers() as (source, destination):
+        config = ConnectionConfig(domain=source.address, protocol="http", follow_redirects=True)
+        lifecycle = SandboxesAdapter(config)
+        commands = CommandsAdapter(config, SandboxEndpoint(endpoint=source.address))
+        try:
+            for status in (301, 302, 303, 307, 308):
+                source.state.status = status
+                for method in ("POST", "PUT", "PATCH", "DELETE", "GET", "HEAD"):
+                    write = method not in ("GET", "HEAD")
+                    body = b"payload" if write else b""
+                    request = lifecycle._httpx_client.request(
+                        method, "/start", content=body, headers={"Authorization": "test"}
+                    )
+                    if write and (status in (302, 303) or (status == 301 and method == "POST")):
+                        with pytest.raises(SandboxApiException, match=f"{status}.*{method}.*GET"):
+                            await request
+                        assert not destination.requests
+                    else:
+                        assert (await request).status_code == 200
+                        [received] = destination.requests
+                        assert (received.method, received.body) == (method, body)
+                        assert "authorization" not in received.headers
+                        destination.requests.clear()
+
+            source.state.status = 303
+            with pytest.raises(SandboxApiException, match="303.*DELETE.*GET"):
+                await lifecycle.kill_sandbox("sandbox-id")
+            with pytest.raises(SandboxApiException, match="303.*DELETE.*GET"):
+                await commands.interrupt("command-id")
+            assert not destination.requests
+        finally:
+            await lifecycle.aclose()
+            await commands.aclose()
+
+
+def test_sync_real_write_redirects() -> None:
+    with _redirect_servers() as (source, destination):
+        config = ConnectionConfigSync(domain=source.address, protocol="http", follow_redirects=True)
+        lifecycle = SandboxesAdapterSync(config)
+        commands = CommandsAdapterSync(config, SandboxEndpoint(endpoint=source.address))
+        try:
+            source.state.status = 302
+            with pytest.raises(SandboxApiException, match="302.*DELETE.*GET"):
+                lifecycle.kill_sandbox("sandbox-id")
+            with pytest.raises(SandboxApiException, match="302.*DELETE.*GET"):
+                commands.interrupt("command-id")
+            assert not destination.requests
+        finally:
+            lifecycle.close()
+            commands.close()

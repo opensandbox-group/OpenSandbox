@@ -60,6 +60,7 @@ func TestClassifySandboxInfoMapsLifecyclePhases(t *testing.T) {
 		{"runtime ready data plane unavailable", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNAVAILABLE, SandboxPhaseConverging},
 		{"runtime ready data plane failed", fastpathv2.RuntimeState_RUNTIME_STATE_READY, fastpathv2.DataPlaneState_DATA_PLANE_STATE_FAILED, SandboxPhaseNotReady},
 		{"pausing", fastpathv2.RuntimeState_RUNTIME_STATE_PAUSING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY, SandboxPhaseWakeable},
+		{"publishing", fastpathv2.RuntimeState_RUNTIME_STATE_PUBLISHING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNAVAILABLE, SandboxPhaseWakeable},
 		{"paused", fastpathv2.RuntimeState_RUNTIME_STATE_PAUSED, fastpathv2.DataPlaneState_DATA_PLANE_STATE_UNKNOWN, SandboxPhaseWakeable},
 		{"resuming", fastpathv2.RuntimeState_RUNTIME_STATE_RESUMING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_PENDING, SandboxPhaseWakeable},
 		{"stopping", fastpathv2.RuntimeState_RUNTIME_STATE_STOPPING, fastpathv2.DataPlaneState_DATA_PLANE_STATE_READY, SandboxPhaseTerminal},

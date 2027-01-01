@@ -25,6 +25,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 )
 
@@ -41,6 +42,7 @@ var kernelWaitingBackoff = wait.Backoff{
 type Controller struct {
 	baseURL                 string
 	token                   string
+	outputDir               string
 	jupyterRuntimeRoot      string
 	jupyterRuntimeUID       *int
 	mu                      sync.RWMutex
@@ -52,6 +54,9 @@ type Controller struct {
 	isolatedSessionMap      sync.Map // map[sessionID]*isolatedSession
 	db                      *sql.DB
 	dbMu                    sync.Mutex
+
+	// defaultSessionMu keeps defaultLanguageSessions in step with jupyterClientMap.
+	defaultSessionMu sync.Mutex
 }
 
 type jupyterKernelClient interface {
@@ -105,10 +110,13 @@ type commandKernel struct {
 	groupTracker *commandGroupTracker
 }
 
+// NewController captures the command output directory once, so execd must
+// parse its startup flags before constructing the controller.
 func NewController(baseURL, token string) *Controller {
 	return &Controller{
-		baseURL: baseURL,
-		token:   token,
+		baseURL:   baseURL,
+		token:     token,
+		outputDir: flag.CommandOutputDir,
 	}
 }
 

@@ -31,6 +31,21 @@ k8s_e2e_export_kubeconfig() {
   fi
 }
 
+# Resolve the Kind control-plane container IP when directly routable from the
+# runner host (Linux CI). Direct NodePort access avoids kubectl port-forward's
+# SPDY multiplexer wedging ("error creating error stream: Timeout occurred")
+# after half-closed SSE watch streams; macOS Docker Desktop falls back to
+# kubectl port-forward automatically.
+k8s_e2e_resolve_routable_kind_node_ip() {
+  local node_ip
+  node_ip="$(kubectl get node "${KIND_CLUSTER}-control-plane" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null || true)"
+  if [ -n "${node_ip}" ] && curl -sk --connect-timeout 2 "https://${node_ip}:6443/livez" >/dev/null 2>&1; then
+    printf '%s' "${node_ip}"
+    return 0
+  fi
+  return 1
+}
+
 k8s_e2e_setup_kind_and_controller() {
   cd "${REPO_ROOT}/kubernetes"
   make setup-test-e2e KIND_CLUSTER="${KIND_CLUSTER}" KIND_K8S_VERSION="${KIND_K8S_VERSION}"
@@ -38,6 +53,12 @@ k8s_e2e_setup_kind_and_controller() {
 
   make docker-build-controller CONTROLLER_IMG="${CONTROLLER_IMG}"
   kind load docker-image --name "${KIND_CLUSTER}" "${CONTROLLER_IMG}"
+  if [ "${E2E_RUN_TASK_CLEANUP:-false}" = "true" ]; then
+    TASK_EXECUTOR_IMG="${TASK_EXECUTOR_IMG:-opensandbox/task-executor:e2e-local}"
+    make docker-build-task-executor TASK_EXECUTOR_IMG="${TASK_EXECUTOR_IMG}"
+    kind load docker-image --name "${KIND_CLUSTER}" "${TASK_EXECUTOR_IMG}"
+    export OPENSANDBOX_TEST_TASK_EXECUTOR_IMAGE="${TASK_EXECUTOR_IMG}"
+  fi
   make install
   make deploy CONTROLLER_IMG="${CONTROLLER_IMG}"
   kubectl wait --for=condition=available --timeout=180s deployment/opensandbox-controller-manager -n opensandbox-system
@@ -50,6 +71,8 @@ k8s_e2e_build_runtime_images() {
   docker build -f components/egress/Dockerfile -t "${EGRESS_IMG}" "${REPO_ROOT}"
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
     docker build -f components/ingress/Dockerfile -t "${INGRESS_IMG}" "${REPO_ROOT}"
+    printf 'FROM %s\nLABEL opensandbox.e2e="renew-redis"\n' "${RENEW_REDIS_IMAGE:-redis:7-alpine}" \
+      | docker build -t "${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}" -
   fi
   docker pull "${SANDBOX_TEST_IMAGE}"
 }
@@ -60,6 +83,7 @@ k8s_e2e_kind_load_runtime_images() {
   kind load docker-image --name "${KIND_CLUSTER}" "${EGRESS_IMG}"
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
     kind load docker-image --name "${KIND_CLUSTER}" "${INGRESS_IMG}"
+    kind load docker-image --name "${KIND_CLUSTER}" "${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}"
   fi
   # Load the multi-arch test image without kind load: it runs
   # "ctr images import --all-platforms", which fails with "content digest ...
@@ -182,6 +206,9 @@ server:
     tag: "${SERVER_IMG_TAG}"
     pullPolicy: IfNotPresent
   replicaCount: 1
+  service:
+    type: NodePort
+    nodePort: ${SERVER_NODE_PORT:-30080}
   resources:
     limits:
       cpu: "1"
@@ -246,7 +273,18 @@ EOF
 
   [storage]
   allowed_host_paths = []
+
+  [renew_intent]
+  enabled = true
+  min_interval_seconds = 2
 EOF
+    if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
+      cat <<EOF
+  redis.enabled = true
+  redis.dsn = "redis://opensandbox-renew-redis.${SERVER_NAMESPACE}.svc.cluster.local:6379/0"
+  redis.queue_key = "opensandbox:renew:intent"
+EOF
+    fi
   } > "${SERVER_VALUES_FILE}"
 
   if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
@@ -256,6 +294,10 @@ EOF
 gateway:
   dataplaneNamespace: "${E2E_NAMESPACE}"
   replicaCount: 1
+  service:
+    type: NodePort
+    port: 80
+    nodePort: ${GATEWAY_NODE_PORT:-30081}
   gatewayRouteMode: "${E2E_GATEWAY_ROUTE_MODE:-header}"
   image:
     repository: ${INGRESS_IMG_REPOSITORY}
@@ -271,6 +313,11 @@ gateway:
     keys:
       - key_id: "a"
         key: "${signing_key}"
+  renewIntent:
+    enabled: true
+    minIntervalSeconds: 2
+    queueKey: "opensandbox:renew:intent"
+    redisDsn: "redis://opensandbox-renew-redis.${SERVER_NAMESPACE}.svc.cluster.local:6379/0"
 EOF
     } > "${GATEWAY_VALUES_FILE}"
   fi
@@ -320,8 +367,55 @@ tomllib.loads("\n".join(config_lines) + "\n")
 PY
 }
 
+k8s_e2e_deploy_renew_redis() {
+  cat <<EOF | kubectl apply -n "${SERVER_NAMESPACE}" -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opensandbox-renew-redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opensandbox-renew-redis
+  template:
+    metadata:
+      labels:
+        app: opensandbox-renew-redis
+    spec:
+      containers:
+        - name: redis
+          image: ${RENEW_REDIS_LOCAL_IMG:-opensandbox/renew-redis:e2e-local}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 6379
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opensandbox-renew-redis
+spec:
+  selector:
+    app: opensandbox-renew-redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+EOF
+  kubectl wait --for=condition=available --timeout=120s deployment/opensandbox-renew-redis -n "${SERVER_NAMESPACE}"
+}
+
 k8s_e2e_helm_install_server() {
   kubectl get namespace "${SERVER_NAMESPACE}" >/dev/null 2>&1 || kubectl create namespace "${SERVER_NAMESPACE}"
+  if [ "${E2E_SERVER_GATEWAY_ENABLED:-false}" = "true" ]; then
+    k8s_e2e_deploy_renew_redis
+  fi
   if k8s_e2e_execd_auth_enabled; then
     k8s_e2e_ensure_execd_auth_secret
   fi

@@ -86,6 +86,10 @@ type fastSandboxPolicyServer struct {
 	// Keep pending policy outside the registry so DNS denies until data-plane-ready activates it.
 	pendingPolicies map[subject.Subject]*policy.NetworkPolicy
 	vaults          map[subject.Subject]vaultEntry
+	// vaultExportsInFlight tracks active VAULT_EXPORT executions per subject
+	// under s.mu so background key-rotation re-sealing never mutates a local
+	// vault file between VAULT_EXPORT Phase 1 and Phase 3.
+	vaultExportsInFlight map[subject.Subject]int
 	// subjAtt records the latest validated registration attempt, including
 	// failed enforcement, for same-fence comparison and old-IP cleanup.
 	subjAtt map[subject.Subject]actionhandler.NetworkAttachment
@@ -101,6 +105,12 @@ type fastSandboxPolicyServer struct {
 	// vaultFiles owns the per-subject vault files; nil keeps the vault
 	// memory-only (the default, and the sidecar posture).
 	vaultFiles *vaultPersistence
+	// vaultKeyring holds the optional hot-reloading KEK keyring for OSEP-0040
+	// at-rest vault sealing; stored atomically so /healthz stays lock-free.
+	vaultKeyring atomic.Pointer[credentialvault.KeyringWatcher]
+	// vaultResealMu serializes background re-sealing of live local vault files
+	// when activeKid rotates. Never acquired inside s.mu or policyCommitMu.
+	vaultResealMu sync.Mutex
 	// vaultRecovery is the sticky recovery latch: non-nil freezes vault
 	// writes until the process restarts (first reason wins; reads are
 	// lock-free so healthz never contends).
@@ -121,12 +131,13 @@ type fastSandboxPolicyServer struct {
 	policyCommitMu     sync.RWMutex
 	subjectCommitLocks [256]sync.RWMutex
 
-	// Under gwMu, publish gateway ownership only after nft replacement succeeds so failed cleanup stays retryable.
-	// appliedGateways caches the last gateway set committed to the kernel; nil means unknown/ambiguous
-	// (startup or after a failed apply) and forces a full reconcile.
+	// Only updateGatewayDNSRedirect and reconcileGatewayDNSRedirectsLocked
+	// may change live bindings or counts, both under gwMu. At unlock,
+	// gatewayDNSCounts is nil when kernel state is unknown. Otherwise it
+	// counts each normalized gateway's exact occurrences in gatewayDNSRefs.
 	gwMu             sync.Mutex
 	gatewayDNSRefs   map[subject.Subject]netip.Addr
-	appliedGateways  map[netip.Addr]struct{}
+	gatewayDNSCounts map[netip.Addr]int
 	dnsRedirectApply func(ctx context.Context, gateways []netip.Addr, port int) error
 
 	// Under mitmMu, track per-subject MITM entries; nil mitmInstall disables interception.
@@ -323,84 +334,81 @@ const fastSandboxDNSProxyPort = constants.DefaultDNSProxyPort
 // that runs under policyCommitMu (see applyPolicy).
 const policyApplyTimeout = 10 * time.Second
 
-// installGatewayDNSRedirect stages a subject's gateway and reconciles the
-// shared prerouting table when the desired unique gateway set changed (or
-// after a prior apply error left kernel state unknown). Fails closed: a
-// subject whose DNS cannot reach the proxy must not register as usable.
 func (s *fastSandboxPolicyServer) installGatewayDNSRedirect(ctx context.Context, subj subject.Subject, gateway netip.Addr) error {
-	s.gwMu.Lock()
-	defer s.gwMu.Unlock()
-	next := cloneGatewayDNSRefs(s.gatewayDNSRefs)
-	next[subj] = gateway.Unmap()
-	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, next); err != nil {
+	gateway = gateway.Unmap()
+	if err := s.updateGatewayDNSRedirect(ctx, subj, &gateway); err != nil {
 		return fmt.Errorf("gateway DNS redirect install: %w", err)
 	}
-	s.gatewayDNSRefs = next
 	return nil
 }
 
-// releaseGatewayDNSRedirect stages ownership removal and reconciles the shared
-// prerouting table when the desired unique gateway set changed (or after a
-// prior apply error left kernel state unknown, even when the subject is
-// absent). On failure, retain the old map for a retry.
 func (s *fastSandboxPolicyServer) releaseGatewayDNSRedirect(ctx context.Context, subj subject.Subject) error {
-	s.gwMu.Lock()
-	defer s.gwMu.Unlock()
-	next := cloneGatewayDNSRefs(s.gatewayDNSRefs)
-	delete(next, subj)
-	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, next); err != nil {
+	if err := s.updateGatewayDNSRedirect(ctx, subj, nil); err != nil {
 		return fmt.Errorf("gateway DNS redirect release: %w", err)
 	}
-	s.gatewayDNSRefs = next
 	return nil
 }
 
-// reconcileGatewayDNSRedirectsLocked derives a normalized gateway set from
-// the staged subject map. Callers hold gwMu; when the desired unique set
-// matches the last committed kernel set, the redundant nft rebuild is skipped.
-// Any apply failure clears appliedGateways so the next install/release always
-// reconciles ambiguous kernel state.
-func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, refs map[subject.Subject]netip.Addr) error {
+// A nil next releases the subject. Stage only the affected counts under gwMu
+// and publish the binding once the gateway set is confirmed.
+func (s *fastSandboxPolicyServer) updateGatewayDNSRedirect(ctx context.Context, subj subject.Subject, next *netip.Addr) error {
+	s.gwMu.Lock()
+	defer s.gwMu.Unlock()
+
+	if err := s.reconcileGatewayDNSRedirectsLocked(ctx, subj, next); err != nil {
+		// The kernel may have applied the replacement. Discard the staged
+		// counts and rebuild from the untouched bindings on the next call.
+		s.gatewayDNSCounts = nil
+		return err
+	}
+	if next == nil {
+		delete(s.gatewayDNSRefs, subj)
+	} else {
+		s.gatewayDNSRefs[subj] = *next
+	}
+	return nil
+}
+
+func (s *fastSandboxPolicyServer) reconcileGatewayDNSRedirectsLocked(ctx context.Context, subj subject.Subject, next *netip.Addr) error {
 	if s.dnsRedirectApply == nil {
 		return nil
 	}
-	set := make(map[netip.Addr]struct{}, len(refs))
-	for _, gateway := range refs {
-		set[gateway.Unmap()] = struct{}{}
-	}
-	if s.appliedGateways != nil && sameAddrSet(s.appliedGateways, set) {
+	prev, bound := s.gatewayDNSRefs[subj]
+	counts := s.gatewayDNSCounts
+	replace := counts == nil
+	if replace {
+		// Even a duplicate install or absent release must restore the full
+		// desired set on startup or after an ambiguous apply.
+		counts = make(map[netip.Addr]int)
+		for _, gateway := range s.gatewayDNSRefs {
+			counts[gateway]++
+		}
+		s.gatewayDNSCounts = counts
+	} else if bound && next != nil && prev == *next {
 		return nil
 	}
-	gateways := make([]netip.Addr, 0, len(set))
-	for gateway := range set {
-		gateways = append(gateways, gateway)
-	}
-	if err := s.dnsRedirectApply(ctx, gateways, fastSandboxDNSProxyPort); err != nil {
-		s.appliedGateways = nil
-		return err
-	}
-	s.appliedGateways = set
-	return nil
-}
 
-func sameAddrSet(a, b map[netip.Addr]struct{}) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k := range a {
-		if _, ok := b[k]; !ok {
-			return false
+	if bound {
+		counts[prev]--
+		if counts[prev] == 0 {
+			delete(counts, prev)
+			replace = true
 		}
 	}
-	return true
-}
-
-func cloneGatewayDNSRefs(refs map[subject.Subject]netip.Addr) map[subject.Subject]netip.Addr {
-	clone := make(map[subject.Subject]netip.Addr, len(refs))
-	for subj, gateway := range refs {
-		clone[subj] = gateway
+	if next != nil {
+		counts[*next]++
+		if counts[*next] == 1 {
+			replace = true
+		}
 	}
-	return clone
+	if !replace {
+		return nil
+	}
+	gateways := make([]netip.Addr, 0, len(counts))
+	for gateway := range counts {
+		gateways = append(gateways, gateway)
+	}
+	return s.dnsRedirectApply(ctx, gateways, fastSandboxDNSProxyPort)
 }
 
 // Handler returns the fast-sandbox-profile HTTP mux: the Sandbox Actions
@@ -432,6 +440,9 @@ type healthzResponse struct {
 	// VaultHealthIssue is the non-empty vault-persistence reason (recovery
 	// latch; see fastsandbox_vault_persist.go). Status mirrors its class.
 	VaultHealthIssue string `json:"vaultHealthIssue,omitempty"`
+	// VaultKeyringReloadError surfaces a live keyring Secret hot-reload error
+	// while the last-known-good keyring remains active (OSEP-0040).
+	VaultKeyringReloadError string `json:"vaultKeyringReloadError,omitempty"`
 	// PolicyHealthIssue is the non-empty policy-persistence reason (recovery
 	// latch; see fastsandbox_policy_persist.go).
 	PolicyHealthIssue string `json:"policyHealthIssue,omitempty"`
@@ -443,54 +454,67 @@ type healthzResponse struct {
 // both; policy actions keep serving regardless. The vault recovery latch
 // reports 503 the same way.
 func (s *fastSandboxPolicyServer) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	keyringReloadErr := s.vaultKeyringCachedReloadError()
 	if s.mitmGate != nil {
 		if reason, down := s.mitmGate.DownReason(); down {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:      "mitm-addon-down",
-				MitmCaDown:  true,
-				MitmCaError: reason,
+				Status:                  "mitm-addon-down",
+				MitmCaDown:              true,
+				MitmCaError:             reason,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if issue := s.vaultHealthIssue(); issue != "" {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:           "vault-unhealthy",
-				VaultHealthIssue: issue,
+				Status:                  "vault-unhealthy",
+				VaultHealthIssue:        issue,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if issue := s.policyHealthIssue(); issue != "" {
 			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-				Status:            "policy-unhealthy",
-				PolicyHealthIssue: issue,
+				Status:                  "policy-unhealthy",
+				PolicyHealthIssue:       issue,
+				VaultKeyringReloadError: keyringReloadErr,
 			})
 			return
 		}
 		if s.mitmGate.MitmPending() {
-			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{Status: "mitmproxy-not-ready"})
+			shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
+				Status:                  "mitmproxy-not-ready",
+				VaultKeyringReloadError: keyringReloadErr,
+			})
 			return
 		}
 		shared.WriteJSON(w, http.StatusOK, healthzResponse{
-			Status:            "ok",
-			MitmCaFingerprint: s.mitmGate.CAFingerprint(),
+			Status:                  "ok",
+			MitmCaFingerprint:       s.mitmGate.CAFingerprint(),
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
 	if issue := s.vaultHealthIssue(); issue != "" {
 		shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-			Status:           "vault-unhealthy",
-			VaultHealthIssue: issue,
+			Status:                  "vault-unhealthy",
+			VaultHealthIssue:        issue,
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
 	if issue := s.policyHealthIssue(); issue != "" {
 		shared.WriteJSON(w, http.StatusServiceUnavailable, healthzResponse{
-			Status:            "policy-unhealthy",
-			PolicyHealthIssue: issue,
+			Status:                  "policy-unhealthy",
+			PolicyHealthIssue:       issue,
+			VaultKeyringReloadError: keyringReloadErr,
 		})
 		return
 	}
-	shared.WriteJSON(w, http.StatusOK, healthzResponse{Status: "ok"})
+	shared.WriteJSON(w, http.StatusOK, healthzResponse{
+		Status:                  "ok",
+		VaultKeyringReloadError: keyringReloadErr,
+	})
 }
 
 const activeVaultSubjectHeader = constants.ActiveVaultSubjectHeader
@@ -601,7 +625,7 @@ func (s *fastSandboxPolicyServer) withVaultAccess(
 	s.mu.RLock()
 	vp := s.vaultFiles
 	s.mu.RUnlock()
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -822,9 +846,21 @@ type vaultEntry struct {
 	degraded          string
 	sealed            bool
 	vaultStateUnknown bool
+	// allowLifecyclePurge is true when vaultStateUnknown was caused by a
+	// sealed-envelope decode failure (unknown kid, AEAD decrypt failure, or
+	// scope mismatch). Reads, writes, VAULT_EXPORT, and active interception
+	// still fail closed and the file stays preserved across restarts, while
+	// explicit DELETE /vault and lifecycle purges (REMOVE_BINDING,
+	// changed-fence rebind, stale-IP takeover) are permitted so broken or
+	// retired sealed files never wedge sandbox teardown or IP-slot reuse.
+	allowLifecyclePurge bool
 	// lazyVaultProbe limits retry-on-read to entries first created without a
 	// binding reload; ordinary reload failures still require SET_BINDING replay.
 	lazyVaultProbe bool
+	// localKeyID tracks the non-sensitive key ID (or "plaintext" for legacy v1)
+	// of this subject's committed local vault file so status can report
+	// vaultLocalKeyIds without per-poll disk reads.
+	localKeyID string
 }
 
 // vaultFor returns nil for absent or rebinding subjects. Otherwise the vault
@@ -848,7 +884,7 @@ func (s *fastSandboxPolicyServer) vaultFor(subj subject.Subject) *credentialvaul
 	vp := s.vaultFiles
 	s.mu.RUnlock()
 
-	probe := probeLazyVaultDiskState(vp, subj)
+	probe := probeLazyVaultDiskState(vp, s.vaultKeyringWatcher(), subj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.subjectRebindingLocked(subj) || !s.fenceMatchesLocked(subj, fence) {

@@ -55,8 +55,9 @@ GATEWAY_PORT_FORWARD_LOG="${GATEWAY_PORT_FORWARD_LOG:-/tmp/opensandbox-ingress-g
 SANDBOX_TEST_IMAGE="${SANDBOX_TEST_IMAGE:-ubuntu:latest}"
 
 GATEWAY_LOCAL_PORT="${GATEWAY_LOCAL_PORT:-8081}"
-INGRESS_GATEWAY_ADDRESS="${INGRESS_GATEWAY_ADDRESS:-127.0.0.1:${GATEWAY_LOCAL_PORT}}"
 LIFECYCLE_LOCAL_PORT="${LIFECYCLE_LOCAL_PORT:-8080}"
+SERVER_NODE_PORT="${SERVER_NODE_PORT:-30080}"
+GATEWAY_NODE_PORT="${GATEWAY_NODE_PORT:-30081}"
 
 SERVER_IMG_REPOSITORY="${SERVER_IMG%:*}"
 SERVER_IMG_TAG="${SERVER_IMG##*:}"
@@ -65,26 +66,39 @@ INGRESS_IMG_TAG="${INGRESS_IMG##*:}"
 
 k8s_e2e_export_kubeconfig
 k8s_e2e_setup_kind_and_controller
+
+USE_DIRECT_NODEPORT="false"
+if [ -z "${INGRESS_GATEWAY_ADDRESS:-}" ] && KIND_NODE_IP="$(k8s_e2e_resolve_routable_kind_node_ip)"; then
+  USE_DIRECT_NODEPORT="true"
+  LIFECYCLE_ENDPOINT="${KIND_NODE_IP}:${SERVER_NODE_PORT}"
+  INGRESS_GATEWAY_ADDRESS="${KIND_NODE_IP}:${GATEWAY_NODE_PORT}"
+else
+  LIFECYCLE_ENDPOINT="localhost:${LIFECYCLE_LOCAL_PORT}"
+  INGRESS_GATEWAY_ADDRESS="${INGRESS_GATEWAY_ADDRESS:-127.0.0.1:${GATEWAY_LOCAL_PORT}}"
+fi
+
 k8s_e2e_build_runtime_images
 k8s_e2e_kind_load_runtime_images
 k8s_e2e_apply_pvc_and_seed
 k8s_e2e_write_server_helm_values
 k8s_e2e_helm_install_server
 
-kubectl port-forward -n "${SERVER_NAMESPACE}" svc/opensandbox-server "${LIFECYCLE_LOCAL_PORT}:80" >"${PORT_FORWARD_LOG}" 2>&1 &
-PORT_FORWARD_PID=$!
-kubectl port-forward -n "${SERVER_NAMESPACE}" svc/opensandbox-ingress-gateway "${GATEWAY_LOCAL_PORT}:80" >"${GATEWAY_PORT_FORWARD_LOG}" 2>&1 &
-GATEWAY_PORT_FORWARD_PID=$!
-cleanup_port_forwards() {
-  kill "${PORT_FORWARD_PID}" >/dev/null 2>&1 || true
-  kill "${GATEWAY_PORT_FORWARD_PID}" >/dev/null 2>&1 || true
-}
-trap cleanup_port_forwards EXIT
+if [ "${USE_DIRECT_NODEPORT}" != "true" ]; then
+  kubectl port-forward -n "${SERVER_NAMESPACE}" svc/opensandbox-server "${LIFECYCLE_LOCAL_PORT}:80" >"${PORT_FORWARD_LOG}" 2>&1 &
+  PORT_FORWARD_PID=$!
+  kubectl port-forward -n "${SERVER_NAMESPACE}" svc/opensandbox-ingress-gateway "${GATEWAY_LOCAL_PORT}:80" >"${GATEWAY_PORT_FORWARD_LOG}" 2>&1 &
+  GATEWAY_PORT_FORWARD_PID=$!
+  cleanup_port_forwards() {
+    kill "${PORT_FORWARD_PID}" >/dev/null 2>&1 || true
+    kill "${GATEWAY_PORT_FORWARD_PID}" >/dev/null 2>&1 || true
+  }
+  trap cleanup_port_forwards EXIT
+fi
 
-k8s_e2e_wait_http_ok "http://127.0.0.1:${LIFECYCLE_LOCAL_PORT}/health"
-k8s_e2e_wait_http_ok "http://127.0.0.1:${GATEWAY_LOCAL_PORT}/status.ok"
+k8s_e2e_wait_http_ok "http://${LIFECYCLE_ENDPOINT}/health"
+k8s_e2e_wait_http_ok "http://${INGRESS_GATEWAY_ADDRESS}/status.ok"
 
-export OPENSANDBOX_TEST_DOMAIN="localhost:${LIFECYCLE_LOCAL_PORT}"
+export OPENSANDBOX_TEST_DOMAIN="${LIFECYCLE_ENDPOINT}"
 export OPENSANDBOX_TEST_PROTOCOL="http"
 export OPENSANDBOX_TEST_API_KEY="kubernetes-e2e"
 export OPENSANDBOX_SANDBOX_DEFAULT_IMAGE="${SANDBOX_TEST_IMAGE}"

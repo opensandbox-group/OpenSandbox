@@ -15,6 +15,7 @@
 #
 
 import re
+from contextlib import suppress
 from typing import TypeVar
 
 import httpx
@@ -112,12 +113,12 @@ class _AsyncResponseByteStream:
         except StopAsyncIteration:
             await self.aclose()
             raise
-        except Exception as e:
-            await self.aclose()
-            # Same mapping as the request itself, e.g. a reset mid-body.
-            raise ExceptionConverter.to_sandbox_exception(e) from e
-        except BaseException:
-            await self.aclose()
+        except BaseException as e:
+            # A failed close must not replace the read error or cancellation.
+            with suppress(Exception):
+                await self.aclose()
+            if isinstance(e, Exception):
+                raise ExceptionConverter.to_sandbox_exception(e) from e
             raise
 
     async def aclose(self) -> None:
@@ -153,12 +154,12 @@ class _ResponseByteStream:
         except StopIteration:
             self.close()
             raise
-        except Exception as e:
-            self.close()
-            # Same mapping as the request itself, e.g. a reset mid-body.
-            raise ExceptionConverter.to_sandbox_exception(e) from e
-        except BaseException:
-            self.close()
+        except BaseException as e:
+            # A failed close must not replace the read error or cancellation.
+            with suppress(Exception):
+                self.close()
+            if isinstance(e, Exception):
+                raise ExceptionConverter.to_sandbox_exception(e) from e
             raise
 
     def close(self) -> None:
