@@ -98,6 +98,7 @@ func assertExchangeResolverKey(t *testing.T, snapshot, endpoint string) {
 
 // Null header arrays fail addon parsing; the unserved endpoint verifies writes perform no network I/O.
 func TestVaultRelayExchangeRoundTripPinsEmptyHeadersArray(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverIsolation, "")
 	srv, reg, _ := fastSandboxTestServer(t)
 	s := vaultReadySubject(t, srv, reg)
 
@@ -125,7 +126,8 @@ func TestVaultRelayExchangeRoundTripPinsEmptyHeadersArray(t *testing.T) {
 	// values, no redactions (nothing was ever resolved).
 	code, snapshot := activeSnapshotFor(t, srv, vaultTestIP)
 	require.Equal(t, http.StatusOK, code)
-	assertExchangeResolverKey(t, snapshot, deadResolverEndpoint)
+	assert.Contains(t, snapshot, `"exchange":{"credential":"spi-signer"}`)
+	assert.NotContains(t, snapshot, deadResolverEndpoint)
 	assert.Contains(t, snapshot, `"headers":[]`)
 	assert.Contains(t, snapshot, `"substitutions":[]`)
 	assert.NotContains(t, snapshot, `"headers":null`)
@@ -244,6 +246,7 @@ func seedExchangeVaultFor(t *testing.T, srv *fastSandboxPolicyServer, s subject.
 
 // Compare completion ordering while the slow resolver is parked; wall-clock budgets flake under CI load.
 func TestVaultExchangeSlowResolveDoesNotBlockOtherSubjects(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverIsolation, "1")
 	srv, reg, _ := fastSandboxTestServer(t)
 	t.Setenv(constants.EnvCredentialResolverMaxConcurrency, "2")
 	t.Setenv(constants.EnvCredentialResolverTimeout, "10")
@@ -307,6 +310,7 @@ func TestVaultExchangeSlowResolveDoesNotBlockOtherSubjects(t *testing.T) {
 // Persistence: reload with no resolver listener (R12)
 
 func TestVaultPersistExchangeReloadNeedsNoResolver(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverIsolation, "1")
 	h := newVaultPersistHarness(t)
 	h.seedVaultFile(vaultTestUID, testFenceR, testFenceA, 4, exchangeVaultBody(deadResolverEndpoint))
 

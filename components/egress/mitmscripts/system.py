@@ -105,6 +105,9 @@ CREDENTIAL_RESOLVER_TIMEOUT_ENV = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOU
 CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV = (
     "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY"
 )
+CREDENTIAL_RESOLVER_ISOLATION_ENV = (
+    "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_ISOLATION"
+)
 CREDENTIAL_RESOLVE_TIMEOUT_MARGIN_SECONDS = 0.25
 DEFAULT_CREDENTIAL_RESOLVER_TIMEOUT_SECONDS = 2
 CREDENTIAL_RESOLVER_TIMEOUT_BOUNDS = (1, 120)
@@ -1766,22 +1769,22 @@ def _resolve_budget_seconds() -> float:
 
 
 class _ResolveAdmission:
-    """Reserve all RPC slots together on the addon event loop."""
+    """Bound RPCs and optionally reserve capacity for other resolvers."""
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, *, isolate_resolvers: bool = False) -> None:
         self.limit = limit
-        self.resolver_limit = max(1, limit - 1)
+        self.resolver_limit = limit - 1 if isolate_resolvers else limit
         self.active = 0
         self.resolvers: dict[str, int] = {}
-        self.waiters: dict[asyncio.Future[None], frozenset[str]] = {}
+        self.waiters: dict[asyncio.Future[None], str | None] = {}
 
-    async def acquire(self, keys: frozenset[str], deadline: float) -> None:
+    async def acquire(self, key: str | None, deadline: float) -> None:
         remaining = _resolve_remaining(deadline)
-        if self._can_grant(keys):
-            self._reserve(keys)
+        if self._can_grant(key):
+            self._reserve(key)
             return
         ready = asyncio.get_running_loop().create_future()
-        self.waiters[ready] = keys
+        self.waiters[ready] = key
         try:
             done, _ = await asyncio.wait((ready,), timeout=remaining)
             if not done:
@@ -1789,45 +1792,43 @@ class _ResolveAdmission:
             _resolve_remaining(deadline)
         except (asyncio.CancelledError, CredentialResolveError):
             if ready.done():
-                self.release(keys)
+                self.release(key)
             else:
+                # An ungranted waiter never owned a slot.
                 del self.waiters[ready]
-                self._dispatch()
             raise
 
-    def release(self, keys: frozenset[str]) -> None:
+    def release(self, key: str | None) -> None:
         self.active -= 1
-        for key in keys:
+        if key is not None:
             self.resolvers[key] -= 1
             if self.resolvers[key] == 0:
                 del self.resolvers[key]
         self._dispatch()
 
-    def _can_grant(self, keys: frozenset[str]) -> bool:
-        return self.active < self.limit and all(
-            self.resolvers.get(key, 0) < self.resolver_limit for key in keys
+    def _can_grant(self, key: str | None) -> bool:
+        return self.active < self.limit and (
+            key is None or self.resolvers.get(key, 0) < self.resolver_limit
         )
 
-    def _reserve(self, keys: frozenset[str]) -> None:
+    def _reserve(self, key: str | None) -> None:
         self.active += 1
-        for key in keys:
+        if key is not None:
             self.resolvers[key] = self.resolvers.get(key, 0) + 1
 
     def _dispatch(self) -> None:
-        if self.active == self.limit:
-            return
-        # A group keeps no slots while any of its resolvers is saturated.
-        for ready, keys in list(self.waiters.items()):
-            if not self._can_grant(keys):
-                continue
-            del self.waiters[ready]
-            self._reserve(keys)
-            ready.set_result(None)
-            if self.active == self.limit:
+        # Releasing a single slot allows at most one new grant.
+        for ready, key in self.waiters.items():
+            if self._can_grant(key):
+                del self.waiters[ready]
+                self._reserve(key)
+                ready.set_result(None)
                 break
 
 
-_resolve_limiter_state: tuple[asyncio.AbstractEventLoop, _ResolveAdmission] | None = None
+_resolve_limiter_state: (
+    tuple[asyncio.AbstractEventLoop, _ResolveAdmission, _ResolveAdmission] | None
+) = None
 _resolve_executor: ThreadPoolExecutor | None = None
 
 
@@ -1839,23 +1840,39 @@ def _resolve_concurrency() -> int:
     )
 
 
+def _resolve_isolation_enabled(limit: int) -> bool:
+    return (
+        _fast_sandbox_mode_enabled
+        and limit > 1
+        and os.environ.get(CREDENTIAL_RESOLVER_ISOLATION_ENV, "").strip().lower()
+        in {"1", "true", "yes", "y", "on"}
+    )
+
+
 def _get_resolve_executor() -> ThreadPoolExecutor:
     global _resolve_executor
     if _resolve_executor is None:
+        limit = _resolve_concurrency()
         _resolve_executor = ThreadPoolExecutor(
-            max_workers=_resolve_concurrency(), thread_name_prefix="exchange-resolve"
+            max_workers=2 * limit if _resolve_isolation_enabled(limit) else limit,
+            thread_name_prefix="exchange-resolve",
         )
     return _resolve_executor
 
 
-def _resolve_limiter() -> _ResolveAdmission:
+def _resolve_limiter(*, unclassified: bool = False) -> _ResolveAdmission:
     global _resolve_limiter_state
     loop = asyncio.get_running_loop()
     state = _resolve_limiter_state
     if state is None or state[0] is not loop:
-        state = (loop, _ResolveAdmission(_resolve_concurrency()))
+        limit = _resolve_concurrency()
+        isolated = _resolve_isolation_enabled(limit)
+        keyed = _ResolveAdmission(limit, isolate_resolvers=isolated)
+        # Go counts the individual bindings in mixed groups. Bound their
+        # transport separately so a stalled group cannot occupy keyed workers.
+        state = (loop, keyed, _ResolveAdmission(limit) if isolated else keyed)
         _resolve_limiter_state = state
-    return state[1]
+    return state[2] if unclassified else state[1]
 
 
 def _resolve_remaining(deadline: float) -> float:
@@ -1867,10 +1884,10 @@ def _resolve_remaining(deadline: float) -> float:
 
 async def _call_resolve(
     socket_path: str, path: str, payload: dict[str, Any],
-    keys: frozenset[str], deadline: float,
+    resolver_key: str | None, deadline: float,
 ) -> dict[str, Any]:
-    limiter = _resolve_limiter()
-    await limiter.acquire(keys, deadline)
+    limiter = _resolve_limiter(unclassified=resolver_key is None)
+    await limiter.acquire(resolver_key, deadline)
 
     def call_in_worker() -> dict[str, Any]:
         return _resolve_exchange_http(
@@ -1881,11 +1898,11 @@ async def _call_resolve(
         _resolve_remaining(deadline)
         worker = _get_resolve_executor().submit(call_in_worker)
     except BaseException:
-        limiter.release(keys)
+        limiter.release(resolver_key)
         raise
 
     def release_on_completion(future: asyncio.Future) -> None:
-        limiter.release(keys)
+        limiter.release(resolver_key)
         if not future.cancelled():
             future.exception()
 
@@ -3325,7 +3342,7 @@ async def _resolve_exchange_bindings(
 
     Resolvers see only the original unmutated client request (never secrets
     from sibling static or exchange bindings). I/O runs in worker threads
-    behind the semaphore so slow resolvers never block the loop; any failure
+    behind bounded admission so slow resolvers never block the loop; any failure
     fails closed (407/kill) and any header collision across composed bindings
     fails closed (403/kill) before mutating the request."""
     identity_suffix = _flow_identity_suffix(flow)
@@ -3443,14 +3460,14 @@ async def _resolve_exchange_bindings(
         )
         return
 
-    resolver_keys: frozenset[str] = frozenset()
-    if _fast_sandbox_mode_enabled:
-        keys = [bindings[index]["exchange"].get("resolverKey") for index in exchange_indices]
-        if all(keys):
-            resolver_keys = frozenset(keys)
+    resolver_key = None
+    if _resolve_isolation_enabled(_resolve_concurrency()):
+        keys = {bindings[index]["exchange"].get("resolverKey") for index in exchange_indices}
+        if len(keys) == 1:
+            resolver_key = keys.pop()
 
     try:
-        response = await _call_resolve(socket_path, path, payload, resolver_keys, deadline)
+        response = await _call_resolve(socket_path, path, payload, resolver_key, deadline)
         if is_group:
             raw_decisions = response.get("decisions") if isinstance(response, dict) else None
             if not isinstance(raw_decisions, list) or len(raw_decisions) != len(exchange_indices):

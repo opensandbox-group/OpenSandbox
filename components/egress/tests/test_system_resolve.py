@@ -304,6 +304,7 @@ class ExchangeResolveTest(TestCase):
         for name in (
             self.system.CREDENTIAL_RESOLVER_TIMEOUT_ENV,
             self.system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV,
+            self.system.CREDENTIAL_RESOLVER_ISOLATION_ENV,
             self.system.CREDENTIAL_PROXY_SOCKET_ENV,
             "OPENSANDBOX_EGRESS_PROFILE",
         ):
@@ -912,6 +913,11 @@ class ExchangeResolveTest(TestCase):
 
     # -- concurrency and loop responsiveness ---------------------------------
 
+    def _enable_resolver_isolation(self, limit: str = "2") -> None:
+        os.environ[self.system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV] = limit
+        os.environ[self.system.CREDENTIAL_RESOLVER_ISOLATION_ENV] = "1"
+        self.system._set_fast_sandbox_mode(True)
+
     def test_semaphore_bounds_concurrent_resolves(self) -> None:
         os.environ[self.system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV] = "2"
         self._install_vault()
@@ -941,8 +947,7 @@ class ExchangeResolveTest(TestCase):
             self.assertEqual(SECRET, flow.request.headers["authorization"])
 
     def test_fast_sandbox_saturated_resolver_leaves_room_for_healthy_rpc(self) -> None:
-        os.environ[self.system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV] = "2"
-        self.system._set_fast_sandbox_mode(True)
+        self._enable_resolver_isolation()
         vault = self._install_vault()
         vault.bindings[0]["match"]["paths"] = ["/api/v8/slow"]
         vault.bindings[0]["exchange"]["resolverKey"] = "a" * 64
@@ -998,20 +1003,18 @@ class ExchangeResolveTest(TestCase):
         asyncio.run(main())
         self.assertEqual(SECRET, queued.request.headers["authorization"])
 
-    def test_fast_sandbox_group_reserves_each_resolver_once(self) -> None:
-        os.environ[self.system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV] = "2"
-        self.system._set_fast_sandbox_mode(True)
+    def test_fast_sandbox_groups_use_resolver_quota_only_with_a_common_key(self) -> None:
+        self._enable_resolver_isolation()
         resolve = self.system._resolve_exchange_bindings
         first_key = "a" * 64
-        second_key = "b" * 64
         bindings = [_exchange_binding() for _ in range(3)]
-        for index, (binding, key) in enumerate(zip(bindings, (first_key, first_key, second_key))):
+        for index, binding in enumerate(bindings):
             binding["name"] = f"exchange-{index}"
-            binding["exchange"]["resolverKey"] = key
+            binding["exchange"]["resolverKey"] = first_key
         vault = self.system.ActiveVault(12, bindings, [])
         self.system._load_active_vault = lambda _client_ip=None: vault
 
-        async def run_group(expected_slots: dict[str, int]) -> None:
+        async def run_group(*, unclassified: bool) -> None:
             loop = asyncio.get_running_loop()
             entered = asyncio.Event()
             release = threading.Event()
@@ -1030,24 +1033,154 @@ class ExchangeResolveTest(TestCase):
             self._install_transport(behavior)
             flow = _Flow()
             task = asyncio.create_task(resolve(flow, vault, bindings, [0, 1, 2], HOST))
-            limiter = self.system._resolve_limiter()
+            limiter = self.system._resolve_limiter(unclassified=unclassified)
             try:
                 await asyncio.wait_for(entered.wait(), timeout=2)
                 self.assertEqual(1, limiter.active)
-                self.assertEqual(expected_slots, limiter.resolvers)
+                self.assertEqual({} if unclassified else {first_key: 1}, limiter.resolvers)
             finally:
                 release.set()
                 await task
             self.assertEqual(SECRET, flow.request.headers["x-token-2"])
             self.assertEqual({}, limiter.resolvers)
 
-        asyncio.run(run_group({first_key: 1, second_key: 1}))
+        asyncio.run(run_group(unclassified=False))
+        bindings[2]["exchange"]["resolverKey"] = "b" * 64
+        asyncio.run(run_group(unclassified=True))
         del bindings[2]["exchange"]["resolverKey"]
-        asyncio.run(run_group({}))
+        asyncio.run(run_group(unclassified=True))
 
-    def test_cancelled_fast_sandbox_rpc_holds_slots_until_transport_ends(self) -> None:
+    def test_stalled_mixed_groups_leave_capacity_for_an_independent_resolver(self) -> None:
+        self._enable_resolver_isolation()
+        resolve = self.system._resolve_exchange_bindings
+        slow = _exchange_binding()
+        slow["name"] = "slow"
+        slow["exchange"]["resolverKey"] = "a" * 64
+        healthy = _exchange_binding()
+        healthy["name"] = "healthy"
+        healthy["exchange"]["resolverKey"] = "b" * 64
+        bindings = [slow, healthy]
+        vault = self.system.ActiveVault(12, bindings, [])
+        release = threading.Event()
+
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+            entered: asyncio.Queue[str] = asyncio.Queue()
+
+            def behavior(payload: dict) -> dict:
+                path = payload["request"]["path"]
+                if path != "/api/v8/independent":
+                    loop.call_soon_threadsafe(entered.put_nowait, path)
+                    release.wait(5)
+                if "bindings" in payload:
+                    return {"decisions": [
+                        _parsed_decision(binding="slow"),
+                        _parsed_decision(
+                            binding="healthy", headers=[("x-token", SECRET)],
+                            suppress={"x-token"},
+                        ),
+                    ]}
+                return _parsed_decision(binding=payload["binding"])
+
+            self._install_transport(behavior)
+
+            async def request(flow: _Flow, path: str, indices: list[int]) -> None:
+                flow.request.path = path
+                matched = [bindings[index] for index in indices]
+                await resolve(flow, vault, matched, list(range(len(matched))), HOST)
+
+            group_flows = [_Flow(), _Flow()]
+            tasks = []
+            try:
+                for index, flow in enumerate(group_flows):
+                    path = f"/api/v8/mixed-{index}"
+                    tasks.append(asyncio.create_task(request(flow, path, [0, 1])))
+                    self.assertEqual(path, await asyncio.wait_for(entered.get(), 1))
+                tasks.append(asyncio.create_task(request(_Flow(), "/api/v8/slow", [0])))
+                self.assertEqual("/api/v8/slow", await asyncio.wait_for(entered.get(), 1))
+
+                independent = _Flow()
+                await asyncio.wait_for(request(independent, "/api/v8/independent", [1]), 1)
+                self.assertEqual(SECRET, independent.request.headers["authorization"])
+                self.assertTrue(all(not task.done() for task in tasks))
+                for flow in group_flows:
+                    self.assertNotIn("authorization", flow.request.headers)
+                    self.assertNotIn("x-token", flow.request.headers)
+            finally:
+                release.set()
+                await asyncio.gather(*tasks)
+            for flow in group_flows:
+                self.assertEqual(SECRET, flow.request.headers["authorization"])
+                self.assertEqual(SECRET, flow.request.headers["x-token"])
+
+        asyncio.run(main())
+
+    def test_batch_cancellation_and_timeout_do_not_dispatch_waiters(self) -> None:
+        self._enable_resolver_isolation("32")
+        key = "a" * 64
+
+        async def main() -> None:
+            limiter = self.system._resolve_limiter()
+            deadline = time.monotonic() + 5
+            for _ in range(31):
+                await limiter.acquire(key, deadline)
+            with mock.patch.object(limiter, "_dispatch", wraps=limiter._dispatch) as dispatch:
+                expiry = time.monotonic() + 0.5
+                cancelled = [
+                    asyncio.create_task(limiter.acquire(key, deadline)) for _ in range(1000)
+                ]
+                expiring = [
+                    asyncio.create_task(limiter.acquire(key, expiry)) for _ in range(1000)
+                ]
+                await asyncio.sleep(0)
+                self.assertEqual(2000, len(limiter.waiters))
+                for task in cancelled:
+                    task.cancel()
+
+                healthy_deadline = time.monotonic() + 2
+                self._decision_transport()
+                result = await self.system._call_resolve(
+                    "/unused.sock", "/unused", {}, "b" * 64, healthy_deadline
+                )
+                self.assertEqual(_parsed_decision(), result)
+                results = await asyncio.gather(*cancelled, *expiring, return_exceptions=True)
+                self.assertTrue(all(
+                    isinstance(err, asyncio.CancelledError) for err in results[:1000]
+                ))
+                self.assertTrue(all(
+                    isinstance(err, self.system.CredentialResolveError) and str(err) == "deadline"
+                    for err in results[1000:]
+                ))
+                dispatch.assert_called_once()  # Only the healthy RPC released a slot.
+                self.assertEqual({}, limiter.waiters)
+                self.assertEqual({key: 31}, limiter.resolvers)
+            for _ in range(31):
+                limiter.release(key)
+
+        asyncio.run(main())
+
+    def test_fast_sandbox_default_allows_concurrent_calls_to_same_resolver(self) -> None:
         os.environ[self.system.CREDENTIAL_RESOLVER_MAX_CONCURRENCY_ENV] = "2"
         self.system._set_fast_sandbox_mode(True)
+        self._install_vault().bindings[0]["exchange"]["resolverKey"] = "b" * 64
+
+        def behavior(_payload: dict) -> dict:
+            time.sleep(1.2)
+            return _parsed_decision()
+
+        calls = self._install_transport(behavior)
+        flows = [_Flow(), _Flow()]
+
+        async def main() -> None:
+            await asyncio.gather(*(self.system.requestheaders(flow) for flow in flows))
+
+        asyncio.run(main())
+        self.assertEqual(2, len(calls))
+        for flow in flows:
+            self.assertEqual(SECRET, flow.request.headers["authorization"])
+
+    def test_cancelled_fast_sandbox_rpc_holds_slots_until_transport_ends(self) -> None:
+        self._enable_resolver_isolation()
         vault = self._install_vault()
         key = "a" * 64
         vault.bindings[0]["exchange"]["resolverKey"] = key

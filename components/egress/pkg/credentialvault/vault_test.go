@@ -1069,6 +1069,7 @@ func TestCredentialVaultExchangeMarkerSnapshotSurvivesPrepareCommitClone(t *test
 	// a clone. Degrading the marker's empty arrays to null would fail the
 	// addon parser closed; passthrough pins the pre-existing null bytes.
 	t.Setenv(constants.EnvCredentialResolverTimeout, "2")
+	t.Setenv(constants.EnvCredentialResolverIsolation, "1")
 	store := NewSubjectStore()
 	request := testExchangeVaultRequest()
 	request.Bindings = append(request.Bindings, Binding{

@@ -100,11 +100,15 @@ type fastSandboxResolveAdmission struct {
 	waiters       list.List
 }
 
-func newFastSandboxResolveAdmission(limit int) *fastSandboxResolveAdmission {
+func newFastSandboxResolveAdmission(limit int, isolateResolvers bool) *fastSandboxResolveAdmission {
+	resolverLimit := 0
+	if isolateResolvers {
+		resolverLimit = max(1, limit-1)
+	}
 	return &fastSandboxResolveAdmission{
 		globalLimit:   limit,
 		sandboxLimit:  max(1, limit/4),
-		resolverLimit: max(1, limit-1),
+		resolverLimit: resolverLimit,
 		sandboxes:     make(map[string]int),
 		resolvers:     make(map[string]int),
 	}
@@ -144,8 +148,8 @@ func (a *fastSandboxResolveAdmission) acquire(ctx context.Context, slots resolve
 	}
 	if w.granted {
 		a.release(slots)
+		a.dispatch()
 	}
-	a.dispatch()
 	return nil
 }
 
@@ -171,13 +175,15 @@ func (a *fastSandboxResolveAdmission) dispatch() {
 
 func (a *fastSandboxResolveAdmission) canGrant(slots resolveSlots) bool {
 	return a.active < a.globalLimit && a.sandboxes[slots.sandbox] < a.sandboxLimit &&
-		a.resolvers[slots.resolver] < a.resolverLimit
+		(a.resolverLimit == 0 || a.resolvers[slots.resolver] < a.resolverLimit)
 }
 
 func (a *fastSandboxResolveAdmission) grant(w *resolveWaiter) {
 	a.active++
 	a.sandboxes[w.slots.sandbox]++
-	a.resolvers[w.slots.resolver]++
+	if a.resolverLimit > 0 {
+		a.resolvers[w.slots.resolver]++
+	}
 	w.granted = true
 	close(w.ready)
 }
@@ -188,8 +194,10 @@ func (a *fastSandboxResolveAdmission) release(slots resolveSlots) {
 	if a.sandboxes[slots.sandbox] == 0 {
 		delete(a.sandboxes, slots.sandbox)
 	}
-	a.resolvers[slots.resolver]--
-	if a.resolvers[slots.resolver] == 0 {
-		delete(a.resolvers, slots.resolver)
+	if a.resolverLimit > 0 {
+		a.resolvers[slots.resolver]--
+		if a.resolvers[slots.resolver] == 0 {
+			delete(a.resolvers, slots.resolver)
+		}
 	}
 }

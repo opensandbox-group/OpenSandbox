@@ -89,7 +89,7 @@ func NewResolveHandler(access ResolveAccessFunc) *ResolveHandler {
 	return newResolveHandler(access, false)
 }
 
-// NewFastSandboxResolveHandler builds the shared endpoint with derived sandbox and resolver limits.
+// NewFastSandboxResolveHandler builds the shared endpoint with a per-sandbox limit and optional resolver isolation.
 func NewFastSandboxResolveHandler(access ResolveAccessFunc) *ResolveHandler {
 	return newResolveHandler(access, true)
 }
@@ -104,7 +104,7 @@ func newResolveHandler(access ResolveAccessFunc, fastSandbox bool) *ResolveHandl
 		clients:   make(map[string]ResolverClient),
 	}
 	if fastSandbox {
-		h.fastAdmission = newFastSandboxResolveAdmission(globalLimit)
+		h.fastAdmission = newFastSandboxResolveAdmission(globalLimit, config.EnvBool(constants.EnvCredentialResolverIsolation))
 	} else {
 		h.semaphore = make(chan struct{}, globalLimit)
 	}
@@ -1122,7 +1122,7 @@ func ResolverConfigFromEnv() (ResolverConfig, error) {
 // gate derived from env, so reloaded exchange vaults face the same gate.
 func NewSubjectStore() *Store {
 	store := NewStore(nil, func() bool { return true })
-	store.resolverKeys = true
+	store.resolverKeys = config.EnvBool(constants.EnvCredentialResolverIsolation)
 	config, err := ResolverConfigFromEnv()
 	if err != nil {
 		log.Warnf("credential resolver operator configuration not ready: %v", err)

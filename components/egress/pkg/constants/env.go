@@ -84,6 +84,7 @@ const (
 	EnvCredentialVaultRequireScopedMatch = "OPENSANDBOX_EGRESS_CREDENTIAL_VAULT_REQUIRE_SCOPED_MATCH"
 	EnvCredentialResolverTimeout         = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_TIMEOUT"
 	EnvCredentialResolverMaxConcurrency  = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_MAX_CONCURRENCY"
+	EnvCredentialResolverIsolation       = "OPENSANDBOX_EGRESS_CREDENTIAL_RESOLVER_ISOLATION"
 	EnvCredentialResolverSigningKeyDir   = "OPENSANDBOX_EGRESS_RESOLVER_SIGNING_KEY_DIR"
 
 	// Observability, drop telemetry, webhook notifications, and scan detection.

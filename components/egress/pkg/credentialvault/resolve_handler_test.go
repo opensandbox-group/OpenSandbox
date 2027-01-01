@@ -957,6 +957,7 @@ func (f testResolverClientFunc) Resolve(ctx context.Context, input ResolveInput)
 
 func TestFastSandboxResolveHandlerConcurrencyConfig(t *testing.T) {
 	key := constants.EnvCredentialResolverMaxConcurrency
+	t.Setenv(constants.EnvCredentialResolverIsolation, "")
 	for _, tc := range []struct {
 		name, global string
 		want         int
@@ -982,11 +983,15 @@ func TestFastSandboxResolveHandlerConcurrencyConfig(t *testing.T) {
 			global := ResolverMaxConcurrencyFromEnv()
 			require.Equal(t, global, fast.fastAdmission.globalLimit)
 			require.Equal(t, tc.want, fast.fastAdmission.sandboxLimit)
-			require.Equal(t, max(1, global-1), fast.fastAdmission.resolverLimit)
+			require.Zero(t, fast.fastAdmission.resolverLimit)
 			require.Nil(t, fast.semaphore)
 			sidecar := NewResolveHandler(nil)
 			require.Equal(t, global, cap(sidecar.semaphore))
 			require.Nil(t, sidecar.fastAdmission)
+
+			t.Setenv(constants.EnvCredentialResolverIsolation, "on")
+			fast = NewFastSandboxResolveHandler(nil)
+			require.Equal(t, max(1, global-1), fast.fastAdmission.resolverLimit)
 		})
 	}
 }
@@ -1066,6 +1071,7 @@ func requireFastAdmissionCounts(t *testing.T, h *ResolveHandler, active, waiting
 }
 
 func TestFastSandboxResolveHandlerIsolatesSaturatedResolver(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverIsolation, "1")
 	synctest.Test(t, func(t *testing.T) {
 		releaseSlow := make(chan struct{})
 		slowEntered := make(chan struct{}, 32)
@@ -1118,9 +1124,33 @@ func TestFastSandboxResolveHandlerIsolatesSaturatedResolver(t *testing.T) {
 	})
 }
 
+func TestFastSandboxResolveHandlerDefaultAllowsConcurrentCallsToSameResolver(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverIsolation, "")
+	synctest.Test(t, func(t *testing.T) {
+		h := newLimitedResolveHandler(t, func(ctx context.Context, _ ResolveInput) (*ResolverDecision, error) {
+			time.Sleep(1200 * time.Millisecond)
+			if err := ctx.Err(); err != nil {
+				return nil, &ResolverError{Kind: ResolverTimeout, err: err}
+			}
+			return &ResolverDecision{}, nil
+		}, "2")
+		done := make(chan *httptest.ResponseRecorder, 2)
+		for _, sandbox := range []string{"a", "b"} {
+			go func() {
+				done <- postLimitedResolve(context.Background(), h, sandbox, healthyResolveBody())
+			}()
+		}
+		for range 2 {
+			rec := <-done
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		}
+		requireIdleFastAdmission(t, h)
+	})
+}
+
 func TestFastSandboxResolveAdmissionCancellationRacesGrant(t *testing.T) {
 	for range 100 {
-		a := newFastSandboxResolveAdmission(1)
+		a := newFastSandboxResolveAdmission(1, true)
 		slots := resolveSlots{sandbox: "sandbox", resolver: "resolver"}
 		release := a.acquire(context.Background(), slots)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1204,6 +1234,7 @@ func TestResolveHandlerSharesSandboxLimitAcrossSingleAndGroup(t *testing.T) {
 }
 
 func TestResolveHandlerClearsAdmissionWaiters(t *testing.T) {
+	t.Setenv(constants.EnvCredentialResolverIsolation, "1")
 	for _, tc := range []struct {
 		name, sandbox string
 		wantSlots     int
