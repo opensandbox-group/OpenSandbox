@@ -432,7 +432,7 @@ func TestSyncSandboxAllocation_Success(t *testing.T) {
 
 	// Phase 1: snapshot old state, then update memory.
 	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: []string{}}, nil).Times(1)
-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
+	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", gomock.Any(), newPods).Times(1)
 	// Phase 2: persist to annotation.
 	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).DoAndReturn(
 		func(ctx context.Context, sbx *sandboxv1alpha1.BatchSandbox, alloc *sandboxAllocation) error {
@@ -475,10 +475,10 @@ func TestSyncSandboxAllocation_SetFailed_Rollback(t *testing.T) {
 
 	syncer.EXPECT().GetAllocation(gomock.Any(), sandbox).Return(&sandboxAllocation{Pods: oldPods}, nil).Times(1)
 	// Phase 1: optimistic memory update.
-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", newPods).Times(1)
+	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", gomock.Any(), newPods).Times(1)
 	// Phase 2: annotation fails → rollback memory to old state.
 	syncer.EXPECT().SetAllocation(gomock.Any(), sandbox, gomock.Any()).Return(assert.AnError).Times(1)
-	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", oldPods).Times(1)
+	store.EXPECT().UpdateAllocation(gomock.Any(), "ns1", "pool1", "sbx1", gomock.Any(), oldPods).Times(1)
 
 	err := allocator.SyncSandboxAllocation(context.Background(), sandbox, newPods)
 	assert.Error(t, err)

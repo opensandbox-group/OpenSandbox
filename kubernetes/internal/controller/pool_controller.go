@@ -22,6 +22,7 @@ import (
 	gerrors "errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -820,7 +821,12 @@ func (r *PoolReconciler) getLatestAllocated(ctx context.Context, pool *sandboxv1
 			log.Error(err, "Failed to get sandbox allocated", "sandbox", sandboxName)
 			continue
 		}
-		toSyncMap[sandboxName] = append(currentAllocated, allocPods...)
+		for _, podName := range allocPods {
+			if !slices.Contains(currentAllocated, podName) {
+				currentAllocated = append(currentAllocated, podName)
+			}
+		}
+		toSyncMap[sandboxName] = currentAllocated
 	}
 	return toSyncMap
 }

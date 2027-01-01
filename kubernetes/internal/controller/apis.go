@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	pkgutils "github.com/alibaba/OpenSandbox/sandbox-k8s/pkg/utils"
 )
@@ -53,6 +54,8 @@ type allocationReleased struct {
 
 type poolAllocation struct {
 	PodAllocation map[string]string `json:"podAllocation"`
+	// SandboxUIDs has the UID of the sandbox each Pod is reserved for, where known.
+	SandboxUIDs map[string]types.UID `json:"-"`
 }
 
 func parseSandboxAllocation(obj metav1.Object) (sandboxAllocation, error) {

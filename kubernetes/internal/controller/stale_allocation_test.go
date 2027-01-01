@@ -1,0 +1,206 @@
+// Copyright 2025 The OpenSandbox Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	sandboxv1alpha1 "github.com/alibaba/OpenSandbox/sandbox-k8s/apis/sandbox/v1alpha1"
+)
+
+// A Pool reconcile can list a BatchSandbox from before the previous reconcile wrote
+// its alloc-status. The Pods it was given must neither be replaced nor dropped.
+func TestStaleSandboxListKeepsItsPods(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		replicas    int32
+		first, then int // ready Pods in the first and the second reconcile
+		want        []string
+	}{
+		{name: "satisfied", replicas: 1, first: 3, then: 3, want: []string{"pod-0"}},
+		{name: "partly satisfied", replicas: 2, first: 1, then: 3, want: []string{"pod-0", "pod-1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+			sandbox := &sandboxv1alpha1.BatchSandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "sandbox-uid"},
+				Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name, Replicas: ptr.To(tt.replicas)},
+			}
+			objects := []client.Object{pool, sandbox.DeepCopy()}
+			var pods []*corev1.Pod
+			for i := range tt.then {
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: fmt.Sprintf("pod-%d", i), Namespace: "default", UID: types.UID(fmt.Sprintf("uid-%d", i)),
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, sandboxv1alpha1.GroupVersion.WithKind("Pool"))},
+					},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+				}
+				pods = append(pods, pod)
+				objects = append(objects, pod)
+			}
+			c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(objects...).Build()
+			r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c), Recorder: record.NewFakeRecorder(10)}
+
+			for _, ready := range []int{tt.first, tt.then} {
+				stale := []*sandboxv1alpha1.BatchSandbox{sandbox.DeepCopy()}
+				_, err := r.scheduleSandbox(t.Context(), pool, stale, pods[:ready])
+				require.NoError(t, err)
+			}
+
+			got := &sandboxv1alpha1.BatchSandbox{}
+			require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sandbox), got))
+			allocation, err := parseSandboxAllocation(got)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tt.want, allocation.Pods)
+			reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+			require.NoError(t, err)
+			require.Len(t, reserved, len(tt.want))
+		})
+	}
+}
+
+// staleListFixture has a sandbox that was given pod-0, and returns it as listed before that.
+func staleListFixture(t *testing.T) (*PoolReconciler, *failingPatches, *sandboxv1alpha1.Pool, *sandboxv1alpha1.BatchSandbox, []*corev1.Pod) {
+	t.Helper()
+	pool := &sandboxv1alpha1.Pool{ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"}}
+	sandbox := &sandboxv1alpha1.BatchSandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: "default", UID: "sandbox-uid"},
+		Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: pool.Name, Replicas: ptr.To[int32](1)},
+	}
+	objects := []client.Object{pool, sandbox.DeepCopy()}
+	var pods []*corev1.Pod
+	for i := range 2 {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: fmt.Sprintf("pod-%d", i), Namespace: "default", UID: types.UID(fmt.Sprintf("uid-%d", i)),
+				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(pool, sandboxv1alpha1.GroupVersion.WithKind("Pool"))},
+			},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+		}
+		pods = append(pods, pod)
+		objects = append(objects, pod)
+	}
+	failing := &failingPatches{}
+	c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if failing.on {
+				return errors.New("API server unavailable")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	r := &PoolReconciler{Client: c, APIReader: c, Allocator: NewDefaultAllocator(c, c), Recorder: record.NewFakeRecorder(20)}
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{sandbox.DeepCopy()}, pods)
+	require.NoError(t, err)
+	return r, failing, pool, sandbox, pods
+}
+
+type failingPatches struct{ on bool }
+
+// An alloc-status that was really lost is written again instead of leaving the sandbox without its Pod.
+func TestLostAllocStatusIsRestoredFromTheStore(t *testing.T) {
+	r, _, pool, sandbox, pods := staleListFixture(t)
+	got := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), got))
+	delete(got.Annotations, annoAllocStatusKey)
+	require.NoError(t, r.Update(t.Context(), got))
+
+	_, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{got.DeepCopy()}, pods)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), got))
+	allocation, err := parseSandboxAllocation(got)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pod-0"}, allocation.Pods)
+}
+
+// A failed write rolls the store back. From a stale list that must not free the Pod the sandbox is using.
+func TestFailedWriteFromAStaleListKeepsTheReservation(t *testing.T) {
+	r, failing, pool, sandbox, pods := staleListFixture(t)
+	failing.on = true
+	_, _ = r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{sandbox.DeepCopy()}, pods)
+	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"pod-0": "sandbox"}, reserved)
+}
+
+// A terminating sandbox hands back what it has; it must not be given its Pods again.
+func TestTerminatingSandboxIsNotGivenUnseenPods(t *testing.T) {
+	r, _, pool, sandbox, pods := staleListFixture(t)
+	terminating := sandbox.DeepCopy()
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	terminating.Finalizers = []string{finalizerTaskCleanup, finalizerPoolAllocation}
+
+	action, err := r.Allocator.Schedule(t.Context(), &allocSpec{
+		Sandboxes: []*sandboxv1alpha1.BatchSandbox{terminating}, Pool: pool, Pods: pods,
+	})
+	require.NoError(t, err)
+	require.Empty(t, action.ToAllocate)
+	require.NotContains(t, terminating.Annotations, annoAllocStatusKey)
+}
+
+// recreate force-deletes the sandbox, its finalizers included, and makes another of the same name.
+func recreate(t *testing.T, r *PoolReconciler, sandbox *sandboxv1alpha1.BatchSandbox) *sandboxv1alpha1.BatchSandbox {
+	t.Helper()
+	old := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), old))
+	old.Finalizers = nil
+	require.NoError(t, r.Update(t.Context(), old))
+	require.NoError(t, r.Delete(t.Context(), old))
+	recreated := sandbox.DeepCopy()
+	recreated.UID = "another-uid"
+	require.NoError(t, r.Create(t.Context(), recreated))
+	return recreated
+}
+
+// A sandbox gets a Pod of its own, and the Pod that an earlier one of the same name used is
+// recycled rather than handed on or returned to the idle Pods as it is.
+func TestRecreatedSandboxDoesNotInheritPods(t *testing.T) {
+	r, _, pool, sandbox, pods := staleListFixture(t)
+	recreated := recreate(t, r, sandbox)
+
+	result, err := r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{recreated.DeepCopy()}, pods)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pod-0"}, result.ToDelete)
+	got := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), got))
+	allocation, err := parseSandboxAllocation(got)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pod-1"}, allocation.Pods)
+	require.NotContains(t, got.Annotations, annoAllocReleasedKey)
+	reserved, err := r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"pod-0": "sandbox", "pod-1": "sandbox"}, reserved, "pod-0 stays reserved until it is gone")
+
+	require.NoError(t, r.Delete(t.Context(), pods[0]))
+	_, err = r.scheduleSandbox(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{got.DeepCopy()}, pods[1:])
+	require.NoError(t, err)
+	reserved, err = r.Allocator.GetPoolAllocation(t.Context(), pool)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"pod-1": "sandbox"}, reserved)
+}

@@ -165,3 +165,40 @@ func TestSetReleasedPreservesConcurrentCleanup(t *testing.T) {
 		require.NoError(t, syncer.SetReleased(ctx, gone, &allocationReleased{}))
 	})
 }
+
+func TestSetAllocationDoesNotReachARecreatedSandbox(t *testing.T) {
+	environment := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		BinaryAssetsDirectory: getFirstFoundEnvTestBinaryDir(),
+	}
+	config, err := environment.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, environment.Stop()) })
+	apiClient, err := client.New(config, client.Options{Scheme: testscheme})
+	require.NoError(t, err)
+	ctx := context.Background()
+	create := func() *sandboxv1alpha1.BatchSandbox {
+		sandbox := &sandboxv1alpha1.BatchSandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: "sandbox", Namespace: metav1.NamespaceDefault},
+			Spec:       sandboxv1alpha1.BatchSandboxSpec{PoolRef: "pool", Replicas: ptr.To(int32(1))},
+		}
+		require.NoError(t, apiClient.Create(ctx, sandbox))
+		return sandbox
+	}
+	deleted := create()
+	require.NoError(t, apiClient.Delete(ctx, deleted))
+	recreated := create()
+
+	syncer := NewDefaultAllocator(apiClient, apiClient).(*defaultAllocator).syncer
+	require.Error(t, syncer.SetAllocation(ctx, deleted.DeepCopy(), &sandboxAllocation{Pods: []string{"pod-0"}}))
+	stored := &sandboxv1alpha1.BatchSandbox{}
+	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(recreated), stored))
+	require.Empty(t, stored.Annotations)
+
+	require.NoError(t, syncer.SetAllocation(ctx, recreated.DeepCopy(), &sandboxAllocation{Pods: []string{"pod-1"}}))
+	require.NoError(t, apiClient.Get(ctx, client.ObjectKeyFromObject(recreated), stored))
+	allocation, err := parseSandboxAllocation(stored)
+	require.NoError(t, err)
+	require.Equal(t, []string{"pod-1"}, allocation.Pods)
+}

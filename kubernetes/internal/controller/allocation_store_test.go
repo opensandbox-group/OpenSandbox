@@ -69,7 +69,7 @@ func TestInMemoryAllocationStore_UpdateAllocation_AddPods(t *testing.T) {
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{"pod1", "pod2"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{"pod1", "pod2"})
 
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod1"])
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod2"])
@@ -79,8 +79,8 @@ func TestInMemoryAllocationStore_UpdateAllocation_ReplacePods(t *testing.T) {
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{"pod1", "pod2"})
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{"pod3", "pod4"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{"pod1", "pod2"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{"pod3", "pod4"})
 
 	_, exists1 := store.pools["default/pool1"].data["pod1"]
 	_, exists2 := store.pools["default/pool1"].data["pod2"]
@@ -95,8 +95,8 @@ func TestInMemoryAllocationStore_UpdateAllocation_MultipleSandboxes(t *testing.T
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{"pod1", "pod2"})
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox2", []string{"pod3", "pod4"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{"pod1", "pod2"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox2", "", []string{"pod3", "pod4"})
 
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod1"])
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod2"])
@@ -108,8 +108,8 @@ func TestInMemoryAllocationStore_UpdateAllocation_MultiplePools(t *testing.T) {
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{"pod1", "pod2"})
-	store.UpdateAllocation(ctx, "default", "pool2", "sandbox2", []string{"pod3", "pod4"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{"pod1", "pod2"})
+	store.UpdateAllocation(ctx, "default", "pool2", "sandbox2", "", []string{"pod3", "pod4"})
 
 	assert.Equal(t, "sandbox1", store.pools["default/pool1"].data["pod1"])
 	assert.Equal(t, "sandbox2", store.pools["default/pool2"].data["pod3"])
@@ -468,11 +468,11 @@ func TestInMemoryAllocationStore_UpdateAllocation_EmptyPods_ReleaseAll(t *testin
 	store := newInMemoryAllocationStore().(*inMemoryAllocationStore)
 	ctx := context.Background()
 
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{"pod1", "pod2"})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{"pod1", "pod2"})
 	assert.Equal(t, 2, len(store.pools["default/pool1"].data))
 
 	// Update with empty pods (simulates release)
-	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", []string{})
+	store.UpdateAllocation(ctx, "default", "pool1", "sandbox1", "", []string{})
 
 	assert.Empty(t, store.pools["default/pool1"].data, "all pods should be released when empty slice provided")
 }
