@@ -487,6 +487,14 @@ err := sbx.WaitUntilReady(ctx, opensandbox.ReadyOptions{
 
 `ReleaseAllIdle(ctx)` preserves the original fire-and-forget behavior: it drains idle IDs and returns after scheduling best-effort kills. Call `ReleaseAllIdleParallel(ctx, maxWorkers)` on `*DefaultSandboxPool` to bound kill concurrency and wait until every drained ID has received a kill attempt. `maxWorkers` must be positive. The parallel method is intentionally not part of the `SandboxPool` interface, so existing interface implementors remain compatible.
 
+### Clean up resources for unclaimed sandboxes
+
+Register `SandboxDestroyer` on both `NewSandboxPoolBuilder()` and `NewSandboxPoolManagerBuilder()` if your application provisions external resources for each sandbox. The hook runs after each best-effort deletion attempt when the pool discards an unclaimed sandbox. It receives the pool name, owner ID, sandbox ID, discard reason, kill outcome, and a local sandbox handle when available during rollback.
+
+`KillOutcomeKilled` means the server accepted deletion. Runtime cleanup may still be in progress. `KillOutcomeNotFound` means the server returned HTTP 404. For `KillOutcomeFailed`, defer destructive cleanup until you can confirm that the sandbox has stopped using the resource.
+
+The hook runs in a separate goroutine with a background context. Set a timeout for external calls and make cleanup idempotent. Pool operations return without waiting for callbacks, including during shutdown. The pool logs callback errors and panics through `PoolLogger`. Callers own acquired sandboxes. Resources left by fully expired entries or a stopped client still need independent cleanup.
+
 ## API Reference
 
 ### LifecycleClient

@@ -167,6 +167,12 @@ func (b *SandboxPoolBuilder) SandboxCreator(creator PooledSandboxCreator) *Sandb
 	return b
 }
 
+// SandboxDestroyer registers an optional cleanup hook for unclaimed sandboxes.
+func (b *SandboxPoolBuilder) SandboxDestroyer(destroyer PooledSandboxDestroyer) *SandboxPoolBuilder {
+	b.config.SandboxDestroyer = destroyer
+	return b
+}
+
 // WarmupSkipHealthCheck configures whether to skip health check during warmup.
 func (b *SandboxPoolBuilder) WarmupSkipHealthCheck(skip bool) *SandboxPoolBuilder {
 	b.config.WarmupSkipHealthCheck = skip

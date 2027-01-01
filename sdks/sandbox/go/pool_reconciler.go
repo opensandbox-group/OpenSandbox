@@ -111,7 +111,7 @@ func reconcileTick(
 	state *reconcileState,
 	logger PoolLogger,
 	createFn func(ctx context.Context, reason PooledSandboxCreateReason) (string, error),
-	deleteFn func(sandboxID string),
+	deleteFn func(sandboxID string, reason PooledSandboxDestroyReason),
 ) {
 	poolName := cfg.PoolName
 	ownerID := cfg.OwnerID
@@ -144,7 +144,7 @@ func reconcileTick(
 				"pool_name", poolName,
 				"count", len(reapResult.DiscardedAliveSandboxIDs))
 			for _, id := range reapResult.DiscardedAliveSandboxIDs {
-				deleteFn(id)
+				deleteFn(id, DestroyReasonReconcileExpired)
 			}
 		}
 	} else {
@@ -193,7 +193,7 @@ func reconcileTick(
 			if sandboxID == "" {
 				break
 			}
-			deleteFn(sandboxID)
+			deleteFn(sandboxID, DestroyReasonReconcileExcess)
 			removedCount++
 		}
 		if !maintenanceOnly && !shrinkErr && removedCount > 0 {
@@ -276,7 +276,7 @@ func reconcileTick(
 		renewed, renewErr := store.RenewPrimaryLock(ctx, poolName, ownerID, lockTTL)
 		if renewErr != nil || !renewed {
 			for _, orphanID := range createdIDs[i:] {
-				deleteFn(orphanID)
+				deleteFn(orphanID, DestroyReasonWarmupRollback)
 			}
 			logger.Warn("reconcile: lost lock before putIdle, killing orphans",
 				"pool_name", poolName,
@@ -287,10 +287,10 @@ func reconcileTick(
 			state.recordFailure(putErr)
 			// Remove potentially-stored entry and kill the current sandbox.
 			_ = store.RemoveIdle(ctx, poolName, id)
-			deleteFn(id)
+			deleteFn(id, DestroyReasonWarmupRollback)
 			// Kill remaining orphans.
 			for _, orphanID := range createdIDs[i+1:] {
-				deleteFn(orphanID)
+				deleteFn(orphanID, DestroyReasonWarmupRollback)
 			}
 			logger.Warn("reconcile: putIdle failed, killing orphans",
 				"pool_name", poolName,

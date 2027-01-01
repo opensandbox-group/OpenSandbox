@@ -107,7 +107,7 @@ func TestReconciler_LockOutageDoesNotExtendActiveBackoff(t *testing.T) {
 		reconcileTick(ctx, cfg, store, state, testLogger, func(context.Context, PooledSandboxCreateReason) (string, error) {
 			creates.Add(1)
 			return "replacement", nil
-		}, func(string) {})
+		}, func(string, PooledSandboxDestroyReason) {})
 	}
 	for i := 0; i < cfg.DegradedThreshold; i++ {
 		tick()
