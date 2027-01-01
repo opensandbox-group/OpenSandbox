@@ -337,7 +337,7 @@ func (c *FilesystemController) streamWatch(w *watch.Watcher, req watchRequest, a
 }
 
 func (c *FilesystemController) writeWatchEvent(event model.FilesystemWatchEvent) {
-	c.writeSingleEvent("Watch", event.ToJSON(), false, event.Type+" "+event.Path)
+	c.writeSingleEvent("Watch", event.ToJSON(), false, func() string { return event.Type + " " + event.Path })
 }
 
 // cancelOnAccessChange cancels ctx once the runtime binding no longer admits

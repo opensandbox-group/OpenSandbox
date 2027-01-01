@@ -16,14 +16,18 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/alibaba/opensandbox/execd/pkg/flag"
 	"github.com/alibaba/opensandbox/execd/pkg/jupyter/execute"
 	"github.com/alibaba/opensandbox/execd/pkg/runtime"
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
-	"github.com/stretchr/testify/require"
 )
 
 func configureSseLegacyCompat(t *testing.T, enabled bool) {
@@ -144,4 +148,34 @@ func TestExecutionTrackerSignalsAfterTheTerminalEvent(t *testing.T) {
 			require.Equal(t, terminal, written[0])
 		})
 	}
+}
+
+func BenchmarkSSEOutput(b *testing.B) {
+	for _, text := range []string{"ok\n", strings.Repeat("x", 1024)} {
+		b.Run(fmt.Sprintf("%dB", len(text)), func(b *testing.B) {
+			ctx, rec := newTestContext(http.MethodPost, "/command", nil)
+			hooks, stop := NewCodeInterpretingController(ctx).setServerEventsHandler(b.Context())
+			defer stop()
+			b.ReportAllocs()
+			for b.Loop() {
+				hooks.OnExecuteStdout(text)
+				rec.Body.Reset()
+			}
+		})
+	}
+}
+
+func TestSSEOutputPreservesText(t *testing.T) {
+	ctx, rec := newTestContext(http.MethodPost, "/command", nil)
+	hooks, stop := NewCodeInterpretingController(ctx).setServerEventsHandler(t.Context())
+	defer stop()
+	text := strings.Repeat("界", 60) + "\r\n"
+	hooks.OnExecuteStdout(text)
+	hooks.OnExecuteStderr("error\n")
+	events := correlationEvents(t, rec)
+	require.Len(t, events, 2)
+	require.Equal(t, model.StreamEventTypeStdout, events[0].Type)
+	require.Equal(t, text, events[0].Text)
+	require.Equal(t, model.StreamEventTypeStderr, events[1].Type)
+	require.Equal(t, "error\n", events[1].Text)
 }
