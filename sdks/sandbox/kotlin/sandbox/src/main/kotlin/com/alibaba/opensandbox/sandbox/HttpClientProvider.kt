@@ -16,6 +16,7 @@
 
 package com.alibaba.opensandbox.sandbox
 
+import com.alibaba.opensandbox.sandbox.api.internal.WriteRedirectInterceptor
 import com.alibaba.opensandbox.sandbox.config.ConnectionConfig
 import com.alibaba.opensandbox.sandbox.domain.models.execd.EXECD_ACCESS_TOKEN_HEADER
 import com.alibaba.opensandbox.sandbox.domain.models.execd.SECURE_ACCESS_HEADER
@@ -60,6 +61,7 @@ class HttpClientProvider(
                     .addInterceptor(ExtraHeadersInterceptor(config.headers))
                     .addInterceptor(ClientIpInterceptor { ClientIpDetector.clientIp() })
                     .addNetworkInterceptor(ProtectedHeadersRedirectInterceptor())
+                    .addNetworkInterceptor(WriteRedirectInterceptor)
             if (config.enableTracing) {
                 // Propagate the active trace context (W3C traceparent) so the
                 // lifecycle server can join the same trace. No-op when there
@@ -109,27 +111,6 @@ class HttpClientProvider(
         }
 
     val transferClient: OkHttpClient by transferClientLazy
-
-    // Uploads fail on a redirect that drops the body. OkHttp follows a 300-303
-    // answer to the upload POST as a GET without the body, so the target's
-    // answer would read as a successful upload. Removing Location from such an
-    // answer leaves OkHttp nothing to follow, and the redirect is returned as it
-    // is. 307 and 308 keep the method and resend a replayable body.
-    private val uploadClientLazy =
-        lazy {
-            transferClient.newBuilder()
-                .addNetworkInterceptor { chain ->
-                    val response = chain.proceed(chain.request())
-                    if (response.code in 300..303) {
-                        response.newBuilder().removeHeader("Location").build()
-                    } else {
-                        response
-                    }
-                }
-                .build()
-        }
-
-    internal val uploadClient: OkHttpClient by uploadClientLazy
 
     // Staged warmup owns health retries through its DelayQueue; disable both HTTP retry layers.
     private val singleAttemptClientLazy =

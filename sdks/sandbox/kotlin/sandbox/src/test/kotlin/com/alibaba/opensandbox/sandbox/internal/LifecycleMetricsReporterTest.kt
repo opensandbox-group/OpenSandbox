@@ -270,7 +270,7 @@ class LifecycleMetricsReporterTest {
             target.enqueue(MockResponse().setBody("ok"))
             server.enqueue(
                 MockResponse()
-                    .setResponseCode(302)
+                    .setResponseCode(307)
                     .setHeader("Location", target.url("/final")),
             )
             val config =
@@ -303,7 +303,8 @@ class LifecycleMetricsReporterTest {
 
             val redirected = target.takeRequest(5, TimeUnit.SECONDS)
             assertNotNull(redirected)
-            assertNull(redirected!!.getHeader("OPEN-SANDBOX-API-KEY"))
+            assertEquals("POST", redirected!!.method)
+            assertNull(redirected.getHeader("OPEN-SANDBOX-API-KEY"))
             assertNull(redirected.getHeader("OpenSandbox-Secure-Access"))
             assertEquals("keep-me", redirected.getHeader("X-Custom"))
         }
@@ -311,7 +312,7 @@ class LifecycleMetricsReporterTest {
 
     @Test
     fun `default client keeps protected headers on same-origin redirect`() {
-        server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/final"))
+        server.enqueue(MockResponse().setResponseCode(308).setHeader("Location", "/final"))
         server.enqueue(MockResponse().setResponseCode(204))
         val config =
             ConnectionConfig.builder()

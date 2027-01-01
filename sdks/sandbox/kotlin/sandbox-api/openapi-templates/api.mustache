@@ -1,8 +1,8 @@
 {{>licenseInfo}}
 {{! Custom override of the OpenAPI generator "kotlin" client api.mustache (libraries/jvm-okhttp).
     Keep in sync with the bundled template for the generator version pinned in gradle/libs.versions.toml.
-    Only change vs. upstream: ClientException message includes the response body so 4xx errors
-    are diagnosable, mirroring the ServerException branch. }}
+    ClientException includes the response body for 4xx errors. Guard OkHttp write redirects
+    and preserve their status and headers for the SDK exception converter. }}
 package {{apiPackage}}
 
 import java.io.IOException
@@ -37,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 {{/useCoroutines}}
 {{/doNotUseRxAndCoroutines}}
+import com.alibaba.opensandbox.sandbox.api.internal.WriteRedirectInterceptor
 import {{packageName}}.infrastructure.ApiClient
 import {{packageName}}.infrastructure.ApiResponse
 import {{packageName}}.infrastructure.ClientException
@@ -52,7 +53,7 @@ import {{packageName}}.infrastructure.Success
 import {{packageName}}.infrastructure.toMultiValue
 
 {{#operations}}
-{{#nonPublicApi}}internal {{/nonPublicApi}}{{^nonPublicApi}}{{#explicitApi}}public {{/explicitApi}}{{/nonPublicApi}}class {{classname}}(basePath: kotlin.String = defaultBasePath, client: Call.Factory = ApiClient.defaultClient) : ApiClient(basePath, client) {
+{{#nonPublicApi}}internal {{/nonPublicApi}}{{^nonPublicApi}}{{#explicitApi}}public {{/explicitApi}}{{/nonPublicApi}}class {{classname}}(basePath: kotlin.String = defaultBasePath, client: Call.Factory = ApiClient.defaultClient) : ApiClient(basePath, WriteRedirectInterceptor.protect(client)) {
     {{^nonPublicApi}}{{#explicitApi}}public {{/explicitApi}}{{/nonPublicApi}}companion object {
         @JvmStatic
         {{^nonPublicApi}}{{#explicitApi}}public {{/explicitApi}}{{/nonPublicApi}}val defaultBasePath: String by lazy {
@@ -134,8 +135,8 @@ import {{packageName}}.infrastructure.toMultiValue
      {{/allParams}}* @return {{#returnType}}{{{returnType}}}{{#nullableReturnType}} or null{{/nullableReturnType}}{{/returnType}}{{^returnType}}void{{/returnType}}
      * @throws IllegalStateException If the request is not correctly configured
      * @throws IOException Rethrows the OkHttp execute method exception
-     * @throws UnsupportedOperationException If the API returns an informational or redirection response
-     * @throws ClientException If the API returns a client error response
+     * @throws UnsupportedOperationException If the API returns an informational or unsupported redirection response
+     * @throws ClientException If the API returns a client error or a redirect that would change a write to GET
      * @throws ServerException If the API returns a server error response
      */{{#returnType}}
     @Suppress("UNCHECKED_CAST"){{/returnType}}
@@ -152,7 +153,7 @@ import {{packageName}}.infrastructure.toMultiValue
         return{{^doNotUseRxAndCoroutines}}{{#useCoroutines}}@withContext{{/useCoroutines}}{{/doNotUseRxAndCoroutines}} when (localVarResponse.responseType) {
             ResponseType.Success -> {{#returnType}}(localVarResponse as Success<*>).data as {{{returnType}}}{{#nullableReturnType}}?{{/nullableReturnType}}{{/returnType}}{{^returnType}}Unit{{/returnType}}
             ResponseType.Informational -> throw UnsupportedOperationException("Client does not support Informational responses.")
-            ResponseType.Redirection -> throw UnsupportedOperationException("Client does not support Redirection responses.")
+            ResponseType.Redirection -> throw redirectException(RequestMethod.{{httpMethod}}, localVarResponse)
             ResponseType.ClientError -> {
                 val localVarError = localVarResponse as ClientError<*>
                 throw ClientException("Client error : ${localVarError.statusCode} ${localVarError.message.orEmpty()} ${localVarError.body}", localVarError.statusCode, localVarResponse)
@@ -274,6 +275,17 @@ import {{packageName}}.infrastructure.toMultiValue
     }
 
     {{/operation}}
+
+    private fun redirectException(method: RequestMethod, response: ApiResponse<*>): RuntimeException {
+        if (WriteRedirectInterceptor.isInstalled(client) && WriteRedirectInterceptor.wouldChangeToGet(method.name, response.statusCode)) {
+            return ClientException(
+                "HTTP ${response.statusCode} redirect for $method was not followed. A GET would lose the write.",
+                response.statusCode,
+                response,
+            )
+        }
+        return UnsupportedOperationException("Client does not support Redirection responses.")
+    }
 
     private fun encodeURIComponent(uriComponent: kotlin.String): kotlin.String =
         HttpUrl.Builder().scheme("http").host("localhost").addPathSegment(uriComponent).build().encodedPathSegments[0]

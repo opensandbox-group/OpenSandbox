@@ -32,6 +32,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.ValueSource
 import java.time.Duration
 
 class HttpClientProviderTest {
@@ -199,6 +201,70 @@ class HttpClientProviderTest {
                 redacted.any { it.equals("X-EXECD-ACCESS-TOKEN", ignoreCase = true) },
                 "Expected X-EXECD-ACCESS-TOKEN to be in headersToRedact, got: $redacted",
             )
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["GET", "HEAD", "PROPFIND"])
+    fun `methods OkHttp preserves still follow redirects`(method: String) {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(303).setHeader("Location", "/final"))
+            server.enqueue(MockResponse().setResponseCode(200))
+
+            HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+                val request = Request.Builder().url(server.url("/initial")).method(method, null).build()
+                provider.httpClient.newCall(request).execute().use { assertEquals(200, it.code) }
+            }
+            assertEquals(2, server.requestCount)
+            repeat(2) { assertEquals(method, server.takeRequest().method) }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [300, 301, 302, 303])
+    fun `writes never follow a redirect as GET`(status: Int) {
+        MockWebServer().use { target ->
+            MockWebServer().use { source ->
+                HttpClientProvider(ConnectionConfig.builder().build()).use { provider ->
+                    for (method in listOf("POST", "PUT", "PATCH", "DELETE")) {
+                        source.enqueue(MockResponse().setResponseCode(status).setHeader("Location", target.url("/final")))
+                        target.enqueue(MockResponse().setResponseCode(200))
+                        val body = if (method == "DELETE") null else "payload".toRequestBody()
+                        val request = Request.Builder().url(source.url("/write")).method(method, body).build()
+
+                        provider.httpClient.newCall(request).execute().use { response ->
+                            assertEquals(status, response.code, method)
+                        }
+                        assertEquals(0, target.requestCount, method)
+                    }
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = [307, 308])
+    fun `a cross-origin redirect preserves the write but a later downgrade is refused`(status: Int) {
+        MockWebServer().use { target ->
+            MockWebServer().use { source ->
+                source.enqueue(MockResponse().setResponseCode(status).setHeader("Location", target.url("/hop")))
+                target.enqueue(MockResponse().setResponseCode(302).setHeader("Location", "/final"))
+                target.enqueue(MockResponse().setResponseCode(200))
+
+                HttpClientProvider(ConnectionConfig.builder().apiKey("tenant-key").build()).use { provider ->
+                    val request = Request.Builder().url(source.url("/write")).post("payload".toRequestBody()).build()
+                    provider.authenticatedClient.newCall(request).execute().use { response ->
+                        assertEquals(302, response.code)
+                    }
+                }
+
+                assertEquals("tenant-key", source.takeRequest().getHeader("OPEN-SANDBOX-API-KEY"))
+                assertEquals(1, target.requestCount)
+                val hop = target.takeRequest()
+                assertEquals("POST", hop.method)
+                assertEquals("payload", hop.body.readUtf8())
+                assertNull(hop.getHeader("OPEN-SANDBOX-API-KEY"))
+            }
         }
     }
 
