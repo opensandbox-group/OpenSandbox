@@ -22,9 +22,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -195,6 +197,35 @@ func TestCommittedWriteOfADeletedSandboxRecyclesItsPod(t *testing.T) {
 	result, err := r.scheduleSandbox(t.Context(), pool, nil, pods)
 	require.NoError(t, err)
 	require.Equal(t, []string{"pod-0"}, result.ToDelete)
+}
+
+// reconcilePool retries a conflict with the objects it has. They must not show an allocation
+// that was never written.
+func TestPoolRetryAfterConflictsStillAllocates(t *testing.T) {
+	pool := &sandboxv1alpha1.Pool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: "default", UID: "pool-uid"},
+		Spec:       sandboxv1alpha1.PoolSpec{CapacitySpec: sandboxv1alpha1.CapacitySpec{PoolMin: 2, PoolMax: 2}},
+	}
+	sandbox := pooled("sandbox", 2)
+	sandbox.Annotations = map[string]string{annoAllocStatusKey: `{"pods":["pod-0"]}`}
+	r, pods := withPods(t, pool, []string{"pod-0", "pod-1"}, sandbox)
+	conflicts := retry.DefaultBackoff.Steps
+	c := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*sandboxv1alpha1.BatchSandbox); ok && conflicts > 0 {
+				conflicts--
+				return apierrors.NewConflict(sandboxv1alpha1.GroupVersion.WithResource("batchsandboxes").GroupResource(), obj.GetName(), errors.New("modified"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r.Client, r.APIReader, r.Allocator = c, c, NewDefaultAllocator(c, c)
+
+	_, _ = r.reconcilePool(t.Context(), pool, []*sandboxv1alpha1.BatchSandbox{liveSandbox(t, r, "sandbox")}, pods, 2)
+	require.Zero(t, conflicts)
+	allocation, err := parseSandboxAllocation(liveSandbox(t, r, "sandbox"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"pod-0", "pod-1"}, allocation.Pods)
 }
 
 // A terminating sandbox hands back what it has; it must not be given its Pods again.

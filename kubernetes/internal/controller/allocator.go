@@ -830,7 +830,10 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 
 	// Phase 2: persist to sandbox annotation.
 	allocation := &sandboxAllocation{Pods: pods}
+	before := sandbox.DeepCopy()
 	if err := allocator.syncer.SetAllocation(ctx, sandbox, allocation); err != nil {
+		// The caller can retry with this object, so it must not keep what was not written.
+		before.DeepCopyInto(sandbox)
 		// Rollback in-memory store to the previous state, or to what is live: a write can be
 		// committed although it returned an error.
 		if allocator.apiReader != nil {
@@ -848,6 +851,7 @@ func (allocator *defaultAllocator) SyncSandboxAllocation(ctx context.Context, sa
 			if parseErr != nil {
 				return errors.Join(err, parseErr)
 			}
+			live.DeepCopyInto(sandbox)
 		}
 		log.Error(err, "Rollback sandbox allocation", "sandbox", sandbox.Name, "pods", previous)
 		allocator.store.UpdateAllocation(ctx, sandbox.Namespace, poolRef, sandbox.Name, sandbox.UID, previous)
